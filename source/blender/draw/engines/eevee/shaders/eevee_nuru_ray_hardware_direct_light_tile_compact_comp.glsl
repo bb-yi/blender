@@ -72,4 +72,5 @@ void main()
   work_tile.candidate_word_count = light_cull_buf.tile_word_len;
   work_tile.sample_budget = tile_size_px * tile_size_px * samples_per_point;
   hardware_direct_light_work_tiles_buf[tile_index] = work_tile;
+  imageStore(direct_light_tilemask_img, int2(unpackUvec2x16(work_tile.packed_tile_coord)), uint4(1u));
 }

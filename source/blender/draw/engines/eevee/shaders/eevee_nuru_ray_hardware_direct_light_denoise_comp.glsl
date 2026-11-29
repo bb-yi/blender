@@ -56,11 +56,11 @@ float sun_light_importance(uint sun_index)
          raytrace_buf.hardware_direct_light.sun_light_importance_scale;
 }
 
-float local_total_importance(HardwareDirectLightWorkTile work_tile)
+float local_total_importance(uint word_offset)
 {
   float total_importance = 0.0f;
-  for (uint word_index = 0u; word_index < work_tile.candidate_word_count; word_index++) {
-    uint word = light_tile_buf[work_tile.candidate_word_offset + word_index];
+  for (uint word_index = 0u; word_index < light_cull_buf.tile_word_len; word_index++) {
+    uint word = light_tile_buf[word_offset + word_index];
     int bit_index;
     while ((bit_index = findLSB(word)) != -1) {
       word &= ~(1u << uint(bit_index));
@@ -86,7 +86,7 @@ float sun_total_importance()
   return total_importance;
 }
 
-bool select_local_light_from_total(HardwareDirectLightWorkTile work_tile,
+bool select_local_light_from_total(uint word_offset,
                                    float total_importance,
                                    float selector,
                                    uint &r_light_index,
@@ -100,8 +100,8 @@ bool select_local_light_from_total(HardwareDirectLightWorkTile work_tile,
 
   const float target = selector * total_importance;
   float accum_importance = 0.0f;
-  for (uint word_index = 0u; word_index < work_tile.candidate_word_count; word_index++) {
-    uint word = light_tile_buf[work_tile.candidate_word_offset + word_index];
+  for (uint word_index = 0u; word_index < light_cull_buf.tile_word_len; word_index++) {
+    uint word = light_tile_buf[word_offset + word_index];
     int bit_index;
     while ((bit_index = findLSB(word)) != -1) {
       word &= ~(1u << uint(bit_index));
@@ -206,167 +206,173 @@ float3 hardware_direct_light_evaluate_exact_local(uint local_light_index,
   return result;
 }
 
-void main()
+void resolve_direct_pixel(int2 texel, uint word_offset)
 {
-  const uint queue_index = gl_GlobalInvocationID.x;
-  /* See `eevee_nuru_ray_hardware_direct_light_visibility_comp.glsl`: never index past the host
-   * allocation captured at sync. */
-  if (queue_index >= uint(hardware_direct_light_tile_capacity)) {
-    return;
-  }
-  const HardwareDirectLightWorkTile work_tile = hardware_direct_light_work_tiles_buf[queue_index];
-  const uint2 tile_coord = unpackUvec2x16(work_tile.packed_tile_coord);
-  const uint tile_size_px = max(raytrace_buf.hardware_direct_light.tile_size_px, 1u);
-  const int2 tile_origin = int2(tile_coord * tile_size_px);
-  const int2 image_extent = imageSize(out_direct_light_denoised_img);
   const uint samples_per_point = max(
       raytrace_buf.hardware_direct_light.light_samples_per_shading_point, 1u);
-  const float total_local_importance = local_total_importance(work_tile);
-  const bool use_exact_local_lights =
-      (raytrace_buf.hardware_direct_light.local_lights_len > 0u) &&
-      (raytrace_buf.hardware_direct_light.local_lights_len <= 8u);
+  const bool use_exact_local_lights = (raytrace_buf.hardware_direct_light.local_lights_len > 0u) &&
+                                      (raytrace_buf.hardware_direct_light.local_lights_len <= 8u);
+  const float total_local_importance = use_exact_local_lights ?
+                                           0.0f :
+                                           local_total_importance(word_offset);
   const float total_sun_importance = sun_total_importance();
 
-  imageStore(direct_light_tilemask_img, int2(tile_coord), uint4(1u));
+  const float scene_depth = reverse_z::read(texelFetch(depth_tx, texel, 0).r);
+  if (!(scene_depth > 0.0f && scene_depth < 1.0f)) {
+    imageStore(out_direct_light_denoised_img, texel, float4(0.0f));
+    imageStore(out_direct_light_depth_img, texel, float4(0.0f));
+    return;
+  }
 
-  for (uint y = 0u; y < tile_size_px; y++) {
-    for (uint x = 0u; x < tile_size_px; x++) {
-      const int2 texel = tile_origin + int2(x, y);
-      if (any(greaterThanEqual(texel, image_extent))) {
-        continue;
-      }
+  const float2 texel_f = float2(texel) + 0.5f;
+  float2 uv = texel_f * raytrace_buf.full_resolution_inv;
+  const gbuffer::Layers gbuf = gbuffer::read_layers(texel);
+  const uchar closure_count = gbuf.header.closure_len();
+  if (closure_count == 0u) {
+    imageStore(out_direct_light_denoised_img, texel, float4(0.0f));
+    imageStore(out_direct_light_depth_img, texel, float4(scene_depth));
+    return;
+  }
+  const float3 P = drw_point_screen_to_world(float3(uv, scene_depth));
+  const float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
+  const float3 V = drw_world_incident_vector(P);
+  shadow_dispatch_texel_fullres = texel;
 
-      const float scene_depth = reverse_z::read(texelFetch(depth_tx, texel, 0).r);
-      if (!(scene_depth > 0.0f && scene_depth < 1.0f)) {
-        imageStore(out_direct_light_denoised_img, texel, float4(0.0f));
-        imageStore(out_direct_light_depth_img, texel, float4(0.0f));
-        continue;
-      }
+  uchar receiver_light_set = 0u;
+  if (gbuf.header.use_object_id()) {
+    const uint object_id = gbuffer::read_object_id(texel);
+    ObjectInfos object_infos = hwrt_object_infos_get(object_id);
+    receiver_light_set = receiver_light_set_get(object_infos);
+  }
 
-      const float2 texel_f = float2(texel) + 0.5f;
-      float2 uv = texel_f * raytrace_buf.full_resolution_inv;
-      const gbuffer::Layers gbuf = gbuffer::read_layers(texel);
-      const uchar closure_count = gbuf.header.closure_len();
-      if (closure_count == 0u) {
-        imageStore(out_direct_light_denoised_img, texel, float4(0.0f));
-        imageStore(out_direct_light_depth_img, texel, float4(scene_depth));
-        continue;
-      }
-      const float3 P = drw_point_screen_to_world(float3(uv, scene_depth));
-      const float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
-      const float3 V = drw_world_incident_vector(P);
-      shadow_dispatch_texel_fullres = texel;
+  float3 radiance = float3(0.0f);
+  float3 closure_radiance[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
+  float3 closure_unshadowed[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
 
-      uchar receiver_light_set = 0u;
-      if (gbuf.header.use_object_id()) {
-        const uint object_id = gbuffer::read_object_id(texel);
-        ObjectInfos object_infos = hwrt_object_infos_get(object_id);
-        receiver_light_set = receiver_light_set_get(object_infos);
+  if (use_exact_local_lights) {
+    for (uint local_light_index = 0u;
+         local_light_index <
+         min(raytrace_buf.hardware_direct_light.local_lights_len, light_cull_buf.visible_count);
+         local_light_index++)
+    {
+      const LightData light = light_buf[local_light_index];
+      const float3 local_visibility = hardware_direct_visibility(texel, light.hwrt_shadow_layer);
+      for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
+        closure_radiance[closure_index] += hardware_direct_light_evaluate_exact_local(
+            local_light_index,
+            local_visibility,
+            gbuf.layer[closure_index],
+            P,
+            Ng,
+            V,
+            receiver_light_set);
+        closure_unshadowed[closure_index] += direct_last_unshadowed;
       }
-
-      float3 radiance = float3(0.0f);
-      float3 closure_radiance[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
-      float3 closure_unshadowed[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
-
-      if (use_exact_local_lights) {
-        for (uint local_light_index = 0u;
-             local_light_index < min(raytrace_buf.hardware_direct_light.local_lights_len, light_cull_buf.visible_count);
-             local_light_index++)
-        {
-          const LightData light = light_buf[local_light_index];
-          const float3 local_visibility = hardware_direct_visibility(texel, light.hwrt_shadow_layer);
-          for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
-            closure_radiance[closure_index] += hardware_direct_light_evaluate_exact_local(local_light_index,
-                                                                   local_visibility,
-                                                                   gbuf.layer[closure_index],
-                                                                   P,
-                                                                   Ng,
-                                                                   V,
-                                                                   receiver_light_set);
-            closure_unshadowed[closure_index] += direct_last_unshadowed;
-          }
-        }
-      }
-      else if (total_local_importance > 0.0f) {
-        for (uint sample_index = 0u; sample_index < samples_per_point; sample_index++) {
-          uint local_light_index;
-          float local_importance;
-          const float local_selector = random::interleaved_gradient(
-              float2(texel) + 0.5f,
-              2.0f + float(sample_index),
-              sampling_rng_1D_get(SAMPLING_RAYTRACE_U) + float(sample_index) * 0.6180339f);
-          if (!select_local_light_from_total(
-                  work_tile, total_local_importance, local_selector, local_light_index, local_importance))
-          {
-            continue;
-          }
-          /* Nuru: `local_light_index` is into the culled+sorted `light_buf`. Translate to the
-           * stable visibility layer through `light.hwrt_shadow_layer`. RGB carries the transparent
-           * shadow attenuation. */
-          const LightData picked_light = light_buf[local_light_index];
-          const float3 local_visibility = hardware_direct_visibility(texel, picked_light.hwrt_shadow_layer);
-          const float local_sample_weight =
-              (total_local_importance / max(local_importance, 1.0e-6f)) / float(samples_per_point);
-          for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
-            closure_radiance[closure_index] += hardware_direct_light_evaluate_single(local_light_index,
-                                                              false,
-                                                              local_visibility,
-                                                              gbuf.layer[closure_index],
-                                                              P,
-                                                              Ng,
-                                                              V,
-                                                              receiver_light_set) *
-                        local_sample_weight;
-            closure_unshadowed[closure_index] += direct_last_unshadowed * local_sample_weight;
-          }
-        }
-      }
-
-      if (total_sun_importance > 0.0f) {
-        for (uint sample_index = 0u; sample_index < samples_per_point; sample_index++) {
-          uint sun_index;
-          float sun_importance;
-          const float sun_selector = random::interleaved_gradient(
-              float2(texel) + 0.5f,
-              17.0f + float(sample_index),
-              sampling_rng_1D_get(SAMPLING_RAYTRACE_X) + float(sample_index) * 0.41421356f);
-          if (!select_sun_light_from_total(total_sun_importance, sun_selector, sun_index, sun_importance)) {
-            continue;
-          }
-          const uint sun_light_index = raytrace_buf.hardware_direct_light.local_lights_len +
-                                       sun_index;
-          const LightData sun_light = light_buf[sun_light_index];
-          const float3 sun_visibility = hardware_direct_visibility(texel, sun_light.hwrt_shadow_layer);
-          const float sun_sample_weight =
-              (total_sun_importance / max(sun_importance, 1.0e-6f)) / float(samples_per_point);
-          for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
-            closure_radiance[closure_index] += hardware_direct_light_evaluate_single(
-                            sun_light_index,
-                            true,
-                            sun_visibility,
-                            gbuf.layer[closure_index],
-                            P,
-                            Ng,
-                            V,
-                            receiver_light_set) *
-                        sun_sample_weight;
-            closure_unshadowed[closure_index] += direct_last_unshadowed * sun_sample_weight;
-          }
-        }
-      }
-
-      for (uchar layer = 0u; layer < closure_count; layer++) {
-        const ClosureUndetermined cl = gbuf.layer[layer];
-        const bool supported = hardware_direct_light_supported_closure(cl);
-        imageStore(out_direct_light_closures_img, int3(texel, int(layer)),
-                   float4(closure_radiance[layer], float(supported)));
-        imageStore(out_direct_light_closures_img, int3(texel, int(layer) + 3),
-                   float4(closure_unshadowed[layer], float(supported)));
-        radiance += closure_radiance[layer] * cl.color;
-      }
-      radiance = colorspace::brightness_clamp_max(radiance, uniform_buf.clamp.surface_direct);
-      imageStore(out_direct_light_denoised_img, texel, float4(radiance, 1.0f));
-      imageStore(out_direct_light_depth_img, texel, float4(scene_depth));
     }
   }
+  else if (total_local_importance > 0.0f) {
+    for (uint sample_index = 0u; sample_index < samples_per_point; sample_index++) {
+      uint local_light_index;
+      float local_importance;
+      const float local_selector = random::interleaved_gradient(
+          float2(texel) + 0.5f,
+          2.0f + float(sample_index),
+          sampling_rng_1D_get(SAMPLING_RAYTRACE_U) + float(sample_index) * 0.6180339f);
+      if (!select_local_light_from_total(word_offset,
+                                         total_local_importance,
+                                         local_selector,
+                                         local_light_index,
+                                         local_importance))
+      {
+        continue;
+      }
+      /* Nuru: `local_light_index` is into the culled+sorted `light_buf`. Translate to the
+       * stable visibility layer through `light.hwrt_shadow_layer`. RGB carries the transparent
+       * shadow attenuation. */
+      const LightData picked_light = light_buf[local_light_index];
+      const float3 local_visibility = hardware_direct_visibility(texel,
+                                                                 picked_light.hwrt_shadow_layer);
+      const float local_sample_weight = (total_local_importance / max(local_importance, 1.0e-6f)) /
+                                        float(samples_per_point);
+      for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
+        closure_radiance[closure_index] += hardware_direct_light_evaluate_single(
+                                               local_light_index,
+                                               false,
+                                               local_visibility,
+                                               gbuf.layer[closure_index],
+                                               P,
+                                               Ng,
+                                               V,
+                                               receiver_light_set) *
+                                           local_sample_weight;
+        closure_unshadowed[closure_index] += direct_last_unshadowed * local_sample_weight;
+      }
+    }
+  }
+
+  if (total_sun_importance > 0.0f) {
+    for (uint sample_index = 0u; sample_index < samples_per_point; sample_index++) {
+      uint sun_index;
+      float sun_importance;
+      const float sun_selector = random::interleaved_gradient(
+          float2(texel) + 0.5f,
+          17.0f + float(sample_index),
+          sampling_rng_1D_get(SAMPLING_RAYTRACE_X) + float(sample_index) * 0.41421356f);
+      if (!select_sun_light_from_total(
+              total_sun_importance, sun_selector, sun_index, sun_importance))
+      {
+        continue;
+      }
+      const uint sun_light_index = raytrace_buf.hardware_direct_light.local_lights_len + sun_index;
+      const LightData sun_light = light_buf[sun_light_index];
+      const float3 sun_visibility = hardware_direct_visibility(texel, sun_light.hwrt_shadow_layer);
+      const float sun_sample_weight = (total_sun_importance / max(sun_importance, 1.0e-6f)) /
+                                      float(samples_per_point);
+      for (uchar closure_index = 0u; closure_index < closure_count; closure_index++) {
+        closure_radiance[closure_index] += hardware_direct_light_evaluate_single(
+                                               sun_light_index,
+                                               true,
+                                               sun_visibility,
+                                               gbuf.layer[closure_index],
+                                               P,
+                                               Ng,
+                                               V,
+                                               receiver_light_set) *
+                                           sun_sample_weight;
+        closure_unshadowed[closure_index] += direct_last_unshadowed * sun_sample_weight;
+      }
+    }
+  }
+
+  for (uchar layer = 0u; layer < closure_count; layer++) {
+    const ClosureUndetermined cl = gbuf.layer[layer];
+    const bool supported = hardware_direct_light_supported_closure(cl);
+    imageStore(out_direct_light_closures_img,
+               int3(texel, int(layer)),
+               float4(closure_radiance[layer], float(supported)));
+    imageStore(out_direct_light_closures_img,
+               int3(texel, int(layer) + 3),
+               float4(closure_unshadowed[layer], float(supported)));
+    radiance += closure_radiance[layer] * cl.color;
+  }
+  radiance = colorspace::brightness_clamp_max(radiance, uniform_buf.clamp.surface_direct);
+  imageStore(out_direct_light_denoised_img, texel, float4(radiance, 1.0f));
+  imageStore(out_direct_light_depth_img, texel, float4(scene_depth));
+}
+
+void main()
+{
+  const int2 texel = int2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(texel, imageSize(out_direct_light_denoised_img)))) {
+    return;
+  }
+  const uint2 tile = uint2(texel) / max(raytrace_buf.hardware_direct_light.tile_size_px, 1u);
+  if (any(greaterThanEqual(tile, uint2(imageSize(direct_light_tilemask_img)))) ||
+      imageLoad(direct_light_tilemask_img, int2(tile)).r == 0u)
+  {
+    return;
+  }
+  const uint word_offset = (tile.y * light_cull_buf.tile_x_len + tile.x) *
+                           light_cull_buf.tile_word_len;
+  resolve_direct_pixel(texel, word_offset);
 }

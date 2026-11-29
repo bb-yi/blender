@@ -1504,7 +1504,9 @@ void RayTraceModule::render_hardware_direct_light(View &view, gpu::Texture *dept
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.lights);
     pass.bind_resources(inst_.sampling);
-    pass.push_constant("hardware_direct_light_tile_capacity", capacity);
+    if (type != RAY_HW_DIRECT_DENOISE) {
+      pass.push_constant("hardware_direct_light_tile_capacity", capacity);
+    }
   };
   auto bind_selection = [&]() {
     pass.bind_ssbo("hardware_light_cluster_weight_buf", &hardware_cluster_weights_buf_);
@@ -1533,8 +1535,9 @@ void RayTraceModule::render_hardware_direct_light(View &view, gpu::Texture *dept
   setup(RAY_HW_DIRECT_TILE_COMPACT);
   pass.bind_ssbo("hardware_direct_light_dispatch_buf", &hardware_direct_dispatch_buf_);
   pass.bind_ssbo("hardware_direct_light_work_tiles_buf", &hardware_direct_tiles_buf_);
+  pass.bind_image("direct_light_tilemask_img", &hardware_direct_tilemask_tx_);
   pass.dispatch(int3(divide_ceil_u(tile_count, 64), 1, 1));
-  pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
+  pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND | GPU_BARRIER_SHADER_IMAGE_ACCESS);
   inst_.manager->submit(pass, view);
 
   setup(RAY_HW_DIRECT_VISIBILITY);
@@ -1578,15 +1581,14 @@ void RayTraceModule::render_hardware_direct_light(View &view, gpu::Texture *dept
   setup(RAY_HW_DIRECT_DENOISE);
   pass.bind_texture("depth_tx", depth_tx);
   pass.bind_texture("hardware_rt_shadow_visibility_tx", &hardware_shadow_visibility_tx_);
-  pass.bind_ssbo("hardware_direct_light_work_tiles_buf", &hardware_direct_tiles_buf_);
-  pass.bind_ssbo("hardware_direct_light_visibility_samples_buf", &hardware_direct_samples_buf_);
   bind_evaluation();
-  pass.bind_image("in_direct_light_accum_img", &hardware_direct_accum_tx_);
   pass.bind_image("out_direct_light_denoised_img", &hardware_direct_combined_tx_);
   pass.bind_image("out_direct_light_depth_img", &hardware_direct_depth_tx_);
   pass.bind_image("direct_light_tilemask_img", &hardware_direct_tilemask_tx_);
   pass.bind_image("out_direct_light_closures_img", &hardware_direct_closures_tx_);
-  submit_indirect();
+  pass.dispatch(int3(math::divide_ceil(extent, int2(8)), 1));
+  pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  inst_.manager->submit(pass, view);
   hardware_direct_ready_ = true;
   hardware_direct_replace_ = inst_.is_viewport();
   if (hardware_perf_logging_enabled()) {
