@@ -50,6 +50,46 @@ def forward_scene():
     return scene
 
 
+def test_cached_forward_depth_offset(directory):
+    scene = forward_scene()
+    blocker = bpy.data.objects["Blocker"]
+    blocker.visible_camera = False
+    blocker.hide_render = True
+    bpy.data.objects["Receiver"].active_material = emission_material("Blue background", (0, 0, 1, 1))
+    material, _ = blended_emission("Unlit offset", (1, 0, 0, 1))
+    tree = material.node_tree
+    offset = tree.nodes.new("ShaderNodeValue")
+    offset.outputs[0].default_value = .01
+    output = next(node for node in tree.nodes if node.type == "OUTPUT_MATERIAL")
+    tree.links.new(offset.outputs[0], output.inputs["Depth Offset"])
+    for x, mat in ((-.9, material), (.9, material.copy())):
+        bpy.ops.mesh.primitive_plane_add(size=1.6, location=(x, 0, .25))
+        bpy.context.object.data.materials.append(mat)
+        bpy.context.object.visible_shadow = False
+    right = bpy.context.object
+    right.hide_render = True
+    single, _ = render_mask(scene, directory / "cached-offset-single.exr")
+    np.testing.assert_allclose(single[48, 28], [.5, 0, .5], atol=.025)
+    np.testing.assert_allclose(single[48, 68], [0, 0, 1], atol=.025)
+
+    # A distinct GPUMaterial reuses the first material's shader and its shadow classification.
+    right.hide_render = False
+    both, _ = render_mask(scene, directory / "cached-offset-both.exr")
+    np.testing.assert_allclose(both[48, [28, 68]], [[.5, 0, .5]] * 2, atol=.025)
+
+    # Editing only the copy must restore actual shadow reception for its new pass.
+    tree = right.active_material.node_tree
+    emission = next(node for node in tree.nodes if node.type == "EMISSION")
+    tree.links.new(tree.nodes.new("ShaderNodeShaderInfo").outputs["Shadow"], emission.inputs["Color"])
+    blocker.hide_render = False
+    shadowed, _ = render_mask(scene, directory / "cached-offset-edited.exr")
+    np.testing.assert_allclose(shadowed[48, 28], [.5, 0, .5], atol=.025)
+    np.testing.assert_allclose(shadowed[48, 68], [0, 0, .5], atol=.025)
+    blocker.hide_render = True
+    clear, _ = render_mask(scene, directory / "cached-offset-edited-clear.exr")
+    np.testing.assert_allclose(clear[48, 68], [.5, .5, 1], atol=.025)
+
+
 def test_shadow_only_in_aov(directory):
     scene = forward_scene()
     material, _ = blended_emission("Shadow used only by AOV", (1, 0, 0, 1), .75)
@@ -523,7 +563,7 @@ if __name__ == "__main__":
              "foreach": test_foreach_and_modes, "thickness": test_thickness, "glsl": test_glsl_visibility,
              "npr": test_forward_npr, "switches": test_mode_switches,
              "aov-only": test_shadow_only_in_aov, "unlit-caster": test_unlit_transparent_caster,
-             "interleaved": test_interleaved_forward_layers}
+             "interleaved": test_interleaved_forward_layers, "cached-offset": test_cached_forward_depth_offset}
     selected = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else list(cases)
     for name in selected:
         cases[name](directory)

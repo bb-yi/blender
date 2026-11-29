@@ -60,6 +60,8 @@ struct GPUPass {
    */
   bool should_optimize = false;
   bool is_optimization_pass = false;
+  /** Material flags inferred by the engine from this pass's generated source. */
+  const eGPUMaterialFlag codegen_flags;
 
   /* Number of seconds after creation required before compiling an optimization pass. */
   static constexpr float optimization_delay = 10.0f;
@@ -67,11 +69,13 @@ struct GPUPass {
   GPUPass(GPUCodegenCreateInfo *info,
           bool deferred_compilation,
           bool is_optimization_pass,
-          bool should_optimize)
+          bool should_optimize,
+          eGPUMaterialFlag codegen_flags)
       : create_info(info),
         creation_timestamp(BLI_time_now_seconds()),
         should_optimize(should_optimize),
-        is_optimization_pass(is_optimization_pass)
+        is_optimization_pass(is_optimization_pass),
+        codegen_flags(codegen_flags)
   {
     BLI_assert(!is_optimization_pass || !should_optimize);
     create_info->compilation_diagnostics = diagnostics;
@@ -272,7 +276,8 @@ class GPUPassCache {
   void add(eGPUMaterialEngine engine,
            GPUCodegen &codegen,
            bool deferred_compilation,
-           bool is_optimization_pass)
+           bool is_optimization_pass,
+           eGPUMaterialFlag codegen_flags)
   {
     std::lock_guard lock(mutex_);
 
@@ -281,7 +286,8 @@ class GPUPassCache {
         std::make_unique<GPUPass>(codegen.create_info,
                                   deferred_compilation,
                                   is_optimization_pass,
-                                  !is_optimization_pass && codegen.should_optimize_heuristic()));
+                                  !is_optimization_pass && codegen.should_optimize_heuristic(),
+                                  codegen_flags));
   };
 
   GPUPass *get(eGPUMaterialEngine engine,
@@ -444,6 +450,11 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
   if (pass) {
     GPU_material_profile_count(GPUMaterialProfileCounter::PassHits);
     pass->refcount++;
+    /* A cache hit skips the engine's finalizer. Keep CPU-side material decisions in
+     * agreement with the shared shader, including the Forward shadow receiver path. */
+    if (pass->codegen_flags != 0) {
+      GPU_material_flag_set(material, pass->codegen_flags & ~GPU_material_flag(material));
+    }
     return pass;
   }
 
@@ -454,12 +465,14 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
   codegen.generate_resources();
 
   /* Make engine add its own code and implement the generated functions. */
+  const eGPUMaterialFlag input_flags = GPU_material_flag(material);
   finalize_source_cb(thunk, material, &codegen.output);
+  const eGPUMaterialFlag codegen_flags = GPU_material_flag(material) & ~input_flags;
 
   codegen.create_info->finalize();
   profile_source.stop();
   GPUMaterialProfileTimer profile_compile(GPUMaterialProfileStage::CompileWait);
-  g_cache->add(engine, codegen, deferred_compilation, optimize_graph);
+  g_cache->add(engine, codegen, deferred_compilation, optimize_graph, codegen_flags);
   codegen.create_info = nullptr;
 
   return g_cache->get(engine, codegen.hash_get(), deferred_compilation, optimize_graph);

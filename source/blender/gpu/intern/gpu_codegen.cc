@@ -188,8 +188,11 @@ const char *GPUCodegenCreateInfo::NameBuffer::append_sampler_name(const char nam
 GPUCodegen::GPUCodegen(GPUMaterial *mat_, GPUNodeGraph *graph_, const char *debug_name)
     : mat(*mat_), graph(*graph_)
 {
-  BLI_hash_mm2a_init(&hm2a_, GPU_material_uuid_get(&mat));
-  BLI_hash_mm2a_add_int(&hm2a_, GPU_material_flag(&mat));
+  const uint64_t uuid = GPU_material_uuid_get(&mat);
+  const eGPUMaterialFlag flags = GPU_material_flag(&mat);
+  BLI_hash_mm2a_init(&hm2a_, 0);
+  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&uuid), sizeof(uuid));
+  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&flags), sizeof(flags));
   BLI_hash_mm2a_add_int(&hm2a_, GPU_material_recompile_serial_get(&mat));
   create_info = MEM_new<GPUCodegenCreateInfo>(__func__, debug_name);
   output.create_info = reinterpret_cast<GPUShaderCreateInfo *>(
@@ -969,6 +972,7 @@ void GPUCodegen::generate_graphs()
         &hm2a_,
         reinterpret_cast<const uchar *>(generated_source->filename.c_str()),
         generated_source->filename.size());
+    BLI_hash_mm2a_add_int(&hm2a_, generated_source->shadow_independent);
     for (const std::string &dependency : generated_source->dependencies) {
       BLI_hash_mm2a_add(
           &hm2a_, reinterpret_cast<const uchar *>(dependency.c_str()), dependency.size());
