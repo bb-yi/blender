@@ -1262,7 +1262,8 @@ void RayTraceModule::evaluate_shadow_tint(
     Span<int> entries,
     const GPUHardwareRaytraceShadowTintCapture &capture,
     int layer,
-    float saturation)
+    float saturation,
+    gpu::Texture *overlap)
 {
   /* The traversal submitted an external Vulkan command buffer. The shared queue orders it
    * before these render-graph consumers, which read its compactable hit list. */
@@ -1378,6 +1379,12 @@ void RayTraceModule::evaluate_shadow_tint(
   shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_hits", &shadow_tint_hits_);
   shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_rays", &shadow_tint_rays_);
   shadow_tint_resolve_ps_.bind_image("shadow_tint_visibility", visibility);
+  if (!overlap) {
+    shadow_tint_overlap_dummy_.ensure_2d_array(gpu::TextureFormat::UNORM_8, int2(1), 1,
+                                               GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+    overlap = shadow_tint_overlap_dummy_;
+  }
+  shadow_tint_resolve_ps_.bind_image("shadow_tint_overlap", overlap);
   shadow_tint_resolve_ps_.dispatch(int3(math::divide_ceil(capture.extent, int2(8)), 1));
   shadow_tint_resolve_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   inst_.manager->submit(shadow_tint_resolve_ps_);
@@ -1665,7 +1672,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
                              tint_entries,
                              capture,
                              light.hwrt_shadow_layer,
-                             options.hardware_raytracing_shadow_color_intensity);
+                             options.hardware_raytracing_shadow_color_intensity,
+                             write_overlap ? overlap.gpu_texture() : nullptr);
     }
   }
   if (batched) {

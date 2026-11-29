@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Emitter sampling across material routes."""
+"""Emitter sampling and ordered shadow classification across material routes."""
 
 import math
 import os
@@ -98,6 +98,31 @@ def test_rectangle(directory):
             assert (min(widths) > 65 if angle == 0 else max(widths) < 8), widths
 
 
+def test_overlap(directory):
+    scene = setup(64, 1)
+    scene.camera.data.ortho_scale = 1
+    add_light(scene, "SUN").data.angle = 0
+    mask = receiver_material("TEMPORAL", 1, classify=True)
+    solid = receiver_material("NATIVE_BSDF", 1)
+    solid.use_transparent_shadow = False
+    verts = [(x, y, z) for z in (0, .8) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    mesh = bpy.data.meshes.new("Two surfaces on the same receiver")
+    mesh.from_pydata(verts, [], [(0, 1, 2, 3), (4, 5, 6, 7)])
+    mesh.materials.append(mask)
+    mesh.materials.append(solid)
+    mesh.polygons[1].material_index = 1
+    scene.collection.objects.link(bpy.data.objects.new("Self blocker", mesh))
+    sheet = plane(scene, "Procedural opacity", -1, 1, 0, alpha_material())
+    for method in ("DITHERED", "BLENDED"):
+        mask.surface_render_method = method
+        for side, height in (("front", .55), ("behind", 1.2)):
+            sheet.location.z = height
+            pixels, _ = render_mask(scene, directory / f"{method}-{side}.exr")
+            # The left half is a hole. The right half casts an external shadow.
+            np.testing.assert_allclose(pixels[32, 16, :3], [0, 0, 1], atol=.015)
+            np.testing.assert_allclose(pixels[32, 48, :3], [0, int(side == "front"), 0], atol=.015)
+
+
 if __name__ == "__main__":
     gpu.init()
     if not bpy.context.scene.eevee.is_hardware_raytracing_supported:
@@ -105,4 +130,5 @@ if __name__ == "__main__":
         sys.exit(0)
     directory = Path(os.environ["BLENDER_TEST_OUTPUT_DIR"])
     test_rectangle(directory)
+    test_overlap(directory)
     print("HWRT_SHADOW_CONSISTENCY_OK")

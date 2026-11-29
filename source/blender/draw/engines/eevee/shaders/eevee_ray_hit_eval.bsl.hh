@@ -5,6 +5,7 @@
 #pragma once
 
 #include "draw_command_shared.hh"
+#include "gpu_shader_hwrt_light_sample.bsl.hh"
 #include "draw_view.bsl.hh"
 #include "eevee_defines.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
@@ -229,6 +230,7 @@ struct ShadowTintResolve {
   [[storage(0, read)]] const HardwareShadowTintHit (&shadow_tint_hits)[];
   [[storage(1, read)]] const HardwareShadowTintRay (&shadow_tint_rays)[];
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2DArray shadow_tint_visibility;
+  [[image(1, read_write, UNORM_8)]] image2DArray shadow_tint_overlap;
 };
 
 [[compute, local_size(8, 8)]]
@@ -241,6 +243,7 @@ void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
   }
   uint first_ray = uint((local.y * srt.shadow_tint_rect.z + local.x) * srt.shadow_tint_samples);
   float4 correction = float4(0.0f);
+  int overlap_delta = 0;
   const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
   for (int i = 0; i < srt.shadow_tint_samples; i++) {
     HardwareShadowTintRay ray = srt.shadow_tint_rays[first_ray + uint(i)];
@@ -250,8 +253,14 @@ void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
     }
     float3 visibility = float3(1.0f);
     float3 self_shadow = float3(0.0f);
+    uint events = 0u;
     while (next != 0u) {
       HardwareShadowTintHit hit = srt.shadow_tint_hits[next - 1u];
+      if ((ray.range.w & 8u) != 0u) {
+        events = hwrt_shadow_append(events, uint(hit.before_visibility.w));
+        events = hwrt_shadow_append(events, hwrt_shadow_event(hit.transmission.xyz,
+                                      (hit.identity.z & SHADOW_TINT_HIT_SELF) != 0u, hit.before_self.w != 0.0f));
+      }
       self_shadow += visibility * hit.before_self.xyz;
       visibility *= hit.before_visibility.xyz;
       if ((hit.identity.z & SHADOW_TINT_HIT_SELF) != 0u) {
@@ -260,10 +269,22 @@ void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
       visibility *= hit.transmission.xyz;
       next = hit.identity.w;
     }
+    if ((ray.range.w & 8u) != 0u) {
+      events = hwrt_shadow_append(events, ray.range.w & 7u);
+      overlap_delta += int(events == 5u) - int(ray.range.z);
+    }
     self_shadow += visibility * ray.tail_self.xyz;
     visibility *= ray.tail_visibility.xyz;
     float3 tint = mix(float3(dot(visibility, luma)), visibility, srt.shadow_tint_saturation);
     correction += (float4(tint, dot(self_shadow, luma)) - ray.fallback) / float(ray.range.y);
+  }
+  if (overlap_delta != 0) {
+    int3 pixel = int3(local + srt.shadow_tint_rect.xy, srt.shadow_tint_layer);
+    uint code = uint(round(imageLoadFast(srt.shadow_tint_overlap, pixel).r * 255.0f));
+    int samples = srt.shadow_tint_samples;
+    int hits = clamp((code == 1u ? samples : int(code & 15u)) + overlap_delta, 0, samples);
+    int encoded = hits == samples ? 1 : hits == 0 ? 0 : ((samples - 1) << 4) | hits;
+    imageStoreFast(srt.shadow_tint_overlap, pixel, float4(float(encoded) / 255.0f));
   }
   if (any(notEqual(correction, float4(0.0f)))) {
     int3 texel = int3(local + srt.shadow_tint_rect.xy, srt.shadow_tint_layer);

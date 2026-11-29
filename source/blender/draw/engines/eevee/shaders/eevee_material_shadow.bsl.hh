@@ -134,7 +134,7 @@ struct MaterialShadowQuery {
     float own = 0.0f, gap = 0.0f, minimum = 0.0f;
     MaterialShadowDepths depths = {};
     bool transmitted = false;
-    bool first_blocker = true, seek_overlap = false, opaque_overlap = false;
+    uint events = 0u;
     while (minimum < distance_max) {
       rayQuery query;
       rayQueryInitialize(query,
@@ -169,18 +169,6 @@ struct MaterialShadowQuery {
       }
       bool refracts = uint(proxy.ior_closure_type.z) == 12u;
       const bool self_hit = caster.identity.x == receiver;
-      const bool opaque = caster.identity.z == 0u && !refracts && !material_alpha &&
-                          (flags & ((1u << 7u) | (1u << 2u))) == 0u &&
-                          ((flags & (1u << 10u)) == 0u || proxy.packed_thickness.y >= 1.0f);
-      if (seek_overlap && !self_hit && opaque) {
-        opaque_overlap = true;
-      }
-      if (depth_order == 0 && seek_overlap && reduce_max(visibility) < 1e-4f) {
-        if (opaque_overlap) {
-          break;
-        }
-        continue;
-      }
       float uncovered = 0.0f, tint = 0.0f;
       float3 through = float3(0.0f);
       if (material_alpha) {
@@ -218,9 +206,8 @@ struct MaterialShadowQuery {
       }
       float3 next_visibility = visibility * through;
       float absorbed = dot(visibility - next_visibility, luma);
-      if (first_blocker && absorbed > 1e-5f) {
-        seek_overlap = overlap && opaque && self_hit;
-        first_blocker = false;
+      if (overlap) {
+        events = hwrt_shadow_append(events, hwrt_shadow_event(through, self_hit, !refracts));
       }
       if (depth_order == 1) {
         const float transmitted_weight = saturate(dot(through, luma));
@@ -237,7 +224,7 @@ struct MaterialShadowQuery {
         own += absorbed;
       }
       visibility = next_visibility;
-      if (depth_order != 1 && reduce_max(visibility) < 1e-4f && (!seek_overlap || opaque_overlap))
+      if (depth_order != 1 && reduce_max(visibility) < 1e-4f && events != 1u)
       {
         break;
       }
@@ -250,7 +237,7 @@ struct MaterialShadowQuery {
     }
     return MaterialShadowTap{visible,
                              own,
-                             saturate(1.0f - visible - own + (opaque_overlap ? 1.0f : 0.0f)),
+                             saturate(1.0f - visible - own + float(events == 5u)),
                              gap * safe_rcp(1.0f - visible),
                              depths};
   }

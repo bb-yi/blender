@@ -456,6 +456,7 @@ class RayTraceModule {
   draw::PassSimple shadow_tint_compact_ps_ = {"Shadow.TintCompact"};
   draw::PassSimple shadow_tint_resolve_ps_ = {"Shadow.TintResolve"};
 
+  Texture shadow_tint_overlap_dummy_ = {"Shadow.TintOverlapDummy"};
   void evaluate_shadow_tint(View &view,
                             gpu::Texture *depth,
                             gpu::Texture *visibility,
@@ -463,7 +464,8 @@ class RayTraceModule {
                             Span<int> entries,
                             const GPUHardwareRaytraceShadowTintCapture &capture,
                             int layer,
-                            float saturation);
+                            float saturation,
+                            gpu::Texture *overlap = nullptr);
 
  public:
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};

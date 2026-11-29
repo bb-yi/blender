@@ -59,3 +59,19 @@ float3 hwrt_shadow_local_target(float3 center, float3 receiver, float radius,
   }
   return center + hwrt_shadow_disk_offset(delta / distance_to_light, disk * radius);
 }
+
+/* Ordered summary of part of one shadow ray. Bits 0..1 describe the first attenuating
+ * hit (1 = opaque self, 2 = other); bit 2 records any opaque external blocker. */
+uint hwrt_shadow_event(float3 transmission, bool self_hit, bool opaque_eligible)
+{
+  if (min(transmission.x, min(transmission.y, transmission.z)) >= 1.0f - 1.0e-5f) {
+    return 0u;
+  }
+  bool opaque = opaque_eligible && max(transmission.x, max(transmission.y, transmission.z)) == 0.0f;
+  return (opaque && self_hit ? 1u : 2u) | (opaque && !self_hit ? 4u : 0u);
+}
+
+uint hwrt_shadow_append(uint first, uint next)
+{
+  return ((first & 3u) != 0u ? (first & 3u) : (next & 3u)) | ((first | next) & 4u);
+}

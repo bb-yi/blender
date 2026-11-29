@@ -58,6 +58,7 @@ uint tint_first;
 uint tint_last;
 int tint_sample_count;
 bool tint_overflow;
+uint tint_segment_events;
 vec3 tint_segment_visibility;
 vec3 tint_segment_self;
 
@@ -85,6 +86,7 @@ void shadow_tint_ray_init(int sample_index, int sample_count)
   tint_overflow = false;
   tint_segment_visibility = vec3(1.0f);
   tint_segment_self = vec3(0.0f);
+  tint_segment_events = 0u;
 }
 
 void shadow_tint_record(uint entry,
@@ -95,7 +97,8 @@ void shadow_tint_record(uint entry,
                         vec3 fallback,
                         float uncovered,
                         float tint_weight,
-                        bool self)
+                        bool self,
+                        bool opaque_eligible)
 {
   uint index = atomicAdd(tint_count, 1u);
   const uint capacity = min(uint(uniforms.tint_params.y), uint(tint_hits.length()));
@@ -109,8 +112,8 @@ void shadow_tint_record(uint entry,
   hit.identity = uvec4(entry, primitive, (tint_ray_index << 2u) | flags, 0u);
   hit.barycentric = vec4(barycentric, uncovered, tint_weight);
   hit.origin = vec4(origin, 0.0f);
-  hit.before_visibility = vec4(tint_segment_visibility, 0.0f);
-  hit.before_self = vec4(tint_segment_self, 0.0f);
+  hit.before_visibility = vec4(tint_segment_visibility, float(tint_segment_events));
+  hit.before_self = vec4(tint_segment_self, opaque_eligible ? 1.0f : 0.0f);
   hit.transmission = vec4(fallback, 0.0f);
   tint_hits[index] = hit;
   if (tint_last != 0u) {
@@ -122,9 +125,10 @@ void shadow_tint_record(uint entry,
   tint_last = index + 1u;
   tint_segment_visibility = vec3(1.0f);
   tint_segment_self = vec3(0.0f);
+  tint_segment_events = 0u;
 }
 
-void shadow_tint_finish(vec4 fallback, vec3 upper_visibility, uint receiver_id)
+void shadow_tint_finish(vec4 fallback, vec3 upper_visibility, uint receiver_id, uint events, bool classify_overlap)
 {
   if (tint_first == 0u || tint_overflow ||
       (receiver_id == SHADOW_UNKNOWN_RECEIVER_ID && all(equal(upper_visibility, vec3(0.0f)))))
@@ -132,7 +136,8 @@ void shadow_tint_finish(vec4 fallback, vec3 upper_visibility, uint receiver_id)
     return;
   }
   ShadowTintRay ray;
-  ray.range = uvec4(tint_first, uint(tint_sample_count), 0u, 0u);
+  ray.range = uvec4(tint_first, uint(tint_sample_count), uint(events == 5u),
+                    tint_segment_events | (classify_overlap ? 8u : 0u));
   ray.tail_visibility = vec4(tint_segment_visibility, 0.0f);
   ray.tail_self = vec4(tint_segment_self, 0.0f);
   ray.fallback = fallback;
@@ -210,46 +215,6 @@ float shadow_alpha_sample(ShadowCasterRecord caster, uint primitive, vec2 baryce
   return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
 }
 
-bool shadow_is_opaque_caster(uint caster_id)
-{
-  const HardwareMaterialProxy proxy = material_proxies[caster_id];
-  const uint flags = uint(proxy.ior_closure_type.w);
-  return shadow_casters[caster_id].identity.z == 0u &&
-         uint(proxy.ior_closure_type.z) != HWRT_CLOSURE_REFRACTION &&
-         (flags & (HWRT_PROXY_FLAG_ALPHA_BLEND_TRANSPARENT | HWRT_PROXY_FLAG_THIN_GLASS)) == 0u;
-}
-
-bool shadow_has_external_blocker(accelerationStructureEXT scene_as,
-                                 vec3 origin,
-                                 vec3 direction,
-                                 float tmin,
-                                 float tmax,
-                                 uint receiver_id,
-                                 bool restricted)
-{
-  if (tmin >= tmax) {
-    return false;
-  }
-  rayQueryEXT query;
-  rayQueryInitializeEXT(query,
-                       scene_as,
-                       gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                       HWRT_SHADOW_CASTER_MASK,
-                       origin,
-                       tmin,
-                       direction,
-                       tmax);
-  while (rayQueryProceedEXT(query)) {
-    const uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false));
-    if (shadow_casters[candidate].identity.x != receiver_id &&
-        (!restricted || shadow_link_includes(candidate)) && shadow_is_opaque_caster(candidate))
-    {
-      rayQueryConfirmIntersectionEXT(query);
-    }
-  }
-  return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
-}
-
 /* RGB is visibility. A is the share of occlusion caused by the receiver's own instance. */
 vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
                                          vec3 origin,
@@ -273,7 +238,8 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
   float self_shadow = 0.0f;
   bool transmitted = false;
 
-  for (int layer = 0; tmin < tmax; layer++) {
+  uint events = 0u;
+  while (tmin < tmax) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, scene_as, flags, HWRT_SHADOW_CASTER_MASK, origin, tmin, direction, tmax);
     while (rayQueryProceedEXT(query)) {
@@ -340,11 +306,9 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
     const vec3 next_visibility = visibility * transmission;
     const bool self = receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
                       caster.identity.x == receiver_id;
-    if (include_overlap && layer == 0 && self && shadow_is_opaque_caster(user_id) &&
-        shadow_has_external_blocker(scene_as, origin, direction, tmin, tmax, receiver_id, restricted))
-    {
-      overlap += 1.0f;
-    }
+    const bool opaque_eligible = uint(proxy.ior_closure_type.z) != HWRT_CLOSURE_REFRACTION;
+    const uint event = include_overlap ? hwrt_shadow_event(transmission, self, opaque_eligible) : 0u;
+    events = hwrt_shadow_append(events, event);
     if (self) {
       self_shadow += dot(visibility - next_visibility, SHADOW_LUMA);
     }
@@ -356,11 +320,12 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
                          uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)),
                          rayQueryGetIntersectionBarycentricsEXT(query, true),
                          rayQueryGetIntersectionFrontFaceEXT(query, true),
-                         origin, transmission, uncovered, material_alpha ? -1.0f - transparency : tint_weight, self);
+                         origin, transmission, uncovered, material_alpha ? -1.0f - transparency : tint_weight, self, opaque_eligible);
       /* Dynamic color could be brighter than its proxy, so use a conservative early-out. */
       upper_visibility *= material_alpha ? 1.0f : uncovered + tint_weight;
     }
     else {
+      tint_segment_events = hwrt_shadow_append(tint_segment_events, event);
       vec3 next_segment = tint_segment_visibility * transmission;
       if (self) {
         tint_segment_self += tint_segment_visibility - next_segment;
@@ -368,16 +333,22 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
       tint_segment_visibility = next_segment;
       upper_visibility *= transmission;
     }
+    /* An unresolved Alpha in front of an opaque self hit can change its classification.
+     * Keep the tail until the replay has the external blocker information as well. */
+    if (include_overlap && (events == 1u || (tint_first != 0u && (events & 4u) == 0u))) {
+      continue;
+    }
     if (max(upper_visibility.r, max(upper_visibility.g, upper_visibility.b)) < 1.0e-3f) {
 #else
-    if (max(visibility.r, max(visibility.g, visibility.b)) < 1.0e-3f) {
+    if (events != 1u && max(visibility.r, max(visibility.g, visibility.b)) < 1.0e-3f) {
 #endif
       break;
     }
   }
+  overlap += float(events == 5u);
   vec4 result = vec4(hardware_shadow_apply_color_transmission(visibility, color_intensity), self_shadow);
 #ifdef NURU_SHADOW_TINT
-  shadow_tint_finish(result, upper_visibility, receiver_id);
+  shadow_tint_finish(result, upper_visibility, receiver_id, events, include_overlap);
 #endif
   return result;
 }
