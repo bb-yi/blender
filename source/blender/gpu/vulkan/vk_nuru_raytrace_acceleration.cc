@@ -164,6 +164,7 @@ struct GPUHardwareRaytraceScene {
   nuru_vk::RTBuffer triangle_normal_range_buffer;
   nuru_vk::RTBuffer shadow_object_transform_buffer;
   float shadow_terminator_max_cutoff = 0.0f;
+  bool has_transmissive_shadow_geometry = false;
   std::vector<VkAccelerationStructureKHR> bottom_level_acceleration_structures;
   std::vector<nuru_vk::RTBuffer> bottom_level_buffers;
   std::vector<nuru_vk::SceneLocalGeometry> local_geometry;
@@ -1830,6 +1831,26 @@ static bool build_diffuse_albedo_buffer(const std::vector<SceneGeometryBuild> &g
   return rt_buffer_flush(r_buffer);
 }
 
+static void update_shadow_geometry_metadata(GPUHardwareRaytraceScene &scene,
+                                            const std::vector<SceneGeometryBuild> &geometry)
+{
+  /* Closure and flag values match the Vulkan shadow kernels. Constant alpha is opaque at 1. */
+  constexpr uint32_t refraction_closure = 12u;
+  constexpr uint32_t transmissive_flags = (1u << 2u) | (1u << 7u) |
+                                          GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
+                                          GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
+  scene.shadow_terminator_max_cutoff = 0.0f;
+  scene.has_transmissive_shadow_geometry = false;
+  for (const SceneGeometryBuild &entry : geometry) {
+    scene.shadow_terminator_max_cutoff = std::max(scene.shadow_terminator_max_cutoff,
+                                                 entry.shadow_terminator_geometry_offset);
+    scene.has_transmissive_shadow_geometry |=
+        entry.closure_type == refraction_closure || (entry.proxy_flags & transmissive_flags) != 0 ||
+        ((entry.proxy_flags & GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA) != 0 &&
+         entry.alpha < 1.0f);
+  }
+}
+
 static bool build_material_proxy_buffer(const std::vector<SceneGeometryBuild> &geometry,
                                         RTBuffer &r_buffer)
 {
@@ -2177,6 +2198,7 @@ enum class NuruKernel : int {
   TRACE = 0,
   RECEIVER_GI,
   DIRECTIONAL_SHADOW,
+  DIRECTIONAL_SHADOW_SOFT_TERMINATOR,
   DIRECTIONAL_HIT_SHADOW,
   ENVIRONMENT_VISIBILITY,
   HIT_ENVIRONMENT_VISIBILITY,
@@ -2226,6 +2248,8 @@ static const char *kernel_name(const NuruKernel kernel)
       return "eevee_hardware_receiver_gi";
     case NuruKernel::DIRECTIONAL_SHADOW:
       return "eevee_hardware_trace_directional_shadow";
+    case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
+      return "eevee_hardware_trace_directional_soft_terminator";
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
       return "eevee_hardware_trace_directional_shadow_tint";
     case NuruKernel::DIRECTIONAL_HIT_SHADOW:
@@ -2257,6 +2281,7 @@ static const char *kernel_glsl(const NuruKernel kernel)
     case NuruKernel::RECEIVER_GI:
       return nuru_kernels::receiver_gi_glsl();
     case NuruKernel::DIRECTIONAL_SHADOW:
+    case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
       return nuru_kernels::directional_shadow_glsl();
     case NuruKernel::DIRECTIONAL_HIT_SHADOW:
@@ -2311,6 +2336,7 @@ static std::vector<BindingSpec> kernel_binding_specs(const NuruKernel kernel)
       add_range(40 + 5, 33, BK::STORAGE_IMAGE); /* textures 5..37. */
       break;
     case NuruKernel::DIRECTIONAL_SHADOW:
+    case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
       specs.push_back({0, BK::UBO});
       specs.push_back({1, BK::ACCELERATION_STRUCTURE});
@@ -2522,6 +2548,9 @@ static bool compile_kernel_spirv(const NuruKernel kernel, std::vector<uint32_t> 
   shaderc::CompileOptions options;
   if (kernel_captures_shadow_tint(kernel)) {
     options.AddMacroDefinition("NURU_SHADOW_TINT", "1");
+  }
+  if (kernel == NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR) {
+    options.AddMacroDefinition("NURU_SOFT_TERMINATOR", "1");
   }
   options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
   options.SetOptimizationLevel(shaderc_optimization_level_performance);
@@ -3758,10 +3787,7 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
     return nullptr;
   }
 
-  for (const SceneGeometryBuild &entry : built_geometry) {
-    scene->shadow_terminator_max_cutoff = std::max(
-        scene->shadow_terminator_max_cutoff, entry.shadow_terminator_geometry_offset);
-  }
+  update_shadow_geometry_metadata(*scene, built_geometry);
   if (!build_emissive_radiance_buffer(built_geometry, scene->emissive_radiance_buffer) ||
       !build_shadow_object_transform_buffer(built_geometry, scene->shadow_object_transform_buffer) ||
       !build_emissive_light_buffer(
@@ -4206,11 +4232,7 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     rt_buffer_free(scene->material_proxy_buffer);
     scene->diffuse_albedo_buffer = new_diffuse;
     scene->material_proxy_buffer = new_proxy;
-    scene->shadow_terminator_max_cutoff = 0.0f;
-    for (const SceneGeometryBuild &entry : updated_geometry) {
-      scene->shadow_terminator_max_cutoff = std::max(
-          scene->shadow_terminator_max_cutoff, entry.shadow_terminator_geometry_offset);
-    }
+    update_shadow_geometry_metadata(*scene, updated_geometry);
   }
   if (update_shadow_casters) {
     rt_buffer_free(scene->shadow_caster_buffer);
@@ -4716,8 +4738,18 @@ bool raytrace_scene_trace_directional_shadow(
   }
   args.group_count = int3((std::max(extent.x, 1) + 7) / 8,
                           (std::max(extent.y, 1) + 7) / 8, 1);
-  const NuruKernel kernel = capture_tint ? NuruKernel::DIRECTIONAL_SHADOW_TINT :
-                                          NuruKernel::DIRECTIONAL_SHADOW;
+  NuruKernel kernel = capture_tint ? NuruKernel::DIRECTIONAL_SHADOW_TINT :
+                                    NuruKernel::DIRECTIONAL_SHADOW;
+  /* Opt-in approximation for the opaque primary sun pass. Full-disk sampling is needed by
+   * independent cast classification, transparent shadow transport and secondary receivers. */
+  if (env_flag_enabled("BLENDER_EEVEE_HWRT_SOFT_TERMINATOR") &&
+      !capture_tint && !params.use_caustics && !params.world_position_receiver &&
+      params.shadow_overlap_tx == nullptr && params.shadow_angle > 0.04f &&
+      !scene->has_shadow_alpha && !scene->has_transmissive_shadow_geometry &&
+      kernel_pipeline_get(NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR).pipeline != VK_NULL_HANDLE)
+  {
+    kernel = NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR;
+  }
   return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
 }
 

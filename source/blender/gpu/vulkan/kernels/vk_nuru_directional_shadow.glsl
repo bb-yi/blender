@@ -210,6 +210,47 @@ vec3 sample_directional_shadow_direction(uvec2 pixel, int sample_index)
                                    sample_index, max(int(uniforms.shadow_params.y), 1));
 }
 
+#ifdef NURU_SOFT_TERMINATOR
+/* The directional sampler is uniform on a disk projected onto the unit sphere.
+ * Its CDF along either diameter equals the normalized area of a circular segment. */
+float sun_disk_cdf(float x)
+{
+  return 0.5 + (asin(x) + x * sqrt(max(1.0 - x * x, 0.0))) * (1.0 / 3.14159265359);
+}
+
+float sun_disk_cut(float cosine, float disk_radius)
+{
+  return clamp(-cosine / max(1e-7, disk_radius * sqrt(max(1.0 - cosine * cosine, 0.0))),
+               -1.0,
+               1.0);
+}
+
+vec3 sample_sun_above_receiver(vec3 center, vec3 N, float disk_radius, float cut, vec3 sampled)
+{
+  const vec3 axis_x = normalize(N - center * dot(center, N));
+  const vec3 axis_y = cross(center, axis_x);
+  /* Recover the two uniform quantiles of the original disk sample, then use them
+   * on the clipped disk. This retains the original sampler and ray budget. */
+  const vec3 disk = (sampled / dot(sampled, center) - center) / disk_radius;
+  const float original_x = clamp(dot(disk, axis_x), -1.0, 1.0);
+  const float original_chord = sqrt(max(1e-8, 1.0 - original_x * original_x));
+  const float chord_fraction = clamp(dot(disk, axis_y) / original_chord, -1.0, 1.0);
+  float lo = cut, hi = 1.0;
+  const float cdf = mix(sun_disk_cdf(cut), 1.0, sun_disk_cdf(original_x));
+  for (int i = 0; i < 7; i++) {
+    const float mid = (lo + hi) * 0.5;
+    if (sun_disk_cdf(mid) < cdf) {
+      lo = mid;
+    }
+    else {
+      hi = mid;
+    }
+  }
+  const float x = (lo + hi) * 0.5;
+  const float y = chord_fraction * sqrt(max(1.0 - x * x, 0.0));
+  return normalize(center + disk_radius * (axis_x * x + axis_y * y));
+}
+#endif
 
 /* Nuru: classic opaque HWRT shadow. Thin Glass is pass-through; any other triangle blocks. */
 /* Per-thread ray budget guarding against an NVIDIA shader-compiler miscompile (595.71,
@@ -590,8 +631,28 @@ void main()
     }
   }
   float overlap = 0.0f;
+#ifdef NURU_SOFT_TERMINATOR
+  const vec3 sun_center = directional_shadow_light_direction();
+  const float sun_radius = tan(uniforms.shadow_params.x);
+  const bool smooth_receiver = receiver.cutoff > 0.0 && dot(receiver.Ns, receiver.Ng) > 0.8;
+  const float hemisphere_cut = smooth_receiver ?
+                                   sun_disk_cut(dot(sun_center, receiver.Ng), sun_radius) : -1.0;
+  /* There is no valid conditional distribution when the entire disk is below the facet.
+   * Keep the geometric result in that case. All remapped directions remain in the emitter. */
+  const bool conditional_sun = smooth_receiver && hemisphere_cut < 0.9999;
+  const float smooth_coverage = conditional_sun ?
+      1.0 - sun_disk_cdf(sun_disk_cut(dot(sun_center, receiver.Ns), sun_radius)) : 1.0;
+#endif
   for (int sample_index = 0; sample_index < sample_count; sample_index++) {
+#ifdef NURU_SOFT_TERMINATOR
+    vec3 sample_dir = sample_directional_shadow_direction(sample_pixel, sample_index);
+    if (conditional_sun && hemisphere_cut > -1.0 && smooth_coverage > 0.0) {
+      sample_dir = sample_sun_above_receiver(
+          sun_center, receiver.Ng, sun_radius, hemisphere_cut, sample_dir);
+    }
+#else
     const vec3 sample_dir = sample_directional_shadow_direction(sample_pixel, sample_index);
+#endif
     const vec3 offset = terminator_shadow_offset(receiver, unshifted_origin, sample_dir, normal_bias);
     const vec3 origin = unshifted_origin + offset;
 #ifdef NURU_SHADOW_TINT
@@ -608,6 +669,11 @@ void main()
     }
   }
   visibility /= float(sample_count);
+#ifdef NURU_SOFT_TERMINATOR
+  /* Apply the smooth-normal coverage to the conditional blocker visibility. The
+   * complementary part of the disk contributes only to self shadow. */
+  visibility = mix(vec4(0.0, 0.0, 0.0, 1.0), visibility, smooth_coverage);
+#endif
   imageStore(shadow_visibility_img,
              ivec3(ivec2(tid), int(uint(uniforms.resolution_layer.z))),
              visibility);
