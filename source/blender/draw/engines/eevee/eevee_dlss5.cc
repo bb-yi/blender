@@ -518,6 +518,13 @@ void Dlss5Module::render_final()
   guide->sampling.step();
   guide->uniform_data.push_update();
   guide->raytracing.prepare_hardware_material_scene();
+  if (!guide->raytracing.hardware_shadow_error().empty()) {
+    DRW_submission_end();
+    force_history_reset_ = true;
+    publish_status(false, "Bypassed: NR guide hardware scene unavailable");
+    CLOG_WARN(&Instance::log, "DLSSNR guides unavailable: %s", guide->info_get());
+    return;
+  }
   guide->render_textures.render();
   guide->main_view.render_dlss_guides(inst_.film);
   DRW_submission_end();

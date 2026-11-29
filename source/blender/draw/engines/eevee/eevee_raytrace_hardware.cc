@@ -166,7 +166,14 @@ void RayTraceModule::prepare_hardware_material_scene()
     if (!hardware_forward_empty_scene_) {
       hardware_forward_empty_scene_ = GPU_hardware_raytrace_empty_scene();
     }
-    GPU_hardware_raytrace_forward_bindings(hardware_forward_empty_scene_, hardware_forward_bindings_);
+    if (!GPU_hardware_raytrace_forward_bindings(hardware_forward_empty_scene_,
+                                                hardware_forward_bindings_))
+    {
+      const char *error = GPU_backend_get_error();
+      hardware_shadow_error_ = error ? error :
+                                       "Hardware ray tracing: unable to bind the material scene";
+      return;
+    }
   }
   if (!hardware_raycast_attributes_ready_) {
     hardware_raycast_attributes_ = hardware_forward_bindings_.alpha;

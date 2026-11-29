@@ -878,6 +878,10 @@ void Instance::render_sample()
     uniform_data.push_update();
 
     raytracing.prepare_hardware_material_scene();
+    if (!raytracing.hardware_shadow_error().empty()) {
+      DRW_submission_end();
+      return;
+    }
     planar_probes.invalidate();
     capture_view.render_world();
     lookdev.rotate_world();
@@ -1220,18 +1224,16 @@ void Instance::draw_viewport()
         DRW_viewport_request_redraw();
       }
     }
-    /* Do not swap if the velocity module didn't go through a full sync cycle. */
-    if (!is_loaded(needed_shaders)) {
-      /* The velocity module can reference some gpu::Batch. Calling this function
-       * make sure we release these references and don't de-reference them later as
-       * they might have been freed. */
-      velocity.step_swap();
-    }
+    velocity.geometry_map.clear();
     return;
   }
 
   render_sample();
   velocity.step_swap();
+  if (!raytracing.hardware_shadow_error().empty()) {
+    GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
+    return;
+  }
 
   if (is_viewport_compositor_used) {
     this->film.write_viewport_compositor_passes();
@@ -1295,7 +1297,7 @@ void Instance::draw_viewport_image_render()
   } while (!sampling.finished_viewport() && raytracing.hardware_shadow_error().empty());
   velocity.step_swap();
 
-  if (is_viewport_compositor_used) {
+  if (is_viewport_compositor_used && raytracing.hardware_shadow_error().empty()) {
     this->film.write_viewport_compositor_passes();
     this->render_textures.write_viewport_compositor_passes();
   }

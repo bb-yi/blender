@@ -116,6 +116,7 @@ TimelineValue VKDevice::render_graph_submit(render_graph::VKRenderGraph *render_
   {
     std::scoped_lock lock(orphaned_data.mutex_get());
     timeline = submit_task->timeline = submit_to_device ? ++timeline_value_ : timeline_value_ + 1;
+    has_pending_render_graphs_ = !submit_to_device;
     orphaned_data.timeline_ = timeline;
     orphaned_data.move_data(context_discard_pool, timeline);
     BLI_thread_queue_push(
@@ -146,6 +147,14 @@ bool VKDevice::wait_for_submission_timeline(TimelineValue timeline)
 TimelineValue VKDevice::external_timeline_chain_acquire(TimelineValue *r_wait_value)
 {
   std::scoped_lock lock(orphaned_data.mutex_get());
+  if (has_pending_render_graphs_) {
+    auto *submit_task = MEM_new<VKRenderGraphSubmitTask>(__func__);
+    submit_task->submit_to_device = true;
+    submit_task->timeline = ++timeline_value_;
+    BLI_thread_queue_push(
+        submitted_render_graphs_, submit_task, BLI_THREAD_QUEUE_WORK_PRIORITY_NORMAL);
+    has_pending_render_graphs_ = false;
+  }
   *r_wait_value = timeline_value_;
   const TimelineValue signal_value = ++timeline_value_;
   orphaned_data.timeline_ = signal_value;
@@ -300,22 +309,23 @@ void VKDevice::submission_runner(VKDevice *device)
       continue;
     }
     BLI_SCOPED_DEFER([&]() {
-      render_graph::VKRenderGraph &render_graph = *submit_task->render_graph;
       /* Release references before publishing completion, including failed submissions. Stamp
        * discarded resources with the last task that could have recorded their use. */
-      render_graph.deref_resources();
-      Vector<render_graph::VKResourceStateTracker::DiscardableResource> discardable =
-          device->resources.pop_discardable_resources();
-      device->orphaned_data.discard_resources(discardable, submit_task->timeline);
-      render_graph.reset();
+      if (render_graph::VKRenderGraph *render_graph = submit_task->render_graph) {
+        render_graph->deref_resources();
+        Vector<render_graph::VKResourceStateTracker::DiscardableResource> discardable =
+            device->resources.pop_discardable_resources();
+        device->orphaned_data.discard_resources(discardable, submit_task->timeline);
+        render_graph->reset();
+        BLI_thread_queue_push(device->unused_render_graphs_,
+                              render_graph,
+                              BLI_THREAD_QUEUE_WORK_PRIORITY_NORMAL);
+      }
       if (submit_task->wait_for_submission != nullptr) {
         std::unique_lock<Mutex> lock(submit_task->wait_for_submission->is_submitted_mutex);
         submit_task->wait_for_submission->is_done = true;
         submit_task->wait_for_submission->is_submitted_condition.notify_one();
       }
-      BLI_thread_queue_push(device->unused_render_graphs_,
-                            submit_task->render_graph,
-                            BLI_THREAD_QUEUE_WORK_PRIORITY_NORMAL);
       MEM_delete<VKRenderGraphSubmitTask>(submit_task);
     });
     uint64_t current_timeline = 0;
@@ -369,14 +379,15 @@ void VKDevice::submission_runner(VKDevice *device)
 
     BLI_assert(vk_command_buffer != VK_NULL_HANDLE);
 
-    render_graph::VKRenderGraph &render_graph = *submit_task->render_graph;
-    Span<render_graph::NodeHandle> node_handles = scheduler.select_nodes(render_graph);
-    {
-      std::scoped_lock lock_resources(device->resources.mutex);
-      command_builder.build_nodes(render_graph, *command_buffer, node_handles);
+    if (render_graph::VKRenderGraph *render_graph = submit_task->render_graph) {
+      const Span<render_graph::NodeHandle> node_handles = scheduler.select_nodes(*render_graph);
+      {
+        std::scoped_lock lock_resources(device->resources.mutex);
+        command_builder.build_nodes(*render_graph, *command_buffer, node_handles);
+      }
+      command_builder.record_commands(*render_graph, *command_buffer, node_handles);
+      num_nodes += node_handles.size();
     }
-    command_builder.record_commands(render_graph, *command_buffer, node_handles);
-    num_nodes += node_handles.size();
 
     if (submit_task->submit_to_device) {
       /* Finalize current command buffer. */
@@ -417,7 +428,6 @@ void VKDevice::submission_runner(VKDevice *device)
                                      signal_semaphores};
 
       CLOG_TRACE(&LOG, "Submitting %u render graph nodes to device.", uint32_t(num_nodes));
-      num_nodes = 0;
 
       if (!device->wait_for_submission_timeline(submit_task->timeline - 1)) {
         continue;
@@ -441,11 +451,12 @@ void VKDevice::submission_runner(VKDevice *device)
                      "Failed submission: external wait=%llu signal=%llu, nodes=%llu",
                      static_cast<unsigned long long>(submit_task->wait_semaphore_value),
                      static_cast<unsigned long long>(submit_task->signal_semaphore_value),
-                     static_cast<unsigned long long>(node_handles.size()));
+                     static_cast<unsigned long long>(num_nodes));
           continue;
         }
       }
       device->external_timeline_chain_submitted(submit_task->timeline);
+      num_nodes = 0;
       command_buffers_in_use.append_timeline(submit_task->timeline, vk_command_buffer);
       vk_command_buffer = VK_NULL_HANDLE;
       command_buffer.reset();
@@ -476,6 +487,7 @@ void VKDevice::init_submission_thread()
 {
   CLOG_TRACE(&LOG, "Create submission thread");
   submission_thread_should_exit_ = false;
+  has_pending_render_graphs_ = false;
   submitted_render_graphs_ = BLI_thread_queue_init();
   unused_render_graphs_ = BLI_thread_queue_init();
 

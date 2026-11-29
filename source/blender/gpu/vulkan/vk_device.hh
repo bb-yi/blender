@@ -214,11 +214,12 @@ class VKDevice : public NonCopyable {
   ThreadQueue *unused_render_graphs_ = nullptr;
   VkSemaphore vk_timeline_semaphore_ = VK_NULL_HANDLE;
   /**
-   * Last used timeline value.
+   * Last reserved timeline value. Record-only graphs use the next value until flushed.
    *
-   * Must be externally synced by orphaned_data.mutex_get()
+   * Both fields are protected by orphaned_data.mutex_get().
    */
   TimelineValue timeline_value_ = 0;
+  bool has_pending_render_graphs_ = false;
   std::atomic<TimelineValue> queue_submitted_timeline_ = 0;
   std::mutex queue_submitted_mutex_;
   std::condition_variable queue_submitted_condition_;

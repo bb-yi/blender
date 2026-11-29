@@ -277,7 +277,8 @@ static bool rt_buffer_create(RTBuffer &r_buffer,
     VkBufferDeviceAddressInfo address_info = {};
     address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     address_info.buffer = r_buffer.buffer;
-    r_buffer.device_address = device.functions.vkGetBufferDeviceAddress(device.vk_handle(), &address_info);
+    r_buffer.device_address = device.functions.vkGetBufferDeviceAddressKHR(
+        device.vk_handle(), &address_info);
   }
   return true;
 }
@@ -707,7 +708,8 @@ static bool rt_scratch_buffer_create(RTBuffer &r_buffer, const size_t size)
   VkBufferDeviceAddressInfo address_info = {};
   address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
   address_info.buffer = r_buffer.buffer;
-  r_buffer.device_address = device.functions.vkGetBufferDeviceAddress(device.vk_handle(), &address_info);
+  r_buffer.device_address = device.functions.vkGetBufferDeviceAddressKHR(
+      device.vk_handle(), &address_info);
   return true;
 }
 
