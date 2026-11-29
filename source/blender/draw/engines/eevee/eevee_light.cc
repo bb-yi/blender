@@ -1094,9 +1094,7 @@ const char *LightModule::hardware_shadow_unsupported_reason() const
     }
     caster_lights++;
   }
-  const int layers = inst_.raytracing.use_hardware_tracing_method() ?
-                         sun_lights_len_ + local_lights_len_ : caster_lights;
-  return layers > GPU_max_texture_layers() ? "too many shadow visibility layers" : nullptr;
+  return caster_lights > GPU_max_texture_layers() ? "too many shadow visibility layers" : nullptr;
 }
 
 void LightModule::end_sync()
@@ -1122,8 +1120,6 @@ void LightModule::end_sync()
   int sun_lights_idx = world_suns_len;
   int local_lights_idx = sun_lights_len_;
   const bool hardware_shadows = inst_.raytracing.use_hardware_shadows();
-  const bool screen_shadows = hardware_shadows &&
-                              !inst_.raytracing.use_hardware_tracing_method();
 
   /* Fill GPU data with scene data. */
   auto it_end = light_map_.items().end();
@@ -1183,7 +1179,7 @@ void LightModule::end_sync()
   }
   lights_len_ = sun_lights_len_ + local_lights_len_;
   hardware_shadow_layers_ = lights_len_;
-  if (screen_shadows) {
+  if (hardware_shadows) {
     /* The visibility texture needs one full-resolution layer per participating light. */
     hardware_shadow_layers_ = 0;
     const int max_layers = GPU_max_texture_layers();

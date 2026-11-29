@@ -1390,6 +1390,36 @@ void RayTraceModule::evaluate_shadow_tint(
   inst_.manager->submit(shadow_tint_resolve_ps_);
 }
 
+/* Project a conservative enclosure of the same influence sphere used by light culling.
+ * A box crossing the eye plane needs full XY coverage; the kernel still tests receiver depth. */
+static int4 local_shadow_receiver_rect(const View &view, int2 extent, float3 center, float radius)
+{
+  const int4 full(int2(0), extent);
+  for (const float4 &plane : view.frustum_planes_get()) {
+    if (math::dot(plane.xyz(), center) + plane.w < -radius) {
+      return int4(0);
+    }
+  }
+  const float4x4 matrix = view.persmat();
+  float2 lo(1.0f), hi(-1.0f);
+  for (const int corner : IndexRange(8)) {
+    const float3 sign((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
+    const float4 clip = matrix * float4(center + sign * radius, 1.0f);
+    if (!(clip.w > 1e-6f)) {
+      return full;
+    }
+    const float2 ndc = clip.xy() / clip.w;
+    lo = math::min(lo, ndc);
+    hi = math::max(hi, ndc);
+  }
+  const float2 scale = float2(extent) * 0.5f;
+  const int2 begin = math::clamp(int2(math::floor((math::clamp(lo, float2(-1), float2(1)) + 1.0f) * scale)) - 1,
+                                 int2(0), extent);
+  const int2 end = math::clamp(int2(math::ceil((math::clamp(hi, float2(-1), float2(1)) + 1.0f) * scale)) + 1,
+                               int2(0), extent);
+  return int4(begin, math::max(end - begin, int2(0)));
+}
+
 void RayTraceModule::render_hardware_shadows(View &view,
                                              gpu::Texture *depth_tx,
                                              int2 extent,
@@ -1506,6 +1536,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
     }
   }
 
+  int4 receiver_rect(int2(0), extent);
+  float influence_radius = 0.0f;
   auto trace_light = [&](int index, const GPUHardwareRaytraceShadowTintCapture &tint) {
     const LightData &light = inst_.lights.sync_light(index);
     if (is_sun_light(light.type)) {
@@ -1544,6 +1576,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
     }
     else {
       GPUHardwareRaytraceLocalShadowParams p;
+      p.receiver_rect = receiver_rect;
+      p.influence_radius = influence_radius;
       p.use_receiver_surface_depth = !hit && inst_.pipelines.has_hardware_receiver_depth;
       p.shadow_overlap_tx = write_overlap ? overlap.gpu_texture() : nullptr;
       p.receiver_id_tx = hit ? hit->identity.gpu_texture() : inst_.render_buffers.hwrt_receiver_id_tx.gpu_texture();
@@ -1592,6 +1626,22 @@ void RayTraceModule::render_hardware_shadows(View &view,
     if (light.hwrt_shadow_layer < 0) {
       continue;
     }
+    receiver_rect = int4(int2(0), extent);
+    influence_radius = 0.0f;
+    /* Material queries can request arbitrary light visibility. Secondary and packed
+     * receivers have their own world positions, independent of this camera's frustum. */
+    if (!hit && !is_sun_light(light.type) && material_shadow_shaders_.is_empty() &&
+        !inst_.pipelines.has_hardware_receiver_depth && !inst_.pipelines.has_raycast)
+    {
+      const float radius = light.local.local.influence_radius_max;
+      if (radius > 0.0f && std::isfinite(radius)) {
+        influence_radius = radius * (1.0f + 1e-5f) + 1e-6f;
+        receiver_rect = local_shadow_receiver_rect(view, extent, light.position(), influence_radius);
+        if (receiver_rect.z == 0 || receiver_rect.w == 0) {
+          continue;
+        }
+      }
+    }
     traced++;
     if (hits_per_ray == 0) {
       success &= trace_light(i, {});
@@ -1607,17 +1657,18 @@ void RayTraceModule::render_hardware_shadows(View &view,
         samples * (sizeof(HardwareShadowTintRay) + hits_per_ray * record_bytes);
     const size_t budget = std::min<size_t>(128u * 1024u * 1024u, GPU_max_storage_buffer_size());
     const int tile_pixels = int(std::max<size_t>(budget / bytes_per_pixel, 1));
-    const int tile_width = std::min(extent.x, tile_pixels);
-    const int tile_height = std::min(extent.y, std::max(tile_pixels / tile_width, 1));
+    const int tile_width = std::min(receiver_rect.z, tile_pixels);
+    const int tile_height = std::min(receiver_rect.w, std::max(tile_pixels / tile_width, 1));
     const int ray_capacity = tile_width * tile_height * samples;
     int hit_capacity = ray_capacity * hits_per_ray;
     shadow_tint_hits_.resize(hit_capacity);
     shadow_tint_rays_.resize(ray_capacity);
     shadow_tint_order_.resize(tint_entries.size() > 1 ? hit_capacity : 4);
     Vector<int4> tiles;
-    for (int y = 0; y < extent.y; y += tile_height) {
-      for (int x = 0; x < extent.x; x += tile_width) {
-        tiles.append(int4(x, y, std::min(tile_width, extent.x - x), std::min(tile_height, extent.y - y)));
+    for (int y = 0; y < receiver_rect.w; y += tile_height) {
+      for (int x = 0; x < receiver_rect.z; x += tile_width) {
+        tiles.append(int4(receiver_rect.x + x, receiver_rect.y + y,
+                          std::min(tile_width, receiver_rect.z - x), std::min(tile_height, receiver_rect.w - y)));
       }
     }
     while (!tiles.is_empty() && success) {

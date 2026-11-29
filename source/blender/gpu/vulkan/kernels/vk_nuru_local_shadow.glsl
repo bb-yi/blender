@@ -35,8 +35,8 @@ layout(scalar, binding = 0) uniform NuruUniforms {
   vec4 sampling_rand;
   vec4 caustic_params;
   uvec4 shadow_options;
-#ifdef NURU_SHADOW_TINT
   ivec4 tint_rect;
+#ifdef NURU_SHADOW_TINT
   ivec4 tint_params;
 #endif
 } uniforms;
@@ -492,8 +492,8 @@ void main()
     return;
   }
 #else
-  const uvec2 tid = gl_GlobalInvocationID.xy;
-  if (tid.x >= uint(uniforms.resolution_layer_type.x) || tid.y >= uint(uniforms.resolution_layer_type.y)) {
+  const uvec2 tid = gl_GlobalInvocationID.xy + uvec2(uniforms.tint_rect.xy);
+  if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(uniforms.tint_rect.zw)))) {
     return;
   }
 #endif
@@ -507,6 +507,13 @@ void main()
     return;
   }
   const vec3 P = hit_receiver ? texelFetch(depth_tx, ivec2(tid), 0).xyz : point_screen_to_world(ivec2(tid), depth);
+  /* Screen coverage and depth both participate in the receiver-light intersection.
+   * The visibility image was initialized to unoccluded. */
+  vec3 from_light = P - uniforms.light_position_radius.xyz;
+  float influence = uniforms.normal_bias_pad.x;
+  if (influence > 0.0f && dot(from_light, from_light) > influence * influence) {
+    return;
+  }
   vec3 center = uniforms.light_position_radius.xyz + uniforms.shadow_offset_scale.xyz;
   vec3 L = center - P;
   const float light_distance = length(L);
@@ -573,6 +580,14 @@ void main()
   const bool include_overlap = (uniforms.shadow_options.z & 2u) != 0u &&
                                receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
                                (hit_receiver || (packed_receiver & SHADOW_CAST_OVERLAP_BIT) != 0u);
+  /* Packed Forward records retain their original raster sample coordinates. */
+  uvec2 sample_pixel = tid;
+  if (hit_receiver) {
+    uvec4 identity = texelFetch(receiver_id_tx, ivec2(tid), 0);
+    if (identity.y == 0xffffffffu) {
+      sample_pixel = identity.zw;
+    }
+  }
   float overlap = 0.0f;
   for (int sample_index = 0; sample_index < sample_count; sample_index++) {
     const vec3 target = sample_local_shadow_target(sample_pixel, sample_index, P);

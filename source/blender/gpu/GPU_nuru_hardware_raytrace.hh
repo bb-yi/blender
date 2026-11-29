@@ -277,6 +277,9 @@ struct GPUHardwareRaytraceDirectionalHitShadowParams {
 };
 
 struct GPUHardwareRaytraceLocalShadowParams {
+  /* Nonempty for a bounded raster receiver dispatch. Packed hit buffers use full coverage. */
+  int4 receiver_rect = int4(0);
+  float influence_radius = 0.0f;
   bool world_position_receiver = false;
   gpu::Texture *receiver_id_tx = nullptr;
   gpu::Texture *shadow_overlap_tx = nullptr;

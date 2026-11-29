@@ -4925,7 +4925,7 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
                                         std::max(params.area_shadow_scale, 0.0f));
   /* Nuru: `normal_bias_pad.z` carries the caustic-shadow toggle (0/1), `.w` the Color
    * Intensity slider (0..1). `caustic_params.x` carries the Photons intensity (0..10). */
-  uniforms.normal_bias_pad = float4(std::max(params.normal_bias, 0.0f),
+  uniforms.normal_bias_pad = float4(params.influence_radius,
                                     float(std::max(params.sample_count, 1)),
                                     params.use_caustics ? 1.0f : 0.0f,
                                     std::clamp(params.color_intensity, 0.0f, 1.0f));
@@ -4967,7 +4967,9 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
       44, params.shadow_overlap_tx ? params.shadow_overlap_tx : params.shadow_visibility_tx, true));
 
   const bool capture_tint = params.tint.hits != nullptr;
-  const int2 extent = capture_tint ? params.tint.extent : params.full_resolution;
+  uniforms.tint_rect = params.receiver_rect.z > 0 ? params.receiver_rect :
+                                                    int4(int2(0), params.full_resolution);
+  const int2 extent = capture_tint ? params.tint.extent : int2(uniforms.tint_rect.z, uniforms.tint_rect.w);
   if (capture_tint) {
     uniforms.tint_rect = int4(params.tint.offset, params.tint.extent);
     uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity, 0, 0);
