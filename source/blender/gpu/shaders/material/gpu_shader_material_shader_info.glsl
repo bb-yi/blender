@@ -305,7 +305,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
       /* A blended fragment owns its position, including when another depth is stored at
        * the same screen pixel. Sample its shadow directly rather than using the prepass. */
       float4 result = eevee::forward_shadow_classified(
-          light_eval, light, lv, is_directional, position, geometry_normal, receiver_id);
+          light_eval, light, lv, is_directional, position, geometry_normal, receiver_id, sd.frag_co.xy);
       if (result.x >= 0.0f) {
 #  if defined(MAT_FORWARD_HWRT_SHADOW_REUSE)
         const float3 origin = eevee::forward_shadow_origin(position, geometry_normal);

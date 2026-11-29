@@ -417,7 +417,7 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
   }
   const int64_t pixels = int64_t(tile.z) * tile.w;
   const int64_t budget_words = std::min<size_t>(128ull << 20, GPU_max_storage_buffer_size()) / sizeof(uint);
-  const int64_t max_records = (budget_words - pixels) / 8;
+  const int64_t max_records = (budget_words - pixels) / 9;
   if (max_records < pixels) {
     return false;
   }
@@ -434,7 +434,7 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
   forward_header_dummy_.ensure_2d_array(gpu::TextureFormat::UINT_32, int2(1), 1);
   uint capacity = uint(std::min(pixels, max_records)), count;
   do {
-    forward_receiver_words_.resize(pixels + int64_t(capacity) * 8);
+    forward_receiver_words_.resize(pixels + int64_t(capacity) * 9);
     forward_receiver_words_.clear_to_zero();
     forward_receiver_header_[0] = 0;
     forward_receiver_header_[1] = uint(tile.z);

@@ -609,6 +609,7 @@ set(GLSL_SRC
   shaders/common/gpu_shader_math_vector.bsl.hh
   shaders/common/gpu_shader_math_vector_compare.bsl.hh
   shaders/common/gpu_shader_math_vector_reduce.bsl.hh
+  shaders/common/gpu_shader_hwrt_light_sample.bsl.hh
   shaders/common/gpu_shader_math_vector_safe.bsl.hh
   shaders/common/gpu_shader_offset_indices_lib.glsl
   shaders/common/gpu_shader_print_lib.glsl
@@ -886,6 +887,9 @@ if(WITH_VULKAN_BACKEND)
 
   # Raw ray-query kernels are compiled with shaderc, not the BSL preprocessor.
   set(HWRT_KERNEL_C "")
+  data_to_c(
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
+    "${CMAKE_CURRENT_BINARY_DIR}/vk_hwrt_light_sample_raw.c" HWRT_KERNEL_C vk_hwrt_light_sample_raw)
   foreach(HWRT_KERNEL
     trace_override directional_shadow directional_hit_shadow
     environment_visibility hit_environment_visibility local_shadow local_hit_shadow

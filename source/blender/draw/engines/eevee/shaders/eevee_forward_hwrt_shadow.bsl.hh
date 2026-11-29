@@ -5,6 +5,8 @@
 #pragma once
 
 #include "eevee_light_lib.bsl.hh"
+#include "eevee_sampling_lib.bsl.hh"
+#include "gpu_shader_hwrt_light_sample.bsl.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 
 namespace eevee {
@@ -151,6 +153,7 @@ struct ForwardHardwareShadow {
 
   uint find_receiver(int2 pixel, float3 position, float3 normal, uint id, bool collect) const
   {
+    const uint packed_pixel = packUvec2x16(uint2(pixel));
     pixel -= int2(forward_receiver_header[4], forward_receiver_header[5]);
     if (any(lessThan(pixel, int2(0))) || uint(pixel.x) >= forward_receiver_header[1] ||
         uint(pixel.y) >= forward_receiver_header[2] / max(1u, forward_receiver_header[1])) {
@@ -161,9 +164,10 @@ struct ForwardHardwareShadow {
     if (collect) {
       uint index = atomicAdd(forward_receiver_header[0], 1u);
       if (index < forward_receiver_header[3]) {
-        uint offset = base + index * 8u;
+        uint offset = base + index * 9u;
         forward_receiver_words[offset] = atomicExchange(forward_receiver_words[head], index + 1u);
         forward_receiver_words[offset + 1u] = id;
+        forward_receiver_words[offset + 8u] = packed_pixel;
         for (uint axis = 0u; axis < 3u; axis++) {
           forward_receiver_words[offset + 2u + axis] = floatBitsToUint(position[axis]);
           forward_receiver_words[offset + 5u + axis] = floatBitsToUint(normal[axis]);
@@ -173,7 +177,7 @@ struct ForwardHardwareShadow {
     }
     uint next = forward_receiver_words[head];
     while (next != 0u) {
-      uint offset = base + (next - 1u) * 8u;
+      uint offset = base + (next - 1u) * 9u;
       bool match = forward_receiver_words[offset + 1u] == id;
       for (uint axis = 0u; axis < 3u; axis++) {
         match = match && forward_receiver_words[offset + 2u + axis] == floatBitsToUint(position[axis]) &&
@@ -279,11 +283,11 @@ struct ForwardHardwareShadow {
                              bool is_directional,
                              float3 P,
                              float3 Ng,
-                             uint receiver_id) const
+                             uint receiver_id, float2 texel) const
   {
 #if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
     if (traced.forward_shadow_options.x == 3.0f) {
-      uint base = forward_receiver_header[2] + forward_receiver_index * 8u;
+      uint base = forward_receiver_header[2] + forward_receiver_index * 9u;
       for (uint axis = 0u; axis < 3u; axis++) {
         if (uintBitsToFloat(forward_receiver_words[base + 2u + axis]) != P[axis] ||
             abs(uintBitsToFloat(forward_receiver_words[base + 5u + axis]) - Ng[axis]) > 1.e-4f)
@@ -298,18 +302,26 @@ struct ForwardHardwareShadow {
 #endif
     const float3 origin = forward_shadow_origin(P, Ng);
     const float radius = max(light.hwrt_shadow_size, 0.0f);
-    const int samples = radius > 1.0e-6f ? traced.forward_shadow_samples : 1;
+    const bool area = !is_directional && is_area_light(light.type);
+    const float2 half_size = area ? light.area.hwrt_shadow_half_size : float2(0.0f);
+    const bool soft = (area ? max(half_size.x, half_size.y) : radius) > 1.0e-6f;
+    const int samples = soft ? traced.forward_shadow_samples : 1;
+    [[resource_table]] const Sampling &sampling = resource_table_get(Sampling);
+    float4 seed = float4(sampling.rng_3D_get(SAMPLING_SHADOW_U), sampling.rng_1D_get(SAMPLING_SHADOW_X));
     float4 visibility = float4(0.0f);
     for (int i = 0; i < samples; i++) {
-      const float angle = float(i) * 2.39996323f;
-      const float r = sqrt((float(i) + 0.5f) / float(samples)) * (samples > 1 ? radius : 0.0f);
-      const float3 offset = r * (cos(angle) * light.x_axis() + sin(angle) * light.y_axis());
+      float2 u = hwrt_shadow_random(uint2(texel), i, light.hwrt_shadow_layer, seed);
       if (is_directional) {
-        visibility += this->visibility_ray(origin, normalize(lv.L + offset), 1.0e5f,
-                                            light.shadow_set_membership, receiver_id);
+        float3 dir = hwrt_shadow_sun_direction(lv.L, radius, u, i, samples);
+        visibility += this->visibility_ray(origin, dir, 1.0e5f, light.shadow_set_membership, receiver_id);
       }
       else {
-        const float3 delta = light.position() + offset - origin;
+        float3 center = light.position() + light.x_axis() * light.local.local.shadow_position.x +
+                        light.y_axis() * light.local.local.shadow_position.y +
+                        light.z_axis() * light.local.local.shadow_position.z;
+        float3 target = hwrt_shadow_local_target(center, P, radius, area, light.type == LIGHT_RECT,
+                                                is_sphere_light(light.type), light.x_axis(), light.y_axis(), half_size, u);
+        const float3 delta = target - origin;
         const float distance = length(delta);
         visibility += this->visibility_ray(origin, delta / max(distance, 1.0e-6f), distance,
                                             light.shadow_set_membership, receiver_id);
@@ -318,9 +330,9 @@ struct ForwardHardwareShadow {
     return visibility / float(samples);
   }
 
-  float3 evaluate(LightData light, LightVector lv, bool is_directional, float3 P, float3 Ng) const
+  float3 evaluate(LightData light, LightVector lv, bool is_directional, float3 P, float3 Ng, float2 texel) const
   {
-    return this->evaluate_classified(light, lv, is_directional, P, Ng, 0xFFFFFFFFu).rgb;
+    return this->evaluate_classified(light, lv, is_directional, P, Ng, 0xFFFFFFFFu, texel).rgb;
   }
 };
 

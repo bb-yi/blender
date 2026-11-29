@@ -2496,7 +2496,9 @@ static bool compile_kernel_spirv(const NuruKernel kernel, std::vector<uint32_t> 
    * implementation before hashing, so edits invalidate every consumer's SPIR-V cache. */
   std::string expanded_source(source);
   for (const auto &[marker, library] :
-       {std::pair{"#include \"vk_nuru_shadow_terminator_lib.glsl\"",
+       {std::pair{"#include \"gpu_shader_hwrt_light_sample.bsl.hh\"",
+                  static_cast<const char *>(datatoc_vk_hwrt_light_sample_raw)},
+        std::pair{"#include \"vk_nuru_shadow_terminator_lib.glsl\"",
                   nuru_kernels::shadow_terminator_lib_glsl()},
         std::pair{"#include \"vk_nuru_shadow_visibility_lib.glsl\"",
                   nuru_kernels::shadow_visibility_lib_glsl()}})

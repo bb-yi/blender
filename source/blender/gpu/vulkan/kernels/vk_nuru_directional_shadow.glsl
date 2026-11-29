@@ -176,40 +176,17 @@ vec3 estimate_world_normal(ivec2 texel, float depth, sampler2D depth_tx)
   return N;
 }
 
-vec2 rand2_shadow(uvec2 tid, int sample_index, int layer, vec4 sampling_rand)
-{
-  /* The float sin(dot(pixel, seed)) hash produces spatially correlated shadow bands.
-   * Use the unsigned PCG4D mixing from gpu_shader_common_hash.glsl. Keep pixel, light,
-   * ray and temporal-sample identities separate until the integer avalanche. */
-  uvec4 v = uvec4(tid, uint(sample_index), uint(layer)) ^ floatBitsToUint(sampling_rand);
-  v = v * 1664525u + 1013904223u;
-  v.x += v.y * v.w;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v.w += v.y * v.z;
-  v ^= v >> 16u;
-  v.x += v.y * v.w;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v.w += v.y * v.z;
-  return vec2(v.xy >> 8u) * (1.0 / 16777216.0);
-}
-
-void make_orthonormal_basis(vec3 n, out vec3 right, out vec3 up)
-{
-  const vec3 helper = (abs(n.z) < 0.999f) ? vec3(0.0f, 0.0f, 1.0f) : vec3(0.0f, 1.0f, 0.0f);
-  right = normalize(cross(helper, n));
-  up = normalize(cross(n, right));
-}
-
-vec2 sample_directional_shadow_disk(uvec2 tid, int sample_index, int sample_count, int layer, vec4 sampling_rand)
-{
-  const int safe_sample_count = max(sample_count, 1);
-  const vec2 rand = rand2_shadow(tid, sample_index, layer, sampling_rand);
-  const float radius = sqrt((float(sample_index) + rand.x) / float(safe_sample_count));
-  const float angle = 6.28318530718f * fract(rand.y + 0.61803398875f * float(sample_index));
-  return vec2(cos(angle), sin(angle)) * radius;
-}
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define uint2 uvec2
+#define uint4 uvec4
+#include "gpu_shader_hwrt_light_sample.bsl.hh"
+#undef float2
+#undef float3
+#undef float4
+#undef uint2
+#undef uint4
 
 vec3 directional_shadow_light_direction()
 {
@@ -225,20 +202,14 @@ vec3 directional_shadow_light_direction()
   return uniforms.light_direction_bias.xyz;
 }
 
-vec3 sample_directional_shadow_direction(uvec2 tid, int sample_index)
+vec3 sample_directional_shadow_direction(uvec2 pixel, int sample_index)
 {
-  const vec3 light_direction = directional_shadow_light_direction();
-  if (!(uniforms.shadow_params.x > 1.0e-6f)) {
-    return light_direction;
-  }
-  vec3 right, up;
-  make_orthonormal_basis(light_direction, right, up);
-  const int sample_count = max(int(uniforms.shadow_params.y), 1);
-  const vec2 disk = sample_directional_shadow_disk(
-      tid, sample_index, sample_count, uniforms.resolution_layer.z, uniforms.sampling_rand) *
-                    tan(uniforms.shadow_params.x);
-  return normalize(light_direction + right * disk.x + up * disk.y);
+  return hwrt_shadow_sun_direction(directional_shadow_light_direction(), uniforms.shadow_params.x,
+                                   hwrt_shadow_random(pixel, sample_index, uniforms.resolution_layer.z,
+                                                      uniforms.sampling_rand),
+                                   sample_index, max(int(uniforms.shadow_params.y), 1));
 }
+
 
 /* Nuru: classic opaque HWRT shadow. Thin Glass is pass-through; any other triangle blocks. */
 /* Per-thread ray budget guarding against an NVIDIA shader-compiler miscompile (595.71,
@@ -610,9 +581,17 @@ void main()
   const bool include_overlap = (uniforms.shadow_options.z & 2u) != 0u &&
                                receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
                                (hit_receiver || (packed_receiver & SHADOW_CAST_OVERLAP_BIT) != 0u);
+  /* Packed Forward records retain their original raster sample coordinates. */
+  uvec2 sample_pixel = tid;
+  if (hit_receiver) {
+    uvec4 identity = texelFetch(receiver_id_tx, ivec2(tid), 0);
+    if (identity.y == 0xffffffffu) {
+      sample_pixel = identity.zw;
+    }
+  }
   float overlap = 0.0f;
   for (int sample_index = 0; sample_index < sample_count; sample_index++) {
-    const vec3 sample_dir = sample_directional_shadow_direction(tid, sample_index);
+    const vec3 sample_dir = sample_directional_shadow_direction(sample_pixel, sample_index);
     const vec3 offset = terminator_shadow_offset(receiver, unshifted_origin, sample_dir, normal_bias);
     const vec3 origin = unshifted_origin + offset;
 #ifdef NURU_SHADOW_TINT

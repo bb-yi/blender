@@ -178,76 +178,30 @@ bool is_sphere_light(uint type)
 {
   return type == LIGHT_OMNI_SPHERE || type == LIGHT_SPOT_SPHERE;
 }
-vec2 rand2_shadow(uvec2 tid, int sample_index, int layer, vec4 sampling_rand)
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define uint2 uvec2
+#define uint4 uvec4
+#include "gpu_shader_hwrt_light_sample.bsl.hh"
+#undef float2
+#undef float3
+#undef float4
+#undef uint2
+#undef uint4
+
+vec3 sample_local_shadow_target(uvec2 pixel, int sample_index, vec3 P)
 {
-  /* The float sin(dot(pixel, seed)) hash produces spatially correlated shadow bands.
-   * Use the unsigned PCG4D mixing from gpu_shader_common_hash.glsl. Keep pixel, light,
-   * ray and temporal-sample identities separate until the integer avalanche. */
-  uvec4 v = uvec4(tid, uint(sample_index), uint(layer)) ^ floatBitsToUint(sampling_rand);
-  v = v * 1664525u + 1013904223u;
-  v.x += v.y * v.w;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v.w += v.y * v.z;
-  v ^= v >> 16u;
-  v.x += v.y * v.w;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v.w += v.y * v.z;
-  return vec2(v.xy >> 8u) * (1.0 / 16777216.0);
+  uint type = uint(uniforms.resolution_layer_type.w);
+  vec2 random_sample = hwrt_shadow_random(pixel, sample_index, uniforms.resolution_layer_type.z,
+                                         uniforms.sampling_rand);
+  return hwrt_shadow_local_target(uniforms.light_position_radius.xyz + uniforms.shadow_offset_scale.xyz,
+                                  P, uniforms.light_position_radius.w, is_area_light(type),
+                                  type == LIGHT_RECT, is_sphere_light(type), uniforms.light_x_axis_size_x.xyz,
+                                  uniforms.light_y_axis_size_y.xyz, vec2(uniforms.light_x_axis_size_x.w,
+                                  uniforms.light_y_axis_size_y.w) * uniforms.shadow_offset_scale.w, random_sample);
 }
-vec2 sample_circle(float rand)
-{
-  const float phi = (rand - 0.5) * 6.28318530718;
-  return vec2(cos(phi), sin(phi));
-}
-vec2 sample_disk(vec2 rand)
-{
-  return sample_circle(rand.y) * sqrt(rand.x);
-}
-float projected_sphere_disk_radius(float sphere_radius, float distance_to_sphere)
-{
-  return sphere_radius * inversesqrt(max(1.0e-8, 1.0 - (sphere_radius * sphere_radius) / max(distance_to_sphere * distance_to_sphere, 1.0e-8)));
-}
-void make_orthonormal_basis(vec3 n, out vec3 right, out vec3 up)
-{
-  const vec3 helper = (abs(n.z) < 0.999) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-  right = normalize(cross(helper, n));
-  up = normalize(cross(n, right));
-}
-vec3 sample_local_shadow_target(uvec2 tid, int sample_index, vec3 P)
-{
-  const vec3 center = uniforms.light_position_radius.xyz + uniforms.shadow_offset_scale.xyz;
-  if (is_area_light(uint(uniforms.resolution_layer_type.w))) {
-    vec2 rand = rand2_shadow(tid, sample_index, uniforms.resolution_layer_type.z, uniforms.sampling_rand);
-    if (uint(uniforms.resolution_layer_type.w) == LIGHT_RECT) {
-      rand = rand * 2.0 - 1.0;
-    }
-    else {
-      rand = sample_disk(rand);
-    }
-    rand *= vec2(uniforms.light_x_axis_size_x.w, uniforms.light_y_axis_size_y.w) * uniforms.shadow_offset_scale.w;
-    return center + uniforms.light_x_axis_size_x.xyz * rand.x + uniforms.light_y_axis_size_y.xyz * rand.y;
-  }
-  vec3 L = center - P;
-  const float distance_to_light = length(L);
-  if (!(distance_to_light > 1.0e-5)) {
-    return center;
-  }
-  L /= distance_to_light;
-  float radius = uniforms.light_position_radius.w;
-  if (is_sphere_light(uint(uniforms.resolution_layer_type.w))) {
-    radius = projected_sphere_disk_radius(radius, distance_to_light);
-  }
-  if (!(radius > 1.0e-6)) {
-    return center;
-  }
-  vec3 right;
-  vec3 up;
-  make_orthonormal_basis(L, right, up);
-  const vec2 disk = sample_disk(rand2_shadow(tid, sample_index, uniforms.resolution_layer_type.z, uniforms.sampling_rand)) * radius;
-  return center + right * disk.x + up * disk.y;
-}
+
 /* Nuru: classic opaque HWRT shadow. Thin Glass is pass-through; any other triangle blocks. */
 /* Per-thread ray budget guarding against an NVIDIA shader-compiler miscompile (595.71,
  * RTX 5090) that spins ray-query loops until the GPU channel dies (Xid 109). Far above any
@@ -621,7 +575,7 @@ void main()
                                (hit_receiver || (packed_receiver & SHADOW_CAST_OVERLAP_BIT) != 0u);
   float overlap = 0.0f;
   for (int sample_index = 0; sample_index < sample_count; sample_index++) {
-    const vec3 target = sample_local_shadow_target(tid, sample_index, P);
+    const vec3 target = sample_local_shadow_target(sample_pixel, sample_index, P);
     vec3 sample_L = target - unshifted_origin;
     const float sample_distance = length(sample_L);
     if (!(sample_distance > 1.0e-5)) {

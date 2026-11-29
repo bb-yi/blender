@@ -505,7 +505,7 @@ float glsl_light_shadow_raw(KernelGlobals &kg, ShadingData &sd, uint light_index
 #  if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW)
   [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
   float4 result = eevee::forward_shadow_classified(light_eval, light, light_vector, is_directional,
-                                                  sd.P, sd.Ng, kg.resource_id_get(sd));
+                                                  sd.P, sd.Ng, kg.resource_id_get(sd), sd.frag_co.xy);
   if (result.x >= 0.0f) {
     return dot(result.rgb, float3(0.2126f, 0.7152f, 0.0722f));
   }
@@ -572,7 +572,7 @@ float glsl_light_cast_shadow_raw(KernelGlobals &kg, ShadingData &sd, uint light_
 #  if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW)
   [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
   float4 result = eevee::forward_shadow_classified(light_eval, light, light_vector, is_directional,
-                                                  sd.P, sd.Ng, kg.resource_id_get(sd));
+                                                  sd.P, sd.Ng, kg.resource_id_get(sd), sd.frag_co.xy);
   if (result.x >= 0.0f) {
     return saturate(dot(result.rgb, float3(0.2126f, 0.7152f, 0.0722f)) + result.a -
                     light_eval.forward_shadow.cast_overlap(light.hwrt_shadow_layer));

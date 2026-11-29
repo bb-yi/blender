@@ -61,13 +61,13 @@ float4 forward_shadow_classified([[resource_table]] const LightEvalData &srt,
                                   bool is_directional,
                                   float3 position,
                                   float3 geometry_normal,
-                                  uint receiver_id)
+                                  uint receiver_id, float2 texel)
 {
   if (srt.constants.use_hardware_forward_shadow) [[static_branch]] {
     const ForwardHardwareShadow &hwrt = srt.forward_shadow;
     if (hwrt.traced.forward_shadow_options.x > 0.0f && light.hwrt_shadow_layer >= 0) {
       return hwrt.evaluate_classified(
-          light, lv, is_directional, position, geometry_normal, receiver_id);
+          light, lv, is_directional, position, geometry_normal, receiver_id, texel);
     }
   }
   return float4(-1.0f);
@@ -432,7 +432,7 @@ template<bool is_transmission> struct EvalCtx {
             float overlap = 0.0f;
             if (srt.constants.use_hardware_forward_shadow) [[static_branch]] {
               const ForwardHardwareShadow &hwrt = srt.forward_shadow;
-              classified = hwrt.evaluate_classified(light, lv, is_directional, P, Ng, receiver_id);
+              classified = hwrt.evaluate_classified(light, lv, is_directional, P, Ng, receiver_id, texel);
               if (type == 1u) {
                 overlap = hwrt.cast_overlap(light.hwrt_shadow_layer);
               }
@@ -564,10 +564,10 @@ template<bool is_transmission> struct EvalCtx {
 #if defined(MAT_FORWARD_HWRT_SHADOW_REUSE) && defined(GPU_FRAGMENT_SHADER)
         shadow = forward_shadow_cache_lookup(light.hwrt_shadow_layer);
         if (shadow.x < 0.0f) {
-          shadow = hwrt.evaluate(light, lv, is_directional, P, Ng);
+          shadow = hwrt.evaluate(light, lv, is_directional, P, Ng, texel);
         }
 #else
-        shadow = hwrt.evaluate(light, lv, is_directional, P, Ng);
+        shadow = hwrt.evaluate(light, lv, is_directional, P, Ng, texel);
 #endif
       }
     }

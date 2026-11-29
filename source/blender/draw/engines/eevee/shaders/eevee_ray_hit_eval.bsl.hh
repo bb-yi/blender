@@ -293,7 +293,7 @@ void forward_receivers([[resource_table]] ForwardReceivers &srt,
     imageStoreFast(srt.receiver_normal, pixel, float4(0.0f));
     return;
   }
-  uint base = srt.receiver_header[2] + index * 8u;
+  uint base = srt.receiver_header[2] + index * 9u;
   float3 position, normal;
   for (uint axis = 0u; axis < 3u; axis++) {
     position[axis] = uintBitsToFloat(srt.receiver_words[base + 2u + axis]);
@@ -301,7 +301,8 @@ void forward_receivers([[resource_table]] ForwardReceivers &srt,
   }
   imageStoreFast(srt.receiver_position, pixel, float4(position, 1.0f));
   imageStoreFast(srt.receiver_normal, pixel, float4(normal, 0.0f));
-  imageStoreFast(srt.receiver_identity, pixel, uint4(srt.receiver_words[base + 1u], 0xffffffffu, 0u, 0u));
+  imageStoreFast(srt.receiver_identity, pixel, uint4(srt.receiver_words[base + 1u], 0xffffffffu,
+                                                    unpackUvec2x16(srt.receiver_words[base + 8u])));
 }
 
 struct MaterialHitIndex {
