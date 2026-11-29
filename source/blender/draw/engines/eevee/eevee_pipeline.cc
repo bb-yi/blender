@@ -2680,7 +2680,8 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   const bool trace_before_material = has_hardware_shadow_surface_ &&
                                      inst_.raytracing.use_hardware_shadows();
   if (trace_before_material) {
-    inst_.raytracing.render_hardware_shadows(render_view, rb.depth_tx, extent, true);
+    inst_.raytracing.render_hardware_shadows(
+        render_view, rb.depth_tx, extent, true, nullptr, /*batch_deferred_tiles=*/true);
     if (*inst_.raytracing.hardware_shadow_ready()) {
       shader_info_hardware_shadow_layers_ = inst_.lights.hardware_shadow_layer_count();
     }
@@ -2705,7 +2706,8 @@ gpu::Texture *DeferredLayer::render(View &main_view,
 
   /* Surface nodes, deferred lighting and NPR nodes share one visibility dispatch. */
   if (!trace_before_material) {
-    inst_.raytracing.render_hardware_shadows(render_view, rb.depth_tx, extent);
+    inst_.raytracing.render_hardware_shadows(
+        render_view, rb.depth_tx, extent, false, nullptr, /*batch_deferred_tiles=*/true);
   }
   inst_.raytracing.render_hardware_direct_light(render_view, rb.depth_tx, extent);
 

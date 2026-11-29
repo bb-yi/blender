@@ -1263,20 +1263,42 @@ void RayTraceModule::evaluate_shadow_tint(
     const GPUHardwareRaytraceShadowTintCapture &capture,
     int layer,
     float saturation,
+    int tile_index,
+    bool reuse_passes,
     gpu::Texture *overlap)
 {
   /* The traversal submitted an external Vulkan command buffer. The shared queue orders it
    * before these render-graph consumers, which read its compactable hit list. */
   GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  hit_eval_count_buf_.resize(entries.size());
-  hit_eval_offset_buf_.resize(entries.size());
-  hit_eval_cursor_buf_.resize(entries.size());
-  hit_eval_indirect_buf_.resize(entries.size());
+  if (!reuse_passes) {
+    hit_eval_count_buf_.resize(entries.size());
+    hit_eval_offset_buf_.resize(entries.size());
+    hit_eval_cursor_buf_.resize(entries.size());
+    hit_eval_indirect_buf_.resize(entries.size());
+  }
 
   const bool direct_order = entries.size() == 1;
-  gpu::StorageBuf **hits = visibility ? &shadow_tint_hits_ : &material_shadow_hits_;
-  gpu::StorageBuf **rays = visibility ? &shadow_tint_rays_ : &material_shadow_ray_;
-  gpu::StorageBuf **count = visibility ? &shadow_tint_count_ : &material_shadow_count_;
+  shadow_tint_replay_hits_ = capture.hits;
+  shadow_tint_replay_rays_ = capture.rays;
+  shadow_tint_replay_count_ = capture.count;
+  gpu::StorageBuf **hits = visibility ? &shadow_tint_replay_hits_ : &material_shadow_hits_;
+  gpu::StorageBuf **rays = visibility ? &shadow_tint_replay_rays_ : &material_shadow_ray_;
+  gpu::StorageBuf **count = visibility ? &shadow_tint_replay_count_ : &material_shadow_count_;
+  const bool indirect = tile_index >= 0;
+  if (indirect) {
+    shadow_tint_dispatch_ps_.init();
+    shadow_tint_dispatch_ps_.shader_set(inst_.shaders.static_shader_get(RAY_SHADOW_TINT_DISPATCH));
+    shadow_tint_dispatch_ps_.push_constant("shadow_tint_capacity", capture.hit_capacity);
+    shadow_tint_dispatch_ps_.push_constant("shadow_tint_tile_index", tile_index);
+    shadow_tint_dispatch_ps_.push_constant("shadow_tint_tile_extent", capture.extent);
+    shadow_tint_dispatch_ps_.bind_ssbo("shadow_tint_count", count);
+    shadow_tint_dispatch_ps_.bind_ssbo("shadow_tint_tile_overflow", &shadow_tint_tile_overflow_);
+    shadow_tint_dispatch_ps_.bind_ssbo("shadow_tint_hit_dispatch", &shadow_tint_hit_dispatch_);
+    shadow_tint_dispatch_ps_.bind_ssbo("shadow_tint_resolve_dispatch", &shadow_tint_resolve_dispatch_);
+    shadow_tint_dispatch_ps_.dispatch(int3(1));
+    shadow_tint_dispatch_ps_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
+    inst_.manager->submit(shadow_tint_dispatch_ps_);
+  }
   auto bind_hits = [&](PassSimple &pass) {
     pass.push_constant("shadow_tint_capacity", capture.hit_capacity);
     pass.bind_ssbo("shadow_tint_count", count);
@@ -1285,82 +1307,98 @@ void RayTraceModule::evaluate_shadow_tint(
     pass.bind_ssbo("shadow_tint_entries", &shadow_tint_entries_);
   };
   const int3 dispatch = int3(divide_ceil_u(capture.hit_capacity, 64), 1, 1);
+  auto dispatch_hits = [&](PassSimple &pass) {
+    if (indirect) {
+      pass.dispatch(shadow_tint_hit_dispatch_);
+    }
+    else {
+      pass.dispatch(dispatch);
+    }
+  };
   if (!direct_order) {
     hit_eval_count_buf_.clear_to_zero();
-    shadow_tint_count_ps_.init();
-    shadow_tint_count_ps_.shader_set(inst_.shaders.static_shader_get(RAY_SHADOW_TINT_COUNT));
-    bind_hits(shadow_tint_count_ps_);
-    shadow_tint_count_ps_.bind_ssbo("hit_eval_count_buf", &hit_eval_count_buf_);
-    shadow_tint_count_ps_.dispatch(dispatch);
-    shadow_tint_count_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+    if (!reuse_passes) {
+      shadow_tint_count_ps_.init();
+      shadow_tint_count_ps_.shader_set(inst_.shaders.static_shader_get(RAY_SHADOW_TINT_COUNT));
+      bind_hits(shadow_tint_count_ps_);
+      shadow_tint_count_ps_.bind_ssbo("hit_eval_count_buf", &hit_eval_count_buf_);
+      dispatch_hits(shadow_tint_count_ps_);
+      shadow_tint_count_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
     inst_.manager->submit(shadow_tint_count_ps_);
   }
 
-  hit_eval_prefix_ps_.init();
-  hit_eval_prefix_ps_.shader_set(inst_.shaders.static_shader_get(RAY_HIT_EVAL_PREFIX));
-  hit_eval_prefix_ps_.push_constant("scene_entry_count", int(entries.size()));
-  if (direct_order) {
-    hit_eval_prefix_ps_.bind_ssbo("hit_eval_count_buf", count);
+  if (!reuse_passes) {
+    hit_eval_prefix_ps_.init();
+    hit_eval_prefix_ps_.shader_set(inst_.shaders.static_shader_get(RAY_HIT_EVAL_PREFIX));
+    hit_eval_prefix_ps_.push_constant("scene_entry_count", int(entries.size()));
+    if (direct_order) {
+      hit_eval_prefix_ps_.bind_ssbo("hit_eval_count_buf", count);
+    }
+    else {
+      hit_eval_prefix_ps_.bind_ssbo("hit_eval_count_buf", &hit_eval_count_buf_);
+    }
+    hit_eval_prefix_ps_.bind_ssbo("hit_eval_offset_buf", &hit_eval_offset_buf_);
+    hit_eval_prefix_ps_.bind_ssbo("hit_eval_cursor_buf", &hit_eval_cursor_buf_);
+    hit_eval_prefix_ps_.bind_ssbo("hit_eval_indirect_draw_buf", &hit_eval_indirect_buf_);
+    hit_eval_prefix_ps_.dispatch(int3(1));
+    hit_eval_prefix_ps_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
   }
-  else {
-    hit_eval_prefix_ps_.bind_ssbo("hit_eval_count_buf", &hit_eval_count_buf_);
-  }
-  hit_eval_prefix_ps_.bind_ssbo("hit_eval_offset_buf", &hit_eval_offset_buf_);
-  hit_eval_prefix_ps_.bind_ssbo("hit_eval_cursor_buf", &hit_eval_cursor_buf_);
-  hit_eval_prefix_ps_.bind_ssbo("hit_eval_indirect_draw_buf", &hit_eval_indirect_buf_);
-  hit_eval_prefix_ps_.dispatch(int3(divide_ceil_u(entries.size(), 64), 1, 1));
-  hit_eval_prefix_ps_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
   inst_.manager->submit(hit_eval_prefix_ps_);
 
   if (!direct_order) {
-    shadow_tint_compact_ps_.init();
-    shadow_tint_compact_ps_.shader_set(inst_.shaders.static_shader_get(RAY_SHADOW_TINT_COMPACT));
-    bind_hits(shadow_tint_compact_ps_);
-    shadow_tint_compact_ps_.bind_ssbo("hit_eval_offset_buf", &hit_eval_offset_buf_);
-    shadow_tint_compact_ps_.bind_ssbo("hit_eval_cursor_buf", &hit_eval_cursor_buf_);
-    shadow_tint_compact_ps_.bind_ssbo("shadow_tint_order", &shadow_tint_order_);
-    shadow_tint_compact_ps_.dispatch(dispatch);
-    shadow_tint_compact_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+    if (!reuse_passes) {
+      shadow_tint_compact_ps_.init();
+      shadow_tint_compact_ps_.shader_set(inst_.shaders.static_shader_get(RAY_SHADOW_TINT_COMPACT));
+      bind_hits(shadow_tint_compact_ps_);
+      shadow_tint_compact_ps_.bind_ssbo("hit_eval_offset_buf", &hit_eval_offset_buf_);
+      shadow_tint_compact_ps_.bind_ssbo("hit_eval_cursor_buf", &hit_eval_cursor_buf_);
+      shadow_tint_compact_ps_.bind_ssbo("shadow_tint_order", &shadow_tint_order_);
+      dispatch_hits(shadow_tint_compact_ps_);
+      shadow_tint_compact_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
     inst_.manager->submit(shadow_tint_compact_ps_);
   }
   GPU_storagebuf_sync_as_indirect_buffer(hit_eval_indirect_buf_);
 
   gpu::FrameBuffer *previous_fb = GPU_framebuffer_active_get();
-  if (depth && GPU_texture_width(depth) == full_extent.x && GPU_texture_height(depth) == full_extent.y) {
-    hit_eval_fb_.ensure(GPU_ATTACHMENT_TEXTURE(depth));
-  }
-  else {
-    hit_eval_fb_.ensure(GPU_ATTACHMENT_NONE);
-    hit_eval_fb_.ensure(full_extent);
+  if (!reuse_passes) {
+    if (depth && GPU_texture_width(depth) == full_extent.x && GPU_texture_height(depth) == full_extent.y) {
+      hit_eval_fb_.ensure(GPU_ATTACHMENT_TEXTURE(depth));
+    }
+    else {
+      hit_eval_fb_.ensure(GPU_ATTACHMENT_NONE);
+      hit_eval_fb_.ensure(full_extent);
+    }
+    hit_eval_ps_.init();
+    hit_eval_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
+    hit_eval_ps_.framebuffer_set(&hit_eval_fb_);
+    for (const int i : entries.index_range()) {
+      const HardwareRaytraceSceneEntry &entry = hardware_rt_scene_entries_cache_[entries[i]];
+      hit_eval_ps_.material_set(
+          *inst_.manager, entry.shadow_tint_material, true, inst_.anisotropic_filtering);
+      hit_eval_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+      hit_eval_ps_.bind_resources(inst_.uniform_data);
+      hit_eval_ps_.bind_resources(inst_.sampling);
+      hit_eval_ps_.bind_ssbo("shadow_tint_hits", hits);
+      hit_eval_ps_.bind_ssbo("shadow_tint_order", &shadow_tint_order_);
+      hit_eval_ps_.bind_ssbo("shadow_tint_entries", &shadow_tint_entries_);
+      hit_eval_ps_.bind_ssbo("shadow_tint_rays", rays);
+      hit_eval_ps_.push_constant("shadow_tint_grid", full_extent);
+      hit_eval_ps_.push_constant("shadow_tint_direct_order", direct_order);
+      hit_eval_ps_.push_constant("hit_eval_index_start",
+                                 entry.batch->elem ? int(entry.batch->elem->index_start_get()) : 0);
+      hit_eval_ps_.draw_expand_indirect(entry.batch,
+                                        GPU_PRIM_TRIS,
+                                        1,
+                                        &hit_eval_indirect_buf_,
+                                        uint32_t(sizeof(DrawCommandArray) * i),
+                                        ResourceIDRange(entry.resource_handle).first);
+    }
+    hit_eval_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
   }
   hit_eval_fb_.bind();
   GPU_framebuffer_viewport_set(hit_eval_fb_, 0, 0, UNPACK2(full_extent));
-  hit_eval_ps_.init();
-  hit_eval_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
-  hit_eval_ps_.framebuffer_set(&hit_eval_fb_);
-  for (const int i : entries.index_range()) {
-    const HardwareRaytraceSceneEntry &entry = hardware_rt_scene_entries_cache_[entries[i]];
-    hit_eval_ps_.material_set(
-        *inst_.manager, entry.shadow_tint_material, true, inst_.anisotropic_filtering);
-    hit_eval_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-    hit_eval_ps_.bind_resources(inst_.uniform_data);
-    hit_eval_ps_.bind_resources(inst_.sampling);
-    hit_eval_ps_.bind_ssbo("shadow_tint_hits", hits);
-    hit_eval_ps_.bind_ssbo("shadow_tint_order", &shadow_tint_order_);
-    hit_eval_ps_.bind_ssbo("shadow_tint_entries", &shadow_tint_entries_);
-    hit_eval_ps_.bind_ssbo("shadow_tint_rays", rays);
-    hit_eval_ps_.push_constant("shadow_tint_grid", full_extent);
-    hit_eval_ps_.push_constant("shadow_tint_direct_order", direct_order);
-    hit_eval_ps_.push_constant("hit_eval_index_start",
-                               entry.batch->elem ? int(entry.batch->elem->index_start_get()) : 0);
-    hit_eval_ps_.draw_expand_indirect(entry.batch,
-                                      GPU_PRIM_TRIS,
-                                      1,
-                                      &hit_eval_indirect_buf_,
-                                      uint32_t(sizeof(DrawCommandArray) * i),
-                                      ResourceIDRange(entry.resource_handle).first);
-  }
-  hit_eval_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
   inst_.manager->submit(hit_eval_ps_, view);
   if (previous_fb) {
     GPU_framebuffer_bind(previous_fb);
@@ -1376,8 +1414,8 @@ void RayTraceModule::evaluate_shadow_tint(
   shadow_tint_resolve_ps_.push_constant("shadow_tint_samples", capture.samples);
   shadow_tint_resolve_ps_.push_constant("shadow_tint_layer", layer);
   shadow_tint_resolve_ps_.push_constant("shadow_tint_saturation", saturation);
-  shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_hits", &shadow_tint_hits_);
-  shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_rays", &shadow_tint_rays_);
+  shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_hits", hits);
+  shadow_tint_resolve_ps_.bind_ssbo("shadow_tint_rays", rays);
   shadow_tint_resolve_ps_.bind_image("shadow_tint_visibility", visibility);
   if (!overlap) {
     shadow_tint_overlap_dummy_.ensure_2d_array(gpu::TextureFormat::UNORM_8, int2(1), 1,
@@ -1385,7 +1423,12 @@ void RayTraceModule::evaluate_shadow_tint(
     overlap = shadow_tint_overlap_dummy_;
   }
   shadow_tint_resolve_ps_.bind_image("shadow_tint_overlap", overlap);
-  shadow_tint_resolve_ps_.dispatch(int3(math::divide_ceil(capture.extent, int2(8)), 1));
+  if (indirect) {
+    shadow_tint_resolve_ps_.dispatch(shadow_tint_resolve_dispatch_);
+  }
+  else {
+    shadow_tint_resolve_ps_.dispatch(int3(math::divide_ceil(capture.extent, int2(8)), 1));
+  }
   shadow_tint_resolve_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   inst_.manager->submit(shadow_tint_resolve_ps_);
 }
@@ -1424,7 +1467,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
                                              gpu::Texture *depth_tx,
                                              int2 extent,
                                              bool from_prepass,
-                                             HardwareHitBuffers *hit)
+                                             HardwareHitBuffers *hit,
+                                             bool batch_deferred_tiles)
 {
   bool &ready = hit ? hit->shadows_valid : hardware_shadow_ready_;
   ready = false;
@@ -1515,6 +1559,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
                                      inst_.render_buffers.prepass_normal_tx.gpu_texture() : nullptr;
   Vector<int> tint_entries;
   int hits_per_ray = 0;
+  bool replay_capacity_proven = true;
   {
     const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
     for (const int i : entries.index_range()) {
@@ -1524,6 +1569,9 @@ void RayTraceModule::render_hardware_shadows(View &view,
       }
       tint_entries.append(i);
       const int triangles = entry.batch->elem ? int(entry.batch->elem->index_len_get() / 3u) : 8;
+      /* The ordered intersection walk visits each triangle at most once per ray.
+       * When all contributing primitives fit, no overflow readback is necessary. */
+      replay_capacity_proven &= entry.batch->elem && triangles <= 8 - hits_per_ray;
       hits_per_ray = std::min(8, hits_per_ray + std::min(triangles, 8));
     }
     if (hits_per_ray > 0) {
@@ -1619,6 +1667,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
   };
   bool success = true;
   int traced = 0;
+  int tint_tiles = 0, tint_readbacks = 0, tint_overflows = 0, tint_batches = 0;
   GPU_debug_group_begin("Hardware RT Shadows");
   const bool batched = hits_per_ray == 0 && GPU_hardware_raytrace_scene_shadow_batch_begin(scene);
   for (const int i : IndexRange(lights_len)) {
@@ -1671,37 +1720,125 @@ void RayTraceModule::render_hardware_shadows(View &view,
                           std::min(tile_width, receiver_rect.z - x), std::min(tile_height, receiver_rect.w - y)));
       }
     }
+    auto split_tile = [](Vector<int4> &work, int4 tile) {
+      const int axis = tile.z >= tile.w ? 0 : 1;
+      int4 first = tile, second = tile;
+      first[axis + 2] /= 2;
+      second[axis] += first[axis + 2];
+      second[axis + 2] -= first[axis + 2];
+      work.append(second);
+      work.append(first);
+    };
+    auto prepare_tile = [&](int4 tile, bool second = false) {
+      GPUHardwareRaytraceShadowTintCapture capture;
+      capture.hits = second ? shadow_tint_batch_hits_ : shadow_tint_hits_;
+      capture.rays = second ? shadow_tint_batch_rays_ : shadow_tint_rays_;
+      capture.count = second ? shadow_tint_batch_count_ : shadow_tint_count_;
+      capture.samples = samples;
+      capture.offset = tile.xy();
+      capture.extent = int2(tile.z, tile.w);
+      capture.hit_capacity = hit_capacity;
+      GPU_storagebuf_clear_to_zero(capture.count);
+      tint_tiles++;
+      return capture;
+    };
+    /* Queue all of this light's tiles before checking for overflow on the CPU. The
+     * shared queue orders the next traversal after the preceding material evaluation. */
+    if ((tiles.size() > 1 || replay_capacity_proven) &&
+        !std::getenv("BLENDER_EEVEE_HWRT_SYNC_TINT")) {
+      bool batch_pairs = batch_deferred_tiles && tiles.size() > 1 &&
+                         !std::getenv("BLENDER_EEVEE_HWRT_UNBATCHED_TINT") &&
+                         !std::getenv("BLENDER_EEVEE_HWRT_NO_BATCH");
+      if (batch_pairs) {
+        int total_kib, free_kib;
+        GPU_mem_stats_get(&total_kib, &free_kib);
+        /* Keep at least four times the per-tile budget free before allocating a second capture. */
+        batch_pairs = free_kib >= int(4 * (budget / 1024));
+        shadow_tint_batch_hits_.resize(batch_pairs ? hit_capacity : 1024);
+        shadow_tint_batch_rays_.resize(batch_pairs ? ray_capacity : 1024);
+      }
+      shadow_tint_tile_overflow_.resize(tiles.size());
+      for (int index = int(tiles.size()) - 1; index >= 0 && success;) {
+        GPUHardwareRaytraceShadowTintCapture captures[2] = {prepare_tile(tiles[index])};
+        int count = 1;
+        /* Submit both traversals before material evaluation reuses the grouping buffers.
+         * Each traversal has its own hit/ray buffers and writes a disjoint image rectangle. */
+        const bool batch = batch_pairs && index > 0;
+        if (batch) {
+          captures[1] = prepare_tile(tiles[index - 1], true);
+          count = 2;
+        }
+        else {
+          GPU_flush();
+        }
+        const bool opened = batch && GPU_hardware_raytrace_scene_shadow_batch_begin(scene);
+        for (int slot = 0; slot < count && success; slot++) {
+          captures[slot].allow_batch = opened;
+          success = trace_light(i, captures[slot]);
+        }
+        if (opened) {
+          success &= GPU_hardware_raytrace_scene_shadow_batch_end(scene);
+          tint_batches++;
+        }
+        if (!success) {
+          break;
+        }
+        for (int slot = 0; slot < count; slot++, index--) {
+          evaluate_shadow_tint(view,
+                               depth_tx,
+                               visibility,
+                               extent,
+                               tint_entries,
+                               captures[slot],
+                               light.hwrt_shadow_layer,
+                               options.hardware_raytracing_shadow_color_intensity,
+                               index,
+                               index + 1 < tiles.size(),
+                               write_overlap ? overlap.gpu_texture() : nullptr);
+        }
+      }
+      if (replay_capacity_proven) {
+        tiles.clear();
+      }
+      else if (success) {
+        GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_BUFFER_UPDATE);
+        shadow_tint_tile_overflow_.read();
+        tint_readbacks++;
+        Vector<int4> retries;
+        for (int index = 0; index < tiles.size(); index++) {
+          if (shadow_tint_tile_overflow_[index] != 0u) {
+            tint_overflows++;
+            const int4 tile = tiles[index];
+            /* The GPU already measured the overflow. Retry the children directly. */
+            if (tile.z > 1 || tile.w > 1) {
+              split_tile(retries, tile);
+            }
+            else {
+              retries.append(tile);
+            }
+          }
+        }
+        tiles = std::move(retries);
+      }
+    }
     while (!tiles.is_empty() && success) {
         const int4 tile = tiles.pop_last();
-        GPUHardwareRaytraceShadowTintCapture capture;
-        capture.hits = shadow_tint_hits_;
-        capture.rays = shadow_tint_rays_;
-        capture.count = shadow_tint_count_;
-        capture.samples = samples;
-        capture.offset = tile.xy();
-        capture.extent = int2(tile.z, tile.w);
-        capture.hit_capacity = hit_capacity;
-        shadow_tint_count_.clear_to_zero();
+        GPUHardwareRaytraceShadowTintCapture capture = prepare_tile(tile);
         GPU_flush();
         if (!trace_light(i, capture)) {
           success = false;
-          continue;
+          break;
         }
         GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
         shadow_tint_count_.read();
+        tint_readbacks++;
         const uint hit_count = shadow_tint_count_[0];
         if (hit_count == 0) {
           continue;
         }
         if (hit_count > uint(hit_capacity)) {
           if (tile.z > 1 || tile.w > 1) {
-            const int axis = tile.z >= tile.w ? 0 : 1;
-            int4 first = tile, second = tile;
-            first[axis + 2] /= 2;
-            second[axis] += first[axis + 2];
-            second[axis + 2] -= first[axis + 2];
-            tiles.append(second);
-            tiles.append(first);
+            split_tile(tiles, tile);
           }
           else if (hit_count <= budget / record_bytes) {
             hit_capacity = int(hit_count);
@@ -1723,7 +1860,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
                              tint_entries,
                              capture,
                              light.hwrt_shadow_layer,
-                             options.hardware_raytracing_shadow_color_intensity,
+                             options.hardware_raytracing_shadow_color_intensity, -1, false,
                              write_overlap ? overlap.gpu_texture() : nullptr);
     }
   }
@@ -1738,9 +1875,11 @@ void RayTraceModule::render_hardware_shadows(View &view,
   }
   if (log_perf) {
     std::fprintf(stderr,
-                 "EEVEE HWRT primary_shadows lights=%d samples=%d success=%d submit_ms=%.3f receiver=%s\n",
+                 "EEVEE HWRT primary_shadows lights=%d samples=%d success=%d submit_ms=%.3f receiver=%s "
+                 "tint_tiles=%d tint_readbacks=%d tint_overflows=%d tint_batches=%d\n",
                  traced, sample_count, int(success), (BLI_time_now_seconds() - start) * 1000.0,
-                 hit ? "secondary" : from_prepass ? "prepass" : "gbuffer");
+                 hit ? "secondary" : from_prepass ? "prepass" : "gbuffer",
+                 tint_tiles, tint_readbacks, tint_overflows, tint_batches);
   }
 }
 
@@ -2638,7 +2777,7 @@ bool RayTraceModule::submit_hardware_hit_evaluation(View &render_view,
   hit_eval_prefix_ps_.bind_ssbo("hit_eval_offset_buf", &hit_eval_offset_buf_);
   hit_eval_prefix_ps_.bind_ssbo("hit_eval_cursor_buf", &hit_eval_cursor_buf_);
   hit_eval_prefix_ps_.bind_ssbo("hit_eval_indirect_draw_buf", &hit_eval_indirect_buf_);
-  hit_eval_prefix_ps_.dispatch(int3(divide_ceil_u(entry_count, 64), 1, 1));
+  hit_eval_prefix_ps_.dispatch(int3(1));
   hit_eval_prefix_ps_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
   inst_.manager->submit(hit_eval_prefix_ps_);
 

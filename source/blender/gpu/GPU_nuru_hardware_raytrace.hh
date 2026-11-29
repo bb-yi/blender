@@ -216,6 +216,8 @@ struct GPUHardwareRaytraceShadowTintCapture {
   int2 extent = int2(0);
   int samples = 1;
   int hit_capacity = 0;
+  /* Only for tiles with independent capture storage and disjoint visibility rectangles. */
+  bool allow_batch = false;
 };
 
 struct GPUHardwareRaytraceDirectionalShadowParams {

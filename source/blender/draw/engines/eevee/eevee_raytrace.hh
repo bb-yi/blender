@@ -450,8 +450,20 @@ class RayTraceModule {
   draw::StorageArrayBuffer<HardwareShadowTintRay, 1024, true> shadow_tint_rays_ = {
       "shadow_tint_rays"};
   draw::StorageArrayBuffer<uint, 4, true> shadow_tint_count_ = {"shadow_tint_count"};
+  draw::StorageArrayBuffer<HardwareShadowTintHit, 1024, true> shadow_tint_batch_hits_ = {
+      "shadow_tint_batch_hits"};
+  draw::StorageArrayBuffer<HardwareShadowTintRay, 1024, true> shadow_tint_batch_rays_ = {
+      "shadow_tint_batch_rays"};
+  draw::StorageArrayBuffer<uint, 4, true> shadow_tint_batch_count_ = {"shadow_tint_batch_count"};
+  gpu::StorageBuf *shadow_tint_replay_hits_ = nullptr;
+  gpu::StorageBuf *shadow_tint_replay_rays_ = nullptr;
+  gpu::StorageBuf *shadow_tint_replay_count_ = nullptr;
   draw::StorageArrayBuffer<uint, 1024, true> shadow_tint_order_ = {"shadow_tint_order"};
   draw::StorageArrayBuffer<uint2, 64> shadow_tint_entries_ = {"shadow_tint_entries"};
+  DispatchIndirectBuf shadow_tint_hit_dispatch_ = {"Shadow.TintHitDispatch"};
+  DispatchIndirectBuf shadow_tint_resolve_dispatch_ = {"Shadow.TintResolveDispatch"};
+  draw::StorageArrayBuffer<uint, 16, true> shadow_tint_tile_overflow_ = {"Shadow.TintTileOverflow"};
+  draw::PassSimple shadow_tint_dispatch_ps_ = {"Shadow.TintDispatch"};
   draw::PassSimple shadow_tint_count_ps_ = {"Shadow.TintCount"};
   draw::PassSimple shadow_tint_compact_ps_ = {"Shadow.TintCompact"};
   draw::PassSimple shadow_tint_resolve_ps_ = {"Shadow.TintResolve"};
@@ -465,6 +477,8 @@ class RayTraceModule {
                             const GPUHardwareRaytraceShadowTintCapture &capture,
                             int layer,
                             float saturation,
+                            int tile_index = -1,
+                            bool reuse_passes = false,
                             gpu::Texture *overlap = nullptr);
 
  public:
@@ -525,7 +539,8 @@ class RayTraceModule {
                                gpu::Texture *depth_tx,
                                int2 extent,
                                bool from_prepass = false,
-                               HardwareHitBuffers *hit = nullptr);
+                               HardwareHitBuffers *hit = nullptr,
+                               bool batch_deferred_tiles = false);
   void render_hardware_direct_light(View &view, gpu::Texture *depth_tx, int2 extent);
   const bool *hardware_direct_replace() const
   {

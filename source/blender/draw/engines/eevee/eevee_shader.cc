@@ -689,7 +689,8 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   {
     const eShaderType shader_list[] = {
         RAY_HIT_EVAL_COUNT, RAY_HIT_EVAL_PREFIX, RAY_HIT_EVAL_COMPACT, RAY_HIT_DENOISE_GUIDES,
-        RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT, RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
+        RAY_SHADOW_TINT_DISPATCH, RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT,
+        RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
         RAY_MATERIAL_SHADOW_INDEX,
         RAY_SHARED_INDIRECT_ACCUM, RAY_SHARED_INDIRECT_RECONSTRUCT, RAY_SHARED_INDIRECT_NAVIGATION, RAY_MERGE_SPECULAR,
         RAY_SCENE_FINAL_SPECULAR,
@@ -1078,6 +1079,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_hit_eval_prefix";
     case RAY_HIT_EVAL_COMPACT:
       return "eevee_ray_hit_eval_compact";
+    case RAY_SHADOW_TINT_DISPATCH:
+      return "eevee_ray_shadow_tint_dispatch";
     case RAY_SHADOW_TINT_COUNT:
       return "eevee_ray_shadow_tint_count";
     case RAY_SHADOW_TINT_COMPACT:

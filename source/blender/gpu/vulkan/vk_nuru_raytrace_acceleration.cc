@@ -4718,7 +4718,7 @@ bool raytrace_scene_trace_directional_shadow(
                           (std::max(extent.y, 1) + 7) / 8, 1);
   const NuruKernel kernel = capture_tint ? NuruKernel::DIRECTIONAL_SHADOW_TINT :
                                           NuruKernel::DIRECTIONAL_SHADOW;
-  return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint);
+  return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
 }
 
 bool raytrace_scene_trace_directional_hit_shadow(
@@ -4981,7 +4981,7 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
                           (std::max(extent.y, 1) + 7) / 8, 1);
   const NuruKernel kernel = capture_tint ? NuruKernel::LOCAL_SHADOW_TINT :
                                           NuruKernel::LOCAL_SHADOW;
-  return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint);
+  return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
 }
 
 bool raytrace_scene_trace_local_hit_shadow(GPUHardwareRaytraceScene *scene,

@@ -66,6 +66,7 @@ void hit_eval_count([[resource_table]] HitEvalInput &payload,
 }
 
 struct HitEvalPrefix {
+  [[shared]] uint partition_sums[64];
   [[push_constant]] int scene_entry_count;
   [[storage(0, read)]] uint (&hit_eval_count_buf)[];
   [[storage(1, write)]] uint (&hit_eval_offset_buf)[];
@@ -75,25 +76,37 @@ struct HitEvalPrefix {
 
 [[compute, local_size(64)]]
 void hit_eval_prefix([[resource_table]] HitEvalPrefix &srt,
-                     [[global_invocation_id]] const uint3 global_id)
+                     [[local_invocation_index]] const uint lane)
 {
-  uint entry = global_id.x;
-  if (entry >= uint(srt.scene_entry_count)) {
-    return;
+  /* Each lane owns a contiguous range. Scan the range totals once, then emit draws
+   * in the original entry order. All lanes participate in each shared-memory barrier. */
+  uint size = uint(srt.scene_entry_count);
+  uint per_lane = (size + 63u) / 64u;
+  uint begin = lane * per_lane, end = min(begin + per_lane, size);
+  uint sum = 0u;
+  for (uint i = begin; i < end; i++) {
+    sum += srt.hit_eval_count_buf[i];
   }
-  /* Keep the pinned upstream scan for the baseline. Optimize only after measurement. */
-  uint prefix = 0u;
-  for (uint i = 0u; i < entry; i++) {
-    prefix += srt.hit_eval_count_buf[i];
+  srt.partition_sums[lane] = sum;
+  barrier();
+  for (uint stride = 1u; stride < min(size, 64u); stride <<= 1u) {
+    uint previous = lane >= stride ? srt.partition_sums[lane - stride] : 0u;
+    barrier();
+    srt.partition_sums[lane] += previous;
+    barrier();
   }
-  uint count = srt.hit_eval_count_buf[entry];
-  srt.hit_eval_offset_buf[entry] = prefix;
-  srt.hit_eval_cursor_buf[entry] = 0u;
-  DrawCommandArray command = {};
-  command.vertex_len = count * 3u;
-  command.instance_len = count > 0u ? 1u : 0u;
-  command.vertex_first = prefix * 3u;
-  srt.hit_eval_indirect_draw_buf[entry] = command;
+  uint prefix = srt.partition_sums[lane] - sum;
+  for (uint i = begin; i < end; i++) {
+    uint count = srt.hit_eval_count_buf[i];
+    srt.hit_eval_offset_buf[i] = prefix;
+    srt.hit_eval_cursor_buf[i] = 0u;
+    DrawCommandArray command = {};
+    command.vertex_len = count * 3u;
+    command.instance_len = count > 0u ? 1u : 0u;
+    command.vertex_first = prefix * 3u;
+    srt.hit_eval_indirect_draw_buf[i] = command;
+    prefix += count;
+  }
 }
 
 struct HitEvalCompact {
@@ -166,6 +179,35 @@ void hit_eval_compact([[resource_table]] HitEvalInput &payload,
   record.view_origin = srt.view_origin_load(texel, primary_P);
   imageStoreFast(payload.hit_identity_img, texel, uint4(identity.xyz, record.resource_id_raw));
   srt.hit_eval_list_buf[record_index] = record;
+}
+
+struct ShadowTintDispatch {
+  [[push_constant]] int shadow_tint_capacity;
+  [[push_constant]] int shadow_tint_tile_index;
+  [[push_constant]] int2 shadow_tint_tile_extent;
+  [[storage(0, read_write)]] uint (&shadow_tint_count)[];
+  [[storage(1, write)]] uint (&shadow_tint_tile_overflow)[];
+  [[storage(2, write)]] DispatchCommand &shadow_tint_hit_dispatch;
+  [[storage(3, write)]] DispatchCommand &shadow_tint_resolve_dispatch;
+};
+
+[[compute, local_size(1)]]
+void shadow_tint_dispatch([[resource_table]] ShadowTintDispatch &srt)
+{
+  uint count = srt.shadow_tint_count[0];
+  bool overflow = count > uint(srt.shadow_tint_capacity);
+  srt.shadow_tint_tile_overflow[srt.shadow_tint_tile_index] = overflow ? count : 0u;
+  /* Large tiles are retraced. Do not expose their partial hit lists to either path
+   * through the material prefix scan or to the visibility resolve. */
+  count = overflow ? 0u : count;
+  srt.shadow_tint_count[0] = count;
+  srt.shadow_tint_hit_dispatch.num_groups_x = (count + 63u) / 64u;
+  srt.shadow_tint_hit_dispatch.num_groups_y = 1u;
+  srt.shadow_tint_hit_dispatch.num_groups_z = 1u;
+  srt.shadow_tint_resolve_dispatch.num_groups_x = count == 0u ?
+      0u : (uint(srt.shadow_tint_tile_extent.x) + 7u) / 8u;
+  srt.shadow_tint_resolve_dispatch.num_groups_y = (uint(srt.shadow_tint_tile_extent.y) + 7u) / 8u;
+  srt.shadow_tint_resolve_dispatch.num_groups_z = 1u;
 }
 
 struct ShadowTintInput {
@@ -372,6 +414,7 @@ void hit_denoise_guides([[resource_table]] HitDenoiseGuides &srt,
 PipelineCompute eevee_ray_hit_eval_count(eevee::raytracing::hit_eval_count);
 PipelineCompute eevee_ray_hit_eval_prefix(eevee::raytracing::hit_eval_prefix);
 PipelineCompute eevee_ray_hit_eval_compact(eevee::raytracing::hit_eval_compact);
+PipelineCompute eevee_ray_shadow_tint_dispatch(eevee::raytracing::shadow_tint_dispatch);
 PipelineCompute eevee_ray_shadow_tint_count(eevee::raytracing::shadow_tint_count);
 PipelineCompute eevee_ray_shadow_tint_compact(eevee::raytracing::shadow_tint_compact);
 PipelineCompute eevee_ray_shadow_tint_resolve(eevee::raytracing::shadow_tint_resolve);
