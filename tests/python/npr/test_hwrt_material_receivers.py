@@ -308,6 +308,11 @@ def test_planar_receiver(directory):
     scene.eevee.taa_render_samples = 2
     receiver = bpy.data.objects["Receiver"]
     receiver.location.z = 2
+    # The mirror sees the receiver's backface. Use geometric visibility as the probe signal.
+    shadow_info = next(
+        node for node in receiver.active_material.node_tree.nodes if node.bl_idname == "ShaderNodeShaderInfo"
+    )
+    shadow_info.use_smooth_self_shadow = False
     receiver.visible_camera = False
     receiver.visible_shadow = False
     blocker = bpy.data.objects["Blocker"]
@@ -360,7 +365,9 @@ def test_planar_receiver(directory):
     tree.links.new(tex.outputs["Color"], emission.inputs["Color"])
     mul = tree.nodes.new("ShaderNodeMath")
     mul.operation = "MULTIPLY"
-    tree.links.new(tree.nodes.new("ShaderNodeShaderInfo").outputs["Shadow"], mul.inputs[0])
+    shadow_info = tree.nodes.new("ShaderNodeShaderInfo")
+    shadow_info.use_smooth_self_shadow = False
+    tree.links.new(shadow_info.outputs["Shadow"], mul.inputs[0])
     tree.links.new(tex.outputs["Color"], mul.inputs[1])
     tree.links.new(mul.outputs[0], next(n for n in tree.nodes if n.type == "MIX_SHADER").inputs[0])
     scene.eevee.taa_render_samples = 8
