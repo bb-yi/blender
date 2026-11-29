@@ -980,6 +980,8 @@ if(WITH_GPU_RENDER_TESTS)
     hwrt_raycast_source_triangle
     hwrt_raycast_attributes
     hwrt_shadow_visibility
+    hwrt_material_receivers
+    hwrt_shadow_filters
     render_texture_updates
     render_texture_performance
     render_texture_layers
@@ -1024,7 +1026,8 @@ if(WITH_GPU_RENDER_TESTS)
           list(APPEND test_blender_args --no-window-focus --no-window-frame --window-geometry 0 0 700 550)
         endif()
         set(check_light_bindings OFF)
-        if(test STREQUAL "eevee_native_light_accumulation_compatibility" OR
+        if(test MATCHES "^hwrt_(material_receivers|shadow_filters)$" OR
+           test STREQUAL "eevee_native_light_accumulation_compatibility" OR
            (test STREQUAL "eevee_native_light_accumulation_animation" AND backend STREQUAL "vulkan"))
           set(check_light_bindings ON)
           list(APPEND test_blender_args --debug-gpu --debug-gpu-backend-no-fallback)
@@ -1038,15 +1041,20 @@ if(WITH_GPU_RENDER_TESTS)
         if(test STREQUAL "instance_viewport_cache")
           set_tests_properties(${test_name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
         endif()
-        if(test STREQUAL "hwrt_shadow_visibility")
+        if(test MATCHES "^hwrt_(shadow_visibility|material_receivers|shadow_filters)$")
           set_tests_properties(${test_name} PROPERTIES
             SKIP_REGULAR_EXPRESSION "Skipping hardware shadow test: Vulkan ray queries are unavailable"
           )
         endif()
         if(check_light_bindings)
           # GPU diagnostics can log missing resources even when the render completes.
+          set(binding_errors "Missing (Texture|UBO|SSBO|Image) bind")
+          if(test MATCHES "^hwrt_(material_receivers|shadow_filters)$")
+            list(APPEND binding_errors "Validation failed : Overlapping" "gpu.shader[ ]+\\| ERROR")
+            set_tests_properties(${test_name} PROPERTIES RUN_SERIAL TRUE)
+          endif()
           set_tests_properties(${test_name} PROPERTIES
-            FAIL_REGULAR_EXPRESSION "Missing (Texture|UBO|SSBO|Image) bind"
+            FAIL_REGULAR_EXPRESSION "${binding_errors}"
           )
         endif()
       endforeach()

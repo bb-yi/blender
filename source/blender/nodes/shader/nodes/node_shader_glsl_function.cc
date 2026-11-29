@@ -367,6 +367,7 @@ namespace blender
       bool uses_lightprobe_access = false;
       bool uses_eevee_light_access = false;
       bool uses_matrix_access = false;
+      bool shadow_independent = false;
       bool defines_parsed = false;
       bool defines_panel_default_closed = false;
       bool all_functions_valid = false;
@@ -6472,6 +6473,106 @@ namespace blender
         identifier == "glsl_light_specular_attenuation";
     }
 
+    /* Prove the common closed arithmetic / texture-sampling subset. Other valid GLSL
+     * continues to use the full Forward receiver path. Check all local function bodies,
+     * including free variable reads, rather than guessing from the entry-point name. */
+    static bool glsl_shadow_independent(const GLSLSourceAnalysis &analysis)
+    {
+      const std::string &source = analysis.source;
+      if (!analysis.all_functions_valid || !analysis.closure_callbacks.is_empty() ||
+          !analysis.defines.is_empty() || source.find('#') != std::string::npos ||
+          analysis.uses_eevee_light_access || analysis.uses_lightprobe_access ||
+          analysis.uses_geometry_access || analysis.uses_matrix_access ||
+          analysis.function.return_bundle)
+      {
+        return false;
+      }
+      for (const GLSLFunctionParam &param : analysis.function.params) {
+        if (param.bundle || param.meta.default_expression) {
+          return false;
+        }
+      }
+      static const Set<std::string> types = {
+          "void", "bool", "int", "uint", "float", "vec2", "vec3", "vec4", "ivec2", "ivec3",
+          "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3",
+          "mat4", "sampler2D", "sampler3D", "samplerCube"};
+      static const Set<std::string> intrinsics = {
+          "abs", "acos", "asin", "atan", "ceil", "clamp", "cos", "cross", "distance", "dot",
+          "exp", "exp2", "floor", "fma", "fract", "inversesqrt", "length", "log", "log2",
+          "max", "min", "mix", "mod", "normalize", "pow", "reflect", "round", "sign", "sin",
+          "smoothstep", "sqrt", "step", "tan", "texture", "textureGrad", "textureLod",
+          "textureSize", "texelFetch", "floatBitsToInt", "floatBitsToUint", "intBitsToFloat",
+          "uintBitsToFloat", "dFdx", "dFdy", "fwidth"};
+      static const Set<std::string> keywords = {
+          "const", "in", "out", "inout", "return", "if", "else", "true", "false"};
+      Vector<Set<StringRef>> scopes;
+      scopes.append_as(); /* File constants. Function arguments and blocks have separate scopes. */
+      const Span<GLSLToken> tokens = analysis.tokens;
+      for (const int i : tokens.index_range()) {
+        const GLSLToken &t = tokens[i];
+        if (t.punctuation == '{') {
+          scopes.append_as();
+        }
+        else if (t.punctuation == '}') {
+          if (scopes.size() < 3) {
+            return false;
+          }
+          scopes.remove_last();
+          if (scopes.size() == 2) {
+            scopes.remove_last(); /* End of function, discard its parameters. */
+          }
+        }
+        if (t.kind != GLSLToken::Kind::Identifier || types.contains(t.text) ||
+            keywords.contains(t.text))
+        {
+          continue;
+        }
+        /* The signature tokenizer omits arithmetic operators (e.g. x * (y + z)). */
+        const size_t next = source.find_first_not_of(" \t\n\r\f\v", t.source_end);
+        const bool call = next != std::string::npos && source[next] == '(';
+        const bool declared = i > 0 && types.contains(tokens[i - 1].text) &&
+                              source.find_first_not_of(" \t\n\r\f\v", tokens[i - 1].source_end) ==
+                                  size_t(t.source_start);
+        if (call) {
+          if (std::ranges::find(analysis.function_names, t.text) != analysis.function_names.end()) {
+            if (declared && scopes.size() == 1) {
+              scopes.append_as();
+            }
+            continue;
+          }
+          if (intrinsics.contains(t.text)) {
+            continue;
+          }
+          return false;
+        }
+        if (declared) {
+          /* A declaration used as an unbraced control statement has a narrower scope. */
+          int start = i - 1;
+          while (start > 0 &&
+                 STR_ELEM(tokens[start - 1].text.c_str(), "const", "in", "out", "inout")) {
+            start--;
+          }
+          if (start > 0 &&
+              (tokens[start - 1].punctuation == ')' || tokens[start - 1].text == "else")) {
+            return false;
+          }
+          scopes.last().add(t.text);
+          continue;
+        }
+        const char prev = t.source_start > 0 ? source[t.source_start - 1] : '\0';
+        if (std::isdigit(uchar(prev)) ||
+            (prev == '.' && t.text.size() <= 4 &&
+             t.text.find_first_not_of("xyzwrgbastpq") == std::string::npos))
+        {
+          continue; /* Numeric suffix/exponent or a vector swizzle. */
+        }
+        if (std::ranges::none_of(scopes, [&](const auto &scope) { return scope.contains(t.text); })) {
+          return false;
+        }
+      }
+      return scopes.size() == 1;
+    }
+
     static bool glsl_source_uses_eevee_light_access(const Vector<GLSLToken>& tokens)
     {
       for (const GLSLToken& token : tokens)
@@ -10207,6 +10308,7 @@ vec3 glsl_ambient_lighting()
        * specialization, not while declaring the selected entry function's sockets. */
       result.all_functions_valid = find_all_top_level_glsl_function_definitions(
         tokens, result.function_names, result.all_functions, result.all_functions_error);
+      result.shadow_independent = glsl_shadow_independent(result);
       return analysis;
     }
 
@@ -12266,7 +12368,8 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         mat,
         parse_result.source_filename.c_str(),
         {},
-        library_source.c_str());
+        library_source.c_str(),
+        parse_result.analysis->shadow_independent);
 
       Vector<StringRefNull> dependencies;
       if (parse_result.analysis->uses_eevee_light_access)
@@ -12296,7 +12399,8 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         mat,
         parse_result.wrapper_filename.c_str(),
         dependencies,
-        wrapper_source.c_str());
+        wrapper_source.c_str(),
+        parse_result.analysis->shadow_independent);
 
       /* The public GLSL boundary keeps its float transport (including integer clamping).
        * Blender 5.3 sockets are natively typed: retain typed default uniforms, then let

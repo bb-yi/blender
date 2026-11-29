@@ -74,6 +74,25 @@ float npr_v2_visibility(KernelGlobals &kg, ShadingData &sd, uint index,
   if (!glsl_light_lookup(kg, sd, index, is_local, light, vector, directional)) {
     return 1.0f;
   }
+#  if defined(MAT_MATERIAL_HW_SHADOW)
+  if (eevee::material_shadow_is_enabled()) {
+    casts_shadow = light.hwrt_shadow_layer >= 0;
+    if (!casts_shadow) {
+      return 1.0f;
+    }
+    ObjectInfos infos = kg.object_infos_get(sd);
+    float3 position = sd.P;
+#    if defined(MAT_DEPTH_OFFSET_NO_LIGHTING)
+    position = sd.forward_lighting_P;
+#    endif
+    float3 visibility_sample = eevee::material_shadow_node_light(light, directional, position, sd.Ng, N,
+        infos.shadow_terminator_normal_offset, infos.shadow_terminator_geometry_offset,
+        kg.resource_id_get(sd), int(policy.x) == 1, int(policy.y), -1.0f, 0.0f,
+        int(policy.y) == 1 ? 0 : int(policy.z), sd.frag_co.xy);
+    return int(policy.x) == 1 ? 1.0f - visibility_sample.z :
+           int(policy.x) == 3 ? 1.0f - visibility_sample.y : visibility_sample.x;
+  }
+#  endif
   const float hardware_visibility = shader_info_hardware_visibility(light, sd.frag_co.xy);
   if (hardware_visibility >= 0.0f) {
     casts_shadow = true;

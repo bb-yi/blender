@@ -223,6 +223,7 @@ struct GPUHardwareRaytraceDirectionalShadowParams {
   gpu::Texture *shadow_overlap_tx = nullptr;
   uint2 shadow_link_mask = uint2(0xFFFFFFFFu);
   bool classify_shadow = false;
+  bool use_receiver_surface_depth = false;
   gpu::Texture *depth_tx = nullptr;
   gpu::Texture *gbuf_header_tx = nullptr;
   gpu::Texture *gbuf_normal_tx = nullptr;
@@ -280,6 +281,7 @@ struct GPUHardwareRaytraceLocalShadowParams {
   gpu::Texture *shadow_overlap_tx = nullptr;
   uint2 shadow_link_mask = uint2(0xFFFFFFFFu);
   bool classify_shadow = false;
+  bool use_receiver_surface_depth = false;
   gpu::Texture *depth_tx = nullptr;
   gpu::Texture *gbuf_header_tx = nullptr;
   gpu::Texture *gbuf_normal_tx = nullptr;

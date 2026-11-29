@@ -685,7 +685,18 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
         matpass.sub_pass->bind_resources(inst_.outline_shell);
       }
       inst_.pipelines.deferred.bind_stencil_read_resources(*matpass.sub_pass, matpass.gpumat);
+      gpu::Shader *shader = GPU_material_get_shader(matpass.gpumat);
+      if (shader && ELEM(pipeline_type, MAT_PIPE_PREPASS_DEFERRED_VELOCITY, MAT_PIPE_PREPASS_FORWARD_VELOCITY)) {
+        const bool separate_slots = GPU_shader_get_ssbo_binding(shader, "velocity_obj_prev_buf") ==
+                                    MATERIAL_SHADOW_VELOCITY_FIRST_SLOT;
+        inst_.velocity.bind_resources(*matpass.sub_pass, separate_slots);
+      }
+      const bool depth_uses_lights = ELEM(pipeline_type, MAT_PIPE_PREPASS_DEFERRED,
+                                         MAT_PIPE_PREPASS_DEFERRED_VELOCITY, MAT_PIPE_PREPASS_PLANAR) &&
+                                     shader && GPU_shader_get_ssbo_binding(shader, "light_cull_buf") >= 0;
       if (pipeline_type == MAT_PIPE_FORWARD ||
+          depth_uses_lights ||
+          (pipeline_type == MAT_PIPE_DEFERRED && (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW)) ||
           (pipeline_type == MAT_PIPE_DEFERRED &&
            (GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_SHADER_TO_RGBA) ||
             GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_SHADER_INFO) ||
@@ -693,7 +704,9 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
             GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_GLSL_LIGHT_ACCESS))))
       {
         matpass.sub_pass->bind_resources(inst_.lights);
-        inst_.lights.bind_front_light_shader_resources(*matpass.sub_pass);
+        if (!depth_uses_lights || GPU_shader_get_sampler_binding(shader, "light_shader_tx") >= 0) {
+          inst_.lights.bind_front_light_shader_resources(*matpass.sub_pass);
+        }
         matpass.sub_pass->bind_resources(inst_.shadows);
       }
       if (ELEM(pipeline_type,
@@ -823,7 +836,15 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                      !material_stencil_state_get(blender_mat).enabled &&
                                      !material_depth_offset_affects_lighting(*blender_mat) &&
                                      npr_tree_get_from_mat(blender_mat) == nullptr;
-  const bool use_forward_pipeline =
+  bool keep_blended = false;
+  if (use_hardware_deferred && inst_.raytracing.use_hardware_shadows() &&
+      blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD && blender_mat->nodetree) {
+    GPUMaterial *forward_shader = inst_.shaders.material_shader_get(
+        blender_mat, blender_mat->nodetree, MAT_PIPE_FORWARD, geometry_type, MAT_PROBE_NONE,
+        !inst_.is_viewport_image_render, default_surface, use_outline, false, &node_tree_info);
+    keep_blended = !forward_shader || GPU_material_flag_get(forward_shader, GPU_MATFLAG_TRANSPARENT);
+  }
+  const bool use_forward_pipeline = keep_blended ||
       (blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD && !use_hardware_deferred) ||
       (!uses_outline_control && (!depth_write || uses_custom_ztest));
   const bool is_filter_material = blender_mat->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
@@ -967,8 +988,6 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
       if (mat.prepass.sub_pass && !use_forward_pipeline && color_write && depth_write &&
           ob->type == OB_MESH && inst_.raytracing.use_hardware_shadows() &&
-          !material_has_flag(mat.shading, GPU_MATFLAG_TRANSPARENT) &&
-          !material_has_flag(mat.npr, GPU_MATFLAG_TRANSPARENT) &&
           !GPU_material_has_depth_offset_output(mat.shading.gpumat) &&
           !(blender_mat->blend_flag & MA_BL_SS_REFRACTION) &&
           (GPU_material_has_shader_info_cast_shadow(mat.shading.gpumat) ||
@@ -1031,6 +1050,22 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         {
           mat.planar_probe_prepass.sub_pass = inst_.pipelines.planar.prepass_add(
               blender_mat, mat.planar_probe_prepass.gpumat, hide_from_raycast, true);
+          mat.planar_probe_prepass.sub_pass->material_set(
+              *inst_.manager, mat.planar_probe_prepass.gpumat, true, inst_.anisotropic_filtering);
+          inst_.raytracing.bind_hardware_material_scene(*mat.planar_probe_prepass.sub_pass,
+                                                       mat.planar_probe_prepass.gpumat);
+          mat.planar_probe_prepass.sub_pass->push_constant(
+              "surface_cull_mode", int(surface_draw_state_body(*blender_mat).cull_method));
+          mat.planar_probe_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", false);
+        }
+        if (mat.planar_probe_prepass.sub_pass && inst_.raytracing.use_hardware_shadows() &&
+            ob->type == OB_MESH && depth_write &&
+            (GPU_material_has_shader_info_cast_shadow(mat.planar_probe_shading.gpumat) ||
+             GPU_material_has_shader_info_cast_shadow(mat.planar_probe_npr.gpumat)))
+        {
+          mat.planar_probe_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", true);
+          inst_.pipelines.has_hardware_cast_shadow_overlap = true;
+          inst_.pipelines.has_hardware_shadow_classification = true;
         }
       }
       else {

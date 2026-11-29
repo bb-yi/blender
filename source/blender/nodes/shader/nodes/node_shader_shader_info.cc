@@ -109,7 +109,8 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
                                        GPUNodeStack *in,
                                        GPUNodeStack *out)
 {
-  const bool default_surface = !in[0].link && !in[1].link;
+  const bool surface_position = !in[0].link;
+  const bool default_surface = surface_position && !in[1].link;
   if (!in[0].link) {
     GPU_link(mat, "world_position_get", GPU_shading_data(), &in[0].link);
   }
@@ -129,7 +130,7 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
                               node->custom1 == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED;
   const float cache_eligible_value = cache_eligible ? 1.0f : 0.0f;
   const float native_shadow = 0.0f;
-  const float primary_receiver = default_surface ? 1.0f : 0.0f;
+  const float primary_receiver = surface_position ? 1.0f : 0.0f;
   GPUNodeLink *hardware_shadow = nullptr;
   if (shadow_outputs) {
     GPU_link(mat,
@@ -150,10 +151,10 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
   if (out[5].hasoutput || out[6].hasoutput) {
     GPU_material_shader_info_shadow_classification_set(mat);
   }
-  if (out[6].hasoutput && default_surface) {
+  if (out[6].hasoutput && surface_position) {
     GPU_material_shader_info_cast_shadow_set(mat);
   }
-  if (shadow_outputs && !default_surface) {
+  if (shadow_outputs && !surface_position) {
     GPU_material_flag_set(mat, GPU_MATFLAG_SHADER_INFO_SHADOW_OFFSET);
   }
   if (shadow_outputs && node->custom1 >= SHD_SHADER_INFO_SHADOW_HARD) {

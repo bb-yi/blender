@@ -4658,7 +4658,8 @@ bool raytrace_scene_trace_directional_shadow(
       gpu_vulkan_shadow_transparency_bits(params.shadow_transparency));
   uniforms.sampling_rand = params.sampling_rand;
   const uint32_t classify_flags = uint32_t(params.classify_shadow) |
-                                  (params.shadow_overlap_tx != nullptr ? 2u : 0u);
+                                  (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
+                                  (params.use_receiver_surface_depth ? 4u : 0u);
   uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
                                   uint32_t(scene->has_shadow_alpha));
 
@@ -4927,7 +4928,8 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
                                     std::clamp(params.color_intensity, 0.0f, 1.0f));
   uniforms.sampling_rand = params.sampling_rand;
   const uint32_t classify_flags = uint32_t(params.classify_shadow) |
-                                  (params.shadow_overlap_tx != nullptr ? 2u : 0u);
+                                  (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
+                                  (params.use_receiver_surface_depth ? 4u : 0u);
   uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
                                   uint32_t(scene->has_shadow_alpha));
   uniforms.caustic_params = float4(std::max(params.photons_intensity, 0.0f),

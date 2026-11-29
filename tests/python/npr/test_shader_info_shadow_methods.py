@@ -60,11 +60,16 @@ def check_material_textures(scene, tree, node, out):
         assert error < .003, (mode, error)
 
 
-def run(out):
+def run(out, hardware=False):
     out.mkdir(parents=True, exist_ok=True)
     gpu.init()
     print("SHADOW_METHODS_BACKEND", gpu.platform.backend_type_get(), gpu.platform.renderer_get(), flush=True)
     scene = fixture(320, mode="PCF", quality=16, classify=True, radius=.20, resolution_limit=.006)
+    if hardware:
+        assert scene.eevee.is_hardware_raytracing_supported
+        scene.eevee.use_raytracing = True
+        scene.eevee.ray_tracing_method = "SCREEN"
+        scene.eevee.ray_tracing_options.use_hardware_shadows = True
     material = bpy.data.objects["Receiver"].active_material
     node = next(n for n in material.node_tree.nodes if n.bl_idname == "ShaderNodeShaderInfo")
     caster = bpy.data.objects["Blocker"]
@@ -123,4 +128,4 @@ def run(out):
 
 
 if __name__ == "__main__":
-    run(Path(os.environ["BLENDER_TEST_OUTPUT_DIR"]))
+    run(Path(os.environ["BLENDER_TEST_OUTPUT_DIR"]), hardware="--hardware" in sys.argv)

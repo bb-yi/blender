@@ -66,7 +66,7 @@ void RenderBuffers::init()
   data.line_aov_marker_info = int4(-1, 0, 0, 0);
 }
 
-int RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format)
+int RenderBuffers::acquire(int2 extent)
 {
   const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
 
@@ -100,12 +100,12 @@ int RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format)
                                   inst_.lights.needs_front_light_shader() ||
                                   inst_.pipelines.deferred.uses_hardware_shadow_prepass();
   if (inst_.pipelines.has_raycast) {
-    raycast_depth_tx.acquire_2d(extent, raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    raycast_depth_tx.acquire_2d(extent, depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(extent, object_id_format, usage_attachment_read);
   }
   else {
     /* Still acquire them, since the passes can't conditionally bind textures. */
-    raycast_depth_tx.acquire_2d(int2(1), raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    raycast_depth_tx.acquire_2d(int2(1), depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(int2(1), object_id_format, GPU_TEXTURE_USAGE_SHADER_READ);
   }
   if (use_prepass_normal) {
@@ -115,11 +115,12 @@ int RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format)
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
   }
   if (inst_.raytracing.use_hardware_shadows()) {
-    const bool classify = inst_.pipelines.hardware_shadow_classifies_receivers();
-    hwrt_receiver_id_tx.acquire_2d(classify ? extent : int2(1),
-                                    gpu::TextureFormat::UINT_32,
+    const bool needed = inst_.pipelines.needs_hardware_receiver_data();
+    hwrt_receiver_id_tx.acquire_2d(needed ? extent : int2(1),
+                                    inst_.pipelines.has_hardware_receiver_depth ?
+                                        gpu::TextureFormat::UINT_32_32 : gpu::TextureFormat::UINT_32,
                                     usage_attachment_read);
-    hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu));
+    hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
   }
 
   const bool do_motion_vectors_swizzle = vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;

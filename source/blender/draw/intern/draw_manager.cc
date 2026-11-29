@@ -1048,7 +1048,7 @@ void Manager::warm_shader_specialization(PassSimple &pass)
   pass.warm_shader_specialization(state);
 }
 
-void Manager::submit_only(PassMain &pass, View &view)
+void Manager::submit_only(PassMain &pass, View &view, const StorageOnlyDraw *storage_only)
 {
   if (pass.is_empty()) {
     return;
@@ -1076,12 +1076,18 @@ void Manager::submit_only(PassMain &pass, View &view)
 
   resource_bind();
 
-  pass.submit(state);
+  if (storage_only) {
+    command::StateSet{DRW_STATE_CLIP_CONTROL_UNIT_RANGE, 0}.execute(state);
+    pass.submit<true>(state, storage_only);
+  }
+  else {
+    pass.submit(state);
+  }
 
   state.cleanup();
 }
 
-void Manager::submit(PassMain &pass, View &view)
+void Manager::submit(PassMain &pass, View &view, const StorageOnlyDraw *storage_only)
 {
   if (pass.is_empty()) {
     return;
@@ -1097,10 +1103,10 @@ void Manager::submit(PassMain &pass, View &view)
     generate_commands(pass, view);
   }
 
-  this->submit_only(pass, view);
+  this->submit_only(pass, view, storage_only);
 }
 
-void Manager::submit(PassSortable &pass, View &view)
+void Manager::submit(PassSortable &pass, View &view, const StorageOnlyDraw *storage_only)
 {
   if (pass.is_empty()) {
     return;
@@ -1108,7 +1114,7 @@ void Manager::submit(PassSortable &pass, View &view)
 
   pass.sort();
 
-  this->submit(static_cast<PassMain &>(pass), view);
+  this->submit(static_cast<PassMain &>(pass), view, storage_only);
 }
 
 void Manager::submit(PassSimple &pass, bool inverted_view)

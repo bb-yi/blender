@@ -27,6 +27,7 @@ struct HardwareShadowData {
   [[specialization_constant(false)]] bool use_hardware_rt_shadows;
   /* Only declared for deferred direct-light evaluation. NPR radiance is not bound there. */
   [[sampler(DIRECT_RADIANCE_NPR_TX_SLOT_1)]] sampler2DArray hardware_shadow_visibility_tx;
+  [[sampler(HWRT_DIRECT_CAST_OVERLAP_TEX_SLOT)]] sampler2DArray hardware_shadow_overlap_tx;
 };
 
 struct LightEvalConstants {
@@ -64,7 +65,7 @@ float4 forward_shadow_classified([[resource_table]] const LightEvalData &srt,
 {
   if (srt.constants.use_hardware_forward_shadow) [[static_branch]] {
     const ForwardHardwareShadow &hwrt = srt.forward_shadow;
-    if (hwrt.forward_shadow_options.x > 0.0f && light.hwrt_shadow_layer >= 0) {
+    if (hwrt.traced.forward_shadow_options.x > 0.0f && light.hwrt_shadow_layer >= 0) {
       return hwrt.evaluate_classified(
           light, lv, is_directional, position, geometry_normal, receiver_id);
     }
@@ -425,9 +426,30 @@ template<bool is_transmission> struct EvalCtx {
           return;
         }
         if (use_hardware_shadow) {
-          const float strength = closure_npr_policy_shadow_type(cl.npr_policy) == 0u ?
-                                     0.0f : cl.npr_policy.strength;
-          visibility = mix(float3(1.0f), shadow, strength);
+          uint type = closure_npr_policy_shadow_type(cl.npr_policy);
+          if (type == 1u || type == 3u) {
+            float4 classified = float4(shadow, 0.0f);
+            float overlap = 0.0f;
+            if (srt.constants.use_hardware_forward_shadow) [[static_branch]] {
+              const ForwardHardwareShadow &hwrt = srt.forward_shadow;
+              classified = hwrt.evaluate_classified(light, lv, is_directional, P, Ng, receiver_id);
+              if (type == 1u) {
+                overlap = hwrt.cast_overlap(light.hwrt_shadow_layer);
+              }
+            }
+            if (srt.constants.use_hardware_shadow_data) [[static_branch]] {
+              const HardwareShadowData &hwrt = srt.hardware_shadow;
+              int3 pixel = int3(int2(texel), light.hwrt_shadow_layer);
+              classified = texelFetch(hwrt.hardware_shadow_visibility_tx, pixel, 0);
+              if (type == 1u && all(lessThan(pixel, textureSize(hwrt.hardware_shadow_overlap_tx, 0)))) {
+                overlap = hardware_shadow_cast_overlap(texelFetch(hwrt.hardware_shadow_overlap_tx, pixel, 0).r);
+              }
+            }
+            float total = saturate(dot(classified.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
+            float self = clamp(classified.a, 0.0f, 1.0f - total);
+            visibility = float3(type == 3u ? 1.0f - self : saturate(total + self - overlap));
+          }
+          visibility = mix(float3(1.0f), visibility, type == 0u ? 0.0f : cl.npr_policy.strength);
         }
         else {
           NPRShadowContext shadow_ctx;
@@ -537,7 +559,7 @@ template<bool is_transmission> struct EvalCtx {
     bool use_hardware_shadow = false;
     if (srt.constants.use_hardware_forward_shadow) [[static_branch]] {
       const ForwardHardwareShadow &hwrt = srt.forward_shadow;
-      use_hardware_shadow = hwrt.forward_shadow_options.x > 0.0f && light.hwrt_shadow_layer >= 0;
+      use_hardware_shadow = hwrt.traced.forward_shadow_options.x > 0.0f && light.hwrt_shadow_layer >= 0;
       if (use_hardware_shadow) {
 #if defined(MAT_FORWARD_HWRT_SHADOW_REUSE) && defined(GPU_FRAGMENT_SHADER)
         shadow = forward_shadow_cache_lookup(light.hwrt_shadow_layer);

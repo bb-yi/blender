@@ -150,6 +150,12 @@ float4 shader_info_cached_shadow(uint light_index, float cache_eligible, int qua
 [[node]]
 void node_shader_info_hardware_shadow(float primary_receiver, out float use_hardware_shadow)
 {
+#if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+  if (eevee::material_shadow_is_enabled()) {
+    use_hardware_shadow = primary_receiver > 0.5f ? 1.0f : 2.0f;
+    return;
+  }
+#endif
 #if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW) && defined(GPU_FRAGMENT_SHADER)
   use_hardware_shadow = 1.0f;
 #elif defined(MAT_SHADER_INFO_HARDWARE_SHADOW) && defined(GPU_FRAGMENT_SHADER)
@@ -254,6 +260,30 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
   if (diffuse_power >= LIGHT_ATTENUATION_THRESHOLD &&
       surface_attenuation > LIGHT_ATTENUATION_THRESHOLD)
   {
+#if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+    bool query_here = use_hardware_shadow > 1.5f || !shader_info_shadow_is_builtin(shadow_mode) ||
+                      (pcf_radius < 0.0f ? light.filter_radius : pcf_radius) > 0.0f || normal_offset != 0.0f;
+#  if defined(MAT_DEPTH) || defined(MAT_DEPTH_OFFSET)
+    query_here = true;
+#  endif
+    if (use_hardware_shadow > 0.5f && eevee::material_shadow_is_enabled() && query_here) {
+#  if defined(SHADOW_CASTER_CLASSIFY)
+      const bool classify = true;
+#  else
+      const bool classify = false;
+#  endif
+      float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
+          eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
+              shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
+              int(shadow_mode), pcf_radius, max_penumbra,
+              shader_info_shadow_is_builtin(shadow_mode) ? 0 : int(stable_shadow_samples), sd.frag_co.xy);
+      visibility_sum += classified.x * diffuse_weight;
+      shadow_weight_sum += diffuse_weight;
+      self_shadow_sum += classified.y * surface_attenuation * diffuse_weight;
+      cast_shadow_sum += classified.z * surface_attenuation * diffuse_weight;
+      return;
+    }
+#endif
 #if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW) && defined(GPU_FRAGMENT_SHADER)
     float3 hardware_shadow = float3(-1.0f);
     if (use_hardware_shadow > 0.5f && light.hwrt_shadow_layer >= 0) {
@@ -295,10 +325,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
       int3 overlap_coord = int3(int2(sd.frag_co.xy), light.hwrt_shadow_layer);
       if (all(lessThan(overlap_coord, textureSize(shader_info_hardware_overlap_tx, 0)))) {
         float encoded_coverage = texelFetch(shader_info_hardware_overlap_tx, overlap_coord, 0).r;
-        uint code = uint(round(encoded_coverage * 255.0f));
-        uint hits = code & 15u;
-        uint sample_count = (code >> 4u) + 1u;
-        float overlap = code == 1u ? 1.0f : float(hits) / float(sample_count);
+        float overlap = eevee::hardware_shadow_cast_overlap(encoded_coverage);
         overlap = unpackHalf2x16(packHalf2x16(float2(overlap, 0.0f))).x;
         hardware_shadow.z = saturate(hardware_shadow.z + overlap);
       }
@@ -411,7 +438,20 @@ void node_shader_info(float3 position,
 {
 #if defined(GPU_FRAGMENT_SHADER) && \
     (defined(MAT_DEFERRED) || defined(MAT_FORWARD) || defined(NPR_SHADER) || \
-     defined(MAT_BAKE_COLOR))
+     defined(MAT_BAKE_COLOR) || (defined(MAT_DEPTH) && defined(MAT_MATERIAL_HW_SHADOW)))
+#  if defined(MAT_DEPTH)
+  if (use_hardware_shadow < 0.5f) {
+    diffuse_shading = ambient_lighting = float4(0.0f);
+    shadow = self_shadow = cast_shadow = 1.0f;
+    half_lambert_factor = blinn_phong_factor = 0.0f;
+    return;
+  }
+#  endif
+#  if defined(MAT_MATERIAL_HW_SHADOW) && defined(MAT_DEPTH_OFFSET) && (defined(MAT_DEPTH_OFFSET_NO_LIGHTING) || defined(MAT_DEPTH))
+  if (use_hardware_shadow == 1.0f && eevee::material_shadow_is_enabled()) {
+    position = sd.forward_lighting_P;
+  }
+#  endif
   float3 shading_normal = shader_info_resolve_normal(kg, sd, normal_in);
   float3 geometry_normal = shader_info_resolve_normal(kg, sd, sd.Ng);
   float3 probe_bias_normal = shader_info_resolve_normal(kg, sd, sd.Ni);

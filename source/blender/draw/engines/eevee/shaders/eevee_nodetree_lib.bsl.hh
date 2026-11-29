@@ -17,6 +17,7 @@
 #include "eevee_light_data.bsl.hh"
 #include "eevee_light_eval.bsl.hh"
 #include "eevee_light_iter.bsl.hh"
+#include "eevee_material_shadow.bsl.hh"
 #include "eevee_lightprobe.bsl.hh"
 #include "eevee_lightprobe_plane.bsl.hh"
 #include "eevee_nodetree.bsl.hh"
@@ -226,6 +227,7 @@ struct KernelGlobals {
 
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::LightRenderData lrd;
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::ShadowRenderData srd;
+  [[resource_table, condition(use_material_shadow_query)]] eevee::MaterialShadowQuery material_shadow;
   [[resource_table]] eevee::LightEvalConstants light_eval_constants;
   [[resource_table]] [[condition(use_lighting_nodes && use_light_shader_texture_eval)]]
   eevee::LightShaderEvalData light_shader;
@@ -1776,11 +1778,53 @@ template void node_light_evaluation_impl<true>(
 template void node_light_evaluation_impl<false>(
     KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);
 
+float material_shadow_thickness(KernelGlobals &kg, const ShadingData &sd, float thickness)
+{
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    const eevee::MaterialShadowQuery &query = kg.material_shadow;
+    if (query.is_enabled() && thickness != 0.0f) {
+      const eevee::LightRenderData &lights = query.lights;
+      float total = 0.0f, count = 0.0f;
+      float limit = abs(thickness);
+      float3 position = sd.P;
+#ifdef MAT_DEPTH_OFFSET_NO_LIGHTING
+      position = sd.forward_lighting_P;
+#endif
+      float bias = min(limit * 0.001f, max(reduce_max(abs(position)) * 1.25e-6f, 1e-7f));
+      float3 inside = position - sd.Ng * bias;
+      for (uint index = 0u; index < lights.light_cull_buf.items_count; index++) {
+        LightData light = lights.light_buf[index];
+        bool directional = is_sun_light(light.type);
+        if (light.hwrt_shadow_layer < 0) {
+          continue;
+        }
+        LightVector vector = LightVector::get(light, directional, inside);
+        float attenuation = light_attenuation_surface(light, directional, vector) *
+                            light_attenuation_facing(light, vector.L, vector.dist, -sd.Ng, true);
+        if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
+          continue;
+        }
+        eevee::MaterialShadowTap hit = query.trace(inside, vector.L,
+            directional ? limit : min(limit, vector.dist), light.shadow_set_membership,
+            kg.resource_id_get(sd), false);
+        float distance = hit.blocker_distance + bias;
+        if (hit.visibility < 1.0f && distance > limit * 0.001f && distance < limit) {
+          total += distance;
+          count += 1.0f;
+        }
+      }
+      return count > 0.0f ? sign(thickness) * min(limit, total / count) : thickness;
+    }
+  }
+  return thickness;
+}
+
 void node_shadow_raycast_impl(KernelGlobals &kg,
                               const ShadingData &sd,
                               const int light_index,
                               float3 position,
                               float softness,
+                              float surface_position,
                               float4 &color)
 {
   if (kg.pipe.use_lighting_nodes) [[static_branch]] {
@@ -1789,6 +1833,27 @@ void node_shadow_raycast_impl(KernelGlobals &kg,
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
     LightData light = kg.lrd.light_buf[light_index];
 
+    if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+      const eevee::MaterialShadowQuery &query = kg.material_shadow;
+      if (query.is_enabled()) {
+#if defined(MAT_DEPTH_OFFSET_NO_LIGHTING) || defined(MAT_DEPTH)
+        if (surface_position > 0.5f) {
+          position = sd.forward_lighting_P;
+        }
+#endif
+        if (light.hwrt_shadow_layer >= 0) {
+          const bool directional = is_sun_light(light.type);
+          const ObjectInfos object = kg.object_infos_get(sd);
+          const float3 shadow = eevee::material_shadow_filter(
+              query, kg.uniforms, kg.view, light, directional, position, sd.Ng, sd.N,
+              object.shadow_terminator_normal_offset, object.shadow_terminator_geometry_offset,
+              kg.resource_id_get(sd), false, 1, -1.0f, 0.0f, query.samples(), float2(0.5f),
+              saturate(softness));
+          color.rgb = float3(shadow.x);
+        }
+        return;
+      }
+    }
     if (light.tilemap_index == LIGHT_NO_SHADOW) {
       return;
     }
@@ -1935,6 +2000,11 @@ void output_aov(KernelGlobals &kg,
                 float3 source_material)
 {
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    if (kg.material_shadow.material_shadow_phase == 1) {
+      return;
+    }
+  }
   if (kg.pipe.use_aov_output) [[static_branch]] {
 #ifdef MAT_FILTER
   /* Filter passes render at a potentially reduced pass extent, but the render-pass buffers

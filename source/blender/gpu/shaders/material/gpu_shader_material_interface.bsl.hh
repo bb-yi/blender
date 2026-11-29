@@ -421,6 +421,7 @@ void node_shadow_raycast_impl([[resource_table]] KernelGlobals & /*kg*/,
                               int /*light_index*/,
                               float3 /*position*/,
                               float /*softness*/,
+                              float /*surface_position*/,
                               float4 & /*color*/)
 {
 }

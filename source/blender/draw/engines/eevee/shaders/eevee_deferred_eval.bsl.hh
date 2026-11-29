@@ -790,6 +790,7 @@ PipelineGraphic planar_eval(fullscreen_vert,
                             LightEvalConstants{
                                 .use_light_shader_texture_eval = true,
                                 .use_npr_light_policy = true,
+                                .use_hardware_shadow_data = true,
                                 .light_closure_eval_count_reflect = 2,
                                 .light_closure_eval_count_transmit = 2,
                                 .light_closure_count_reflect = 2,

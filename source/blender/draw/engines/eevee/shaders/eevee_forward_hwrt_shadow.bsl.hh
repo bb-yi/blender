@@ -113,12 +113,23 @@ struct HardwareTriangleScene {
 uint forward_receiver_index;
 #endif
 
-struct ForwardHardwareShadow {
+struct HardwareShadowScene {
   [[resource_table]] HardwareTriangleScene scene;
   [[storage(23, read)]] const ForwardShadowProxy (&forward_shadow_proxies)[];
   /* Ready, texture Alpha, transmission strength, color intensity. */
   [[push_constant]] float4 forward_shadow_options;
   [[push_constant]] int forward_shadow_samples;
+};
+
+/* Kernels store overlapping opaque casts as a hit count and a sample count in one UNORM8. */
+float hardware_shadow_cast_overlap(float encoded)
+{
+  uint code = uint(round(encoded * 255.0f));
+  return code == 1u ? 1.0f : float(code & 15u) / float((code >> 4u) + 1u);
+}
+
+struct ForwardHardwareShadow {
+  [[resource_table]] HardwareShadowScene traced;
   [[storage(27, read_write)]] uint (&forward_receiver_words)[];
   [[storage(28, read_write)]] uint (&forward_receiver_header)[];
   [[sampler(21)]] sampler2DArray forward_receiver_visibility;
@@ -127,12 +138,11 @@ struct ForwardHardwareShadow {
   float cast_overlap(int layer) const
   {
 #if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
-    if (forward_shadow_options.x == 3.0f) {
+    if (traced.forward_shadow_options.x == 3.0f) {
       uint width = uint(textureSize(forward_receiver_visibility, 0).x);
       int3 pixel = int3(forward_receiver_index % width, forward_receiver_index / width, layer);
       if (all(lessThan(pixel, textureSize(forward_receiver_overlap, 0)))) {
-        uint code = uint(round(texelFetch(forward_receiver_overlap, pixel, 0).r * 255.0f));
-        return code == 1u ? 1.0f : float(code & 15u) / float((code >> 4u) + 1u);
+        return hardware_shadow_cast_overlap(texelFetch(forward_receiver_overlap, pixel, 0).r);
       }
     }
 #endif
@@ -141,6 +151,11 @@ struct ForwardHardwareShadow {
 
   uint find_receiver(int2 pixel, float3 position, float3 normal, uint id, bool collect) const
   {
+    pixel -= int2(forward_receiver_header[4], forward_receiver_header[5]);
+    if (any(lessThan(pixel, int2(0))) || uint(pixel.x) >= forward_receiver_header[1] ||
+        uint(pixel.y) >= forward_receiver_header[2] / max(1u, forward_receiver_header[1])) {
+      return 0u;
+    }
     uint head = uint(pixel.y) * forward_receiver_header[1] + uint(pixel.x);
     uint base = forward_receiver_header[2];
     if (collect) {
@@ -181,8 +196,8 @@ struct ForwardHardwareShadow {
                         uint receiver_id) const
   {
     const bool linked = any(notEqual(membership, uint2(0xFFFFFFFFu)));
-    const bool textured = this->forward_shadow_options.y > 0.0f;
-    const float transparency = this->forward_shadow_options.z;
+    const bool textured = traced.forward_shadow_options.y > 0.0f;
+    const float transparency = traced.forward_shadow_options.z;
     const uint flags = linked ? gpu_RayFlagsNoOpaque :
                        textured ? gpu_RayFlagsNone : gpu_RayFlagsOpaque;
     float tmin = 0.0f;
@@ -192,10 +207,10 @@ struct ForwardHardwareShadow {
     bool transmitted = false;
     while (tmin < tmax) {
       rayQuery query;
-      rayQueryInitialize(query, this->scene.hardware_scene_as, flags, 0x01u, origin, tmin, L, tmax);
+      rayQueryInitialize(query, traced.scene.hardware_scene_as, flags, 0x01u, origin, tmin, L, tmax);
       while (rayQueryProceed(query)) {
         const uint candidate = rayQueryGetIntersectionInstanceCustomIndex(query, false);
-        const ForwardShadowCaster caster = this->scene.hardware_scene_instances[candidate];
+        const ForwardShadowCaster caster = traced.scene.hardware_scene_instances[candidate];
         const uint blocker_set = caster.identity.y;
         if (linked && (blocker_set >= 64u ||
                        (membership[blocker_set >> 5u] & (1u << (blocker_set & 31u))) == 0u))
@@ -203,7 +218,7 @@ struct ForwardHardwareShadow {
           continue;
         }
         if (caster.identity.z != 0u && caster.uv_y.w < 2.0f &&
-            this->scene.opacity(caster,
+            traced.scene.opacity(caster,
                           rayQueryGetIntersectionPrimitiveIndex(query, false),
                           rayQueryGetIntersectionBarycentrics(query, false)) <= 1.0e-5f)
         {
@@ -217,8 +232,8 @@ struct ForwardHardwareShadow {
       const uint hit = rayQueryGetIntersectionInstanceCustomIndex(query, true);
       const float distance = rayQueryGetIntersectionT(query, true);
       tmin = uintBitsToFloat(max(floatBitsToUint(abs(distance)) + 1u, 0x00800000u));
-      const ForwardShadowCaster caster = this->scene.hardware_scene_instances[hit];
-      const ForwardShadowProxy proxy = this->forward_shadow_proxies[hit];
+      const ForwardShadowCaster caster = traced.scene.hardware_scene_instances[hit];
+      const ForwardShadowProxy proxy = traced.forward_shadow_proxies[hit];
       const uint proxy_flags = uint(proxy.ior_closure_type.w);
       if ((proxy_flags & (1u << 7u)) != 0u) {
         continue;
@@ -226,7 +241,7 @@ struct ForwardHardwareShadow {
       float3 T = float3(0.0f);
       const bool refracts = uint(proxy.ior_closure_type.z) == 12u;
       if ((proxy_flags & (1u << 10u)) != 0u || (caster.identity.z != 0u && caster.uv_y.w < 2.0f)) {
-        const float a = (proxy_flags & (1u << 10u)) != 0u ? proxy.packed_thickness.y : this->scene.opacity(caster,
+        const float a = (proxy_flags & (1u << 10u)) != 0u ? proxy.packed_thickness.y : traced.scene.opacity(caster,
                                        rayQueryGetIntersectionPrimitiveIndex(query, true),
                                        rayQueryGetIntersectionBarycentrics(query, true));
         T = float3(1.0f - a);
@@ -256,7 +271,7 @@ struct ForwardHardwareShadow {
       }
     }
     const float luma = dot(visibility, luma_weights);
-    return float4(mix(float3(luma), visibility, this->forward_shadow_options.w), self_shadow);
+    return float4(mix(float3(luma), visibility, traced.forward_shadow_options.w), self_shadow);
   }
 
   float4 evaluate_classified(LightData light,
@@ -267,7 +282,7 @@ struct ForwardHardwareShadow {
                              uint receiver_id) const
   {
 #if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
-    if (forward_shadow_options.x == 3.0f) {
+    if (traced.forward_shadow_options.x == 3.0f) {
       uint base = forward_receiver_header[2] + forward_receiver_index * 8u;
       for (uint axis = 0u; axis < 3u; axis++) {
         if (uintBitsToFloat(forward_receiver_words[base + 2u + axis]) != P[axis] ||
@@ -283,7 +298,7 @@ struct ForwardHardwareShadow {
 #endif
     const float3 origin = forward_shadow_origin(P, Ng);
     const float radius = max(light.hwrt_shadow_size, 0.0f);
-    const int samples = radius > 1.0e-6f ? this->forward_shadow_samples : 1;
+    const int samples = radius > 1.0e-6f ? traced.forward_shadow_samples : 1;
     float4 visibility = float4(0.0f);
     for (int i = 0; i < samples; i++) {
       const float angle = float(i) * 2.39996323f;

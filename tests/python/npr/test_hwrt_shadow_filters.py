@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import sys
+from pathlib import Path
+
+import bpy
+import gpu
+import numpy as np
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_shader_info_shadow_methods import run
+from test_shadow_precision_penumbra import fixture, render_mask
+
+
+def test_builtin_and_soft(output, hardware=True):
+    scene = fixture(192, mode="TEMPORAL", quality=16, classify=True, radius=0, resolution_limit=.006)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = hardware
+    scene.eevee.hardware_raytracing_shadow_samples = 16
+    lamp = bpy.data.objects["TestLight0"].data
+    node = next(node for node in bpy.data.objects["Receiver"].active_material.node_tree.nodes
+                if node.bl_idname == "ShaderNodeShaderInfo")
+    for mode, label in (("TEMPORAL", "built-in"), ("SOFT_FILTERED", "soft-filtered")):
+        node.shadow_mode = mode
+        node.inputs[3].default_value = -1
+        lamp.shadow_filter_radius = 0
+        sharp, _ = render_mask(scene, output / f"{label}-zero.exr")
+        lamp.shadow_filter_radius = 8
+        blurred, _ = render_mask(scene, output / f"{label}-wide.exr")
+        assert np.abs(sharp[32:-32, :, 0] - blurred[32:-32, :, 0]).max() > .15, label
+        assert np.max(np.abs(blurred[:, :, 0] - blurred[:, :, 2])) < .008, label
+        if mode == "SOFT_FILTERED":
+            node.stable_shadow_samples = 1
+            single, _ = render_mask(scene, output / "soft-filtered-one.exr")
+            np.testing.assert_array_equal(single[:, :, 0], blurred[:, :, 0])
+            lamp.angle = .25
+            lamp.shadow_filter_radius = 0
+            single, _ = render_mask(scene, output / "soft-emitter-one.exr")
+            node.stable_shadow_samples = 16
+            multiple, _ = render_mask(scene, output / "soft-emitter-sixteen.exr")
+            assert np.max(np.abs(single[:, :, 0] - multiple[:, :, 0])) > .12
+
+
+def test_signed_moments(output):
+    scene = fixture(192, mode="PCF", quality=16, classify=True, radius=0, resolution_limit=.006)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 8
+    receiver = bpy.data.objects["Receiver"]
+    receiver.visible_shadow = False
+    node = next(node for node in receiver.active_material.node_tree.nodes if node.bl_idname == "ShaderNodeShaderInfo")
+    node.inputs[3].default_value = 32
+    bpy.ops.mesh.primitive_plane_add(size=40, location=(0, 0, -1))
+    bpy.context.object.visible_camera = False
+    values = {}
+    for mode in ("PCF", "VSM", "MSM"):
+        node.shadow_mode = mode
+        pixels, _ = render_mask(scene, output / f"signed-depth-{mode}.exr")
+        values[mode] = pixels[32:-32, 48:-48, 0]
+    edge = (values["PCF"] > .2) & (values["PCF"] < .8)
+    assert edge.any()
+    assert np.mean(values["VSM"][edge] - values["MSM"][edge]) > .08
+    assert np.mean(np.abs(values["MSM"][edge] - values["PCF"][edge])) < .05
+
+
+if __name__ == "__main__":
+    gpu.init()
+    if not bpy.context.scene.eevee.is_hardware_raytracing_supported:
+        print("Skipping hardware shadow test: Vulkan ray queries are unavailable")
+        sys.exit(0)
+    output = Path(os.environ["BLENDER_TEST_OUTPUT_DIR"])
+    run(output, hardware=True)
+    test_builtin_and_soft(output)
+    test_signed_moments(output)
+    print("HWRT_NINE_SHADOW_METHODS_OK", flush=True)

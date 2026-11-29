@@ -136,6 +136,8 @@ enum eGPUMaterialFlag : uint64_t {
   GPU_MATFLAG_HARDWARE_RAYCAST = (1ull << 39),
   GPU_MATFLAG_SHADER_INFO_SHADOW_OFFSET = (1ull << 40),
   GPU_MATFLAG_RAW_SHADOW_MAP = (1ull << 41),
+  /** This Forward variant can render all its outputs without receiving direct-light shadows. */
+  GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT = (1ull << 42),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),
@@ -374,12 +376,14 @@ struct GPUMaterialGeneratedSource {
   std::string filename;
   Vector<std::string> dependencies;
   std::string content;
+  bool shadow_independent = false;
 };
 
 void GPU_material_generated_source_add(GPUMaterial *material,
                                        StringRefNull filename,
                                        Span<StringRefNull> dependencies,
-                                       StringRefNull content);
+                                       StringRefNull content,
+                                       bool shadow_independent = false);
 int GPU_material_generated_source_count(const GPUMaterial *material);
 const GPUMaterialGeneratedSource *GPU_material_generated_source_get(const GPUMaterial *material,
                                                                     int index);
@@ -827,6 +831,7 @@ struct GPUCodegenOutput {
   std::optional<GPUGraphOutput> light_shader;
   GPUGraphOutput composite;
   Vector<GPUGraphOutput> material_functions;
+  bool surface_coverage_uses_lighting = false;
 
   GPUShaderCreateInfo *create_info;
 };

@@ -108,13 +108,6 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
   GBuffer &gbuf = inst_.gbuffer;
 
   const int64_t num_probes = inst_.light_probes.planar_map_.size();
-  if (num_probes && inst_.raytracing.hardware_shadows_requested()) {
-    const PlanarProbe &probe = *inst_.light_probes.planar_map_.values().begin();
-    inst_.raytracing.report_hardware_shadow_error(
-        fmt::format("planar reflection probe capture ({})", probe.profile_name).c_str());
-    ensure_resources();
-    return;
-  }
   CLOG_INFO(&Instance::log,
             "PlanarProbe render extent=%dx%d count=%d",
             main_view_extent.x,
@@ -126,14 +119,18 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
   int layer_count = int(std::min<int64_t>(num_probes, PLANAR_PROBE_MAX));
 
   const gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH;
+  RenderBuffers &rbufs = inst_.render_buffers;
+  const bool with_raycast = inst_.pipelines.has_raycast;
+  TextureFromPool planar_raycast_depth_tx{"Planar Probe Raycast Depth"};
 
   if (num_probes == 0) {
     /* Create valid dummy texture. */
     extent = int2(1);
     layer_count = 1;
   }
-  else {
-    inst_.render_buffers.acquire(extent, depth_format);
+  else if (with_raycast) {
+    planar_raycast_depth_tx.acquire_2d(extent, depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    TextureFromPool::swap(rbufs.raycast_depth_tx, planar_raycast_depth_tx);
   }
 
   eGPUTextureUsage usage = GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ;
@@ -187,15 +184,19 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
     /* Hand off gsplat compute workload for the planar view before draws. */
     DRW_gsplat_ensure_radiance(*inst_.manager, res.view);
 
-    RenderBuffers &rbufs = inst_.render_buffers;
-    const bool with_raycast = inst_.pipelines.has_raycast;
-    const bool with_prepass_normal = with_raycast || inst_.lights.needs_front_light_shader();
+    const bool with_prepass_normal = with_raycast || inst_.lights.needs_front_light_shader() ||
+                                     inst_.pipelines.deferred.uses_hardware_shadow_prepass();
+    const bool with_receiver_id = inst_.pipelines.needs_hardware_receiver_data();
     res.prepass_fb.ensure(
         GPU_ATTACHMENT_TEXTURE_LAYER(depth_tx_, resource_index),
         with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
         with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
-        GPU_ATTACHMENT_NONE /* motion vectors */);
+        GPU_ATTACHMENT_NONE /* motion vectors */,
+        with_receiver_id ? GPU_ATTACHMENT_TEXTURE(rbufs.hwrt_receiver_id_tx) : GPU_ATTACHMENT_NONE);
 
+    if (with_receiver_id) {
+      rbufs.hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
+    }
     if (with_raycast) {
       rbufs.object_id_tx.clear(uint4(0));
     }
@@ -234,6 +235,9 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
   }
 
   if (num_probes > 0) {
+    if (with_raycast) {
+      TextureFromPool::swap(rbufs.raycast_depth_tx, planar_raycast_depth_tx);
+    }
     inst_.pipelines.data.draw_context = previous_draw_context;
     inst_.uniform_data.pipeline.push_update();
   }

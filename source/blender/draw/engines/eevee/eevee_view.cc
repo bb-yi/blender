@@ -207,7 +207,7 @@ void ShadingView::render()
       with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
       with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
       GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx),
-      inst_.pipelines.hardware_shadow_classifies_receivers() ?
+      inst_.pipelines.needs_hardware_receiver_data() ?
           GPU_ATTACHMENT_TEXTURE(rbufs.hwrt_receiver_id_tx) :
           GPU_ATTACHMENT_NONE);
 
@@ -238,6 +238,9 @@ void ShadingView::render()
   if (with_prepass_normal) {
     rbufs.prepass_normal_tx.clear(float4(0.0f));
   }
+  if (inst_.pipelines.needs_hardware_receiver_data()) {
+    rbufs.hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
+  }
 
   /* Alpha stores transmittance. So start at 1. */
   double4 clear_color = {0.0, 0.0, 0.0, 1.0};
@@ -252,6 +255,7 @@ void ShadingView::render()
   }
 
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
+  inst_.shadows.set_view(render_view_, extent_, TelemetryShadowContext::MainView);
 
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumePrepass);

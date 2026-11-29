@@ -324,12 +324,19 @@ class RayTraceModule {
   uint64_t hardware_raycast_attribute_generation_ = 0;
   bool has_hardware_raycast_ = false;
   bool has_forward_hardware_shadows_ = false;
+  Set<gpu::Shader *> material_shadow_shaders_;
+  Map<const PassMain *, int64_t> material_shadow_tile_pixels_;
+  int material_shadow_phase_ = 0;
+  draw::StorageArrayBuffer<HardwareShadowTintHit, 4, true> material_shadow_hits_{"Shadow.MaterialHits"};
+  draw::StorageArrayBuffer<uint, 4, true> material_shadow_heads_{"Shadow.MaterialHitIndex"};
+  draw::StorageArrayBuffer<uint, 4> material_shadow_count_{"Shadow.MaterialHitCount"};
+  draw::StorageArrayBuffer<HardwareShadowTintRay, 1> material_shadow_ray_{"Shadow.MaterialHitRay"};
   GPUHardwareRaytraceScene *hardware_forward_empty_scene_ = nullptr;
   GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
   int hardware_forward_shadow_samples_ = 1;
   draw::StorageArrayBuffer<uint, 4> forward_receiver_words_{"Forward.ShadowReceivers"};
-  draw::StorageArrayBuffer<uint, 4> forward_receiver_header_{"Forward.ShadowReceiverHeader"};
+  draw::StorageArrayBuffer<uint, 8> forward_receiver_header_{"Forward.ShadowReceiverHeader"};
   Texture forward_visibility_dummy_{"Forward.ShadowDummy"};
   Texture forward_header_dummy_{"Forward.HeaderDummy"};
   gpu::Texture *forward_visibility_ref_ = nullptr;
@@ -489,11 +496,12 @@ class RayTraceModule {
     return use_raytracing_ && (active_hardware_feature_mask() & RAYTRACE_EEVEE_HARDWARE_SHADOWS) != 0;
   }
   void resolve_shadow_backend();
+  template<typename Pass> void submit_material_pass(Pass &pass, View &view, bool depth_test = true);
   void bind_hardware_material_scene(PassMain::Sub &pass, GPUMaterial *material);
   void resolve_hardware_material_demand();
   void prepare_hardware_material_scene();
   void add_forward_receiver(GPUMaterial *material, gpu::Batch *batch, ResourceHandleRange range);
-  void prepare_forward_shadows(View &view, gpu::Texture *depth, int2 extent);
+  bool prepare_forward_shadows(View &view, gpu::Texture *depth, int2 extent, int4 tile);
   void finish_forward_shadows(View &view);
   const bool *hardware_shadow_ready() const
   {

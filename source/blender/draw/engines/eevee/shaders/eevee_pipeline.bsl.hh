@@ -16,6 +16,7 @@ struct PipelineConstants {
   [[compilation_constant]] bool is_gsplat;
   [[compilation_constant]] bool is_world;
   [[compilation_constant]] bool use_lighting_nodes;
+  [[compilation_constant]] bool use_material_shadow_query;
   [[compilation_constant]] bool use_ambient_occlusion;
   [[compilation_constant]] bool use_hiz_data;
   [[compilation_constant]] bool use_velocity;

@@ -227,6 +227,9 @@ class Prepass {
   Instance &inst_;
 
   PassMain pass_{"Prepass"};
+  PassMain hidden_pass_{"Prepass.HiddenFromRaycast"};
+  PassSimple copy_depth_{"Prepass.CopyRaycastDepth"};
+  bool split_visibility_ = false;
   PassMain::Sub
       *subs_[2 /*hide from raycast*/][8 /*ztest*/][EEVEE_SURFACE_CULL_METHOD_COUNT]
              [2 /*moving*/][2 /*write id*/] = {{{{{nullptr}}}}};
@@ -257,7 +260,7 @@ class Prepass {
   void init(DRWState extra_state = DRW_STATE_NO_DRAW,
             bool supports_motion_vectors = true,
             bool supports_raycast_visibility = true,
-            FunctionRef<void(PassMain &pass)> pass_setup_cb = {});
+            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {});
 
   PassMain::Sub *add(const SurfaceDrawState &state,
                      GPUMaterial *gpumat,
@@ -533,6 +536,9 @@ class ForwardPipeline {
  * \{ */
 
 struct DeferredLayerBase {
+  int shader_info_hardware_shadow_layers_ = 0;
+  bool has_hardware_shadow_surface_ = false;
+  bool bind_shader_info_hardware_shadow(Instance &inst, PassMain::Sub &pass, gpu::Shader *shader);
   PassSortable stencil_ps_ = {"Stencil"};
   Prepass prepass_;
 
@@ -686,9 +692,6 @@ class DeferredLayer : DeferredLayerBase {
   gpu::Texture *npr_background_depth_tx_ = nullptr;
   bool32_t npr_background_resolved_ = false;
   gpu::Texture *npr_radiance_input_tx_ = nullptr;
-  int shader_info_hardware_shadow_layers_ = 0;
-  bool has_hardware_shadow_surface_ = false;
-  bool bind_shader_info_hardware_shadow(PassMain::Sub &pass, gpu::Shader *shader);
 
   /**
    * Tile texture containing several bool per tile indicating presence of feature.
@@ -1089,6 +1092,7 @@ class DeferredProbePipeline {
  * \{ */
 
 class PlanarProbePipeline : DeferredLayerBase {
+  friend DeferredPipeline;
  private:
   Instance &inst_;
 
@@ -1265,6 +1269,7 @@ class PipelineModule {
   bool has_raycast = false;
   bool needs_npr_emission = false;
   bool has_hardware_shadow_classification = false;
+  bool has_hardware_receiver_depth = false;
   bool has_hardware_cast_shadow_overlap = false;
   const char *native_shadow_requirement = nullptr;
   const char *native_shadow_subject = nullptr;
@@ -1302,10 +1307,12 @@ class PipelineModule {
     has_raycast = false;
     needs_npr_emission = false;
     has_hardware_shadow_classification = false;
+    has_hardware_receiver_depth = false;
     has_hardware_cast_shadow_overlap = false;
   }
 
   bool hardware_shadow_classifies_receivers() const;
+  bool needs_hardware_receiver_data() const;
 
   void require_native_shadows(const char *reason, const char *subject = nullptr)
   {

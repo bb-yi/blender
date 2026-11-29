@@ -298,6 +298,18 @@ NodeFilterSamples node_filter_kernel([[resource_table]] ShadowRenderData &srd,
   return s;
 }
 
+float2 node_filter_rotation(const ShadowRenderData &srd, float2 pixel)
+{
+  float2 rotation = float2(0.5f);
+  if (srd.constants.shadow_random) [[static_branch]] {
+    rotation = srd.util_tx.fetch(pixel, UTIL_BLUE_NOISE_LAYER).xy;
+    if (!srd.constants.shadow_static_noise) [[static_branch]] {
+      rotation = fract(rotation + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
+    }
+  }
+  return rotation;
+}
+
 float4 shadow_filter_material(LightData light,
                               bool directional,
                               float2 frag_co,
@@ -352,13 +364,7 @@ float4 shadow_filter_material(LightData light,
   if (method == int(NodeShadowFilter::Hard)) {
     radius = 0.0f;
   }
-  float2 rotation = float2(0.5f);
-  if (srd.constants.shadow_random) [[static_branch]] {
-    rotation = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).xy;
-    if (!srd.constants.shadow_static_noise) [[static_branch]] {
-      rotation = fract(rotation + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
-    }
-  }
+  float2 rotation = node_filter_rotation(srd, frag_co);
   if (contact && radius > 0.0f) {
     bool variance_search = method == int(NodeShadowFilter::VSSM);
     float search_radius = min(radius, directional ? source * max(r.depth, 0.0f) :

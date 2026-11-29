@@ -86,8 +86,8 @@ bool forward_collect_receiver(LightEvalData &light_eval, float4 frag_co, Shading
 {
   if (light_eval.constants.use_hardware_forward_shadow) [[static_branch]] {
     const ForwardHardwareShadow &rt = light_eval.forward_shadow;
-    if (rt.forward_shadow_options.x >= 2.0f) {
-      bool collect = rt.forward_shadow_options.x == 2.0f;
+    if (rt.traced.forward_shadow_options.x >= 2.0f) {
+      bool collect = rt.traced.forward_shadow_options.x == 2.0f;
       forward_receiver_index = rt.find_receiver(int2(frag_co.xy), sd.P, sd.Ng, resource_id, collect);
       return collect;
     }

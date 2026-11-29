@@ -16,6 +16,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
+#include "BLI_set.hh"
 #include "BLI_sys_types.hh"
 
 #include "GPU_material.hh"
@@ -52,6 +53,11 @@ class DrawMultiBuf;
 using PassSimple = detail::Pass<command::DrawCommandBuf>;
 using PassMain = detail::Pass<command::DrawMultiBuf>;
 class PassSortable;
+
+struct StorageOnlyDraw {
+  const Set<gpu::Shader *> &shaders;
+  bool depth_test;
+};
 
 class Manager {
   using ObjectMatricesBuf = StorageArrayBuffer<ObjectMatrices, 128>;
@@ -339,14 +345,14 @@ class Manager {
    * sent to GPU. Visibility and command generation **must** have already been done explicitly
    * using `compute_visibility` and `generate_commands`.
    */
-  void submit_only(PassMain &pass, View &view);
+  void submit_only(PassMain &pass, View &view, const StorageOnlyDraw *storage_only = nullptr);
   /**
    * Submit a pass for drawing. All resource reference will be dereferenced and commands will be
    * sent to GPU. Visibility and command generation are run JIT if needed.
    */
   void submit(PassSimple &pass, View &view);
-  void submit(PassMain &pass, View &view);
-  void submit(PassSortable &pass, View &view);
+  void submit(PassMain &pass, View &view, const StorageOnlyDraw *storage_only = nullptr);
+  void submit(PassSortable &pass, View &view, const StorageOnlyDraw *storage_only = nullptr);
   /**
    * Variant without any view. Must not contain any shader using `draw_view` create info.
    */

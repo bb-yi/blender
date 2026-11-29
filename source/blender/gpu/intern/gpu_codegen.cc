@@ -752,9 +752,83 @@ void GPUCodegen::set_unique_ids()
   }
 }
 
+static bool surface_coverage_uses_lighting(const GPUNodeGraph &graph, const GPUMaterial &material)
+{
+  Vector<const GPUInput *> pending;
+  Set<const GPUNode *> visited;
+  for (const GPUNode &node : graph.nodes) {
+    const bool principled = STREQ(node.name, "node_bsdf_principled");
+    if (!principled && !STR_ELEM(node.name, "node_bsdf_transparent", "node_holdout")) {
+      continue;
+    }
+    int index = 0;
+    for (const GPUInput &input : node.inputs) {
+      if (!principled || ELEM(index, 4, 7)) {
+        pending.append(&input);
+      }
+      index++;
+    }
+  }
+  auto visit = [&](const GPUNodeLink *link) {
+    if (!link || link->link_type != GPU_NODE_LINK_OUTPUT || !link->output) {
+      return false;
+    }
+    const GPUNode &node = *link->output->node;
+    if (!visited.add(&node)) {
+      return false;
+    }
+    if (STR_ELEM(node.name, "node_shader_info", "node_shadow_raycast", "FOREACH_LIGHT_BEGIN")) {
+      return true;
+    }
+    if (node.dependency_name[0] != '\0') {
+      for (int index = 0; index < GPU_material_generated_source_count(&material); index++) {
+        const auto *source = GPU_material_generated_source_get(&material, index);
+        if (source && source->filename == node.dependency_name &&
+            (source->content.find("glsl_light_shadow") != std::string::npos ||
+             source->content.find("glsl_light_cast_shadow") != std::string::npos ||
+             source->content.find("glsl_light_get") != std::string::npos))
+        {
+          return true;
+        }
+      }
+    }
+    for (const GPUInput &input : node.inputs) {
+      pending.append(&input);
+    }
+    return false;
+  };
+  while (!pending.is_empty()) {
+    const GPUInput &input = *pending.pop_last();
+    if (input.source == GPU_SOURCE_OUTPUT && visit(input.link)) {
+      return true;
+    }
+    if (input.source == GPU_SOURCE_FUNCTION_CALL) {
+      for (const GPUNodeGraphFunctionLink &function : graph.material_functions) {
+        if (!strstr(input.function_call, function.name)) {
+          continue;
+        }
+        if (visit(function.outlink)) {
+          return true;
+        }
+        for (int index = 0; index < function.outputs_len; index++) {
+          if (visit(function.outputs[index].outlink)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 void GPUCodegen::generate_graphs()
 {
   set_unique_ids();
+  if (GPU_material_flag_get(&mat, GPU_MATFLAG_TRANSPARENT) &&
+      GPU_material_flag_get(&mat, GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_LIGHTING |
+                                     GPU_MATFLAG_NPR_FOREACH_LIGHT | GPU_MATFLAG_GLSL_LIGHT_ACCESS)) {
+    output.surface_coverage_uses_lighting = surface_coverage_uses_lighting(graph, mat);
+  }
 
   output.surface = graph_serialize(
       GPU_NODE_TAG_SURFACE | GPU_NODE_TAG_AOV | GPU_NODE_TAG_OUTLINE,

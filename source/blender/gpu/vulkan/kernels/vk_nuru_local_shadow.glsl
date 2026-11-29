@@ -76,11 +76,22 @@ bool depth_is_valid(float depth)
 {
   return depth > 0.0 && depth < 1.0;
 }
+float receiver_depth(ivec2 texel, vec2 uv)
+{
+  if ((uniforms.shadow_options.z & 4u) != 0u) {
+    uint surface = texelFetch(receiver_id_tx, texel, 0).y;
+    if (surface != 0u) {
+      return uintBitsToFloat(surface);
+    }
+  }
+  return textureLod(depth_tx, uv, 0.0).r;
+}
+
 float sample_depth_clamped(ivec2 texel, sampler2D depth_tx)
 {
   const ivec2 clamped = clamp(texel, ivec2(0), ivec2(uniforms.resolution_layer_type.xy) - ivec2(1));
   const vec2 uv = (vec2(clamped) + 0.5) / vec2(uniforms.resolution_layer_type.xy);
-  return 1.0 - textureLod(depth_tx, uv, 0.0).r;
+  return 1.0 - receiver_depth(clamped, uv);
 }
 vec3 normal_unpack(vec2 N_packed)
 {
@@ -533,7 +544,7 @@ void main()
   }
 #endif
   const vec2 uv = (vec2(tid) + 0.5) / vec2(uniforms.resolution_layer_type.xy);
-  const float reverse_depth = textureLod(depth_tx, uv, 0.0).r;
+  const float reverse_depth = receiver_depth(ivec2(tid), uv);
   const float depth = 1.0f - reverse_depth;
   const bool hit_receiver = uniforms.caustic_params.w == 3.0f;
   const vec3 hit_normal = hit_receiver ? texelFetch(prepass_normal_tx, ivec2(tid), 0).xyz : vec3(0.0f);
@@ -600,7 +611,7 @@ void main()
   const float transparent_shadows = uniforms.caustic_params.y;
   vec4 visibility = vec4(0.0f);
   const bool detailed = !enable_caustics || shadow_needs_hit_details();
-  const uint packed_receiver = uniforms.shadow_options.z != 0u ?
+  const uint packed_receiver = (uniforms.shadow_options.z & 3u) != 0u ?
                                    texelFetch(receiver_id_tx, ivec2(tid), 0).r :
                                    SHADOW_UNKNOWN_RECEIVER_ID;
   const uint receiver_id = packed_receiver == SHADOW_UNKNOWN_RECEIVER_ID ?

@@ -57,7 +57,18 @@ bool foreach_light_setup(KernelGlobals &kg, ShadingData &sd, uint l_idx,
   }
 
   float shadow_mask = 1.0f;
-  if (light.tilemap_index != LIGHT_NO_SHADOW) {
+  bool needs_native = true;
+#if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+  if (eevee::material_shadow_is_enabled()) {
+    needs_native = false;
+    if (light.hwrt_shadow_layer >= 0) {
+      shadow_mask = dot(N, lv.L) > 0.0f ? eevee::material_shadow_node_light(
+          light, is_directional, sd.P, sd.Ng, N, 0.0f, 0.0f, kg.resource_id_get(sd),
+          false, 1, -1.0f, 0.0f, 0, sd.frag_co.xy).x : 0.0f;
+    }
+  }
+#endif
+  if (needs_native && light.tilemap_index != LIGHT_NO_SHADOW) {
     shadow_mask = eevee_shadow_eval(sd.frag_co.xy, light,
                                     is_directional,
                                     false,

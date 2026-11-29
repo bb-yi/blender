@@ -235,6 +235,9 @@ int node_gpu_v2(GPUMaterial *mat, bNode *node, GPUNodeStack *in, GPUNodeStack *o
       storage.shadow_mode == SHD_PRINCIPLED_NPR_SHADOW_SELF_ONLY)
   {
     GPU_material_shader_info_shadow_classification_set(mat);
+    if (storage.shadow_mode == SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY) {
+      GPU_material_shader_info_cast_shadow_set(mat);
+    }
   }
   if (storage.shadow_mode != SHD_PRINCIPLED_NPR_SHADOW_NONE &&
       storage.shadow_quality == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED)

@@ -81,7 +81,7 @@ class RenderBuffers {
   void init();
 
   /* Acquire render buffers and return the number of persistent textures recreated. */
-  int acquire(int2 extent, gpu::TextureFormat raycast_depth_format = depth_format);
+  int acquire(int2 extent);
   void release();
 
   /* Return the size of the allocated render buffers. Undefined if called before `acquire()`. */

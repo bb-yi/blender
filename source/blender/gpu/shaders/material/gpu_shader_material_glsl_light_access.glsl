@@ -457,6 +457,34 @@ GLSLLight glsl_light_get(KernelGlobals &kg, ShadingData &sd, int light_ordinal)
   return glsl_light_build(kg, sd, light_index, is_local, uint(light_ordinal));
 }
 
+#  if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+float glsl_light_material_shadow(KernelGlobals &kg, ShadingData &sd, LightData light,
+                                 bool directional, float3 normal, bool cast_only)
+{
+  if (!eevee::material_shadow_is_enabled()) {
+    return -1.0f;
+  }
+  if (light.hwrt_shadow_layer < 0) {
+    return 1.0f;
+  }
+  ObjectInfos object = kg.object_infos_get(sd);
+#    if !defined(MAT_DEPTH_OFFSET) && !defined(MAT_DEPTH)
+  if (object.shadow_terminator_normal_offset == 0.0f && light.filter_radius <= 0.0f) {
+    return -1.0f;
+  }
+#    endif
+  float3 position = sd.P;
+#    if defined(MAT_DEPTH_OFFSET_NO_LIGHTING) || defined(MAT_DEPTH)
+  position = sd.forward_lighting_P;
+#    endif
+  float3 result = eevee::material_shadow_node_light(light, directional, position, sd.Ng,
+      glsl_light_resolve_normal(kg, sd, normal), object.shadow_terminator_normal_offset,
+      object.shadow_terminator_geometry_offset, kg.resource_id_get(sd), cast_only,
+      1, -1.0f, 0.0f, 0, sd.frag_co.xy);
+  return cast_only ? 1.0f - result.z : result.x;
+}
+#  endif
+
 float glsl_light_shadow_raw(KernelGlobals &kg, ShadingData &sd, uint light_index, bool is_local, float3 shading_normal)
 {
 #  if defined(MAT_GLSL_LIGHT_SHADOW_ACCESS)
@@ -468,6 +496,12 @@ float glsl_light_shadow_raw(KernelGlobals &kg, ShadingData &sd, uint light_index
   }
 
   ObjectInfos object_infos = kg.object_infos_get(sd);
+#  if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+  float queried = glsl_light_material_shadow(kg, sd, light, is_directional, shading_normal, false);
+  if (queried >= 0.0f) {
+    return queried;
+  }
+#  endif
 #  if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW)
   [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
   float4 result = eevee::forward_shadow_classified(light_eval, light, light_vector, is_directional,
@@ -529,6 +563,12 @@ float glsl_light_cast_shadow_raw(KernelGlobals &kg, ShadingData &sd, uint light_
   if (!glsl_light_lookup(kg, sd, light_index, is_local, light, light_vector, is_directional)) {
     return 1.0f;
   }
+#  if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
+  float queried = glsl_light_material_shadow(kg, sd, light, is_directional, shading_normal, true);
+  if (queried >= 0.0f) {
+    return queried;
+  }
+#  endif
 #  if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW)
   [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
   float4 result = eevee::forward_shadow_classified(light_eval, light, light_vector, is_directional,

@@ -304,6 +304,23 @@ void forward_receivers([[resource_table]] ForwardReceivers &srt,
   imageStoreFast(srt.receiver_identity, pixel, uint4(srt.receiver_words[base + 1u], 0xffffffffu, 0u, 0u));
 }
 
+struct MaterialHitIndex {
+  [[storage(0, read_write)]] HardwareShadowTintHit (&material_shadow_hits)[];
+  [[storage(1, read_write)]] uint (&material_shadow_heads)[];
+  [[push_constant]] int3 index_range;
+};
+
+[[compute, local_size(64)]]
+void material_shadow_index([[resource_table]] MaterialHitIndex &srt,
+                           [[global_invocation_id]] const uint3 id)
+{
+  uint index = uint(srt.index_range.x) + id.x;
+  if (index < uint(srt.index_range.y)) {
+    uint bucket = srt.material_shadow_hits[index].identity.w & uint(srt.index_range.z);
+    srt.material_shadow_hits[index].identity.w = atomicExchange(srt.material_shadow_heads[bucket], index + 1u);
+  }
+}
+
 struct HitDenoiseGuides {
   [[image(0, read, SFLOAT_16_16_16_16)]] image2D hit_albedo_img;
   [[image(1, read, SFLOAT_16_16_16_16)]] image2D hit_normal_img;
@@ -337,4 +354,5 @@ PipelineCompute eevee_ray_shadow_tint_count(eevee::raytracing::shadow_tint_count
 PipelineCompute eevee_ray_shadow_tint_compact(eevee::raytracing::shadow_tint_compact);
 PipelineCompute eevee_ray_shadow_tint_resolve(eevee::raytracing::shadow_tint_resolve);
 PipelineCompute eevee_ray_forward_receivers(eevee::raytracing::forward_receivers);
+PipelineCompute eevee_ray_material_shadow_index(eevee::raytracing::material_shadow_index);
 PipelineCompute eevee_ray_hit_denoise_guides(eevee::raytracing::hit_denoise_guides);

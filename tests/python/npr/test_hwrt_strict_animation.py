@@ -20,7 +20,7 @@ scene.frame_end = 3
 scene.render.filepath = str(directory / 'strict_')
 frames = [directory / f'strict_{frame:04}.png' for frame in range(1, 4)]
 assert not any(path.exists() for path in frames), frames
-probe = bpy.data.objects.new('Unsupported Mirror Probe', bpy.data.lightprobes.new('Mirror', 'PLANE'))
+probe = bpy.data.objects.new('Unsupported Sphere Probe', bpy.data.lightprobes.new('Sphere', 'SPHERE'))
 scene.collection.objects.link(probe)
 for frame, hidden in ((1, True), (2, False)):
     probe.hide_render = hidden

@@ -621,6 +621,8 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_subsurface.bsl.hh
   engines/eevee/shaders/eevee_surf_bake_color_frag.glsl
   engines/eevee/shaders/eevee_surf_bake_color.bsl.hh
+  engines/eevee/shaders/eevee_geom_hit_eval.bsl.hh
+  engines/eevee/shaders/eevee_material_shadow.bsl.hh
   engines/eevee/shaders/eevee_surf_hit_eval.bsl.hh
   engines/eevee/shaders/eevee_surf_hit_eval_frag.glsl
   engines/eevee/shaders/eevee_surf_lib.glsl

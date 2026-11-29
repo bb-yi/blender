@@ -29,6 +29,22 @@ float4 closure_to_rgba_depth(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
 
 namespace eevee {
 
+bool planar_shadow_quad_is_clipped(KernelGlobals &kg, float clip_distance, float inv_w)
+{
+#ifdef MAT_PLANAR_EARLY_SHADOW_CLIP
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    /* The smooth varying divided by clip W is affine in window coordinates. Keep a
+     * quad-width margin on both sides of a derivative pair: visible lanes must keep
+     * their helper lanes for implicit texture LOD and bump derivatives. */
+    float distance = clip_distance * inv_w;
+    float margin = 2.0f * gpu_fwidth(distance) + 1.0e-7f;
+    return kg.material_shadow.material_shadow_phase != 0 && kg.material_shadow.is_enabled() &&
+           distance > margin;
+  }
+#endif
+  return false;
+}
+
 struct StencilWriterSurfaceData {
   [[push_constant]] int stencil_writer_reference;
 };
@@ -45,14 +61,14 @@ template<bool with_velocity> struct SurfaceDepthFragOut {};
 template<> struct SurfaceDepthFragOut<false> {
   [[frag_color(PREPASS_FRAG_OUT_NORMAL)]] float4 normal;
   [[frag_color(PREPASS_FRAG_OUT_OB_ID)]] uint object_id;
-  [[frag_color(PREPASS_FRAG_OUT_HWRT_RECEIVER_ID)]] uint hwrt_receiver_id;
+  [[frag_color(PREPASS_FRAG_OUT_HWRT_RECEIVER_ID)]] uint2 hwrt_receiver_id;
 };
 
 template<> struct SurfaceDepthFragOut<true> {
   [[frag_color(PREPASS_FRAG_OUT_NORMAL)]] float4 normal;
   [[frag_color(PREPASS_FRAG_OUT_OB_ID)]] uint object_id;
   [[frag_color(PREPASS_FRAG_OUT_VELOCITY)]] float4 velocity;
-  [[frag_color(PREPASS_FRAG_OUT_HWRT_RECEIVER_ID)]] uint hwrt_receiver_id;
+  [[frag_color(PREPASS_FRAG_OUT_HWRT_RECEIVER_ID)]] uint2 hwrt_receiver_id;
 };
 
 
@@ -86,6 +102,12 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
   }
 #endif
   float out_depth = frag_co.z;
+  if (pipe.use_clip_plane) [[static_branch]] {
+    if (planar_shadow_quad_is_clipped(kg, clip_interp.clip_distance, frag_co.w)) {
+      gpu_discard_fragment();
+      return;
+    }
+  }
   material_surface_cull_discard(front_face);
     const ViewMatrices view = views.get(0);
 
@@ -179,8 +201,8 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
 #ifdef MAT_NODE_SHADOW_CACHE_RECEIVER
   frag_out.normal.a = 1.0f;
 #endif
-  frag_out.hwrt_receiver_id = (interp.resource_id_raw & 0x7FFFFFFFu) |
-                              (hwrt_receiver.hwrt_cast_shadow_overlap ? 0x80000000u : 0u);
+  frag_out.hwrt_receiver_id = uint2((interp.resource_id_raw & 0x7FFFFFFFu) |
+                                    (hwrt_receiver.hwrt_cast_shadow_overlap ? 0x80000000u : 0u), 0u);
   frag_out.object_id = interp.resource_id_raw & 0xFFFFu;
   if (pipe.is_stencil_writer_surface) [[static_branch]] {
     frag_out.object_id = uint(stencil_writer.stencil_writer_reference) & 15u;
@@ -210,6 +232,12 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
                 [[frag_depth(any)]] float &out_depth)
 {
   out_depth = frag_co.z;
+  if (pipe.use_clip_plane) [[static_branch]] {
+    if (planar_shadow_quad_is_clipped(kg, clip_interp.clip_distance, frag_co.w)) {
+      gpu_discard_fragment();
+      return;
+    }
+  }
   material_surface_cull_discard(front_face);
     const ViewMatrices view = views.get(0);
 
@@ -229,6 +257,17 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
       init_globals_pointcloud(ptcloud_interp, sd);
     }
 
+#if defined(MAT_DEPTH_OFFSET) && defined(MAT_MATERIAL_HW_SHADOW) && !defined(MAT_HWRT_RECEIVER_SURFACE_DEPTH)
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    if (kg.material_shadow.is_enabled()) {
+      ShadingData geometry = sd;
+      const float receiver_offset = nodetree_depth_offset(kg, geometry);
+      if (!material_depth_offset_is_zero(kg, sd, receiver_offset)) {
+        sd.forward_lighting_P = material_depth_offset_world_position(kg, sd, receiver_offset);
+      }
+    }
+  }
+#endif
   if (pipe.use_transparency) [[static_branch]] {
     nodetree_surface(kg, sd, 0.0f);
 
@@ -300,7 +339,10 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
 
   /* Always written, but may be optimized out by frame-buffer/subpass setup. */
   frag_out.normal = float4(normalize(interp.N) * 0.5f + 0.5f, 0.0f);
-  frag_out.hwrt_receiver_id = interp.resource_id_raw & 0x7FFFFFFFu;
+  frag_out.hwrt_receiver_id = uint2(interp.resource_id_raw & 0x7FFFFFFFu, 0u);
+#ifdef MAT_HWRT_RECEIVER_SURFACE_DEPTH
+  frag_out.hwrt_receiver_id.y = floatBitsToUint(frag_co.z);
+#endif
   frag_out.object_id = interp.resource_id_raw & 0xFFFFu;
   if (pipe.is_stencil_writer_surface) [[static_branch]] {
     frag_out.object_id = uint(stencil_writer.stencil_writer_reference) & 15u;

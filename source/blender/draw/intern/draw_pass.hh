@@ -177,6 +177,7 @@ class PassBase {
    * Returns true if the pass and its sub-passes don't contain any draw or dispatch command.
    */
   bool is_empty() const;
+  bool uses_any_shader(const Set<gpu::Shader *> &shaders) const;
 
   /**
    * Create a sub-pass inside this pass.
@@ -512,7 +513,8 @@ class PassBase {
    */
   void warm_shader_specialization(command::RecordingState &state) const;
 
-  void submit(command::RecordingState &state) const;
+  template<bool storage_only = false>
+  void submit(command::RecordingState &state, const StorageOnlyDraw *selection = nullptr) const;
 
   bool has_generated_commands() const
   {
@@ -784,7 +786,19 @@ void PassBase<T>::warm_shader_specialization(command::RecordingState &state) con
   GPU_debug_group_end();
 }
 
-template<class T> void PassBase<T>::submit(command::RecordingState &state) const
+template<class T> bool PassBase<T>::uses_any_shader(const Set<gpu::Shader *> &shaders) const
+{
+  for (const command::Header &header : headers_) {
+    if ((header.type == Type::ShaderBind && shaders.contains(commands_[header.index].shader_bind.shader)) ||
+        (header.type == Type::SubPass && sub_passes_[header.index].uses_any_shader(shaders))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template<class T> template<bool storage_only>
+void PassBase<T>::submit(command::RecordingState &state, const StorageOnlyDraw *selection) const
 {
   if (headers_.is_empty()) {
     return;
@@ -793,12 +807,32 @@ template<class T> void PassBase<T>::submit(command::RecordingState &state) const
   GPU_debug_group_begin(debug_name);
 
   for (const command::Header &header : headers_) {
+    if constexpr (storage_only) {
+      if (ELEM(header.type, Type::Clear, Type::ClearMulti, Type::TextureCopy, Type::FramebufferBind,
+               Type::StencilSet, Type::StencilTestSet, Type::StencilOpSet, Type::Dispatch, Type::DispatchIndirect)) {
+        continue;
+      }
+      if (header.type == Type::StateSet) {
+        auto limited = commands_[header.index].state_set;
+        const DRWState allowed = DRW_STATE_CLIP_CONTROL_UNIT_RANGE | DRW_STATE_CULL_FRONT |
+                                 DRW_STATE_CULL_BACK | DRW_STATE_FIRST_VERTEX_CONVENTION |
+                                 DRW_STATE_PROGRAM_POINT_SIZE |
+                                 (selection->depth_test ? DRW_STATE_DEPTH_TEST_ENABLED : DRW_STATE_NO_DRAW);
+        limited.new_state &= allowed;
+        limited.execute(state);
+        continue;
+      }
+      if (ELEM(header.type, Type::Draw, Type::DrawMulti, Type::DrawIndirect) &&
+          !selection->shaders.contains(state.shader)) {
+        continue;
+      }
+    }
     switch (header.type) {
       default:
       case Type::None:
         break;
       case Type::SubPass:
-        sub_passes_[header.index].submit(state);
+        sub_passes_[header.index].template submit<storage_only>(state, selection);
         break;
       case command::Type::FramebufferBind:
         commands_[header.index].framebuffer_bind.execute();

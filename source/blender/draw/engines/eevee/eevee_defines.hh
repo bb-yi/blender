@@ -270,6 +270,7 @@
 #define LIGHT_SHADER_TEX_SLOT 20
 #define DIRECT_RADIANCE_NPR_TX_SLOT_1 21
 #define HWRT_DIRECT_CLOSURES_TEX_SLOT 22
+#define HWRT_DIRECT_CAST_OVERLAP_TEX_SLOT 23
 #define INDIRECT_RADIANCE_NPR_TX_SLOT_1 24
 #define BACK_HIZ_TX_SLOT 27
 #define BACK_RADIANCE_TX_SLOT 28
@@ -359,9 +360,7 @@
 #define VELOCITY_CAMERA_PREV_BUF 4
 #define VELOCITY_CAMERA_CURR_BUF 5
 #define VELOCITY_CAMERA_NEXT_BUF 6
-/* Overlap with Draw module reserved slot for volume.
- * But this is used only for the prepass which doesn't bind volume data. */
-#define CLIP_PLANE_BUF 7
+#define CLIP_PLANE_BUF 13
 #define RENDER_TEXTURE_BUF_SLOT 12
 /* Only during subsurface scattering */
 #define SUBSURFACE_BUF_SLOT 4
@@ -396,6 +395,8 @@
 #define VELOCITY_GEO_PREV_BUF_SLOT 2
 #define VELOCITY_GEO_NEXT_BUF_SLOT 3
 #define VELOCITY_INDIRECTION_BUF_SLOT 4
+#define MATERIAL_SHADOW_VELOCITY_FIRST_SLOT 16
+#define MATERIAL_SHADOW_VELOCITY_INDEX_SLOT 12
 
 /* Only for tessellated meshes (#MAT_GEOM_MESH_TESS). Mesh batch bound as storage buffers.
  * Above the slots used by the engines to avoid any conflict.

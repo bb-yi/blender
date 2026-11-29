@@ -1932,7 +1932,8 @@ Object *GPU_material_filter_mask_object_get(const GPUMaterial *material, int ind
 void GPU_material_generated_source_add(GPUMaterial *material,
                                        StringRefNull filename,
                                        Span<StringRefNull> dependencies,
-                                       StringRefNull content)
+                                       StringRefNull content,
+                                       bool shadow_independent)
 {
   if (material == nullptr || filename.is_empty() || content.is_empty()) {
     return;
@@ -1941,6 +1942,7 @@ void GPU_material_generated_source_add(GPUMaterial *material,
   GPUMaterialGeneratedSource generated_source;
   generated_source.filename = filename;
   generated_source.content = content;
+  generated_source.shadow_independent = shadow_independent;
   generated_source.dependencies.reserve(dependencies.size());
   for (const StringRefNull dependency : dependencies) {
     if (!dependency.is_empty()) {
@@ -1952,6 +1954,7 @@ void GPU_material_generated_source_add(GPUMaterial *material,
     if (existing_source.filename == generated_source.filename) {
       existing_source.dependencies = std::move(generated_source.dependencies);
       existing_source.content = std::move(generated_source.content);
+      existing_source.shadow_independent = shadow_independent;
       return;
     }
   }
