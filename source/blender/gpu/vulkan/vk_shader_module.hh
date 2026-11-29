@@ -65,13 +65,7 @@ class VKShaderModule {
   shaderc::SpvCompilationResult compilation_result;
   Vector<uint32_t> spirv_binary;
 
-  /**
-   * Is compilation needed and is the compilation step done.
-   *
-   * Is set to false when GLSL sources are loaded and will be set to true again after the
-   * compilation step. It will also be true when compilation has failed.
-   */
-  bool is_ready = true;
+  bool compilation_succeeded = true;
 
   ~VKShaderModule();
 

@@ -1,0 +1,19 @@
+diff --git a/source/opt/optimizer.cpp b/source/opt/optimizer.cpp
+--- a/source/opt/optimizer.cpp
++++ b/source/opt/optimizer.cpp
+@@ -732,6 +732,15 @@ bool Optimizer::Run(const uint32_t* original_binary,
+   }
+ #endif  // !NDEBUG
+ 
++  if (opt_options->max_id_bound_ > kDefaultMaxIdBound &&
++      context->module()->id_bound() > kDefaultMaxIdBound) {
++    opt::CompactIdsPass compact_ids;
++    if (compact_ids.Run(context.get()) == opt::Pass::Status::Failure ||
++        context->module()->id_bound() > kDefaultMaxIdBound) {
++      Error(consumer(), nullptr, {}, "Optimized SPIR-V exceeds the universal ID limit.");
++      return false;
++    }
++  }
+   // Note that |original_binary| and |optimized_binary| may share the same
+   // buffer and the below will invalidate |original_binary|.
+   optimized_binary->clear();

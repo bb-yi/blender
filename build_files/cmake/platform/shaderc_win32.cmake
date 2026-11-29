@@ -4,9 +4,18 @@ function(configure_npr_shaderc)
 
   include(${CMAKE_SOURCE_DIR}/build_files/build_environment/cmake/versions.cmake)
 
-  set(shaderc_patch "${CMAKE_SOURCE_DIR}/build_files/build_environment/patches/spirv_tools_6962.diff")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shaderc_patch}")
-  file(SHA256 "${shaderc_patch}" shaderc_patch_hash)
+  set(spirv_patch_dir "${CMAKE_SOURCE_DIR}/build_files/build_environment/patches")
+  set(spirv_patches
+    "${spirv_patch_dir}/spirv_tools_6962.diff"
+    "${spirv_patch_dir}/spirv_tools_compact_oversized_ids.diff"
+  )
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${spirv_patches})
+  set(spirv_patch_hashes "")
+  foreach(patch IN LISTS spirv_patches)
+    file(SHA256 "${patch}" patch_hash)
+    string(APPEND spirv_patch_hashes "${patch_hash}")
+  endforeach()
+  string(SHA256 shaderc_patch_hash "${spirv_patch_hashes}")
   string(SUBSTRING "${shaderc_patch_hash}" 0 12 shaderc_patch_hash)
   set(shaderc_build_root "${CMAKE_BINARY_DIR}/shaderc")
 
@@ -20,7 +29,7 @@ function(configure_npr_shaderc)
     set(dep_source "${shaderc_build_root}/${dep_name}")
     if(dep STREQUAL "SPIRV_TOOLS")
       string(APPEND dep_source "-${shaderc_patch_hash}")
-      set(dep_patch PATCH_COMMAND "${GIT_EXECUTABLE}" apply "${shaderc_patch}")
+      set(dep_patch PATCH_COMMAND "${GIT_EXECUTABLE}" apply ${spirv_patches})
     endif()
     ExternalProject_Add(npr_${dep_name}
       PREFIX "${shaderc_build_root}/${dep_name}-project"

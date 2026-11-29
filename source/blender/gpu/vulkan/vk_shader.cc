@@ -539,7 +539,6 @@ void VKShader::build_shader_module(MutableSpan<StringRefNull> sources,
                                    shaderc_shader_kind stage,
                                    VKShaderModule &r_shader_module)
 {
-  r_shader_module.is_ready = false;
   const VKDevice &device = VKBackend::get().device;
   std::string source_patch;
 
@@ -563,8 +562,8 @@ void VKShader::build_shader_module(MutableSpan<StringRefNull> sources,
 
   sources[SOURCES_INDEX_VERSION] = source_patch;
   r_shader_module.combined_sources = combine_sources(sources);
-  VKShaderCompiler::compile_module(*this, stage, r_shader_module);
-  r_shader_module.is_ready = true;
+  r_shader_module.compilation_succeeded = VKShaderCompiler::compile_module(
+      *this, stage, r_shader_module);
 }
 
 void VKShader::vertex_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
@@ -652,9 +651,6 @@ bool VKShader::finalize_post(Span<PipelineState> pipeline_states)
 bool VKShader::finalize_shader_module(VKShaderModule &shader_module, const char *stage_name)
 {
   VKLogParser parser;
-  bool compilation_succeeded = ELEM(shader_module.compilation_result.GetCompilationStatus(),
-                                    shaderc_compilation_status_null_result_object,
-                                    shaderc_compilation_status_success);
   if (bool(shader_module.compilation_result.GetNumWarnings() +
            shader_module.compilation_result.GetNumErrors()))
   {
@@ -666,14 +662,16 @@ bool VKShader::finalize_shader_module(VKShaderModule &shader_module, const char 
               shader_module.combined_sources);
   }
 
-  std::string full_name = std::string(name) + "_" + stage_name;
-  shader_module.finalize(full_name.c_str());
+  if (shader_module.compilation_succeeded) {
+    std::string full_name = std::string(name) + "_" + stage_name;
+    shader_module.finalize(full_name.c_str());
+  }
   shader_module.original_sources.clear();
   shader_module.combined_sources.clear();
   shader_module.sources_hash.clear();
   shader_module.compilation_result = {};
   shader_module.spirv_binary.clear();
-  return compilation_succeeded;
+  return shader_module.compilation_succeeded;
 }
 
 bool VKShader::finalize_pipeline_layout(VKDevice &device,

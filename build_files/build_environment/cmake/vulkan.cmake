@@ -72,6 +72,8 @@ ExternalProject_Add(external_spirv_tools
 
   PATCH_COMMAND ${PATCH_CMD} -p 1 -d
     <SOURCE_DIR> < ${PATCH_DIR}/spirv_tools_6962.diff
+  COMMAND ${PATCH_CMD} -p 1 -d
+    <SOURCE_DIR> < ${PATCH_DIR}/spirv_tools_compact_oversized_ids.diff
 
   CMAKE_ARGS
     -DCMAKE_INSTALL_PREFIX=${LIBDIR}/spirv_tools

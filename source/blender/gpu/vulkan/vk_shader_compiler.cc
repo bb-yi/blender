@@ -84,6 +84,7 @@ struct SPIRVSidecar {
 };
 
 static constexpr int64_t SPIRV_HEADER_WORD_COUNT = 5;
+static constexpr uint32_t SPIRV_MAX_ID_BOUND = 0x3fffff;
 
 static uint32_t spirv_target_version_get()
 {
@@ -137,7 +138,7 @@ static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_e
   Vector<uint32_t> binary(size / word_size);
   if (!spirv_file.seekg(0).read(reinterpret_cast<char *>(binary.data()), size) ||
       binary[0] != SpvMagicNumber || binary[1] != sidecar.spirv_version || binary[3] == 0 ||
-      binary[4] != 0)
+      binary[3] > SPIRV_MAX_ID_BOUND || binary[4] != 0)
   {
     CLOG_DEBUG(&LOG, "Ignoring invalid SPIR-V cache entry %s", spirv_path.c_str());
     return false;
@@ -422,7 +423,7 @@ static bool compile_ex(shaderc::Compiler &compiler,
   /* The cached SPIR-V binary contains an injected OpString, which depends on the shader name.
    * Include the name in the cache key so an entry is only reused for an identical result. This
    * also invalidates older caches that stored the SPIR-V without the injected OpString.
-   * Keep unoptimized results separate so an old optimized probe binary cannot bypass the
+   * Keep unoptimized results separate so an old optimized binary cannot bypass the
    * workaround above. */
   const std::string hash_extra = std::string("op_string:") + full_name +
                                  (do_optimize ? "" : ":unoptimized-v1");
@@ -452,9 +453,8 @@ static bool compile_ex(shaderc::Compiler &compiler,
    * Increasing the max id bound to a larger number to increase the internal arrays of the
    * compiler to work around the compiler crash.
    *
-   * NOTE: Test-files in #144614 and #143516 would surpass the default limit during compilation.
-   * The final optimized SPIR-V is far less than the default so be fine to be used on platforms
-   * with minimum spec.
+   * Test-files in #144614 and #143516 can exceed the default limit during optimization.
+   * The shipped optimizer compacts oversized ID ranges before emitting the binary.
    *
    * https://registry.khronos.org/SPIR-V/specs/1.0/SPIRV.html#_a_id_limits_a_universal_limits
    */
@@ -475,20 +475,33 @@ static bool compile_ex(shaderc::Compiler &compiler,
    * floating point instructions, which would then turn denormal literals into zero. That happens
    * for example with the `1.17549435e-38` guard inside OCIO generated for the Filmic view
    * transform. */
-  {
+  const auto compile_glsl = [&]() {
     ScopedNoFlushToZero scoped_no_flush_to_zero;
-    shader_module.compilation_result = compiler.CompileGlslToSpv(
-        sources, stage, full_name.c_str(), options);
+    return compiler.CompileGlslToSpv(sources, stage, full_name.c_str(), options);
+  };
+  const auto exceeds_id_limit = [](const shaderc::SpvCompilationResult &result) {
+    return result.GetCompilationStatus() == shaderc_compilation_status_success &&
+           result.begin()[3] > SPIRV_MAX_ID_BOUND;
+  };
+  shader_module.compilation_result = compile_glsl();
+  if (do_optimize && exceeds_id_limit(shader_module.compilation_result)) {
+    options.SetOptimizationLevel(shaderc_optimization_level_zero);
+    shader_module.compilation_result = compile_glsl();
   }
-  bool compilation_succeeded = shader_module.compilation_result.GetCompilationStatus() ==
-                               shaderc_compilation_status_success;
-  if (compilation_succeeded) {
+  if (exceeds_id_limit(shader_module.compilation_result)) {
+    CLOG_ERROR(&LOG, "Shader '%s' exceeds the SPIR-V ID limit", full_name.c_str());
+    return false;
+  }
+  if (shader_module.compilation_result.GetCompilationStatus() == shaderc_compilation_status_success)
+  {
     /* Copy the compiled SPIR-V code into spirv_binary so it can be post-processed.
      * The function VKShaderModule::finalize prefers spirv_binary when it is not empty. */
     const uint32_t *begin = shader_module.compilation_result.begin();
     const uint32_t *end = shader_module.compilation_result.end();
     Span<uint32_t> compilation_result_span(begin, end - begin);
-    if ((G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) == 0) {
+    if ((G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) == 0 &&
+        compilation_result_span[3] < SPIRV_MAX_ID_BOUND)
+    {
       const VKDevice &device = VKBackend::get().device;
       const bool stage_use_ray_query = stage != shaderc_geometry_shader &&
                                        shader.use_ray_query_get();
@@ -510,8 +523,9 @@ static bool compile_ex(shaderc::Compiler &compiler,
 #endif
 
     write_spirv_to_disk(shader_module);
+    return true;
   }
-  return compilation_succeeded;
+  return false;
 }
 
 bool VKShaderCompiler::compile_module(VKShader &shader,
