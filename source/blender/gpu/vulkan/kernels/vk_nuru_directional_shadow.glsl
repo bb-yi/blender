@@ -640,13 +640,18 @@ void main()
   /* There is no valid conditional distribution when the entire disk is below the facet.
    * Keep the geometric result in that case. All remapped directions remain in the emitter. */
   const bool conditional_sun = smooth_receiver && hemisphere_cut < 0.9999;
+  const float facet_coverage = conditional_sun ? 1.0 - sun_disk_cdf(hemisphere_cut) : 1.0;
   const float smooth_coverage = conditional_sun ?
       1.0 - sun_disk_cdf(sun_disk_cut(dot(sun_center, receiver.Ns), sun_radius)) : 1.0;
+  /* Fade only the last sliver of the disk. A nearly tangent slice has too little
+   * directional support, but a broader fade would expose the facet boundary again. */
+  const float receiver_coverage = mix(
+      facet_coverage, smooth_coverage, smoothstep(0.0, 0.007, facet_coverage));
 #endif
   for (int sample_index = 0; sample_index < sample_count; sample_index++) {
 #ifdef NURU_SOFT_TERMINATOR
     vec3 sample_dir = sample_directional_shadow_direction(sample_pixel, sample_index);
-    if (conditional_sun && hemisphere_cut > -1.0 && smooth_coverage > 0.0) {
+    if (conditional_sun && hemisphere_cut > -1.0 && receiver_coverage > 0.0) {
       sample_dir = sample_sun_above_receiver(
           sun_center, receiver.Ng, sun_radius, hemisphere_cut, sample_dir);
     }
@@ -672,7 +677,7 @@ void main()
 #ifdef NURU_SOFT_TERMINATOR
   /* Apply the smooth-normal coverage to the conditional blocker visibility. The
    * complementary part of the disk contributes only to self shadow. */
-  visibility = mix(vec4(0.0, 0.0, 0.0, 1.0), visibility, smooth_coverage);
+  visibility = mix(vec4(0.0, 0.0, 0.0, 1.0), visibility, receiver_coverage);
 #endif
   imageStore(shadow_visibility_img,
              ivec3(ivec2(tid), int(uint(uniforms.resolution_layer.z))),
