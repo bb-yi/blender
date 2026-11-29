@@ -262,7 +262,7 @@ GHOST_WindowWin32::~GHOST_WindowWin32()
   }
 
   if (bar_) {
-    bar_->SetProgressState(h_wnd_, TBPF_NOPROGRESS);
+    endProgressBar();
     bar_->Release();
     bar_ = nullptr;
   }
@@ -1197,6 +1197,7 @@ GHOST_TSuccess GHOST_WindowWin32::setProgressBar(float progress)
 {
   /* #SetProgressValue sets state to #TBPF_NORMAL automatically. */
   if (bar_ && S_OK == bar_->SetProgressValue(h_wnd_, 10000 * progress, 10000)) {
+    taskbar_progress_visible_ = true;
     return GHOST_kSuccess;
   }
 
@@ -1205,7 +1206,13 @@ GHOST_TSuccess GHOST_WindowWin32::setProgressBar(float progress)
 
 GHOST_TSuccess GHOST_WindowWin32::endProgressBar()
 {
+  /* The job loop also clears idle windows. Only send the change to the taskbar once. */
+  if (!taskbar_progress_visible_) {
+    return GHOST_kSuccess;
+  }
+
   if (bar_ && S_OK == bar_->SetProgressState(h_wnd_, TBPF_NOPROGRESS)) {
+    taskbar_progress_visible_ = false;
     return GHOST_kSuccess;
   }
 

@@ -394,6 +394,7 @@ class GHOST_WindowWin32 : public GHOST_Window {
 
   /** ITaskbarList3 structure for progress bar. */
   ITaskbarList3 *bar_;
+  bool taskbar_progress_visible_ = false;
 
   static const wchar_t *s_windowClassName;
   static const int s_maxTitleLength;
