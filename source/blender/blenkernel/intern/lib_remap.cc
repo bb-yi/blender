@@ -24,6 +24,7 @@
 #include "BKE_lib_query.hh"
 #include "BKE_lib_remap.hh"
 #include "BKE_main.hh"
+#include "BKE_main_invariants.hh"
 #include "BKE_material.hh"
 #include "BKE_mball.hh"
 #include "BKE_modifier.hh"
@@ -641,9 +642,11 @@ static void libblock_remap_foreach_idpair(ID *old_id, ID *new_id, Main *bmain, i
   /* XXX Yuck!!!! nodetree update can do pretty much any thing when talking about py nodes,
    *     including creating new data-blocks (see #50385), so we need to unlock main here. :(
    *     Why can't we have re-entrent locks? */
-  BKE_main_unlock(bmain);
-  libblock_remap_data_postprocess_nodetree_update(bmain, new_id);
-  BKE_main_lock(bmain);
+  if (GS(old_id->name) != ID_IM) {
+    BKE_main_unlock(bmain);
+    libblock_remap_data_postprocess_nodetree_update(bmain, new_id);
+    BKE_main_lock(bmain);
+  }
 
   /* Full rebuild of DEG! */
   DEG_relations_tag_update(bmain);
@@ -659,6 +662,14 @@ void BKE_libblock_remap_multiple_locked(Main *bmain, IDRemapper &mappings, const
   }
 
   libblock_remap_data(bmain, nullptr, ID_REMAP_TYPE_REMAP, mappings, remap_flags);
+
+  if (mappings.contains_mappings_for_any(FILTER_ID_IM) &&
+      (remap_flags & ID_REMAP_SKIP_UPDATE_TAGGING) == 0)
+  {
+    BKE_main_unlock(bmain);
+    BKE_main_ensure_invariants(*bmain);
+    BKE_main_lock(bmain);
+  }
 
   mappings.iter([&](ID *old_id, ID *new_id) {
     libblock_remap_foreach_idpair(old_id, new_id, bmain, remap_flags);
