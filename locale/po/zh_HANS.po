@@ -169996,11 +169996,17 @@ msgstr "阴影质量"
 msgid "PCF Radius"
 msgstr "PCF 半径"
 
-msgid "Filter radius in shadow-map texels. For PCSS and VSSM this limits the automatic penumbra radius. Negative uses the light filter or automatic contact hardening; zero disables the material filter"
-msgstr "以阴影贴图纹素计的过滤半径。在 PCSS 和 VSSM 中限制自动半影的最大半径。负值沿用灯光过滤或自动接触硬化，零关闭材质过滤"
+msgid "Smooth Self Shadow Boundary"
+msgstr "平滑自身阴影边界"
 
-msgid "Use Eevee's built-in shadow evaluation. PCF Radius -1 inherits the light's Filter, 0 disables PCF, and positive values override the radius in shadow-map texels"
-msgstr "使用 EEVEE 原生阴影。PCF 半径为 -1 时沿用灯光的过滤设置，为 0 时关闭 PCF，正值以阴影贴图纹素为单位覆盖半径"
+msgid "Use the shading normal to shape the self-shadow boundary in the Shadow and Self Shadow outputs while retaining geometric occlusion"
+msgstr "用着色法线塑造阴影与自身阴影输出中的自身明暗边界，同时保留几何遮挡"
+
+msgid "Filter radius in shadow-map texels. For PCSS and VSSM this limits the automatic penumbra radius. Negative uses the light filter or automatic contact hardening. Built-in hardware shadows only filter with positive values; zero disables the material filter"
+msgstr "以阴影贴图纹素计的过滤半径。在 PCSS 和 VSSM 中限制自动半影的最大半径。负值沿用灯光过滤或自动接触硬化。内置硬件阴影仅在半径为正时应用材质过滤，零关闭材质过滤"
+
+msgid "Use Eevee's built-in shadow evaluation. PCF Radius -1 inherits the light's Filter for shadow maps. For hardware shadows, only positive values enable the material filter"
+msgstr "使用 EEVEE 内置阴影。阴影贴图的 PCF 半径为 -1 时沿用灯光的过滤设置。硬件阴影仅在半径为正时启用材质过滤"
 
 msgid "Use native Eevee shadow ray tracing with the light's Filter and the node's Shadow Samples; this is filtered sampling, not blocker-search PCSS"
 msgstr "使用 EEVEE 原生阴影光线追踪，沿用灯光过滤和节点阴影采样数；这是过滤采样，不是搜索遮挡物的 PCSS"

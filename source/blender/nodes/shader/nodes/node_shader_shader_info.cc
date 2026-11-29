@@ -34,7 +34,8 @@ static void node_declare(NodeDeclarationBuilder &b)
       .max(64.0f)
       .description("Filter radius in shadow-map texels. For PCSS and VSSM this limits the "
                    "automatic penumbra radius. Negative uses the light filter or automatic "
-                   "contact hardening; zero disables the material filter");
+                   "contact hardening. Built-in hardware shadows only filter with positive "
+                   "values; zero disables the material filter");
   b.add_input<decl::Float>("Max Penumbra"_ustr)
       .default_value(0.25f).min(0.0f).max(10000.0f)
       .description("Maximum contact-hardening filter radius in world units");
@@ -80,6 +81,7 @@ static void node_shader_buts(ui::Layout &layout, bContext *context, PointerRNA *
   mode_row.label(RNA_property_ui_name(mode_prop, ptr), ICON_NONE);
   mode_row.context_ptr_set("shader_info_shadow_node", ptr);
   mode_row.menu_fn(mode_label ? mode_label : "", ICON_DOWNARROW_HLT, draw_shadow_mode_menu, nullptr);
+  layout.prop(ptr, "use_smooth_self_shadow", ui::ITEM_R_ICON_NEVER, std::nullopt, ICON_NONE);
 
   if (shadow_mode == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED ||
       shadow_mode >= SHD_SHADER_INFO_SHADOW_PCF)
@@ -123,8 +125,11 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
                                       min_ii(node->custom2, stable_shadow_sample_max) :
                                       stable_shadow_sample_fallback;
   const float stable_shadow_samples = float(shadow_sample_count);
-  NodeShaderShaderInfo *storage = static_cast<NodeShaderShaderInfo *>(node->storage);
+  const auto *storage = static_cast<const NodeShaderShaderInfo *>(node->storage);
   const float lightgroup_id_value = float(storage != nullptr ? max_ii(storage->lightgroup_id, 0) : 0);
+  const float smooth_self_shadow = float(
+      (out[1].hasoutput || out[5].hasoutput) &&
+      (storage == nullptr || !(storage->flag & SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW)));
   const bool shadow_outputs = out[1].hasoutput || out[5].hasoutput || out[6].hasoutput;
   const bool cache_eligible = default_surface && shadow_outputs &&
                               node->custom1 == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED;
@@ -182,6 +187,7 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
                         GPU_constant(&lightgroup_id_value),
                         GPU_constant(&cache_eligible_value),
                         hardware_shadow,
+                        GPU_constant(&smooth_self_shadow),
                         GPU_kernel_globals(),
                         GPU_shading_data());
 }

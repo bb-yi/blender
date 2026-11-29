@@ -23,8 +23,8 @@ def test_builtin_and_soft(output, hardware=True):
     scene.eevee.ray_tracing_options.use_hardware_shadows = hardware
     scene.eevee.hardware_raytracing_shadow_samples = 16
     lamp = bpy.data.objects["TestLight0"].data
-    node = next(node for node in bpy.data.objects["Receiver"].active_material.node_tree.nodes
-                if node.bl_idname == "ShaderNodeShaderInfo")
+    tree = bpy.data.objects["Receiver"].active_material.node_tree
+    node = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeShaderInfo")
     for mode, label in (("TEMPORAL", "built-in"), ("SOFT_FILTERED", "soft-filtered")):
         node.shadow_mode = mode
         node.inputs[3].default_value = -1
@@ -32,6 +32,23 @@ def test_builtin_and_soft(output, hardware=True):
         sharp, _ = render_mask(scene, output / f"{label}-zero.exr")
         lamp.shadow_filter_radius = 8
         blurred, _ = render_mask(scene, output / f"{label}-wide.exr")
+        if hardware and mode == "TEMPORAL":
+            np.testing.assert_array_equal(sharp, blurred)
+            node.inputs["PCF Radius"].default_value = 0
+            zero, _ = render_mask(scene, output / "built-in-explicit-zero.exr")
+            np.testing.assert_array_equal(sharp, zero)
+
+            # A linked world position requires a direct material query even at radius zero.
+            geometry = tree.nodes.new("ShaderNodeNewGeometry")
+            tree.links.new(geometry.outputs["Position"], node.inputs["World Position"])
+            direct_zero, _ = render_mask(scene, output / "built-in-position-zero.exr")
+            node.inputs["PCF Radius"].default_value = -1
+            direct_default, _ = render_mask(scene, output / "built-in-position-default.exr")
+            np.testing.assert_array_equal(direct_zero, direct_default)
+            tree.nodes.remove(geometry)
+
+            node.inputs["PCF Radius"].default_value = 8
+            blurred, _ = render_mask(scene, output / "built-in-explicit-wide.exr")
         assert np.abs(sharp[32:-32, :, 0] - blurred[32:-32, :, 0]).max() > .15, label
         assert np.max(np.abs(blurred[:, :, 0] - blurred[:, :, 2])) < .008, label
         if mode == "SOFT_FILTERED":
@@ -69,6 +86,40 @@ def test_signed_moments(output):
     assert np.mean(np.abs(values["MSM"][edge] - values["PCF"][edge])) < .05
 
 
+def test_smooth_self_shadow(output, hardware):
+    scene = fixture(64, light_count=2)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = hardware
+    scene.eevee.use_hardware_raytracing_shadows = hardware
+    bpy.data.objects["Blocker"].location.x = 2.0
+    receiver = bpy.data.objects["Receiver"]
+    first = bpy.data.objects["TestLight0"]
+    second = bpy.data.objects["TestLight1"]
+    first.rotation_euler.y = 0.5
+    second.rotation_euler.y = -0.5
+
+    tree = receiver.active_material.node_tree
+    info = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeShaderInfo")
+    normal = tree.nodes.new("ShaderNodeCombineXYZ")
+    normal.inputs["X"].default_value = 1.0
+    tree.links.new(normal.outputs[0], info.inputs["Normal"])
+
+    label = "hwrt" if hardware else "map"
+    assert info.use_smooth_self_shadow
+    on, _ = render_mask(scene, output / f"smooth-self-{label}-on.exr")
+    info.use_smooth_self_shadow = False
+    off, _ = render_mask(scene, output / f"smooth-self-{label}-off.exr")
+    np.testing.assert_array_equal(on[:, :, 2], off[:, :, 2])
+    np.testing.assert_allclose(off[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
+    np.testing.assert_allclose(on[32, 32, :3], [0.5, 0.5, 1.0], atol=0.004)
+
+    info.use_smooth_self_shadow = True
+    second.data.use_shadow = False
+    unshadowed_light, _ = render_mask(scene, output / f"smooth-self-{label}-no-shadow-light.exr")
+    np.testing.assert_allclose(unshadowed_light[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
+
+
 if __name__ == "__main__":
     gpu.init()
     if not bpy.context.scene.eevee.is_hardware_raytracing_supported:
@@ -78,4 +129,6 @@ if __name__ == "__main__":
     run(output, hardware=True)
     test_builtin_and_soft(output)
     test_signed_moments(output)
+    test_smooth_self_shadow(output, hardware=True)
+    test_smooth_self_shadow(output, hardware=False)
     print("HWRT_NINE_SHADOW_METHODS_OK", flush=True)

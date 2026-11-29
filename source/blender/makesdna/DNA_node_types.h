@@ -896,6 +896,10 @@ enum NodeShaderInfoShadowMode {
   SHD_SHADER_INFO_SHADOW_CHS = 9,
 };
 
+enum NodeShaderInfoFlag {
+  SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW = 1 << 0,
+};
+
 enum NodePrincipledNPRDiffuseMapping {
   SHD_PRINCIPLED_NPR_DIFFUSE_SIMPLE = 0,
   SHD_PRINCIPLED_NPR_DIFFUSE_RAMP = 1,
@@ -3481,7 +3485,7 @@ struct NodeShaderShaderInfo {
   DNA_DEFINE_CXX_METHODS(NodeShaderShaderInfo)
 
   int lightgroup_id = 0;
-  int _pad = 0;
+  int flag = 0;
 };
 
 struct NodeRadialTiling {

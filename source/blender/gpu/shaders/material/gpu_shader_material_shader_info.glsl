@@ -183,6 +183,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                             float max_penumbra,
                             float cache_eligible,
                             float use_hardware_shadow,
+                            float smooth_self_shadow,
                             float3 &diffuse_shading_sum,
                             float &visibility_sum,
                             float &self_shadow_sum,
@@ -260,9 +261,16 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
   if (diffuse_power >= LIGHT_ATTENUATION_THRESHOLD &&
       surface_attenuation > LIGHT_ATTENUATION_THRESHOLD)
   {
+    /* Add the shading-normal horizon to the existing self-occlusion for this light. */
+    const float horizon_shadow = float(smooth_self_shadow > 0.5f && ndotl <= 0.0f);
 #if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
-    bool query_here = use_hardware_shadow > 1.5f || !shader_info_shadow_is_builtin(shadow_mode) ||
-                      (pcf_radius < 0.0f ? light.filter_radius : pcf_radius) > 0.0f || normal_offset != 0.0f;
+    const bool builtin = shader_info_shadow_is_builtin(shadow_mode);
+    /* The light's shadow-map filter moves the ray along the receiver's tangent plane.
+     * Use the actual surface position for built-in hardware shadows unless the node
+     * explicitly requests a filter. Keep emitter sampling independent of this radius. */
+    const float hardware_pcf_radius = builtin ? max(pcf_radius, 0.0f) : pcf_radius;
+    bool query_here = use_hardware_shadow > 1.5f || !builtin ||
+                      hardware_pcf_radius > 0.0f || normal_offset != 0.0f;
 #  if defined(MAT_DEPTH) || defined(MAT_DEPTH_OFFSET)
     query_here = true;
 #  endif
@@ -275,11 +283,12 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
       float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
           eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
               shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
-              int(shadow_mode), pcf_radius, max_penumbra,
-              shader_info_shadow_is_builtin(shadow_mode) ? 0 : int(stable_shadow_samples), sd.frag_co.xy);
-      visibility_sum += classified.x * diffuse_weight;
+              int(shadow_mode), hardware_pcf_radius, max_penumbra,
+              builtin ? 0 : int(stable_shadow_samples), sd.frag_co.xy);
+      const float self_horizon = light.hwrt_shadow_layer >= 0 ? horizon_shadow : 0.0f;
+      visibility_sum += classified.x * (1.0f - self_horizon) * diffuse_weight;
       shadow_weight_sum += diffuse_weight;
-      self_shadow_sum += classified.y * surface_attenuation * diffuse_weight;
+      self_shadow_sum += max(classified.y, self_horizon) * surface_attenuation * diffuse_weight;
       cast_shadow_sum += classified.z * surface_attenuation * diffuse_weight;
       return;
     }
@@ -317,10 +326,10 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                                  float3(-1.0f);
 #endif
     if (hardware_shadow.x >= 0.0f) {
-      visibility_sum += hardware_shadow.x * diffuse_weight;
+      visibility_sum += hardware_shadow.x * (1.0f - horizon_shadow) * diffuse_weight;
       shadow_weight_sum += diffuse_weight;
 #if defined(SHADOW_CASTER_CLASSIFY)
-      self_shadow_sum += hardware_shadow.y * surface_attenuation * diffuse_weight;
+      self_shadow_sum += max(hardware_shadow.y, horizon_shadow) * surface_attenuation * diffuse_weight;
 #  if defined(MAT_SHADER_INFO_HARDWARE_CAST_OVERLAP) && defined(GPU_FRAGMENT_SHADER)
       int3 overlap_coord = int3(int2(sd.frag_co.xy), light.hwrt_shadow_layer);
       if (all(lessThan(overlap_coord, textureSize(shader_info_hardware_overlap_tx, 0)))) {
@@ -357,6 +366,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                                                  classify, kg.resource_id_get(sd),
                                                  min(pcf_radius, 64.0f));
     }
+    const float self_horizon = light.tilemap_index != LIGHT_NO_SHADOW ? horizon_shadow : 0.0f;
 #if defined(SHADOW_CASTER_CLASSIFY)
     ShaderInfoShadowClassification classification;
     if (shadow_sample.x >= 0.0f) {
@@ -377,7 +387,8 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                                                                 stable_shadow_samples);
     }
     float visibility = classification.visibility;
-    self_shadow_sum += classification.self_shadow * surface_attenuation * diffuse_weight;
+    self_shadow_sum += max(classification.self_shadow, self_horizon) * surface_attenuation *
+                       diffuse_weight;
     cast_shadow_sum += classification.cast_shadow * surface_attenuation * diffuse_weight;
 #else
     float visibility = shadow_sample.x >= 0.0f ? shadow_sample.x :
@@ -392,7 +403,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                                                                         shadow_mode,
                                                                         stable_shadow_samples);
 #endif
-    visibility_sum += visibility * diffuse_weight;
+    visibility_sum += visibility * (1.0f - self_horizon) * diffuse_weight;
     shadow_weight_sum += diffuse_weight;
   }
 }
@@ -427,6 +438,7 @@ void node_shader_info(float3 position,
                       float lightgroup_id_value,
                       float cache_eligible,
                       float use_hardware_shadow,
+                      float smooth_self_shadow,
                       [[resource_table]] KernelGlobals &kg, ShadingData &sd,
                       out float4 diffuse_shading,
                       out float shadow,
@@ -496,6 +508,7 @@ void node_shader_info(float3 position,
                            max_penumbra,
                            cache_eligible,
                            use_hardware_shadow,
+                           smooth_self_shadow,
                            diffuse_shading_sum,
                            visibility_sum,
                            self_shadow_sum,
@@ -522,6 +535,7 @@ void node_shader_info(float3 position,
                            max_penumbra,
                            cache_eligible,
                            use_hardware_shadow,
+                           smooth_self_shadow,
                            diffuse_shading_sum,
                            visibility_sum,
                            self_shadow_sum,
@@ -582,6 +596,7 @@ void node_shader_info(float3 position,
                    shadow_mode,
                    stable_shadow_samples,
                    lightgroup_id_value,
+                   0.0f,
                    0.0f,
                    0.0f,
                    kg,

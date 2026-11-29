@@ -11205,8 +11205,8 @@ static void def_sh_shader_info(BlenderRNA * /*brna*/, StructRNA *srna)
        "TEMPORAL",
        0,
        "Built-in",
-       "Use Eevee's built-in shadow evaluation. PCF Radius -1 inherits the light's Filter, "
-       "0 disables PCF, and positive values override the radius in shadow-map texels"},
+       "Use Eevee's built-in shadow evaluation. PCF Radius -1 inherits the light's Filter "
+       "for shadow maps. For hardware shadows, only positive values enable the material filter"},
       {SHD_SHADER_INFO_SHADOW_SOFT_FILTERED,
        "SOFT_FILTERED",
        0,
@@ -11251,6 +11251,16 @@ static void def_sh_shader_info(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   RNA_def_struct_sdna_from(srna, "NodeShaderShaderInfo", "storage");
+
+  prop = RNA_def_property(srna, "use_smooth_self_shadow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "flag", SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop,
+                           "Smooth Self Shadow Boundary",
+                           "Use the shading normal to shape the self-shadow boundary in the "
+                           "Shadow and Self Shadow outputs while retaining geometric occlusion");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "lightgroup_id", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_funcs(prop,
