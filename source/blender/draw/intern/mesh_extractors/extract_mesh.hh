@@ -353,7 +353,8 @@ gpu::VertBufPtr extract_edit_data_subdiv(const MeshRenderData &mr,
 
 gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
                                  const MeshBatchCache &cache,
-                                 bool use_hq);
+                                 bool use_hq,
+                                 TaskGraph *task_graph = nullptr);
 gpu::VertBufPtr extract_tangents_subdiv(const MeshRenderData &mr,
                                         const DRWSubdivCache &subdiv_cache,
                                         const MeshBatchCache &cache);

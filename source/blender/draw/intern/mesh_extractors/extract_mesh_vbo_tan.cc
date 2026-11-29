@@ -9,6 +9,7 @@
 #include <climits>
 
 #include "BLI_string.hh"
+#include "BLI_task_c.hh"
 
 #include "GPU_attribute_convert.hh"
 
@@ -18,16 +19,46 @@
 #include "BKE_mesh.hh"
 #include "BKE_mesh_tangent.hh"
 
+#include "DRW_render.hh"
 #include "extract_mesh.hh"
 
 #include "draw_subdivision.hh"
 
 namespace blender::draw {
 
+static Array<Array<float4>> mesh_uv_tangents(const Mesh &mesh,
+                                             Span<bool> sharp_faces,
+                                             Span<float3> face_normals,
+                                             Span<float3> corner_normals,
+                                             Span<StringRef> uv_names)
+{
+  Array<VArraySpan<float2>> uv_maps(uv_names.size());
+  Array<Span<float2>> uv_map_spans(uv_names.size());
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  for (const int i : uv_names.index_range()) {
+    uv_maps[i] = *attributes.lookup<float2>(uv_names[i], bke::AttrDomain::Corner);
+    uv_map_spans[i] = uv_maps[i];
+  }
+  return bke::mesh::calc_uv_tangents(mesh.vert_positions(),
+                                     mesh.faces(),
+                                     mesh.corner_verts(),
+                                     mesh.corner_tris(),
+                                     mesh.corner_tri_faces(),
+                                     sharp_faces,
+                                     mesh.vert_normals(),
+                                     face_normals,
+                                     corner_normals,
+                                     uv_map_spans);
+}
+
+static void pack_tangents(gpu::VertBuf &vbo, Span<Array<float4>> tangents, bool use_hq);
+
 static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
                                                     const MeshBatchCache &cache,
                                                     GPUVertFormat *format,
-                                                    gpu::VertAttrType gpu_attr_type)
+                                                    gpu::VertAttrType gpu_attr_type,
+                                                    TaskGraph *task_graph = nullptr,
+                                                    gpu::VertBufPtr *deferred_vbo = nullptr)
 {
   GPU_vertformat_deinterleave(format);
 
@@ -120,23 +151,62 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
         mr.bm, mr.edit_bmesh->looptris, mr.bm_face_normals, mr.bm_loop_normals, uv_names);
   }
   else {
-    Array<VArraySpan<float2>> uv_maps(uv_names.size());
-    Array<Span<float2>> uv_map_spans(uv_names.size());
-    const bke::AttributeAccessor attributes = mr.mesh->attributes();
-    for (const int i : uv_names.index_range()) {
-      uv_maps[i] = *attributes.lookup<float2>(uv_names[i], bke::AttrDomain::Corner);
-      uv_map_spans[i] = uv_maps[i];
+    const size_t result_bytes = size_t(mr.corners_num) * uv_names.size() * sizeof(float4);
+    if (task_graph && mr.corners_num >= 2048 &&
+        DRWContext::get_active().reserve_deferred_tangent_result(result_bytes))
+    {
+      struct Job {
+        const Mesh &mesh;
+        Span<float3> face_normals;
+        Span<float3> corner_normals;
+        Vector<std::string> uv_names;
+        Array<Array<float4>> tangents;
+        gpu::VertBuf *output;
+        bool use_hq;
+      };
+      deferred_vbo->reset(GPU_vertbuf_create_with_format(*format));
+      gpu::VertBuf *output = deferred_vbo->get();
+      GPU_vertbuf_data_alloc(*output, mr.corners_num);
+      auto *job = new Job{*mr.mesh,
+                          mr.face_normals,
+                          mr.corner_normals,
+                          {},
+                          {},
+                          output,
+                          gpu_attr_type == gpu::VertAttrType::SNORM_16_16_16_16};
+      for (const StringRef name : uv_names) {
+        job->uv_names.append(std::string(name));
+      }
+      GPU_vertbuf_handle_ref_add(output);
+      TaskNode *task = BLI_task_graph_node_create(
+          task_graph,
+          [](void *data) {
+            Job &job = *static_cast<Job *>(data);
+            Vector<StringRef> names;
+            for (const std::string &name : job.uv_names) {
+              names.append(name);
+            }
+            const VArraySpan<bool> sharp_faces = *job.mesh.attributes().lookup<bool>(
+                "sharp_face", bke::AttrDomain::Face);
+            job.tangents = mesh_uv_tangents(
+                job.mesh, sharp_faces, job.face_normals, job.corner_normals, names);
+          },
+          job,
+          [](void *data) {
+            Job *job = static_cast<Job *>(data);
+            /* Publish on the draw thread after joining. A later request for the same mesh may
+             * have cleared this VBO while the CPU job ran. */
+            if (job->output->flag != GPU_VERTBUF_INVALID) {
+              pack_tangents(*job->output, job->tangents.as_span(), job->use_hq);
+            }
+            GPU_vertbuf_handle_ref_remove(job->output);
+            delete job;
+          });
+      BLI_task_graph_node_push_work(task);
+      return {};
     }
-    results = bke::mesh::calc_uv_tangents(mr.vert_positions,
-                                          mr.faces,
-                                          mr.corner_verts,
-                                          mr.mesh->corner_tris(),
-                                          mr.mesh->corner_tri_faces(),
-                                          mr.sharp_faces,
-                                          mr.mesh->vert_normals(),
-                                          mr.face_normals,
-                                          mr.corner_normals,
-                                          uv_map_spans);
+    results = mesh_uv_tangents(
+        *mr.mesh, mr.sharp_faces, mr.face_normals, mr.corner_normals, uv_names);
   }
 
   if (format->attr_len == 0) {
@@ -146,25 +216,14 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
   return results;
 }
 
-gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
-                                 const MeshBatchCache &cache,
-                                 const bool use_hq)
+static void pack_tangents(gpu::VertBuf &vbo, Span<Array<float4>> tangents, const bool use_hq)
 {
-  gpu::VertAttrType gpu_attr_type = use_hq ? gpu::VertAttrType::SNORM_16_16_16_16 :
-                                             gpu::VertAttrType::SNORM_10_10_10_2;
-
-  GPUVertFormat format = {0};
-  const Array<Array<float4>> tangents = extract_tan_init_common(mr, cache, &format, gpu_attr_type);
-
-  gpu::VertBufPtr vbo = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
-  GPU_vertbuf_data_alloc(*vbo, mr.corners_num);
-
   if (use_hq) {
-    MutableSpan tan_data = vbo->data<short4>();
+    MutableSpan tan_data = vbo.data<short4>();
     int vbo_index = 0;
     for (const int i : tangents.index_range()) {
       const Span<float4> layer_data = tangents[i];
-      for (int corner = 0; corner < mr.corners_num; corner++) {
+      for (const int corner : layer_data.index_range()) {
         tan_data[vbo_index] = gpu::convert_normal<short4>(float3(layer_data[corner]));
         tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? SHRT_MAX : SHRT_MIN;
         vbo_index++;
@@ -173,11 +232,11 @@ gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
     BLI_assert(vbo_index == tan_data.size());
   }
   else {
-    MutableSpan tan_data = vbo->data<int1010102_norm>();
+    MutableSpan tan_data = vbo.data<int1010102_norm>();
     int vbo_index = 0;
     for (const int i : tangents.index_range()) {
       const Span<float4> layer_data = tangents[i];
-      for (int corner = 0; corner < mr.corners_num; corner++) {
+      for (const int corner : layer_data.index_range()) {
         tan_data[vbo_index] = gpu::convert_normal<int1010102_norm>(float3(layer_data[corner]));
         tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? 1 : -2;
         vbo_index++;
@@ -185,7 +244,24 @@ gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
     }
     BLI_assert(vbo_index == tan_data.size());
   }
+}
 
+gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
+                                 const MeshBatchCache &cache,
+                                 const bool use_hq,
+                                 TaskGraph *task_graph)
+{
+  const gpu::VertAttrType attr_type = use_hq ? gpu::VertAttrType::SNORM_16_16_16_16 :
+                                               gpu::VertAttrType::SNORM_10_10_10_2;
+  GPUVertFormat format = {};
+  gpu::VertBufPtr vbo;
+  const Array<Array<float4>> tangents = extract_tan_init_common(
+      mr, cache, &format, attr_type, task_graph, &vbo);
+  if (!vbo) {
+    vbo.reset(GPU_vertbuf_create_with_format(format));
+    GPU_vertbuf_data_alloc(*vbo, mr.corners_num);
+    pack_tangents(*vbo, tangents.as_span(), use_hq);
+  }
   return vbo;
 }
 

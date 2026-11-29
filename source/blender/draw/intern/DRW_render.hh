@@ -301,6 +301,8 @@ struct DRWContext {
   float last_submission_time_;
   DrawPerformanceMetrics performance_metrics_;
   double performance_sync_start_time_ = 0.0;
+  size_t tangent_result_budget_remaining_ = 0;
+  size_t tangent_result_fallback_bytes_ = 0;
 
   /* TODO(fclem): Private? */
  public:
@@ -453,6 +455,8 @@ struct DRWContext {
 
   /** Run the sync phase with data extraction. iter_callback defines which object to sync. */
   void sync(iter_callback_t iter_callback);
+  /** Reserve space for float tangent results retained until the extraction graph is destroyed. */
+  bool reserve_deferred_tangent_result(size_t bytes);
   /** Run enabled engine init and sync callbacks. iter_callback defines which object to sync. */
   void engines_init_and_sync(iter_callback_t iter_callback);
   /** Run enabled engine init and draw scene callbacks. */

@@ -8,18 +8,23 @@
  * \brief Extraction of Mesh data into VBO to feed to GPU.
  */
 
+#include <cstdlib>
+
 #include "BKE_attribute.hh"
 
 #include "DNA_mesh_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_view3d_types.h"
 
 #include "BLI_map.hh"
 #include "BLI_set.hh"
 #include "BLI_task.hh"
+#include "BLI_task_c.hh"
 
 #include "GPU_capabilities.hh"
 #include "GPU_debug.hh"
 
+#include "DRW_render.hh"
 #include "draw_cache_extract.hh"
 #include "draw_subdivision.hh"
 
@@ -108,7 +113,7 @@ static bool use_normals_simplify(const Scene &scene, const MeshRenderData &mr)
   return false;
 }
 
-void mesh_buffer_cache_create_requested(TaskGraph & /*task_graph*/,
+void mesh_buffer_cache_create_requested(TaskGraph &task_graph,
                                         const Scene &scene,
                                         MeshBatchCache &cache,
                                         MeshBufferCache &mbc,
@@ -254,6 +259,21 @@ void mesh_buffer_cache_create_requested(TaskGraph & /*task_graph*/,
     }
   }
 
+  const int tangent_index = vbos_to_create.as_span().first_index_try(VBOType::Tangents);
+  if (tangent_index != -1 && do_final && !is_editmode && !is_paint_mode && !use_hide &&
+      mr.extract_type == MeshExtractType::Mesh && DRWContext::is_active())
+  {
+    const DRWContext &ctx = DRWContext::get_active();
+    if (ctx.mode == DRWContext::VIEWPORT && ctx.v3d && ctx.v3d->shading.type == OB_RENDER &&
+        BLI_task_scheduler_num_threads() > 1 &&
+        !std::getenv("BLENDER_EEVEE_SYNC_TANGENTS"))
+    {
+      /* Queue CPU tangent calculations while the draw thread visits the remaining objects.
+       * DRWContext::sync joins the extraction graph before any material draws can use them. */
+      created_vbos[tangent_index] = extract_tangents(mr, cache, do_hq_normals, &task_graph);
+    }
+  }
+
   threading::parallel_for_each(vbos_to_create.index_range(), [&](const int i) {
     switch (vbos_to_create[i]) {
       case VBOType::Position:
@@ -286,7 +306,9 @@ void mesh_buffer_cache_create_requested(TaskGraph & /*task_graph*/,
         created_vbos[i] = extract_uv_maps(mr, cache);
         break;
       case VBOType::Tangents:
-        created_vbos[i] = extract_tangents(mr, cache, do_hq_normals);
+        if (!created_vbos[i]) {
+          created_vbos[i] = extract_tangents(mr, cache, do_hq_normals);
+        }
         break;
       case VBOType::SculptData:
         created_vbos[i] = extract_sculpt_data(mr);

@@ -2228,6 +2228,18 @@ static void drw_engines_cache_populate(draw::ObjectRef &ref,
   /* Batch generation for duplis happens after iter_callback. */
 }
 
+static constexpr size_t deferred_tangent_result_budget = 64 * 1024 * 1024;
+
+bool DRWContext::reserve_deferred_tangent_result(const size_t bytes)
+{
+  if (bytes > tangent_result_budget_remaining_) {
+    tangent_result_fallback_bytes_ += bytes;
+    return false;
+  }
+  tangent_result_budget_remaining_ -= bytes;
+  return true;
+}
+
 void DRWContext::sync(iter_callback_t iter_callback)
 {
   const bool capture = performance_metrics_.valid;
@@ -2243,6 +2255,8 @@ void DRWContext::sync(iter_callback_t iter_callback)
 
   DupliCacheManager dupli_handler;
   ExtractionGraph extraction;
+  tangent_result_budget_remaining_ = deferred_tangent_result_budget;
+  tangent_result_fallback_bytes_ = 0;
 
   /* Custom callback defines the set of object to sync. */
   iter_callback(dupli_handler, extraction);
@@ -2269,6 +2283,20 @@ void DRWContext::sync(iter_callback_t iter_callback)
   }
 
   extraction.work_and_wait();
+  const size_t deferred_tangent_bytes = deferred_tangent_result_budget -
+                                        tangent_result_budget_remaining_;
+  tangent_result_budget_remaining_ = 0;
+  if ((deferred_tangent_bytes || tangent_result_fallback_bytes_) &&
+      std::getenv("BLENDER_EEVEE_TANGENT_BUDGET_LOG"))
+  {
+    std::fprintf(stderr,
+                 "Draw tangent budget frame=%d budget_bytes=%zu deferred_bytes=%zu "
+                 "fallback_bytes=%zu\n",
+                 scene->r.cfra,
+                 deferred_tangent_result_budget,
+                 deferred_tangent_bytes,
+                 tangent_result_fallback_bytes_);
+  }
   if (capture) {
     const double phase_end = BLI_time_now_seconds();
     performance_metrics_.sync_extraction_wait_ms = (phase_end - phase_start) * 1000.0;
