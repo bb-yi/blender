@@ -22,6 +22,8 @@
 #include "draw_handle.hh"
 #include "draw_pass.hh"
 
+#include <memory>
+
 namespace blender::eevee {
 
 using namespace draw;
@@ -88,6 +90,8 @@ struct HardwareRaytraceSceneEntry {
   GPUMaterial *shadow_tint_material = nullptr;
   const blender::Material *raycast_alpha_material = nullptr;
   int raycast_batch_id = 0;
+  std::shared_ptr<gpu::Batch> shell_batch;
+  GPUMaterial *shell_geometry_material = nullptr;
 };
 
 class SyncModule {
@@ -96,6 +100,7 @@ class SyncModule {
   Vector<HardwareRaytraceSceneEntry> hardware_raytrace_scene_entries_;
   uint64_t hardware_raytrace_scene_signature_ = 0;
   uint64_t hardware_raytrace_sync_generation_ = 0;
+  bool pending_shadow_shells_ = false;
   const Object *untraced_shadow_caster_ = nullptr;
   /* Keep draws sharing a material and expansion budget batched together. */
   Map<std::pair<PassMain::Sub *, int>, PassMain::Sub *> tessellation_passes_;
@@ -112,6 +117,7 @@ class SyncModule {
 
   void begin_sync();
   void finalize_hardware_raytrace_scene_entries();
+  bool prepare_shadow_shell_batches();
   uint64_t hardware_raytrace_sync_generation() const
   {
     return hardware_raytrace_sync_generation_;
@@ -161,6 +167,8 @@ class SyncModule {
                                              gpu::Batch *geom,
                                              int material_slot,
                                              bool is_sculpt);
+  void capture_shadow_shell(const ObjectHandle &ob_handle, uint32_t blocker_set,
+                            const Material &material, gpu::Batch *batch, int material_slot);
 
   void geometry_call(PassMain::Sub *sub_pass,
                      gpu::Batch *geom,

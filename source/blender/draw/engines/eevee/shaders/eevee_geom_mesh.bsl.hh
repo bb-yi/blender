@@ -19,6 +19,10 @@ struct GeomMeshVertIn {
   [[attribute(1)]] float3 nor;
 };
 
+struct HardwareShellGeometry {
+  [[storage(29, write)]] float (&hardware_shell_positions)[];
+};
+
 [[vertex]] [[clip_control]] void geom_mesh(
     [[resource_table]] KernelGlobals &kg,
     [[resource_table]] const PipelineConstants &pipe,
@@ -31,6 +35,7 @@ struct GeomMeshVertIn {
     [[resource_table, condition(is_shadow_pipe)]] const GeomShadow &shadow,
     [[resource_table, condition(use_clip_plane)]] const ClipPlane &clip_srt,
     [[resource_table, condition(use_velocity)]] const GeometryVelocity &geo_vel,
+    [[resource_table, condition(write_hardware_shell_vertices)]] HardwareShellGeometry &shell,
     [[in]] const GeomMeshVertIn &vert_in,
     [[out]] VertOutCommon &interp,
     [[out, condition(is_shadow_pipe)]] VertOutShadow &shadow_iface,
@@ -91,6 +96,14 @@ struct GeomMeshVertIn {
   float3 displacement = nodetree_displacement(kg, sd);
   interp.P += displacement;
   interp.P_relative += displacement;
+  if (pipe.write_hardware_shell_vertices) [[static_branch]] {
+    const float3 local = obj.point_world_to_object(interp.P);
+    for (int axis = 0; axis < 3; axis++) {
+      shell.hardware_shell_positions[vert_id * 3 + axis] = local[axis];
+    }
+    out_position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+    return;
+  }
 
   if (pipe.use_clip_plane) [[static_branch]] {
     clip_interp.clip_distance = dot(clip_srt.clip_plane.plane, float4(interp.P, 1.0f));

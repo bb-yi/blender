@@ -602,7 +602,7 @@ HitResult trace_scene_closest(accelerationStructureEXT tlas,
     return invalid;
   }
   rayQueryEXT rq;
-  rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFFu, origin, t_min, direction, t_max);
+  rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFCu, origin, t_min, direction, t_max);
   int proceed_guard_rq = 4096;
   while (rayQueryProceedEXT(rq) && (proceed_guard_rq-- > 0)) {
   }

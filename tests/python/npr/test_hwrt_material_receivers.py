@@ -188,6 +188,79 @@ def test_shadow_coverage(directory):
         assert np.max(np.abs(pixels[32:64, 24:73] - [.5, 0, .5])) < .035, method
 
 
+def test_shell_displacement(directory):
+    scene = fixture(128, radius=0, classify=False)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    bpy.data.objects["Blocker"].hide_render = True
+    bpy.ops.mesh.primitive_plane_add(size=.5, location=(-.7, 0, .5))
+    caster = bpy.context.object
+    caster.visible_camera = False
+    material = emission_material("Offset shell", (0, 0, 0, 1))
+    caster.data.materials.append(material)
+    shell = material.node_tree.nodes.new("ShaderNodeOutputOutlineShell")
+    vector = material.node_tree.nodes.new("ShaderNodeCombineXYZ")
+    vector.inputs["X"].default_value = 1
+    material.node_tree.links.new(vector.outputs[0], shell.inputs["Displacement"])
+    shell.inputs["Strength"].default_value = 1.4
+    material.use_outline_shell_shadow = False
+    base, _ = render_mask(scene, directory / "shell-disabled.exr")
+    material.use_outline_shell_shadow = True
+    shadow, _ = render_mask(scene, directory / "shell-shifted.exr")
+    shell.inputs["Strength"].default_value = 0
+    collapsed, _ = render_mask(scene, directory / "shell-collapsed.exr")
+    region = np.s_[52:76, 72:105, 0]
+    assert (base[region] - shadow[region]).max() > .9
+    assert np.max(np.abs(base[region] - collapsed[region])) < .02
+    shell.inputs["Strength"].default_value = 1.4
+    shell.inputs["Alpha"].default_value = 0
+    clear, _ = render_mask(scene, directory / "shell-clear.exr")
+    assert np.max(np.abs(base[region] - clear[region])) < .02
+    shell.inputs["Alpha"].default_value = .5
+    soft, _ = render_mask(scene, directory / "shell-partial.exr")
+    core = (base[region] - shadow[region]) > .94
+    assert .42 < np.mean(soft[region][core]) < .58
+
+
+def test_shell_cold_texture(directory):
+    scene = fixture(96, radius=0, classify=False)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    bpy.data.objects["Blocker"].hide_render = True
+    bpy.ops.mesh.primitive_plane_add(size=.5, location=(-.7, 0, .5))
+    caster = bpy.context.object
+    caster.visible_camera = False
+    material = emission_material("Cold textured outline caster", (0, 0, 0, 1))
+    caster.data.materials.append(material)
+    tree = material.node_tree
+    shell = tree.nodes.new("ShaderNodeOutputOutlineShell")
+    shell.inputs["Strength"].default_value = 1.4
+    displacement = tree.nodes.new("ShaderNodeCombineXYZ")
+    tree.links.new(displacement.outputs[0], shell.inputs["Displacement"])
+    base, _ = render_mask(scene, directory / "shell-cold-base.exr")
+
+    texture_path = directory / "shell-displacement.png"
+    image = bpy.data.images.new("Shell displacement fixture", 4, 4)
+    image.pixels[:] = (1.0, 0.0, 0.0, 1.0) * 16
+    image.filepath_raw = str(texture_path)
+    image.file_format = "PNG"
+    image.save()
+    bpy.data.images.remove(image)
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    texture.image = bpy.data.images.load(str(texture_path), check_existing=False)
+    separate = tree.nodes.new("ShaderNodeSeparateColor")
+    tree.links.new(texture.outputs["Color"], separate.inputs["Color"])
+    tree.links.new(separate.outputs["Red"], displacement.inputs["X"])
+    material.use_outline_shell_shadow = True
+    assert not texture.image.has_data
+
+    shadow, _ = render_mask(scene, directory / "shell-cold-shadow.exr")
+    region = np.s_[39:57, 54:79, 0]
+    assert (base[region] - shadow[region]).max() > .9
+
+
 def test_planar_receiver(directory):
     scene = fixture(96, radius=0, classify=False)
     scene.eevee.use_raytracing = True
@@ -445,6 +518,7 @@ if __name__ == "__main__":
     directory = Path(os.environ["BLENDER_TEST_OUTPUT_DIR"])
     directory.mkdir(parents=True, exist_ok=True)
     cases = {"coverage": test_shadow_coverage, "planar": test_planar_receiver,
+             "shell": test_shell_displacement, "shell-cold": test_shell_cold_texture,
              "offset": test_receiver_position,
              "foreach": test_foreach_and_modes, "thickness": test_thickness, "glsl": test_glsl_visibility,
              "npr": test_forward_npr, "switches": test_mode_switches,

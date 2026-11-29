@@ -327,6 +327,8 @@ class RayTraceModule {
   Set<gpu::Shader *> material_shadow_shaders_;
   Map<const PassMain *, int64_t> material_shadow_tile_pixels_;
   int material_shadow_phase_ = 0;
+  PassMain shell_geometry_ps_{"Shadow.ShellGeometry"};
+  Framebuffer shell_geometry_fb_{"Shadow.ShellGeometry"};
   draw::StorageArrayBuffer<HardwareShadowTintHit, 4, true> material_shadow_hits_{"Shadow.MaterialHits"};
   draw::StorageArrayBuffer<uint, 4, true> material_shadow_heads_{"Shadow.MaterialHitIndex"};
   draw::StorageArrayBuffer<uint, 4> material_shadow_count_{"Shadow.MaterialHitCount"};
@@ -496,6 +498,8 @@ class RayTraceModule {
     return use_raytracing_ && (active_hardware_feature_mask() & RAYTRACE_EEVEE_HARDWARE_SHADOWS) != 0;
   }
   void resolve_shadow_backend();
+  void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
+                                 gpu::VertBuf *positions, ResourceHandle handle);
   template<typename Pass> void submit_material_pass(Pass &pass, View &view, bool depth_test = true);
   void bind_hardware_material_scene(PassMain::Sub &pass, GPUMaterial *material);
   void resolve_hardware_material_demand();

@@ -100,7 +100,7 @@ void main()
       continue;
     }
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, scene, gl_RayFlagsOpaqueEXT, 0xFFu, origin, ray_tmin, sample_dir, 100000.0);
+    rayQueryInitializeEXT(rq, scene, gl_RayFlagsOpaqueEXT, 0xFCu, origin, ray_tmin, sample_dir, 100000.0);
     int proceed_guard_rq = 4096;
     while (rayQueryProceedEXT(rq) && (proceed_guard_rq-- > 0)) {
     }

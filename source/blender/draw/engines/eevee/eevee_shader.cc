@@ -2036,6 +2036,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                  outline_shell);
   UNUSED_VARS(uuid_depth_offset_affect_lighting);
 
+  const bool capture_shell = pipeline_type == MAT_PIPE_HARDWARE_SHELL_GEOMETRY;
+  if (capture_shell) {
+    pipeline_type = MAT_PIPE_PREPASS_DEFERRED;
+  }
   /* Match the extra-key offset in shader_uuid_from_material_type(). */
   const bool stencil_writer_surface = pipeline_type == MAT_PIPE_PREPASS_DEFERRED &&
                                       geometry_type_has_surface(geometry_type) &&
@@ -2043,6 +2047,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   GPUCodegenOutput &codegen = *codegen_;
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
+  info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
   const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
                                 geometry_type == MAT_GEOM_MESH;
@@ -2139,7 +2144,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   if (shell_self_occlusion) {
     info.define("MAT_OUTLINE_SHELL_SELF_OCCLUSION");
   }
-  if (pipeline_type != MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH &&
+  if (!capture_shell && pipeline_type != MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH &&
       (outline_shell ? GPU_material_outline_shell_has_alpha(gpumat) :
                        (GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) ||
                         geometry_type == MAT_GEOM_GSPLAT)))

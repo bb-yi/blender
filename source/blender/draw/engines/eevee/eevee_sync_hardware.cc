@@ -963,8 +963,101 @@ void SyncModule::begin_sync()
   mesh_attribute_requests_ = 0;
   hardware_raytrace_sync_generation_++;
   hardware_raytrace_scene_entries_.clear();
+  pending_shadow_shells_ = false;
   hardware_raytrace_scene_signature_ = 0;
   untraced_shadow_caster_ = nullptr;
+}
+
+void SyncModule::capture_shadow_shell(const ObjectHandle &ob_handle, uint32_t blocker_set,
+                                      const Material &material, gpu::Batch *batch, int material_slot)
+{
+  blender::Material *blender_mat = GPU_material_get_material(material.outline_shell_shadow.gpumat);
+  GPUMaterial *geometry = inst_.shaders.material_shader_get(
+      blender_mat, blender_mat->nodetree, MAT_PIPE_HARDWARE_SHELL_GEOMETRY, MAT_GEOM_MESH,
+      MAT_PROBE_NONE, false, nullptr, false, true);
+  GPUMaterial *tint = material.has_outline_shell_transparent_shadows ?
+      inst_.shaders.material_shader_get(blender_mat, blender_mat->nodetree, MAT_PIPE_SHADOW_TINT,
+                                        MAT_GEOM_MESH, MAT_PROBE_NONE, false, nullptr, false, true) :
+      nullptr;
+  if (!geometry || GPU_material_status(geometry) != GPU_MAT_SUCCESS ||
+      (material.has_outline_shell_transparent_shadows && (!tint || GPU_material_status(tint) != GPU_MAT_SUCCESS)))
+  {
+    inst_.pipelines.require_native_shadows("unable to evaluate the outline shell caster", blender_mat->id.name + 2);
+    return;
+  }
+  inst_.manager->register_material_resources(geometry);
+  if (tint) {
+    inst_.manager->register_material_resources(tint);
+  }
+  for (const int instance : IndexRange(ob_handle.instances_count())) {
+    ResourceHandle handle = ob_handle.res_handle.sub_handle(instance);
+    HardwareRaytraceSceneEntry entry{ObjectKey(ob_handle, instance)};
+    entry.hit_eval_object = ob_handle.stable_hit_eval_object();
+    entry.batch = batch;
+    entry.shell_geometry_material = geometry;
+    entry.resource_handle = handle;
+    entry.object_to_world = ob_handle.object_to_world(instance);
+    entry.material_slot = material_slot;
+    entry.recalc = ID_RECALC_GEOMETRY;
+    entry.shadow_blocker_set = blocker_set;
+    entry.casts_shadow = true;
+    entry.visible_raycast = false;
+    entry.shadow_tint_material = tint;
+    entry.proxy_flags = GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL |
+                        (tint ? GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA : 0u);
+    hardware_raytrace_scene_entries_.append(std::move(entry));
+    pending_shadow_shells_ = true;
+  }
+}
+
+bool SyncModule::prepare_shadow_shell_batches()
+{
+  if (!pending_shadow_shells_) {
+    return false;
+  }
+  pending_shadow_shells_ = false;
+  GPUVertFormat position_format = {};
+  GPU_vertformat_attr_add(&position_format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  bool have_draws = false;
+  for (HardwareRaytraceSceneEntry &entry : hardware_raytrace_scene_entries_) {
+    if (!entry.shell_geometry_material) {
+      continue;
+    }
+    gpu::Batch *source = entry.batch;
+    uint vertices = 0;
+    Vector<gpu::VertBuf *> attributes;
+    for (gpu::VertBuf *buffer : source->verts) {
+      if (!buffer) {
+        continue;
+      }
+      const GPUVertFormat *format = GPU_vertbuf_get_format(buffer);
+      if (!vertices && GPU_vertformat_attr_id_get(format, "pos") >= 0) {
+        vertices = GPU_vertbuf_get_vertex_len(buffer);
+        if (format->attr_len == 1) {
+          continue;
+        }
+      }
+      attributes.append(buffer);
+    }
+    if (!vertices || attributes.size() >= GPU_BATCH_VBO_MAX_LEN) {
+      const std::string reason = std::string("outline caster vertex layout is unsupported (") +
+          GPU_material_get_name(entry.shell_geometry_material) + ")";
+      inst_.raytracing.report_hardware_shadow_error(reason.c_str());
+      return false;
+    }
+    gpu::VertBuf *positions = GPU_vertbuf_create_on_device(position_format, vertices);
+    gpu::Batch *shell = GPU_batch_create_ex(GPU_PRIM_TRIS, positions, source->elem, GPU_BATCH_OWNS_VBO);
+    for (gpu::VertBuf *attribute : attributes) {
+      GPU_batch_vertbuf_add(shell, attribute, false);
+    }
+    inst_.raytracing.add_shadow_shell_geometry(entry.shell_geometry_material, source, positions,
+                                               entry.resource_handle.sub_handle(0));
+    entry.shell_batch = std::shared_ptr<gpu::Batch>(shell, GPU_batch_discard);
+    entry.batch = shell;
+    hardware_raytrace_scene_signature_ = get_default_hash(hardware_raytrace_scene_signature_, shell);
+    have_draws = true;
+  }
+  return have_draws;
 }
 
 void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_handle,
@@ -976,6 +1069,10 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
 {
   if (geom == nullptr || !GPU_viewport_hardware_raytracing_support() || inst_.is_baking()) {
     return;
+  }
+  if (inst_.raytracing.use_hardware_shadows() && material.outline_shell_shadow.sub_pass &&
+      ob_handle.object->type == OB_MESH) {
+    capture_shadow_shell(ob_handle, shadow_blocker_set, material, geom, material_slot);
   }
   const bool casts_shadow = material.shadow.sub_pass != nullptr;
   const bool hardware_shadow_caster = inst_.raytracing.use_hardware_shadows() && casts_shadow;

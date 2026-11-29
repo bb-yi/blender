@@ -87,7 +87,7 @@ Hit trace_ray(vec3 P, vec3 L, float max_distance)
     return hit;
   }
   rayQueryEXT query;
-  rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xFFu, P, 0.0, L, max_distance);
+  rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xFCu, P, 0.0, L, max_distance);
   int guard = 4096;
   while (rayQueryProceedEXT(query) && guard-- > 0) {
   }

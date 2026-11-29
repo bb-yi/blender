@@ -62,6 +62,7 @@ struct GPUHardwareRaytraceShadowAlpha {
 static constexpr uint32_t GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT = 1u << 8;
 static constexpr uint32_t GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA = 1u << 9;
 static constexpr uint32_t GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA = 1u << 10;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL = 1u << 11;
 
 struct GPUHardwareRaytraceSceneEntry {
   gpu::Batch *batch = nullptr;

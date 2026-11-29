@@ -1645,7 +1645,8 @@ static bool build_top_level_acceleration_structure(
       /* Vulkan instance custom index is 24-bit; user ids are Eevee geometry indices and stay far
        * below that limit. Mask defensively to avoid touching the visibility mask bits. */
       instance.instanceCustomIndex = entry.user_id & 0x00FFFFFFu;
-      instance.mask = 0xFCu | (entry.casts_shadow ? 0x01u : 0u) |
+      instance.mask = ((entry.proxy_flags & GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL) ? 0u : 0xFCu) |
+                      (entry.casts_shadow ? 0x01u : 0u) |
                       (entry.visible_raycast ? 0x02u : 0u);
       instance.instanceShaderBindingTableRecordOffset = 0;
       instance.flags = entry.has_shadow_alpha ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR :

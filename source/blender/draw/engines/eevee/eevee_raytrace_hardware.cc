@@ -112,8 +112,46 @@ void RayTraceModule::resolve_hardware_material_demand()
   std::ranges::sort(hardware_raycast_attribute_names_, {}, &UString::ref);
 }
 
+void RayTraceModule::add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
+                                               gpu::VertBuf *positions, ResourceHandle handle)
+{
+  if (shell_geometry_ps_.is_empty()) {
+    shell_geometry_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+    shell_geometry_ps_.bind_resources(inst_.uniform_data);
+    shell_geometry_ps_.bind_resources(inst_.sampling);
+  }
+  PassMain::Sub &pass = shell_geometry_ps_.sub(GPU_material_get_name(material));
+  pass.state_set(DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
+  pass.material_set(*inst_.manager, material, false, inst_.anisotropic_filtering);
+  pass.bind_ssbo("hardware_shell_positions", positions);
+  if (GPU_material_flag_get(material, GPU_MATFLAG_RENDER_TEXTURE)) {
+    pass.bind_resources(inst_.render_textures);
+  }
+  pass.draw(batch, ResourceHandleRange(handle));
+}
+
 void RayTraceModule::prepare_hardware_material_scene()
 {
+  const bool has_shadow_shell_draws = inst_.sync.prepare_shadow_shell_batches();
+  if (!hardware_shadow_error_.empty()) {
+    return;
+  }
+  if (has_shadow_shell_draws) {
+    View shell_view("Shadow Shell Geometry");
+    const CameraData &camera = inst_.camera.data_get();
+    shell_view.sync(camera.viewmat, camera.winmat);
+    shell_view.visibility_test(false);
+    gpu::FrameBuffer *previous = GPU_framebuffer_active_get();
+    shell_geometry_fb_.ensure(int2(1));
+    shell_geometry_fb_.bind();
+    inst_.manager->submit(shell_geometry_ps_, shell_view);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_VERTEX_ATTRIB_ARRAY |
+                       GPU_BARRIER_BUFFER_UPDATE);
+    GPU_flush();
+    if (previous) {
+      GPU_framebuffer_bind(previous);
+    }
+  }
   const bool hardware_shadows = this->use_hardware_shadows();
   const bool needs_scene = has_hardware_raycast_ ||
                            ((has_forward_hardware_shadows_ || !material_shadow_shaders_.is_empty()) && hardware_shadows);
@@ -569,6 +607,9 @@ static Vector<HardwareRaytraceSceneEntry> sorted_hardware_scene_entries(
               }
               if (a.material_slot != b.material_slot) {
                 return a.material_slot < b.material_slot;
+              }
+              if (bool(a.shell_batch) != bool(b.shell_batch)) {
+                return !a.shell_batch;
               }
               if (a.is_sculpt != b.is_sculpt) {
                 return int(a.is_sculpt) < int(b.is_sculpt);

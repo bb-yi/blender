@@ -3160,7 +3160,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
                                             eMaterialProbe probe_capture,
                                             const SurfaceDrawState &draw_state)
 {
-  if (pipeline_type == MAT_PIPE_SHADOW && draw_state.is_outline_shell) {
+  if (pipeline_type == MAT_PIPE_SHADOW && draw_state.is_outline_shell && ob->type != OB_MESH) {
     require_native_shadows("an outline shell casts shadows", ob->id.name + 2);
   }
   if (ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) &&
@@ -3318,6 +3318,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
       BLI_assert_msg(0, "Bake shaders are evaluated by the Eevee bake callback.");
       return nullptr;
     case MAT_PIPE_HIT_EVAL:
+    case MAT_PIPE_HARDWARE_SHELL_GEOMETRY:
     case MAT_PIPE_SHADOW_TINT:
       BLI_assert_msg(0, "Hardware hit shaders are submitted by sparse material replay.");
       return nullptr;
