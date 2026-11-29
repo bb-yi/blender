@@ -1370,6 +1370,9 @@ bool GLShader::finalize(const shader::ShaderCreateInfo *info)
   }
 
   if (is_codegen_only_) {
+#if BLI_SUBPROCESS_SUPPORT
+    codegen_info_ = std::make_unique<shader::ShaderCreateInfo>(*info);
+#endif
     return true;
   }
 
@@ -1868,6 +1871,10 @@ Shader *GLSubprocessShaderCompiler::compile_shader(const shader::ShaderCreateInf
 {
   const_cast<ShaderCreateInfo *>(&info)->finalize();
   GLShader *shader = static_cast<GLShader *>(compile(info, true));
+  if (!shader) {
+    return nullptr;
+  }
+  const auto codegen_info = std::move(shader->codegen_info_);
   GLSourcesBaked sources = shader->get_sources();
 
   size_t required_size = sources.size();
@@ -1888,7 +1895,7 @@ Shader *GLSubprocessShaderCompiler::compile_shader(const shader::ShaderCreateInf
   const shader::SpecializationConstants &constants = GPU_shader_get_default_constant_state(shader);
 
   if (!worker->load_program_binary(shader->program_cache_.lookup(constants.values)->program_id) ||
-      !shader->post_finalize(&info))
+      !shader->post_finalize(codegen_info.get()))
   {
     /* Compilation failed, try to compile it locally. */
     delete shader;

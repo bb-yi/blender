@@ -102,6 +102,9 @@ class GLShader : public Shader {
   /* When true, the shader generates its GLSources but it's not compiled.
    * (Used for subprocess compilation) */
   bool is_codegen_only_ = false;
+#if BLI_SUBPROCESS_SUPPORT
+  std::unique_ptr<shader::ShaderCreateInfo> codegen_info_;
+#endif
 
   /**
    * When the shader uses Specialization Constants these attribute contains the sources to
