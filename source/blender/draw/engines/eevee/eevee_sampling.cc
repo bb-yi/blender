@@ -159,6 +159,9 @@ void Sampling::end_sync()
       interactive_mode_ = false;
       sample_ = viewport_sample_;
     }
+    else if (inst_.raytracing.use_navigation_denoise()) {
+      sample_ = viewport_sample_;
+    }
     else if (interactive_mode_) {
       int interactive_sample_count = interactive_sample_max_;
 

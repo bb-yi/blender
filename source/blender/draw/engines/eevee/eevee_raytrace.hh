@@ -67,6 +67,23 @@ struct RayTraceBuffer {
   /* Separate phase histories: a bin can contain diffuse at one pixel and glass at another. */
   std::unique_ptr<RayTraceBuffer> scene_final_specular;
   TextureFromPool shared_indirect_tx = {"shared_indirect_reconstructed_tx"};
+  struct NavigationHistory {
+    Texture previous = {"hwrt_navigation_previous"};
+    Texture next = {"hwrt_navigation_next"};
+    float4x4 persmat = float4x4::identity();
+    int2 pixel_offset = int2(0);
+    int2 full_extent = int2(0);
+    int pixel_scale = 0;
+    uint64_t scene_update = 0;
+    uint64_t sync_generation = 0;
+
+    void reset()
+    {
+      previous.free();
+      next.free();
+      pixel_scale = 0;
+    }
+  } navigation;
   TextureFromPool merged_indirect_tx[3] = {
       {"merged_indirect_0"}, {"merged_indirect_1"}, {"merged_indirect_2"}};
   eHardwareTracePhase history_phase = HWRT_TRACE_PHASE_FULL;
@@ -87,6 +104,7 @@ struct RayTraceBuffer {
   /** Invalidate temporal data when an auxiliary view changes identity or camera. */
   void invalidate_history()
   {
+    navigation.reset();
     for (DenoiseBuffer &buffer : closures) {
       buffer.valid_history = false;
       buffer.history_persmat = float4x4::identity();
@@ -450,6 +468,7 @@ class RayTraceModule {
   {
     return use_hardware_tracing_method() && active_hardware_feature_mask() != 0;
   }
+  bool use_navigation_denoise() const;
   bool use_hardware_scene() const
   {
     return has_hardware_raycast_ || (use_raytracing_ && active_hardware_feature_mask() != 0);

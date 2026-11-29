@@ -874,11 +874,75 @@ void RayTraceModule::accumulate_hardware_shared_indirect()
   inst_.manager->submit(pass);
 }
 
+bool RayTraceModule::use_navigation_denoise() const
+{
+  return use_hardware_tracing_method() && (hardware_feature_mask_ & RAYTRACE_EEVEE_HARDWARE_GI) &&
+         inst_.is_viewport() && inst_.is_navigating && !inst_.is_viewport_image_render &&
+         !inst_.is_playback && !inst_.is_transforming && !inst_.is_painting &&
+         !inst_.camera.is_panoramic() && (inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) &&
+         (ray_tracing_options_.flag & RAYTRACE_EEVEE_USE_DENOISE) &&
+         (ray_tracing_options_.denoise_stages & RAYTRACE_EEVEE_DENOISE_TEMPORAL);
+}
+
 RayTraceResultTexture RayTraceModule::resolve_hardware_shared_indirect(RayTraceBuffer &rt_buffer,
                                                                       View &render_view)
 {
   const bool denoised = submit_hardware_denoise(true);
   const int2 extent = inst_.film.render_extent_get();
+  auto &history = rt_buffer.navigation;
+  const bool filter_navigation = denoised && use_navigation_denoise() &&
+      (current_hardware_feature_mask_ & RAYTRACE_EEVEE_HARDWARE_GI) &&
+      !(current_hardware_feature_mask_ &
+        (RAYTRACE_EEVEE_HARDWARE_REFLECTIONS | RAYTRACE_EEVEE_HARDWARE_REFRACTIONS));
+  if (filter_navigation) {
+    const int2 grid = shared_indirect_radiance_tx_.size().xy();
+    constexpr auto usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    const bool resized = history.previous.ensure_2d(
+        gpu::TextureFormat::UINT_32_32_32_32, grid, usage);
+    history.next.ensure_2d(gpu::TextureFormat::UINT_32_32_32_32, grid, usage);
+    if (history.previous.is_valid() && history.next.is_valid()) {
+      const uint64_t update = DEG_get_update_count(inst_.depsgraph);
+      const uint64_t generation = inst_.sync.hardware_raytrace_sync_generation();
+      const bool valid = !resized && history.full_extent == data_.full_resolution &&
+                         history.pixel_scale == data_.trace_pixel_scale &&
+                         history.scene_update == update &&
+                         generation - history.sync_generation <= 1;
+      PassSimple temporal("Trace.SharedIndirectNavigation");
+      temporal.init();
+      temporal.shader_set(inst_.shaders.static_shader_get(RAY_SHARED_INDIRECT_NAVIGATION));
+      temporal.push_constant("history_valid", valid);
+      temporal.push_constant("previous_persmat", history.persmat);
+      temporal.push_constant("previous_pixel_offset", history.pixel_offset);
+      temporal.bind_resources(inst_.uniform_data);
+      temporal.bind_resources(inst_.gbuffer);
+      temporal.bind_texture("depth_tx", &inst_.render_buffers.depth_tx);
+      temporal.bind_image("current_radiance_img", &ray_radiance_oidn_tx_);
+      temporal.bind_image("current_albedo_img", &shared_indirect_albedo_tx_);
+      temporal.bind_image("previous_history_img", &history.previous);
+      temporal.bind_image("next_history_img", &history.next);
+      temporal.bind_image("out_radiance_img", &shared_indirect_radiance_tx_);
+      temporal.dispatch(int3(math::divide_ceil(grid, int2(RAYTRACE_GROUP_SIZE)), 1));
+      temporal.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+      inst_.manager->submit(temporal, render_view);
+      Texture::swap(history.previous, history.next);
+      history.persmat = render_view.persmat();
+      history.pixel_offset = data_.trace_pixel_offset;
+      history.full_extent = data_.full_resolution;
+      history.pixel_scale = data_.trace_pixel_scale;
+      history.scene_update = update;
+      history.sync_generation = generation;
+      if (hardware_perf_logging_enabled()) {
+        std::fprintf(
+            stderr, "EEVEE HWRT navigation history=%d grid=%dx%d\n", int(valid), grid.x, grid.y);
+      }
+    }
+    else {
+      history.reset();
+    }
+  }
+  else {
+    history.reset();
+  }
   rt_buffer.shared_indirect_tx.acquire_2d(extent, gpu::TextureFormat::RAYTRACE_RADIANCE_FORMAT);
   PassSimple pass("Trace.SharedIndirectReconstruct");
   pass.init();

@@ -644,7 +644,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     const eShaderType shader_list[] = {
         RAY_HIT_EVAL_COUNT, RAY_HIT_EVAL_PREFIX, RAY_HIT_EVAL_COMPACT, RAY_HIT_DENOISE_GUIDES,
         RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT, RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
-        RAY_SHARED_INDIRECT_ACCUM, RAY_SHARED_INDIRECT_RECONSTRUCT, RAY_MERGE_SPECULAR,
+        RAY_SHARED_INDIRECT_ACCUM, RAY_SHARED_INDIRECT_RECONSTRUCT, RAY_SHARED_INDIRECT_NAVIGATION, RAY_MERGE_SPECULAR,
         RAY_SCENE_FINAL_SPECULAR,
         RAY_TRACE_HARDWARE_LIGHTING, RAY_HW_DIRECT_TILE_COMPACT, RAY_HW_DIRECT_VISIBILITY,
         RAY_HW_DIRECT_ACCUM, RAY_HW_DIRECT_DENOISE, RAY_HW_NIS_TRAIN,
@@ -1045,6 +1045,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_shared_indirect_accum";
     case RAY_SHARED_INDIRECT_RECONSTRUCT:
       return "eevee_ray_shared_indirect_reconstruct";
+    case RAY_SHARED_INDIRECT_NAVIGATION:
+      return "eevee_ray_shared_indirect_navigation";
     case RAY_MERGE_SPECULAR:
       return "eevee_ray_merge_specular";
     case RAY_SCENE_FINAL_SPECULAR:

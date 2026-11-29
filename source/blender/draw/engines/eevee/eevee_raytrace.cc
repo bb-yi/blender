@@ -614,6 +614,7 @@ RayTraceResult RayTraceModule::render_phase(RayTraceBuffer &rt_buffer,
   using namespace blender::math;
   BLI_assert(use_raytracing_);
   if (rt_buffer.history_phase != phase) {
+    rt_buffer.navigation.reset();
     for (RayTraceBuffer::DenoiseBuffer &buffer : rt_buffer.closures) {
       buffer.valid_history = false;
     }
@@ -756,6 +757,9 @@ RayTraceResult RayTraceModule::render_phase(RayTraceBuffer &rt_buffer,
     shared_indirect_radiance_tx_.clear(float4(0.0f));
     shared_indirect_albedo_tx_.clear(float4(0.0f));
     shared_indirect_normal_tx_.clear(float4(0.0f, 0.0f, 1.0f, 0.0f));
+  }
+  else {
+    rt_buffer.navigation.reset();
   }
 
   for (int i = 0; i < 3; i++) {

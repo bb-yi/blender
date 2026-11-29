@@ -5,6 +5,7 @@
 #ifdef GPU_SHADER
 #  pragma once
 #  include "gpu_shader_compat.hh"
+#  include "draw_view_infos.hh"
 #  include "eevee_uniform_infos.hh"
 #endif
 
@@ -74,5 +75,23 @@ IMAGE(0, RAYTRACE_RADIANCE_FORMAT, read, image2D, shared_radiance_img)
 IMAGE(1, SFLOAT_16_16_16_16, read, image2D, shared_albedo_img)
 IMAGE(2, RAYTRACE_RADIANCE_FORMAT, write, image2D, out_radiance_img)
 COMPUTE_SOURCE("eevee_ray_shared_indirect_reconstruct_comp.glsl")
+DO_STATIC_COMPILATION()
+GPU_SHADER_CREATE_END()
+
+GPU_SHADER_CREATE_INFO(eevee_ray_shared_indirect_navigation)
+LOCAL_GROUP_SIZE(RAYTRACE_GROUP_SIZE, RAYTRACE_GROUP_SIZE)
+ADDITIONAL_INFO(eevee_Uniform)
+ADDITIONAL_INFO(gbuffer_Reader)
+ADDITIONAL_INFO(draw_View)
+PUSH_CONSTANT(bool, history_valid)
+PUSH_CONSTANT(float4x4, previous_persmat)
+PUSH_CONSTANT(int2, previous_pixel_offset)
+SAMPLER(3, sampler2D, depth_tx)
+IMAGE(0, RAYTRACE_RADIANCE_FORMAT, read, image2D, current_radiance_img)
+IMAGE(1, SFLOAT_16_16_16_16, read, image2D, current_albedo_img)
+IMAGE(2, UINT_32_32_32_32, read, uimage2D, previous_history_img)
+IMAGE(3, UINT_32_32_32_32, write, uimage2D, next_history_img)
+IMAGE(4, RAYTRACE_RADIANCE_FORMAT, write, image2D, out_radiance_img)
+COMPUTE_SOURCE("eevee_ray_shared_indirect_navigation_comp.glsl")
 DO_STATIC_COMPILATION()
 GPU_SHADER_CREATE_END()

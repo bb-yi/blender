@@ -498,6 +498,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_nuru_ray_hardware_direct_light_accum_comp.glsl
   engines/eevee/shaders/eevee_nuru_ray_hardware_direct_light_denoise_comp.glsl
   engines/eevee/shaders/eevee_ray_shared_indirect_accum_comp.glsl
+  engines/eevee/shaders/eevee_ray_shared_indirect_navigation_comp.glsl
   engines/eevee/shaders/eevee_ray_shared_indirect_reconstruct_comp.glsl
   engines/eevee/shaders/eevee_ray_merge_specular_comp.glsl
   engines/eevee/shaders/eevee_ray_scene_final_specular_comp.glsl
