@@ -238,7 +238,6 @@ MaterialModule::MaterialModule(Instance &inst) : inst_(inst)
   {
     diffuse_mat = BKE_id_new_nomain<blender::Material>("EEVEE default diffuse");
     bNodeTree *ntree = diffuse_mat->nodetree;
-    diffuse_mat->surface_render_method = MA_SURFACE_METHOD_FORWARD;
 
     /* Use 0.18 as it is close to middle gray. Middle gray is typically defined as 18% reflectance
      * of visible light and commonly used for VFX balls. */
@@ -260,7 +259,6 @@ MaterialModule::MaterialModule(Instance &inst) : inst_(inst)
   {
     metallic_mat = BKE_id_new_nomain<blender::Material>("EEVEE default metal");
     bNodeTree *ntree = metallic_mat->nodetree;
-    metallic_mat->surface_render_method = MA_SURFACE_METHOD_FORWARD;
 
     bNode *bsdf = bke::node_add_static_node(nullptr, *ntree, SH_NODE_BSDF_GLOSSY);
     bNodeSocket *base_color = bke::node_find_socket(*bsdf, SOCK_IN, "Color"_ustr);
