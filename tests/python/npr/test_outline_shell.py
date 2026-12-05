@@ -223,8 +223,7 @@ class OutlineShellTransparencyTest(unittest.TestCase):
         mat.node_tree.links.new(value.outputs[0], shell.inputs['Alpha'])
         mat.outline_shell_transparency_method = 'CLIP'
         mat.outline_shell_alpha_threshold = .2
-        path = Path(__file__).resolve().parents[4] / 'test/outline_shell/assets/alpha_roundtrip.blend'
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = Path(OUTPUT_DIR) / 'alpha_roundtrip.blend'
         bpy.ops.wm.save_as_mainfile(filepath=str(path))
         bpy.ops.wm.open_mainfile(filepath=str(path))
         mat = bpy.data.materials['ShellTransparency']

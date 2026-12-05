@@ -5,7 +5,7 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(os.environ.get("BLENDER_NPR_WORKSPACE_ROOT", Path(__file__).resolve().parents[4]))
 SCENE_PATH = ROOT / "test" / "NPR output 高光输出测试.blend"
 
 

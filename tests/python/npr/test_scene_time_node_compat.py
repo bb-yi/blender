@@ -1,9 +1,10 @@
+import os
 from pathlib import Path
 
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(os.environ.get("BLENDER_NPR_WORKSPACE_ROOT", Path(__file__).resolve().parents[4]))
 OUT_DIR = ROOT / "temp" / "scene_time_node_compat"
 FIXTURE_DIR = ROOT / "test" / "scene_time_node_compat" / "assets"
 
