@@ -151,9 +151,9 @@ static void material_graph_dependencies_append(const GPUMaterial *gpumat,
   }
 }
 
-static Vector<StringRefNull> material_dependencies_finalize(const Set<StringRefNull> &dependencies)
+static Vector<std::string> material_dependencies_finalize(const Set<StringRefNull> &dependencies)
 {
-  Vector<StringRefNull> result;
+  Vector<std::string> result;
   result.reserve(dependencies.size());
   for (const StringRefNull dependency_name : dependencies) {
     result.append(dependency_name);
@@ -2076,14 +2076,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       continue;
     }
 
-    Vector<StringRefNull> dependencies;
-    dependencies.reserve(generated_source->dependencies.size());
-    for (const std::string &dependency : generated_source->dependencies) {
-      dependencies.append(dependency.c_str());
-    }
-
     info.generated_sources.append(
-        {generated_source->filename.c_str(), dependencies, generated_source->content});
+        {generated_source->filename, generated_source->dependencies, generated_source->content});
   }
 
   /* The existing ObjectAttribute SSBO is shared by ordinary attributes and referenced objects. */
@@ -3338,10 +3332,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       vert_gen << "}\n\n";
     }
 
-    Vector<StringRefNull> dependencies = material_dependencies_finalize(generated_dependencies);
-
     info.generated_sources.append(
-        {"eevee_nodetree_vert_lib.bsl.hh", dependencies, vert_gen.str()});
+        {"eevee_nodetree_vert_lib.bsl.hh",
+         material_dependencies_finalize(generated_dependencies),
+         vert_gen.str()});
   }
 
   if (pipeline_type != MAT_PIPE_VOLUME_OCCUPANCY) {
@@ -3617,9 +3611,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << codegen.volume.serialized_or_default("return Closure(0);\n");
     frag_gen << "}\n\n";
 
-    Vector<StringRefNull> dependencies = material_dependencies_finalize(dependencies_set);
     info.generated_sources.append(
-        {"eevee_nodetree_frag_lib.bsl.hh", dependencies, frag_gen.str()});
+        {"eevee_nodetree_frag_lib.bsl.hh",
+         material_dependencies_finalize(dependencies_set),
+         frag_gen.str()});
   }
 
   const char *material_name = (info.name_.c_str() + 2);
@@ -3857,8 +3852,9 @@ static void light_create_info_amend(GPUMaterial *gpumat,
                    "return float4(1.0f);\n");
   comp_gen << "}\n\n";
 
-  Vector<StringRefNull> dependencies = material_dependencies_finalize(dependencies_set);
-  info.generated_sources.append({"eevee_nodetree_frag_lib.bsl.hh", dependencies, comp_gen.str()});
+  info.generated_sources.append({"eevee_nodetree_frag_lib.bsl.hh",
+                                 material_dependencies_finalize(dependencies_set),
+                                 comp_gen.str()});
   info.generated_sources.append({"gpu_shader_material_interface.bsl.hh", {}, ""});
 
   const char *material_name = (info.name_.c_str() + 2);

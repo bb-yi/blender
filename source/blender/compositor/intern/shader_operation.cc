@@ -826,13 +826,17 @@ void ShaderOperation::generate_code(void *thunk,
     res.info_name = "compositor_nodetrees";
   }
 
-  Vector<StringRefNull> dependencies = code_generator_output->composite.dependencies;
-  dependencies.prepend("compositor_node_tree_infos.hh");
-  dependencies.prepend("gpu_shader_compositor_texture_utilities.glsl");
-  dependencies.prepend("gpu_shader_compositor_code_generation.glsl");
+  Vector<std::string> dependencies = {
+      "gpu_shader_compositor_code_generation.glsl",
+      "gpu_shader_compositor_texture_utilities.glsl",
+      "compositor_node_tree_infos.hh",
+  };
+  for (const StringRefNull dependency : code_generator_output->composite.dependencies) {
+    dependencies.append(dependency);
+  }
 
   shader_create_info.generated_sources.append(
-      {"gpu_shader_compositor_eval.glsl", dependencies, eval_code});
+      {"gpu_shader_compositor_eval.glsl", std::move(dependencies), std::move(eval_code)});
 }
 
 /* Texture storers in the shader always take a [i]vec4 as an argument, so encode each type in an

@@ -774,9 +774,9 @@ struct StageInterfaceInfo {
 
 /** Sources from generated code. Map source name to content. */
 struct GeneratedSource {
-  /* Associated filename this source replaces. */
-  StringRefNull filename;
-  Vector<StringRefNull> dependencies;
+  /* Keep names alive when a queued compilation outlives the material graph. */
+  std::string filename;
+  Vector<std::string> dependencies;
   std::string content;
 };
 

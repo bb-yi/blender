@@ -264,7 +264,7 @@ gpu::Shader *GPU_shader_create_from_info_python(const GPUShaderCreateInfo *_info
 
   const bool is_compute = !info.compute_source_generated.empty();
 
-  std::array<StringRefNull, 2> includes = {
+  const Vector<std::string> includes = {
       "gpu_shader_python_base.glsl",
       "gpu_shader_python_typedef_lib.glsl",
   };

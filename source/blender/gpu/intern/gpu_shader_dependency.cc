@@ -440,7 +440,7 @@ struct GPUSource {
       /* Linear lookup since we won't have more than a few per shaders.
        * Also avoid the complexity of a Map in info creation. */
       for (const shader::GeneratedSource &generated_src : generated_sources) {
-        if (generated_src.filename == this->filename) {
+        if (StringRefNull(generated_src.filename) == this->filename) {
           gen_src = &generated_src;
           break;
         }
@@ -476,7 +476,7 @@ struct GPUSource {
     if (gen_src) {
       included.append(gen_src->content);
       /* Include dependencies before the generated file. */
-      for (const auto &dependency_name : gen_src->dependencies) {
+      for (const StringRefNull dependency_name : gen_src->dependencies) {
         BLI_assert_msg(dependency_name != this->filename, "Recursive include");
 
         GPUSource *dependency_source = dict.lookup_default(dependency_name, nullptr);
