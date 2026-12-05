@@ -15,10 +15,12 @@ namespace blender::gpu::vulkan {
 GPUHardwareRaytraceScene *raytrace_empty_scene();
 bool raytrace_forward_bindings(GPUHardwareRaytraceScene &scene,
                                 GPUHardwareRaytraceForwardBindings &r_bindings);
-StorageBuf *raytrace_attributes_update(GPUHardwareRaytraceScene &scene,
-                                      Span<GPUHardwareRaytraceAttributeSource> sources,
-                                      Span<UString> names,
-                                      bool geometry_dirty);
+StorageBuf *raytrace_attributes_update(
+    GPUHardwareRaytraceScene &scene,
+    Span<GPUHardwareRaytraceAttributeSource> sources,
+    Span<UString> names,
+    bool geometry_dirty,
+    GPUHardwareRaytraceSubdivAttributeFn extract_subdiv_attribute);
 
 GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntry> entries,
                                                GPUHardwareRaytraceSceneStats *r_stats);

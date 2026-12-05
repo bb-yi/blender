@@ -28,6 +28,7 @@ class Batch;
 class StorageBuf;
 class Texture;
 class TopLevelAS;
+class VertBuf;
 }
 
 enum GPUHardwareRaytraceMaterialEvalPolicy : uint32_t {
@@ -113,14 +114,20 @@ GPUHardwareRaytraceScene *GPU_hardware_raytrace_empty_scene();
 struct GPUHardwareRaytraceAttributeSource {
   const Mesh *mesh;
   const gpu::Batch *batch;
+  uint32_t subdiv_corners_num = 0;
 
   bool operator==(const GPUHardwareRaytraceAttributeSource &) const = default;
 };
+/** Extract an owned, tightly packed float attribute if it fits the component limit. */
+using GPUHardwareRaytraceSubdivAttributeFn = gpu::VertBuf *(*)(const Mesh &mesh,
+                                                               UString name,
+                                                               int max_components);
 gpu::StorageBuf *GPU_hardware_raytrace_attributes_update(
     GPUHardwareRaytraceScene &scene,
     Span<GPUHardwareRaytraceAttributeSource> sources,
     Span<UString> names,
-    bool geometry_dirty);
+    bool geometry_dirty,
+    GPUHardwareRaytraceSubdivAttributeFn extract_subdiv_attribute = nullptr);
 
 struct GPUHardwareRaytraceTraceParams {
   /** Full replay is a later sparse stage; traversal itself stays on proxy-only material data. */

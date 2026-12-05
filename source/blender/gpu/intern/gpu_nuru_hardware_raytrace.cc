@@ -61,14 +61,16 @@ gpu::StorageBuf *GPU_hardware_raytrace_attributes_update(
     GPUHardwareRaytraceScene &scene,
     Span<GPUHardwareRaytraceAttributeSource> sources,
     Span<UString> names,
-    bool geometry_dirty)
+    bool geometry_dirty,
+    GPUHardwareRaytraceSubdivAttributeFn extract_subdiv_attribute)
 {
 #ifdef WITH_VULKAN_BACKEND
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_attributes_update(scene, sources, names, geometry_dirty);
+    return gpu::vulkan::raytrace_attributes_update(
+        scene, sources, names, geometry_dirty, extract_subdiv_attribute);
   }
 #else
-  UNUSED_VARS(scene, sources, names, geometry_dirty);
+  UNUSED_VARS(scene, sources, names, geometry_dirty, extract_subdiv_attribute);
 #endif
   return nullptr;
 }

@@ -134,6 +134,19 @@ static VectorSet<StringRef> all_uv_map_attributes(const Mesh &mesh)
   return result;
 }
 
+gpu::VertBufPtr extract_subdiv_uv_map(const DRWSubdivCache &cache, const StringRef name)
+{
+  const int channel = all_uv_map_attributes(*cache.mesh).index_of_try(name);
+  if (channel == -1) {
+    return {};
+  }
+  const GPUVertFormat format = GPU_vertformat_from_attribute("data",
+                                                             gpu::VertAttrType::SFLOAT_32_32);
+  gpu::VertBufPtr vbo(GPU_vertbuf_create_on_device(format, cache.num_subdiv_loops));
+  draw_subdiv_extract_uvs(cache, vbo.get(), channel, 0);
+  return vbo;
+}
+
 gpu::VertBufPtr extract_uv_maps_subdiv(const DRWSubdivCache &subdiv_cache,
                                        const MeshBatchCache &cache)
 {

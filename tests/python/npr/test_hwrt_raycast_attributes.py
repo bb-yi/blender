@@ -129,6 +129,42 @@ def test_raycast_attributes():
         check('Disconnect last attribute output', ray.outputs['Is Hit'], (1, 1, 1))
         ray.tracing_mode = 'SCREEN'
         check('Screen-space fallback', pack.outputs[0], (0, 0, 0))
+
+        ray.tracing_mode = 'HARDWARE'
+        ray.inputs['Paint'].default_value = 'BA'
+        bpy.context.preferences.system.use_gpu_subdivision = True
+        modifiers = []
+        for obj in (first, second):
+            modifier = obj.modifiers.new('GPU subdivision', 'SUBSURF')
+            modifier.subdivision_type = 'SIMPLE'
+            modifier.levels = 2
+            modifiers.append(modifier)
+
+        check('GPU subdivision still hits', ray.outputs['Is Hit'], (1, 1, 1))
+        check('GPU subdivided second material and linked mesh', pack.outputs[0], (.9, .3, .4))
+        check('GPU subdivided UV seam', ray.outputs['UV'], (.8, .4, 0))
+        position.inputs['X'].default_value = 10.5
+        position.inputs['Y'].default_value = .5
+        check('GPU subdivided attributes before mesh edit', pack.outputs[0], (.9, .7, .4))
+        mesh.attributes['Renamed'].data.foreach_set('value', (.2, .6, .4, .8))
+        mesh.update()
+        check('GPU subdivided point attribute update', pack.outputs[0], (.35, .7, .4))
+        check('GPU subdivided UV interpolation', ray.outputs['UV'], (.25, .25, 0))
+
+        for modifier in modifiers:
+            modifier.subdivision_type = 'CATMULL_CLARK'
+            modifier.levels = 3
+        check('Catmull-Clark face attribute', ray.outputs['Paint'], (.1, .3, .6))
+        check('Catmull-Clark byte color', ray.outputs['Byte'], (.216,) * 3)
+        position.inputs['X'].default_value = 21.5
+        position.inputs['Y'].default_value = 1.5
+        check('Catmull-Clark UV seam', ray.outputs['UV'], (.8, .4, 0))
+        position.inputs['X'].default_value = 10.5
+        position.inputs['Y'].default_value = .5
+        ray.inputs['UV'].default_value = 'position'
+        check('Named position follows the GPU limit surface', ray.outputs['UV'], (.5, .5, 0))
+        first.location.z = -.125
+        check('GPU subdivided attribute survives a transform', ray.outputs['UV'], (.5, .5, 0))
     finally:
         target.free()
 

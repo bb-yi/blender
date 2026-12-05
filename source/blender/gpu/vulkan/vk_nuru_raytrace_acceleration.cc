@@ -18,6 +18,7 @@
 #include "GPU_index_buffer.hh"
 #include "GPU_material.hh"
 #include "GPU_state.hh"
+#include "GPU_storage_buffer.hh"
 #include "GPU_vertex_buffer.hh"
 #include "GPU_vertex_format.hh"
 
@@ -147,6 +148,7 @@ struct GPUHardwareRaytraceScene {
   nuru_vk::RTBuffer shadow_uv_buffer;
   nuru_vk::RTBuffer shadow_alpha_buffer;
   nuru_vk::RTBuffer raycast_attribute_buffer;
+  size_t raycast_attribute_host_bytes = 0;
   bool has_shadow_alpha = false;
   std::optional<gpu::VKTopLevelAS> forward_tlas;
   std::optional<gpu::VKStorageBuffer> forward_casters;
@@ -3561,19 +3563,75 @@ static uint32_t pack_raycast_mesh_attributes(const Mesh &mesh,
   return uint32_t(header);
 }
 
-StorageBuf *raytrace_attributes_update(GPUHardwareRaytraceScene &scene,
-                                      Span<GPUHardwareRaytraceAttributeSource> sources,
-                                      Span<UString> names,
-                                      const bool geometry_dirty)
+struct RaycastSubdivAttributeCopy {
+  VertBufPtr buffer;
+  size_t descriptor_offset;
+  size_t words_num;
+};
+
+static uint32_t pack_raycast_subdiv_attributes(
+    const GPUHardwareRaytraceAttributeSource &source,
+    Span<UString> names,
+    GPUHardwareRaytraceSubdivAttributeFn extract_attribute,
+    const size_t max_words,
+    std::vector<uint32_t> &words,
+    Vector<RaycastSubdivAttributeCopy> &copies,
+    size_t &gpu_words)
+{
+  const size_t header = words.size();
+  const size_t descriptors_end = header + 2 + 3 * size_t(names.size());
+  if (!extract_attribute || descriptors_end > max_words - gpu_words) {
+    return 0;
+  }
+  words.resize(descriptors_end);
+  uint32_t count = 0;
+  for (const UString name : names) {
+    const size_t remaining_words = max_words - gpu_words - descriptors_end;
+    const int max_components = int(
+        std::min<size_t>(4, remaining_words / source.subdiv_corners_num));
+    if (max_components == 0) {
+      break;
+    }
+    VertBufPtr buffer(extract_attribute(*source.mesh, name, max_components));
+    if (!buffer || buffer->vertex_len < source.subdiv_corners_num) {
+      continue;
+    }
+    const uint32_t components = buffer->format.stride / sizeof(float);
+    const size_t attr_words = size_t(source.subdiv_corners_num) * components;
+    if (components == 0 || attr_words > remaining_words) {
+      continue;
+    }
+    const size_t descriptor = header + 2 + 3 * count++;
+    words[descriptor] = uint32_t(GPU_raycast_attribute_id(name));
+    /* The subdivision evaluator outputs floats per corner, so no CPU corner map is needed. */
+    words[descriptor + 1] = (1u << 4) | components;
+    copies.append({std::move(buffer), descriptor + 2, attr_words});
+    gpu_words += attr_words;
+  }
+  if (count == 0) {
+    words.resize(header);
+    return 0;
+  }
+  words[header + 1] = count;
+  return uint32_t(header);
+}
+
+StorageBuf *raytrace_attributes_update(
+    GPUHardwareRaytraceScene &scene,
+    Span<GPUHardwareRaytraceAttributeSource> sources,
+    Span<UString> names,
+    const bool geometry_dirty,
+    GPUHardwareRaytraceSubdivAttributeFn extract_subdiv_attribute)
 {
   auto release = [&]() {
     scene.forward_raycast_attributes.reset();
     rt_buffer_free(scene.raycast_attribute_buffer);
+    scene.raycast_attribute_host_bytes = 0;
     scene.raycast_attribute_sources.clear_and_shrink();
     scene.raycast_attribute_names.clear_and_shrink();
   };
   const size_t max_words = std::min(GPU_max_storage_buffer_size() / sizeof(uint32_t),
-                                    size_t(UINT32_MAX));
+                                    size_t(UINT32_MAX) / sizeof(uint32_t));
   if (names.is_empty() || max_words < 1 || sources.size() != int64_t(scene.local_geometry.size()) ||
       size_t(sources.size()) > (max_words - 1) / 4)
   {
@@ -3595,25 +3653,41 @@ StorageBuf *raytrace_attributes_update(GPUHardwareRaytraceScene &scene,
   Map<const Mesh *, uint32_t> mesh_records;
   Map<std::pair<const Mesh *, const Batch *>, uint2> batch_records;
   std::vector<uint32_t> words(1 + size_t(sources.size()) * 4);
+  Vector<RaycastSubdivAttributeCopy> copies;
+  size_t gpu_words = 0;
   words[0] = uint32_t(sources.size());
   bool has_data = false;
   for (const int64_t index : sources.index_range()) {
-    const auto [mesh, batch] = sources[index];
+    const GPUHardwareRaytraceAttributeSource &source = sources[index];
+    const Mesh *mesh = source.mesh;
     const SceneLocalGeometry &geometry = scene.local_geometry[index];
-    if (!mesh || geometry.indices.empty() || geometry.positions.vertex_count != mesh->corners_num) {
+    if (!mesh || geometry.indices.empty()) {
+      continue;
+    }
+    const bool subdiv = source.subdiv_corners_num != 0;
+    const uint32_t corners_num = subdiv ? source.subdiv_corners_num : uint32_t(mesh->corners_num);
+    if (subdiv ? geometry.positions.vertex_count < corners_num :
+                 geometry.positions.vertex_count != corners_num)
+    {
       continue;
     }
     const uint32_t mesh_record = mesh_records.lookup_or_add_cb(mesh, [&]() {
-      return pack_raycast_mesh_attributes(*mesh, names, max_words, words);
+      return subdiv ? pack_raycast_subdiv_attributes(source,
+                                                     names,
+                                                     extract_subdiv_attribute,
+                                                     max_words,
+                                                     words,
+                                                     copies,
+                                                     gpu_words) :
+                      pack_raycast_mesh_attributes(*mesh, names, max_words - gpu_words, words);
     });
     if (!mesh_record) {
       continue;
     }
-    const uint2 batch_record = batch_records.lookup_or_add_cb({mesh, batch}, [&]() {
-      if (geometry.indices.size() > max_words - words.size() ||
-          std::ranges::any_of(geometry.indices, [mesh](uint32_t corner) {
-            return corner >= uint32_t(mesh->corners_num);
-          }))
+    const uint2 batch_record = batch_records.lookup_or_add_cb({mesh, source.batch}, [&]() {
+      if (geometry.indices.size() > max_words - gpu_words - words.size() ||
+          std::ranges::any_of(geometry.indices,
+                              [corners_num](uint32_t corner) { return corner >= corners_num; }))
       {
         return uint2(0);
       }
@@ -3634,31 +3708,54 @@ StorageBuf *raytrace_attributes_update(GPUHardwareRaytraceScene &scene,
     release();
     return nullptr;
   }
-  const size_t bytes = words.size() * sizeof(uint32_t);
+  /* Keep host-written records separate from the GPU payload. The latter is copied directly
+   * from the subdivision VBOs, with no attribute readback or CPU tessellation. */
+  size_t value_offset = words.size();
+  for (const RaycastSubdivAttributeCopy &copy : copies) {
+    words[copy.descriptor_offset] = uint32_t(value_offset);
+    value_offset += copy.words_num;
+  }
+  const size_t bytes = value_offset * sizeof(uint32_t);
+  const size_t host_bytes = words.size() * sizeof(uint32_t);
   RTBuffer &buffer = scene.raycast_attribute_buffer;
-  const bool upload = buffer.size != bytes || memcmp(buffer.mapped, words.data(), bytes) != 0;
+  const bool upload = buffer.size != bytes || scene.raycast_attribute_host_bytes != host_bytes ||
+                      memcmp(buffer.mapped, words.data(), host_bytes) != 0;
   if (upload) {
     release();
-    if (!rt_storage_buffer_create(buffer, bytes)) {
+    if (!rt_buffer_create(buffer,
+                          bytes,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          /*host_visible=*/true))
+    {
       return nullptr;
     }
-    memcpy(buffer.mapped, words.data(), bytes);
+    memcpy(buffer.mapped, words.data(), host_bytes);
     if (!rt_buffer_flush(buffer)) {
       release();
       return nullptr;
     }
     scene.forward_raycast_attributes.emplace(bytes, GPU_USAGE_STATIC, "HWRT Raycast Attributes");
     scene.forward_raycast_attributes->borrow(track_for_graphics(buffer), bytes);
+    scene.raycast_attribute_host_bytes = host_bytes;
+  }
+  for (const RaycastSubdivAttributeCopy &copy : copies) {
+    GPU_storagebuf_copy_sub_from_vertbuf(&*scene.forward_raycast_attributes,
+                                         copy.buffer.get(),
+                                         words[copy.descriptor_offset] * sizeof(uint32_t),
+                                         0,
+                                         copy.words_num * sizeof(uint32_t));
   }
   scene.raycast_attribute_sources = sources;
   scene.raycast_attribute_names = names;
   if (measure) {
     std::fprintf(stderr,
-                 "EEVEE HWRT raycast_attributes bytes=%zu instances=%lld meshes=%lld upload=%d sync_ms=%.3f\n",
+                 "EEVEE HWRT raycast_attributes bytes=%zu instances=%lld meshes=%lld upload=%d "
+                 "subdiv_copies=%lld sync_ms=%.3f\n",
                  bytes,
                  (long long)sources.size(),
                  (long long)mesh_records.size(),
                  int(upload),
+                 (long long)copies.size(),
                  (BLI_time_now_seconds() - start) * 1000.0);
   }
   return &*scene.forward_raycast_attributes;

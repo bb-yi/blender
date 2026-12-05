@@ -215,6 +215,17 @@ void draw_subdiv_extract_uvs(const DRWSubdivCache &cache,
                              int face_varying_channel,
                              int dst_offset);
 
+/** Face corners addressed by the subdivided surface triangle index buffer. */
+int mesh_batch_cache_subdiv_corners_num(const Mesh &mesh);
+/** Owned, tightly packed float data in the same corner order as the subdivided surface. */
+gpu::VertBufPtr mesh_batch_cache_extract_subdiv_attribute(const Mesh &mesh,
+                                                          StringRef name,
+                                                          int max_components);
+gpu::VertBufPtr extract_subdiv_attribute(const DRWSubdivCache &cache,
+                                         StringRef name,
+                                         int max_components);
+gpu::VertBufPtr extract_subdiv_uv_map(const DRWSubdivCache &cache, StringRef name);
+
 void draw_subdiv_build_edge_fac_buffer(const DRWSubdivCache &cache,
                                        gpu::VertBuf *pos,
                                        gpu::VertBuf *edge_draw_flag,

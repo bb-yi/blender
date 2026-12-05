@@ -6,6 +6,7 @@
  * \ingroup draw
  */
 
+#include "BLI_color.hh"
 #include "BLI_string.hh"
 
 #include "BKE_attribute.hh"
@@ -257,6 +258,70 @@ gpu::VertBufPtr extract_attribute_subdiv(const MeshRenderData &mr,
   });
 
   return vbo;
+}
+
+gpu::VertBufPtr extract_subdiv_attribute(const DRWSubdivCache &cache,
+                                         const StringRef name,
+                                         const int max_components)
+{
+  using gpu::VertAttrType;
+  const bke::AttributeAccessor attributes = cache.mesh->attributes();
+  const std::optional<bke::AttributeMetaData> meta = attributes.lookup_meta_data(name);
+  if (!meta ||
+      !ELEM(meta->domain, bke::AttrDomain::Point, bke::AttrDomain::Corner, bke::AttrDomain::Face))
+  {
+    return {};
+  }
+  if (meta->domain == bke::AttrDomain::Corner && meta->data_type == bke::AttrType::Float2) {
+    /* Evaluate UVs on their OpenSubdiv face-varying patches, preserving seams and smoothing. */
+    return max_components >= 2 ? extract_subdiv_uv_map(cache, name) : gpu::VertBufPtr();
+  }
+
+  auto subdivide = [&]<typename T>(const VertAttrType type,
+                                   const int components,
+                                   const auto convert) -> gpu::VertBufPtr {
+    if (components > max_components) {
+      return {};
+    }
+    const bke::AttributeReader<T> attr = attributes.lookup<T>(name, bke::AttrDomain::Corner);
+    if (!attr) {
+      return {};
+    }
+    const VArraySpan<T> values(*attr);
+    const GPUVertFormat format = GPU_vertformat_from_attribute("data", type);
+    gpu::VertBufPtr coarse = vbo_create(format, values.size());
+    using Converted = std::decay_t<decltype(convert(T{}))>;
+    MutableSpan<Converted> data = coarse->data<Converted>();
+    for (const int i : values.index_range()) {
+      data[i] = convert(values[i]);
+    }
+    gpu::VertBufPtr result(GPU_vertbuf_create_on_device(format, cache.num_subdiv_loops));
+    draw_subdiv_interp_custom_data(cache, *coarse, *result, GPU_COMP_F32, components, 0);
+    return result;
+  };
+
+  switch (meta->data_type) {
+    case bke::AttrType::Float:
+      return subdivide.template operator()<float>(VertAttrType::SFLOAT_32, 1, std::identity{});
+    case bke::AttrType::Float2:
+      return subdivide.template operator()<float2>(VertAttrType::SFLOAT_32_32, 2, std::identity{});
+    case bke::AttrType::Float3:
+      return subdivide.template operator()<float3>(
+          VertAttrType::SFLOAT_32_32_32, 3, std::identity{});
+    case bke::AttrType::Float4:
+      return subdivide.template operator()<float4>(
+          VertAttrType::SFLOAT_32_32_32_32, 4, std::identity{});
+    case bke::AttrType::ColorFloat:
+      return subdivide.template operator()<ColorGeometry4f>(
+          VertAttrType::SFLOAT_32_32_32_32, 4, std::identity{});
+    case bke::AttrType::ColorByte:
+      return subdivide.template operator()<ColorGeometry4b>(
+          VertAttrType::SFLOAT_32_32_32_32, 4, [](const ColorGeometry4b &value) {
+            return color::decode(value);
+          });
+    default:
+      return {};
+  }
 }
 
 gpu::VertBufPtr extract_attr_viewer(const MeshRenderData &mr, MeshBufferCache &cache)

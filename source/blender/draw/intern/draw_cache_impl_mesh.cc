@@ -473,9 +473,34 @@ void DRW_mesh_batch_cache_validate(Mesh &mesh)
   }
 }
 
-static MeshBatchCache *mesh_batch_cache_get(Mesh &mesh)
+static MeshBatchCache *mesh_batch_cache_get(const Mesh &mesh)
 {
   return mesh.runtime->batch_cache;
+}
+
+int mesh_batch_cache_subdiv_corners_num(const Mesh &mesh)
+{
+  const MeshBatchCache *cache = mesh_batch_cache_get(mesh);
+  return cache && cache->subdiv_cache && cache->subdiv_cache->mesh == &mesh ?
+             cache->subdiv_cache->num_subdiv_loops :
+             0;
+}
+
+gpu::VertBufPtr mesh_batch_cache_extract_subdiv_attribute(const Mesh &mesh,
+                                                          const StringRef name,
+                                                          const int max_components)
+{
+  const MeshBatchCache &cache = *mesh_batch_cache_get(mesh);
+  if (name == "position") {
+    /* The position attribute follows the limit surface, just like the BLAS geometry. */
+    const auto *position = cache.final.buff.vbos.lookup_ptr(VBOType::Position);
+    if (!position || max_components < 3) {
+      return {};
+    }
+    GPU_vertbuf_handle_ref_add(position->get());
+    return gpu::VertBufPtr(position->get());
+  }
+  return extract_subdiv_attribute(*cache.subdiv_cache, name, max_components);
 }
 
 static void mesh_batch_cache_check_vertex_group(MeshBatchCache &cache,

@@ -17,6 +17,7 @@
 #include "GPU_index_buffer.hh"
 #include "MEM_guardedalloc.h"
 
+#include "draw_subdivision.hh"
 #include "eevee_instance.hh"
 
 #include <algorithm>
@@ -174,23 +175,39 @@ void RayTraceModule::prepare_hardware_material_scene()
         if (!entry.batch) {
           continue;
         }
-        const Mesh *mesh = nullptr;
+        GPUHardwareRaytraceAttributeSource source{nullptr, entry.batch};
         if (entry.visible_raycast && !entry.is_sculpt && entry.hit_eval_object) {
           const Mesh *evaluated = id_cast<Mesh *>(entry.hit_eval_object->data);
-          if (evaluated && !BKE_subsurf_modifier_has_gpu_subdiv(evaluated)) {
+          if (evaluated) {
             const Mesh &draw_mesh = DRW_object_get_data_for_drawing<Mesh>(*entry.hit_eval_object);
             if (draw_mesh.runtime->wrapper_type == ME_WRAPPER_TYPE_MDATA &&
                 !draw_mesh.runtime->edit_mesh)
             {
-              mesh = &draw_mesh;
+              if (BKE_subsurf_modifier_has_gpu_subdiv(evaluated)) {
+                source.subdiv_corners_num = draw::mesh_batch_cache_subdiv_corners_num(draw_mesh);
+                if (source.subdiv_corners_num != 0) {
+                  source.mesh = &draw_mesh;
+                }
+              }
+              else {
+                source.mesh = &draw_mesh;
+              }
             }
           }
         }
-        sources.append({mesh, entry.batch});
-        geometry_dirty |= mesh != nullptr && (entry.recalc & ID_RECALC_GEOMETRY) != 0;
+        sources.append(source);
+        geometry_dirty |= source.mesh != nullptr && (entry.recalc & ID_RECALC_GEOMETRY) != 0;
       }
       hardware_raycast_attributes_ = GPU_hardware_raytrace_attributes_update(
-          *scene, sources, hardware_raycast_attribute_names_, geometry_dirty);
+          *scene,
+          sources,
+          hardware_raycast_attribute_names_,
+          geometry_dirty,
+          [](const Mesh &mesh, const UString name, const int max_components) {
+            return draw::mesh_batch_cache_extract_subdiv_attribute(
+                       mesh, name.ref(), max_components)
+                .release();
+          });
       hardware_raycast_attributes_ready_ = hardware_raycast_attributes_ != nullptr;
     }
     hardware_raycast_attribute_generation_ = generation;
