@@ -412,11 +412,23 @@ static bool compile_ex(shaderc::Compiler &compiler,
   }
   /* The SPIR-V optimizer crashes when optimizing probe lighting with the shared shadow tracer.
    * The planar variant faults in shaderc; the sphere variant takes minutes to optimize. Keep
-   * their generated shader and shadow sampling intact, and let the driver optimize the SPIR-V.
-   * Other material and lighting shaders still use the normal offline optimization pipeline. */
+   * their generated shader and shadow sampling intact, and let the driver optimize the SPIR-V. */
   if (stage == shaderc_fragment_shader &&
       ELEM(shader.name_get(), "eevee_deferred_sphere_eval", "eevee_deferred_planar_eval"))
   {
+    do_optimize = false;
+  }
+
+  /* SpirV optimizer (redundancy-elimination) uses a lot of memory. Upstream this has been fixed
+   * (https://github.com/KhronosGroup/SPIRV-Tools/pull/6962v). But isn't part of the SpirV version
+   * we are targeting for 5.4. For now we work around this issue by disabling optimizations for
+   * large shaders.
+   */
+  if (shader_module.combined_sources.size() > 128000) {
+    CLOG_INFO(&LOG,
+              "Disabling shader optimization steps, source of %s source is %d bytes",
+              full_name.c_str(),
+              int32_t(shader_module.combined_sources.size()));
     do_optimize = false;
   }
 
