@@ -14770,6 +14770,20 @@ static void rna_def_node(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Color", "Custom color of the node body");
   RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
 
+  prop = RNA_def_property(srna, "use_custom_header_color", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Custom Header Color", "Use a custom color for the node header");
+  RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
+
+  prop = RNA_def_property(srna, "header_color", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Header Color", "Custom color of the node header");
+  RNA_def_property_update(prop, NC_NODE | ND_DISPLAY, nullptr);
+
   prop = RNA_def_property(srna, "color_tag", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, rna_enum_node_color_tag_items);
   RNA_def_property_enum_funcs(prop, "rna_Node_color_tag_get", nullptr, nullptr);

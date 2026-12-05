@@ -2838,11 +2838,18 @@ static ColorTheme4f node_header_color_get(const bNodeTree &ntree,
     const float3 color = bke::node_tree_runtime::shader_portal_color(ntree, node);
     rgba_float_args_set(color_header, color.x, color.y, color.z, alpha);
   }
-  else if ((node.flag & NODE_COLLAPSED) && (node.flag & NODE_CUSTOM_COLOR)) {
-    rgba_float_args_set(color_header, node.color[0], node.color[1], node.color[2], alpha);
-  }
   else {
-    ui::theme::get_color_4fv(color_id, color_header);
+    /* The optional override is stored in the node's RNA system properties. */
+    PointerRNA node_ptr{const_cast<ID *>(&ntree.id), RNA_Node, const_cast<bNode *>(&node)};
+    if (node.system_properties && RNA_boolean_get(&node_ptr, "use_custom_header_color")) {
+      RNA_float_get_array(&node_ptr, "header_color", color_header);
+    }
+    else if ((node.flag & NODE_COLLAPSED) && (node.flag & NODE_CUSTOM_COLOR)) {
+      copy_v3_v3(color_header, node.color);
+    }
+    else {
+      ui::theme::get_color_4fv(color_id, color_header);
+    }
     color_header.a = alpha;
   }
 
