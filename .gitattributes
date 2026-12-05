@@ -117,3 +117,7 @@ scripts/modules/_bpy_internal/assets/remote_library_listing/*_openapi.py linguis
 images/SnowShot_2026-03-28_06-55-43.png -filter -diff -merge text
 images/SnowShot_2026-03-28_07-50-39.png -filter -diff -merge text
 images/SnowShot_2026-03-28_07-51-05.png -filter -diff -merge text
+
+# These patches apply to LF-encoded upstream tarball sources on Windows too.
+/build_files/build_environment/patches/spirv_tools_6962.diff text eol=lf
+/build_files/build_environment/patches/spirv_tools_compact_oversized_ids.diff text eol=lf
