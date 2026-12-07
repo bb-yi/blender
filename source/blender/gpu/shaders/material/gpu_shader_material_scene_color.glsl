@@ -78,10 +78,10 @@ void node_scene_color(float3 vector,
     alpha = 0.0f;
   }
 
-  color_image = TextureHandle(TEX_HANDLE_SCENE, 0);
-  depth_image = TextureHandle(TEX_HANDLE_SCENE, 1);
-  normal_image = TextureHandle(TEX_HANDLE_SCENE, 2);
-  position_image = TextureHandle(TEX_HANDLE_SCENE, 4);
+  color_image = TextureHandle_new(TEX_HANDLE_SCENE, 0);
+  depth_image = TextureHandle_new(TEX_HANDLE_SCENE, 1);
+  normal_image = TextureHandle_new(TEX_HANDLE_SCENE, 2);
+  position_image = TextureHandle_new(TEX_HANDLE_SCENE, 4);
 }
 
 [[node]]

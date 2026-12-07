@@ -70,7 +70,9 @@ DO_STATIC_COMPILATION()
 LOCAL_GROUP_SIZE(OUTLINE_JFA_STEP_GROUP_SIZE, OUTLINE_JFA_STEP_GROUP_SIZE, 1)
 SAMPLER(0, sampler2D, outline_seed_tx)
 SAMPLER(1, usampler2DArray, outline_info_tx)
-STORAGE_BUF(0, read_write, uint4, outline_flags)
+/* Declared as a scalar array (the buffer is a `uint4`) so `atomicOr` gets a scalar lvalue:
+ * MSL cannot bind an atomic reference to a vector component. */
+STORAGE_BUF(0, read_write, uint, outline_flags[])
 PUSH_CONSTANT(int, classify_source)
 TYPEDEF_SOURCE("eevee_defines.hh")
 COMPUTE_SOURCE("eevee_outline_classify_comp.glsl")

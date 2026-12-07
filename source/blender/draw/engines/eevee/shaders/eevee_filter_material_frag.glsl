@@ -48,8 +48,8 @@ void input_aov_impl(uint hash, out TextureHandle color, out TextureHandle value)
                                         uniform_buf.render_pass.color_len) +
                             int(aov_index);
     color = is_value ? TEXTURE_HANDLE_DEFAULT :
-                       TextureHandle(TEX_HANDLE_RP_COLOR, render_pass_index);
-    value = is_value ? TextureHandle(TEX_HANDLE_RP_VALUE, render_pass_index) :
+                       TextureHandle_new(TEX_HANDLE_RP_COLOR, render_pass_index);
+    value = is_value ? TextureHandle_new(TEX_HANDLE_RP_VALUE, render_pass_index) :
                        TEXTURE_HANDLE_DEFAULT;
     return;
   }
@@ -67,7 +67,7 @@ TextureHandle filter_graph_input_resolve(TextureHandle tex)
     return TEXTURE_HANDLE_DEFAULT;
   }
 
-  TextureHandle resolved = TextureHandle(filter_graph_input_buf[tex.index].type,
+  TextureHandle resolved = TextureHandle_new(filter_graph_input_buf[tex.index].type,
                                          filter_graph_input_buf[tex.index].index);
   return (resolved.type != TEX_HANDLE_FILTER_GRAPH_INPUT) ? resolved : TEXTURE_HANDLE_DEFAULT;
 }
@@ -158,7 +158,7 @@ float filter_scene_depth_linear(float2 uv)
 float4 filter_scene_depth_color(float2 uv)
 {
   float depth = filter_scene_depth_linear(uv);
-  return float4(depth.xxx, 1.0f);
+  return float4(float3(depth), 1.0f);
 }
 
 float4 filter_scene_normal_color(int2 texel, float2 uv)

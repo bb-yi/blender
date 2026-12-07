@@ -24,7 +24,7 @@ float filter_graph_scene_depth_linear(float2 uv)
 float4 filter_graph_scene_depth_color(float2 uv)
 {
   float depth = filter_graph_scene_depth_linear(uv);
-  return float4(depth.xxx, 1.0f);
+  return float4(float3(depth), 1.0f);
 }
 
 float4 filter_graph_scene_normal_color(int2 texel, float2 uv)
@@ -88,7 +88,7 @@ float4 filter_graph_eval_handle(TextureHandle tex, int source_kind)
       float value = texelFetch(
                         rp_value_tx, int3(filter_graph_source_texel(uv, extent), int(tex.index)), 0)
                         .r;
-      return float4(value.xxx, 1.0f);
+      return float4(float3(value), 1.0f);
     }
     case TEX_HANDLE_FILTER_GRAPH_TEXTURE: {
       int2 extent = int2(textureSize(filter_graph_input_tx, 0).xy);
@@ -143,7 +143,7 @@ float4 filter_graph_resolve_stage_output(TextureHandle tex, int alpha_mode)
 
 void main()
 {
-  TextureHandle tex = TextureHandle(filter_graph_input_buf[0].type, filter_graph_input_buf[0].index);
+  TextureHandle tex = TextureHandle_new(filter_graph_input_buf[0].type, filter_graph_input_buf[0].index);
   if (resolve_mode == FILTER_GRAPH_RESOLVE_RAW) {
     out_color = filter_graph_eval_handle(tex, filter_graph_input_buf[0].source_kind);
     return;

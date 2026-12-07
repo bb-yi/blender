@@ -54,25 +54,25 @@ void npr_input_impl(out TextureHandle combined_color,
                     out TextureHandle position,
                     out TextureHandle normal)
 {
-  combined_color = TextureHandle(TEX_HANDLE_COMBINED_COLOR, 0);
-  diffuse_color = TextureHandle(TEX_HANDLE_DIFFUSE_COLOR, 0);
-  diffuse_direct = TextureHandle(TEX_HANDLE_DIFFUSE_DIRECT, 0);
-  diffuse_indirect = TextureHandle(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
-  specular_color = TextureHandle(TEX_HANDLE_SPECULAR_COLOR, 0);
-  specular_direct = TextureHandle(TEX_HANDLE_SPECULAR_DIRECT, 0);
-  specular_indirect = TextureHandle(TEX_HANDLE_SPECULAR_INDIRECT, 0);
-  position = TextureHandle(TEX_HANDLE_POSITION, 0);
-  normal = TextureHandle(TEX_HANDLE_NORMAL, 0);
+  combined_color = TextureHandle_new(TEX_HANDLE_COMBINED_COLOR, 0);
+  diffuse_color = TextureHandle_new(TEX_HANDLE_DIFFUSE_COLOR, 0);
+  diffuse_direct = TextureHandle_new(TEX_HANDLE_DIFFUSE_DIRECT, 0);
+  diffuse_indirect = TextureHandle_new(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
+  specular_color = TextureHandle_new(TEX_HANDLE_SPECULAR_COLOR, 0);
+  specular_direct = TextureHandle_new(TEX_HANDLE_SPECULAR_DIRECT, 0);
+  specular_indirect = TextureHandle_new(TEX_HANDLE_SPECULAR_INDIRECT, 0);
+  position = TextureHandle_new(TEX_HANDLE_POSITION, 0);
+  normal = TextureHandle_new(TEX_HANDLE_NORMAL, 0);
   int emission_id = uniform_buf.render_pass.emission_id;
-  emission = emission_id >= 0 ? TextureHandle(TEX_HANDLE_EMISSION, emission_id) :
+  emission = emission_id >= 0 ? TextureHandle_new(TEX_HANDLE_EMISSION, emission_id) :
                                 TEXTURE_HANDLE_DEFAULT;
 }
 
 void npr_refraction_impl(out TextureHandle combined_color, out TextureHandle position)
 {
 #ifdef MAT_NPR_REFRACTION
-  combined_color = TextureHandle(TEX_HANDLE_BACK_COMBINED_COLOR, 0);
-  position = TextureHandle(TEX_HANDLE_BACK_POSITION, 0);
+  combined_color = TextureHandle_new(TEX_HANDLE_BACK_COMBINED_COLOR, 0);
+  position = TextureHandle_new(TEX_HANDLE_BACK_POSITION, 0);
 #else
   combined_color = TEXTURE_HANDLE_DEFAULT;
   position = TEXTURE_HANDLE_DEFAULT;
@@ -98,8 +98,8 @@ void input_aov_impl(uint hash, out TextureHandle color, out TextureHandle value)
                                         uniform_buf.render_pass.color_len) +
                             int(aov_index);
     color = is_value ? TEXTURE_HANDLE_DEFAULT :
-                       TextureHandle(TEX_HANDLE_RP_COLOR, render_pass_index);
-    value = is_value ? TextureHandle(TEX_HANDLE_RP_VALUE, render_pass_index) :
+                       TextureHandle_new(TEX_HANDLE_RP_COLOR, render_pass_index);
+    value = is_value ? TextureHandle_new(TEX_HANDLE_RP_VALUE, render_pass_index) :
                        TEXTURE_HANDLE_DEFAULT;
     return;
   }
@@ -150,7 +150,7 @@ float npr_depth_at_texel(int2 texel)
 float4 npr_scene_depth_color(float depth)
 {
   float linear_depth = -drw_depth_screen_to_view(depth);
-  return float4(linear_depth.xxx, 1.0f);
+  return float4(float3(linear_depth), 1.0f);
 }
 
 float4 npr_scene_handle_eval(TextureHandle tex, int2 texel, float depth, float2 screen_uv)
