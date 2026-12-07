@@ -40,7 +40,10 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_npr)
 #define TEX_HANDLE_BACK_POSITION 20u
 #define TEX_HANDLE_EMISSION 21u
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 Closure nodetree_surface(KernelGlobals kg, ShadingData &sd, float closure_rand);
+#endif
 
 
 void npr_input_impl(out TextureHandle combined_color,

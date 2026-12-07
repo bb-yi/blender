@@ -19,9 +19,12 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_bake_color)
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 Closure nodetree_surface(KernelGlobals kg, ShadingData &sd, float closure_rand);
 float nodetree_thickness(KernelGlobals kg, ShadingData &sd);
 float4 bake_lighting_eval(KernelGlobals kg, ShadingData &sd);
+#endif
 
 float bake_closure_rand_get(KernelGlobals kg, ShadingData &sd)
 {

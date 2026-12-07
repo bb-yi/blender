@@ -21,9 +21,12 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_hit_eval)
 #include "gpu_shader_math_vector_reduce.bsl.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 void attrib_load(HitMeshVertex domain);
 Closure nodetree_surface(KernelGlobals kg, ShadingData &sd, float closure_rand);
 float nodetree_thickness(KernelGlobals kg, ShadingData &sd);
+#endif
 
 float4 closure_to_rgba(KernelGlobals /*kg*/, ShadingData & /*sd*/, Closure /*cl*/)
 {

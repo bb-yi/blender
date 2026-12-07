@@ -19,8 +19,11 @@ float4 closure_to_rgba(KernelGlobals /*kg*/, ShadingData & /*sd*/, Closure cl)
   return float4(0.0f);
 }
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 float4 nodetree_filter(KernelGlobals kg, ShadingData &sd);
 void nodetree_filter_outputs(KernelGlobals kg, ShadingData &sd);
+#endif
 
 #define TEXTURE_HANDLE_EVAL_DEFINED
 

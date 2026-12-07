@@ -3490,7 +3490,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "}\n\n";
     if (material_shadow_query) {
       if (query_thickness) {
-        frag_gen << "float nodetree_thickness(KernelGlobals kg, _ref(ShadingData, sd));\n";
+        frag_gen << "#ifndef GPU_METAL\n"
+                    "float nodetree_thickness(KernelGlobals kg, _ref(ShadingData, sd));\n"
+                    "#endif\n";
       }
       frag_gen << "Closure nodetree_surface(KernelGlobals kg, _ref(ShadingData, sd), float rand) {\n"
                   "Closure value = material_query_surface(kg, sd, rand);\n"
