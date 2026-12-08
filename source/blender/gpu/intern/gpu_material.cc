@@ -8,6 +8,7 @@
  * Manages materials, lights and textures.
  */
 
+#include <cctype>
 #include <climits>
 #include <cstring>
 #include <mutex>
@@ -1929,6 +1930,90 @@ Object *GPU_material_filter_mask_object_get(const GPUMaterial *material, int ind
   return material->filter_mask_objects[index];
 }
 
+/**
+ * Generated sources (e.g. GLSL Function nodes) are not processed by the shader tool, so their
+ * `out` / `inout` parameters keep the bare qualifier. On Metal these expand to `thread`, which
+ * passes the argument by value and silently drops every write. Inject the same argument
+ * decorators the shader tool adds (`out T _out_sta name _out_end`), which become references in
+ * MSL and expand to nothing in GLSL.
+ */
+static std::string metal_argument_decorator_injection(StringRefNull source)
+{
+  const auto is_ident_start = [](char c) { return std::isalpha((unsigned char)c) || c == '_'; };
+  const auto is_ident = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+  const int64_t len = int64_t(source.size());
+  const char *src = source.c_str();
+
+  /* Returns the end of the identifier starting at `i` (after skipping whitespace), or -1. */
+  const auto next_ident = [&](int64_t i, int64_t &r_start) -> int64_t {
+    while (i < len && std::isspace((unsigned char)src[i])) {
+      i++;
+    }
+    if (i >= len || !is_ident_start(src[i])) {
+      return -1;
+    }
+    r_start = i;
+    while (i < len && is_ident(src[i])) {
+      i++;
+    }
+    return i;
+  };
+
+  std::string result;
+  result.reserve(source.size() + source.size() / 8);
+  int64_t i = 0;
+  /* Only rewrite qualifiers inside parentheses (parameter lists). */
+  int paren_depth = 0;
+  while (i < len) {
+    /* Copy comments verbatim. */
+    if (src[i] == '/' && i + 1 < len && (src[i + 1] == '/' || src[i + 1] == '*')) {
+      const bool line = src[i + 1] == '/';
+      int64_t end = line ? source.find('\n', i) : source.find("*/", i + 2);
+      end = (end == -1) ? len : (line ? end : end + 2);
+      result.append(src + i, end - i);
+      i = end;
+      continue;
+    }
+    if (!is_ident_start(src[i])) {
+      paren_depth += (src[i] == '(') - (src[i] == ')');
+      result += src[i++];
+      continue;
+    }
+    int64_t word_end = i;
+    while (word_end < len && is_ident(src[word_end])) {
+      word_end++;
+    }
+    const StringRef word(src + i, word_end - i);
+    result.append(word.data(), word.size());
+    if (paren_depth <= 0 || (word != "out" && word != "inout")) {
+      i = word_end;
+      continue;
+    }
+    /* `out [precision] Type name` */
+    int64_t type_start, name_start;
+    int64_t type_end = next_ident(word_end, type_start);
+    if (type_end != -1) {
+      const StringRef type(src + type_start, type_end - type_start);
+      if (ELEM(type, "highp", "mediump", "lowp")) {
+        type_end = next_ident(type_end, type_start);
+      }
+    }
+    const int64_t name_end = (type_end == -1) ? -1 : next_ident(type_end, name_start);
+    if (name_end == -1 ||
+        ELEM(StringRef(src + name_start, name_end - name_start), "_out_sta", "_inout_sta"))
+    {
+      i = word_end;
+      continue;
+    }
+    result.append(src + word_end, name_start - word_end);
+    result += " _" + std::string(word) + "_sta ";
+    result.append(src + name_start, name_end - name_start);
+    result += " _" + std::string(word) + "_end ";
+    i = name_end;
+  }
+  return result;
+}
+
 void GPU_material_generated_source_add(GPUMaterial *material,
                                        StringRefNull filename,
                                        Span<StringRefNull> dependencies,
@@ -1941,7 +2026,9 @@ void GPU_material_generated_source_add(GPUMaterial *material,
 
   GPUMaterialGeneratedSource generated_source;
   generated_source.filename = filename;
-  generated_source.content = content;
+  generated_source.content = (GPU_backend_get_type() == GPU_BACKEND_METAL) ?
+                                 metal_argument_decorator_injection(content) :
+                                 std::string(content);
   generated_source.shadow_independent = shadow_independent;
   generated_source.dependencies.reserve(dependencies.size());
   for (const StringRefNull dependency : dependencies) {
