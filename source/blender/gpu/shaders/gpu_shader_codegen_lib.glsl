@@ -40,12 +40,22 @@ struct TextureHandle {
   int index;
 };
 
+/* Use this instead of `TextureHandle(type, index)`: GLSL struct constructor syntax is not
+ * translated for MSL, where it fails to compile ("no matching constructor"). */
+TextureHandle TextureHandle_new(uint type, int index)
+{
+  TextureHandle handle;
+  handle.type = type;
+  handle.index = index;
+  return handle;
+}
+
 /* Scene Color is a filter-domain handle. Keep it outside the existing NPR/world ranges. */
 #define TEX_HANDLE_SCENE 30u
 #define TEX_HANDLE_FILTER_GRAPH_INPUT 31u
 #define TEX_HANDLE_FILTER_GRAPH_TEXTURE 32u
 
-#define TEXTURE_HANDLE_DEFAULT TextureHandle(0u, 0)
+#define TEXTURE_HANDLE_DEFAULT TextureHandle_new(0u, 0)
 
 /* Assumes GPU_VEC4 is color data, special case that needs luminance coefficients from OCIO. */
 #define float_from_float4(v, luminance_coefficients) dot(v.rgb, luminance_coefficients)

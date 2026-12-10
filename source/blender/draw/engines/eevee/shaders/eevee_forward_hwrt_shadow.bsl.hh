@@ -478,12 +478,12 @@ struct HardwareRaycast {
       float4 result = float4(0.0f);
       const float3 weights = domain == 2u ? float3(1.0f, 0.0f, 0.0f) :
                                             float3(1.0f - hit.z - hit.w, hit.z, hit.w);
-      for (uint vertex = 0u; vertex < (domain == 2u ? 1u : 3u); vertex++) {
-        const uint corner = hardware_raycast_attributes[triangles + primitive * 3u + vertex];
+      for (uint vert_i = 0u; vert_i < (domain == 2u ? 1u : 3u); vert_i++) {
+        const uint corner = hardware_raycast_attributes[triangles + primitive * 3u + vert_i];
         const uint element = domain == 1u ? corner :
             hardware_raycast_attributes[corner_map + corner * 2u + (domain == 2u ? 1u : 0u)];
         for (uint channel = 0u; channel < channels; channel++) {
-          result[channel] += weights[vertex] *
+          result[channel] += weights[vert_i] *
               uintBitsToFloat(hardware_raycast_attributes[values + element * channels + channel]);
         }
       }

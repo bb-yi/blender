@@ -8413,6 +8413,8 @@ namespace blender
       }
 
       std::stringstream ss;
+      /* Prototypes are redeclarations inside the MSL wrapper class. */
+      ss << "#ifndef GPU_METAL\n";
       for (const GLSLClosureCallbackHelper& helper : helpers)
       {
         ss << "void " << helper.sub_function_name << "(";
@@ -8438,7 +8440,7 @@ namespace blender
         }
         ss << ");\n";
       }
-      ss << "\n";
+      ss << "#endif\n\n";
       return ss.str();
     }
 
@@ -8945,6 +8947,41 @@ vec3 glsl_ambient_lighting()
 )GLSL";
     }
 
+    /* User GLSL is compiled as-is by OpenGL and Vulkan, but on Metal it goes through the MSL
+     * translation, which does not cover everything GLSL allows:
+     * - Matrix casts such as `mat3(some_mat4)` are not MSL constructors. Route them to the
+     *   `__matNxN` overloads of `gpu_shader_msl_matrix_legacy.msl` (as done for Python shaders).
+     *   Function-like macros only expand when followed by `(`, so `mat3` declarations still use
+     *   the type alias.
+     * - Valid GLSL identifiers that are MSL keywords. Only rename the ones that no compatibility
+     *   macro expands to (`thread` and `constant` are produced by `out`, `inout`, `static`...). */
+    static constexpr const char *glsl_user_source_msl_compat_begin =
+      "#ifdef GPU_METAL\n"
+      "#  define mat2(...) __mat2x2(__VA_ARGS__)\n"
+      "#  define mat3(...) __mat3x3(__VA_ARGS__)\n"
+      "#  define mat4(...) __mat4x4(__VA_ARGS__)\n"
+      "#  define mat2x2(...) __mat2x2(__VA_ARGS__)\n"
+      "#  define mat3x3(...) __mat3x3(__VA_ARGS__)\n"
+      "#  define mat4x4(...) __mat4x4(__VA_ARGS__)\n"
+      "#  define vertex glsl_user_vertex\n"
+      "#  define fragment glsl_user_fragment\n"
+      "#  define kernel glsl_user_kernel\n"
+      "#  define device glsl_user_device\n"
+      "#endif\n";
+    static constexpr const char *glsl_user_source_msl_compat_end =
+      "#ifdef GPU_METAL\n"
+      "#  undef mat2\n"
+      "#  undef mat3\n"
+      "#  undef mat4\n"
+      "#  undef mat2x2\n"
+      "#  undef mat3x3\n"
+      "#  undef mat4x4\n"
+      "#  undef vertex\n"
+      "#  undef fragment\n"
+      "#  undef kernel\n"
+      "#  undef device\n"
+      "#endif\n";
+
     static std::string build_namespaced_glsl_source(const StringRef prefix,
       const Span<std::string> function_names,
       const Span<std::string> global_names,
@@ -8970,11 +9007,13 @@ vec3 glsl_ambient_lighting()
       {
         ss << define_block;
       }
+      ss << glsl_user_source_msl_compat_begin;
       ss << "\n" << source;
       if (!source.is_empty() && source[source.size() - 1] != '\n')
       {
         ss << "\n";
       }
+      ss << glsl_user_source_msl_compat_end;
       for (const GLSLDefineMeta& define : defines)
       {
         ss << "#undef " << define.name << "\n";

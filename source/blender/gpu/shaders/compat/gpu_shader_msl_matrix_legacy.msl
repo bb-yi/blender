@@ -57,4 +57,8 @@ float3x3 __mat3x3(float2x2 a) { return to_float3x3(a); }
 float3x3 __mat3x3(float4x4 a) { return to_float3x3(a); }
 float4x4 __mat4x4(float2x2 a) { return to_float4x4(a); }
 float4x4 __mat4x4(float3x3 a) { return to_float4x4(a); }
+/* Copy constructors. */
+float2x2 __mat2x2(float2x2 a) { return a; }
+float3x3 __mat3x3(float3x3 a) { return a; }
+float4x4 __mat4x4(float4x4 a) { return a; }
 /* clang-format on */
