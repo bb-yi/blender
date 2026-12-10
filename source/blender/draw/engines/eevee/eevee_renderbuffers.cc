@@ -98,6 +98,7 @@ int RenderBuffers::acquire(int2 extent)
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
   const bool use_prepass_normal = inst_.pipelines.has_raycast || inst_.outline.enabled() ||
                                   inst_.lights.needs_front_light_shader() ||
+                                  inst_.pipelines.deferred.has_world_surface() ||
                                   inst_.pipelines.deferred.uses_hardware_shadow_prepass();
   if (inst_.pipelines.has_raycast) {
     raycast_depth_tx.acquire_2d(extent, depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
@@ -114,6 +115,7 @@ int RenderBuffers::acquire(int2 extent)
   else {
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
   }
+  raycast_use_prepass();
   if (inst_.raytracing.use_hardware_shadows()) {
     const bool needed = inst_.pipelines.needs_hardware_receiver_data();
     hwrt_receiver_id_tx.acquire_2d(needed ? extent : int2(1),
@@ -207,6 +209,8 @@ void RenderBuffers::release()
   }
   vector_tx.release();
   raycast_depth_tx.release();
+  raycast_normal_snapshot_tx_.release();
+  raycast_object_id_snapshot_tx_.release();
   object_id_tx.release();
   hwrt_receiver_id_tx.release();
   prepass_normal_tx.release();
@@ -214,6 +218,24 @@ void RenderBuffers::release()
   cryptomatte_tx.release();
   outline_color_tx.release();
   outline_info_tx.release();
+}
+
+void RenderBuffers::raycast_use_prepass()
+{
+  raycast_normal_tx = prepass_normal_tx.gpu_texture();
+  raycast_object_id_tx = object_id_tx.gpu_texture();
+}
+
+void RenderBuffers::raycast_snapshot_prepass()
+{
+  constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
+  raycast_normal_snapshot_tx_.acquire_2d(extent_, prepass_normal_format, usage);
+  raycast_object_id_snapshot_tx_.acquire_2d(extent_, object_id_format, usage);
+  GPU_texture_copy(raycast_normal_snapshot_tx_, prepass_normal_tx);
+  GPU_texture_copy(raycast_object_id_snapshot_tx_, object_id_tx);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+  raycast_normal_tx = raycast_normal_snapshot_tx_.gpu_texture();
+  raycast_object_id_tx = raycast_object_id_snapshot_tx_.gpu_texture();
 }
 
 gpu::TextureFormat RenderBuffers::vector_tx_format()

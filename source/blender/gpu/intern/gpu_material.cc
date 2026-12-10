@@ -42,9 +42,10 @@
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_dot_export.hh"
+#include "BKE_node_tree_update.hh"
+#include "GPU_context.hh"
 #include "RNA_access.hh"
 #include "RNA_path.hh"
-#include "GPU_context.hh"
 
 #include "NOD_shader.h"
 #include "NOD_shader_glsl_bundle.hh"
@@ -216,6 +217,7 @@ struct GPUMaterial {
   bool has_volume_output = false;
   bool has_displacement_output = false;
   bool has_depth_offset_output = false;
+  std::array<bool, GPU_GBUFFER_OUTPUT_COUNT> gbuffer_outputs = {};
   bool has_tessellation_output = false;
   bool has_filter_output = false;
   bool has_light_shader_output = false;
@@ -639,6 +641,100 @@ static void gpu_material_validate_stencil_dependencies(GPUMaterial &mat, bNodeTr
   }
 }
 
+static void gpu_material_gbuffer_validate_inputs(bNodeTree &tree,
+                                                 GPUMaterialFromNodeTreeResult &result)
+{
+  tree.ensure_topology_cache();
+  bNode *output = const_cast<bNode *>(ntreeShaderGBufferOutputNode(&tree));
+  if (output == nullptr) {
+    return;
+  }
+  bool disconnected = false;
+  for (bNodeSocket &input : output->inputs) {
+    if (input.link == nullptr || input.identifier_ustr() == "Color"_ustr) {
+      continue;
+    }
+
+    /* Depth, coverage and default normals must be known before the scene depth, HiZ, lights,
+     * shadows and G-buffer exist. Inspect the localized graph so groups and reroutes are resolved.
+     */
+    Vector<const bNode *> pending = {input.link->fromnode};
+    Set<const bNode *> visited;
+    bool early_safe = true;
+    while (early_safe && !pending.is_empty()) {
+      const bNode &node = *pending.pop_last();
+      if (!visited.add(&node)) {
+        continue;
+      }
+      early_safe = !ELEM(node.type_legacy,
+                         SH_NODE_SHADERTORGB,
+                         SH_NODE_SCENE_COLOR,
+                         SH_NODE_SCREENSPACE_INFO,
+                         SH_NODE_SHADER_INFO,
+                         SH_NODE_NPR_REFRACTION,
+                         SH_NODE_RAYCAST,
+                         SH_NODE_SHADOW_RAYCAST,
+                         SH_NODE_BEVEL,
+                         SH_NODE_NPR_INPUT,
+                         SH_NODE_INPUT_AOV) &&
+                   !ELEM(node.type_legacy,
+                         SH_NODE_LIGHT_PROBE_COLOR,
+                         SH_NODE_PLANAR_PROBE,
+                         SH_NODE_RENDER_TEXTURE,
+                         SH_NODE_AMBIENT_OCCLUSION,
+                         SH_NODE_CURVATURE,
+                         SH_NODE_STENCIL_VALUE,
+                         SH_NODE_FOREACH_LIGHT_OUTPUT,
+                         SH_NODE_LIGHT_EVALUATION,
+                         SH_NODE_LIGHT_ACCUMULATION);
+      std::string source;
+      if (node.type_legacy == SH_NODE_GLSL_FUNCTION) {
+        std::string error;
+        early_safe = node_shader_glsl_function_source_get(node, source, error);
+      }
+      else if (node.type_legacy == SH_NODE_SCRIPT_EXPRESSION && node.storage != nullptr) {
+        source = static_cast<const NodeShaderScriptExpression *>(node.storage)->expression;
+      }
+      if (!source.empty()) {
+        for (const char *symbol : {"glsl_light_shadow",
+                                   "glsl_light_eval",
+                                   "glsl_light_probe_color",
+                                   "glsl_ambient_lighting",
+                                   "glsl_light_cast_shadow",
+                                   "node_shader_info",
+                                   "node_scene_color",
+                                   "node_screenspace_info",
+                                   "closure_to_rgba",
+                                   "hiz_tx",
+                                   "stencil_value_tx",
+                                   "gbuf_",
+                                   "radiance_"})
+        {
+          early_safe &= source.find(symbol) == std::string::npos;
+        }
+      }
+      for (const bNodeSocket &socket : node.inputs) {
+        if (socket.link && socket.link->is_used()) {
+          pending.append(socket.link->fromnode);
+        }
+      }
+    }
+    if (!early_safe) {
+      if (output->runtime->original) {
+        result.errors.append(
+            {output->runtime->original,
+             std::string(input.name) + " must be available before lighting; scene buffer and "
+                                       "lighting inputs are ignored"});
+      }
+      bke::node_remove_link(&tree, *input.link);
+      disconnected = true;
+    }
+  }
+  if (disconnected) {
+    BKE_ntree_update_without_main(tree);
+  }
+}
+
 static void gpu_material_stencil_errors_append(const GPUMaterial &mat,
                                                const bNodeTree &source_tree,
                                                GPUMaterialFromNodeTreeResult &result)
@@ -678,12 +774,19 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUCodegenCallbackFn callback,
     void *thunk,
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb,
-    bool outline_shell_root)
+    bool outline_shell_root,
+    bool enable_gbuffer_output,
+    bNodeTree *world_gbuffer_tree)
 {
+  bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
+  const bNode *gbuffer_output = enable_gbuffer_output ?
+                                    ntreeShaderGBufferOutputNode(gbuffer_tree) :
+                                    nullptr;
+  const bool has_gbuffer = gbuffer_output != nullptr;
   /* Search if this material is not already compiled. */
   const bool cache_surface = ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
-                             !compile_light_shader_graph && !outline_shell_root;
+                             !compile_light_shader_graph && !outline_shell_root && !has_gbuffer;
   bNodeTree *cached_surface = nullptr;
   const GPUMaterial *cached_surface_owner = nullptr;
   const GPUMaterial *animation_owner = nullptr;
@@ -735,7 +838,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       mat->animation_state = std::move(state);
     }
   }
-  mat->is_world = (ma == nullptr) && compile_surface_graph && !compile_light_shader_graph;
+  /* Image Texture uses camera coordinates when its Vector is unconnected in the World.
+   * The same default applies to the virtual surface, which has no mesh UV layer. */
+  mat->is_world = compile_surface_graph && !compile_light_shader_graph &&
+                  (ma == nullptr || world_gbuffer_tree != nullptr);
   mat->is_outline_shell = outline_shell_root;
   mat->uuid = shader_uuid;
   mat->name = name;
@@ -752,7 +858,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   const bool track_uniforms = ma != nullptr && mat->animation_state_valid &&
                               engine == GPU_MAT_EEVEE && compile_surface_graph &&
                               !compile_light_shader_graph && !compile_npr_graph &&
-                              !outline_shell_root &&
+                              !outline_shell_root && !has_gbuffer &&
                               (!animation_owner || animation_owner->uniform_tracking_supported) &&
                               GPU_backend_get_type() != GPU_BACKEND_METAL;
   if (track_uniforms) {
@@ -784,10 +890,22 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     inline_params.allow_preserving_repeat_zones = true;
     inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
     inline_params.r_uniform_tracking = mat->uniform_tracking.get();
+    inline_params.gbuffer_output = gbuffer_output;
+    inline_params.gbuffer_output_only = world_gbuffer_tree != nullptr;
     bool inline_success;
     {
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Inline);
-      inline_success = nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
+      inline_success = nodes::inline_shader_node_tree(*gbuffer_tree, *localtree, inline_params);
+      if (inline_success && world_gbuffer_tree != nullptr && world_gbuffer_tree != ntree) {
+        localtree->ensure_topology_cache();
+        if (const bNode *output = ntreeShaderGBufferOutputNode(localtree)) {
+          const bNodeSocket *color = output->input_by_identifier("Color"_ustr);
+          inline_params.skip_material_surface = color && color->is_directly_linked();
+        }
+        inline_params.gbuffer_output = nullptr;
+        inline_params.gbuffer_output_only = false;
+        inline_success = nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
+      }
     }
 
     std::string callback_inline_failure_helper;
@@ -833,6 +951,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     }
 
     if (compile_surface_graph) {
+      if (has_gbuffer) {
+        gpu_material_gbuffer_validate_inputs(*localtree, result);
+      }
       gpu_material_validate_stencil_dependencies(*mat, *localtree);
       {
         GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Preprocess);
@@ -847,6 +968,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       }
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Execute);
       ntreeGPUMaterialNodes(localtree, mat, true);
+      if (GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COLOR)) {
+        /* Material Output can set this even when its Surface and attached NPR are inactive. */
+        mat->flag &= ~GPU_MATFLAG_NPR;
+      }
     }
     if (compile_light_shader_graph) {
       ntreeGPULightShaderNodes(localtree, mat);
@@ -856,7 +981,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
           mat, callback_inline_failure_helper);
     }
   }
-  if (compile_npr_graph) {
+  if (compile_npr_graph && !GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COLOR)) {
     if (force_npr_graph || npr_tree_get(ntree) != nullptr) {
       GPU_material_flag_set(mat, GPU_MATFLAG_NPR);
     }
@@ -1677,7 +1802,7 @@ StringRef GPU_material_stencil_marker_error(const GPUMaterial *mat)
 
 bool GPU_material_has_surface_output(GPUMaterial *mat)
 {
-  return mat->has_surface_output;
+  return mat->has_surface_output || GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COLOR);
 }
 
 bool GPU_material_has_volume_output(GPUMaterial *mat)
@@ -1693,6 +1818,11 @@ bool GPU_material_has_displacement_output(GPUMaterial *mat)
 bool GPU_material_has_depth_offset_output(GPUMaterial *mat)
 {
   return mat->has_depth_offset_output;
+}
+
+bool GPU_material_has_gbuffer_output(const GPUMaterial *mat, eGPUMaterialGBufferOutput channel)
+{
+  return mat != nullptr && mat->gbuffer_outputs[channel];
 }
 
 bool GPU_material_has_tessellation_output(GPUMaterial *mat)
@@ -2466,6 +2596,20 @@ void GPU_material_output_depth_offset(GPUMaterial *material, GPUNodeLink *link)
   if (!material->graph.outlink_depth_offset) {
     material->graph.outlink_depth_offset = link;
     material->has_depth_offset_output = true;
+  }
+}
+
+void GPU_material_output_gbuffer(GPUMaterial *material,
+                                 eGPUMaterialGBufferOutput channel,
+                                 GPUNodeLink *link)
+{
+  GPUNodeLink *&output = material->graph.outlink_gbuffer[channel];
+  if (output == nullptr && link != nullptr) {
+    output = link;
+    material->gbuffer_outputs[channel] = true;
+    if (channel == GPU_GBUFFER_COLOR) {
+      material->flag |= GPU_MATFLAG_EMISSION;
+    }
   }
 }
 

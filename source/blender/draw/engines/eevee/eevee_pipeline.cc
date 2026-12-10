@@ -34,6 +34,10 @@
 
 namespace blender::eevee {
 
+static constexpr uint32_t world_surface_capture_mask = DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE |
+                                                       DRAW_CONTEXT_SPHERE_PROBE_CAPTURE |
+                                                       DRAW_CONTEXT_PLANAR_PROBE_CAPTURE;
+
 template<typename PassType>
 static void bind_npr_shadow_surface(PassType &pass, Instance &inst, bool enabled)
 {
@@ -188,6 +192,23 @@ static bool material_needs_lightprobe_resources(const GPUMaterial *gpumat)
   return GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_INFO) ||
          GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR_FOREACH_LIGHT) ||
          GPU_material_flag_get(gpumat, GPU_MATFLAG_LIGHTPROBE_ACCESS);
+}
+
+static void material_tag_shadow_resources(ShadowModule &shadows,
+                                          GPUMaterial *gpumat,
+                                          eMaterialPipeline pipeline)
+{
+  if (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADOW_MOMENTS)) {
+    shadows.tag_moment_sat_needed();
+  }
+  if (ELEM(pipeline, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD)) {
+    if (GPU_material_has_node_soft_shadow(gpumat)) {
+      shadows.tag_node_soft_shadow_needed();
+    }
+    if (GPU_material_has_shader_info_shadow_classification(gpumat)) {
+      shadows.tag_caster_atlas_needed();
+    }
+  }
 }
 
 static DRWState material_stencil_drw_test_state(GPUStencilTest test)
@@ -416,6 +437,7 @@ void BackgroundPipeline::sync(GPUMaterial *gpumat,
   Manager &manager = *inst_.manager;
   RenderBuffers &rbufs = inst_.render_buffers;
   gpu::Shader *shader = (gpumat != nullptr) ? GPU_material_get_shader(gpumat) : nullptr;
+  surface_sky_ps_.init();
 
   clear_ps_.init();
   clear_ps_.state_set(DRW_STATE_WRITE_COLOR);
@@ -459,6 +481,21 @@ void BackgroundPipeline::sync(GPUMaterial *gpumat,
   world_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
 }
 
+void BackgroundPipeline::surface_sky_sync(GPUMaterial *gpumat)
+{
+  if (gpumat == nullptr) {
+    return;
+  }
+  surface_sky_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
+                            DRW_STATE_DEPTH_EQUAL);
+  surface_sky_ps_.material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
+  surface_sky_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+  surface_sky_ps_.bind_resources(inst_.uniform_data);
+  surface_sky_ps_.bind_resources(inst_.sampling);
+  surface_sky_ps_.bind_resources(inst_.render_textures);
+  surface_sky_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+}
+
 void BackgroundPipeline::clear(View &view)
 {
   inst_.manager->submit(clear_ps_, view);
@@ -468,6 +505,11 @@ void BackgroundPipeline::render(View &view, Framebuffer &combined_fb)
 {
   GPU_framebuffer_bind(combined_fb);
   inst_.manager->submit(world_ps_, view);
+  if (!surface_sky_ps_.is_empty() &&
+      !(inst_.pipelines.data.draw_context & world_surface_capture_mask))
+  {
+    inst_.manager->submit(surface_sky_ps_, view);
+  }
 }
 
 /** \} */
@@ -850,10 +892,10 @@ PassMain::Sub *Prepass::add(const SurfaceDrawState &draw_state,
                      hide_from_raycast ? &inst_.render_buffers.raycast_depth_tx :
                                          &dummy_raycast_depth_tx_);
     sub.bind_texture(OBJECT_ID_TEX_SLOT,
-                     hide_from_raycast ? &inst_.render_buffers.object_id_tx :
+                     hide_from_raycast ? &inst_.render_buffers.raycast_object_id_tx :
                                          &dummy_raycast_id_tx_);
     sub.bind_texture(PREPASS_NORMAL_TEX_SLOT,
-                     hide_from_raycast ? &inst_.render_buffers.prepass_normal_tx :
+                     hide_from_raycast ? &inst_.render_buffers.raycast_normal_tx :
                                          &dummy_raycast_normal_tx_);
   }
   return &sub;
@@ -865,6 +907,7 @@ void Prepass::end_sync(bool needs_receiver_normals, bool write_hwrt_receiver_id)
   const bool needs_camera_prepass_normal = !has_raycast &&
                                            (inst_.outline.enabled() ||
                                             inst_.lights.needs_front_light_shader() ||
+                                            inst_.pipelines.deferred.has_world_surface() ||
                                             needs_receiver_normals);
 
   for (bool hide_from_raycast : {false, true}) {
@@ -1339,8 +1382,8 @@ void ForwardLayer::bind_surface_resources(Instance &inst, PassMain::Sub &pass)
   pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst.pipelines.utility_tx);
   pass.bind_texture(HIZ_PREVIOUS_LAYER_TEX_SLOT, &inst.hiz_buffer.back.ref_tx_);
   pass.bind_texture(RADIANCE_PREVIOUS_LAYER_TEX_SLOT, &inst.render_buffers.combined_tx);
-  pass.bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.object_id_tx);
-  pass.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.prepass_normal_tx);
+  pass.bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.raycast_object_id_tx);
+  pass.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.raycast_normal_tx);
   pass.bind_image(RBUFS_COLOR_SLOT, &inst.render_buffers.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &inst.render_buffers.rp_value_tx);
   pass.bind_image(OUTLINE_COLOR_SLOT, &inst.render_buffers.outline_color_tx);
@@ -1394,8 +1437,8 @@ void ForwardLayer::sync()
         pass->state_set(state | material_surface_cull_state(eMaterialCullMethod(cull_method)));
         if (raycast) {
           pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.raycast_depth_tx);
-          pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.object_id_tx);
-          pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
+          pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.raycast_object_id_tx);
+          pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.raycast_normal_tx);
         }
       }
     }
@@ -1634,8 +1677,8 @@ void ForwardLayer::transparent_add(const Object *ob,
     material_stencil_test_only_state_set(*pass, blender_mat);
     if (has_raycast) {
       pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.raycast_depth_tx);
-      pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.object_id_tx);
-      pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
+      pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.raycast_object_id_tx);
+      pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.raycast_normal_tx);
     }
     r_prepass_subpass = pass;
     inst_.pipelines.deferred.bind_stencil_read_resources(*pass, gpumat);
@@ -1655,8 +1698,8 @@ void ForwardLayer::transparent_add(const Object *ob,
     inst_.lights.bind_front_light_shader_resources(*pass);
     if (has_raycast) {
       pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.raycast_depth_tx);
-      pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.object_id_tx);
-      pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
+      pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst_.render_buffers.raycast_object_id_tx);
+      pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.raycast_normal_tx);
     }
     r_material_subpass = pass;
     inst_.pipelines.deferred.bind_stencil_read_resources(*pass, gpumat);
@@ -1994,8 +2037,8 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
         }
         if (raycast) {
           pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst.render_buffers.raycast_depth_tx);
-          pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.object_id_tx);
-          pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.prepass_normal_tx);
+          pass->bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.raycast_object_id_tx);
+          pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.raycast_normal_tx);
         }
       }
     }
@@ -2061,6 +2104,7 @@ void DeferredLayer::begin_sync()
   has_npr_refraction_ = false;
   is_first_pass_ = true;
   stencil_ps_.init();
+  world_surface_prepass_ps_.init();
 
   /* Make alpha hash scale sub-pixel so that it converges to a noise free image.
    * If there is motion, use pixel scale for stability. */
@@ -2141,6 +2185,74 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
 bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 {
   return do_merge_direct_indirect_eval(inst) && do_modify_radiance(inst);
+}
+
+void DeferredLayer::world_surface_sync(blender::Material *material,
+                                       GPUMaterial *prepass,
+                                       GPUMaterial *surface,
+                                       GPUMaterial *npr)
+{
+  has_prepass_ = true;
+  PassMain &pass = world_surface_prepass_ps_;
+  /* Draw after the mesh prepass with a strict comparison, so ties belong to real geometry. */
+  pass.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_STENCIL |
+                 DRW_STATE_STENCIL_ALWAYS | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
+                 material_ztest_state(MA_ZTEST_LESS, inst_.film.depth.test_state));
+  const uint8_t prepass_marker = uint8_t(StencilBits::THICKNESS_FROM_SHADOW);
+  pass.state_stencil(prepass_marker, 0u, prepass_marker);
+  pass.subpass_transition(
+      GPU_ATTACHMENT_WRITE,
+      {GPU_ATTACHMENT_WRITE, GPU_ATTACHMENT_WRITE, GPU_ATTACHMENT_WRITE, GPU_ATTACHMENT_WRITE});
+  pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+  pass.bind_resources(inst_.uniform_data);
+  pass.bind_resources(inst_.velocity);
+  pass.bind_resources(inst_.sampling);
+  pass.bind_resources(inst_.render_textures);
+  PassMain::Sub &prepass_material = pass.sub(GPU_material_get_name(prepass));
+  prepass_material.material_set(*inst_.manager, prepass, true, inst_.anisotropic_filtering);
+  inst_.raytracing.bind_hardware_material_scene(prepass_material, prepass);
+  prepass_material.push_constant("surface_cull_mode", int(MA_SURFACE_CULL_NONE));
+  prepass_material.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  if (surface == nullptr) {
+    return;
+  }
+  material_tag_shadow_resources(inst_.shadows, surface, MAT_PIPE_DEFERRED);
+  inst_.pipelines.has_raycast |= GPU_material_flag_get(surface, GPU_MATFLAG_RAYCAST);
+  if (shader_closure_bits_from_flag(surface) &
+          (CLOSURE_DIFFUSE | CLOSURE_REFLECTION | CLOSURE_TRANSMISSION) ||
+      GPU_material_flag_get(surface, GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS) ||
+      (npr != nullptr &&
+       GPU_material_flag_get(npr,
+                             GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
+                                 GPU_MATFLAG_NPR_FOREACH_LIGHT)))
+  {
+    inst_.pipelines.require_native_shadows("World G-buffer surface receives material lighting",
+                                           material ? material->id.name + 2 : nullptr);
+  }
+  const SurfaceDrawState draw_state = {MA_SURFACE_CULL_NONE, MA_ZTEST_LESS, true, true, false};
+  PassMain::Sub *surface_pass = material_add(material, draw_state, surface);
+  surface_pass->material_set(*inst_.manager, surface, true, inst_.anisotropic_filtering);
+  inst_.pipelines.deferred.bind_stencil_read_resources(*surface_pass, surface);
+  inst_.raytracing.bind_hardware_material_scene(*surface_pass, surface);
+  surface_pass->bind_texture(GBUFFER_WORLD_OWNER_TEX_SLOT,
+                             &inst_.render_buffers.prepass_normal_tx);
+  surface_pass->push_constant("surface_cull_mode", int(MA_SURFACE_CULL_NONE));
+  surface_pass->draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  if (npr != nullptr) {
+    material_tag_shadow_resources(inst_.shadows, npr, MAT_PIPE_DEFERRED_NPR);
+    inst_.pipelines.has_raycast |= GPU_material_flag_get(npr, GPU_MATFLAG_RAYCAST);
+    /* A World surface has no mesh winding or material stencil state. */
+    PassMain::Sub *npr_pass = npr_add(nullptr, npr);
+    npr_pass->material_set(*inst_.manager, npr, true, inst_.anisotropic_filtering);
+    inst_.pipelines.deferred.bind_stencil_read_resources(*npr_pass, npr);
+    inst_.raytracing.bind_hardware_material_scene(*npr_pass, npr);
+    npr_pass->bind_texture(GBUFFER_WORLD_OWNER_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
+    npr_pass->push_constant("surface_cull_mode", int(MA_SURFACE_CULL_NONE));
+    npr_pass->draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    inst_.pipelines.needs_npr_emission |= GPU_material_flag_get(npr, GPU_MATFLAG_NPR_EMISSION);
+  }
 }
 
 void DeferredLayer::end_sync(bool is_first_pass,
@@ -2493,7 +2605,9 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat,
   }
   /* Set stencil for some deferred specialized shaders. */
   uint8_t material_stencil_bits = 0u;
-  if (!draw_state.is_outline_shell && (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW)) {
+  if (blender_mat != nullptr && !draw_state.is_outline_shell &&
+      (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW))
+  {
     material_stencil_bits |= uint8_t(StencilBits::THICKNESS_FROM_SHADOW);
   }
   /* This pass is shared by ShaderKey, so it must not carry per-material user stencil state.
@@ -2551,6 +2665,12 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   gpu::Shader *shader = GPU_pass_shader_get(gpupass);
   material_pass->shader_set(shader);
+  if (GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST)) {
+    RenderBuffers &buffers = inst_.render_buffers;
+    material_pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &buffers.raycast_depth_tx);
+    material_pass->bind_texture(OBJECT_ID_TEX_SLOT, &buffers.raycast_object_id_tx);
+    material_pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &buffers.raycast_normal_tx);
+  }
   bind_shader_info_hardware_shadow(inst_, *material_pass, shader);
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR_REFRACTION)) {
     material_pass->push_constant("npr_background_resolved", &npr_background_resolved_);
@@ -2618,9 +2738,22 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     /* Clear stencil buffer so that prepass can tag it. Then draw a full-screen triangle that will
      * clear AOVs for all the pixels touched by this layer. */
     GPU_framebuffer_clear_stencil(prepass_fb, 0xFFu);
+    rb.raycast_use_prepass();
     prepass_.render(render_view, rb.depth_tx, true);
+    const bool draw_world_surface = !world_surface_prepass_ps_.is_empty() &&
+                                    !(inst_.pipelines.data.draw_context &
+                                      world_surface_capture_mask);
+    if (draw_world_surface && inst_.pipelines.has_raycast) {
+      /* The Raycast depth copy precedes hidden geometry, which writes neither IDs nor normals.
+       * Preserve the corresponding attachments before stencil and World modify them. */
+      rb.raycast_snapshot_prepass();
+    }
     if (has_stencil_) {
       inst_.manager->submit(stencil_ps_, render_view);
+    }
+    if (draw_world_surface) {
+      inst_.manager->submit(world_surface_prepass_ps_, render_view);
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_FRAMEBUFFER);
     }
     if (!clear_aovs_ps_.is_empty() && !preserve_npr_aov_input) {
       inst_.manager->submit(clear_aovs_ps_);
@@ -3224,15 +3357,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
     needs_npr_emission |= GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR_EMISSION);
   }
   const bool hide_from_raycast = ob->visibility_flag & OB_HIDE_RAYCAST;
-  if (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADOW_MOMENTS)) {
-    inst_.shadows.tag_moment_sat_needed();
-  }
-  if (GPU_material_has_node_soft_shadow(gpumat) &&
-      (pipeline_type == MAT_PIPE_DEFERRED || pipeline_type == MAT_PIPE_DEFERRED_NPR ||
-       pipeline_type == MAT_PIPE_FORWARD))
-  {
-    inst_.shadows.tag_node_soft_shadow_needed();
-  }
+  material_tag_shadow_resources(inst_.shadows, gpumat, pipeline_type);
   if (GPU_material_has_node_shadow_cache(gpumat) && probe_capture == MAT_PROBE_NONE &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR) && ob->type == OB_MESH &&
       !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) &&
@@ -3241,13 +3366,6 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
   {
     inst_.shadows.tag_node_cache_needed(GPU_material_node_shadow_cache_quality(gpumat));
   }
-  if (GPU_material_has_shader_info_shadow_classification(gpumat) &&
-      (pipeline_type == MAT_PIPE_DEFERRED || pipeline_type == MAT_PIPE_DEFERRED_NPR ||
-       pipeline_type == MAT_PIPE_FORWARD))
-  {
-    inst_.shadows.tag_caster_atlas_needed();
-  }
-
   if (probe_capture == MAT_PROBE_REFLECTION) {
     switch (pipeline_type) {
       case MAT_PIPE_PREPASS_DEFERRED:
@@ -3315,6 +3433,9 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
       return capture.surface_material_add(ob, blender_mat, gpumat);
     case MAT_PIPE_FILTER:
       BLI_assert_msg(0, "Filter shaders are evaluated by the filter material module.");
+      return nullptr;
+    case MAT_PIPE_WORLD_SURFACE_SKY:
+      BLI_assert_msg(0, "World sky shaders are registered by the World module.");
       return nullptr;
     case MAT_PIPE_BAKE_COLOR:
       BLI_assert_msg(0, "Bake shaders are evaluated by the Eevee bake callback.");
@@ -3434,6 +3555,9 @@ void DeferredLayer::render_dlss_guides(View &view, Framebuffer &framebuffer)
   prepass_.render(view, inst_.render_buffers.depth_tx, false);
   if (has_stencil_) {
     inst_.manager->submit(stencil_ps_, view);
+  }
+  if (!world_surface_prepass_ps_.is_empty()) {
+    inst_.manager->submit(world_surface_prepass_ps_, view);
   }
 }
 

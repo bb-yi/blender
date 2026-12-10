@@ -1,0 +1,693 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""EEVEE render tests for G-buffer Output's visible surface and native render passes."""
+
+import os
+from pathlib import Path
+import tempfile
+
+import bpy
+import gpu
+import numpy as np
+import OpenImageIO as oiio
+
+
+PLATE_COLOR = (0.75, 0.11, 0.08, 1.0)
+MESH_COLOR = (0.12, 0.73, 0.10, 1.0)
+SKY_COLOR = (0.04, 0.12, 0.7, 1.0)
+PLATE_NORMAL = (0.6, 0.0, 0.8)
+
+
+def setup_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = 64
+    scene.render.resolution_percentage = 100
+    scene.eevee.taa_render_samples = 1
+    scene.view_settings.view_transform = 'Standard'
+    scene.view_settings.look = 'None'
+    scene.render.image_settings.media_type = 'MULTI_LAYER_IMAGE'
+    scene.render.image_settings.file_format = 'OPEN_EXR_MULTILAYER'
+    scene.render.image_settings.color_depth = '32'
+    view_layer = bpy.context.view_layer
+    view_layer.use_pass_z = True
+    view_layer.use_pass_normal = True
+    view_layer.use_pass_position = True
+    camera = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
+    scene.collection.objects.link(camera)
+    camera.data.type = 'ORTHO'
+    camera.data.ortho_scale = 4.0
+    camera.data.clip_end = 100.0
+    camera.location.z = 6.0
+    scene.camera = camera
+    scene.world = None
+    return scene
+
+
+def material_tree(name):
+    material = bpy.data.materials.new(name)
+    tree = material.node_tree
+    tree.nodes.clear()
+    return material, tree, tree.nodes.new('ShaderNodeOutputMaterial')
+
+
+def emission_material(name, color):
+    material, tree, surface = material_tree(name)
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = color
+    tree.links.new(emission.outputs[0], surface.inputs['Surface'])
+    return material
+
+
+def make_plane(name, material, z, size=4.0):
+    half = size / 2.0
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(-half, -half, 0.0), (half, -half, 0.0),
+                      (half, half, 0.0), (-half, half, 0.0)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(material)
+    plane = bpy.data.objects.new(name, mesh)
+    plane.location.z = z
+    bpy.context.scene.collection.objects.link(plane)
+    return plane
+
+
+def make_world(scene, color):
+    world = bpy.data.worlds.new('Background')
+    world.use_nodes = True
+    world.node_tree.nodes['Background'].inputs['Color'].default_value = color
+    scene.world = world
+    return world.node_tree
+
+
+def link_value(tree, target, value):
+    node = tree.nodes.new('ShaderNodeValue')
+    node.outputs[0].default_value = value
+    tree.links.new(node.outputs[0], target)
+    return node.outputs[0]
+
+
+def link_color(tree, target, value):
+    node = tree.nodes.new('ShaderNodeRGB')
+    node.outputs[0].default_value = value
+    tree.links.new(node.outputs[0], target)
+    return node.outputs[0]
+
+
+def link_vector(tree, target, value):
+    node = tree.nodes.new('ShaderNodeCombineXYZ')
+    for socket, component in zip(node.inputs, value):
+        socket.default_value = component
+    tree.links.new(node.outputs[0], target)
+    return node
+
+
+def render(scene, directory, label):
+    path = directory / f'{label}.exr'
+    scene.render.filepath = str(path)
+    bpy.context.view_layer.update()
+    bpy.ops.render.render(write_still=True)
+    reader = oiio.ImageInput.open(str(path))
+    assert reader is not None, f'Missing render {path}: {oiio.geterror()}'
+    passes = {}
+    try:
+        index = 0
+        while reader.seek_subimage(index, 0):
+            spec = reader.spec()
+            values = np.asarray(reader.read_image(format=oiio.FLOAT)).reshape(
+                spec.height, spec.width, spec.nchannels
+            )
+            for channel, value in zip(spec.channelnames, np.moveaxis(values, -1, 0)):
+                _, pass_name, component = channel.rsplit('.', 2)
+                passes.setdefault(pass_name, {})[component] = np.flipud(value).copy()
+            index += 1
+    finally:
+        reader.close()
+    return passes
+
+
+def pixel(passes, name='Combined', components='RGBA', u=0.5, v=0.5):
+    channels = passes[name]
+    height, width = next(iter(channels.values())).shape
+    return tuple(float(channels[c][int(v * height), int(u * width)]) for c in components)
+
+
+def assert_close(label, actual, expected, tolerance=0.005):
+    assert np.allclose(actual, expected, atol=tolerance, rtol=0), (label, actual, expected)
+
+
+def test_object(directory):
+    scene = setup_scene()
+    plate = emission_material('Plate material', SKY_COLOR)
+    tree = plate.node_tree
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    assert tuple(socket.identifier for socket in output.inputs) == (
+        'Color', 'Depth', 'Normal', 'Coverage'
+    )
+    assert output.inputs['Coverage'].default_value == 1.0
+    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    depth = link_value(tree, output.inputs['Depth'], 4.0)
+    link_vector(tree, output.inputs['Normal'], PLATE_NORMAL)
+    make_plane('Plate carrier', plate, 0.0)
+    occluder_material = emission_material('Real mesh material', MESH_COLOR)
+    occluder = make_plane('Real mesh', occluder_material, 1.0)
+
+    # The standalone Color replaces even the attached NPR output. Its own material AOV still
+    # belongs to the same visible fragment as Depth, Normal, and Combined.
+    npr = bpy.data.node_groups.new('NPR replacement', 'ShaderNodeTree')
+    npr_output = npr.nodes.new('ShaderNodeNPR_Output')
+    link_color(npr, npr_output.inputs['Color'], (0.9, 0.2, 0.75, 1.0))
+    tree.nodes.get('Material Output').nprtree = npr
+    aov = bpy.context.view_layer.aovs.add()
+    aov.name = 'TestMask'
+    aov.type = 'VALUE'
+    for owner, value in ((plate, 0.8), (occluder_material, 0.3)):
+        writer = owner.node_tree.nodes.new('ShaderNodeOutputAOV')
+        writer.aov_name = aov.name
+        writer.inputs['Value'].default_value = value
+
+    front = render(scene, directory, 'object-front')
+    assert_close('Color replaces material and NPR output', pixel(front), PLATE_COLOR)
+    assert_close('Absolute object depth', pixel(front, 'Depth', 'Z'), (4.0,))
+    assert_close('Position matches depth', pixel(front, 'Position', 'XYZ')[2], 2.0)
+    assert_close('Imported world normal', pixel(front, 'Normal', 'XYZ'), PLATE_NORMAL)
+    assert_close('Winning object AOV', pixel(front, aov.name, 'X'), (0.8,))
+
+    # Positive legacy offset pulls the carrier forward. If it were added to the absolute
+    # value, this offset would also pull the second case in front of the real mesh.
+    legacy = tree.nodes.get('Material Output').inputs['Depth Offset']
+    link_value(tree, legacy, 3.0)
+    depth.default_value = 7.0
+    back = render(scene, directory, 'object-back')
+    assert_close('Absolute Depth takes precedence over Depth Offset', pixel(back), MESH_COLOR)
+    assert_close('Real mesh depth survived conflicting offset', pixel(back, 'Depth', 'Z'), (5.0,))
+    assert_close('Hidden plate cannot change AOV', pixel(back, aov.name, 'X'), (0.3,))
+
+    depth.default_value = 4.0
+    coverage = link_value(tree, output.inputs['Coverage'], 0.49)
+    hole = render(scene, directory, 'object-coverage-hole')
+    assert_close('Coverage hole', pixel(hole), MESH_COLOR)
+    coverage.default_value = 0.5
+    edge = render(scene, directory, 'object-coverage-cutoff')
+    assert_close('Coverage reaches cutoff', pixel(edge), PLATE_COLOR)
+
+    for name in ('Depth', 'Normal', 'Coverage'):
+        tree.links.remove(output.inputs[name].links[0])
+    legacy_depth = render(scene, directory, 'object-legacy-depth-offset')
+    assert_close('Legacy Depth Offset works without an absolute Depth link', pixel(legacy_depth), PLATE_COLOR)
+    assert_close('Legacy Depth Offset Z', pixel(legacy_depth, 'Depth', 'Z'), (3.0,))
+
+    tree.links.remove(legacy.links[0])
+    occluder.hide_render = True
+    native_depth = render(scene, directory, 'object-color-only')
+    assert_close('Color-only geometry', pixel(native_depth), PLATE_COLOR)
+    assert_close('No depth override without a link', pixel(native_depth, 'Depth', 'Z'), (6.0,))
+
+    tree.links.remove(output.inputs['Color'].links[0])
+    regular = render(scene, directory, 'object-empty-output')
+    assert_close('No Color link selects ordinary NPR material', pixel(regular), (0.9, 0.2, 0.75, 1.0))
+
+    group = bpy.data.node_groups.new('Optional G-buffer color', 'ShaderNodeTree')
+    group.interface.new_socket(name='Color', in_out='OUTPUT', socket_type='NodeSocketColor').hide_value = True
+    group_output = group.nodes.new('NodeGroupOutput')
+    group_node = tree.nodes.new('ShaderNodeGroup')
+    group_node.node_tree = group
+    tree.links.new(group_node.outputs['Color'], output.inputs['Color'])
+    empty_group = render(scene, directory, 'object-group-color-empty')
+    assert_close('Empty group color retains NPR', pixel(empty_group), pixel(regular))
+
+    link_color(group, group_output.inputs['Color'], PLATE_COLOR)
+    direct_group = render(scene, directory, 'object-group-color-direct')
+    assert_close('Linked group color replaces NPR', pixel(direct_group), PLATE_COLOR)
+
+
+def test_float_socket_pass_isolation(directory):
+    scene = setup_scene()
+    make_plane('Back mesh', emission_material('Back material', MESH_COLOR), -1.0)
+
+    # Use the same float and graph in both materials. Only the destination socket differs.
+    for name, x in (('Depth', -1.0), ('Coverage', 1.0)):
+        material = emission_material(name, PLATE_COLOR)
+        tree = material.node_tree
+        output = tree.nodes.new('ShaderNodeOutputGBuffer')
+        link_value(tree, output.inputs[name], 0.25)
+        plane = make_plane(name, material, 0.0, size=2.0)
+        plane.location.x = x
+
+    passes = render(scene, directory, 'float-socket-pass-isolation')
+    assert_close('Depth-only retains surface color', pixel(passes, u=0.25), PLATE_COLOR)
+    assert_close('Depth-only overrides depth', pixel(passes, 'Depth', 'Z', u=0.25), (0.25,))
+    assert_close('Coverage-only reveals back mesh', pixel(passes, u=0.75), MESH_COLOR)
+    assert_close('Coverage-only leaves back depth', pixel(passes, 'Depth', 'Z', u=0.75), (7.0,))
+
+
+def split_world_depth(tree, output):
+    window = tree.nodes.new('ShaderNodeTexCoord')
+    separate = tree.nodes.new('ShaderNodeSeparateXYZ')
+    left = tree.nodes.new('ShaderNodeMath')
+    left.operation = 'LESS_THAN'
+    left.inputs[1].default_value = 0.5
+    depth = tree.nodes.new('ShaderNodeMath')
+    depth.operation = 'MULTIPLY'
+    depth.inputs[1].default_value = 3.0
+    tree.links.new(window.outputs['Window'], separate.inputs[0])
+    tree.links.new(separate.outputs['X'], left.inputs[0])
+    tree.links.new(left.outputs[0], depth.inputs[0])
+    tree.links.new(depth.outputs[0], output.inputs['Depth'])
+
+
+def test_world(directory):
+    scene = setup_scene()
+    tree = make_world(scene, SKY_COLOR)
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    split_world_depth(tree, output)
+    link_vector(tree, output.inputs['Normal'], PLATE_NORMAL)
+
+    capture_camera = scene.camera.copy()
+    capture_camera.location.x = 6.0
+    scene.collection.objects.link(capture_camera)
+    capture = scene.eevee.render_textures.add()
+    capture.enabled = capture.use_compositor_output = True
+    capture.camera = capture_camera
+    capture.source, capture.format, capture.update_mode = 'COLOR', 'RGBA16F', 'EVERY_FRAME'
+    capture.resolution_x = capture.resolution_y = 64
+    capture_pass = f'RenderTexture_{capture.uid}'
+
+    world_only = render(scene, directory, 'world-only')
+    assert_close('Finite World Color', pixel(world_only, u=0.25), PLATE_COLOR)
+    assert_close('Zero-depth World Color', pixel(world_only, u=0.75), PLATE_COLOR)
+    assert_close('Finite World depth', pixel(world_only, 'Depth', 'Z', u=0.25), (3.0,))
+    assert_close('Finite World Normal', pixel(world_only, 'Normal', 'XYZ', u=0.25), PLATE_NORMAL)
+    assert pixel(world_only, 'Depth', 'Z', u=0.75) == (1e10,)
+    assert_close('Capture excludes finite World surface',
+                 pixel(world_only, capture_pass, 'RGB', u=0.25), SKY_COLOR[:3])
+    assert_close('Capture excludes infinite World Color',
+                 pixel(world_only, capture_pass, 'RGB', u=0.75), SKY_COLOR[:3])
+    scene.eevee.render_textures.remove(0)
+
+    scene.render.film_transparent = True
+    transparent = render(scene, directory, 'world-transparent')
+    assert_close('Film Transparent keeps finite World surface', pixel(transparent, u=0.25), PLATE_COLOR)
+    assert_close('Film Transparent excludes sky', pixel(transparent, u=0.75), (0.0,) * 4)
+    scene.render.film_transparent = False
+
+    blocker = make_plane('Real surface', emission_material('Foreground', MESH_COLOR), 2.0)
+    back = render(scene, directory, 'world-mesh-behind')
+    assert_close('Finite World occludes real mesh', pixel(back, u=0.25), PLATE_COLOR)
+    assert_close('Real mesh occludes zero-depth sky', pixel(back, u=0.75), MESH_COLOR)
+    blocker.location.z = 3.0
+    tie = render(scene, directory, 'world-mesh-tie')
+    assert_close('Real mesh wins equal World depth', pixel(tie, u=0.25), MESH_COLOR)
+    blocker.location.z = 4.0
+    front = render(scene, directory, 'world-mesh-in-front')
+    assert_close('Real mesh occludes finite World', pixel(front, u=0.25), MESH_COLOR)
+
+    link_value(tree, output.inputs['Coverage'], 0.1)
+    blocker.hide_render = True
+    holes = render(scene, directory, 'world-coverage-hole')
+    assert_close('Coverage hole leaves World Output visible', pixel(holes, u=0.25), SKY_COLOR)
+    assert_close('Coverage hole also cuts infinite World Color', pixel(holes, u=0.75), SKY_COLOR)
+
+
+def test_world_perspective_depth(directory):
+    scene = setup_scene()
+    scene.camera.data.type = 'PERSP'
+    scene.camera.data.clip_start = 0.1
+    mesh_depth = 97.0
+    plane = emission_material('Distant mesh', MESH_COLOR)
+    make_plane('Distant mesh', plane, scene.camera.location.z - mesh_depth, size=40.0)
+
+    tree = make_world(scene, SKY_COLOR)
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    depth = link_value(tree, output.inputs['Depth'], mesh_depth)
+
+    # Near the far clip plane, both fragments need to agree in projected depth at a tie.
+    for label, value, expected_color in (
+            ('tie', mesh_depth, MESH_COLOR),
+            ('world-closer', mesh_depth - 0.01, PLATE_COLOR),
+            ('world-farther', mesh_depth + 0.01, MESH_COLOR)):
+        depth.default_value = value
+        passes = render(scene, directory, f'world-perspective-{label}')
+        assert_close(label, pixel(passes), expected_color)
+        assert_close(label, pixel(passes, 'Depth', 'Z'), (min(mesh_depth, value),))
+
+
+def test_world_preserves_screen_raycast(directory):
+    scene = setup_scene()
+    material, tree, surface = material_tree('Screen Raycast reader')
+    ray = tree.nodes.new('ShaderNodeRaycast')
+    ray.tracing_mode = 'SCREEN'
+    link_vector(tree, ray.inputs['Position'], (0.1, 0.0, 4.0))
+    link_vector(tree, ray.inputs['Direction'], (0.8, 0.0, -2.0))
+    ray.inputs['Length'].default_value = 4.0
+    split_normal = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(ray.outputs['Hit Normal'], split_normal.inputs[0])
+    result = tree.nodes.new('ShaderNodeCombineColor')
+    tree.links.new(ray.outputs['Is Hit'], result.inputs['Red'])
+    tree.links.new(ray.outputs['Self Hit'], result.inputs['Green'])
+    tree.links.new(split_normal.outputs['Z'], result.inputs['Blue'])
+    emission = tree.nodes.new('ShaderNodeEmission')
+    tree.links.new(result.outputs[0], emission.inputs['Color'])
+    tree.links.new(emission.outputs[0], surface.inputs['Surface'])
+
+    # The left quad reads a ray directed at the right quad of the same object. Both face +Z.
+    mesh = bpy.data.meshes.new('Screen Raycast quads')
+    mesh.from_pydata([(-2, -2, 4), (0, -2, 4), (0, 2, 4), (-2, 2, 4),
+                      (0, -2, 2), (2, -2, 2), (2, 2, 2), (0, 2, 2)],
+                     [], [(0, 1, 2, 3), (4, 5, 6, 7)])
+    mesh.materials.append(material)
+    obj = bpy.data.objects.new(mesh.name, mesh)
+    scene.collection.objects.link(obj)
+
+    baseline = render(scene, directory, 'raycast-mesh-only')
+    assert_close('Screen ray hits original geometry, ID and normal', pixel(baseline, u=0.25), (1.0,) * 4)
+    assert_close('Ray target mesh depth', pixel(baseline, 'Depth', 'Z', u=0.75), (4.0,))
+
+    world = make_world(scene, SKY_COLOR)
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    link_color(world, output.inputs['Color'], PLATE_COLOR)
+    link_value(world, output.inputs['Depth'], 3.0)
+    link_vector(world, output.inputs['Normal'], (1.0, 0.0, 0.0))
+    plate = render(scene, directory, 'raycast-world-surface')
+    assert_close('World surface visibly replaces ray target', pixel(plate, u=0.75), PLATE_COLOR)
+    assert_close('World depth replaces ray target depth', pixel(plate, 'Depth', 'Z', u=0.75), (3.0,))
+    assert_close('World retains the screen ray hit, ID and normal', pixel(plate, u=0.25), pixel(baseline, u=0.25))
+
+    obj.visible_raycast = False
+    hidden = render(scene, directory, 'raycast-hidden-mesh')
+    assert_close('Screen ray misses with mesh visibility off', pixel(hidden, u=0.25), (0.0, 0.0, 0.0, 1.0))
+    assert_close('Hidden-from-raycast mesh stays visible', pixel(hidden, 'Depth', 'Z', u=0.25), (2.0,))
+
+
+def test_world_hardware_raycast(directory):
+    scene = setup_scene()
+    gpu.init()
+    if (gpu.platform.backend_type_get() != 'VULKAN' or
+            not scene.eevee.is_hardware_raytracing_supported):
+        print('Skipping World hardware Raycast test: Vulkan ray queries are unavailable', flush=True)
+        return
+
+    # The explicit node should request a hardware scene even with scene raytracing disabled.
+    scene.eevee.use_raytracing = False
+    weight = 0.375
+    attribute_name = 'WorldRaycastWeight'
+    target_material = emission_material('Target material', MESH_COLOR)
+    target = make_plane('Off-camera Raycast target', target_material, 0.0, size=1.0)
+    target.location.x = 10.0
+    attribute = target.data.attributes.new(attribute_name, 'FLOAT', 'POINT')
+    attribute.data.foreach_set('value', (weight,) * len(target.data.vertices))
+    target.data.update()
+
+    def raycast_color(tree):
+        ray = tree.nodes.new('ShaderNodeRaycast')
+        ray.tracing_mode = 'HARDWARE'
+        link_vector(tree, ray.inputs['Position'], (10.13, -0.18, 2.0))
+        link_vector(tree, ray.inputs['Direction'], (0.0, 0.0, -1.0))
+        ray.inputs['Length'].default_value = 4.0
+        ray.sample_attribute_items.new('FLOAT', 'Hit Weight')
+        ray.inputs['Hit Weight'].default_value = attribute_name
+        normal = tree.nodes.new('ShaderNodeSeparateXYZ')
+        tree.links.new(ray.outputs['Hit Normal'], normal.inputs[0])
+        color = tree.nodes.new('ShaderNodeCombineColor')
+        tree.links.new(ray.outputs['Is Hit'], color.inputs['Red'])
+        tree.links.new(ray.outputs['Hit Weight'], color.inputs['Green'])
+        tree.links.new(normal.outputs['Z'], color.inputs['Blue'])
+        return color.outputs[0]
+
+    def check(label, depth, hit=True):
+        passes = render(scene, directory, label)
+        rgba = (1.0, weight, 1.0, 1.0) if hit else (0.0, 0.0, 0.0, 1.0)
+        assert_close(label, pixel(passes), rgba, tolerance=0.01)
+        assert_close(f'{label} depth', pixel(passes, 'Depth', 'Z'), (depth,))
+
+    material, tree, surface = material_tree('Hardware Raycast receiver')
+    emission = tree.nodes.new('ShaderNodeEmission')
+    tree.links.new(raycast_color(tree), emission.inputs['Color'])
+    tree.links.new(emission.outputs[0], surface.inputs['Surface'])
+    control = make_plane('Mesh Raycast control', material, 1.0)
+    check('mesh-hardware-raycast', 5.0)
+    bpy.data.objects.remove(control, do_unlink=True)
+
+    # The sole remaining mesh is outside the camera and its material requests no ray query.
+    world = make_world(scene, SKY_COLOR)
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    output.surface_material = material
+    link_value(world, output.inputs['Depth'], 3.0)
+    link_vector(world, output.inputs['Normal'], (0.0, 0.0, 1.0))
+    check('world-surface-hardware-raycast', 3.0)
+
+    tree.links.remove(emission.inputs['Color'].links[0])
+    npr = bpy.data.node_groups.new('NPR Hardware Raycast receiver', 'ShaderNodeTree')
+    npr_output = npr.nodes.new('ShaderNodeNPR_Output')
+    npr.links.new(raycast_color(npr), npr_output.inputs['Color'])
+    surface.nprtree = npr
+    check('world-npr-hardware-raycast', 3.0)
+
+    target.visible_raycast = False
+    check('world-npr-hidden-target', 3.0, hit=False)
+
+
+def test_world_stencil_feedback(directory):
+    scene = setup_scene()
+    world = make_world(scene, SKY_COLOR)
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    link_value(world, output.inputs['Depth'], 3.0)
+    material, tree, surface = material_tree('World stencil reader')
+    output.surface_material = material
+
+    snapshot = tree.nodes.new('ShaderNodeStencilValue')
+    writer = tree.nodes.new('ShaderNodeStencilValue')
+    writer.source = 'WRITER_SURFACE'
+    color = tree.nodes.new('ShaderNodeCombineColor')
+    for source, divisor, channel in ((snapshot.outputs['Value'], 15.0, 'Red'),
+                                     (writer.outputs['Depth'], 10.0, 'Green'),
+                                     (writer.outputs['Value'], 15.0, 'Blue')):
+        scaled = tree.nodes.new('ShaderNodeMath')
+        scaled.operation = 'DIVIDE'
+        scaled.inputs[1].default_value = divisor
+        tree.links.new(source, scaled.inputs[0])
+        tree.links.new(scaled.outputs[0], color.inputs[channel])
+    mix = tree.nodes.new('ShaderNodeMixRGB')
+    mix.inputs[1].default_value = PLATE_COLOR
+    tree.links.new(writer.outputs['Valid'], mix.inputs[0])
+    tree.links.new(color.outputs[0], mix.inputs[2])
+    emission = tree.nodes.new('ShaderNodeEmission')
+    tree.links.new(mix.outputs[0], emission.inputs['Color'])
+    tree.links.new(emission.outputs[0], surface.inputs['Surface'])
+
+    marker = emission_material('Stencil marker', PLATE_COLOR)
+    marker.use_stencil = True
+    marker.stencil_mode = 'MARKER_ONLY'
+    marker.stencil_reference = 5
+    marker.stencil_read_mask = marker.stencil_write_mask = 15
+    marker.stencil_test = 'ALWAYS'
+    marker.stencil_pass_op = 'REPLACE'
+    marker.stencil_fail_op = marker.stencil_zfail_op = 'KEEP'
+    marker.ztest_mode = 'LESS_EQUAL'
+    make_plane('Front stencil writer', marker, 4.0, size=0.8).location.x = -1.0
+    make_plane('Rear stencil writer', marker, 2.0, size=0.8)
+    foreground = emission_material('Foreground', MESH_COLOR)
+    make_plane('Foreground', foreground, 4.0, size=0.8).location.x = 1.25
+
+    passes = render(scene, directory, 'world-stencil-feedback')
+    assert_close('World keeps the underlying plate color outside the stencil', pixel(passes, u=0.08), PLATE_COLOR)
+    assert_close('World reads both stencil sources at a front marker', pixel(passes, u=0.25), (5 / 15, 0.2, 5 / 15, 1))
+    assert_close('World masks the rear snapshot, but reads its writer surface', pixel(passes), (0, 0.4, 5 / 15, 1))
+    assert_close('Stencil writers leave the plate depth intact', pixel(passes, 'Depth', 'Z', u=0.25), (3.0,))
+    assert_close('World stencil reader stays behind foreground mesh', pixel(passes, u=0.8), MESH_COLOR)
+
+    npr = bpy.data.node_groups.new('World NPR stencil reader', 'ShaderNodeTree')
+    npr_snapshot = npr.nodes.new('ShaderNodeStencilValue')
+    npr_writer = npr.nodes.new('ShaderNodeStencilValue')
+    npr_writer.source = 'WRITER_SURFACE'
+    npr_color = npr.nodes.new('ShaderNodeCombineColor')
+    for source, divisor, channel in ((npr_snapshot.outputs['Value'], 15.0, 'Red'),
+                                     (npr_writer.outputs['Depth'], 10.0, 'Green'),
+                                     (npr_writer.outputs['Value'], 15.0, 'Blue')):
+        scaled = npr.nodes.new('ShaderNodeMath')
+        scaled.operation = 'DIVIDE'
+        scaled.inputs[1].default_value = divisor
+        npr.links.new(source, scaled.inputs[0])
+        npr.links.new(scaled.outputs[0], npr_color.inputs[channel])
+    npr_mix = npr.nodes.new('ShaderNodeMixRGB')
+    npr_mix.inputs[1].default_value = PLATE_COLOR
+    npr.links.new(npr_writer.outputs['Valid'], npr_mix.inputs[0])
+    npr.links.new(npr_color.outputs[0], npr_mix.inputs[2])
+    npr_output = npr.nodes.new('ShaderNodeNPR_Output')
+    npr.links.new(npr_mix.outputs[0], npr_output.inputs['Color'])
+    surface.nprtree = npr
+
+    # Leave the material surface independent so the NPR tree is the only stencil reader.
+    for node in list(tree.nodes):
+        if node not in (surface, emission):
+            tree.nodes.remove(node)
+    emission.inputs['Color'].default_value = (0.125, 0.375, 0.5, 1.0)
+
+    passes = render(scene, directory, 'world-stencil-feedback-npr-only')
+    assert_close('World NPR reads both stencil sources at a front marker',
+                 pixel(passes, u=0.25), (5 / 15, 0.2, 5 / 15, 1))
+    assert_close('World NPR masks the rear snapshot, but reads its writer surface',
+                 pixel(passes), (0, 0.4, 5 / 15, 1))
+    assert_close('World NPR stencil reader stays behind foreground mesh',
+                 pixel(passes, u=0.8), MESH_COLOR)
+
+
+def make_light(scene, position, energy):
+    data = bpy.data.lights.new('Point', 'POINT')
+    data.energy = energy
+    data.shadow_soft_size = 0.03
+    light = bpy.data.objects.new('Point', data)
+    scene.collection.objects.link(light)
+    light.location = position
+
+
+def test_mixed_lighting(directory, world):
+    scene = setup_scene()
+    material, tree, surface = material_tree('Diffuse plus custom shading')
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    diffuse.inputs['Color'].default_value = (0.0, 0.65, 0.0, 1.0)
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = (0.2, 0.0, 0.0, 1.0)
+    add = tree.nodes.new('ShaderNodeAddShader')
+    tree.links.new(diffuse.outputs[0], add.inputs[0])
+    tree.links.new(emission.outputs[0], add.inputs[1])
+    tree.links.new(add.outputs[0], surface.inputs['Surface'])
+    make_light(scene, (0.0, 0.0, 5.0), 140.0)
+    if world:
+        data_tree = make_world(scene, (0.0, 0.0, 0.0, 1.0))
+        output = data_tree.nodes.new('ShaderNodeOutputGBuffer')
+        output.surface_material = material
+    else:
+        make_plane('Mesh carrier', material, 0.0)
+        data_tree = tree
+        output = data_tree.nodes.new('ShaderNodeOutputGBuffer')
+    depth = link_value(data_tree, output.inputs['Depth'], 4.0)
+    normal = link_vector(data_tree, output.inputs['Normal'], (0.0, 0.0, 1.0))
+
+    name = 'world' if world else 'object'
+    near = pixel(render(scene, directory, f'{name}-mixed-near'))
+    depth.default_value = 6.0
+    far = pixel(render(scene, directory, f'{name}-mixed-far'))
+    normal.inputs['X'].default_value = 1.0
+    normal.inputs['Z'].default_value = 0.0
+    side = pixel(render(scene, directory, f'{name}-mixed-side'))
+    assert near[1] > far[1] * 1.8 and far[1] > 0.02, (name, 'light falloff', near, far)
+    assert side[1] < far[1] * 0.15, (name, 'normal changes lighting', side, far)
+    assert_close(f'{name} preserved emission', [sample[0] for sample in (near, far, side)], [0.2] * 3)
+
+    link_vector(tree, diffuse.inputs['Normal'], (0.0, 0.0, 1.0))
+    explicit_passes = render(scene, directory, f'{name}-mixed-explicit-normal')
+    assert_close(f'{name} explicit BSDF normal restores lighting', pixel(explicit_passes), far, tolerance=0.025)
+    assert_close(f'{name} explicit BSDF normal in Normal pass', pixel(explicit_passes, 'Normal', 'XYZ'), (0.0, 0.0, 1.0))
+
+    tree.links.remove(diffuse.inputs['Normal'].links[0])
+    depth.default_value = 4.25
+    for socket, component in zip(normal.inputs, PLATE_NORMAL):
+        socket.default_value = component
+    npr = bpy.data.node_groups.new('NPR surface probe', 'ShaderNodeTree')
+    npr_input = npr.nodes.new('ShaderNodeNPR_Input')
+    npr_output = npr.nodes.new('ShaderNodeNPR_Output')
+    destination = npr_output.inputs['Color']
+    surface.nprtree = npr
+
+    npr.links.new(npr_input.outputs['Normal'], destination)
+    npr_normal = render(scene, directory, f'{name}-npr-imported-normal')
+    assert_close(f'{name} attached NPR reads the default shading normal', pixel(npr_normal)[:3], PLATE_NORMAL)
+    assert_close(f'{name} attached NPR retains visible depth', pixel(npr_normal, 'Depth', 'Z'), (4.25,))
+
+    npr.links.new(npr_input.outputs['Position'], destination)
+    npr_position = render(scene, directory, f'{name}-npr-imported-position')
+    assert_close(f'{name} attached NPR reads the reconstructed position', pixel(npr_position)[2], 1.75)
+
+
+def test_custom_shadow(directory, world):
+    scene = setup_scene()
+    receiver, tree, surface = material_tree('Toon shadow receiver')
+    info = tree.nodes.new('ShaderNodeShaderInfo')
+    if world:
+        data_tree = make_world(scene, (0.0, 0.0, 0.0, 1.0))
+        output = data_tree.nodes.new('ShaderNodeOutputGBuffer')
+        output.surface_material = receiver
+        emission = tree.nodes.new('ShaderNodeEmission')
+        tree.links.new(info.outputs['Cast Shadow'], emission.inputs['Color'])
+        tree.links.new(emission.outputs[0], surface.inputs['Surface'])
+    else:
+        data_tree = tree
+        output = tree.nodes.new('ShaderNodeOutputGBuffer')
+        tree.links.new(info.outputs['Cast Shadow'], output.inputs['Color'])
+        make_plane('Physical carrier behind receiver', receiver, -2.0)
+    link_value(data_tree, output.inputs['Depth'], 6.0)
+    link_vector(data_tree, output.inputs['Normal'], (0.0, 0.0, 1.0))
+    make_light(scene, (-4.0, 0.0, 4.0), 1600.0)
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0.0, 0.0, 1.0))
+    blocker = bpy.context.object
+    blocker.hide_render = True
+    name = 'world' if world else 'object'
+    no_shadow = render(scene, directory, f'{name}-custom-no-shadow')
+    blocker.hide_render = False
+    shadow = render(scene, directory, f'{name}-custom-shadow')
+
+    unshadowed = pixel(no_shadow, u=0.83)[0]
+    shadowed = pixel(shadow, u=0.83)[0]
+    assert unshadowed > 0.9 and shadowed < unshadowed - 0.35, (name, unshadowed, shadowed)
+    assert_close(f'{name} pixels away from shadow', pixel(shadow, u=0.25), pixel(no_shadow, u=0.25))
+
+
+def test_roundtrip(directory):
+    scene = setup_scene()
+    material, material_nodes, surface = material_tree('World surface material')
+    world_nodes = make_world(scene, SKY_COLOR)
+    world_output = world_nodes.nodes.get('World Output')
+    primary = world_nodes.nodes.new('ShaderNodeOutputGBuffer')
+    primary.name = 'Finite Surface'
+    primary.surface_material = material
+    link_value(world_nodes, primary.inputs['Depth'], 3.0)
+    primary.inputs['Coverage'].default_value = 0.7
+    alternative = world_nodes.nodes.new('ShaderNodeOutputGBuffer')
+    alternative.name = 'Alternative G-buffer'
+    link_color(world_nodes, alternative.inputs['Color'], PLATE_COLOR)
+    mesh_output = material_nodes.nodes.new('ShaderNodeOutputGBuffer')
+    mesh_output.is_active_output = True
+    alternative.is_active_output = True
+    assert not primary.is_active_output
+    primary.is_active_output = True
+    assert not alternative.is_active_output
+    assert primary.is_active_output and world_output.is_active_output
+    assert mesh_output.is_active_output and surface.is_active_output
+
+    path = directory / 'gbuffer-output-roundtrip.blend'
+    bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    bpy.ops.wm.open_mainfile(filepath=str(path))
+    world_nodes = bpy.context.scene.world.node_tree.nodes
+    active = world_nodes['Finite Surface']
+    assert active.is_active_output and not world_nodes['Alternative G-buffer'].is_active_output
+    assert world_nodes['World Output'].is_active_output
+    assert active.surface_material == bpy.data.materials['World surface material']
+    assert active.inputs['Depth'].links[0].from_socket.default_value == 3.0
+    assert_close('Saved Coverage', active.inputs['Coverage'].default_value, 0.7)
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir=os.environ.get('BLENDER_TEST_OUTPUT_DIR')) as directory:
+        path = Path(directory)
+        test_object(path)
+        test_float_socket_pass_isolation(path)
+        test_world(path)
+        test_world_perspective_depth(path)
+        test_world_preserves_screen_raycast(path)
+        test_world_hardware_raycast(path)
+        test_world_stencil_feedback(path)
+        test_mixed_lighting(path, world=False)
+        test_mixed_lighting(path, world=True)
+        test_custom_shadow(path, world=False)
+        test_custom_shadow(path, world=True)
+        test_roundtrip(path)
+    print('GBUFFER_OUTPUT_PASS', flush=True)
+
+
+if __name__ == '__main__':
+    main()

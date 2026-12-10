@@ -426,6 +426,13 @@ class NODE_MT_shader_node_output_base(node_add_menu.NodeMenu):
         )
         self.node_operator(
             layout,
+            "ShaderNodeOutputGBuffer",
+            poll=(context.space_data.edit_tree == context.space_data.node_tree and
+                  eevee_shader_nodes_poll(context) and
+                  (object_material_shader_nodes_poll(context) or world_shader_nodes_poll(context))),
+        )
+        self.node_operator(
+            layout,
             "ShaderNodeOutputAOV",
             poll=(object_material_shader_nodes_poll(context) or
                   world_shader_nodes_poll(context) or

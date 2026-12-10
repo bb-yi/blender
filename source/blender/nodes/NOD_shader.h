@@ -33,6 +33,8 @@ void ntreeShaderEndExecTree(struct bNodeTreeExec *exec);
  * private here.
  */
 struct bNode *ntreeShaderOutputNode(struct bNodeTree *ntree, int target);
+/** The enabled top-level G-buffer output, if present. */
+const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree);
 
 /** Settings of a Tessellation Control node. */
 struct ShaderTessellationSettings {

@@ -111,6 +111,30 @@ void surf_world([[resource_table]] KernelGlobals &kg,
   sd.world_view_position = interp.P;
   attrib_load(WorldPoint{sd.P});
 
+#ifdef MAT_GBUFFER_WORLD_SKY
+  float2 uv = gbuffer_world_camera_uv(kg, sd);
+  if (any(lessThan(uv, float2(0.0f))) || any(greaterThan(uv, float2(1.0f)))) {
+    gpu_discard_fragment();
+    return;
+  }
+#  ifdef MAT_GBUFFER_DEPTH
+  if (nodetree_gbuffer_depth(kg, sd) != 0.0f) {
+    gpu_discard_fragment();
+    return;
+  }
+#  endif
+#  ifdef MAT_GBUFFER_COVERAGE
+  if (!(nodetree_gbuffer_coverage(kg, sd) >= 0.5f)) {
+    gpu_discard_fragment();
+    return;
+  }
+#  endif
+#  ifdef MAT_GBUFFER_COLOR
+  frag_out.background = float4(colorspace::safe_color(nodetree_gbuffer_color(kg, sd).rgb), 0.0f);
+#  else
+  gpu_discard_fragment();
+#  endif
+#else
   nodetree_surface(kg, sd, 0.0f);
 
   frag_out.background = surf_world_background_color(
@@ -132,6 +156,7 @@ void surf_world([[resource_table]] KernelGlobals &kg,
 
   frag_out.background = mix(
       float4(0.0f, 0.0f, 0.0f, 1.0f), frag_out.background, srt.world_opacity_fade);
+#endif
 }
 }  // namespace eevee
 

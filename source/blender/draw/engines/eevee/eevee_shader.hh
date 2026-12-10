@@ -407,6 +407,11 @@ class ShaderModule {
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
                                 bool deferred_compilation);
+  GPUMaterial *world_surface_shader_get(blender::World *world,
+                                        bNodeTree *world_tree,
+                                        blender::Material *surface_material,
+                                        eMaterialPipeline pipeline_type,
+                                        bool deferred_compilation = false);
   GPUMaterial *light_shader_get(blender::Light *blender_light,
                                 bNodeTree *nodetree,
                                 eLightShaderPipeline pipeline_type,

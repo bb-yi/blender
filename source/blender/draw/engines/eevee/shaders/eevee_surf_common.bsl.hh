@@ -5,6 +5,7 @@
 #pragma once
 
 #include "draw_gsplat_lib.bsl.hh"
+#include "eevee_geom_types_lib.bsl.hh"
 #include "eevee_nodetree_lib.bsl.hh"
 #include "eevee_shadow_shared.hh"
 #include "eevee_uniform.bsl.hh"
@@ -152,6 +153,9 @@ void init_globals_pointcloud(const VertOutPointcloud &ptcloud_interp, ShadingDat
   sd.frag_co = fragment_co;
   sd.front_facing = front_face;
   sd.P = interp.P;
+#ifdef MAT_GBUFFER_WORLD_SURFACE
+  sd.world_view_position = view.point_world_to_view(interp.P);
+#endif
   sd.depth_offset_base_view_z = view.point_world_to_view(interp.P).z;
   sd.forward_lighting_P = sd.P;
   sd.Ni = interp.N;
@@ -326,5 +330,137 @@ void material_depth_offset_write(KernelGlobals &kg, ShadingData &sd, float &out_
   material_depth_offset_write(kg, sd, nodetree_depth_offset(kg, sd), out_depth);
 }
 #  endif
+#endif
+
+#if defined(GPU_FRAGMENT_SHADER) && \
+    (defined(MAT_GBUFFER_OUTPUT) || defined(MAT_GBUFFER_WORLD_SKY))
+#  ifdef MAT_GBUFFER_WORLD_SURFACE
+void attrib_load_world_surface(WorldPoint domain);
+#  endif
+#  ifdef MAT_GBUFFER_COLOR
+float4 nodetree_gbuffer_color(KernelGlobals &kg, ShadingData &sd);
+#  endif
+#  ifdef MAT_GBUFFER_DEPTH
+float nodetree_gbuffer_depth(KernelGlobals &kg, ShadingData &sd);
+#  endif
+#  ifdef MAT_GBUFFER_NORMAL
+float3 nodetree_gbuffer_normal(KernelGlobals &kg, ShadingData &sd);
+#  endif
+#  ifdef MAT_GBUFFER_COVERAGE
+float nodetree_gbuffer_coverage(KernelGlobals &kg, ShadingData &sd);
+#  endif
+#endif
+
+#if defined(GPU_FRAGMENT_SHADER) && defined(MAT_GBUFFER_OUTPUT)
+#  if defined(MAT_GBUFFER_WORLD_SURFACE) && !defined(MAT_DEPTH)
+struct GBufferWorldSurface {
+  [[sampler(GBUFFER_WORLD_OWNER_TEX_SLOT)]] sampler2D world_owner_tx;
+};
+
+float material_gbuffer_world_owner(int2 pixel)
+{
+  [[resource_table]] const GBufferWorldSurface &owner = resource_table_get(GBufferWorldSurface);
+  return texelFetch(owner.world_owner_tx, pixel, 0).a;
+}
+#  endif
+
+/* Evaluate visibility in the original raster domain and set up the receiver for material nodes.
+ * Both passes must evaluate the same inputs. Side outputs may only run after this returns true. */
+bool material_gbuffer_prepare(KernelGlobals &kg, ShadingData &sd, float &out_depth)
+{
+#  ifdef MAT_GBUFFER_WORLD_SURFACE
+  constexpr uint capture_context = DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE |
+                                   DRAW_CONTEXT_SPHERE_PROBE_CAPTURE |
+                                   DRAW_CONTEXT_PLANAR_PROBE_CAPTURE;
+  if ((kg.uniforms.pipeline_buf.draw_context & capture_context) != 0u) {
+    return false;
+  }
+#  endif
+
+  bool covered = true;
+#  ifdef MAT_GBUFFER_WORLD_SURFACE
+  attrib_load_world_surface(WorldPoint{sd.P});
+  float2 camera_uv = gbuffer_world_camera_uv(kg, sd);
+  covered = all(greaterThanEqual(camera_uv, float2(0.0f))) &&
+            all(lessThanEqual(camera_uv, float2(1.0f)));
+#  endif
+#  ifdef MAT_GBUFFER_COVERAGE
+  covered = (nodetree_gbuffer_coverage(kg, sd) >= 0.5f) && covered;
+#  endif
+
+  float3 normal = sd.N;
+#  ifdef MAT_GBUFFER_NORMAL
+  float3 input_normal = nodetree_gbuffer_normal(kg, sd);
+  float normal_length_squared = dot(input_normal, input_normal);
+  if (normal_length_squared > 1e-12f && !isinf(normal_length_squared)) {
+    normal = input_normal * inversesqrt(normal_length_squared);
+  }
+#  endif
+
+#  ifdef MAT_GBUFFER_DEPTH
+  const ViewMatrices view = kg.view_matrices_get(sd);
+  const float view_z = -nodetree_gbuffer_depth(kg, sd);
+  const bool valid_depth = view_z < 0.0f && view_z <= view.near() && view_z >= view.far();
+  const float sample_z = valid_depth ? view_z : view.near();
+  const float4 clip = view.point_view_to_homogenous(float3(0.0f, 0.0f, sample_z));
+  /* Match the mesh vertex shader and backend clip control. Reverse Z in clip space before
+   * perspective division to avoid cancellation and depth mismatches far from the camera. */
+  out_depth = saturate(((clip.w - clip.z) * 0.5f) / clip.w);
+  covered = covered && valid_depth;
+
+  /* Recover the slope from neighboring pixels before testing visibility, so helper lanes are
+   * still available. Fall back to the shading normal across holes and depth discontinuities. */
+  const float2 screen_uv = sd.frag_co.xy * kg.uniforms.uniform_buf.volumes.main_view_extent_inv;
+  float3 view_position = view.point_screen_to_view(float3(screen_uv, 0.5f));
+  if (view.is_perspective()) {
+    view_position.xy *= sample_z / view_position.z;
+  }
+  view_position.z = sample_z;
+  const float3 position = view.point_view_to_world(view_position);
+  float3 dPdx = gpu_dfdx(position);
+  float3 dPdy = gpu_dfdy(position);
+  float3 geometric_normal = cross(dPdx, dPdy);
+  float depth_slope = gpu_fwidth(valid_depth ? view_z : 0.0f);
+  if (dot(geometric_normal, geometric_normal) > 0.0f && depth_slope < -view_z * 0.02f) {
+    geometric_normal = normalize(geometric_normal);
+    /* Face towards the camera, as the depth image only represents its front surface. */
+    sd.Ng = dot(geometric_normal, view.world_incident_vector(position)) >= 0.0f ?
+                geometric_normal :
+                -geometric_normal;
+  }
+  else {
+    sd.Ng = normal;
+  }
+  sd.P = position;
+  sd.forward_lighting_P = position;
+  sd.ray_length = length(view_position);
+#  endif
+
+#  if !defined(MAT_DEPTH) && (defined(MAT_GBUFFER_DEPTH) || defined(MAT_GBUFFER_COVERAGE))
+  /* Late fragment tests do not guard image stores. Check the same depth that won the prepass
+   * before evaluating AOV or G-buffer outputs. The framebuffer also performs the depth test. */
+  bool depth_matches = true;
+  if (kg.pipe.use_ambient_occlusion || kg.pipe.use_hiz_data) [[static_branch]] {
+    float prepass_depth = texelFetch(kg.hiz.hiz_tx, int2(sd.frag_co.xy), 0).r;
+    depth_matches = prepass_depth == reverse_z::read(out_depth);
+  }
+  covered = covered && depth_matches;
+#  endif
+
+#  if defined(MAT_GBUFFER_WORLD_SURFACE) && !defined(MAT_DEPTH)
+  /* The normal attachment has two alpha bits. 0 and 1 are used by mesh receivers; 1/3 belongs
+   * to the World surface. A real surface at the same depth is allowed to win. */
+  float owner_code = material_gbuffer_world_owner(int2(sd.frag_co.xy));
+  covered = covered && owner_code > 0.0f && owner_code < 0.5f;
+#  endif
+
+  sd.N = normal;
+  sd.Ni = normal;
+#  ifdef MAT_GBUFFER_WORLD_SURFACE
+  sd.displacement_base = sd.P;
+  attrib_load_world_surface(WorldPoint{sd.P});
+#  endif
+  return covered;
+}
 #endif
 

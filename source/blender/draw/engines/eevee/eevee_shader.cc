@@ -32,6 +32,7 @@
 #include "BLI_math_bits.hh"
 #include "BLI_set.hh"
 #include "BLI_string.hh"
+#include <algorithm>
 #include <cctype>
 #include <fmt/format.h>
 
@@ -80,6 +81,35 @@ static bool material_pipeline_supports_depth_offset(eMaterialPipeline pipeline_t
                                                           MAT_PIPE_DEFERRED,
                                                           MAT_PIPE_DEFERRED_NPR,
                                                           MAT_PIPE_FORWARD);
+}
+
+static bool material_pipeline_supports_gbuffer(const eMaterialPipeline pipeline_type,
+                                               const eMaterialGeometry geometry_type)
+{
+  return (geometry_type_is_mesh(geometry_type) || geometry_type == MAT_GEOM_WORLD_SURFACE) &&
+         ELEM(pipeline_type,
+              MAT_PIPE_PREPASS_DEFERRED,
+              MAT_PIPE_PREPASS_DEFERRED_VELOCITY,
+              MAT_PIPE_DEFERRED,
+              MAT_PIPE_DEFERRED_NPR);
+}
+
+static void material_tag_stencil_reads(GPUMaterial *gpumat,
+                                       const eMaterialPipeline pipeline_type,
+                                       const eMaterialGeometry geometry_type,
+                                       const eMaterialProbe probe_capture)
+{
+  if (probe_capture != MAT_PROBE_NONE || ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) ||
+      !ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD))
+  {
+    return;
+  }
+  if (GPU_material_stencil_value_used(gpumat)) {
+    GPU_material_stencil_value_readable_set(gpumat);
+  }
+  if (GPU_material_stencil_surface_used(gpumat)) {
+    GPU_material_stencil_surface_readable_set(gpumat);
+  }
 }
 
 static const GPUMaterialGeneratedSource *material_generated_source_find(
@@ -385,6 +415,10 @@ static bool material_codegen_uses_render_info(const GPUCodegenOutput &codegen)
     return true;
   }
   if (codegen.depth_offset.has_value() && material_graph_uses_render_info(*codegen.depth_offset)) {
+    return true;
+  }
+  if (std::any_of(codegen.gbuffer.begin(), codegen.gbuffer.end(), material_graph_uses_render_info))
+  {
     return true;
   }
   if (codegen.light_shader.has_value() && material_graph_uses_render_info(*codegen.light_shader)) {
@@ -1577,6 +1611,7 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
     case MAT_PIPE_FILTER:
     case MAT_PIPE_DEFERRED_NPR:
+    case MAT_PIPE_WORLD_SURFACE_SKY:
       break;
   }
   return -1;
@@ -1602,6 +1637,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   /* NPR snippets also consume these tags in legacy GLSL helpers. */
   if (geometry_type == MAT_GEOM_WORLD) {
     info.define("MAT_GEOM_WORLD");
+  }
+  if (geometry_type == MAT_GEOM_WORLD_SURFACE) {
+    info.define("MAT_GBUFFER_WORLD_SURFACE");
+  }
+  if (pipeline_type == MAT_PIPE_WORLD_SURFACE_SKY) {
+    info.define("MAT_GBUFFER_WORLD_SKY");
   }
   if (pipeline_type == MAT_PIPE_SHADOW) {
     info.define("MAT_SHADOW");
@@ -1659,6 +1700,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   /* Pipeline Info. */
   switch (geometry_type) {
     case MAT_GEOM_WORLD:
+      info.compilation_constant(Type::bool_t, "use_velocity", false);
       switch (pipeline_type) {
         case MAT_PIPE_VOLUME_MATERIAL:
           pipeline_info_name = "eevee_surf_volume_infos_";
@@ -1673,7 +1715,6 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           pipeline_info_name = "eevee_filter_material_infos_";
           info.fragment_source("eevee_filter_material.bsl.hh");
           info.fragment_function("eevee_filter_material");
-          info.compilation_constant(Type::bool_t, "use_velocity", false);
           info.name_ += "_world_filter";
           break;
         default:
@@ -1895,6 +1936,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   StringRefNull geometry_info_name;
   switch (geometry_type) {
     case MAT_GEOM_WORLD:
+    case MAT_GEOM_WORLD_SURFACE:
       geometry_info_name = "eevee_geom_world_infos_";
       info.name_ += "_world";
       /* Until every vertex shader are ported, we need to bridge the gap here by defining the
@@ -2049,6 +2091,17 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                       ((shader_uuid >> 25u) & 1u) != 0;
 
   GPUCodegenOutput &codegen = *codegen_;
+  const bool world_surface = geometry_type == MAT_GEOM_WORLD_SURFACE;
+  const bool gbuffer_sky = pipeline_type == MAT_PIPE_WORLD_SURFACE_SKY;
+  const bool gbuffer_color = !codegen.gbuffer[GPU_GBUFFER_COLOR].empty();
+  const bool gbuffer_depth = !codegen.gbuffer[GPU_GBUFFER_DEPTH].empty();
+  const bool gbuffer_normal = !codegen.gbuffer[GPU_GBUFFER_NORMAL].empty();
+  const bool gbuffer_coverage = !codegen.gbuffer[GPU_GBUFFER_COVERAGE].empty();
+  const bool evaluate_gbuffer_color = gbuffer_color &&
+                                      (pipeline_type == MAT_PIPE_DEFERRED || gbuffer_sky);
+  const bool evaluate_gbuffer_auxiliary = evaluate_gbuffer_color && !gbuffer_sky;
+  const bool emit_surface_dependencies = !gbuffer_color || evaluate_gbuffer_auxiliary;
+  const GPUGraphOutput &color_graph = codegen.gbuffer[GPU_GBUFFER_COLOR];
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
@@ -2056,8 +2109,12 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                 geometry_type == MAT_GEOM_MESH;
   Map<std::string, int> hit_eval_attr_slots;
   Map<std::string, std::string> hit_eval_attr_symbols;
-  bool use_shader_to_rgba = material_graph_serialized_contains(codegen.surface,
+  bool use_shader_to_rgba = emit_surface_dependencies &&
+                            material_graph_serialized_contains(codegen.surface,
                                                                "node_shader_to_rgba(");
+  if (evaluate_gbuffer_color) {
+    use_shader_to_rgba |= material_graph_serialized_contains(color_graph, "node_shader_to_rgba(");
+  }
   if (GPU_material_surface_diffusion_has(gpumat)) {
     /* The diffusion input is serialized as a scoped function, not in the root surface graph.
      * Its Shader to RGB still needs hybrid lighting rather than the deferred dummy evaluator. */
@@ -2141,7 +2198,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   if (shell_self_occlusion) {
     info.define("MAT_OUTLINE_SHELL_SELF_OCCLUSION");
   }
-  if (!capture_shell && pipeline_type != MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH &&
+  if (!gbuffer_color && !capture_shell && pipeline_type != MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH &&
       (outline_shell ? GPU_material_outline_shell_has_alpha(gpumat) :
                        (GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) ||
                         geometry_type == MAT_GEOM_GSPLAT)))
@@ -2158,10 +2215,14 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   info.compilation_constant(
       gpu::shader::Type::bool_t, "is_stencil_writer_surface", stencil_writer_surface);
 
-  const bool has_depth_offset = GPU_material_has_depth_offset_output(gpumat) &&
-                                material_pipeline_supports_depth_offset(pipeline_type,
-                                                                        geometry_type);
-  const bool depth_offset_supported = has_depth_offset && codegen.depth_offset.has_value() &&
+  const bool has_legacy_depth_offset = !gbuffer_depth && !world_surface &&
+                                       GPU_material_has_depth_offset_output(gpumat) &&
+                                       material_pipeline_supports_depth_offset(pipeline_type,
+                                                                               geometry_type);
+  const bool has_depth_offset = has_legacy_depth_offset ||
+                                (!gbuffer_sky && (gbuffer_depth || gbuffer_coverage));
+  const bool depth_offset_supported = has_legacy_depth_offset &&
+                                      codegen.depth_offset.has_value() &&
                                       !material_depth_offset_graph_has_unsupported_dependencies(
                                           gpumat, *codegen.depth_offset);
   const bool hardware_raycast_requested = GPU_material_flag_get(gpumat,
@@ -2196,6 +2257,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     if (evaluates_surface) {
       check_raycast(shading_graph);
     }
+    if (evaluate_gbuffer_color) {
+      check_raycast(color_graph);
+    }
     if (supports_surface_raycast) {
       check_raycast(codegen.thickness);
     }
@@ -2222,7 +2286,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
   const bool use_raycast = GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST) &&
                            (supports_surface_raycast || pipeline_type == MAT_PIPE_BAKE_COLOR);
-  const bool use_hiz_data = (GPU_material_uses_hiz_data(gpumat) || use_raycast ||
+  const bool use_hiz_data = (gbuffer_depth || gbuffer_coverage ||
+                             GPU_material_uses_hiz_data(gpumat) || use_raycast ||
                              material_codegen_uses_hiz_data(gpumat, codegen)) &&
                             ELEM(pipeline_type,
                                  MAT_PIPE_DEFERRED,
@@ -2244,19 +2309,24 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
   }
 
-  const bool depth_offset_affect_lighting = material_depth_offset_affects_lighting(blender_mat);
+  const bool depth_offset_affect_lighting = gbuffer_depth ||
+                                            material_depth_offset_affects_lighting(blender_mat);
   const bool query_thickness = blender_mat && (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW) &&
                                ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD) &&
                                GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE |
                                                      GPU_MATFLAG_REFRACT | GPU_MATFLAG_TRANSLUCENT);
   const bool query_depth = use_transparency && codegen.surface_coverage_uses_lighting && ELEM(pipeline_type,
       MAT_PIPE_PREPASS_DEFERRED, MAT_PIPE_PREPASS_DEFERRED_VELOCITY, MAT_PIPE_PREPASS_PLANAR);
-  const bool material_shadow_query = geometry_type == MAT_GEOM_MESH &&
-      GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support() &&
-      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) &&
-      (query_depth || ELEM(pipeline_type, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) &&
-      (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_LIGHTING |
-                                     GPU_MATFLAG_NPR_FOREACH_LIGHT | GPU_MATFLAG_GLSL_LIGHT_ACCESS) ||
+  const bool material_shadow_query =
+      geometry_type == MAT_GEOM_MESH && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+      GPU_viewport_hardware_raytracing_support() &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && !gbuffer_depth &&
+      !gbuffer_coverage &&
+      (query_depth ||
+       ELEM(pipeline_type, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) &&
+      (GPU_material_flag_get(gpumat,
+                             GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_LIGHTING |
+                                 GPU_MATFLAG_NPR_FOREACH_LIGHT | GPU_MATFLAG_GLSL_LIGHT_ACCESS) ||
        GPU_material_principled_npr_v2_has(gpumat) || query_thickness);
   info.compilation_constant(gpu::shader::Type::bool_t, "use_material_shadow_query", material_shadow_query);
   if (material_shadow_query && pipeline_type == MAT_PIPE_PREPASS_PLANAR &&
@@ -2278,6 +2348,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   check_shadow_dependencies(codegen.surface);
   check_shadow_dependencies(codegen.npr);
   check_shadow_dependencies(codegen.thickness);
+  if (evaluate_gbuffer_color) {
+    check_shadow_dependencies(color_graph);
+  }
   if (depth_offset_supported) {
     check_shadow_dependencies(*codegen.depth_offset);
   }
@@ -2315,6 +2388,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool surface_graph_uses_glsl_light_access =
       supports_surface_light_access && pipeline_type != MAT_PIPE_DEFERRED_NPR &&
       (material_graph_uses_glsl_light_access(gpumat, codegen.surface) ||
+       (evaluate_gbuffer_color && material_graph_uses_glsl_light_access(gpumat, color_graph)) ||
        GPU_material_flag_get(gpumat, GPU_MATFLAG_GLSL_LIGHT_ACCESS));
   const bool npr_graph_uses_glsl_light_access =
       supports_surface_light_access &&
@@ -2340,10 +2414,12 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                material_graph_dependency_source_contains(gpumat, graph, "glsl_light_cast_shadow_raw");
       };
       bool uses_glsl_shadow = uses_shadow_helper(pipeline_type == MAT_PIPE_DEFERRED_NPR ?
-                                                    codegen.npr : codegen.surface) ||
+                                                     codegen.npr :
+                                                     codegen.surface) ||
                               uses_shadow_helper(codegen.thickness) ||
                               uses_shadow_helper(codegen.filter) ||
-                              uses_shadow_helper(codegen.volume);
+                              uses_shadow_helper(codegen.volume) ||
+                              (evaluate_gbuffer_color && uses_shadow_helper(color_graph));
       for (const GPUGraphOutput &graph : codegen.material_functions) {
         uses_glsl_shadow |= uses_shadow_helper(graph);
       }
@@ -2361,7 +2437,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       GPU_material_has_shader_info_shadow_classification(gpumat) &&
       (query_depth || ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD));
   const bool separate_depth_offset_lighting =
-      has_depth_offset && !depth_offset_affect_lighting &&
+      has_legacy_depth_offset && !depth_offset_affect_lighting &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD);
   const bool material_graph_uses_lightprobe_data =
       GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_INFO) ||
@@ -2375,6 +2451,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                                                                 codegen.surface;
   bool planar_graph_reads_capture = material_graph_serialized_contains(planar_graph,
                                                                        "node_planar_probe(");
+  if (evaluate_gbuffer_color) {
+    planar_graph_reads_capture |= material_graph_serialized_contains(color_graph,
+                                                                     "node_planar_probe(");
+  }
   for (const GPUGraphOutput &graph : codegen.material_functions) {
     planar_graph_reads_capture |= material_graph_serialized_contains(graph, "node_planar_probe(");
   }
@@ -2599,18 +2679,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   if (material_codegen_uses_render_info(codegen)) {
     add_create_info_and_reserve(info, slots, "eevee_sampling_data");
   }
-  if (GPU_material_stencil_value_used(gpumat) && probe_capture == MAT_PROBE_NONE &&
-      !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) &&
-      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD))
-  {
-    GPU_material_stencil_value_readable_set(gpumat);
+  material_tag_stencil_reads(gpumat, pipeline_type, geometry_type, probe_capture);
+  if (GPU_material_stencil_value_readable(gpumat)) {
     info.define("MAT_STENCIL_VALUE");
   }
-  if (GPU_material_stencil_surface_used(gpumat) && probe_capture == MAT_PROBE_NONE &&
-      !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) &&
-      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD))
-  {
-    GPU_material_stencil_surface_readable_set(gpumat);
+  if (GPU_material_stencil_surface_readable(gpumat)) {
     info.define("MAT_STENCIL_SURFACE");
   }
   if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
@@ -2655,10 +2728,32 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
   }
 
+  if (gbuffer_color) {
+    info.define("MAT_GBUFFER_COLOR");
+  }
+  if (gbuffer_depth) {
+    info.define("MAT_GBUFFER_DEPTH");
+  }
+  if (gbuffer_normal && !gbuffer_sky) {
+    info.define("MAT_GBUFFER_NORMAL");
+  }
+  if (gbuffer_coverage) {
+    info.define("MAT_GBUFFER_COVERAGE");
+  }
+  if (world_surface || gbuffer_color || gbuffer_depth || gbuffer_normal || gbuffer_coverage) {
+    if (!gbuffer_sky) {
+      info.define("MAT_GBUFFER_OUTPUT");
+    }
+  }
+  if (world_surface && ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) {
+    add_create_info_and_reserve(info, slots, "GBufferWorldSurface");
+  }
+
   if (use_hiz_data) {
     info.define("MAT_HIZ_DATA");
   }
-  if (use_hiz_data && !has_bsl_hiz_resource) {
+  /* NPR's entry-point create info already provides the legacy HiZ sampler. */
+  if (use_hiz_data && !has_bsl_hiz_resource && pipeline_type != MAT_PIPE_DEFERRED_NPR) {
     add_create_info_and_reserve(info, slots, "eevee_hiz_data");
   }
   if (use_raycast) {
@@ -2805,8 +2900,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   if (GPU_material_has_node_shadow_cache(gpumat) &&
       ELEM(geometry_type, MAT_GEOM_MESH, MAT_GEOM_MESH_TESS) &&
-      !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) &&
-      !GPU_material_has_depth_offset_output(gpumat) && probe_capture == MAT_PROBE_NONE)
+      !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) && !gbuffer_depth &&
+      !gbuffer_coverage && !GPU_material_has_depth_offset_output(gpumat) &&
+      probe_capture == MAT_PROBE_NONE)
   {
     if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) {
       info.define("MAT_NODE_SHADOW_CACHE");
@@ -2820,19 +2916,22 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   const eGPUMaterialNPRFeature npr_features = GPU_material_npr_features_get(gpumat);
   if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR) &&
-      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) &&
-      geometry_type == MAT_GEOM_MESH && GPU_viewport_hardware_raytracing_support() &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && geometry_type == MAT_GEOM_MESH &&
+      GPU_viewport_hardware_raytracing_support() &&
       (!GPU_material_has_shader_info_shadow_classification(gpumat) ||
        GPU_backend_get_type() == GPU_BACKEND_VULKAN) &&
-      !GPU_material_has_depth_offset_output(gpumat))
+      !gbuffer_depth && !gbuffer_coverage && !GPU_material_has_depth_offset_output(gpumat))
   {
     const char *shadow_request = "node_shader_info_hardware_shadow(";
     const GPUGraphOutput &graph = pipeline_type == MAT_PIPE_DEFERRED ? codegen.surface : codegen.npr;
     const bool npr_shadows = (npr_features & (GPU_MAT_NPR_SHADOW_STABLE |
                                              GPU_MAT_NPR_SHADOW_TEMPORAL |
                                              GPU_MAT_NPR_SHADOW_SOFT)) != 0;
-    bool uses_hardware_shadow = npr_shadows || GPU_material_flag_get(gpumat, GPU_MATFLAG_GLSL_SHADOW_ACCESS) ||
-                                material_graph_serialized_contains(graph, shadow_request);
+    bool uses_hardware_shadow = npr_shadows ||
+                                GPU_material_flag_get(gpumat, GPU_MATFLAG_GLSL_SHADOW_ACCESS) ||
+                                material_graph_serialized_contains(graph, shadow_request) ||
+                                (evaluate_gbuffer_color &&
+                                 material_graph_serialized_contains(color_graph, shadow_request));
     for (const GPUGraphOutput &graph : codegen.material_functions) {
       uses_hardware_shadow |= material_graph_serialized_contains(graph, shadow_request);
     }
@@ -3088,6 +3187,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       vertex_inputs.clear();
       break;
     case MAT_GEOM_WORLD:
+    case MAT_GEOM_WORLD_SURFACE:
       if (pipeline_type == MAT_PIPE_VOLUME_MATERIAL) {
         /* Even if world do not have grid attributes, we use dummy texture binds to pass correct
          * defaults. So we have to replace all attributes as samplers. */
@@ -3120,9 +3220,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   const bool support_volume_attributes = ELEM(geometry_type, MAT_GEOM_MESH, MAT_GEOM_VOLUME);
-  const bool do_vertex_attrib_load = !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) &&
-                                     (pipeline_type != MAT_PIPE_VOLUME_MATERIAL ||
-                                      !support_volume_attributes) && !is_hit_eval_mesh;
+  const bool do_vertex_attrib_load =
+      !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_WORLD_SURFACE, MAT_GEOM_VOLUME) &&
+      (pipeline_type != MAT_PIPE_VOLUME_MATERIAL || !support_volume_attributes) &&
+      !is_hit_eval_mesh;
 
   if (!do_vertex_attrib_load && !info.vertex_out_interfaces_.is_empty()) {
     /* Codegen outputs only one interface. */
@@ -3161,6 +3262,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       domain_type_vert = "CurvesPoint";
       break;
     case MAT_GEOM_WORLD:
+    case MAT_GEOM_WORLD_SURFACE:
       domain_type_frag = (pipeline_type == MAT_PIPE_VOLUME_MATERIAL) ? "VolumePoint" :
                                                                        "WorldPoint";
       domain_type_vert = "WorldPoint";
@@ -3196,7 +3298,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
   attr_load << "}\n\n";
 
-  const bool use_vertex_displacement = !codegen.displacement.empty() &&
+  const bool use_vertex_displacement = !world_surface && !codegen.displacement.empty() &&
                                        (displacement_type != MAT_DISPLACEMENT_BUMP) &&
                                        !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME);
   const bool use_tessellation_graph = (geometry_type == MAT_GEOM_MESH_TESS) &&
@@ -3238,8 +3340,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "void attrib_load(" << domain_type_frag << " domain) {}\n"; /* Placeholder. */
   }
   else {
-    frag_gen << global_vars.str() << "void attrib_load(" << domain_type_frag << " domain)"
-             << attr_load.str();
+    const char *load_function = world_surface ? "attrib_load_world_surface" : "attrib_load";
+    frag_gen << global_vars.str() << "void " << load_function << "(" << domain_type_frag
+             << " domain)" << attr_load.str();
   }
 
   /* Bit of a workaround. Make sure that the nodetree UBO is part of the eevee_node_tree
@@ -3397,6 +3500,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     if (pipeline_type == MAT_PIPE_FILTER) {
       dependencies_set.add("eevee_filter_material_frag.glsl");
     }
+    if (world_surface) {
+      dependencies_set.add("eevee_attributes_world_lib.bsl.hh");
+    }
 
     for (const auto &graph : codegen.material_functions) {
       material_graph_dependencies_append(gpumat,
@@ -3412,11 +3518,13 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                          emitted_generated_sources,
                                          generated_source_block);
     }
-    material_graph_dependencies_append(gpumat,
-                                       codegen.surface.dependencies,
-                                       dependencies_set,
-                                       emitted_generated_sources,
-                                       generated_source_block);
+    if (emit_surface_dependencies) {
+      material_graph_dependencies_append(gpumat,
+                                         codegen.surface.dependencies,
+                                         dependencies_set,
+                                         emitted_generated_sources,
+                                         generated_source_block);
+    }
     material_graph_dependencies_append(gpumat,
                                        codegen.npr.dependencies,
                                        dependencies_set,
@@ -3450,6 +3558,17 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                          emitted_generated_sources,
                                          generated_source_block);
     }
+    const bool gbuffer_graph_used[GPU_GBUFFER_OUTPUT_COUNT] = {
+        evaluate_gbuffer_color, gbuffer_depth, gbuffer_normal && !gbuffer_sky, gbuffer_coverage};
+    for (int i = 0; i < GPU_GBUFFER_OUTPUT_COUNT; ++i) {
+      if (gbuffer_graph_used[i]) {
+        material_graph_dependencies_append(gpumat,
+                                           codegen.gbuffer[i].dependencies,
+                                           dependencies_set,
+                                           emitted_generated_sources,
+                                           generated_source_block);
+      }
+    }
     material_graph_dependencies_append(gpumat,
                                        codegen.volume.dependencies,
                                        dependencies_set,
@@ -3459,6 +3578,19 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << generated_source_block.str();
     for (const auto &graph : codegen.material_functions) {
       frag_gen << graph.serialized;
+    }
+
+    const char *gbuffer_functions[GPU_GBUFFER_OUTPUT_COUNT] = {
+        "float4 nodetree_gbuffer_color",
+        "float nodetree_gbuffer_depth",
+        "float3 nodetree_gbuffer_normal",
+        "float nodetree_gbuffer_coverage",
+    };
+    for (int i = 0; i < GPU_GBUFFER_OUTPUT_COUNT; ++i) {
+      if (gbuffer_graph_used[i]) {
+        frag_gen << gbuffer_functions[i] << "(KernelGlobals kg, _ref(ShadingData, sd))\n{\n";
+        frag_gen << codegen.gbuffer[i].serialized << "}\n\n";
+      }
     }
 
     if (!codegen.displacement.empty() && !outline_shell) {
@@ -3486,7 +3618,21 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     const GPUGraphOutput &surface_graph = codegen.outline_shell_surface.has_value() ?
                                               *codegen.outline_shell_surface :
                                               codegen.surface;
-    frag_gen << surface_graph.serialized_or_default("return Closure(0);\n");
+    if (gbuffer_color) {
+      if (evaluate_gbuffer_auxiliary) {
+        frag_gen << "  float3 color = nodetree_gbuffer_color(kg, sd).rgb;\n";
+        if (codegen.gbuffer_auxiliary.has_value() && !codegen.gbuffer_auxiliary->empty()) {
+          frag_gen << "  closure_weights_reset(kg, sd, closure_rand);\n";
+          frag_gen << codegen.gbuffer_auxiliary->serialized;
+        }
+        frag_gen << "  closure_weights_reset(kg, sd, closure_rand);\n"
+                    "  sd.emission = color;\n";
+      }
+      frag_gen << "  return Closure(0);\n";
+    }
+    else {
+      frag_gen << surface_graph.serialized_or_default("return Closure(0);\n");
+    }
     frag_gen << "}\n\n";
     if (material_shadow_query) {
       if (query_thickness) {
@@ -3595,7 +3741,6 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
 
     if (has_depth_offset) {
-      BLI_assert(codegen.depth_offset.has_value());
       frag_gen << "float nodetree_depth_offset(KernelGlobals kg, _ref(ShadingData, sd))\n";
       frag_gen << "{\n";
       if (depth_offset_supported) {
@@ -3936,15 +4081,19 @@ static GPUPass *pass_replacement_cb(void *void_thunk, GPUMaterial *mat)
   bool has_raytraced_transmission = blender_mat && (blender_mat->blend_flag & MA_BL_SS_REFRACTION);
   bool has_raycast = GPU_material_flag_get(mat, GPU_MATFLAG_RAYCAST);
   bool has_depth_offset = GPU_material_has_depth_offset_output(mat);
+  const bool writes_gbuffer_prepass = GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_DEPTH) ||
+                                      GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_NORMAL) ||
+                                      GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COVERAGE);
 
   /* Tessellated geometry reads its settings from the material uniforms and must be identical
    * in every pass. */
   const bool is_tessellated = geometry_type == MAT_GEOM_MESH_TESS;
-  bool can_use_default =
-      !is_tessellated &&
-      ((is_shadow_pass && (!has_vertex_displacement && !has_shadow_transparency)) ||
-       (is_prepass && (!has_vertex_displacement && !has_transparency &&
-                       !has_raytraced_transmission && !has_raycast && !has_depth_offset)));
+  bool can_use_default = !is_tessellated &&
+                         ((is_shadow_pass &&
+                           (!has_vertex_displacement && !has_shadow_transparency)) ||
+                          (is_prepass && (!has_vertex_displacement && !has_transparency &&
+                                          !has_raytraced_transmission && !has_raycast &&
+                                          !has_depth_offset && !writes_gbuffer_prepass)));
   if (can_use_default) {
     GPUMaterial *mat = thunk->shader_module->material_shader_get(thunk->default_mat,
                                                                  thunk->default_mat->nodetree,
@@ -3991,6 +4140,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                const MaterialNodeTreeInfo *node_tree_info,
                                                bool stencil_writer_surface)
 {
+  const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
+                                !stencil_writer_surface &&
+                                material_pipeline_supports_gbuffer(pipeline_type, geometry_type);
+  const bool has_gbuffer_output = supports_gbuffer && ntreeShaderGBufferOutputNode(nodetree);
   eMaterialDisplacement displacement_type = outline_shell ? MAT_DISPLACEMENT_VERTEX_WITH_BUMP :
                                                             to_displacement_type(
                                                                 blender_mat->displacement_method);
@@ -4004,7 +4157,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   bNodeTree *npr_tree = outline_shell ?
                             nullptr :
                             (node_tree_info ? node_tree_info->npr_tree : npr_tree_get(nodetree));
-  const bool compile_npr_graph = (pipeline_type == MAT_PIPE_DEFERRED_NPR) ||
+  const bool compile_npr_graph = pipeline_type == MAT_PIPE_DEFERRED_NPR ||
                                  (pipeline_type == MAT_PIPE_BAKE_COLOR && npr_tree != nullptr);
   const uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
                                     shader_node_tree_key_get(npr_tree) :
@@ -4023,7 +4176,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
    * body Alpha and full surface shading are still excluded from the depth draw. */
   const bool compile_surface_graph = outline_shell || (pipeline_type != MAT_PIPE_DEFERRED_NPR) ||
                                      needs_npr_vertex_displacement || needs_npr_depth_offset ||
-                                     needs_npr_tessellation;
+                                     needs_npr_tessellation || has_gbuffer_output;
   /* The tessellation settings are uniforms, so the normal mode doesn't change the node graph
    * code. It changes the generated shader and must be part of the shader key. */
   ShaderTessellationSettings tessellation_settings;
@@ -4082,21 +4235,11 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       codegen_callback,
       &thunk,
       (is_default_material || stencil_writer_surface) ? nullptr : pass_replacement_cb,
-      outline_shell);
+      outline_shell,
+      supports_gbuffer);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
-  if (GPU_material_stencil_value_used(material_from_tree.material) &&
-      probe_capture == MAT_PROBE_NONE && !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) &&
-      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD))
-  {
-    GPU_material_stencil_value_readable_set(material_from_tree.material);
-  }
-  if (GPU_material_stencil_surface_used(material_from_tree.material) &&
-      probe_capture == MAT_PROBE_NONE && !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME) &&
-      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD))
-  {
-    GPU_material_stencil_surface_readable_set(material_from_tree.material);
-  }
+  material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);
   store_node_tree_errors(material_from_tree);
   return material_from_tree.material;
 }
@@ -4135,6 +4278,54 @@ GPUMaterial *ShaderModule::world_shader_get(blender::World *blender_world,
       deferred_compilation,
       codegen_callback,
       &thunk);
+  store_node_tree_errors(material_from_tree);
+  return material_from_tree.material;
+}
+
+GPUMaterial *ShaderModule::world_surface_shader_get(blender::World *world,
+                                                    bNodeTree *world_tree,
+                                                    blender::Material *surface_material,
+                                                    eMaterialPipeline pipeline_type,
+                                                    bool deferred_compilation)
+{
+  const bool sky = pipeline_type == MAT_PIPE_WORLD_SURFACE_SKY;
+  const eMaterialGeometry geometry_type = sky ? MAT_GEOM_WORLD : MAT_GEOM_WORLD_SURFACE;
+  bNodeTree *material_tree = surface_material ? surface_material->nodetree : nullptr;
+  const bool compile_npr = pipeline_type == MAT_PIPE_DEFERRED_NPR;
+  const uint64_t material_key = surface_material ? uint64_t(surface_material->id.session_uid) : 0;
+  const uint64_t shader_uuid = shader_uuid_from_material_type(
+      pipeline_type,
+      geometry_type,
+      MAT_DISPLACEMENT_BUMP,
+      surface_material ? to_thickness_type(surface_material->thickness_mode) :
+                         MAT_THICKNESS_SPHERE,
+      MAT_PROBE_NONE,
+      0,
+      true,
+      true,
+      material_key << 2);
+
+  CallbackThunk thunk = {this, nullptr};
+  GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
+      surface_material,
+      material_tree ? material_tree : world_tree,
+      &world->gpumaterial,
+      world->id.name,
+      GPU_MAT_EEVEE,
+      shader_uuid,
+      true,
+      compile_npr,
+      false,
+      false,
+      deferred_compilation,
+      codegen_callback,
+      &thunk,
+      nullptr,
+      false,
+      true,
+      world_tree);
+  material_tag_stencil_reads(
+      material_from_tree.material, pipeline_type, geometry_type, MAT_PROBE_NONE);
   store_node_tree_errors(material_from_tree);
   return material_from_tree.material;
 }

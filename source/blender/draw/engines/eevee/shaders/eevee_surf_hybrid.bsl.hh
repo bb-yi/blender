@@ -131,7 +131,7 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float closure_rand = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
 
-#ifdef MAT_DEPTH_OFFSET
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   float depth_offset = nodetree_depth_offset(kg, sd);
   if (!material_depth_offset_fragment_matches_prepass(kg, sd, depth_offset)) {
     gpu_discard_fragment();
@@ -146,7 +146,14 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   surface_depth = use_surface_depth ? reverse_z::read(frag_co.z) : 0.0f;
 #endif
 
-#ifdef MAT_DEPTH_OFFSET
+#ifdef MAT_GBUFFER_OUTPUT
+  if (!material_gbuffer_prepare(kg, sd, out_depth)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
+
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   if (!material_depth_offset_is_zero(kg, sd, depth_offset)) {
     float3 depth_offset_P = material_depth_offset_apply_nodetree_position(kg, sd, depth_offset);
 #  ifndef MAT_DEPTH_OFFSET_NO_LIGHTING
@@ -159,7 +166,9 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   sd.thickness = Thickness::from(nodetree_thickness(kg, sd),
                                  ThicknessMode(kg.nt.node_tree.thickness_mode));
 
+#if !defined(MAT_GBUFFER_COLOR) && !defined(MAT_GBUFFER_NORMAL)
   fragment_displacement(kg, sd);
+#endif
 
   nodetree_surface(kg, sd, closure_rand);
 
@@ -203,7 +212,9 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   /* ----- Render Passes output ----- */
 
   /* Some render pass can be written during the gbuffer pass. Light passes are written later. */
+#ifndef MAT_GBUFFER_WORLD_SURFACE
   cryptomatte.store(out_texel, kg.nt.node_tree.crypto_hash, resource_id);
+#endif
   render_passes.store_color(
       out_texel, uni.uniform_buf.render_pass.emission_id, float4(sd.emission, 1.0f));
 
@@ -283,6 +294,9 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
 #ifdef MAT_PRINCIPLED_NPR_V2
   use_object_id = true;
+#endif
+#ifdef MAT_GBUFFER_WORLD_SURFACE
+  use_object_id = false;
 #endif
 
   float3 gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);

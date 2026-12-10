@@ -511,6 +511,9 @@ class ShaderNodesInliner {
         params_(params),
         data_type_conversions_(bke::get_implicit_type_conversions())
   {
+    for (const bNode &node : dst_tree_.nodes) {
+      dst_node_counter_ = std::max(dst_node_counter_, node.identifier);
+    }
   }
 
   bool do_inline()
@@ -534,8 +537,43 @@ class ShaderNodesInliner {
       return false;
     }
 
-    const Vector<SocketInContext> final_output_sockets = this->find_final_output_sockets();
+    bool skip_material_surface = params_.skip_material_surface;
+    if (const bNode *output = params_.gbuffer_output) {
+      const bke::bNodeTreeZones *zones = src_tree_.zones();
+      if (!zones || zones->get_zone_by_node(output->identifier)) {
+        this->report_error({nullptr, output},
+                           TIP_("G-buffer Output must be outside a zone"),
+                           NodeWarningType::Error);
+      }
+      else {
+        /* Group inlining and constant folding can remove the authored Color connection. */
+        Vector<SocketInContext> sockets;
+        for (const bNodeSocket *input : output->input_sockets()) {
+          sockets.append({nullptr, input});
+        }
+        const Map<NodeInContext, bNode *> inlined = this->inline_final_output_sockets(sockets);
+        const bNode *copy = inlined.lookup(NodeInContext{nullptr, output});
+        const bNodeSocket *color = bke::node_find_socket(*copy, SOCK_IN, "Color"_ustr);
+        for (const bNodeLink &link : dst_tree_.links) {
+          if (link.tosock == color) {
+            skip_material_surface = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!params_.gbuffer_output_only) {
+      this->inline_final_output_sockets(this->find_final_output_sockets(skip_material_surface));
+    }
+    this->restore_zones_in_output_tree();
+    this->position_nodes_in_output_tree();
+    return true;
+  }
 
+ private:
+  Map<NodeInContext, bNode *> inline_final_output_sockets(
+      const Span<SocketInContext> final_output_sockets)
+  {
     /* Evaluation starts at the final output sockets which will request the evaluation of whether
      * sockets are linked to them. */
     for (const SocketInContext &socket : final_output_sockets) {
@@ -580,6 +618,11 @@ class ShaderNodesInliner {
                                                          this->get_next_node_identifier(),
                                                          socket_map);
         copied_node->parent = nullptr;
+        if (src_node.node == params_.gbuffer_output) {
+          copied_node->runtime->original = src_node->runtime->original ?
+                                               src_node->runtime->original :
+                                               const_cast<bNode *>(src_node.node);
+        }
         return copied_node;
       });
       bNodeSocket *copied_socket = static_cast<bNodeSocket *>(
@@ -588,13 +631,12 @@ class ShaderNodesInliner {
           src_node, *copied_node, *copied_socket, value_by_socket_.lookup(socket));
     }
 
-    this->restore_zones_in_output_tree();
-    this->position_nodes_in_output_tree();
-    return true;
+    return final_output_nodes;
   }
 
-  Vector<SocketInContext> find_final_output_sockets()
+  Vector<SocketInContext> find_final_output_sockets(const bool skip_material_surface)
   {
+    Vector<SocketInContext> output_sockets;
     Vector<TreeInContext> trees;
     this->find_trees_potentially_containing_shader_outputs_recursive(nullptr, src_tree_, trees);
 
@@ -609,7 +651,6 @@ class ShaderNodesInliner {
       return SHD_OUTPUT_ALL;
     };
 
-    Vector<SocketInContext> output_sockets;
     const bool is_npr_tree = !src_tree_.nodes_by_type("ShaderNodeNPR_Output"_ustr).is_empty();
     auto add_output_type = [&](const UString output_type) {
       for (const TreeInContext &tree : trees) {
@@ -632,6 +673,11 @@ class ShaderNodesInliner {
             continue;
           }
           for (const bNodeSocket *socket : node->input_sockets()) {
+            if (skip_material_surface && output_type == "ShaderNodeOutputMaterial"_ustr &&
+                socket->identifier_ustr() == "Surface"_ustr)
+            {
+              continue;
+            }
             output_sockets.append({tree.context, socket});
           }
         }

@@ -119,6 +119,12 @@ void ShadingView::render_dlss_guides(Film &film)
   if (!is_enabled_) {
     return;
   }
+  /* Guide prepasses reconstruct shading positions without running the volume view setup.
+   * A preceding Render Texture capture may have uploaded a different extent. */
+  VolumesInfoData &volume_data = inst_.uniform_data.data.volumes;
+  volume_data.main_view_extent = float2(extent_);
+  volume_data.main_view_extent_inv = 1.0f / float2(extent_);
+  inst_.uniform_data.data.push_update();
   RenderBuffers &buffers = inst_.render_buffers;
   buffers.acquire(extent_);
   /* The shell depth pass binds Hi-Z before any depth pyramid has been generated. */
@@ -128,6 +134,7 @@ void ShadingView::render_dlss_guides(Film &film)
   }
   const bool raycast = inst_.pipelines.has_raycast;
   const bool normals = raycast || inst_.outline.enabled() ||
+                       inst_.pipelines.deferred.has_world_surface() ||
                        inst_.lights.needs_front_light_shader();
   prepass_fb_.ensure(GPU_ATTACHMENT_TEXTURE(buffers.depth_tx),
                      normals ? GPU_ATTACHMENT_TEXTURE(buffers.prepass_normal_tx) :
@@ -200,6 +207,7 @@ void ShadingView::render()
 
   const bool with_raycast = inst_.pipelines.has_raycast;
   const bool with_prepass_normal = with_raycast || inst_.outline.enabled() ||
+                                   inst_.pipelines.deferred.has_world_surface() ||
                                    inst_.lights.needs_front_light_shader() ||
                                    inst_.pipelines.deferred.uses_hardware_shadow_prepass();
   prepass_fb_.ensure(

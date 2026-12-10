@@ -1478,6 +1478,18 @@ struct Coordinates {
   float3 incoming;
 };
 
+#if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
+float2 gbuffer_world_camera_uv(KernelGlobals &kg, const ShadingData &sd)
+{
+  const ViewMatrices view = kg.view_matrices_get(sd);
+  const ViewMatrices camera = kg.camera_matrices_get(sd);
+  const CameraData cam = kg.uniforms.uniform_buf.camera;
+  const float3 plate_view_position = camera.point_world_to_view(
+      view.point_view_to_world(sd.world_view_position));
+  return camera.point_view_to_screen(plate_view_position).xy * cam.uv_scale + cam.uv_bias;
+}
+#endif
+
 Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, float3 N)
 {
   const ViewMatrices view = kg.view_matrices_get(sd);
@@ -1493,6 +1505,15 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
     const eevee::Uniform &uni = kg.uniforms;
     const CameraData cam = uni.uniform_buf.camera;
     const ViewMatrices camera_matrices = kg.camera_matrices_get(sd);
+#if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
+    /* Sample the plate in the unjittered camera, independently of the reconstructed depth. */
+    coords.screen.xy = gbuffer_world_camera_uv(kg, sd);
+#  if defined(MAT_GBUFFER_WORLD_SURFACE)
+    coords.camera = camera_matrices.point_world_to_view(P);
+#  else
+    coords.camera = camera_matrices.normal_world_to_view(P);
+#  endif
+#else
     if (kg.pipe.is_world) [[static_branch]] {
       coords.camera = camera_matrices.normal_world_to_view(P);
       if (is_panoramic(cam.type)) {
@@ -1518,6 +1539,7 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
         coords.screen.xy = coords.screen.xy * cam.uv_scale + cam.uv_bias;
       }
     }
+#endif
   }
   coords.camera.z = -coords.camera.z;
 

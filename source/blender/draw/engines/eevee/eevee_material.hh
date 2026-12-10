@@ -44,7 +44,7 @@ class Instance;
 
 static inline bool geometry_type_has_surface(eMaterialGeometry geometry_type)
 {
-  return geometry_type < MAT_GEOM_VOLUME;
+  return geometry_type < MAT_GEOM_VOLUME || geometry_type == MAT_GEOM_WORLD_SURFACE;
 }
 
 static inline bool geometry_type_is_mesh(eMaterialGeometry geometry_type)

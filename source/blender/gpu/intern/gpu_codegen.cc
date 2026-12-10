@@ -850,6 +850,19 @@ void GPUCodegen::generate_graphs()
     output.depth_offset = graph_serialize(
         GPU_NODE_TAG_DEPTH_OFFSET, graph.outlink_depth_offset, nullptr);
   }
+  for (int i = 0; i < GPU_GBUFFER_OUTPUT_COUNT; ++i) {
+    if (graph.outlink_gbuffer[i] != nullptr) {
+      /* Distinguish output roots that can serialize to identical shader code. */
+      BLI_hash_mm2a_add_int(&hm2a_, gbuffer_output_tags[i]);
+      output.gbuffer[i] = graph_serialize(
+          gbuffer_output_tags[i], graph.outlink_gbuffer[i], nullptr);
+    }
+  }
+  if (graph.outlink_gbuffer[GPU_GBUFFER_COLOR] != nullptr) {
+    constexpr GPUNodeTag auxiliary_tags = GPU_NODE_TAG_AOV | GPU_NODE_TAG_OUTLINE;
+    BLI_hash_mm2a_add_int(&hm2a_, auxiliary_tags);
+    output.gbuffer_auxiliary = graph_serialize(auxiliary_tags);
+  }
   if (graph.outlink_tessellation != nullptr) {
     output.tessellation = graph_serialize(
         GPU_NODE_TAG_TESSELLATION, graph.outlink_tessellation, nullptr);

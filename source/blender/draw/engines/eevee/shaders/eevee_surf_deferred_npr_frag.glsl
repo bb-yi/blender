@@ -610,13 +610,24 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 {
   material_surface_cull_discard(sd.front_facing);
 
-#ifdef MAT_DEPTH_OFFSET
+  out_depth = sd.frag_co.z;
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   float depth_offset = nodetree_depth_offset(kg, sd);
   if (!depth_offset_fragment_matches_prepass(kg, sd, depth_offset)) {
     gpu_discard_fragment();
     return;
   }
   material_depth_offset_write(kg, sd, depth_offset, out_depth);
+#endif
+
+#ifdef MAT_GBUFFER_OUTPUT
+  if (!material_gbuffer_prepare(kg, sd, out_depth)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
+
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   material_depth_offset_apply_nodetree_position(kg, sd, depth_offset);
 #endif
 

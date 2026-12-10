@@ -46,6 +46,8 @@ class World {
 
   /* Used when the scene doesn't have a world. */
   blender::World *default_world_ = nullptr;
+  /* The selected World, before any environment fallback for volume absorption. */
+  blender::World *surface_world_ = nullptr;
 
   /* Is true if world as a valid volume shader compiled. */
   bool has_volume_ = false;
@@ -66,6 +68,7 @@ class World {
 
   /* Setup and request the background shader. */
   void sync();
+  void sync_surface();
 
   bool has_volume() const
   {

@@ -13,18 +13,25 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 #include "eevee_uniform.bsl.hh"
+#include "eevee_velocity.bsl.hh"
 
 namespace eevee {
 
 [[vertex]] [[clip_control]] void geom_world([[resource_table]] const Uniform & /*uni*/,
+                                            [[resource_table]] const PipelineConstants &pipe,
                                             [[resource_table]] const draw::View &views,
                                             [[resource_table]] const draw::Model & /*models*/,
                                             [[out]] VertOutCommon &interp,
+                                            [[out, condition(use_velocity)]] VertOutVelocity &motion,
                                             [[vertex_id]] const int vert_id,
                                             [[position]] float4 &out_position)
 {
   /* (W)Intel drivers require all varying iface to be written to inside the Vertex shader. */
-  interp.resource_id_raw = 0u;
+  init_interface(interp, 0u);
+  if (pipe.use_velocity) [[static_branch]] {
+    motion.prev = float3(0.0f);
+    motion.next = float3(0.0f);
+  }
 
   /* Full-screen triangle. */
   int v = vert_id % 3;
@@ -32,10 +39,24 @@ namespace eevee {
   float y = float((v & 2) << 1) - 1.0f;
   out_position = float4(x, y, 1.0f, 1.0f);
 
+  const ViewMatrices view = views.get(0);
+#if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
+  /* Keep the camera ray coordinate near the origin even with a large camera clip range. */
+  const float3 view_position = view.point_ndc_to_view(float3(x, y, 0.0f));
+#  ifdef MAT_GBUFFER_WORLD_SURFACE
+  interp.P = view.point_view_to_world(view_position);
+  interp.P_base = interp.P;
+  interp.N = view.normal_view_to_world(float3(0.0f, 0.0f, 1.0f));
+  /* The fragment shader writes the real depth. Rasterize inside the depth clipping bounds. */
+  out_position.z = 0.0f;
+#  else
+  interp.P = view_position;
+#  endif
+#else
   /* Pass view position to keep accuracy. */
-  interp.P = views.get(0).point_ndc_to_view(out_position.xyz);
-  interp.P_relative = float3(0.0f);
-  interp.N = float3(1);
+  interp.P = view.point_ndc_to_view(out_position.xyz);
+  interp.N = float3(1.0f);
+#endif
 
   out_position = reverse_z::transform(out_position);
 }

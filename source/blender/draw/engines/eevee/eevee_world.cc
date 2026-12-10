@@ -9,6 +9,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
 #include "DEG_depsgraph_query.hh"
 #include "NOD_shader.h"
 
@@ -111,6 +112,9 @@ void World::sync()
   if (world_override) {
     bl_world = world_override;
   }
+  surface_world_ = !inst_.use_studio_light() && (inst_.view_layer->layflag & SCE_LAY_SKY) != 0 ?
+                       (world_override ? world_override : inst_.scene->world) :
+                       nullptr;
 
   bNodeTree *ntree = (bl_world->nodetree) ? bl_world->nodetree : default_world_get()->nodetree;
 
@@ -163,6 +167,83 @@ void World::sync()
 
   inst_.pipelines.background.sync(gpumat, opacity, background_blur);
   inst_.pipelines.world.sync(gpumat);
+}
+
+void World::sync_surface()
+{
+  /* The World image describes a single camera projection. Keep it out of free view,
+   * studio lighting, bake and the panoramic subviews. */
+  if (surface_world_ == nullptr || surface_world_->nodetree == nullptr || inst_.is_baking() ||
+      inst_.is_color_bake || inst_.is_custom_matrix() || !inst_.camera.is_camera_object() ||
+      inst_.camera.is_panoramic())
+  {
+    return;
+  }
+
+  bNodeTree *tree = surface_world_->nodetree;
+  tree->ensure_topology_cache();
+  const bNode *output = ntreeShaderGBufferOutputNode(tree);
+  if (output == nullptr) {
+    return;
+  }
+  const auto linked = [&](const UString identifier) {
+    const bNodeSocket *socket = output->input_by_identifier(identifier);
+    return socket != nullptr && socket->is_available() && socket->is_logically_linked();
+  };
+  const bool has_color = linked("Color"_ustr);
+  const bool has_depth = linked("Depth"_ustr);
+  if (!has_color && !has_depth) {
+    return;
+  }
+
+  blender::Material *material = output->id ? id_cast<blender::Material *>(output->id) : nullptr;
+  if (material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
+    inst_.info_append_i18n("World G-buffer Output requires a surface material");
+    material = nullptr;
+  }
+
+  const auto get_material = [&](eMaterialPipeline pipeline, blender::Material *surface) {
+    GPUMaterial *gpumat = inst_.shaders.world_surface_shader_get(
+        surface_world_, tree, surface, pipeline);
+    inst_.materials.expression_diagnostics_publish(gpumat);
+    if (GPU_material_status(gpumat) != GPU_MAT_SUCCESS) {
+      const std::string error = GPU_material_error_message(gpumat);
+      inst_.info_append("World G-buffer Output: {}", error);
+      return static_cast<GPUMaterial *>(nullptr);
+    }
+    inst_.render_textures.material_sync(gpumat);
+    inst_.manager->register_material_resources(gpumat);
+    return gpumat;
+  };
+
+  /* Frame changes can alter any input image even when the node graph is unchanged. */
+  if (has_color && inst_.film.background_opacity_get() > 0.0f) {
+    GPUMaterial *sky = get_material(MAT_PIPE_WORLD_SURFACE_SKY, nullptr);
+    if (GPU_material_has_gbuffer_output(sky, GPU_GBUFFER_COLOR)) {
+      inst_.pipelines.background.surface_sky_sync(sky);
+      uses_scene_time_ = true;
+    }
+  }
+
+  if (!has_depth) {
+    return;
+  }
+  GPUMaterial *prepass = get_material(MAT_PIPE_PREPASS_DEFERRED_VELOCITY, material);
+  if (!GPU_material_has_gbuffer_output(prepass, GPU_GBUFFER_DEPTH)) {
+    return;
+  }
+  const bool shade_surface = material != nullptr ||
+                             GPU_material_has_gbuffer_output(prepass, GPU_GBUFFER_COLOR);
+  GPUMaterial *surface = shade_surface ? get_material(MAT_PIPE_DEFERRED, material) : nullptr;
+  if (shade_surface && !GPU_material_has_gbuffer_output(surface, GPU_GBUFFER_DEPTH)) {
+    return;
+  }
+  GPUMaterial *npr = nullptr;
+  if (surface && GPU_material_flag_get(surface, GPU_MATFLAG_NPR)) {
+    npr = get_material(MAT_PIPE_DEFERRED_NPR, material);
+  }
+  inst_.pipelines.deferred.world_surface_sync(material, prepass, surface, npr);
+  uses_scene_time_ = true;
 }
 
 void World::sync_volume(const WorldHandle &world_handle, bool wait_ready)
