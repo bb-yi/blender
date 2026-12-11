@@ -25,7 +25,6 @@ namespace blender {
 
 static int node_exec_socket_use_stack(bNodeSocket *sock)
 {
-  /* NOTE: INT and BOOL supported as FLOAT. Only for EEVEE. */
   return ELEM(sock->type,
               SOCK_INT,
               SOCK_BOOLEAN,
@@ -130,7 +129,7 @@ static bNodeStack *setup_stack(bNodeStack *stack, bNodeTree *ntree, bNode *node,
 
   switch (sock->type) {
     case SOCK_INT:
-      ns->vec[0] = node_socket_get_int(ntree, node, sock);
+      ns->integer = node_socket_get_int(ntree, node, sock);
       break;
     case SOCK_BOOLEAN:
       ns->vec[0] = node_socket_get_bool(ntree, node, sock);

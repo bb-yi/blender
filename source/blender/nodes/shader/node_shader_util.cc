@@ -8,6 +8,8 @@
 
 #include <optional>
 
+#include "BLI_listbase.hh"
+
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_space_types.h"
@@ -266,8 +268,9 @@ const bNodeSocket *node_shader_portal_out_source_socket(const bNode &portal_out)
   return bke::node_tree_runtime::find_shader_portal_source_socket(*tree, portal_out);
 }
 
-static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const int /*dimensions*/)
+static void nodestack_get_vec(float *in, short type_in, const bNodeStack *ns)
 {
+  const float scalar = ns->sockettype == SOCK_INT ? float(ns->integer) : ns->vec[0];
   const float *from = ns->vec;
 
   switch (type_in) {
@@ -277,7 +280,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const in
         case SOCK_FLOAT:
         case SOCK_INT:
         case SOCK_BOOLEAN:
-          *in = from[0];
+          *in = scalar;
           break;
         case SOCK_RGBA:
           *in = IMB_colormanagement_get_luminance(from);
@@ -306,7 +309,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const in
         case SOCK_FLOAT:
         case SOCK_INT:
         case SOCK_BOOLEAN:
-          *in = from[0];
+          *in = scalar;
           break;
         case SOCK_RGBA:
           *in = IMB_colormanagement_get_luminance(from);
@@ -335,7 +338,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const in
         case SOCK_FLOAT:
         case SOCK_INT:
         case SOCK_BOOLEAN:
-          copy_v4_fl(in, from[0]);
+          copy_v4_fl(in, scalar);
           break;
         case SOCK_VECTOR:
         case SOCK_RGBA:
@@ -360,7 +363,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const in
         case SOCK_FLOAT:
         case SOCK_INT:
         case SOCK_BOOLEAN:
-          copy_v3_fl(in, from[0]);
+          copy_v3_fl(in, scalar);
           in[3] = 1.0f;
           break;
         case SOCK_VECTOR:
@@ -389,7 +392,7 @@ static void nodestack_get_vec(float *in, short type_in, bNodeStack *ns, const in
         case SOCK_FLOAT:
         case SOCK_INT:
         case SOCK_BOOLEAN: {
-          const float eul[3] = {from[0], from[0], from[0]};
+          const float eul[3] = {scalar, scalar, scalar};
           eul_to_quat(in, eul);
           break;
         }
@@ -443,11 +446,11 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
   else {
     gs->link = static_cast<GPUNodeLink *>(ns->data);
 
-    /* The value is retrieved as float4, then stored using the type of the socket. */
+    /* Keep same-type integer values separate from the floating-point conversions. */
     float4 vec(0.0f);
-    const int dimensions = socket->type == SOCK_VECTOR ?
-        socket->default_value_typed<bNodeSocketValueVector>()->dimensions : 0;
-    nodestack_get_vec(vec, socket->type, ns, dimensions);
+    if (gs->link == nullptr && !(socket->type == SOCK_INT && ns->sockettype == SOCK_INT)) {
+      nodestack_get_vec(vec, socket->type, ns);
+    }
 
     switch (socket->type) {
       case SOCK_FLOAT:
@@ -456,7 +459,7 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
         break;
       case SOCK_INT:
         gs->type = GPU_INT;
-        gs->value = int(vec.x);
+        gs->value = ns->sockettype == SOCK_INT ? ns->integer : int(vec.x);
         break;
       case SOCK_BOOLEAN:
         gs->type = GPU_BOOL;
@@ -518,7 +521,7 @@ void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs)
       vec.x = std::get<float>(gs->value);
       break;
     case GPU_INT:
-      vec.x = float(std::get<int>(gs->value));
+      ns->integer = std::get<int>(gs->value);
       break;
     case GPU_BOOL:
       vec.x = float(std::get<bool>(gs->value));
@@ -536,6 +539,9 @@ void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs)
       break;
   }
   copy_v4_v4(ns->vec, vec);
+  if (gs->type != GPU_INT) {
+    ns->integer = 0;
+  }
   ns->data = gs->link;
   ns->sockettype = gs->sockettype;
 }
@@ -591,19 +597,9 @@ static void data_from_gpu_stack_list(ListBaseT<bNodeSocket> *sockets,
                                      bNodeStack **ns,
                                      GPUNodeStack *gs)
 {
-  int i = 0;
-  for (bNodeSocket &socket : *sockets) {
-    if (ELEM(socket.type,
-             SOCK_FLOAT,
-             SOCK_INT,
-             SOCK_BOOLEAN,
-             SOCK_VECTOR,
-             SOCK_RGBA,
-             SOCK_SHADER,
-             SOCK_IMAGE))
-    {
+  for (const int i : IndexRange(BLI_listbase_count(sockets))) {
+    if (ns[i] != nullptr) {
       node_data_from_gpu_stack(ns[i], &gs[i]);
-      i++;
     }
   }
 }

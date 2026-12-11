@@ -2064,6 +2064,63 @@ class ShaderNodesInliner {
       return;
     }
 
+    const SocketInContext false_input = node.input_socket(1);
+    const SocketInContext true_input = node.input_socket(2);
+    const SocketValue &false_value = value_by_socket_.lookup(false_input);
+    const SocketValue &true_value = value_by_socket_.lookup(true_input);
+    if (storage.input_type == SOCK_INT) {
+      /* Mix-node lowering converts integer inputs to float, which loses precision for large
+       * values. Select with integer math instead. Weighting each input by a 0/1 condition avoids
+       * overflowing the difference between values such as INT_MIN and INT_MAX. */
+      bNode &false_condition = *this->add_node("FunctionNodeIntegerMath"_ustr);
+      false_condition.custom1 = NODE_INTEGER_MATH_SUBTRACT;
+      bNodeSocket &false_condition_one = *false_condition.inputs.first();
+      bNodeSocket &false_condition_switch = *false_condition_one.next;
+      bNodeSocket &false_condition_output = *false_condition.outputs.first();
+      static_cast<bNodeSocketValueInt *>(false_condition_one.default_value)->value = 1;
+      this->set_input_socket_value(
+          node, false_condition, false_condition_switch, *switch_input_value);
+
+      bNode &false_selection = *this->add_node("FunctionNodeIntegerMath"_ustr);
+      false_selection.custom1 = NODE_INTEGER_MATH_MULTIPLY;
+      bNodeSocket &false_selection_value = *false_selection.inputs.first();
+      bNodeSocket &false_selection_condition = *false_selection_value.next;
+      bNodeSocket &false_selection_output = *false_selection.outputs.first();
+      this->set_input_socket_value(node, false_selection, false_selection_value, false_value);
+      this->set_input_socket_value(
+          node,
+          false_selection,
+          false_selection_condition,
+          {LinkedSocketValue{&false_condition, &false_condition_output}});
+
+      bNode &true_selection = *this->add_node("FunctionNodeIntegerMath"_ustr);
+      true_selection.custom1 = NODE_INTEGER_MATH_MULTIPLY;
+      bNodeSocket &true_selection_value = *true_selection.inputs.first();
+      bNodeSocket &true_selection_condition = *true_selection_value.next;
+      bNodeSocket &true_selection_output = *true_selection.outputs.first();
+      this->set_input_socket_value(node, true_selection, true_selection_value, true_value);
+      this->set_input_socket_value(
+          node, true_selection, true_selection_condition, *switch_input_value);
+
+      bNode &selected_value = *this->add_node("FunctionNodeIntegerMath"_ustr);
+      selected_value.custom1 = NODE_INTEGER_MATH_ADD;
+      bNodeSocket &selected_value_false = *selected_value.inputs.first();
+      bNodeSocket &selected_value_true = *selected_value_false.next;
+      bNodeSocket &selected_value_output = *selected_value.outputs.first();
+      this->set_input_socket_value(
+          node,
+          selected_value,
+          selected_value_false,
+          {LinkedSocketValue{&false_selection, &false_selection_output}});
+      this->set_input_socket_value(
+          node,
+          selected_value,
+          selected_value_true,
+          {LinkedSocketValue{&true_selection, &true_selection_output}});
+      this->store_socket_value(socket, {LinkedSocketValue{&selected_value, &selected_value_output}});
+      return;
+    }
+
     const MixNodeInfo mix = this->create_mix_node(*internal_mix_type);
     this->set_input_socket_value(node,
                                  *mix.node,
@@ -2071,11 +2128,6 @@ class ShaderNodesInliner {
                                  this->handle_implicit_conversion(*switch_input_value,
                                                                   *switch_input->typeinfo,
                                                                   *mix.factor_in->typeinfo));
-
-    const SocketInContext false_input = node.input_socket(1);
-    const SocketInContext true_input = node.input_socket(2);
-    const SocketValue &false_value = value_by_socket_.lookup(false_input);
-    const SocketValue &true_value = value_by_socket_.lookup(true_input);
     this->set_input_socket_value(node,
                                  *mix.node,
                                  *mix.a_in,

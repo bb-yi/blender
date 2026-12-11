@@ -1763,7 +1763,8 @@ struct bNodeStack {
   short is_copy = 0;
   /** Data is used by external nodes (no freeing). */
   short external = 0;
-  char _pad[4] = {};
+  /** Integer sockets use a typed value to preserve all 32 bits. */
+  int integer = 0;
 };
 
 struct bNodeSocket {
