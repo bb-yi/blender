@@ -99,7 +99,7 @@ def render(label):
 results = []
 for samples in (1, 4):
     s.eevee.taa_render_samples = samples
-    values = {'Frag Coord': (0, 0, 0), 'Width': (64,) * 3, 'Height': (48,) * 3,
+    values = {'Frag Coord': (0, 0, 0), 'Buffer UV': (0, 0, 0), 'Width': (64,) * 3, 'Height': (48,) * 3,
               'Resolution': (64, 48, 0), 'Total Samples': (samples,) * 3}
     if samples == 1:
         values['Current Sample'] = (0,) * 3

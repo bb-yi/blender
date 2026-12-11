@@ -131,6 +131,11 @@ bool TextureHandle_is_scene_depth(TextureHandle tex)
   return tex.type == TEX_HANDLE_SCENE && tex.index == 1;
 }
 
+int2 npr_image_extent()
+{
+  return textureSize(radiance_tx, 0);
+}
+
 int2 npr_texture_texel_from_uv(float2 uv, int2 extent)
 {
   uv = clamp(uv, float2(0.0f), float2(1.0f));
@@ -348,7 +353,7 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
 #ifdef MAT_DEPTH_OFFSET
       {
         int2 texel = int2(gl_FragCoord.xy);
-        int2 extent = textureSize(radiance_tx, 0);
+        int2 extent = npr_image_extent();
         float depth = texelFetch(hiz_tx, texel, 0).r;
 #  ifdef MAT_DEPTH_OFFSET_NO_LIGHTING
         const gbuffer::Layers gbuf = npr_gbuffer_read_layers(texel);
@@ -368,7 +373,7 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
   }
 
   int2 texel = int2(gl_FragCoord.xy);
-  int2 extent = textureSize(radiance_tx, 0);
+  int2 extent = npr_image_extent();
   if (texel_offset) {
     texel += int2(offset);
   }
@@ -493,7 +498,7 @@ float4 TextureHandle_eval_uv_impl(KernelGlobals &kg, ShadingData &sd, TextureHan
     return float4(0.0f);
   }
 
-  int2 extent = textureSize(radiance_tx, 0);
+  int2 extent = npr_image_extent();
   int2 texel = npr_texture_texel_from_uv(uv, extent);
   float depth = npr_depth_at_texel(texel);
   float2 screen_uv = (float2(texel) + 0.5f) / float2(extent);

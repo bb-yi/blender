@@ -168169,6 +168169,9 @@ msgstr "在 SDF 值之间混合"
 msgid "Blinn-Phong Factor"
 msgstr "Blinn-Phong 因子"
 
+msgid "Buffer UV"
+msgstr "缓冲区 UV"
+
 msgid "Build non-linear Eevee fullscreen filter material graphs"
 msgstr "构建非线性 Eevee 全屏滤镜材质图"
 
@@ -168510,6 +168513,9 @@ msgstr "法线阈值"
 
 msgid "Normal Threshold Range"
 msgstr "法线阈值范围"
+
+msgid "Normalized XY coordinates across the render buffer, with Z set to zero"
+msgstr "整个渲染缓冲区内的归一化 XY 坐标，Z 为零"
 
 msgid "NPR Input"
 msgstr "NPR 输入"

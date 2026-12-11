@@ -22,8 +22,12 @@ OUT = Path(_output_dir) if _output_dir else Path(tempfile.mkdtemp(prefix="blende
 OUT.mkdir(parents=True, exist_ok=True)
 
 
-def scene():
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+def scene(*, reset=True):
+    if reset:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+    else:
+        for obj in list(bpy.context.scene.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
     scene = bpy.context.scene
     scene.render.engine = 'BLENDER_EEVEE'
     scene.render.resolution_x, scene.render.resolution_y = 64, 48
