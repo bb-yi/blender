@@ -311,14 +311,10 @@ static bool gpu_material_bundle_error_record(GPUMaterial *material, const bNode 
 {
   CLOG_ERROR(&LOG_BUNDLE, "GLSL Bundle '%s': %.*s", material->name.c_str(), int(message.size()), message.data());
   if (!ELEM(node.type_legacy, SH_NODE_GLSL_FUNCTION, NODE_SEPARATE_BUNDLE)) { return false; }
-  const int previous_count = material->expression_origins.size();
-  GPU_material_expression_source_add(material, node,
-      {"glsl_bundle_inline_" + std::to_string(node.identifier), "", ""},
-      nodes::shader_glsl_bundle_error_signature(node));
-  if (material->expression_origins.size() != previous_count) {
-    const auto &origin = material->expression_origins.last();
-    material->inline_diagnostics.append({origin.tree_uid, origin.node_id, origin.signature, std::string(message)});
-  }
+  GPU_material_node_error_record(material,
+                                 node,
+                                 nodes::shader_glsl_bundle_error_signature(node),
+                                 std::string(message));
   /* An expired revision must not fall back to the unversioned warning map. */
   return true;
 }
@@ -1491,6 +1487,24 @@ void GPU_material_expression_source_add(GPUMaterial *material,
   material->expression_sources.push_back(std::move(source));
   material->expression_origins.append(
       {tree.id.session_uid, original.identifier, std::move(signature)});
+}
+
+void GPU_material_node_error_record(GPUMaterial *material,
+                                    const bNode &node,
+                                    std::string signature,
+                                    std::string message)
+{
+  const int64_t previous_count = material->expression_origins.size();
+  GPU_material_expression_source_add(
+      material,
+      node,
+      {"node_inline_error_" + std::to_string(node.identifier), "", ""},
+      std::move(signature));
+  if (material->expression_origins.size() != previous_count) {
+    const auto &origin = material->expression_origins.last();
+    material->inline_diagnostics.append(
+        {origin.tree_uid, origin.node_id, origin.signature, std::move(message)});
+  }
 }
 
 const std::vector<gpu::ShaderDiagnosticSource> &GPU_material_expression_diagnostic_sources(

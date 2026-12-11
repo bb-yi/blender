@@ -219,6 +219,15 @@ float wrapped(float x) { return scale(x); }
 vec3 entry(float x) { return vec3(wrapped(x)); }''', 0.25),
         ('helper_vector', '''vec3 expand(float x) { return vec3(x); }
 vec3 entry(float x) { return expand(x); }''', 0.5),
+        ('helper_inout', '''void adjust(inout float value) { value *= 0.5; }
+void adjust_twice(inout float value) { adjust(value); adjust(value); }
+vec3 entry(float x) { adjust_twice(x); return vec3(x); }''', 0.125),
+        ('helper_array', '''void adjust(inout float values[2 * 1]) { values[1] *= 0.5; }
+vec3 entry(float x) {
+  float values[2] = float[2](x, x);
+  adjust(values);
+  return vec3(values[1]);
+}''', 0.25),
         ('typed_callback', '''/* @glsl_closure v1
 value: label="Value"
 Result: label="Result"
@@ -238,6 +247,27 @@ vec3 entry(float x) { return vec3(remap(x)); }''', 0.125),
         RESULTS.append({'case': label + '_gpu', 'max_error': error})
 
 
+def test_helper_specialization_diagnostic():
+    _, material, emission = scene()
+    tree = material.node_tree
+    node = auto_node(tree, '''void adjust(out inout float value) { value *= 0.5; }
+vec3 entry(float x) { adjust(x); return vec3(x); }''')
+    assert node.parse_status == 'READY', node.error_message
+    node.inputs['x'].default_value = 0.5
+    tree.links.new(node.outputs[0], emission.inputs['Color'])
+    render('auto_helper_specialization_error')
+    diagnostic = node.error_message
+    assert 'specialization failed' in diagnostic and "'adjust'" in diagnostic, diagnostic
+    assert 'both' in diagnostic and 'inout' in diagnostic, diagnostic
+
+    node.source_code = node.source_code.replace('out inout', 'inout')
+    update(tree)
+    actual = center(render('auto_helper_specialization_repaired'))
+    assert np.max(np.abs(actual - 0.25)) <= 1e-5, actual
+    assert not node.error_message, node.error_message
+    RESULTS.append({'case': 'helper_specialization_diagnostic', 'diagnostic': diagnostic})
+
+
 if '--reopen' in sys.argv:
     bpy.ops.wm.open_mainfile(filepath=sys.argv[sys.argv.index('--reopen') + 1], use_scripts=False)
     node = bpy.data.materials['AutoEntryRoundtrip'].node_tree.nodes['AutomaticEntry']
@@ -249,6 +279,7 @@ else:
     test_interfaces()
     if '--interfaces-only' not in sys.argv:
         test_helper_execution()
+        test_helper_specialization_diagnostic()
         test_direct_bundle_color()
     (OUT / 'glsl_auto_entry_results.json').write_text(json.dumps(RESULTS, indent=2), encoding='utf-8')
     print('GLSL_AUTO_ENTRY_OK', flush=True)

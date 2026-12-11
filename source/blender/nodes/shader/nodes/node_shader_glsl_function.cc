@@ -1343,6 +1343,7 @@ namespace blender
         GLSLFunctionDefinition function;
         if (!find_glsl_function_definition(tokens, function_name, function, r_error))
         {
+          r_error = "In GLSL function '" + function_name + "': " + r_error;
           return false;
         }
         r_functions.append(function);
@@ -5415,6 +5416,12 @@ namespace blender
             "' uses an unsupported array type";
           return false;
         }
+        if (param.qualifier == GLSLFunctionParam::Qualifier::InOut)
+        {
+          r_error = "GLSL closure helper '" + r_function.name + "' parameter '" + param.name +
+            "' uses the unsupported 'inout' qualifier";
+          return false;
+        }
         if (!glsl_closure_boundary_type_supported(param.type))
         {
           r_error = "GLSL closure helper '" + r_function.name + "' parameter '" + param.name +
@@ -5878,7 +5885,6 @@ namespace blender
       bool has_out_qualifier = false;
       bool has_inout_qualifier = false;
       bool has_array_declarator = false;
-      bool has_unsupported_punctuation = false;
       int array_bracket_depth = 0;
 
       for (const GLSLToken& token : tokens)
@@ -5890,32 +5896,36 @@ namespace blender
         }
         else if (token.kind == GLSLToken::Kind::Punctuation && token.punctuation == ']')
         {
-          has_array_declarator = true;
-          array_bracket_depth = std::max(array_bracket_depth - 1, 0);
+          if (--array_bracket_depth < 0)
+          {
+            r_error = "Unmatched bracket in GLSL parameter declaration";
+            return false;
+          }
         }
-        else if (token.kind == GLSLToken::Kind::Identifier && array_bracket_depth == 0)
+        else if (array_bracket_depth == 0)
         {
+          if (token.kind != GLSLToken::Kind::Identifier)
+          {
+            r_error = "Unsupported GLSL parameter syntax";
+            return false;
+          }
           identifiers.append(&token);
           has_out_qualifier |= token.text == "out";
           has_inout_qualifier |= token.text == "inout";
         }
-        else if (token.kind == GLSLToken::Kind::Punctuation)
-        {
-          has_unsupported_punctuation = true;
-        }
       }
 
+      if (array_bracket_depth != 0)
+      {
+        r_error = "Unmatched bracket in GLSL parameter declaration";
+        return false;
+      }
       if (has_out_qualifier && has_inout_qualifier)
       {
         r_error = "A parameter cannot be both 'out' and 'inout'";
         return false;
       }
-      if (has_unsupported_punctuation)
-      {
-        r_error = "Unsupported GLSL parameter syntax";
-        return false;
-      }
-      if (identifiers.size() == 1 && identifiers[0]->text == "void")
+      if (identifiers.size() == 1 && identifiers[0]->text == "void" && !has_array_declarator)
       {
         r_param = {};
         return true;
@@ -5933,43 +5943,18 @@ namespace blender
       if (boundary_type == GLSLBoundaryType::Unsupported) {
         boundary_type = GLSLBoundaryType::Struct;
       }
-      if (!ELEM(boundary_type,
-                GLSLBoundaryType::Float,
-                GLSLBoundaryType::Int,
-                GLSLBoundaryType::Bool,
-                GLSLBoundaryType::Vec2,
-                GLSLBoundaryType::Vec3,
-                GLSLBoundaryType::Vec4,
-                GLSLBoundaryType::Mat2,
-                GLSLBoundaryType::Mat3,
-                GLSLBoundaryType::Mat4,
-                GLSLBoundaryType::Sample2D,
-                GLSLBoundaryType::Sample3D,
-                GLSLBoundaryType::SampleCube,
-                GLSLBoundaryType::Struct))
-      {
-        r_error =
-            "Supported parameter types are float, int, bool, vec2, vec3, vec4, mat2, mat3, mat4, "
-            "sampler2D, sampler3D, and samplerCube";
-        return false;
-      }
 
       r_param.type = boundary_type;
       if (has_inout_qualifier)
       {
-        r_error = "The 'inout' qualifier is not supported yet";
-        return false;
+        r_param.qualifier = GLSLFunctionParam::Qualifier::InOut;
       }
-      if (has_out_qualifier && glsl_boundary_type_is_sampler(boundary_type))
+      else if (has_out_qualifier)
       {
-        r_error = "sampler parameters only support input qualifiers";
-        return false;
+        r_param.qualifier = GLSLFunctionParam::Qualifier::Out;
       }
-      r_param.qualifier = has_out_qualifier ? GLSLFunctionParam::Qualifier::Out :
-        GLSLFunctionParam::Qualifier::In;
       r_param.type_name = type_name;
       r_param.name = std::string(param_name);
-      r_param.identifier = make_socket_identifier(has_out_qualifier ? "Out" : "In", param_name);
       r_param.dimensions = glsl_boundary_dimensions(boundary_type);
       r_param.is_array = has_array_declarator;
       r_param.type_source_start = type_token.source_start;
@@ -6005,25 +5990,6 @@ namespace blender
       if (r_function.return_type == GLSLBoundaryType::Unsupported) {
         r_function.return_type = GLSLBoundaryType::Struct;
       }
-      if (!ELEM(r_function.return_type,
-                GLSLBoundaryType::Void,
-                GLSLBoundaryType::Float,
-                GLSLBoundaryType::Int,
-                GLSLBoundaryType::Bool,
-                GLSLBoundaryType::Vec2,
-                GLSLBoundaryType::Vec3,
-                GLSLBoundaryType::Vec4,
-                GLSLBoundaryType::Mat2,
-                GLSLBoundaryType::Mat3,
-                GLSLBoundaryType::Mat4,
-                GLSLBoundaryType::Struct))
-      {
-        r_error =
-          "Supported return types are void, float, int, bool, vec2, vec3, vec4, mat2, mat3, and "
-          "mat4";
-        return false;
-      }
-
       Vector<GLSLToken> parameter_tokens;
       int parameter_depth = 0;
       for (int i = paren_index + 1; i < closing_paren_index; i++)
@@ -6046,11 +6012,11 @@ namespace blender
         }
         if (token.kind == GLSLToken::Kind::Punctuation)
         {
-          if (token.punctuation == '(')
+          if (ELEM(token.punctuation, '(', '['))
           {
             parameter_depth++;
           }
-          else if (token.punctuation == ')')
+          else if (ELEM(token.punctuation, ')', ']'))
           {
             parameter_depth--;
           }
@@ -6069,12 +6035,6 @@ namespace blender
         {
           r_function.params.append(parameter);
         }
-      }
-
-      if (r_function.return_type == GLSLBoundaryType::Void && glsl_function_output_count(r_function) == 0)
-      {
-        r_error = "The selected function does not expose any node outputs";
-        return false;
       }
 
       const int opening_brace_index = closing_paren_index + 1;
@@ -6118,6 +6078,40 @@ namespace blender
       r_function.body_source_start = tokens[opening_brace_index].source_end;
       r_function.body_source_end = tokens[closing_brace_index].source_start;
 
+      return true;
+    }
+
+    static bool prepare_glsl_entry_interface(GLSLFunctionDefinition &function, std::string &r_error)
+    {
+      if (glsl_boundary_type_is_sampler(function.return_type)) {
+        r_error = "The selected function cannot return a sampler";
+        return false;
+      }
+      for (GLSLFunctionParam &param : function.params) {
+        if (param.is_array) {
+          r_error = "Array parameter '" + param.name + "' is not supported on the node interface";
+          return false;
+        }
+        if (param.qualifier == GLSLFunctionParam::Qualifier::InOut) {
+          r_error = "The 'inout' qualifier is not supported on the node interface for '" +
+                    param.name + "'";
+          return false;
+        }
+        if (param.type == GLSLBoundaryType::Void) {
+          r_error = "Parameter '" + param.name + "' cannot have type void";
+          return false;
+        }
+        const bool is_output = glsl_param_has_output_socket(param);
+        if (is_output && glsl_boundary_type_is_sampler(param.type)) {
+          r_error = "sampler parameters only support input qualifiers";
+          return false;
+        }
+        param.identifier = make_socket_identifier(is_output ? "Out" : "In", param.name);
+      }
+      if (glsl_function_output_count(function) == 0) {
+        r_error = "The selected function does not expose any node outputs";
+        return false;
+      }
       return true;
     }
 
@@ -7043,10 +7037,6 @@ namespace blender
       for (GLSLFunctionParam &param : function.params) {
         if (param.type != GLSLBoundaryType::Struct) {
           continue;
-        }
-        if (param.is_array) {
-          error = "Struct array parameter '" + param.name + "' is not supported";
-          return false;
         }
         param.bundle = std::make_shared<GLSLBundleField>();
         param.bundle->name = param.name;
@@ -10208,7 +10198,8 @@ vec3 glsl_ambient_lighting()
       {
         return analysis;
       }
-      if (!resolve_glsl_bundle_types(tokens, result.function, result.error)) {
+      if (!prepare_glsl_entry_interface(result.function, result.error) ||
+          !resolve_glsl_bundle_types(tokens, result.function, result.error)) {
         return analysis;
       }
       if (!apply_glsl_meta_to_function(
@@ -12283,6 +12274,10 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       if (!build_specialized_glsl_sources(
         mat, *node, parse_result, library_source, wrapper_source, specialized_error))
       {
+        GPU_material_node_error_record(mat,
+                                       *node,
+                                       shader_glsl_bundle_error_signature(*node),
+                                       "GLSL Function specialization failed: " + specialized_error);
         if (const std::optional<std::string> helper_name =
               find_connected_glsl_closure_callback_name(*node, specialized_error))
         {

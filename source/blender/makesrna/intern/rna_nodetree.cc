@@ -6876,6 +6876,20 @@ static const EnumPropertyItem node_glsl_function_display_mode_items[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+static const EnumPropertyItem node_glsl_function_interface_mode_items[] = {
+    {SHD_GLSL_FUNCTION_INTERFACE_LEGACY,
+     "LEGACY",
+     0,
+     "Legacy",
+     "Use the split socket interface for existing node connections"},
+    {SHD_GLSL_FUNCTION_INTERFACE_NATIVE,
+     "NATIVE",
+     0,
+     "Native",
+     "Use native sockets for supported GLSL types"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 static const EnumPropertyItem node_glsl_function_parse_status_items[] = {
     {SHD_GLSL_FUNCTION_PARSE_DIRTY,
      "DIRTY",
@@ -10232,6 +10246,12 @@ static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(
       prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_display_mode_update");
 
+  prop = RNA_def_property(srna, "interface_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "interface_mode");
+  RNA_def_property_enum_items(prop, node_glsl_function_interface_mode_items);
+  RNA_def_property_ui_text(prop, "Interface Mode", "Socket interface used for the selected function");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
   prop = RNA_def_property(srna, "source_code", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop,
                                 "rna_ShaderNodeGLSLFunction_source_code_get",
@@ -10264,8 +10284,7 @@ static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
                                 "rna_ShaderNodeGLSLFunction_error_message_length",
                                 nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
-  RNA_def_property_ui_text(
-      prop, "Error", "Current source or revision-owned bundle interface diagnostic");
+  RNA_def_property_ui_text(prop, "Error", "Current GLSL source or material compilation diagnostic");
 
   prop = RNA_def_property(srna, "signature_hash", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_sdna(prop, nullptr, "signature_hash");

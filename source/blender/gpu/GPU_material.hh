@@ -233,6 +233,11 @@ void GPU_material_expression_source_add(GPUMaterial *material,
                                         const bNode &node,
                                         gpu::ShaderDiagnosticSource source,
                                         std::string signature);
+/** Record a graph compilation error under the authored node's current material revision. */
+void GPU_material_node_error_record(GPUMaterial *material,
+                                    const bNode &node,
+                                    std::string signature,
+                                    std::string message);
 const std::vector<gpu::ShaderDiagnosticSource> &GPU_material_expression_diagnostic_sources(
     const GPUMaterial *material);
 void GPU_material_expression_diagnostics_publish(GPUMaterial *material,

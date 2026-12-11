@@ -1465,6 +1465,11 @@ enum NodeGLSLFunctionSourceMode {
   SHD_GLSL_FUNCTION_SOURCE_EXTERNAL = 1,
 };
 
+enum NodeGLSLFunctionInterfaceMode {
+  SHD_GLSL_FUNCTION_INTERFACE_LEGACY = 0,
+  SHD_GLSL_FUNCTION_INTERFACE_NATIVE = 1,
+};
+
 enum NodeGLSLFunctionParseStatus {
   SHD_GLSL_FUNCTION_PARSE_DIRTY = 0,
   SHD_GLSL_FUNCTION_PARSE_READY = 1,
@@ -3432,7 +3437,8 @@ struct NodeShaderGLSLFunction {
   char filepath[/*FILE_MAX*/ 1024] = "";
   int define_values_num = 0;
   unsigned int edit_source_session_uid = 0;
-  int _pad = 0;
+  /** Zero preserves the split socket layout when reading files without this field. */
+  int interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
   uint64_t edit_source_hash = 0;
   char *packed_source = nullptr;
   char *edit_source = nullptr;
