@@ -190,7 +190,7 @@ void World::sync_surface()
     const bNodeSocket *socket = output->input_by_identifier(identifier);
     return socket != nullptr && socket->is_available() && socket->is_logically_linked();
   };
-  const bool has_color = linked("Color"_ustr);
+  const bool has_color = !(output->custom1 & SHD_GBUFFER_OUTPUT_PBR) && linked("Color"_ustr);
   const bool has_depth = linked("Depth"_ustr);
   if (!has_color && !has_depth) {
     return;
@@ -232,8 +232,7 @@ void World::sync_surface()
   if (!GPU_material_has_gbuffer_output(prepass, GPU_GBUFFER_DEPTH)) {
     return;
   }
-  const bool shade_surface = material != nullptr ||
-                             GPU_material_has_gbuffer_output(prepass, GPU_GBUFFER_COLOR);
+  const bool shade_surface = material != nullptr || GPU_material_has_surface_output(prepass);
   GPUMaterial *surface = shade_surface ? get_material(MAT_PIPE_DEFERRED, material) : nullptr;
   if (shade_surface && !GPU_material_has_gbuffer_output(surface, GPU_GBUFFER_DEPTH)) {
     return;

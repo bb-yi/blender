@@ -82,6 +82,10 @@ def make_world(scene, color):
     return world.node_tree
 
 
+def gbuffer_camera_color(output):
+    return next(socket for socket in output.inputs if socket.identifier == 'Color')
+
+
 def link_value(tree, target, value):
     node = tree.nodes.new('ShaderNodeValue')
     node.outputs[0].default_value = value
@@ -143,11 +147,10 @@ def test_object(directory):
     plate = emission_material('Plate material', SKY_COLOR)
     tree = plate.node_tree
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    assert tuple(socket.identifier for socket in output.inputs) == (
-        'Color', 'Depth', 'Normal', 'Coverage'
-    )
+    color = gbuffer_camera_color(output)
+    assert {'Depth', 'Normal', 'Coverage'} <= {socket.identifier for socket in output.inputs}
     assert output.inputs['Coverage'].default_value == 1.0
-    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    link_color(tree, color, PLATE_COLOR)
     depth = link_value(tree, output.inputs['Depth'], 4.0)
     link_vector(tree, output.inputs['Normal'], PLATE_NORMAL)
     make_plane('Plate carrier', plate, 0.0)
@@ -205,7 +208,7 @@ def test_object(directory):
     assert_close('Color-only geometry', pixel(native_depth), PLATE_COLOR)
     assert_close('No depth override without a link', pixel(native_depth, 'Depth', 'Z'), (6.0,))
 
-    tree.links.remove(output.inputs['Color'].links[0])
+    tree.links.remove(color.links[0])
     regular = render(scene, directory, 'object-empty-output')
     assert_close('No Color link selects ordinary NPR material', pixel(regular), (0.9, 0.2, 0.75, 1.0))
 
@@ -214,7 +217,7 @@ def test_object(directory):
     group_output = group.nodes.new('NodeGroupOutput')
     group_node = tree.nodes.new('ShaderNodeGroup')
     group_node.node_tree = group
-    tree.links.new(group_node.outputs['Color'], output.inputs['Color'])
+    tree.links.new(group_node.outputs['Color'], color)
     empty_group = render(scene, directory, 'object-group-color-empty')
     assert_close('Empty group color retains NPR', pixel(empty_group), pixel(regular))
 
@@ -262,7 +265,7 @@ def test_world(directory):
     scene = setup_scene()
     tree = make_world(scene, SKY_COLOR)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    link_color(tree, gbuffer_camera_color(output), PLATE_COLOR)
     split_world_depth(tree, output)
     link_vector(tree, output.inputs['Normal'], PLATE_NORMAL)
 
@@ -322,7 +325,7 @@ def test_world_perspective_depth(directory):
 
     tree = make_world(scene, SKY_COLOR)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(tree, output.inputs['Color'], PLATE_COLOR)
+    link_color(tree, gbuffer_camera_color(output), PLATE_COLOR)
     depth = link_value(tree, output.inputs['Depth'], mesh_depth)
 
     # Near the far clip plane, both fragments need to agree in projected depth at a tie.
@@ -369,7 +372,7 @@ def test_world_preserves_screen_raycast(directory):
 
     world = make_world(scene, SKY_COLOR)
     output = world.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(world, output.inputs['Color'], PLATE_COLOR)
+    link_color(world, gbuffer_camera_color(output), PLATE_COLOR)
     link_value(world, output.inputs['Depth'], 3.0)
     link_vector(world, output.inputs['Normal'], (1.0, 0.0, 0.0))
     plate = render(scene, directory, 'raycast-world-surface')
@@ -543,6 +546,142 @@ def make_light(scene, position, energy):
     light = bpy.data.objects.new('Point', data)
     scene.collection.objects.link(light)
     light.location = position
+    return data
+
+
+def test_pbr(directory):
+    scene = setup_scene()
+    scene.eevee.use_raytracing = False
+    scene.eevee.taa_render_samples = 16
+    world_tree = make_world(scene, (0.0, 0.0, 0.0, 1.0))
+    view_layer = bpy.context.view_layer
+    view_layer.use_pass_diffuse_color = True
+    view_layer.use_pass_diffuse_direct = True
+    view_layer.use_pass_glossy_color = True
+    view_layer.use_pass_glossy_direct = True
+    view_layer.use_pass_emit = True
+    make_light(scene, (3.0, 0.0, 3.25), 115.0).use_shadow = False
+    parameters = {
+        'Base Color': (0.1, 0.43, 0.29, 1.0),
+        'Roughness': 0.36,
+        'Metallic': 0.22,
+        'Specular IOR Level': 0.4,
+        'IOR': 1.62,
+        'Transmission Weight': 0.27,
+        'Emission Color': (0.11, 0.05, 0.25, 1.0),
+        'Emission Strength': 0.24,
+    }
+
+    material, tree, surface = material_tree('Principled reference')
+    shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    for name, value in parameters.items():
+        shader.inputs[name].default_value = value
+    link_vector(tree, shader.inputs['Normal'], PLATE_NORMAL)
+    tree.links.new(shader.outputs[0], surface.inputs['Surface'])
+    plane = make_plane('Principled reference', material, 2.0)
+    reference = render(scene, directory, 'pbr-principled-reference')
+    emission = tuple(c * parameters['Emission Strength'] for c in parameters['Emission Color'][:3])
+    assert_close('Principled emission', pixel(reference, 'Emission', 'RGB'), emission)
+    assert max(pixel(reference, 'Diffuse Direct', 'RGB')) > 0.05, 'Reference must receive light'
+    assert max(pixel(reference, 'Glossy Direct', 'RGB')) > 0.05, 'Reference must reflect light'
+
+    # An RGB normal image encodes the signed direction in [0, 1]. Decode it in the shader graph.
+    image = bpy.data.images.new('Encoded world normal', width=1, height=1, alpha=True,
+                                float_buffer=True, is_data=True)
+    image.pixels[:] = tuple(component * 0.5 + 0.5 for component in PLATE_NORMAL) + (1.0,)
+    image.update()
+    albedo = bpy.data.images.new('Linear albedo', width=1, height=1, alpha=True, float_buffer=True)
+    albedo.colorspace_settings.name = 'Linear Rec.709'
+    albedo.pixels[:] = parameters['Base Color']
+    albedo.update()
+    fallback = emission_material('PBR fallback', SKY_COLOR)
+    plane.location.z = 0.0
+    plane.data.materials[0] = fallback
+    for owner, tree in (('object', fallback.node_tree), ('world', world_tree)):
+        plane.hide_render = owner == 'world'
+        output = tree.nodes.new('ShaderNodeOutputGBuffer')
+        if owner == 'world':
+            output.surface_material = fallback
+        assert output.use_pbr is False
+        color = gbuffer_camera_color(output)
+        assert color.name == 'Camera Color'
+        link_color(tree, color, PLATE_COLOR)
+        link_value(tree, output.inputs['Depth'], 4.0)
+        texture = tree.nodes.new('ShaderNodeTexImage')
+        texture.image = image
+        texture.interpolation = 'Closest'
+        uv = tree.nodes.new('ShaderNodeTexCoord')
+        tree.links.new(uv.outputs['Window'], texture.inputs['Vector'])
+        decode = tree.nodes.new('ShaderNodeVectorMath')
+        decode.operation = 'MULTIPLY_ADD'
+        decode.inputs[1].default_value = (2.0,) * 3
+        decode.inputs[2].default_value = (-1.0,) * 3
+        tree.links.new(texture.outputs['Color'], decode.inputs[0])
+        tree.links.new(decode.outputs['Vector'], output.inputs['Normal'])
+
+        output.use_pbr = True
+        assert_close('Default PBR emission color', output.inputs['Emission Color'].default_value[:3],
+                     (0.0,) * 3)
+        assert output.inputs['Emission Strength'].default_value == 1.0
+        for name, value in parameters.items():
+            if name == 'Base Color':
+                albedo_texture = tree.nodes.new('ShaderNodeTexImage')
+                albedo_texture.image = albedo
+                albedo_texture.interpolation = 'Closest'
+                tree.links.new(uv.outputs['Window'], albedo_texture.inputs['Vector'])
+                tree.links.new(albedo_texture.outputs['Color'], output.inputs[name])
+            elif name == 'Metallic':
+                link_value(tree, output.inputs[name], value)
+            else:
+                output.inputs[name].default_value = value
+        passes = render(scene, directory, f'{owner}-pbr')
+        assert_close(f'{owner} Principled lighting', pixel(passes), pixel(reference), tolerance=0.02)
+        assert_close(f'{owner} Principled depth', pixel(passes, 'Depth', 'Z'),
+                     pixel(reference, 'Depth', 'Z'))
+        assert_close(f'{owner} imported PBR normal', pixel(passes, 'Normal', 'XYZ'), PLATE_NORMAL)
+        for name in ('Diffuse Color', 'Glossy Color', 'Emission'):
+            assert_close(f'{owner} Principled {name}', pixel(passes, name, 'RGB'), pixel(reference, name, 'RGB'))
+        for name in ('Diffuse Direct', 'Glossy Direct'):
+            assert_close(f'{owner} Principled {name}', pixel(passes, name, 'RGB'),
+                         pixel(reference, name, 'RGB'), tolerance=0.03)
+
+        if owner == 'world':
+            output.surface_material = None
+            unassigned = render(scene, directory, 'world-pbr-without-surface-material')
+            assert_close('World PBR without Surface Material', pixel(unassigned), pixel(passes))
+            output.surface_material = fallback
+
+        output.use_pbr = False
+        camera_color = render(scene, directory, f'{owner}-pbr-disabled')
+        assert_close(f'{owner} Camera Color restored', pixel(camera_color), PLATE_COLOR)
+        tree.links.remove(gbuffer_camera_color(output).links[0])
+        surface_color = render(scene, directory, f'{owner}-bsdf-restored')
+        assert_close(f'{owner} surface restored', pixel(surface_color), SKY_COLOR)
+
+
+def test_pbr_standalone_mesh(directory):
+    scene = setup_scene()
+    scene.eevee.use_raytracing = False
+    material, tree, surface = material_tree('Standalone PBR')
+    tree.nodes.remove(surface)
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    output.use_pbr = True
+    output.inputs['Base Color'].default_value = (0.0, 0.0, 0.0, 1.0)
+    output.inputs['Emission Color'].default_value = PLATE_COLOR
+    strength = output.inputs['Emission Strength']
+    strength.default_value = 0.2
+    strength.keyframe_insert(data_path='default_value', frame=1)
+    strength.default_value = 0.8
+    strength.keyframe_insert(data_path='default_value', frame=2)
+    make_plane('Standalone PBR', material, 1.0)
+
+    for frame, expected_strength in ((1, 0.2), (2, 0.8)):
+        scene.frame_set(frame)
+        passes = render(scene, directory, f'object-pbr-standalone-{frame}')
+        expected = tuple(component * expected_strength for component in PLATE_COLOR[:3]) + (1.0,)
+        assert_close('Standalone PBR uses animated emission', pixel(passes), expected)
+        assert_close('Standalone PBR keeps mesh depth', pixel(passes, 'Depth', 'Z'), (5.0,))
+        assert_close('Standalone PBR keeps mesh normal', pixel(passes, 'Normal', 'XYZ'), (0.0, 0.0, 1.0))
 
 
 def test_mixed_lighting(directory, world):
@@ -618,7 +757,7 @@ def test_custom_shadow(directory, world):
     else:
         data_tree = tree
         output = tree.nodes.new('ShaderNodeOutputGBuffer')
-        tree.links.new(info.outputs['Cast Shadow'], output.inputs['Color'])
+        tree.links.new(info.outputs['Cast Shadow'], gbuffer_camera_color(output))
         make_plane('Physical carrier behind receiver', receiver, -2.0)
     link_value(data_tree, output.inputs['Depth'], 6.0)
     link_vector(data_tree, output.inputs['Normal'], (0.0, 0.0, 1.0))
@@ -646,10 +785,14 @@ def test_roundtrip(directory):
     primary.name = 'Finite Surface'
     primary.surface_material = material
     link_value(world_nodes, primary.inputs['Depth'], 3.0)
+    link_color(world_nodes, gbuffer_camera_color(primary), SKY_COLOR)
     primary.inputs['Coverage'].default_value = 0.7
     alternative = world_nodes.nodes.new('ShaderNodeOutputGBuffer')
     alternative.name = 'Alternative G-buffer'
-    link_color(world_nodes, alternative.inputs['Color'], PLATE_COLOR)
+    link_color(world_nodes, gbuffer_camera_color(alternative), PLATE_COLOR)
+    primary.use_pbr = True
+    primary.inputs['Roughness'].default_value = 0.31
+    link_color(world_nodes, primary.inputs['Base Color'], MESH_COLOR)
     mesh_output = material_nodes.nodes.new('ShaderNodeOutputGBuffer')
     mesh_output.is_active_output = True
     alternative.is_active_output = True
@@ -669,6 +812,17 @@ def test_roundtrip(directory):
     assert active.surface_material == bpy.data.materials['World surface material']
     assert active.inputs['Depth'].links[0].from_socket.default_value == 3.0
     assert_close('Saved Coverage', active.inputs['Coverage'].default_value, 0.7)
+    assert active.use_pbr is True
+    assert_close('Saved PBR roughness', active.inputs['Roughness'].default_value, 0.31)
+    assert_close('Saved PBR Base Color link', active.inputs['Base Color'].links[0].from_socket.default_value,
+                 MESH_COLOR)
+    active.use_pbr = False
+    assert_close('Saved inactive Camera Color link', gbuffer_camera_color(active).links[0].from_socket.default_value,
+                 SKY_COLOR)
+    alternative = world_nodes['Alternative G-buffer']
+    assert alternative.use_pbr is False
+    assert_close('Saved Camera Color link', gbuffer_camera_color(alternative).links[0].from_socket.default_value,
+                 PLATE_COLOR)
 
 
 def main():
@@ -681,6 +835,8 @@ def main():
         test_world_preserves_screen_raycast(path)
         test_world_hardware_raycast(path)
         test_world_stencil_feedback(path)
+        test_pbr(path)
+        test_pbr_standalone_mesh(path)
         test_mixed_lighting(path, world=False)
         test_mixed_lighting(path, world=True)
         test_custom_shadow(path, world=False)

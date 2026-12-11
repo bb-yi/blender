@@ -651,7 +651,9 @@ static void gpu_material_gbuffer_validate_inputs(bNodeTree &tree,
   }
   bool disconnected = false;
   for (bNodeSocket &input : output->inputs) {
-    if (input.link == nullptr || input.identifier_ustr() == "Color"_ustr) {
+    if (input.link == nullptr ||
+        !ELEM(input.identifier_ustr(), "Depth"_ustr, "Normal"_ustr, "Coverage"_ustr))
+    {
       continue;
     }
 
@@ -733,6 +735,53 @@ static void gpu_material_gbuffer_validate_inputs(bNodeTree &tree,
   if (disconnected) {
     BKE_ntree_update_without_main(tree);
   }
+}
+
+/* Compile the surface through the same closure and G-buffer packing as Principled BSDF. The
+ * geometric inputs still use the G-buffer prepass, including the reconstructed shading normal. */
+static bool gpu_material_gbuffer_build_pbr_surface(bNodeTree &tree)
+{
+  const bNode *output = ntreeShaderGBufferOutputNode(&tree);
+  if (output == nullptr || !(output->custom1 & SHD_GBUFFER_OUTPUT_PBR)) {
+    return false;
+  }
+
+  bNode *material_output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_EEVEE);
+  if (material_output == nullptr || material_output->type_legacy != SH_NODE_OUTPUT_MATERIAL) {
+    material_output = bke::node_add_node(nullptr, tree, "ShaderNodeOutputMaterial"_ustr);
+    material_output->custom1 = SHD_OUTPUT_EEVEE;
+    material_output->flag |= NODE_DO_OUTPUT;
+  }
+  bNode *principled = bke::node_add_node(nullptr, tree, "ShaderNodeBsdfPrincipled"_ustr);
+
+  for (const UString identifier : {"Base Color"_ustr,
+                                   "Roughness"_ustr,
+                                   "Metallic"_ustr,
+                                   "Specular IOR Level"_ustr,
+                                   "IOR"_ustr,
+                                   "Transmission Weight"_ustr,
+                                   "Emission Color"_ustr,
+                                   "Emission Strength"_ustr})
+  {
+    const bNodeSocket &src = *bke::node_find_socket(*output, SOCK_IN, identifier);
+    bNodeSocket &dst = *bke::node_find_socket(*principled, SOCK_IN, identifier);
+    BLI_assert(src.type == dst.type);
+    bke::socket_value_copy_content(dst.type, dst.default_value, src.default_value, false);
+    if (bNodeLink *link = src.link) {
+      bke::node_add_link(tree, *link->fromnode, *link->fromsock, *principled, dst);
+      bke::node_remove_link(&tree, *link);
+    }
+  }
+  bNodeSocket &surface = *bke::node_find_socket(*material_output, SOCK_IN, "Surface"_ustr);
+  /* Inlining omits the original Surface connection in PBR mode. */
+  BLI_assert(surface.link == nullptr);
+  bke::node_add_link(tree,
+                     *principled,
+                     *bke::node_find_socket(*principled, SOCK_OUT, "BSDF"_ustr),
+                     *material_output,
+                     surface);
+  BKE_ntree_update_without_main(tree);
+  return true;
 }
 
 static void gpu_material_stencil_errors_append(const GPUMaterial &mat,
@@ -900,7 +949,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         localtree->ensure_topology_cache();
         if (const bNode *output = ntreeShaderGBufferOutputNode(localtree)) {
           const bNodeSocket *color = output->input_by_identifier("Color"_ustr);
-          inline_params.skip_material_surface = color && color->is_directly_linked();
+          inline_params.skip_material_surface = (output->custom1 & SHD_GBUFFER_OUTPUT_PBR) ||
+                                                (color && color->is_directly_linked());
         }
         inline_params.gbuffer_output = nullptr;
         inline_params.gbuffer_output_only = false;
@@ -953,6 +1003,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (compile_surface_graph) {
       if (has_gbuffer) {
         gpu_material_gbuffer_validate_inputs(*localtree, result);
+        if (gpu_material_gbuffer_build_pbr_surface(*localtree)) {
+          /* PBR inputs may be animated even when none of the geometry inputs are linked. */
+          GPU_material_set_time_dependent(mat);
+        }
       }
       gpu_material_validate_stencil_dependencies(*mat, *localtree);
       {

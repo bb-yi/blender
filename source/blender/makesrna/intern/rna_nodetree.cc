@@ -7624,6 +7624,13 @@ static void def_sh_output_gbuffer(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_boolean_funcs(prop, nullptr, "rna_ShaderNode_is_active_output_set");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
+  prop = RNA_def_property(srna, "use_pbr", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", SHD_GBUFFER_OUTPUT_PBR);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "PBR Surface", "Build an Eevee surface from the PBR inputs");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
   prop = RNA_def_property(srna, "surface_material", PROP_POINTER, PROP_NONE);
   RNA_def_property_pointer_sdna(prop, nullptr, "id");
   RNA_def_property_struct_type(prop, "Material");
@@ -7631,7 +7638,7 @@ static void def_sh_output_gbuffer(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop,
                            "Surface Material",
-                           "Material to shade the finite World surface when Color is unconnected");
+                           "Optional material for surface shading, NPR, and thickness of the finite World surface");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 }
 

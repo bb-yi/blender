@@ -12,6 +12,7 @@
 
 #include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
+#include "UI_resources.hh"
 
 #include "node_shader_util.hh"
 
@@ -45,15 +46,18 @@ static bool node_poll(const bke::bNodeType *type,
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
+  const bNode *node = b.node_or_null();
+  const bool use_pbr = node && (node->custom1 & SHD_GBUFFER_OUTPUT_PBR);
   b.use_custom_socket_order();
-  b.add_input<decl::Color>("Color"_ustr)
+  b.add_input<decl::Color>("Camera Color"_ustr, "Color"_ustr)
       .hide_value()
+      .available(!use_pbr)
       .description("Scene-linear color displayed directly in the camera; alpha is ignored");
   b.add_input<decl::Float>("Depth"_ustr)
       .hide_value()
       .description(
           "Positive distance along the camera forward axis in Blender units. In the "
-          "World, zero depth displays Color behind finite surfaces");
+          "World, zero depth displays Camera Color behind finite surfaces");
   b.add_input<decl::Vector>("Normal"_ustr)
       .hide_value()
       .description("Default shading normal as a signed Blender world-space direction");
@@ -66,10 +70,62 @@ static void node_declare(NodeDeclarationBuilder &b)
       .max(1.0f)
       .subtype(PROP_FACTOR)
       .description("Pixels with a value below 0.5 leave space for other surfaces");
+
+  PanelDeclarationBuilder &pbr = b.add_panel("PBR"_ustr);
+  pbr.add_input<decl::Color>("Base Color"_ustr)
+      .default_value({0.8f, 0.8f, 0.8f, 1.0f})
+      .available(use_pbr)
+      .description("Surface color used for diffuse reflection, metallic reflection, and transmission");
+  pbr.add_input<decl::Float>("Roughness"_ustr)
+      .default_value(0.5f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .available(use_pbr)
+      .description("Microfacet roughness for specular reflection and transmission");
+  pbr.add_input<decl::Float>("Metallic"_ustr)
+      .default_value(0.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .available(use_pbr)
+      .description("Blend between dielectric and metallic reflection");
+  pbr.add_input<decl::Float>("Specular IOR Level"_ustr)
+      .default_value(0.5f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .available(use_pbr)
+      .description("Specular reflection intensity adjustment, with 0.5 preserving the IOR response");
+  pbr.add_input<decl::Float>("IOR"_ustr)
+      .default_value(1.5f)
+      .min(1.0f)
+      .max(1000.0f)
+      .available(use_pbr)
+      .description("Index of refraction for specular reflection and transmission");
+  pbr.add_input<decl::Float>("Transmission Weight"_ustr)
+      .default_value(0.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .available(use_pbr)
+      .description("Blend between transmission and the other base surface components");
+  pbr.add_input<decl::Color>("Emission Color"_ustr)
+      .default_value({0.0f, 0.0f, 0.0f, 1.0f})
+      .available(use_pbr)
+      .description("Color of light emitted by the surface");
+  pbr.add_input<decl::Float>("Emission Strength"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(1000000.0f)
+      .available(use_pbr)
+      .description("Strength of the light emitted by the surface")
+      .translation_context(BLT_I18NCONTEXT_AMOUNT);
 }
 
 static void node_draw(ui::Layout &layout, bContext *context, PointerRNA *ptr)
 {
+  layout.prop(ptr, "use_pbr", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
   if (CTX_wm_space_node(context) && world_shader_nodes_poll(context)) {
     ui::template_id(&layout, context, ptr, "surface_material", nullptr, nullptr, nullptr);
   }
@@ -110,7 +166,7 @@ void register_node_type_sh_output_gbuffer()
 
   sh_node_type_base(&ntype, "ShaderNodeOutputGBuffer"_ustr, SH_NODE_OUTPUT_GBUFFER);
   ntype.ui_name = "G-buffer Output";
-  ntype.ui_description = "Set camera color, depth, and shading normal in Eevee";
+  ntype.ui_description = "Set depth, shading normal, and camera color or PBR surface in Eevee";
   ntype.enum_name_legacy = "OUTPUT_GBUFFER";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::node_declare;

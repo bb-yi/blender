@@ -546,18 +546,25 @@ class ShaderNodesInliner {
                            NodeWarningType::Error);
       }
       else {
-        /* Group inlining and constant folding can remove the authored Color connection. */
         Vector<SocketInContext> sockets;
         for (const bNodeSocket *input : output->input_sockets()) {
-          sockets.append({nullptr, input});
+          if (input->is_available()) {
+            sockets.append({nullptr, input});
+          }
         }
         const Map<NodeInContext, bNode *> inlined = this->inline_final_output_sockets(sockets);
-        const bNode *copy = inlined.lookup(NodeInContext{nullptr, output});
-        const bNodeSocket *color = bke::node_find_socket(*copy, SOCK_IN, "Color"_ustr);
-        for (const bNodeLink &link : dst_tree_.links) {
-          if (link.tosock == color) {
-            skip_material_surface = true;
-            break;
+        if (output->custom1 & SHD_GBUFFER_OUTPUT_PBR) {
+          skip_material_surface = true;
+        }
+        else {
+          /* Group inlining and constant folding can remove the authored Camera Color link. */
+          const bNode *copy = inlined.lookup(NodeInContext{nullptr, output});
+          const bNodeSocket *color = bke::node_find_socket(*copy, SOCK_IN, "Color"_ustr);
+          for (const bNodeLink &link : dst_tree_.links) {
+            if (link.tosock == color) {
+              skip_material_surface = true;
+              break;
+            }
           }
         }
       }
