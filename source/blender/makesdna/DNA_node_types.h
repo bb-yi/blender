@@ -1320,9 +1320,9 @@ enum NodeShaderOutputTarget {
   SHD_OUTPUT_CYCLES = 2,
 };
 
-/* G-buffer Output node (bNode.custom1). */
+/* Retain PBR for G-buffer Output nodes saved with the old toggle enabled (bNode.custom1). */
 enum {
-  SHD_GBUFFER_OUTPUT_PBR = 1 << 0,
+  SHD_GBUFFER_OUTPUT_LEGACY_PBR = 1 << 0,
 };
 
 /* Water ripples node mode. */

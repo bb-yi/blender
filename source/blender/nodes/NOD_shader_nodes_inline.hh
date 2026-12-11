@@ -94,8 +94,10 @@ struct InlineShaderNodeTreeParams {
   /** The explicit G-buffer root, which can belong to a separate World tree. */
   const bNode *gbuffer_output = nullptr;
   bool gbuffer_output_only = false;
-  /** Skip the Material Surface when an already-inlined World G-buffer supplies Color. */
-  bool skip_material_surface = false;
+
+  /** The World and its surface material may be inlined in separate calls with these parameters. */
+  enum class GBufferSurface { Material, FinalColor, PBR };
+  GBufferSurface gbuffer_surface = GBufferSurface::Material;
 
   /** Optional direct-uniform provenance. Does not alter folding or generated node graphs. */
   ShaderUniformTracking *r_uniform_tracking = nullptr;

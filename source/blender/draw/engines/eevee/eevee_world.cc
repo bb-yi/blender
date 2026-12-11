@@ -190,7 +190,7 @@ void World::sync_surface()
     const bNodeSocket *socket = output->input_by_identifier(identifier);
     return socket != nullptr && socket->is_available() && socket->is_logically_linked();
   };
-  const bool has_color = !(output->custom1 & SHD_GBUFFER_OUTPUT_PBR) && linked("Color"_ustr);
+  const bool has_color = linked("Color"_ustr);
   const bool has_depth = linked("Depth"_ustr);
   if (!has_color && !has_depth) {
     return;

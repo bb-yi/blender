@@ -82,7 +82,7 @@ def make_world(scene, color):
     return world.node_tree
 
 
-def gbuffer_camera_color(output):
+def gbuffer_final_color(output):
     return next(socket for socket in output.inputs if socket.identifier == 'Color')
 
 
@@ -147,7 +147,8 @@ def test_object(directory):
     plate = emission_material('Plate material', SKY_COLOR)
     tree = plate.node_tree
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    color = gbuffer_camera_color(output)
+    color = gbuffer_final_color(output)
+    assert output.inputs['Final Color'] == output.inputs['Color'] == color
     assert {'Depth', 'Normal', 'Coverage'} <= {socket.identifier for socket in output.inputs}
     assert output.inputs['Coverage'].default_value == 1.0
     link_color(tree, color, PLATE_COLOR)
@@ -157,7 +158,7 @@ def test_object(directory):
     occluder_material = emission_material('Real mesh material', MESH_COLOR)
     occluder = make_plane('Real mesh', occluder_material, 1.0)
 
-    # The standalone Color replaces even the attached NPR output. Its own material AOV still
+    # Final Color replaces even the attached NPR output. Its material AOV still
     # belongs to the same visible fragment as Depth, Normal, and Combined.
     npr = bpy.data.node_groups.new('NPR replacement', 'ShaderNodeTree')
     npr_output = npr.nodes.new('ShaderNodeNPR_Output')
@@ -172,7 +173,7 @@ def test_object(directory):
         writer.inputs['Value'].default_value = value
 
     front = render(scene, directory, 'object-front')
-    assert_close('Color replaces material and NPR output', pixel(front), PLATE_COLOR)
+    assert_close('Final Color replaces material and NPR output', pixel(front), PLATE_COLOR)
     assert_close('Absolute object depth', pixel(front, 'Depth', 'Z'), (4.0,))
     assert_close('Position matches depth', pixel(front, 'Position', 'XYZ')[2], 2.0)
     assert_close('Imported world normal', pixel(front, 'Normal', 'XYZ'), PLATE_NORMAL)
@@ -205,12 +206,12 @@ def test_object(directory):
     tree.links.remove(legacy.links[0])
     occluder.hide_render = True
     native_depth = render(scene, directory, 'object-color-only')
-    assert_close('Color-only geometry', pixel(native_depth), PLATE_COLOR)
+    assert_close('Final Color with native depth', pixel(native_depth), PLATE_COLOR)
     assert_close('No depth override without a link', pixel(native_depth, 'Depth', 'Z'), (6.0,))
 
     tree.links.remove(color.links[0])
     regular = render(scene, directory, 'object-empty-output')
-    assert_close('No Color link selects ordinary NPR material', pixel(regular), (0.9, 0.2, 0.75, 1.0))
+    assert_close('No Final Color link selects ordinary NPR material', pixel(regular), (0.9, 0.2, 0.75, 1.0))
 
     group = bpy.data.node_groups.new('Optional G-buffer color', 'ShaderNodeTree')
     group.interface.new_socket(name='Color', in_out='OUTPUT', socket_type='NodeSocketColor').hide_value = True
@@ -265,7 +266,7 @@ def test_world(directory):
     scene = setup_scene()
     tree = make_world(scene, SKY_COLOR)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(tree, gbuffer_camera_color(output), PLATE_COLOR)
+    link_color(tree, gbuffer_final_color(output), PLATE_COLOR)
     split_world_depth(tree, output)
     link_vector(tree, output.inputs['Normal'], PLATE_NORMAL)
 
@@ -325,7 +326,7 @@ def test_world_perspective_depth(directory):
 
     tree = make_world(scene, SKY_COLOR)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(tree, gbuffer_camera_color(output), PLATE_COLOR)
+    link_color(tree, gbuffer_final_color(output), PLATE_COLOR)
     depth = link_value(tree, output.inputs['Depth'], mesh_depth)
 
     # Near the far clip plane, both fragments need to agree in projected depth at a tie.
@@ -372,7 +373,7 @@ def test_world_preserves_screen_raycast(directory):
 
     world = make_world(scene, SKY_COLOR)
     output = world.nodes.new('ShaderNodeOutputGBuffer')
-    link_color(world, gbuffer_camera_color(output), PLATE_COLOR)
+    link_color(world, gbuffer_final_color(output), PLATE_COLOR)
     link_value(world, output.inputs['Depth'], 3.0)
     link_vector(world, output.inputs['Normal'], (1.0, 0.0, 0.0))
     plate = render(scene, directory, 'raycast-world-surface')
@@ -602,10 +603,12 @@ def test_pbr(directory):
         output = tree.nodes.new('ShaderNodeOutputGBuffer')
         if owner == 'world':
             output.surface_material = fallback
-        assert output.use_pbr is False
-        color = gbuffer_camera_color(output)
-        assert color.name == 'Camera Color'
-        link_color(tree, color, PLATE_COLOR)
+        color = gbuffer_final_color(output)
+        assert color.name == 'Final Color'
+        assert not hasattr(output, 'use_pbr')
+        assert len(output.panel_states) == 2
+        assert all(panel.is_collapsed for panel in output.panel_states)
+        assert all(not socket.is_unavailable for socket in output.inputs)
         link_value(tree, output.inputs['Depth'], 4.0)
         texture = tree.nodes.new('ShaderNodeTexImage')
         texture.image = image
@@ -619,10 +622,25 @@ def test_pbr(directory):
         tree.links.new(texture.outputs['Color'], decode.inputs[0])
         tree.links.new(decode.outputs['Vector'], output.inputs['Normal'])
 
-        output.use_pbr = True
         assert_close('Default PBR emission color', output.inputs['Emission Color'].default_value[:3],
                      (0.0,) * 3)
         assert output.inputs['Emission Strength'].default_value == 1.0
+        output.inputs['Emission Color'].default_value = PLATE_COLOR
+        unlinked_value = render(scene, directory, f'{owner}-pbr-unlinked-value')
+        assert_close(f'{owner} edited PBR value without a link uses ordinary Surface',
+                     pixel(unlinked_value), SKY_COLOR)
+
+        roughness = output.inputs['Roughness']
+        link_value(tree, roughness, roughness.default_value)
+        linked_default = render(scene, directory, f'{owner}-pbr-linked-default')
+        assert max(pixel(linked_default, 'Diffuse Direct', 'RGB')) > 0.05, (
+            owner, 'A link equal to its default must activate the PBR surface')
+        assert_close(f'{owner} active PBR uses edited unlinked emission',
+                     pixel(linked_default, 'Emission', 'RGB'), PLATE_COLOR[:3])
+        tree.links.remove(roughness.links[0])
+        surface_color = render(scene, directory, f'{owner}-bsdf-restored')
+        assert_close(f'{owner} ordinary Surface restored', pixel(surface_color), SKY_COLOR)
+
         for name, value in parameters.items():
             if name == 'Base Color':
                 albedo_texture = tree.nodes.new('ShaderNodeTexImage')
@@ -640,7 +658,8 @@ def test_pbr(directory):
                      pixel(reference, 'Depth', 'Z'))
         assert_close(f'{owner} imported PBR normal', pixel(passes, 'Normal', 'XYZ'), PLATE_NORMAL)
         for name in ('Diffuse Color', 'Glossy Color', 'Emission'):
-            assert_close(f'{owner} Principled {name}', pixel(passes, name, 'RGB'), pixel(reference, name, 'RGB'))
+            assert_close(f'{owner} Principled {name}',
+                         pixel(passes, name, 'RGB'), pixel(reference, name, 'RGB'))
         for name in ('Diffuse Direct', 'Glossy Direct'):
             assert_close(f'{owner} Principled {name}', pixel(passes, name, 'RGB'),
                          pixel(reference, name, 'RGB'), tolerance=0.03)
@@ -651,12 +670,71 @@ def test_pbr(directory):
             assert_close('World PBR without Surface Material', pixel(unassigned), pixel(passes))
             output.surface_material = fallback
 
-        output.use_pbr = False
-        camera_color = render(scene, directory, f'{owner}-pbr-disabled')
-        assert_close(f'{owner} Camera Color restored', pixel(camera_color), PLATE_COLOR)
-        tree.links.remove(gbuffer_camera_color(output).links[0])
-        surface_color = render(scene, directory, f'{owner}-bsdf-restored')
-        assert_close(f'{owner} surface restored', pixel(surface_color), SKY_COLOR)
+        link_color(tree, color, PLATE_COLOR)
+        final_color = render(scene, directory, f'{owner}-pbr-with-final-color')
+        assert_close(f'{owner} Final Color takes precedence over PBR', pixel(final_color), PLATE_COLOR)
+        assert_close(f'{owner} Final Color keeps imported depth', pixel(final_color, 'Depth', 'Z'), (4.0,))
+        assert_close(f'{owner} Final Color keeps imported normal',
+                     pixel(final_color, 'Normal', 'XYZ'), PLATE_NORMAL)
+        for name in ('Diffuse Direct', 'Glossy Direct'):
+            assert_close(f'{owner} Final Color bypasses {name}', pixel(final_color, name, 'RGB'), (0.0,) * 3)
+
+        output.panel_states[1].is_collapsed = False
+        expanded = render(scene, directory, f'{owner}-pbr-expanded-with-final-color')
+        assert_close(f'{owner} expanding PBR preserves Final Color', pixel(expanded), pixel(final_color))
+
+        color.links[0].is_muted = True
+        tree.interface_update(bpy.context)
+        tree.update_tag()
+        muted_color = render(scene, directory, f'{owner}-pbr-muted-final-color')
+        assert_close(f'{owner} muted Final Color restores PBR', pixel(muted_color), pixel(passes))
+
+        tree.links.remove(color.links[0])
+        disconnected_color = render(scene, directory, f'{owner}-pbr-disconnected-final-color')
+        assert_close(f'{owner} disconnected Final Color restores PBR',
+                     pixel(disconnected_color), pixel(passes))
+
+        group = bpy.data.node_groups.new('Optional Final Color', 'ShaderNodeTree')
+        group.interface.new_socket(name='Color', in_out='OUTPUT',
+                                   socket_type='NodeSocketColor').hide_value = True
+        group_output = group.nodes.new('NodeGroupOutput')
+        group_node = tree.nodes.new('ShaderNodeGroup')
+        group_node.node_tree = group
+        tree.links.new(group_node.outputs['Color'], color)
+        empty_color = render(scene, directory, f'{owner}-pbr-empty-final-color')
+        assert_close(f'{owner} empty Final Color group restores PBR', pixel(empty_color), pixel(passes))
+
+        group.interface.new_socket(name='Value', in_out='OUTPUT',
+                                   socket_type='NodeSocketFloat').hide_value = True
+        wrapper = bpy.data.node_groups.new('Forwarded Final Color', 'ShaderNodeTree')
+        wrapper.interface.new_socket(name='Color', in_out='OUTPUT', socket_type='NodeSocketColor')
+        wrapper_output = wrapper.nodes.new('NodeGroupOutput')
+        child = wrapper.nodes.new('ShaderNodeGroup')
+        child.node_tree = group
+        wrapper.links.new(child.outputs['Value'], wrapper_output.inputs['Color'])
+        wrapper_node = tree.nodes.new('ShaderNodeGroup')
+        wrapper_node.node_tree = wrapper
+        tree.links.new(wrapper_node.outputs['Color'], color)
+        empty_nested = render(scene, directory, f'{owner}-pbr-empty-nested-final-color')
+        assert_close(f'{owner} implicit conversion in a group keeps Final Color empty',
+                     pixel(empty_nested), pixel(passes))
+
+        tree.links.new(group_node.outputs['Value'], color)
+        empty_float = render(scene, directory, f'{owner}-pbr-empty-float-final-color')
+        assert_close(f'{owner} empty float group does not override PBR', pixel(empty_float), pixel(passes))
+
+        tree.links.remove(color.links[0])
+        for name in ('Base Color', 'Metallic'):
+            tree.links.remove(output.inputs[name].links[0])
+        tree.links.new(wrapper_node.outputs['Color'], output.inputs['Base Color'])
+        empty_albedo = render(scene, directory, f'{owner}-pbr-empty-nested-base-color')
+        assert_close(f'{owner} empty converted Base Color preserves Surface', pixel(empty_albedo), SKY_COLOR)
+
+        link_value(group, group_output.inputs['Value'], 0.0)
+        tree.links.new(wrapper_node.outputs['Color'], color)
+        authored_black = render(scene, directory, f'{owner}-pbr-linked-black-final-color')
+        assert_close(f'{owner} authored black from the same group overrides Surface',
+                     pixel(authored_black), (0.0, 0.0, 0.0, 1.0))
 
 
 def test_pbr_standalone_mesh(directory):
@@ -665,17 +743,16 @@ def test_pbr_standalone_mesh(directory):
     material, tree, surface = material_tree('Standalone PBR')
     tree.nodes.remove(surface)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
-    output.use_pbr = True
-    output.inputs['Base Color'].default_value = (0.0, 0.0, 0.0, 1.0)
+    link_color(tree, output.inputs['Base Color'], (0.0, 0.0, 0.0, 1.0))
     output.inputs['Emission Color'].default_value = PLATE_COLOR
     strength = output.inputs['Emission Strength']
-    strength.default_value = 0.2
-    strength.keyframe_insert(data_path='default_value', frame=1)
-    strength.default_value = 0.8
-    strength.keyframe_insert(data_path='default_value', frame=2)
+    strengths = ((1, 0.2), (2, strength.default_value), (3, 1.2))
+    for frame, value in strengths:
+        strength.default_value = value
+        strength.keyframe_insert(data_path='default_value', frame=frame)
     make_plane('Standalone PBR', material, 1.0)
 
-    for frame, expected_strength in ((1, 0.2), (2, 0.8)):
+    for frame, expected_strength in strengths:
         scene.frame_set(frame)
         passes = render(scene, directory, f'object-pbr-standalone-{frame}')
         expected = tuple(component * expected_strength for component in PLATE_COLOR[:3]) + (1.0,)
@@ -757,7 +834,7 @@ def test_custom_shadow(directory, world):
     else:
         data_tree = tree
         output = tree.nodes.new('ShaderNodeOutputGBuffer')
-        tree.links.new(info.outputs['Cast Shadow'], gbuffer_camera_color(output))
+        tree.links.new(info.outputs['Cast Shadow'], gbuffer_final_color(output))
         make_plane('Physical carrier behind receiver', receiver, -2.0)
     link_value(data_tree, output.inputs['Depth'], 6.0)
     link_vector(data_tree, output.inputs['Normal'], (0.0, 0.0, 1.0))
@@ -785,12 +862,12 @@ def test_roundtrip(directory):
     primary.name = 'Finite Surface'
     primary.surface_material = material
     link_value(world_nodes, primary.inputs['Depth'], 3.0)
-    link_color(world_nodes, gbuffer_camera_color(primary), SKY_COLOR)
+    link_color(world_nodes, gbuffer_final_color(primary), SKY_COLOR)
     primary.inputs['Coverage'].default_value = 0.7
     alternative = world_nodes.nodes.new('ShaderNodeOutputGBuffer')
     alternative.name = 'Alternative G-buffer'
-    link_color(world_nodes, gbuffer_camera_color(alternative), PLATE_COLOR)
-    primary.use_pbr = True
+    link_color(world_nodes, gbuffer_final_color(alternative), PLATE_COLOR)
+    alternative.panel_states[1].is_collapsed = False
     primary.inputs['Roughness'].default_value = 0.31
     link_color(world_nodes, primary.inputs['Base Color'], MESH_COLOR)
     mesh_output = material_nodes.nodes.new('ShaderNodeOutputGBuffer')
@@ -812,16 +889,17 @@ def test_roundtrip(directory):
     assert active.surface_material == bpy.data.materials['World surface material']
     assert active.inputs['Depth'].links[0].from_socket.default_value == 3.0
     assert_close('Saved Coverage', active.inputs['Coverage'].default_value, 0.7)
-    assert active.use_pbr is True
+    assert len(active.panel_states) == 2
+    assert all(panel.is_collapsed for panel in active.panel_states)
     assert_close('Saved PBR roughness', active.inputs['Roughness'].default_value, 0.31)
     assert_close('Saved PBR Base Color link', active.inputs['Base Color'].links[0].from_socket.default_value,
                  MESH_COLOR)
-    active.use_pbr = False
-    assert_close('Saved inactive Camera Color link', gbuffer_camera_color(active).links[0].from_socket.default_value,
+    assert_close('Saved Final Color link', gbuffer_final_color(active).links[0].from_socket.default_value,
                  SKY_COLOR)
     alternative = world_nodes['Alternative G-buffer']
-    assert alternative.use_pbr is False
-    assert_close('Saved Camera Color link', gbuffer_camera_color(alternative).links[0].from_socket.default_value,
+    assert alternative.panel_states[0].is_collapsed and not alternative.panel_states[1].is_collapsed
+    assert_close('Saved Final Color link',
+                 gbuffer_final_color(alternative).links[0].from_socket.default_value,
                  PLATE_COLOR)
 
 

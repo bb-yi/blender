@@ -739,12 +739,9 @@ static void gpu_material_gbuffer_validate_inputs(bNodeTree &tree,
 
 /* Compile the surface through the same closure and G-buffer packing as Principled BSDF. The
  * geometric inputs still use the G-buffer prepass, including the reconstructed shading normal. */
-static bool gpu_material_gbuffer_build_pbr_surface(bNodeTree &tree)
+static void gpu_material_gbuffer_build_pbr_surface(bNodeTree &tree)
 {
-  const bNode *output = ntreeShaderGBufferOutputNode(&tree);
-  if (output == nullptr || !(output->custom1 & SHD_GBUFFER_OUTPUT_PBR)) {
-    return false;
-  }
+  const bNode &output = *ntreeShaderGBufferOutputNode(&tree);
 
   bNode *material_output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_EEVEE);
   if (material_output == nullptr || material_output->type_legacy != SH_NODE_OUTPUT_MATERIAL) {
@@ -763,7 +760,7 @@ static bool gpu_material_gbuffer_build_pbr_surface(bNodeTree &tree)
                                    "Emission Color"_ustr,
                                    "Emission Strength"_ustr})
   {
-    const bNodeSocket &src = *bke::node_find_socket(*output, SOCK_IN, identifier);
+    const bNodeSocket &src = *bke::node_find_socket(output, SOCK_IN, identifier);
     bNodeSocket &dst = *bke::node_find_socket(*principled, SOCK_IN, identifier);
     BLI_assert(src.type == dst.type);
     bke::socket_value_copy_content(dst.type, dst.default_value, src.default_value, false);
@@ -781,7 +778,6 @@ static bool gpu_material_gbuffer_build_pbr_surface(bNodeTree &tree)
                      *material_output,
                      surface);
   BKE_ntree_update_without_main(tree);
-  return true;
 }
 
 static void gpu_material_stencil_errors_append(const GPUMaterial &mat,
@@ -946,12 +942,6 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Inline);
       inline_success = nodes::inline_shader_node_tree(*gbuffer_tree, *localtree, inline_params);
       if (inline_success && world_gbuffer_tree != nullptr && world_gbuffer_tree != ntree) {
-        localtree->ensure_topology_cache();
-        if (const bNode *output = ntreeShaderGBufferOutputNode(localtree)) {
-          const bNodeSocket *color = output->input_by_identifier("Color"_ustr);
-          inline_params.skip_material_surface = (output->custom1 & SHD_GBUFFER_OUTPUT_PBR) ||
-                                                (color && color->is_directly_linked());
-        }
         inline_params.gbuffer_output = nullptr;
         inline_params.gbuffer_output_only = false;
         inline_success = nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
@@ -1003,7 +993,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (compile_surface_graph) {
       if (has_gbuffer) {
         gpu_material_gbuffer_validate_inputs(*localtree, result);
-        if (gpu_material_gbuffer_build_pbr_surface(*localtree)) {
+        if (inline_success && inline_params.gbuffer_surface ==
+                                  nodes::InlineShaderNodeTreeParams::GBufferSurface::PBR)
+        {
+          gpu_material_gbuffer_build_pbr_surface(*localtree);
           /* PBR inputs may be animated even when none of the geometry inputs are linked. */
           GPU_material_set_time_dependent(mat);
         }
