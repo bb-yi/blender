@@ -19,6 +19,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_material_types.h"
+#include "DNA_image_types.h"
 #include "DNA_light_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
@@ -37,6 +38,7 @@
 #include <utility>
 
 #include "BKE_main.hh"
+#include "BKE_image.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -827,7 +829,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   const bNode *gbuffer_output = enable_gbuffer_output ?
                                     ntreeShaderGBufferOutputNode(gbuffer_tree) :
                                     nullptr;
-  const bool has_gbuffer = gbuffer_output != nullptr;
+  const bool has_gbuffer = gbuffer_output && ntreeShaderGBufferOutputHasInputs(*gbuffer_output);
   /* Search if this material is not already compiled. */
   const bool cache_surface = ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
@@ -935,7 +937,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     inline_params.allow_preserving_repeat_zones = true;
     inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
     inline_params.r_uniform_tracking = mat->uniform_tracking.get();
-    inline_params.gbuffer_output = gbuffer_output;
+    inline_params.gbuffer_output = has_gbuffer ? gbuffer_output : nullptr;
     inline_params.gbuffer_output_only = world_gbuffer_tree != nullptr;
     bool inline_success;
     {
@@ -997,8 +999,6 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
                                   nodes::InlineShaderNodeTreeParams::GBufferSurface::PBR)
         {
           gpu_material_gbuffer_build_pbr_surface(*localtree);
-          /* PBR inputs may be animated even when none of the geometry inputs are linked. */
-          GPU_material_set_time_dependent(mat);
         }
       }
       gpu_material_validate_stencil_dependencies(*mat, *localtree);
@@ -2271,7 +2271,17 @@ void GPU_material_set_time_dependent(GPUMaterial *mat)
 
 bool GPU_material_is_time_dependent(const GPUMaterial *mat)
 {
-  return mat->is_time_dependent;
+  if (mat->is_time_dependent) {
+    return true;
+  }
+  for (const GPUMaterialTexture &texture : mat->graph.textures) {
+    if (texture.ima && texture.iuser_available && (texture.iuser.flag & IMA_ANIM_ALWAYS) &&
+        BKE_image_is_animated(texture.ima))
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 void GPU_material_uniform_buffer_create(GPUMaterial *material, ListBaseT<LinkData> *inputs)

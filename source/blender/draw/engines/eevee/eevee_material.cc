@@ -28,6 +28,7 @@
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "NOD_shader.h"
+#include "NOD_warning.hh"
 #include "eevee_instance.hh"
 #include "eevee_material.hh"
 
@@ -509,12 +510,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
                                                      stencil_writer_surface);
 
   inst_.render_textures.material_sync(matpass.gpumat, true, true);
-  has_time_dependent_materials_ |=
-      GPU_material_is_time_dependent(matpass.gpumat) ||
-      GPU_material_has_gbuffer_output(matpass.gpumat, GPU_GBUFFER_DEPTH) ||
-      GPU_material_has_gbuffer_output(matpass.gpumat, GPU_GBUFFER_COLOR) ||
-      GPU_material_has_gbuffer_output(matpass.gpumat, GPU_GBUFFER_NORMAL) ||
-      GPU_material_has_gbuffer_output(matpass.gpumat, GPU_GBUFFER_COVERAGE);
+  has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);
 
   const GPUMaterialStatus material_status = GPU_material_status(matpass.gpumat);
   expression_diagnostics_publish(matpass.gpumat);
@@ -857,6 +853,20 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
   if (use_forward_pipeline) {
     surface_pipe = MAT_PIPE_FORWARD;
     prepass_pipe = has_motion ? MAT_PIPE_PREPASS_FORWARD_VELOCITY : MAT_PIPE_PREPASS_FORWARD;
+    if (!hide_on_camera && color_write && !inst_.is_baking() && !is_filter_material &&
+        blender_mat->stencil_mode != MA_STENCIL_MARKER_ONLY && DEG_is_active(inst_.depsgraph))
+    {
+      bNodeTree *tree = blender_mat->nodetree;
+      const bNode *output = ntreeShaderGBufferOutputNode(tree);
+      if (output && ntreeShaderGBufferOutputHasInputs(*output)) {
+        const bNodeTree *original = DEG_get_original(tree);
+        std::lock_guard lock(original->runtime->shader_node_errors_mutex);
+        original->runtime->shader_node_errors.lookup_or_add_default(output->identifier)
+            .add({nodes::NodeWarningType::Warning,
+                  "G-buffer Output requires deferred shading. Set Render Method to Dithered, "
+                  "enable Depth Write, and use the default Depth Test."});
+      }
+    }
   }
   else {
     surface_pipe = MAT_PIPE_DEFERRED;

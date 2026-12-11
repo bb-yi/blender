@@ -216,12 +216,11 @@ void World::sync_surface()
     return gpumat;
   };
 
-  /* Frame changes can alter any input image even when the node graph is unchanged. */
   if (has_color && inst_.film.background_opacity_get() > 0.0f) {
     GPUMaterial *sky = get_material(MAT_PIPE_WORLD_SURFACE_SKY, nullptr);
     if (GPU_material_has_gbuffer_output(sky, GPU_GBUFFER_COLOR)) {
       inst_.pipelines.background.surface_sky_sync(sky);
-      uses_scene_time_ = true;
+      uses_scene_time_ |= GPU_material_is_time_dependent(sky);
     }
   }
 
@@ -242,7 +241,9 @@ void World::sync_surface()
     npr = get_material(MAT_PIPE_DEFERRED_NPR, material);
   }
   inst_.pipelines.deferred.world_surface_sync(material, prepass, surface, npr);
-  uses_scene_time_ = true;
+  uses_scene_time_ |= GPU_material_is_time_dependent(prepass) ||
+                      (surface && GPU_material_is_time_dependent(surface)) ||
+                      (npr && GPU_material_is_time_dependent(npr));
 }
 
 void World::sync_volume(const WorldHandle &world_handle, bool wait_ready)

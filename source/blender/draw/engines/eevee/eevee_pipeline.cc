@@ -778,14 +778,16 @@ void ScreenSpaceShadowFilter::release()
 void Prepass::init(DRWState extra_state,
                    bool supports_motion_vectors,
                    bool supports_raycast_visibility,
-                   FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb)
+                   FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb,
+                   bool separate_raycast_pass)
 {
   common_state_ = DRW_STATE_WRITE_DEPTH | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
                   inst_.film.depth.test_state | extra_state;
   supports_motion_vectors_ = supports_motion_vectors;
   supports_raycast_visibility_ = supports_raycast_visibility;
 
-  split_visibility_ = supports_raycast_visibility && inst_.raytracing.hardware_shadows_requested();
+  split_visibility_ = supports_raycast_visibility &&
+                      (separate_raycast_pass || inst_.raytracing.hardware_shadows_requested());
   auto setup = [&](PassMain &pass, bool first) {
     pass.init();
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
@@ -969,7 +971,10 @@ void Prepass::end_sync(bool needs_receiver_normals, bool write_hwrt_receiver_id)
   }
 }
 
-void Prepass::render(View &view, gpu::Texture *fb_depth_tx, bool can_raycast)
+void Prepass::render(View &view,
+                     gpu::Texture *fb_depth_tx,
+                     bool can_raycast,
+                     gpu::FrameBuffer *raycast_mesh_fb)
 {
   *pipeline_buf_copy_.data() = *inst_.uniform_data.pipeline.data();
   pipeline_buf_copy_.can_raycast = false;
@@ -983,7 +988,18 @@ void Prepass::render(View &view, gpu::Texture *fb_depth_tx, bool can_raycast)
 
   inst_.raytracing.submit_material_pass(pass_, view, false);
   if (split_visibility_) {
-    inst_.manager->submit(copy_depth_, view);
+    if (raycast_mesh_fb != nullptr) {
+      /* Later refraction layers add their visible geometry to the mesh-only prepass. Camera
+       * depth may already contain a virtual World surface or a Hide from Raycast object. */
+      gpu::FrameBuffer *camera_fb = GPU_framebuffer_active_get();
+      GPU_framebuffer_bind(raycast_mesh_fb);
+      inst_.raytracing.submit_material_pass(pass_, view, false);
+      GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+      GPU_framebuffer_bind(camera_fb);
+    }
+    else {
+      inst_.manager->submit(copy_depth_, view);
+    }
     inst_.raytracing.submit_material_pass(hidden_pass_, view, false);
   }
 }
@@ -2094,7 +2110,7 @@ template<typename F> void DeferredLayerBase::npr_pass_sync(Instance &inst, F cal
   npr_front_cull_ps_->state_set(state | DRW_STATE_CULL_FRONT);
 }
 
-void DeferredLayer::begin_sync()
+void DeferredLayer::begin_sync(bool refraction_layer)
 {
   has_hardware_shadow_surface_ = false;
   has_outline_ = false;
@@ -2126,7 +2142,8 @@ void DeferredLayer::begin_sync()
                     pass.clear_stencil(prepass_untouched_stencil);
                   }
                   pass.state_stencil(prepass_untouched_stencil, 0u, prepass_untouched_stencil);
-                });
+                },
+                refraction_layer);
 
   {
     gpu::Shader *sh = inst_.shaders.static_shader_get(DEFERRED_AOV_CLEAR);
@@ -2219,16 +2236,18 @@ void DeferredLayer::world_surface_sync(blender::Material *material,
   }
   material_tag_shadow_resources(inst_.shadows, surface, MAT_PIPE_DEFERRED);
   inst_.pipelines.has_raycast |= GPU_material_flag_get(surface, GPU_MATFLAG_RAYCAST);
-  if (shader_closure_bits_from_flag(surface) &
-          (CLOSURE_DIFFUSE | CLOSURE_REFLECTION | CLOSURE_TRANSMISSION) ||
-      GPU_material_flag_get(surface, GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS) ||
+  if (GPU_material_flag_get(surface,
+                            GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
+                                GPU_MATFLAG_GLSL_SHADOW_ACCESS) ||
       (npr != nullptr &&
        GPU_material_flag_get(npr,
                              GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
+                                 GPU_MATFLAG_GLSL_SHADOW_ACCESS |
                                  GPU_MATFLAG_NPR_FOREACH_LIGHT)))
   {
-    inst_.pipelines.require_native_shadows("World G-buffer surface receives material lighting",
-                                           material ? material->id.name + 2 : nullptr);
+    inst_.pipelines.require_native_shadows(
+        "World G-buffer surface uses custom lighting with native shadows",
+        material ? material->id.name + 2 : nullptr);
   }
   const SurfaceDrawState draw_state = {MA_SURFACE_CULL_NONE, MA_ZTEST_LESS, true, true, false};
   PassMain::Sub *surface_pass = material_add(material, draw_state, surface);
@@ -2738,11 +2757,10 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     /* Clear stencil buffer so that prepass can tag it. Then draw a full-screen triangle that will
      * clear AOVs for all the pixels touched by this layer. */
     GPU_framebuffer_clear_stencil(prepass_fb, 0xFFu);
-    rb.raycast_use_prepass();
-    prepass_.render(render_view, rb.depth_tx, true);
     const bool draw_world_surface = !world_surface_prepass_ps_.is_empty() &&
                                     !(inst_.pipelines.data.draw_context &
                                       world_surface_capture_mask);
+    prepass_.render(render_view, rb.depth_tx, true, rb.raycast_mesh_framebuffer());
     if (draw_world_surface && inst_.pipelines.has_raycast) {
       /* The Raycast depth copy precedes hidden geometry, which writes neither IDs nor normals.
        * Preserve the corresponding attachments before stencil and World modify them. */
@@ -3617,6 +3635,7 @@ void DeferredPipeline::render(View &main_view,
                               bool &volume_compute_done,
                               bool scene_final_hardware_specular)
 {
+  inst_.render_buffers.raycast_use_prepass();
   inst_.pipelines.forward.begin_view();
   inst_.outline_shell.render(render_view, extent);
   gpu::Texture *feedback_tx = nullptr;
@@ -3705,7 +3724,7 @@ DeferredLayer &DeferredPipeline::get_refraction_layer(short index)
   auto layer_it = refraction_layers_.find(index);
   if (layer_it == refraction_layers_.end()) {
     auto layer = std::make_unique<DeferredLayer>(inst_);
-    layer->begin_sync();
+    layer->begin_sync(true);
     layer_it = refraction_layers_.emplace(index, std::move(layer)).first;
   }
   return *layer_it->second;

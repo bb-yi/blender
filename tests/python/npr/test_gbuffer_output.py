@@ -144,6 +144,7 @@ def assert_close(label, actual, expected, tolerance=0.005):
 
 def test_object(directory):
     scene = setup_scene()
+    bpy.context.view_layer.use_pass_emit = True
     plate = emission_material('Plate material', SKY_COLOR)
     tree = plate.node_tree
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
@@ -174,6 +175,8 @@ def test_object(directory):
 
     front = render(scene, directory, 'object-front')
     assert_close('Final Color replaces material and NPR output', pixel(front), PLATE_COLOR)
+    assert_close('Mesh Final Color excluded from Emission',
+                 pixel(front, 'Emission', 'RGB'), (0.0,) * 3)
     assert_close('Absolute object depth', pixel(front, 'Depth', 'Z'), (4.0,))
     assert_close('Position matches depth', pixel(front, 'Position', 'XYZ')[2], 2.0)
     assert_close('Imported world normal', pixel(front, 'Normal', 'XYZ'), PLATE_NORMAL)
@@ -186,6 +189,7 @@ def test_object(directory):
     depth.default_value = 7.0
     back = render(scene, directory, 'object-back')
     assert_close('Absolute Depth takes precedence over Depth Offset', pixel(back), MESH_COLOR)
+    assert_close('Mesh shader emission is preserved', pixel(back, 'Emission', 'RGB'), MESH_COLOR[:3])
     assert_close('Real mesh depth survived conflicting offset', pixel(back, 'Depth', 'Z'), (5.0,))
     assert_close('Hidden plate cannot change AOV', pixel(back, aov.name, 'X'), (0.3,))
 
@@ -264,6 +268,7 @@ def split_world_depth(tree, output):
 
 def test_world(directory):
     scene = setup_scene()
+    bpy.context.view_layer.use_pass_emit = True
     tree = make_world(scene, SKY_COLOR)
     output = tree.nodes.new('ShaderNodeOutputGBuffer')
     link_color(tree, gbuffer_final_color(output), PLATE_COLOR)
@@ -283,6 +288,9 @@ def test_world(directory):
     world_only = render(scene, directory, 'world-only')
     assert_close('Finite World Color', pixel(world_only, u=0.25), PLATE_COLOR)
     assert_close('Zero-depth World Color', pixel(world_only, u=0.75), PLATE_COLOR)
+    for u in (0.25, 0.75):
+        assert_close('World Final Color excluded from Emission',
+                     pixel(world_only, 'Emission', 'RGB', u=u), (0.0,) * 3)
     assert_close('Finite World depth', pixel(world_only, 'Depth', 'Z', u=0.25), (3.0,))
     assert_close('Finite World Normal', pixel(world_only, 'Normal', 'XYZ', u=0.25), PLATE_NORMAL)
     assert pixel(world_only, 'Depth', 'Z', u=0.75) == (1e10,)
@@ -314,6 +322,60 @@ def test_world(directory):
     holes = render(scene, directory, 'world-coverage-hole')
     assert_close('Coverage hole leaves World Output visible', pixel(holes, u=0.25), SKY_COLOR)
     assert_close('Coverage hole also cuts infinite World Color', pixel(holes, u=0.75), SKY_COLOR)
+
+
+def test_world_visibility_coordinates(directory):
+    scene = setup_scene()
+    tree = make_world(scene, SKY_COLOR)
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    link_color(tree, gbuffer_final_color(output), PLATE_COLOR)
+    split_world_depth(tree, output)
+
+    geometry = tree.nodes.new('ShaderNodeNewGeometry')
+    camera = tree.nodes.new('ShaderNodeCameraData')
+    window = tree.nodes.new('ShaderNodeTexCoord')
+
+    def math_value(operation, a, b=0.0, c=0.0):
+        node = tree.nodes.new('ShaderNodeMath')
+        node.operation = operation
+        for socket, value in zip(node.inputs, (a, b, c)):
+            if isinstance(value, bpy.types.NodeSocket):
+                tree.links.new(value, socket)
+            else:
+                socket.default_value = value
+        return node.outputs[0]
+
+    position = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(geometry.outputs['Position'], position.inputs[0])
+    near_origin = math_value('LESS_THAN', math_value('ABSOLUTE', position.outputs['Z']), 2.0)
+    tree.links.new(math_value('MULTIPLY', near_origin, 3.0), output.inputs['Depth'])
+    # The shared camera-domain sample evaluates to zero depth in both passes.
+    procedural = render(scene, directory, 'world-procedural-position-depth')
+    assert_close('Procedural zero depth displays Final Color as sky', pixel(procedural), PLATE_COLOR)
+    assert pixel(procedural, 'Depth', 'Z') == (1e10,)
+
+    split_world_depth(tree, output)
+    normal = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(geometry.outputs['Normal'], normal.inputs[0])
+    xy = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(window.outputs['Window'], xy.inputs[0])
+    world_z = position.outputs['Z']
+    camera_depth = camera.outputs['View Z Depth']
+    same_position = math_value('COMPARE', math_value('ADD', world_z, camera_depth),
+                               scene.camera.location.z, 0.001)
+    camera_domain = math_value('LESS_THAN', world_z, -2.0)
+    camera_normal = math_value('GREATER_THAN', normal.outputs['Z'], 0.99)
+    window_mask = math_value('LESS_THAN', xy.outputs['Y'], 0.5)
+    coverage = math_value('MULTIPLY', same_position, camera_domain)
+    coverage = math_value('MULTIPLY', coverage, camera_normal)
+    tree.links.new(math_value('MULTIPLY', coverage, window_mask), output.inputs['Coverage'])
+
+    passes = render(scene, directory, 'world-visibility-coordinates')
+    for u, depth in ((0.25, (3.0,)), (0.75, (1e10,))):
+        assert_close('World visibility sample', pixel(passes, u=u, v=0.25), PLATE_COLOR)
+        assert_close('World visibility depth', pixel(passes, 'Depth', 'Z', u=u, v=0.25), depth)
+        assert_close('World visibility hole', pixel(passes, u=u, v=0.75), SKY_COLOR)
+        assert pixel(passes, 'Depth', 'Z', u=u, v=0.75) == (1e10,)
 
 
 def test_world_perspective_depth(directory):
@@ -385,6 +447,37 @@ def test_world_preserves_screen_raycast(directory):
     hidden = render(scene, directory, 'raycast-hidden-mesh')
     assert_close('Screen ray misses with mesh visibility off', pixel(hidden, u=0.25), (0.0, 0.0, 0.0, 1.0))
     assert_close('Hidden-from-raycast mesh stays visible', pixel(hidden, 'Depth', 'Z', u=0.25), (2.0,))
+
+    scene.eevee.use_raytracing = True
+    scene.eevee.use_fast_gi = False
+    scene.eevee.ray_tracing_method = 'SCREEN'
+    obj.visible_raycast = True
+    material.use_raytrace_refraction = True
+    depth_link = output.inputs['Depth'].links[0]
+    depth_value = depth_link.from_socket
+    world.links.remove(depth_link)
+    refracted = render(scene, directory, 'raycast-refraction-no-world-depth')
+    assert_close('First refraction layer reads mesh data without a virtual surface',
+                 pixel(refracted, u=0.25), (1.0,) * 4)
+    world.links.new(depth_value, output.inputs['Depth'])
+    refracted = render(scene, directory, 'raycast-refraction-first')
+    assert_close('First refraction layer reads the hidden target mesh',
+                 pixel(refracted, u=0.25), (1.0,) * 4)
+    assert_close('World still wins camera depth', pixel(refracted, 'Depth', 'Z', u=0.75), (3.0,))
+
+    previous_material = emission_material('Earlier refraction surface', MESH_COLOR)
+    previous_material.use_raytrace_refraction = True
+    previous = make_plane('Earlier refraction layer', previous_material, 1.0, size=1.0)
+    previous.location.xy = (0.85, 1.25)
+    previous.refraction_layer_index = 0
+    obj.refraction_layer_index = 1
+    refracted = render(scene, directory, 'raycast-refraction-second')
+    assert_close('Later refraction layer updates depth, identity and normal together',
+                 pixel(refracted, u=0.25), (1.0,) * 4)
+    obj.visible_raycast = False
+    hidden = render(scene, directory, 'raycast-refraction-hidden-mesh')
+    assert_close('Hide from Raycast excludes both quads from later-layer hits',
+                 pixel(hidden, u=0.25, v=0.2), (0.0, 0.0, 0.0, 1.0))
 
 
 def test_world_hardware_raycast(directory):
@@ -548,6 +641,52 @@ def make_light(scene, position, energy):
     scene.collection.objects.link(light)
     light.location = position
     return data
+
+
+def test_world_hardware_shadows(directory):
+    scene = setup_scene()
+    if not scene.eevee.is_hardware_raytracing_supported:
+        print('Skipping World hardware shadows: Vulkan ray queries are unavailable', flush=True)
+        return
+
+    scene.eevee.use_raytracing = True
+    scene.eevee.use_fast_gi = False
+    scene.eevee.use_shadows = True
+    scene.eevee.use_hardware_raytracing_shadows = True
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 4
+    light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
+    light.shadow_soft_size = 0.0
+    light.use_shadow_jitter = False
+
+    world = make_world(scene, (0.0, 0.0, 0.0, 1.0))
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    link_value(world, output.inputs['Depth'], 3.0)
+    link_color(world, output.inputs['Base Color'], (0.8, 0.8, 0.8, 1.0))
+    link_vector(world, output.inputs['Normal'], (0.0, 0.0, 1.0))
+    blocker = make_plane('World shadow caster', emission_material('Caster', MESH_COLOR), 4.0,
+                         size=0.45)
+    blocker.location.x = -0.5
+    mesh_material, mesh_tree, surface = material_tree('Ordinary mesh receiver')
+    principled = mesh_tree.nodes.new('ShaderNodeBsdfPrincipled')
+    mesh_tree.links.new(principled.outputs[0], surface.inputs['Surface'])
+    mesh = make_plane('Adjacent mesh receiver', mesh_material, 3.05, size=0.6)
+    mesh.location.x = 1.21
+
+    for method in ('PROBE', 'HARDWARE'):
+        scene.eevee.ray_tracing_method = method
+        light.use_shadow = False
+        lit = render(scene, directory, f'world-{method.lower()}-unoccluded')
+        light.use_shadow = True
+        shaded = render(scene, directory, f'world-{method.lower()}-shadowed')
+        assert_close(f'{method} virtual receiver depth', pixel(shaded, 'Depth', 'Z'), (3.0,))
+        unoccluded, occluded = pixel(lit)[0], pixel(shaded)[0]
+        assert unoccluded > 0.05 and occluded < unoccluded * 0.25, (method, unoccluded, occluded)
+        for u, depth in ((0.65, 3.0), (0.8, 2.95)):
+            assert_close(f'{method} unoccluded sample depth', pixel(shaded, 'Depth', 'Z', u=u), (depth,))
+            assert pixel(shaded, u=u)[0] > 0.02
+            assert_close(f'{method} keeps unoccluded sample lit', pixel(shaded, u=u),
+                         pixel(lit, u=u), tolerance=0.02)
 
 
 def test_pbr(directory):
@@ -909,9 +1048,11 @@ def main():
         test_object(path)
         test_float_socket_pass_isolation(path)
         test_world(path)
+        test_world_visibility_coordinates(path)
         test_world_perspective_depth(path)
         test_world_preserves_screen_raycast(path)
         test_world_hardware_raycast(path)
+        test_world_hardware_shadows(path)
         test_world_stencil_feedback(path)
         test_pbr(path)
         test_pbr_standalone_mesh(path)

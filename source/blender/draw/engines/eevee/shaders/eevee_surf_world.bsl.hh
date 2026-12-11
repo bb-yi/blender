@@ -103,15 +103,8 @@ void surf_world([[resource_table]] KernelGlobals &kg,
 
   ShadingData sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
 
-  /* View position is passed to keep accuracy. */
-  sd.N = view.normal_view_to_world(view.view_incident_vector(interp.P));
-  sd.Ni = sd.N;
-  sd.Ng = sd.N;
-  sd.P = -sd.N;
-  sd.world_view_position = interp.P;
-  attrib_load(WorldPoint{sd.P});
-
 #ifdef MAT_GBUFFER_WORLD_SKY
+  attrib_load(WorldPoint{sd.P});
   float2 uv = gbuffer_world_camera_uv(kg, sd);
   if (any(lessThan(uv, float2(0.0f))) || any(greaterThan(uv, float2(1.0f)))) {
     gpu_discard_fragment();
@@ -135,6 +128,13 @@ void surf_world([[resource_table]] KernelGlobals &kg,
   gpu_discard_fragment();
 #  endif
 #else
+  /* The ordinary World remains a directional background. */
+  sd.N = view.normal_view_to_world(view.view_incident_vector(interp.P));
+  sd.Ni = sd.N;
+  sd.Ng = sd.N;
+  sd.P = -sd.N;
+  sd.world_view_position = interp.P;
+  attrib_load(WorldPoint{sd.P});
   nodetree_surface(kg, sd, 0.0f);
 
   frag_out.background = surf_world_background_color(

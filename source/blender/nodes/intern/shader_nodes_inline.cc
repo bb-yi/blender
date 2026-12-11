@@ -620,9 +620,6 @@ class ShaderNodesInliner {
         this->schedule_socket(input);
       }
       this->evaluate_scheduled_sockets();
-      if (output.custom1 & SHD_GBUFFER_OUTPUT_LEGACY_PBR) {
-        params_.gbuffer_surface = GBufferSurface::PBR;
-      }
       for (const SocketInContext &input : pbr_inputs) {
         /* A link can be folded to the socket's default value and still request PBR. */
         if (has_effective_link(input)) {

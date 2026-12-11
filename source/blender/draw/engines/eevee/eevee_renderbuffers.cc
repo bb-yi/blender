@@ -101,7 +101,7 @@ int RenderBuffers::acquire(int2 extent)
                                   inst_.pipelines.deferred.has_world_surface() ||
                                   inst_.pipelines.deferred.uses_hardware_shadow_prepass();
   if (inst_.pipelines.has_raycast) {
-    raycast_depth_tx.acquire_2d(extent, depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    raycast_depth_tx.acquire_2d(extent, depth_format, usage_attachment_read);
     object_id_tx.acquire_2d(extent, object_id_format, usage_attachment_read);
   }
   else {
@@ -228,7 +228,7 @@ void RenderBuffers::raycast_use_prepass()
 
 void RenderBuffers::raycast_snapshot_prepass()
 {
-  constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
+  constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT;
   raycast_normal_snapshot_tx_.acquire_2d(extent_, prepass_normal_format, usage);
   raycast_object_id_snapshot_tx_.acquire_2d(extent_, object_id_format, usage);
   GPU_texture_copy(raycast_normal_snapshot_tx_, prepass_normal_tx);
@@ -236,6 +236,17 @@ void RenderBuffers::raycast_snapshot_prepass()
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
   raycast_normal_tx = raycast_normal_snapshot_tx_.gpu_texture();
   raycast_object_id_tx = raycast_object_id_snapshot_tx_.gpu_texture();
+}
+
+gpu::FrameBuffer *RenderBuffers::raycast_mesh_framebuffer()
+{
+  if (raycast_normal_tx == prepass_normal_tx.gpu_texture()) {
+    return nullptr;
+  }
+  raycast_fb_.ensure(GPU_ATTACHMENT_TEXTURE(raycast_depth_tx),
+                     GPU_ATTACHMENT_TEXTURE(raycast_normal_snapshot_tx_),
+                     GPU_ATTACHMENT_TEXTURE(raycast_object_id_snapshot_tx_));
+  return raycast_fb_;
 }
 
 gpu::TextureFormat RenderBuffers::vector_tx_format()

@@ -1508,11 +1508,7 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
 #if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
     /* Sample the plate in the unjittered camera, independently of the reconstructed depth. */
     coords.screen.xy = gbuffer_world_camera_uv(kg, sd);
-#  if defined(MAT_GBUFFER_WORLD_SURFACE)
     coords.camera = camera_matrices.point_world_to_view(P);
-#  else
-    coords.camera = camera_matrices.normal_world_to_view(P);
-#  endif
 #else
     if (kg.pipe.is_world) [[static_branch]] {
       coords.camera = camera_matrices.normal_world_to_view(P);
@@ -1543,14 +1539,15 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
   }
   coords.camera.z = -coords.camera.z;
 
+#if !defined(MAT_GBUFFER_WORLD_SURFACE) && !defined(MAT_GBUFFER_WORLD_SKY)
   if (kg.pipe.is_world) [[static_branch]] {
     coords.reflect = N;
     coords.incoming = -P;
+    return coords;
   }
-  else {
-    coords.incoming = coordinate_incoming(kg, sd, P);
-    coords.reflect = -reflect(coords.incoming, N);
-  }
+#endif
+  coords.incoming = coordinate_incoming(kg, sd, P);
+  coords.reflect = -reflect(coords.incoming, N);
   return coords;
 }
 

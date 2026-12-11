@@ -215,8 +215,13 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
 #ifndef MAT_GBUFFER_WORLD_SURFACE
   cryptomatte.store(out_texel, kg.nt.node_tree.crypto_hash, resource_id);
 #endif
+#ifdef MAT_GBUFFER_COLOR
+  /* Overwrite emission from any earlier layer at the pixels won by Final Color. */
+  render_passes.store_color(out_texel, uni.uniform_buf.render_pass.emission_id, float4(0.0f));
+#else
   render_passes.store_color(
       out_texel, uni.uniform_buf.render_pass.emission_id, float4(sd.emission, 1.0f));
+#endif
 
   bool has_light_passes = false;
   if (pipe.use_lighting_nodes) [[static_branch]] {

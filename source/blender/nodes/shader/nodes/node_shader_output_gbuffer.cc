@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "BKE_context.hh"
+#include "BKE_node_runtime.hh"
 
 #include "BLT_translation.hh"
 
@@ -117,6 +118,22 @@ static void node_declare(NodeDeclarationBuilder &b)
 
 static void node_draw(ui::Layout &layout, bContext *context, PointerRNA *ptr)
 {
+  const bNode &node = *static_cast<bNode *>(ptr->data);
+  const bNodeTree &tree = node.owner_tree();
+  tree.ensure_topology_cache();
+  const bNodeSocket *color = node.input_by_identifier("Color"_ustr);
+  const bool has_color = color != nullptr && color->is_available() &&
+                         color->is_logically_linked();
+  bool has_pbr = false;
+  for (const bNodeSocket *input : node.input_sockets()) {
+    const SocketDeclaration *declaration = input->runtime->declaration;
+    if (input->is_available() && input->is_logically_linked() && declaration &&
+        declaration->parent && declaration->parent->name == "PBR"_ustr)
+    {
+      has_pbr = true;
+    }
+  }
+  layout.label(has_color ? "Final Color" : has_pbr ? "PBR" : "Material Surface", 0);
   if (CTX_wm_space_node(context) && world_shader_nodes_poll(context)) {
     ui::template_id(&layout, context, ptr, "surface_material", nullptr, nullptr, nullptr);
   }

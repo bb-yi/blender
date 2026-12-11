@@ -8,6 +8,7 @@
 
 #define DNA_DEPRECATED_ALLOW
 
+#include "DNA_anim_types.h"
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
 #include "DNA_camera_types.h"
@@ -27,15 +28,21 @@
 #include "DNA_windowmanager_types.h"
 
 #include "BLI_listbase_iterator.hh"
+#include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
 #include "BLI_string_ref.hh"
+#include "BLI_string_utf8.hh"
 #include "BLI_sys_types.hh"
 
 #include "BKE_attribute.h"
 #include "BKE_attribute.hh"
+#include "BKE_anim_data.hh"
 #include "BKE_camera.h"
 #include "BKE_colorband.hh"
 #include "BKE_compositor.hh"
+#include "BKE_fcurve.hh"
+#include "BKE_fcurve_driver.h"
 #include "BKE_idprop.hh"
 #include "BKE_main.hh"
 #include "BKE_mesh_legacy_convert.hh"
@@ -45,6 +52,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_screen.hh"
+#include "MEM_guardedalloc.h"
 
 #include "NOD_geometry_nodes_srna.hh"
 
@@ -60,6 +68,73 @@
 namespace blender {
 
 // static CLG_LogRef LOG = {"blend.doversion"};
+
+static void version_gbuffer_pbr_link(bNodeTree &tree, bNode &output)
+{
+  output.custom1 &= ~SHD_GBUFFER_OUTPUT_LEGACY_PBR;
+  bNodeSocket *roughness = bke::node_find_socket(output, SOCK_IN, "Roughness"_ustr);
+  if (roughness == nullptr) {
+    return;
+  }
+
+  for (const bNodeLink &link : tree.links) {
+    if (link.tonode == &output && link.is_used() && link.tosock != nullptr &&
+        !ELEM(UString(link.tosock->identifier), "Color"_ustr, "Depth"_ustr, "Normal"_ustr,
+              "Coverage"_ustr))
+    {
+      return;
+    }
+  }
+
+  bNode *source = bke::node_add_static_node(nullptr, tree, SH_NODE_VALUE);
+  BLI_strncpy_utf8(source->label, "PBR Roughness", sizeof(source->label));
+  source->parent = output.parent;
+  source->location[0] = output.location[0] - source->width - 40.0f;
+  source->location[1] = output.location[1] - 120.0f;
+  bNodeSocket &value = *source->outputs.first();
+  value.default_value_typed<bNodeSocketValueFloat>()->value =
+      roughness->default_value_typed<bNodeSocketValueFloat>()->value;
+
+  /* Keep old keyframes and drivers on the original socket, even while a new link uses it. */
+  char escaped_name[sizeof(output.name) * 2];
+  char input_path[sizeof(escaped_name) + 64];
+  BLI_str_escape(escaped_name, output.name, sizeof(escaped_name));
+  int roughness_index = 0;
+  for (bNodeSocket &input : output.inputs) {
+    if (&input == roughness) {
+      break;
+    }
+    roughness_index++;
+  }
+  BLI_snprintf(input_path,
+               sizeof(input_path),
+               "nodes[\"%s\"].inputs[%d].default_value",
+               escaped_name,
+               roughness_index);
+  bool animated = false;
+  BKE_fcurves_id_cb(&tree.id, [&](ID *, FCurve *curve) {
+    animated |= curve->rna_path() == input_path;
+  });
+  if (animated) {
+    char value_path[sizeof(input_path)];
+    BLI_str_escape(escaped_name, source->name, sizeof(escaped_name));
+    BLI_snprintf(value_path, sizeof(value_path), "nodes[\"%s\"].outputs[0].default_value",
+                 escaped_name);
+    AnimData *adt = BKE_animdata_ensure_id(&tree.id);
+    FCurve *curve = BKE_fcurve_create();
+    curve->rna_path_set(value_path);
+    curve->driver = MEM_new<ChannelDriver>(__func__);
+    curve->driver->type = DRIVER_TYPE_AVERAGE;
+    DriverVar *variable = driver_add_new_variable(curve->driver);
+    driver_change_variable_type(variable, DVAR_TYPE_SINGLE_PROP);
+    variable->targets[0].id = &tree.id;
+    variable->targets[0].idtype = ID_NT;
+    variable->targets[0].rna_path = BLI_strdup(input_path);
+    BLI_addtail(&adt->drivers, curve);
+  }
+
+  version_node_add_link(tree, *source, value, output, *roughness);
+}
 
 static void do_version_set_grease_pencil_colors_options_to_inputs(bNodeTree &ntree, bNode &node)
 {
@@ -340,6 +415,22 @@ void do_versions_after_linking_503(FileData * /*fd*/, Main *bmain)
         }
       }
     }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 35)) {
+    FOREACH_NODETREE_BEGIN (bmain, tree, id) {
+      if (tree->type != NTREE_SHADER) {
+        continue;
+      }
+      for (bNode &node : tree->nodes) {
+        if (node.type_legacy == SH_NODE_OUTPUT_GBUFFER &&
+            (node.custom1 & SHD_GBUFFER_OUTPUT_LEGACY_PBR))
+        {
+          version_gbuffer_pbr_link(*tree, node);
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   /**

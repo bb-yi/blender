@@ -153,9 +153,6 @@ void init_globals_pointcloud(const VertOutPointcloud &ptcloud_interp, ShadingDat
   sd.frag_co = fragment_co;
   sd.front_facing = front_face;
   sd.P = interp.P;
-#ifdef MAT_GBUFFER_WORLD_SURFACE
-  sd.world_view_position = view.point_world_to_view(interp.P);
-#endif
   sd.depth_offset_base_view_z = view.point_world_to_view(interp.P).z;
   sd.forward_lighting_P = sd.P;
   sd.Ni = interp.N;
@@ -192,6 +189,17 @@ void init_globals_pointcloud(const VertOutPointcloud &ptcloud_interp, ShadingDat
   if (uni.pipeline_buf.is_main_view_inverted) {
     sd.Ng = -sd.Ng;
   }
+#endif
+#if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
+  sd.world_view_position = interp.P;
+  sd.P = view.point_view_to_world(sd.world_view_position);
+  sd.displacement_base = sd.P;
+  sd.depth_offset_base_view_z = sd.world_view_position.z;
+  sd.forward_lighting_P = sd.P;
+  sd.ray_length = length(sd.world_view_position);
+  sd.N = view.normal_view_to_world(view.view_incident_vector(sd.world_view_position));
+  sd.Ni = sd.N;
+  sd.Ng = sd.N;
 #endif
   return sd;
 }
@@ -457,7 +465,6 @@ bool material_gbuffer_prepare(KernelGlobals &kg, ShadingData &sd, float &out_dep
   sd.N = normal;
   sd.Ni = normal;
 #  ifdef MAT_GBUFFER_WORLD_SURFACE
-  sd.displacement_base = sd.P;
   attrib_load_world_surface(WorldPoint{sd.P});
 #  endif
   return covered;

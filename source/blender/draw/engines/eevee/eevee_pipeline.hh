@@ -266,7 +266,8 @@ class Prepass {
   void init(DRWState extra_state = DRW_STATE_NO_DRAW,
             bool supports_motion_vectors = true,
             bool supports_raycast_visibility = true,
-            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {});
+            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {},
+            bool separate_raycast_pass = false);
 
   PassMain::Sub *add(const SurfaceDrawState &state,
                      GPUMaterial *gpumat,
@@ -276,7 +277,10 @@ class Prepass {
 
   void end_sync(bool needs_receiver_normals = false, bool write_hwrt_receiver_id = false);
 
-  void render(View &view, gpu::Texture *fb_depth_tx, bool can_raycast);
+  void render(View &view,
+              gpu::Texture *fb_depth_tx,
+              bool can_raycast,
+              gpu::FrameBuffer *raycast_mesh_fb = nullptr);
 };
 
 /** \} */
@@ -734,7 +738,7 @@ class DeferredLayer : DeferredLayerBase {
                           data);
   }
 
-  void begin_sync();
+  void begin_sync(bool refraction_layer = false);
   void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
   void world_surface_sync(blender::Material *material,
                           GPUMaterial *prepass,

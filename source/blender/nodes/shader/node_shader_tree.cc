@@ -1106,6 +1106,23 @@ const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)
   return first && !first->is_muted() ? first : nullptr;
 }
 
+bool ntreeShaderGBufferOutputHasInputs(const bNode &node)
+{
+  node.owner_tree().ensure_topology_cache();
+  for (const bNodeSocket *socket : node.input_sockets()) {
+    if (!socket->is_available()) {
+      continue;
+    }
+    if (socket->is_logically_linked() ||
+        (socket->identifier == "Coverage"_ustr &&
+         socket->default_value_typed<bNodeSocketValueFloat>()->value < 0.5f))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 bNodeTree *npr_tree_get_from_mat(Material *material)
 {
   if (material == nullptr) {

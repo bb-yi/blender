@@ -41,16 +41,13 @@ namespace eevee {
 
   const ViewMatrices view = views.get(0);
 #if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)
-  /* Keep the camera ray coordinate near the origin even with a large camera clip range. */
+  /* Geometry and camera nodes use a common camera-domain sample. Finite World position is
+   * reconstructed from Depth after coverage has been evaluated in this domain. */
   const float3 view_position = view.point_ndc_to_view(float3(x, y, 0.0f));
+  interp.P = view_position;
 #  ifdef MAT_GBUFFER_WORLD_SURFACE
-  interp.P = view.point_view_to_world(view_position);
-  interp.P_base = interp.P;
-  interp.N = view.normal_view_to_world(float3(0.0f, 0.0f, 1.0f));
   /* The fragment shader writes the real depth. Rasterize inside the depth clipping bounds. */
   out_position.z = 0.0f;
-#  else
-  interp.P = view_position;
 #  endif
 #else
   /* Pass view position to keep accuracy. */
