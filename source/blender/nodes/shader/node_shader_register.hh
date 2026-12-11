@@ -128,6 +128,7 @@ void register_node_type_sh_screen_derivative();
 void register_node_type_sh_script();
 void register_node_type_sh_script_expression();
 void register_node_type_sh_sepcolor();
+void register_node_type_sh_set_alpha();
 void register_node_type_sh_sepxyz();
 void register_node_type_sh_shadertorgb();
 void register_node_type_sh_shadow_raycast();

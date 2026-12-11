@@ -131,6 +131,7 @@ void register_shader_nodes()
   register_node_type_sh_script();
   register_node_type_sh_script_expression();
   register_node_type_sh_sepcolor();
+  register_node_type_sh_set_alpha();
   register_node_type_sh_sepxyz();
   register_node_type_sh_shadertorgb();
   register_node_type_sh_shadow_raycast();

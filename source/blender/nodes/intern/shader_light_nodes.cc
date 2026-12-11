@@ -47,6 +47,7 @@ bool light_eevee_shader_node_type_supported(const StringRefNull idname)
       "ShaderNodeWavelength",
       "ShaderNodeCombineColor",
       "ShaderNodeSeparateColor",
+      "ShaderNodeSetAlpha",
       "ShaderNodeRGBToBW",
       "ShaderNodeTexBrick",
       "ShaderNodeTexChecker",

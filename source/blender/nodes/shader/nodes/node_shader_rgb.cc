@@ -8,6 +8,9 @@
 
 #include "node_shader_util.hh"
 
+#include "BKE_context.hh"
+#include "RE_engine.h"
+#include "RNA_access.hh"
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
@@ -26,6 +29,17 @@ static void node_declare(NodeDeclarationBuilder &b)
         template_color_picker(
             &col, &params.socket_ptr, "default_value", true, false, false, false);
         col.prop(&params.socket_ptr, "default_value", ui::ITEM_R_SLIDER, "", ICON_NONE);
+        const RenderEngineType *engine = CTX_data_engine_type(&params.C);
+        if (engine != nullptr && STREQ(engine->idname, "CYCLES")) {
+          col.label(IFACE_("Cycles ignores Alpha"), ICON_INFO);
+        }
+        col.prop(&params.socket_ptr,
+                 RNA_struct_find_property(&params.socket_ptr, "default_value"),
+                 3,
+                 0,
+                 UI_ITEM_NONE,
+                 IFACE_("Alpha"),
+                 ICON_NONE);
       });
 }
 

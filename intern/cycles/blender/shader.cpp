@@ -1402,6 +1402,13 @@ static void add_nodes_inlined(Scene *scene,
         output_map[output] = zero->outputs[0];
       }
     }
+    else if (b_node->is_type("ShaderNodeSetAlpha"_ustr)) {
+      ConvertNode *proxy = graph->create_node<ConvertNode>(SocketType::COLOR, SocketType::COLOR, true);
+      blender::bNodeSocket &color = b_node->input_socket(0);
+      input_map.emplace(&color, proxy->inputs[0]);
+      set_default_value(proxy->inputs[0], color, b_data, b_ntree.id);
+      output_map[&b_node->output_socket(0)] = proxy->outputs[0];
+    }
     else if (b_node->is_group()) {
       blender::bNodeTree *b_group_ntree = blender::id_cast<blender::bNodeTree *>(b_node->id);
 
@@ -1510,6 +1517,16 @@ static void add_nodes_inlined(Scene *scene,
         for (blender::bNodeSocket *b_output : b_node->output_sockets()) {
           if (!b_output->is_available()) {
             /* Skip unavailable sockets. */
+            continue;
+          }
+          if (b_node->is_type("ShaderNodeSeparateColor"_ustr) &&
+              blender::StringRef(b_output->identifier) == "Alpha")
+          {
+            if (b_output->is_directly_linked()) {
+              ValueNode *opaque = graph->create_node<ValueNode>();
+              opaque->set_value(1.0f);
+              output_map[b_output] = opaque->output("Value");
+            }
             continue;
           }
           ShaderOutput *output = node_find_output_by_name(*b_node, node, *b_output);

@@ -9,6 +9,11 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "BKE_context.hh"
+#include "NOD_node_extra_info.hh"
+#include "RE_engine.h"
+#include "UI_resources.hh"
+
 namespace blender {
 
 static void node_combsep_color_init(bNodeTree * /*tree*/, bNode *node)
@@ -16,6 +21,20 @@ static void node_combsep_color_init(bNodeTree * /*tree*/, bNode *node)
   NodeCombSepColor *data = MEM_new<NodeCombSepColor>(__func__);
   data->mode = NODE_COMBSEP_COLOR_RGB;
   node->storage = data;
+}
+
+static void node_combsep_color_extra_info(nodes::NodeExtraInfoParams &params)
+{
+  const RenderEngineType *engine = CTX_data_engine_type(&params.C);
+  if (engine == nullptr || !STREQ(engine->idname, "CYCLES")) {
+    return;
+  }
+  nodes::NodeExtraInfoRow row;
+  row.text = params.node.type_legacy == SH_NODE_COMBINE_COLOR ?
+                 IFACE_("Cycles ignores Alpha") :
+                 IFACE_("Cycles outputs Alpha 1.0");
+  row.icon = ICON_INFO;
+  params.rows.append(std::move(row));
 }
 
 /* **************** SEPARATE COLOR ******************** */
@@ -58,6 +77,7 @@ static void sh_node_sepcolor_declare(NodeDeclarationBuilder &b)
         return CTX_IFACE_(BLT_I18NCONTEXT_COLOR, "Value");
     }
   });
+  b.add_output<decl::Float>("Alpha"_ustr);
 }
 
 static const char *gpu_shader_get_name(int mode)
@@ -92,6 +112,9 @@ static int gpu_shader_sepcolor(GPUMaterial *mat,
 NODE_SHADER_MATERIALX_BEGIN
 #ifdef WITH_MATERIALX
 {
+  if (STREQ(socket_out_->identifier, "Alpha")) {
+    return val(1.0f);
+  }
   int mode = static_cast<NodeCombSepColor *>(node_->storage)->mode;
   NodeItem color = get_input_value("Color", NodeItem::Type::Color3);
 
@@ -131,6 +154,7 @@ void register_node_type_sh_sepcolor()
   ntype.enum_name_legacy = "SEPARATE_COLOR";
   ntype.nclass = NODE_CLASS_CONVERTER;
   ntype.declare = file_ns::sh_node_sepcolor_declare;
+  ntype.get_extra_info = node_combsep_color_extra_info;
   ntype.initfunc = node_combsep_color_init;
   bke::node_type_storage(
       ntype, "NodeCombSepColor", node_free_standard_storage, node_copy_standard_storage);
@@ -194,6 +218,11 @@ static void sh_node_combcolor_declare(NodeDeclarationBuilder &b)
             return CTX_IFACE_(BLT_I18NCONTEXT_COLOR, "Value");
         }
       });
+  b.add_input<decl::Float>("Alpha"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR);
   b.add_output<decl::Color>("Color"_ustr);
 }
 
@@ -272,12 +301,65 @@ void register_node_type_sh_combcolor()
   ntype.enum_name_legacy = "COMBINE_COLOR";
   ntype.nclass = NODE_CLASS_CONVERTER;
   ntype.declare = file_ns::sh_node_combcolor_declare;
+  ntype.get_extra_info = node_combsep_color_extra_info;
   ntype.initfunc = node_combsep_color_init;
   bke::node_type_storage(
       ntype, "NodeCombSepColor", node_free_standard_storage, node_copy_standard_storage);
   ntype.gpu_fn = file_ns::gpu_shader_combcolor;
   ntype.materialx_fn = file_ns::node_shader_materialx;
 
+  bke::node_register_type(ntype);
+}
+
+namespace nodes::node_shader_set_alpha_cc {
+
+static void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Color>("Color"_ustr)
+      .default_value({0.8f, 0.8f, 0.8f, 1.0f})
+      .is_default_link_socket();
+  b.add_input<decl::Float>("Alpha"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .no_muted_links();
+  b.add_output<decl::Color>("Color"_ustr);
+}
+
+static int node_gpu(GPUMaterial *mat,
+                    bNode *node,
+                    bNodeExecData * /*execdata*/,
+                    GPUNodeStack *in,
+                    GPUNodeStack *out)
+{
+  return GPU_stack_link(mat, node, "node_set_alpha", in, out);
+}
+
+NODE_SHADER_MATERIALX_BEGIN
+#ifdef WITH_MATERIALX
+{
+  return get_input_value("Color", NodeItem::Type::Color3);
+}
+#endif
+NODE_SHADER_MATERIALX_END
+
+}  // namespace nodes::node_shader_set_alpha_cc
+
+void register_node_type_sh_set_alpha()
+{
+  namespace file_ns = nodes::node_shader_set_alpha_cc;
+
+  static bke::bNodeType ntype;
+  sh_node_type_base(&ntype, "ShaderNodeSetAlpha"_ustr, SH_NODE_SET_ALPHA);
+  ntype.ui_name = "Set Alpha";
+  ntype.ui_description = "Replace the alpha component of a color";
+  ntype.enum_name_legacy = "SET_ALPHA";
+  ntype.nclass = NODE_CLASS_CONVERTER;
+  ntype.declare = file_ns::node_declare;
+  ntype.add_ui_poll = eevee_shader_nodes_poll;
+  ntype.gpu_fn = file_ns::node_gpu;
+  ntype.materialx_fn = file_ns::node_shader_materialx;
   bke::node_register_type(ntype);
 }
 

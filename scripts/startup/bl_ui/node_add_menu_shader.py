@@ -90,6 +90,7 @@ def light_eevee_shader_node_type_supported(node_idname):
         "ShaderNodeWavelength",
         "ShaderNodeCombineColor",
         "ShaderNodeSeparateColor",
+        "ShaderNodeSetAlpha",
         "ShaderNodeRGBToBW",
         "ShaderNodeTexBrick",
         "ShaderNodeTexChecker",
@@ -648,6 +649,7 @@ class NODE_MT_shader_node_color_base(node_add_menu.NodeMenu):
             layout.separator()
             self.node_operator(layout, "ShaderNodeCombineColor")
             self.node_operator(layout, "ShaderNodeSeparateColor")
+            self.node_operator(layout, "ShaderNodeSetAlpha")
             layout.separator()
             self.node_operator(layout, "ShaderNodeRGBToBW")
             return
@@ -667,6 +669,7 @@ class NODE_MT_shader_node_color_base(node_add_menu.NodeMenu):
         layout.separator()
         self.node_operator(layout, "ShaderNodeCombineColor")
         self.node_operator(layout, "ShaderNodeSeparateColor")
+        self.node_operator(layout, "ShaderNodeSetAlpha", poll=eevee_shader_nodes_poll(context))
         layout.separator()
         self.node_operator(layout, "ShaderNodeRGBToBW")
         self.node_operator(layout, "ShaderNodeShaderToRGB", poll=object_eevee_shader_nodes_poll(context))

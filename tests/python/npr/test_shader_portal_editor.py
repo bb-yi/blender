@@ -240,12 +240,25 @@ def wire_roundtrip(engine):
         tree.links.new(socket(chosen.outputs), emission.inputs['Color'])
         mixed = pixel(f"{label}_portal")
         assert min(mixed) > 0.05
+        if to_type == 'RGBA':
+            separate = tree.nodes.new('ShaderNodeSeparateColor')
+            tree.links.new(socket(chosen.outputs), separate.inputs['Color'])
+            tree.links.new(separate.outputs['Alpha'], emission.inputs['Color'])
+            near(pixel(f"{label}_portal_alpha"), (1.0, 1.0, 1.0))
+            tree.links.new(socket(chosen.outputs), emission.inputs['Color'])
         with editor(tree):
             select(tree, chosen)
             assert bpy.ops.node.shader_portal_to_links() == {'FINISHED'}
         assert other in tree.nodes[:]
-        assert emission.inputs['Color'].links[0].from_node.bl_idname == converter
+        conversion = emission.inputs['Color'].links[0].from_node
+        assert conversion.bl_idname == converter
         near(pixel(f"{label}_restored"), mixed)
+        if to_type == 'RGBA':
+            alpha = conversion.inputs['Alpha']
+            assert not alpha.is_linked and alpha.default_value == 1.0
+            tree.links.new(separate.outputs['Alpha'], emission.inputs['Color'])
+            near(pixel(f"{label}_restored_alpha"), (1.0, 1.0, 1.0))
+            tree.nodes.remove(separate)
 
 
 def repeat_roundtrip():

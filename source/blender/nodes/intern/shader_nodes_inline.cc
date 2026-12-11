@@ -77,8 +77,11 @@ bNodeSocket *add_shader_portal_conversion(bNodeTree &tree,
   }
   bNode &combine = add_node(to == SOCK_RGBA ? "ShaderNodeCombineColor"_ustr :
                                              "ShaderNodeCombineXYZ"_ustr);
-  for (bNodeSocket &input : combine.inputs) {
-    bke::node_add_link(tree, *components_node, *component, combine, input);
+  /* Convert the three components. Combine Color supplies its own default alpha. */
+  bNodeSocket *input = combine.inputs.first();
+  for ([[maybe_unused]] const int i : IndexRange(3)) {
+    bke::node_add_link(tree, *components_node, *component, combine, *input);
+    input = input->next;
     if (from != SOCK_FLOAT) {
       component = component->next;
     }
