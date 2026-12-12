@@ -2682,44 +2682,9 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
         "sub-function");
   }
 
-  /* Force cast to return type. */
-  switch (return_type) {
-    case GPU_FLOAT:
-      GPU_link(material, "set_value", *link, link);
-      break;
-    case GPU_INT:
-      GPU_link(material, "set_int", *link, link);
-      break;
-    case GPU_INT2:
-      GPU_link(material, "set_int2", *link, link);
-      break;
-    case GPU_INT3:
-      GPU_link(material, "set_int3", *link, link);
-      break;
-    case GPU_INT4:
-      GPU_link(material, "set_int4", *link, link);
-      break;
-    case GPU_UINT:
-      GPU_link(material, "set_uint", *link, link);
-      break;
-    case GPU_UINT2:
-      GPU_link(material, "set_uint2", *link, link);
-      break;
-    case GPU_UINT3:
-      GPU_link(material, "set_uint3", *link, link);
-      break;
-    case GPU_UINT4:
-      GPU_link(material, "set_uint4", *link, link);
-      break;
-    case GPU_VEC3:
-      GPU_link(material, "set_rgb", *link, link);
-      break;
-    case GPU_VEC4:
-      GPU_link(material, "set_rgba", *link, link);
-      break;
-    default:
-      BLI_assert(0);
-      break;
+  const char *set_function = GPU_material_set_function(return_type);
+  if (!set_function || !GPU_link(material, set_function, *link, link)) {
+    return nullptr;
   }
 
   GPUNodeGraphFunctionLink *func_link = MEM_new_zeroed<GPUNodeGraphFunctionLink>(__func__);
@@ -2734,22 +2699,6 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
   BLI_addtail(&material->graph.material_functions, func_link);
 
   return func_link->name;
-}
-
-static bool gpu_material_sub_function_type_supported(const GPUType type)
-{
-  return ELEM(type,
-              GPU_FLOAT,
-              GPU_INT,
-              GPU_INT2,
-              GPU_INT3,
-              GPU_INT4,
-              GPU_VEC3,
-              GPU_VEC4,
-              GPU_UINT,
-              GPU_UINT2,
-              GPU_UINT3,
-              GPU_UINT4);
 }
 
 char *GPU_material_split_sub_function_multi(GPUMaterial *material,
@@ -2767,15 +2716,15 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
   }
 
   for (const GPUType type : input_types) {
-    BLI_assert(gpu_material_sub_function_type_supported(type));
-    if (!gpu_material_sub_function_type_supported(type)) {
+    BLI_assert(GPU_material_set_function(type));
+    if (!GPU_material_set_function(type)) {
       return nullptr;
     }
   }
   for (const GPUMaterialFunctionOutput &output : outputs) {
-    BLI_assert(gpu_material_sub_function_type_supported(output.type));
+    BLI_assert(GPU_material_set_function(output.type));
     BLI_assert(output.link != nullptr && *output.link != nullptr);
-    if (!gpu_material_sub_function_type_supported(output.type) || output.link == nullptr ||
+    if (!GPU_material_set_function(output.type) || output.link == nullptr ||
         *output.link == nullptr)
     {
       return nullptr;
@@ -2799,46 +2748,7 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
       continue;
     }
     GPUNodeLink *serialized = nullptr;
-    bool linked = false;
-    switch (output.type) {
-      case GPU_FLOAT:
-        linked = GPU_link(material, "set_value", source, &serialized);
-        break;
-      case GPU_INT:
-        linked = GPU_link(material, "set_int", source, &serialized);
-        break;
-      case GPU_INT2:
-        linked = GPU_link(material, "set_int2", source, &serialized);
-        break;
-      case GPU_INT3:
-        linked = GPU_link(material, "set_int3", source, &serialized);
-        break;
-      case GPU_INT4:
-        linked = GPU_link(material, "set_int4", source, &serialized);
-        break;
-      case GPU_UINT:
-        linked = GPU_link(material, "set_uint", source, &serialized);
-        break;
-      case GPU_UINT2:
-        linked = GPU_link(material, "set_uint2", source, &serialized);
-        break;
-      case GPU_UINT3:
-        linked = GPU_link(material, "set_uint3", source, &serialized);
-        break;
-      case GPU_UINT4:
-        linked = GPU_link(material, "set_uint4", source, &serialized);
-        break;
-      case GPU_VEC3:
-        linked = GPU_link(material, "set_rgb", source, &serialized);
-        break;
-      case GPU_VEC4:
-        linked = GPU_link(material, "set_rgba", source, &serialized);
-        break;
-      default:
-        BLI_assert_unreachable();
-        break;
-    }
-    if (!linked) {
+    if (!GPU_link(material, GPU_material_set_function(output.type), source, &serialized)) {
       return nullptr;
     }
     shared_serialized.add_new(key, serialized);

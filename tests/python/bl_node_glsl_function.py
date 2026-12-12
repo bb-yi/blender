@@ -1795,11 +1795,6 @@ class GLSLFunctionNodeTest(unittest.TestCase):
                 "vec4 bad_inout(float value){return vec4(helper(value));}\n",
             ),
             (
-                "bad_matrix",
-                "/* @glsl_closure v1\n*/\nmat3 helper(mat3 value){return value;}\n"
-                "vec4 bad_matrix(float value){return vec4(helper(mat3(value))[0], 1.0);}\n",
-            ),
-            (
                 "bad_sampler",
                 "/* @glsl_closure v1\n*/\nvec4 helper(sampler2D image, vec2 uv){\n"
                 "  return texture(image, uv);\n"

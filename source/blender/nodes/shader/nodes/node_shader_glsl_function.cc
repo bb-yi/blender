@@ -24,6 +24,7 @@
 
 #include "node_exec.hh"
 #include "node_shader_util.hh"
+#include "NOD_shader_numeric.hh"
 
 #include "BLO_read_write.hh"
 
@@ -5340,18 +5341,10 @@ namespace blender
 
     static bool glsl_closure_boundary_type_supported(const GLSLBoundaryType type)
     {
-      return ELEM(type,
-        GLSLBoundaryType::Float,
-        GLSLBoundaryType::Int,
-        GLSLBoundaryType::Bool,
-        GLSLBoundaryType::Vec2,
-        GLSLBoundaryType::Vec3,
-        GLSLBoundaryType::Vec4);
+      return ELEM(type, GLSLBoundaryType::Float, GLSLBoundaryType::Int,
+                  GLSLBoundaryType::UInt, GLSLBoundaryType::Bool) ||
+             glsl_boundary_dimensions(type) != 0 || glsl_boundary_type_is_matrix(type);
     }
-
-    /* Scalar GPU node sockets use float transport. Every integer in this inclusive range is
-     * represented exactly by that transport. */
-    static constexpr int glsl_closure_exact_int_limit = 1 << 24;
 
     static bool apply_glsl_closure_item_meta(const GLSLRawParamMeta& raw_meta,
       GLSLFunctionParam& r_param,
@@ -5401,7 +5394,7 @@ namespace blender
       r_param.meta.label = raw_meta.label;
       r_param.meta.description = raw_meta.description;
 
-      if (r_param.type == GLSLBoundaryType::Vec4 && r_param.meta.subtype.has_value())
+      if (r_param.split_vec4 && r_param.meta.subtype.has_value())
       {
         r_error = "GLSL closure vec4 items do not support subtype in v1";
         return false;
@@ -5473,6 +5466,7 @@ namespace blender
         GLSLFunctionParam result_param;
         result_param.name = "Result";
         result_param.type = r_function.return_type;
+        result_param.split_vec4 = r_function.split_return();
         result_param.type_name = r_function.return_type_name;
         result_param.dimensions = glsl_boundary_dimensions(r_function.return_type);
         result_param.qualifier = GLSLFunctionParam::Qualifier::Out;
@@ -7614,25 +7608,10 @@ namespace blender
       return true;
     }
 
-    static GPUType glsl_closure_callback_item_gpu_type(const ClosureSignature::Item& item)
+    static GPUType glsl_closure_callback_item_gpu_type(const ClosureSignature::Item &item)
     {
-      if (item.type == nullptr)
-      {
-        return GPU_NONE;
-      }
-      switch (item.type->type)
-      {
-      case SOCK_FLOAT:
-      case SOCK_INT:
-      case SOCK_BOOLEAN:
-        return GPU_FLOAT;
-      case SOCK_VECTOR:
-        return GPU_VEC3;
-      case SOCK_RGBA:
-        return GPU_VEC4;
-      default:
-        return GPU_NONE;
-      }
+      return item.type ? shader_numeric::gpu_type(item.type->type, item.integer_subtype(),
+                                                  item.dimensions) : GPU_NONE;
     }
 
     static bool glsl_closure_callback_signatures_have_same_abi(
@@ -7771,6 +7750,8 @@ namespace blender
         const bNodeSocket* sample_socket = nullptr;
         GPUType type = GPU_NONE;
         GPUNodeLink* link = nullptr;
+        /* GPU_constant borrows the storage until the split function consumes the link. */
+        GPUNodeStack constant = {};
       };
       Vector<OutputBinding> output_bindings;
       output_bindings.reserve(actual_signature.outputs.size());
@@ -7874,7 +7855,9 @@ namespace blender
         }
         if (binding.link == nullptr && stack != nullptr)
         {
-          binding.link = GPU_constant(stack->vec);
+          node_gpu_stack_from_data(&binding.constant,
+                                   const_cast<bNodeSocket *>(binding.sample_socket), stack);
+          binding.link = GPU_constant(binding.constant);
         }
         if (binding.link == nullptr)
         {
@@ -8499,22 +8482,6 @@ namespace blender
       return nullptr;
     }
 
-    static const char* glsl_closure_callback_gpu_type_name(const GPUType type)
-    {
-      switch (type)
-      {
-      case GPU_FLOAT:
-        return "float";
-      case GPU_VEC3:
-        return "vec3";
-      case GPU_VEC4:
-        return "vec4";
-      default:
-        BLI_assert_unreachable();
-        return "float";
-      }
-    }
-
     static std::string build_glsl_closure_callback_helper_block(
       const Span<GLSLClosureCallbackHelper> helpers)
     {
@@ -8536,7 +8503,7 @@ namespace blender
           {
             ss << ", ";
           }
-          ss << glsl_closure_callback_gpu_type_name(helper.input_types[i]) << " in" << i;
+          ss << shader_numeric::glsl_name(helper.input_types[i]) << " in" << i;
           needs_separator = true;
         }
         for (const int i : helper.output_types.index_range())
@@ -8545,7 +8512,7 @@ namespace blender
           {
             ss << ", ";
           }
-          ss << "out " << glsl_closure_callback_gpu_type_name(helper.output_types[i]) << " out"
+          ss << "out " << shader_numeric::glsl_name(helper.output_types[i]) << " out"
              << i;
           needs_separator = true;
         }
@@ -8555,99 +8522,91 @@ namespace blender
       return ss.str();
     }
 
-    static void append_glsl_closure_callback_input_expressions(
-      const GLSLFunctionParam& param,
-      const Span<GPUType> input_types,
-      int& r_input_index,
-      Vector<std::string>& r_expressions)
+    static std::string make_wrapper_matrix_constructor_expression(const GLSLBoundaryType type,
+                                                                  const StringRef type_name,
+                                                                  const StringRef matrix_name)
     {
-      switch (param.type)
-      {
-      case GLSLBoundaryType::Int:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
-        r_input_index++;
-        r_expressions.append("float(clamp(" + param.name + ", -16777216, 16777216))");
-        break;
+      switch (type) {
+        case GLSLBoundaryType::Mat2:
+          return "mat2(" + std::string(matrix_name) + "[0].xy, " +
+                 std::string(matrix_name) + "[1].xy)";
+        case GLSLBoundaryType::Mat3:
+          return "mat3(" + std::string(matrix_name) + "[0].xyz, " +
+                 std::string(matrix_name) + "[1].xyz, " + std::string(matrix_name) + "[2].xyz)";
+        case GLSLBoundaryType::Mat4:
+          return std::string(matrix_name);
+        default:
+          BLI_assert_unreachable();
+          return std::string(type_name) + "(" + std::string(matrix_name) + ")";
       }
-      case GLSLBoundaryType::Bool:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
-        r_input_index++;
-        r_expressions.append("(" + param.name + " ? 1.0 : 0.0)");
-        break;
+    }
+
+    static std::string make_wrapper_matrix_output_expression(const GLSLBoundaryType type,
+                                                             const StringRef value_name)
+    {
+      switch (type) {
+        case GLSLBoundaryType::Mat2:
+          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0, 0.0), vec4(" +
+                 std::string(value_name) + "[1], 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), "
+                 "vec4(0.0, 0.0, 0.0, 1.0))";
+        case GLSLBoundaryType::Mat3:
+          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0), vec4(" +
+                 std::string(value_name) + "[1], 0.0), vec4(" + std::string(value_name) +
+                 "[2], 0.0), vec4(0.0, 0.0, 0.0, 1.0))";
+        case GLSLBoundaryType::Mat4:
+          return std::string(value_name);
+        default:
+          BLI_assert_unreachable();
+          return std::string(value_name);
       }
-      case GLSLBoundaryType::Vec2:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_VEC3);
-        r_input_index++;
-        r_expressions.append("vec3(" + param.name + ", 0.0)");
-        break;
-      }
-      case GLSLBoundaryType::Vec3:
-      {
-        const GPUType transport_type = input_types[r_input_index++];
-        BLI_assert(ELEM(transport_type, GPU_VEC3, GPU_VEC4));
-        r_expressions.append(transport_type == GPU_VEC4 ?
-                               "vec4(" + param.name + ", 1.0)" : param.name);
-        break;
-      }
-      case GLSLBoundaryType::Vec4:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_VEC3);
-        BLI_assert(input_types[r_input_index + 1] == GPU_FLOAT);
-        r_input_index += 2;
+    }
+
+    static void append_glsl_closure_callback_input_expressions(
+        const GLSLFunctionParam &param,
+        const Span<GPUType> input_types,
+        int &r_input_index,
+        Vector<std::string> &r_expressions)
+    {
+      const GPUType transport_type = input_types[r_input_index++];
+      if (param.split_vec4) {
         r_expressions.append(param.name + ".xyz");
         r_expressions.append(param.name + ".w");
-        break;
-      }
-      case GLSLBoundaryType::Float:
-      default:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
         r_input_index++;
-        r_expressions.append(param.name);
-        break;
       }
+      else if (param.type == GLSLBoundaryType::Vec3 && transport_type == GPU_VEC4) {
+        r_expressions.append("vec4(" + param.name + ", 1.0)");
+      }
+      else if (glsl_boundary_type_is_matrix(param.type)) {
+        r_expressions.append(make_wrapper_matrix_output_expression(param.type, param.name));
+      }
+      else if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        r_expressions.append(std::string(glsl_boolean_vector_transport_type(param.type)) +
+                             "(" + param.name + ")");
+      }
+      else {
+        r_expressions.append(param.name);
       }
     }
 
     static std::string glsl_closure_callback_output_expression(
-      const GLSLFunctionParam& param,
-      const Span<GPUType> output_types,
-      int& r_output_index)
+        const GLSLFunctionParam &param, const Span<GPUType> output_types, int &r_output_index)
     {
-      const int value_index = r_output_index++;
-      const GPUType transport_type = output_types[value_index];
-      const std::string value_name = "npr_closure_callback_out_" +
-        std::to_string(value_index);
-      switch (param.type)
-      {
-      case GLSLBoundaryType::Int:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return "int(round(clamp(" + value_name + ", -16777216.0, 16777216.0)))";
-      case GLSLBoundaryType::Bool:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return "(" + value_name + " != 0.0)";
-      case GLSLBoundaryType::Vec2:
-        BLI_assert(transport_type == GPU_VEC3);
-        return value_name + ".xy";
-      case GLSLBoundaryType::Vec3:
-        BLI_assert(ELEM(transport_type, GPU_VEC3, GPU_VEC4));
-        return transport_type == GPU_VEC4 ? value_name + ".rgb" : value_name;
-      case GLSLBoundaryType::Vec4:
-      {
-        BLI_assert(transport_type == GPU_VEC3);
-        BLI_assert(output_types[r_output_index] == GPU_FLOAT);
-        const std::string w_name = "npr_closure_callback_out_" +
-          std::to_string(r_output_index++);
-        return "vec4(" + value_name + ".xyz, " + w_name + ")";
+      const int index = r_output_index++;
+      const std::string value = "npr_closure_callback_out_" + std::to_string(index);
+      if (param.split_vec4) {
+        return "vec4(" + value + ".xyz, npr_closure_callback_out_" +
+               std::to_string(r_output_index++) + ")";
       }
-      case GLSLBoundaryType::Float:
-      default:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return value_name;
+      if (param.type == GLSLBoundaryType::Vec3 && output_types[index] == GPU_VEC4) {
+        return value + ".rgb";
       }
+      if (glsl_boundary_type_is_matrix(param.type)) {
+        return make_wrapper_matrix_constructor_expression(param.type, param.type_name, value);
+      }
+      if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        return param.type_name + "(" + value + ")";
+      }
+      return value;
     }
 
     static std::string build_glsl_closure_callback_body(
@@ -8656,7 +8615,7 @@ namespace blender
       std::stringstream ss;
       for (const int i : helper.output_types.index_range())
       {
-        ss << "\n  " << glsl_closure_callback_gpu_type_name(helper.output_types[i])
+        ss << "\n  " << shader_numeric::glsl_name(helper.output_types[i])
            << " npr_closure_callback_out_" << i << ";";
       }
 
@@ -8694,6 +8653,7 @@ namespace blender
         GLSLFunctionParam result;
         result.name = "Result";
         result.type = callback.function.return_type;
+        result.split_vec4 = callback.function.split_return();
         result.type_name = callback.function.return_type_name;
         result.dimensions = glsl_boundary_dimensions(result.type);
         result.qualifier = GLSLFunctionParam::Qualifier::Out;
@@ -9177,45 +9137,6 @@ vec3 glsl_ambient_lighting()
     {
       const std::string name = std::string(vector_name);
       return "vec4(" + name + ", " + make_split_vec4_w_socket_identifier(name) + ")";
-    }
-
-    static std::string make_wrapper_matrix_constructor_expression(const GLSLBoundaryType type,
-                                                                  const StringRef type_name,
-                                                                  const StringRef matrix_name)
-    {
-      switch (type) {
-        case GLSLBoundaryType::Mat2:
-          return "mat2(" + std::string(matrix_name) + "[0].xy, " +
-                 std::string(matrix_name) + "[1].xy)";
-        case GLSLBoundaryType::Mat3:
-          return "mat3(" + std::string(matrix_name) + "[0].xyz, " +
-                 std::string(matrix_name) + "[1].xyz, " + std::string(matrix_name) + "[2].xyz)";
-        case GLSLBoundaryType::Mat4:
-          return std::string(matrix_name);
-        default:
-          BLI_assert_unreachable();
-          return std::string(type_name) + "(" + std::string(matrix_name) + ")";
-      }
-    }
-
-    static std::string make_wrapper_matrix_output_expression(const GLSLBoundaryType type,
-                                                             const StringRef value_name)
-    {
-      switch (type) {
-        case GLSLBoundaryType::Mat2:
-          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0, 0.0), vec4(" +
-                 std::string(value_name) + "[1], 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), "
-                 "vec4(0.0, 0.0, 0.0, 1.0))";
-        case GLSLBoundaryType::Mat3:
-          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0), vec4(" +
-                 std::string(value_name) + "[1], 0.0), vec4(" + std::string(value_name) +
-                 "[2], 0.0), vec4(0.0, 0.0, 0.0, 1.0))";
-        case GLSLBoundaryType::Mat4:
-          return std::string(value_name);
-        default:
-          BLI_assert_unreachable();
-          return std::string(value_name);
-      }
     }
 
     static void append_wrapper_split_vec4_assignment(std::stringstream& ss,
@@ -11248,10 +11169,14 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       {
         ui.subtype = param.meta.subtype;
       }
-      if (param.type == GLSLBoundaryType::Int)
-      {
-        ui.min_value = ClosureSignature::ItemMinMaxValue(-glsl_closure_exact_int_limit);
-        ui.max_value = ClosureSignature::ItemMinMaxValue(glsl_closure_exact_int_limit);
+      if (param.type == GLSLBoundaryType::UInt || glsl_boundary_type_is_unsigned_integer_vector(param.type)) {
+        ui.subtype = PROP_UNSIGNED;
+        if (param.type == GLSLBoundaryType::UInt) {
+          ui.min_value = 0;
+        }
+      }
+      else if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        ui.subtype = PROP_BOOL_VECTOR;
       }
       return ui;
     }
@@ -11264,39 +11189,22 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     {
       eNodeSocketDatatype socket_type = SOCK_FLOAT;
       int dimensions = 0;
-      if (!w_component)
-      {
-        switch (param.type)
-        {
-        case GLSLBoundaryType::Int:
+      if (!w_component) {
+        if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt)) {
           socket_type = SOCK_INT;
-          break;
-        case GLSLBoundaryType::Bool:
+        }
+        else if (param.type == GLSLBoundaryType::Bool) {
           socket_type = SOCK_BOOLEAN;
-          break;
-        case GLSLBoundaryType::Vec2:
-          socket_type = SOCK_VECTOR;
-          dimensions = 2;
-          break;
-        case GLSLBoundaryType::Vec3:
-          if (glsl_param_uses_color_socket(param))
-          {
-            socket_type = SOCK_RGBA;
-          }
-          else
-          {
-            socket_type = SOCK_VECTOR;
-            dimensions = 3;
-          }
-          break;
-        case GLSLBoundaryType::Vec4:
-          socket_type = SOCK_VECTOR;
-          dimensions = 3;
-          break;
-        case GLSLBoundaryType::Float:
-        default:
-          socket_type = SOCK_FLOAT;
-          break;
+        }
+        else if (glsl_boundary_type_is_matrix(param.type)) {
+          socket_type = SOCK_MATRIX;
+        }
+        else if (glsl_param_uses_color_socket(param)) {
+          socket_type = SOCK_RGBA;
+        }
+        else if (param.dimensions) {
+          socket_type = glsl_boundary_type_is_integer_vector(param.type) ? SOCK_INT_VECTOR : SOCK_VECTOR;
+          dimensions = param.split_vec4 ? 3 : param.dimensions;
         }
       }
 
@@ -11335,6 +11243,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         GLSLFunctionParam result;
         result.name = "Result";
         result.type = callback.function.return_type;
+        result.split_vec4 = callback.function.split_return();
         result.type_name = callback.function.return_type_name;
         result.dimensions = glsl_boundary_dimensions(result.type);
         result.qualifier = GLSLFunctionParam::Qualifier::Out;

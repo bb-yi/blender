@@ -170,6 +170,7 @@ set(SRC
   NOD_shader.h
   NOD_shader_glsl_bundle.hh
   NOD_shader_light_nodes.hh
+  NOD_shader_numeric.hh
   NOD_shader_nodes_inline.hh
   NOD_shader_nodes_multi_function.hh
   NOD_socket.hh

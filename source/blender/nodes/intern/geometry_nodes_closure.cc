@@ -19,7 +19,7 @@ namespace blender::nodes {
 static int normalized_socket_dimensions(const eNodeSocketDatatype socket_type,
                                         const int dimensions)
 {
-  if (socket_type != SOCK_VECTOR) {
+  if (!ELEM(socket_type, SOCK_VECTOR, SOCK_INT_VECTOR)) {
     return 0;
   }
   return ELEM(dimensions, 2, 3, 4) ? dimensions : 3;
@@ -31,7 +31,7 @@ static bool closure_signature_item_types_have_same_abi(const ClosureSignature::I
   if (a.type == nullptr || b.type == nullptr) {
     return false;
   }
-  return a.type->type == b.type->type &&
+  return a.type->type == b.type->type && a.integer_subtype() == b.integer_subtype() &&
          normalized_socket_dimensions(a.type->type, a.dimensions) ==
              normalized_socket_dimensions(b.type->type, b.dimensions);
 }
@@ -118,6 +118,14 @@ static ClosureSignature::ItemUIData closure_signature_ui_data_from_socket(
       ui.default_value = ClosureSignature::ItemDefaultValue(bool(value.value));
       break;
     }
+    case SOCK_INT_VECTOR: {
+      const auto &value = *socket.default_value_typed<bNodeSocketValueIntVector>();
+      if (value.subtype != PROP_NONE) {
+        ui.subtype = PropertySubType(value.subtype);
+      }
+      ui.default_value = int4(value.value);
+      break;
+    }
     case SOCK_VECTOR: {
       const auto &value = *socket.default_value_typed<bNodeSocketValueVector>();
       if (value.subtype != PROP_NONE) {
@@ -154,6 +162,9 @@ static ClosureSignature::Item closure_signature_item_from_socket(
   int dimensions = 0;
   if (socket.type == SOCK_VECTOR && socket.default_value) {
     dimensions = socket.default_value_typed<bNodeSocketValueVector>()->dimensions;
+  }
+  if (socket.type == SOCK_INT_VECTOR && socket.default_value) {
+    dimensions = socket.default_value_typed<bNodeSocketValueIntVector>()->dimensions;
   }
   return {.key = key,
           .type = &type,

@@ -131,6 +131,11 @@ static void apply_closure_item_default_value(
         socket.default_value_typed<bNodeSocketValueBoolean>()->value = *value;
       }
       break;
+    case SOCK_INT_VECTOR:
+      if (const int4 *value = std::get_if<int4>(&*default_value)) {
+        std::copy_n(&value->x, 4, socket.default_value_typed<bNodeSocketValueIntVector>()->value);
+      }
+      break;
     case SOCK_VECTOR:
       if (const float4 *value = std::get_if<float4>(&*default_value)) {
         std::copy_n(&(*value)[0], 4, socket.default_value_typed<bNodeSocketValueVector>()->value);
@@ -185,6 +190,15 @@ static void apply_closure_item_ui_data(const ClosureSignature::Item &item,
       break;
     }
     case SOCK_BOOLEAN: {
+      break;
+    }
+    case SOCK_INT_VECTOR: {
+      auto &value = *socket.default_value_typed<bNodeSocketValueIntVector>();
+      value.subtype = item.integer_subtype();
+      value.dimensions = normalized_vector_dimensions(item.dimensions);
+      value.min = value.subtype == PROP_NONE ? INT_MIN : 0;
+      value.max = value.subtype == PROP_BOOL_VECTOR ? 1 : INT_MAX;
+      update_socket_typeinfo(socket, PropertySubType(value.subtype), value.dimensions);
       break;
     }
     case SOCK_VECTOR: {

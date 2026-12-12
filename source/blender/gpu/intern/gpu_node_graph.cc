@@ -519,7 +519,7 @@ GPUNodeLink *GPU_uniform_from_socket(GPUMaterial *material,
   return link;
 }
 
-static const char *gpu_uniform_set_function_from_type(GPUType type)
+const char *GPU_material_set_function(GPUType type)
 {
   switch (type) {
     case GPU_FLOAT:
@@ -548,12 +548,11 @@ static const char *gpu_uniform_set_function_from_type(GPUType type)
       return "set_rgb";
     case GPU_VEC4:
       return "set_rgba";
+    case GPU_MAT4:
+      return "set_float4x4";
     default:
-      break;
+      return nullptr;
   }
-
-  BLI_assert_msg(0, "No gpu function for non-supported GPUType");
-  return nullptr;
 }
 
 /**
@@ -590,7 +589,7 @@ static GPUNodeLink *gpu_uniformbuffer_link(GPUMaterial *mat,
   link->uniform_source_index = GPU_material_uniform_source_register(mat, socket);
 
   if (in_out == SOCK_IN) {
-    GPU_link(mat, gpu_uniform_set_function_from_type(stack->type), link, &stack->link);
+    GPU_link(mat, GPU_material_set_function(stack->type), link, &stack->link);
   }
 
   return link;

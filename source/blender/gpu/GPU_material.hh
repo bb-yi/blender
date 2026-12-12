@@ -896,6 +896,8 @@ GPUNodeLink *GPU_uniform(const uint32_t *num);
 GPUNodeLink *GPU_constant(const bool *num);
 GPUNodeLink *GPU_uniform(const bool *num);
 GPUNodeLink *GPU_constant(const GPUNodeStack &stack);
+/** Materialize a numeric value in the node graph. Returns null for non-numeric types. */
+const char *GPU_material_set_function(GPUType type);
 GPUNodeLink *GPU_uniform(const GPUNodeStack &stack);
 GPUNodeLink *GPU_attribute(GPUMaterial *mat, eCustomDataType type, const char *name);
 /**
