@@ -756,6 +756,8 @@ class NODE_MT_shader_node_vector_base(node_add_menu.NodeMenu):
 
         self.node_operator(layout, "ShaderNodeCombineXYZ")
         self.node_operator(layout, "FunctionNodeGetVectorComponent")
+        self.node_operator(layout, "ShaderNodeAppend", poll=object_filter_or_npr_eevee_shader_nodes_poll(context))
+        self.node_operator(layout, "ShaderNodeSwizzle", poll=object_filter_or_npr_eevee_shader_nodes_poll(context))
         props = self.node_operator(layout, "ShaderNodeMapRange")
         ops = props.settings.add()
         ops.name = "data_type"
@@ -961,6 +963,7 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
             self.draw_menu(layout, "Utilities/Rotation")
         layout.separator()
         self.node_operator(layout, "NodeImplicitConversion")
+        self.node_operator(layout, "ShaderNodeCast", poll=object_filter_or_npr_eevee_shader_nodes_poll(context))
         self.repeat_zone(layout, label="Repeat")
         if npr_shader_nodes_poll(context):
             self.foreach_light_zone(layout, label="For Each Light")

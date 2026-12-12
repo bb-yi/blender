@@ -15851,6 +15851,9 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeFilterObjectMask", def_sh_filter_object_mask);
   define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_filter_object_info);
   define("ShaderNode", "ShaderNodeGLSLFunction", def_sh_glsl_function);
+  define("ShaderNode", "ShaderNodeSwizzle");
+  define("ShaderNode", "ShaderNodeAppend");
+  define("ShaderNode", "ShaderNodeCast");
   define("ShaderNode", "ShaderNodeScriptExpression", def_sh_script_expression);
   define("ShaderNode", "ShaderNodeScreenspaceInfo");
   define("ShaderNode", "ShaderNodeSceneColor", def_sh_scene_color);

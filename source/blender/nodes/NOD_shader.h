@@ -15,6 +15,7 @@
 namespace blender {
 namespace nodes {
 struct InlineShaderNodeTreeParams;
+const char *shader_numeric_link_error(const bNodeLink &link);
 }
 
 extern struct bke::bNodeTreeType *ntreeType_Shader;

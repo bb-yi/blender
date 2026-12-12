@@ -8,6 +8,7 @@
 
 #include <fmt/format.h>
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <type_traits>
 #include <variant>
@@ -34,6 +35,7 @@
 #include "NOD_node_in_compute_context.hh"
 #include "NOD_shader_nodes_inline.hh"
 #include "NOD_shader_nodes_multi_function.hh"
+#include "NOD_shader_numeric.hh"
 #include "NOD_shader_glsl_bundle.hh"
 
 namespace blender::nodes {
@@ -2350,6 +2352,69 @@ class ShaderNodesInliner {
     }
   }
 
+  void fold_numeric_operation(const NodeInContext &node)
+  {
+    const auto input_lanes = [&](const bNodeSocket &socket) -> uint4 {
+      const SocketValue input = this->get_input_value(node, socket);
+      this->uniform_source_unsafe(input);
+      const PrimitiveSocketValue primitive = *input.to_primitive(*socket.typeinfo);
+      const auto &value = primitive.value;
+      if (const auto *v = std::get_if<VectorPrimitiveSocketValue>(&value)) {
+        return std::bit_cast<uint4>(float4(v->xyz, v->w));
+      }
+      if (const auto *v = std::get_if<ColorGeometry4f>(&value)) {
+        return std::bit_cast<uint4>(float4(v->r, v->g, v->b, v->a));
+      }
+      if (const auto *v = std::get_if<int4>(&value)) {
+        return std::bit_cast<uint4>(*v);
+      }
+      if (const auto *v = std::get_if<int3>(&value)) {
+        return std::bit_cast<uint4>(int4(*v, 0));
+      }
+      if (const auto *v = std::get_if<float>(&value)) {
+        return uint4(std::bit_cast<uint32_t>(*v));
+      }
+      if (const auto *v = std::get_if<int>(&value)) {
+        return uint4(uint32_t(*v));
+      }
+      return uint4(uint32_t(std::get<bool>(value)));
+    };
+    const uint4 a = input_lanes(node->input_socket(0));
+    const uint4 b = node->input_sockets().size() == 2 ? input_lanes(node->input_socket(1)) :
+                                                       uint4(0);
+    const uint4 bits = shader_numeric::evaluate(*node, a, b);
+    const int size = shader_numeric::width(shader_numeric::result_type(*node));
+    const SocketInContext out = node.output_socket(0);
+    switch (out->type) {
+      case SOCK_BOOLEAN:
+        this->store_socket_value_primitive(out, bool(bits.x));
+        break;
+      case SOCK_FLOAT:
+        this->store_socket_value_primitive(out, std::bit_cast<float>(bits.x));
+        break;
+      case SOCK_INT:
+        this->store_socket_value_primitive(out, std::bit_cast<int>(bits.x));
+        break;
+      case SOCK_INT_VECTOR: {
+        const int4 v = std::bit_cast<int4>(bits);
+        if (size == 4) {
+          this->store_socket_value_primitive(out, v);
+        }
+        else {
+          this->store_socket_value_primitive(out, v.xyz());
+        }
+        break;
+      }
+      case SOCK_VECTOR: {
+        const float4 v = std::bit_cast<float4>(bits);
+        this->store_socket_value_primitive(out, VectorPrimitiveSocketValue{v.xyz(), v.w, size});
+        break;
+      }
+      default:
+        BLI_assert_unreachable();
+    }
+  }
+
   /**
    * Evaluate a node to compute the value of the given output socket. This may also compute all the
    * other outputs of the node.
@@ -2376,6 +2441,12 @@ class ShaderNodesInliner {
       }
     }
     const bke::bNodeType &node_type = *node->typeinfo;
+    if (ensured_inputs.all_inputs_primitive && shader_numeric::is_operation(*node) &&
+        !shader_numeric::validation_error(*node))
+    {
+      this->fold_numeric_operation(node);
+      return;
+    }
     if (node_type.build_multi_function && ensured_inputs.all_inputs_primitive) {
       /* Do constant folding. */
       this->handle_output_socket__eval_multi_function(node);

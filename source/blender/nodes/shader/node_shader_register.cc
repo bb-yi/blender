@@ -88,6 +88,7 @@ void register_shader_nodes()
   register_node_type_sh_mix_shader();
   register_node_type_sh_mix();
   register_node_type_sh_normal_map();
+  register_node_type_sh_numeric();
   register_node_type_sh_normal();
   register_node_type_sh_npr_image_sample();
   register_node_type_sh_npr_input();

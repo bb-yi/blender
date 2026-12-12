@@ -3415,6 +3415,19 @@ struct NodeShaderScriptExpression {
 #endif
 };
 
+struct NodeShaderNumeric {
+  DNA_DEFINE_CXX_METHODS(NodeShaderNumeric)
+
+  /** Last inferred input types, also used for unlinked sockets. */
+  int input_type = 0;
+  int input_type_b = 0;
+  int target_type = 0;
+  int mode = 0;
+  char mask[16] = "xyz";
+  /** Identifier of the GLSL node that created this interface adapter, or zero. */
+  int interface_owner = 0;
+};
+
 struct NodeShaderGLSLDefineValue {
   DNA_DEFINE_CXX_METHODS(NodeShaderGLSLDefineValue)
 

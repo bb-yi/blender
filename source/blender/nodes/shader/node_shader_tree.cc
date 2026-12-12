@@ -44,6 +44,7 @@
 #include "UI_resources.hh"
 
 #include "NOD_shader.h"
+#include "NOD_shader_numeric.hh"
 #include "NOD_shader_nodes_inline.hh"
 
 #include "node_common.h"
@@ -179,6 +180,7 @@ static void update(bNodeTree *ntree)
 {
   bke::node_tree_set_output(*ntree);
 
+  nodes::shader_numeric::update_types(*ntree);
   ntree_update_reroute_nodes(ntree);
 }
 
