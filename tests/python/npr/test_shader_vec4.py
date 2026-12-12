@@ -52,4 +52,20 @@ tree = bpy.data.materials['Probe'].node_tree
 native = tree.nodes['Native']
 assert len(native.inputs) == 2 and native.inputs[0].default_value[3] == 0.875
 near(center(render('native')), (0.875, 0.875, 0.625))
+color = glsl(tree, '''/* @glsl_meta v2
+return: subtype=color
+pixel: subtype=color
+*/
+vec4 rgba_output(out vec4 pixel) { pixel = vec4(0.25); return vec4(0.875); }
+''', 'rgba_output')
+assert color.parse_status == 'READY', color.error_message
+assert len(color.outputs) == 4
+color.interface_mode = 'NATIVE'
+assert [s.bl_idname for s in color.outputs] == ['NodeSocketColor', 'NodeSocketColor']
+alpha = glsl(tree, 'vec3 check_color(vec4 a, vec4 b) { return vec3(a.a, b.a, a.r); }', 'check_color')
+alpha.interface_mode = 'NATIVE'
+for src, dst in zip(color.outputs, alpha.inputs, strict=True):
+    tree.links.new(src, dst)
+tree.links.new(alpha.outputs[0], tree.nodes['Emission'].inputs[0])
+near(center(render('native_color_outputs')), (0.875, 0.25, 0.875))
 print('SHADER_VEC4_OK', flush=True)

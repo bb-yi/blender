@@ -22,6 +22,13 @@ struct bNodeSocket;
 
 namespace nodes {
 
+class ClosureSignature;
+void apply_closure_signature(bNodeTree &tree,
+                             bNode &closure_input_node,
+                             bNode &closure_output_node,
+                             const ClosureSignature &signature,
+                             bool link_new_items);
+
 /**
  * Sync the sockets of that node if possible. For example, a Separate Bundle node will be updated
  * to match a linked Combine Bundle if one is found.

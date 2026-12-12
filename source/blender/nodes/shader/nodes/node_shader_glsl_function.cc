@@ -510,10 +510,11 @@ namespace blender
           show_label.has_value();
       }
 
-      bool has_only_output_supported_meta() const
+      bool has_only_output_supported_meta(const GLSLBoundaryType type) const
       {
-        return label.has_value() && !default_value.has_value() && !min_value.has_value() &&
-          !max_value.has_value() && !hide_value.has_value() && !subtype.has_value() &&
+        const bool color = type == GLSLBoundaryType::Vec4 && subtype == "color";
+        return (label.has_value() || color) && !default_value.has_value() && !min_value.has_value() &&
+          !max_value.has_value() && !hide_value.has_value() && (!subtype.has_value() || color) &&
           !items.has_value() && !show_label.has_value() && !panel_name.has_value() &&
           !description.has_value();
       }
@@ -4669,12 +4670,15 @@ namespace blender
       }
       if (!glsl_param_has_input_socket(r_param))
       {
-        if (glsl_param_has_output_socket(r_param) && raw_meta.has_only_output_supported_meta())
+        if (glsl_param_has_output_socket(r_param) && raw_meta.has_only_output_supported_meta(r_param.type))
         {
-          r_param.meta.label = *raw_meta.label;
+          r_param.meta.label = raw_meta.label;
+          if (raw_meta.subtype) {
+            r_param.meta.subtype = PROP_COLOR;
+          }
           return true;
         }
-        r_error = "GLSL meta only supports input parameters, except label on output parameters";
+        r_error = "GLSL meta outputs only support label and vec4 subtype=color";
         return false;
       }
       if (glsl_boundary_type_is_sampler(r_param.type))
@@ -5251,6 +5255,16 @@ namespace blender
         GLSLBundleField *bundle = nullptr;
         bool bundle_output = false;
         if (item.value.version >= 2 && root_name == "return") {
+          if (dot == StringRef::not_found && r_function.return_type == GLSLBoundaryType::Vec4) {
+            GLSLFunctionParam result;
+            result.type = r_function.return_type;
+            result.qualifier = GLSLFunctionParam::Qualifier::Out;
+            if (!apply_glsl_meta_to_param(item.value, result, r_error)) {
+              return false;
+            }
+            r_function.return_meta = std::move(result.meta);
+            continue;
+          }
           bundle = r_function.return_bundle.get();
           bundle_output = true;
         }
@@ -11448,6 +11462,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           add_glsl_socket_declaration(builder,
                                       output_param,
                                       true,
+                                      output_param.meta.label ? UString(*output_param.meta.label) :
                                       output_param.bundle && !output_param.bundle->label.empty() ?
                                           UString(output_param.bundle->label) :
                                           "Result"_ustr,
@@ -12493,9 +12508,11 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     return ss.str();
   }
 
-  bool glsl_interface_layout(bNode &node,
+  bool glsl_interface_layout(bNodeTree &tree,
+                             bNode &node,
                              const int target_mode,
                              Vector<GLSLVectorPort> &ports,
+                             Vector<GLSLClosureLayout> &zones,
                              std::string &error)
   {
     using namespace node_shader_glsl_function_cc;
@@ -12524,16 +12541,59 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           std::any_of(fn.params.begin(), fn.params.end(), [](const GLSLFunctionParam &param) {
             return param.type == GLSLBoundaryType::Vec4;
           });
-      const auto *socket = bke::node_find_socket(node, SOCK_IN, UString("closure." + fn.name));
-      if (changes && socket && socket->is_directly_linked()) {
-        error = "Disconnect and re-sync the linked vec4 Closure '" + fn.name +
-                "' before changing its signature";
+      auto *socket = bke::node_find_socket(node, SOCK_IN, UString("closure." + fn.name));
+      if (!changes || !socket || !socket->is_directly_linked()) {
+        continue;
+      }
+      bNodeLink *link = socket->directly_linked_links().first();
+      while (link->fromnode->is_reroute() && link->fromsock->directly_linked_links().size() == 1 &&
+             link->fromnode->input_socket(0).is_directly_linked() && (link->flag & NODE_LINK_VALID))
+      {
+        link = link->fromnode->input_socket(0).directly_linked_links().first();
+      }
+      bNode &exit = *link->fromnode;
+      if (!exit.is_type("NodeClosureOutput"_ustr) || link->fromsock->directly_linked_links().size() != 1) {
+        error = "Resolve the shared or indirect vec4 Closure signature for '" + fn.name +
+                "' before changing the interface";
         return false;
       }
+      bNode *entry = bke::zone_type_by_node_type(NODE_CLOSURE_OUTPUT)->get_corresponding_input(tree, exit);
+      if (!entry) {
+        error = "Pair the Closure Input for '" + fn.name + "' before changing the interface";
+        return false;
+      }
+      GLSLClosureCallback previous = callback;
+      previous.function.set_interface(old_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE);
+      const ClosureSignature before = build_glsl_closure_signature(previous);
+      if (!glsl_closure_callback_signatures_have_same_abi(
+              before, ClosureSignature::from_closure_output_node(exit, false), fn.name, error))
+      {
+        return false;
+      }
+      ClosureSignature after = build_glsl_closure_signature(callback);
+      const auto add_zone_port = [&](const std::string &key, const bool output) {
+        bNode &owner = output ? exit : *entry;
+        const auto &old_items = output ? before.outputs : before.inputs;
+        const auto &new_items = output ? after.outputs : after.inputs;
+        const int index = old_items.index_of_try_as(key);
+        const auto sockets = output ? owner.input_sockets() : owner.output_sockets();
+        const UString w = fn.native_vectors ? sockets[index + 1]->identifier_ustr() : ""_ustr;
+        ports.append({output ? SOCK_IN : SOCK_OUT, sockets[index]->identifier_ustr(), w,
+                      &owner, int(new_items.index_of_try_as(key))});
+      };
+      if (fn.return_type == GLSLBoundaryType::Vec4) {
+        add_zone_port("Result", true);
+      }
+      for (const auto &param : fn.params) {
+        if (param.type == GLSLBoundaryType::Vec4) {
+          add_zone_port(param.name, glsl_param_has_output_socket(param));
+        }
+      }
+      zones.append({entry, &exit, std::move(after)});
     }
     const auto add_port = [&](eNodeSocketInOut direction, const std::string &identifier) {
       ports.append({direction, UString(identifier),
-                    UString(make_split_vec4_w_socket_identifier(identifier))});
+                    UString(make_split_vec4_w_socket_identifier(identifier)), &node});
     };
     const auto &fn = candidate.analysis->function;
     if (fn.return_type == GLSLBoundaryType::Vec4) {
