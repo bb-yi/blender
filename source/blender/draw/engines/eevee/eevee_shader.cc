@@ -2502,8 +2502,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   auto vertex_inputs = info.vertex_inputs_;
   info.vertex_inputs_.clear();
 
+  /* G-buffer Depth and Coverage write depth in the prepass. Only the subsequent shading
+   * passes can sample the resulting HiZ texture to check visibility. */
   info.compilation_constant(
-      gpu::shader::Type::bool_t, "use_hiz_data", use_hiz_data || has_depth_offset);
+      gpu::shader::Type::bool_t, "use_hiz_data", use_hiz_data || has_legacy_depth_offset);
   info.compilation_constant(
       gpu::shader::Type::bool_t,
       "use_screenspace_info",

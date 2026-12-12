@@ -430,6 +430,22 @@ static bool material_uses_depth_offset_lighting_data(const blender::Material *ma
  * Used to draw background.
  * \{ */
 
+/* Both background draws use the same surf_world resource table, including the bindings
+ * declared by the entry point even when the sky only writes Final Color. */
+static void bind_world_resources(PassSimple &pass, Instance &inst)
+{
+  pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst.pipelines.utility_tx);
+  pass.bind_image("rp_color_img", &inst.render_buffers.rp_color_tx);
+  pass.bind_image("rp_value_img", &inst.render_buffers.rp_value_tx);
+  pass.bind_image("rp_cryptomatte_img", &inst.render_buffers.cryptomatte_tx);
+  pass.bind_resources(inst.cryptomatte);
+  pass.bind_resources(inst.uniform_data);
+  pass.bind_resources(inst.sampling);
+  pass.bind_resources(inst.render_textures);
+  pass.bind_resources(inst.sphere_probes);
+  pass.bind_resources(inst.volume_probes);
+}
+
 void BackgroundPipeline::sync(GPUMaterial *gpumat,
                               const float background_opacity,
                               const float background_blur)
@@ -464,18 +480,7 @@ void BackgroundPipeline::sync(GPUMaterial *gpumat,
   world_ps_.push_constant("world_background_blur", square_f(background_blur));
   SphereProbeData &world_data = *static_cast<SphereProbeData *>(&inst_.light_probes.world_sphere_);
   world_ps_.push_constant("world_coord_packed", reinterpret_cast<int4 *>(&world_data.atlas_coord));
-  world_ps_.bind_texture("utility_tx", inst_.pipelines.utility_tx);
-  /* RenderPasses & AOVs. */
-  world_ps_.bind_image("rp_color_img", &rbufs.rp_color_tx);
-  world_ps_.bind_image("rp_value_img", &rbufs.rp_value_tx);
-  world_ps_.bind_image("rp_cryptomatte_img", &rbufs.cryptomatte_tx);
-  /* Required by validation layers. */
-  world_ps_.bind_resources(inst_.cryptomatte);
-  world_ps_.bind_resources(inst_.uniform_data);
-  world_ps_.bind_resources(inst_.sampling);
-  world_ps_.bind_resources(inst_.render_textures);
-  world_ps_.bind_resources(inst_.sphere_probes);
-  world_ps_.bind_resources(inst_.volume_probes);
+  bind_world_resources(world_ps_, inst_);
   world_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   /* To allow opaque pass rendering over it. */
   world_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
@@ -489,10 +494,7 @@ void BackgroundPipeline::surface_sky_sync(GPUMaterial *gpumat)
   surface_sky_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
                             DRW_STATE_DEPTH_EQUAL);
   surface_sky_ps_.material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
-  surface_sky_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-  surface_sky_ps_.bind_resources(inst_.uniform_data);
-  surface_sky_ps_.bind_resources(inst_.sampling);
-  surface_sky_ps_.bind_resources(inst_.render_textures);
+  bind_world_resources(surface_sky_ps_, inst_);
   surface_sky_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 }
 

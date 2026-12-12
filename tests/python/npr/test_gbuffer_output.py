@@ -231,6 +231,30 @@ def test_object(directory):
     assert_close('Linked group color replaces NPR', pixel(direct_group), PLATE_COLOR)
 
 
+def test_animated_unlinked_coverage(directory):
+    scene = setup_scene()
+    material = emission_material('Animated coverage material', PLATE_COLOR)
+    output = material.node_tree.nodes.new('ShaderNodeOutputGBuffer')
+    coverage = output.inputs['Coverage']
+    coverage.default_value = 1.0
+    coverage.keyframe_insert(data_path='default_value', frame=1)
+    coverage.default_value = 0.25
+    coverage.keyframe_insert(data_path='default_value', frame=2)
+    coverage.default_value = 1.0
+    make_plane('Animated coverage carrier', material, 0.0)
+    make_plane('Animated coverage back mesh', emission_material('Coverage back mesh', MESH_COLOR),
+               -1.0)
+
+    scene.frame_set(1)
+    full_coverage = render(scene, directory, 'object-animated-coverage-full')
+    assert_close('Animated unlinked Coverage starts opaque', pixel(full_coverage), PLATE_COLOR)
+
+    scene.frame_set(2)
+    coverage_hole = render(scene, directory, 'object-animated-coverage-hole')
+    assert_close('Animated unlinked Coverage reveals the back mesh', pixel(coverage_hole),
+                 MESH_COLOR)
+
+
 def test_float_socket_pass_isolation(directory):
     scene = setup_scene()
     make_plane('Back mesh', emission_material('Back material', MESH_COLOR), -1.0)
@@ -402,9 +426,7 @@ def test_world_perspective_depth(directory):
         assert_close(label, pixel(passes, 'Depth', 'Z'), (min(mesh_depth, value),))
 
 
-def test_world_preserves_screen_raycast(directory):
-    scene = setup_scene()
-
+def make_screen_raycast_quads(scene):
     material, tree, surface = material_tree('Screen Raycast reader')
     ray = tree.nodes.new('ShaderNodeRaycast')
     ray.tracing_mode = 'SCREEN'
@@ -429,6 +451,12 @@ def test_world_preserves_screen_raycast(directory):
     mesh.materials.append(material)
     obj = bpy.data.objects.new(mesh.name, mesh)
     scene.collection.objects.link(obj)
+    return obj, material
+
+
+def test_world_preserves_screen_raycast(directory):
+    scene = setup_scene()
+    obj, material = make_screen_raycast_quads(scene)
 
     baseline = render(scene, directory, 'raycast-mesh-only')
     assert_close('Screen ray hits original geometry, ID and normal', pixel(baseline, u=0.25), (1.0,) * 4)
@@ -466,40 +494,6 @@ def test_world_preserves_screen_raycast(directory):
                  pixel(refracted, u=0.25), (1.0,) * 4)
     assert_close('World still wins camera depth', pixel(refracted, 'Depth', 'Z', u=0.75), (3.0,))
 
-    gpu.init()
-    if (gpu.platform.backend_type_get() == 'VULKAN' and
-            scene.eevee.is_hardware_raytracing_supported):
-        scene.eevee.ray_tracing_method = 'PROBE'
-        scene.eevee.use_shadows = True
-        scene.eevee.use_hardware_raytracing_shadows = True
-        scene.eevee.ray_tracing_options.use_hardware_shadows = True
-        world.links.remove(gbuffer_final_color(output).links[0])
-        shadow_material, shadow_tree, shadow_surface = material_tree(
-            'Raycast World hardware shadow receiver'
-        )
-        principled = shadow_tree.nodes.new('ShaderNodeBsdfPrincipled')
-        shadow_tree.links.new(principled.outputs['BSDF'], shadow_surface.inputs['Surface'])
-        output.surface_material = shadow_material
-        shadow_light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
-        shadow_light.shadow_soft_size = 0.0
-        shadow_light.use_shadow_jitter = False
-        shadow_caster = make_plane('Screen Raycast World shadow caster',
-                                   emission_material('Screen Raycast caster', MESH_COLOR), 4.0,
-                                   size=0.65)
-        shadow_caster.location.x = -0.2
-        shadow_light.use_shadow = False
-        world_surface = render(scene, directory, 'raycast-refraction-hardware-shadows-unoccluded')
-        shadow_light.use_shadow = True
-        hardware_refracted = render(scene, directory, 'raycast-refraction-hardware-shadows-occluded')
-        assert_close('Hardware shadows preserve the first refraction mesh raycast',
-                     pixel(hardware_refracted, u=0.25), (1.0,) * 4)
-        assert_close('World still wins camera depth with hardware shadows',
-                     pixel(hardware_refracted, 'Depth', 'Z', u=0.75), (3.0,))
-        assert pixel(world_surface, u=0.9)[0] > 0.02
-        assert_close('Hardware shadow leaves the adjacent world sample lit',
-                     pixel(hardware_refracted, u=0.9), pixel(world_surface, u=0.9),
-                     tolerance=0.02)
-
     previous_material = emission_material('Earlier refraction surface', MESH_COLOR)
     previous_material.use_raytrace_refraction = True
     previous = make_plane('Earlier refraction layer', previous_material, 1.0, size=1.0)
@@ -513,6 +507,63 @@ def test_world_preserves_screen_raycast(directory):
     hidden = render(scene, directory, 'raycast-refraction-hidden-mesh')
     assert_close('Hide from Raycast excludes both quads from later-layer hits',
                  pixel(hidden, u=0.25, v=0.2), (0.0, 0.0, 0.0, 1.0))
+
+
+def test_world_raycast_hardware_shadows(directory):
+    scene = setup_scene()
+    gpu.init()
+    if (gpu.platform.backend_type_get() != 'VULKAN' or
+            not scene.eevee.is_hardware_raytracing_supported):
+        print('Skipping World hardware shadow Raycast regression: Vulkan ray queries are unavailable',
+              flush=True)
+        return
+
+    obj, material = make_screen_raycast_quads(scene)
+    material.use_raytrace_refraction = True
+
+    world = make_world(scene, SKY_COLOR)
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    link_value(world, output.inputs['Depth'], 3.0)
+    link_vector(world, output.inputs['Normal'], (0.0, 0.0, 1.0))
+
+    scene.eevee.use_raytracing = True
+    scene.eevee.use_fast_gi = False
+    scene.eevee.ray_tracing_method = 'PROBE'
+    scene.eevee.use_shadows = True
+    scene.eevee.use_hardware_raytracing_shadows = True
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 4
+    light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
+    light.shadow_soft_size = 0.0
+    light.use_shadow_jitter = False
+    caster = make_plane('Screen Raycast World shadow caster',
+                        emission_material('Screen Raycast caster', MESH_COLOR), 4.0, size=0.45)
+    caster.location.x = -0.5
+
+    shadow_material, shadow_tree, shadow_surface = material_tree(
+        'Raycast World hardware shadow receiver')
+    principled = shadow_tree.nodes.new('ShaderNodeBsdfPrincipled')
+    shadow_tree.links.new(principled.outputs['BSDF'], shadow_surface.inputs['Surface'])
+    output.surface_material = shadow_material
+
+    light.use_shadow = False
+    unoccluded = render(scene, directory, 'raycast-world-hardware-shadow-unoccluded')
+    light.use_shadow = True
+    shadowed = render(scene, directory, 'raycast-world-hardware-shadow-occluded')
+    expected_hit = (1.0, 1.0, 1.0, 1.0)
+    assert_close('Raycast-visible refraction hits the underlying mesh without hardware shadows',
+                 pixel(unoccluded, u=0.25), expected_hit)
+    assert_close('World hardware shadows preserve the refraction mesh hit, ID and normal',
+                 pixel(shadowed, u=0.25), expected_hit)
+    assert_close('Hardware shadow falls on the virtual World receiver',
+                 pixel(shadowed, 'Depth', 'Z', u=0.55), (3.0,))
+    assert_close('World still occludes the ray target for camera rays',
+                 pixel(shadowed, 'Depth', 'Z', u=0.75), (3.0,))
+    assert pixel(unoccluded, u=0.55)[0] > 0.05
+    assert pixel(shadowed, u=0.55)[0] < pixel(unoccluded, u=0.55)[0] * 0.25
+    assert pixel(shadowed, u=0.85)[0] > 0.02
+    assert_close('Hardware shadow leaves an adjacent World sample lit',
+                 pixel(shadowed, u=0.85), pixel(unoccluded, u=0.85), tolerance=0.02)
 
 
 def test_world_hardware_raycast(directory):
@@ -680,6 +731,7 @@ def make_light(scene, position, energy):
 
 def test_world_hardware_shadows(directory):
     scene = setup_scene()
+    gpu.init()
     if not scene.eevee.is_hardware_raytracing_supported:
         print('Skipping World hardware shadows: Vulkan ray queries are unavailable', flush=True)
         return
@@ -1092,11 +1144,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('BLENDER_TEST_OUTPUT_DIR')) as directory:
         path = Path(directory)
         test_object(path)
+        test_animated_unlinked_coverage(path)
         test_float_socket_pass_isolation(path)
         test_world(path)
         test_world_visibility_coordinates(path)
         test_world_perspective_depth(path)
         test_world_preserves_screen_raycast(path)
+        test_world_raycast_hardware_shadows(path)
         test_world_hardware_raycast(path)
         test_world_hardware_shadows(path)
         test_world_stencil_feedback(path)
