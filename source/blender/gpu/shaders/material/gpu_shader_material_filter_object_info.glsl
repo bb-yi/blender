@@ -3,6 +3,20 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 [[node]]
+void node_referenced_object_matrix(float object_uid, out float4x4 transform)
+{
+  const uint record_index = referenced_object_data_find(floatBitsToUint(object_uid));
+  transform = float4x4(1.0f);
+  if (record_index == 0xFFFFFFFFu) {
+    return;
+  }
+  for (int column = 0; column < 4; column++) {
+    const ObjectAttribute lane = referenced_object_data_lane_at(record_index, 1u + uint(column));
+    transform[column] = float4(lane.data_x, lane.data_y, lane.data_z, lane.data_w);
+  }
+}
+
+[[node]]
 void node_filter_object_info(float object_uid,
                              out float3 location,
                              out float3 rotation,

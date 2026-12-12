@@ -8592,7 +8592,7 @@ static void def_sh_light_info(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
-static void def_sh_filter_object_info(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_sh_object_reference(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -8601,8 +8601,7 @@ static void def_sh_filter_object_info(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_struct_type(prop, "Object");
   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(
-      prop, "Object", "Object to read the world-space location from for filter materials");
+  RNA_def_property_ui_text(prop, "Object", "Object whose evaluated world transform to read");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 }
 
@@ -15860,7 +15859,8 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeShaderInfo", def_sh_shader_info);
   define("ShaderNode", "ShaderNodeNPRLightInfo", def_sh_light_info);
   define("ShaderNode", "ShaderNodeFilterObjectMask", def_sh_filter_object_mask);
-  define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_filter_object_info);
+  define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_object_reference);
+  define("ShaderNode", "ShaderNodeObjectTransform", def_sh_object_reference);
   define("ShaderNode", "ShaderNodeGLSLFunction", def_sh_glsl_function);
   define("ShaderNode", "ShaderNodeSwizzle");
   define("ShaderNode", "ShaderNodeAppend");

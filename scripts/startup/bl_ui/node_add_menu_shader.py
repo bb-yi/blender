@@ -266,6 +266,7 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             ["Location", "Color", "Alpha", "Object Index", "Material Index", "Random"],
             poll=object_shader_nodes_poll(context)
         )
+        self.node_operator(layout, "ShaderNodeObjectTransform", poll=object_eevee_shader_nodes_poll(context))
         if eevee_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeDrawInfo")
             self.node_operator(
