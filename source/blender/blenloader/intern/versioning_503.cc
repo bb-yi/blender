@@ -52,9 +52,6 @@
 #include "MEM_guardedalloc.h"
 
 #include "NOD_geometry_nodes_srna.hh"
-#include "NOD_shader.h"
-
-#include "RNA_path.hh"
 
 #include "SEQ_iterator.hh"
 #include "SEQ_sequencer.hh"
@@ -68,61 +65,6 @@
 namespace blender {
 
 // static CLG_LogRef LOG = {"blend.doversion"};
-
-static void version_gbuffer_pbr_link(bNodeTree &tree, bNode &output, const DriverMap &driver_map)
-{
-  output.custom1 &= ~SHD_GBUFFER_OUTPUT_LEGACY_PBR;
-  tree.ensure_topology_cache();
-  bNodeSocket *target = nullptr;
-  for (bNodeSocket *input : output.input_sockets()) {
-    if (ELEM(UString(input->identifier), "Color"_ustr, "Depth"_ustr, "Normal"_ustr, "Coverage"_ustr))
-    {
-      continue;
-    }
-    if (ntreeShaderGBufferInputHasSource(*input)) {
-      return;
-    }
-    /* Leave dormant links in place, including muted links and dangling reroutes. */
-    if (input->type == SOCK_FLOAT &&
-        (!target || (target->is_directly_linked() && !input->is_directly_linked())))
-    {
-      target = input;
-    }
-  }
-  if (!target) {
-    return;
-  }
-
-  const int index = target->index();
-  bNodeLink *dormant = target->is_directly_linked() ? target->directly_linked_links().first() :
-                                                    nullptr;
-  /* If every scalar input is occupied, put an identity operation in the existing wire.
-   * This keeps the original source available for unmuting without double-linking an input. */
-  bNode *source = bke::node_add_static_node(nullptr, tree, dormant ? SH_NODE_MATH : SH_NODE_VALUE);
-  bNodeSocket &value = *source->outputs.first();
-  bNodeSocket *constant = &value;
-  if (dormant) {
-    source->custom1 = NODE_MATH_ADD;
-    constant = source->inputs.first();
-    constant->next->default_value_typed<bNodeSocketValueFloat>()->value = 0.0f;
-    dormant->tonode = source;
-    dormant->tosock = constant;
-  }
-  BLI_snprintf(source->label, sizeof(source->label), "PBR %s", target->name);
-  source->parent = output.parent;
-  source->location[0] = output.location[0] - source->width - 40.0f;
-  source->location[1] = output.location[1] - 120.0f;
-  constant->default_value_typed<bNodeSocketValueFloat>()->value =
-      target->default_value_typed<bNodeSocketValueFloat>()->value;
-  version_node_add_link(tree, *source, value, output, *target);
-
-  /* A driver reading the old input from the same tree would create a dependency cycle. */
-  const std::string old_path = RNA_path_name_to_infix(output.name) + ".inputs" +
-                               RNA_path_number_to_infix(index) + ".default_value";
-  const std::string new_path = RNA_path_name_to_infix(source->name) +
-                               (dormant ? ".inputs[0]" : ".outputs[0]") + ".default_value";
-  BKE_animdata_fix_paths(tree.id, "nodes", old_path, new_path, false, driver_map);
-}
 
 static void do_version_set_grease_pencil_colors_options_to_inputs(bNodeTree &ntree, bNode &node)
 {
@@ -403,26 +345,6 @@ void do_versions_after_linking_503(FileData * /*fd*/, Main *bmain)
         }
       }
     }
-  }
-
-  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 35)) {
-    std::optional<DriverMap> driver_map;
-    FOREACH_NODETREE_BEGIN (bmain, tree, id) {
-      if (tree->type != NTREE_SHADER) {
-        continue;
-      }
-      for (bNode &node : tree->nodes) {
-        if (node.type_legacy == SH_NODE_OUTPUT_GBUFFER &&
-            (node.custom1 & SHD_GBUFFER_OUTPUT_LEGACY_PBR))
-        {
-          if (!driver_map) {
-            driver_map.emplace(BKE_animdata_build_driver_target_map(*bmain));
-          }
-          version_gbuffer_pbr_link(*tree, node, *driver_map);
-        }
-      }
-    }
-    FOREACH_NODETREE_END;
   }
 
   /**

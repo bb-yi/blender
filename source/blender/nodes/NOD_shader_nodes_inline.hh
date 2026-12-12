@@ -96,8 +96,7 @@ struct InlineShaderNodeTreeParams {
   bool gbuffer_output_only = false;
 
   /** The World and its surface material may be inlined in separate calls with these parameters. */
-  enum class GBufferSurface { Material, FinalColor, PBR };
-  GBufferSurface gbuffer_surface = GBufferSurface::Material;
+  NodeGBufferSurface gbuffer_surface = SHD_GBUFFER_MATERIAL;
 
   /** Optional direct-uniform provenance. Does not alter folding or generated node graphs. */
   ShaderUniformTracking *r_uniform_tracking = nullptr;

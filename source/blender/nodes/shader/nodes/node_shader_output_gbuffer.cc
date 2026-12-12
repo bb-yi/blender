@@ -15,6 +15,7 @@
 
 #include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
+#include "UI_resources.hh"
 
 #include "node_shader_util.hh"
 
@@ -49,32 +50,24 @@ static bool node_poll(const bke::bNodeType *type,
 static void node_declare(NodeDeclarationBuilder &b)
 {
   b.use_custom_socket_order();
-  b.add_input<decl::Color>("Final Color"_ustr, "Color"_ustr)
-      .hide_value()
-      .description("Scene-linear RGB that overrides this surface's shading. "
-                   "Use Coverage to control which pixels are written");
-  b.add_input<decl::Float>("Depth"_ustr)
+  b.add_default_layout();
+  auto &geometry = b.add_panel("Geometry"_ustr);
+  geometry.add_input<decl::Float>("Depth"_ustr)
       .hide_value()
       .description(
           "Positive distance along the camera forward axis in Blender units. In the "
-          "World, zero depth displays Final Color behind finite surfaces");
-  b.add_input<decl::Vector>("Normal"_ustr)
+          "World, zero depth displays the background behind finite surfaces");
+  geometry.add_input<decl::Vector>("Normal"_ustr)
       .hide_value()
       .description("Default shading normal as a signed Blender world-space direction");
-  b.add_default_layout();
-  b.add_panel("Advanced"_ustr)
-      .default_closed(true)
-      .add_input<decl::Float>("Coverage"_ustr)
+  geometry.add_input<decl::Float>("Coverage"_ustr)
       .default_value(1.0f)
       .min(0.0f)
       .max(1.0f)
       .subtype(PROP_FACTOR)
       .description("Pixels with a value below 0.5 leave space for other surfaces");
 
-  PanelDeclarationBuilder &pbr = b.add_panel("PBR"_ustr)
-                                     .default_closed(true)
-                                     .description("Connect a PBR input to shade this surface "
-                                                  "when Final Color is unconnected");
+  auto &pbr = b.add_panel("PBR"_ustr);
   pbr.add_input<decl::Color>("Base Color"_ustr)
       .default_value({0.8f, 0.8f, 0.8f, 1.0f})
       .description("Surface color used for diffuse reflection, metallic reflection, and transmission");
@@ -107,37 +100,47 @@ static void node_declare(NodeDeclarationBuilder &b)
       .max(1.0f)
       .subtype(PROP_FACTOR)
       .description("Blend between transmission and the other base surface components");
-  pbr.add_input<decl::Color>("Emission Color"_ustr)
+  auto &emission = b.add_panel("Emission"_ustr).default_closed(true);
+  emission.add_input<decl::Color>("Emission Color"_ustr)
       .default_value({0.0f, 0.0f, 0.0f, 1.0f})
       .description("Color of light emitted by the surface");
-  pbr.add_input<decl::Float>("Emission Strength"_ustr)
+  emission.add_input<decl::Float>("Emission Strength"_ustr)
       .default_value(1.0f)
       .min(0.0f)
       .max(1000000.0f)
       .description("Strength of the light emitted by the surface")
       .translation_context(BLT_I18NCONTEXT_AMOUNT);
+  auto &external = b.add_panel("External Radiance"_ustr);
+  external.add_input<decl::Color>("External Color"_ustr)
+      .default_value({0.0f, 0.0f, 0.0f, 1.0f})
+      .description("Scene-linear RGB, independent of material emission and coverage");
+  external.add_input<decl::Float>("External Strength"_ustr).default_value(1.0f).min(0.0f);
+}
+
+static void node_update(bNodeTree *tree, bNode *node)
+{
+  for (bNodeSocket &input : node->inputs) {
+    const UString id = input.identifier_ustr();
+    if (ELEM(id, "Depth"_ustr, "Normal"_ustr, "Coverage"_ustr)) {
+      continue;
+    }
+    const bool external = ELEM(id, "External Color"_ustr, "External Strength"_ustr);
+    bke::node_set_socket_availability(
+        *tree, input, node->custom1 == (external ? SHD_GBUFFER_UNLIT : SHD_GBUFFER_PBR));
+  }
 }
 
 static void node_draw(ui::Layout &layout, bContext *context, PointerRNA *ptr)
 {
   const bNode &node = *static_cast<bNode *>(ptr->data);
-  const bNodeTree &tree = node.owner_tree();
-  tree.ensure_topology_cache();
-  const bNodeSocket *color = node.input_by_identifier("Color"_ustr);
-  const bool has_color = color && ntreeShaderGBufferInputHasSource(*color);
-  bool has_pbr = false;
-  for (const bNodeSocket *input : node.input_sockets()) {
-    const SocketDeclaration *declaration = input->runtime->declaration;
-    if (declaration && declaration->parent && declaration->parent->name == "PBR"_ustr &&
-        ntreeShaderGBufferInputHasSource(*input))
-    {
-      has_pbr = true;
-      break;
-    }
-  }
-  layout.label(has_color ? "Final Color" : has_pbr ? "PBR" : "Material Surface", 0);
-  if (CTX_wm_space_node(context) && world_shader_nodes_poll(context)) {
+  layout.prop(ptr, "surface_source", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  if (node.custom1 == SHD_GBUFFER_MATERIAL && CTX_wm_space_node(context) &&
+      world_shader_nodes_poll(context))
+  {
     ui::template_id(&layout, context, ptr, "surface_material", nullptr, nullptr, nullptr);
+    if (!node.id) {
+      layout.label(IFACE_("Select a surface material"), ICON_ERROR);
+    }
   }
 }
 
@@ -160,7 +163,15 @@ static int node_gpu(GPUMaterial *mat,
     }
   };
 
-  output("Color"_ustr, "node_output_gbuffer_color", GPU_GBUFFER_COLOR);
+  if (node->custom1 == SHD_GBUFFER_UNLIT) {
+    GPUNodeLink *result = nullptr;
+    GPU_link(mat,
+             "node_output_gbuffer_color",
+             GPU_node_get_input_link(*node, in, "External Color"),
+             GPU_node_get_input_link(*node, in, "External Strength"),
+             &result);
+    GPU_material_output_gbuffer(mat, GPU_GBUFFER_COLOR, result);
+  }
   output("Depth"_ustr, "node_output_material_depth_offset", GPU_GBUFFER_DEPTH);
   output("Normal"_ustr, "node_output_material_displacement", GPU_GBUFFER_NORMAL);
   output("Coverage"_ustr, "node_output_material_depth_offset", GPU_GBUFFER_COVERAGE);
@@ -176,10 +187,11 @@ void register_node_type_sh_output_gbuffer()
 
   sh_node_type_base(&ntype, "ShaderNodeOutputGBuffer"_ustr, SH_NODE_OUTPUT_GBUFFER);
   ntype.ui_name = "G-buffer Output";
-  ntype.ui_description = "Set depth, shading normal, and final color or PBR surface in Eevee";
+  ntype.ui_description = "Write depth, shading normal and an unlit, PBR or material surface in Eevee";
   ntype.enum_name_legacy = "OUTPUT_GBUFFER";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::node_declare;
+  ntype.updatefunc = file_ns::node_update;
   ntype.draw_buttons = file_ns::node_draw;
   ntype.poll = file_ns::node_poll;
   ntype.add_ui_poll = file_ns::add_ui_poll;

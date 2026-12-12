@@ -988,8 +988,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       const bool has_deferred_npr_tree = !hide_on_camera && (surface_pipe == MAT_PIPE_DEFERRED) &&
                                          (node_tree_info.npr_tree != nullptr);
       const bool has_surface_npr_tree = has_deferred_npr_tree && color_write &&
-                                        !GPU_material_has_gbuffer_output(mat.shading.gpumat,
-                                                                         GPU_GBUFFER_COLOR);
+                                        material_has_flag(mat.shading, GPU_MATFLAG_NPR);
       mat.npr = has_surface_npr_tree ? material_pass_get(
                                    ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
                                MaterialPass();

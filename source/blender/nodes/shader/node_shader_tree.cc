@@ -1147,6 +1147,9 @@ bool ntreeShaderGBufferInputHasSource(const bNodeSocket &input)
 
 bool ntreeShaderGBufferOutputHasInputs(const bNode &node)
 {
+  if (node.custom1 != SHD_GBUFFER_MATERIAL) {
+    return true;
+  }
   node.owner_tree().ensure_topology_cache();
   for (const bNodeSocket *socket : node.input_sockets()) {
     if (!socket->is_available()) {

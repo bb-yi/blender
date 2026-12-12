@@ -995,8 +995,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (compile_surface_graph) {
       if (has_gbuffer) {
         gpu_material_gbuffer_validate_inputs(*localtree, result);
-        if (inline_success && inline_params.gbuffer_surface ==
-                                  nodes::InlineShaderNodeTreeParams::GBufferSurface::PBR)
+        if (inline_success && inline_params.gbuffer_surface == SHD_GBUFFER_PBR)
         {
           gpu_material_gbuffer_build_pbr_surface(*localtree);
         }
@@ -1015,7 +1014,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       }
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Execute);
       ntreeGPUMaterialNodes(localtree, mat, true);
-      if (GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COLOR)) {
+      if (inline_params.gbuffer_surface != SHD_GBUFFER_MATERIAL) {
         /* Material Output can set this even when its Surface and attached NPR are inactive. */
         mat->flag &= ~GPU_MATFLAG_NPR;
       }
@@ -1028,7 +1027,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
           mat, callback_inline_failure_helper);
     }
   }
-  if (compile_npr_graph && !GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_COLOR)) {
+  if (compile_npr_graph && (!has_gbuffer || gbuffer_output->custom1 == SHD_GBUFFER_MATERIAL)) {
     if (force_npr_graph || npr_tree_get(ntree) != nullptr) {
       GPU_material_flag_set(mat, GPU_MATFLAG_NPR);
     }

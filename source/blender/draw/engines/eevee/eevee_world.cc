@@ -190,16 +190,18 @@ void World::sync_surface()
     const bNodeSocket *socket = output->input_by_identifier(identifier);
     return socket && ntreeShaderGBufferInputHasSource(*socket);
   };
-  const bool has_color = linked("Color"_ustr);
+  const bool has_color = output->custom1 == SHD_GBUFFER_UNLIT;
   const bool has_depth = linked("Depth"_ustr);
   if (!has_color && !has_depth) {
     return;
   }
 
-  blender::Material *material = output->id ? id_cast<blender::Material *>(output->id) : nullptr;
+  blender::Material *material = output->custom1 == SHD_GBUFFER_MATERIAL && output->id ?
+                                    id_cast<blender::Material *>(output->id) :
+                                    nullptr;
   if (material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER) {
     inst_.info_append_i18n("World G-buffer Output requires a surface material");
-    material = nullptr;
+    return;
   }
 
   const auto get_material = [&](eMaterialPipeline pipeline, blender::Material *surface) {
@@ -225,6 +227,10 @@ void World::sync_surface()
   }
 
   if (!has_depth) {
+    return;
+  }
+  if (output->custom1 == SHD_GBUFFER_MATERIAL && !material) {
+    inst_.info_append_i18n("World G-buffer Output: select a surface material in Material mode");
     return;
   }
   GPUMaterial *prepass = get_material(MAT_PIPE_PREPASS_DEFERRED_VELOCITY, material);

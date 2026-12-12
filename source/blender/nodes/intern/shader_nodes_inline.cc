@@ -563,8 +563,7 @@ class ShaderNodesInliner {
       }
     }
     if (!params_.gbuffer_output_only) {
-      const bool skip_material_surface = params_.gbuffer_surface !=
-                                         InlineShaderNodeTreeParams::GBufferSurface::Material;
+      const bool skip_material_surface = params_.gbuffer_surface != SHD_GBUFFER_MATERIAL;
       this->inline_final_output_sockets(this->find_final_output_sockets(skip_material_surface));
     }
     this->restore_zones_in_output_tree();
@@ -575,58 +574,11 @@ class ShaderNodesInliner {
  private:
   void inline_gbuffer_output(const bNode &output)
   {
-    using GBufferSurface = InlineShaderNodeTreeParams::GBufferSurface;
-    const auto has_effective_link = [&](const SocketInContext &input) {
-      const SocketValue &value = value_by_socket_.lookup(input);
-      if (const auto *source = std::get_if<InputSocketValue>(&value.value)) {
-        /* An ordinary group default still provides a value through the link. */
-        return source->socket != input;
-      }
-      return std::holds_alternative<LinkedSocketValue>(value.value) ||
-             std::holds_alternative<PrimitiveSocketValue>(value.value);
-    };
-
+    params_.gbuffer_surface = NodeGBufferSurface(output.custom1);
     Vector<SocketInContext> sockets;
-    Vector<SocketInContext> pbr_inputs;
-    const bNodeSocket *color = output.input_by_identifier("Color"_ustr);
-    const SocketInContext final_color{nullptr, color};
     for (const bNodeSocket *input : output.input_sockets()) {
-      if (!input->is_available() || input == color) {
-        continue;
-      }
-      const SocketDeclaration *declaration = input->runtime->declaration;
-      if (declaration && declaration->parent && declaration->parent->name == "PBR"_ustr) {
-        pbr_inputs.append({nullptr, input});
-      }
-      else {
+      if (input->is_available()) {
         sockets.append({nullptr, input});
-      }
-    }
-
-    if (color && color->is_available()) {
-      this->schedule_socket(final_color);
-      this->evaluate_scheduled_sockets();
-      if (has_effective_link(final_color)) {
-        params_.gbuffer_surface = GBufferSurface::FinalColor;
-        sockets.append(final_color);
-        this->inline_final_output_sockets(sockets);
-        return;
-      }
-    }
-
-    const bNodeSocket *depth = output.input_by_identifier("Depth"_ustr);
-    /* A World without depth only has a background and cannot shade a PBR surface. */
-    if (!params_.gbuffer_output_only || (depth && ntreeShaderGBufferInputHasSource(*depth))) {
-      for (const SocketInContext &input : pbr_inputs) {
-        this->schedule_socket(input);
-      }
-      this->evaluate_scheduled_sockets();
-      for (const SocketInContext &input : pbr_inputs) {
-        /* A link can be folded to the socket's default value and still request PBR. */
-        if (has_effective_link(input)) {
-          params_.gbuffer_surface = GBufferSurface::PBR;
-          sockets.append(input);
-        }
       }
     }
     this->inline_final_output_sockets(sockets);
