@@ -57,6 +57,7 @@ class RenderBuffers {
   TextureFromPool raycast_normal_snapshot_tx_{"Raycast.Normal"};
   TextureFromPool raycast_object_id_snapshot_tx_{"Raycast.ObjectID"};
   Framebuffer raycast_fb_{"Raycast.MeshPrepass"};
+  bool raycast_fb_configured_ = false;
 
   int2 extent_;
   int emission_pass_id_ = -1;

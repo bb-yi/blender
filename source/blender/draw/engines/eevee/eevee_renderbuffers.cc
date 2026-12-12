@@ -196,6 +196,13 @@ int RenderBuffers::acquire(int2 extent)
 
 void RenderBuffers::release()
 {
+  /* These pooled textures stay alive after release(), so detach them before returning them to the
+   * pool. Otherwise the persistent framebuffer can retain stale attachments across views. */
+  if (raycast_fb_configured_) {
+    raycast_fb_.ensure();
+    raycast_fb_configured_ = false;
+  }
+
   /* Persistent depth owns stencil views and is reused by the next acquire(). */
   combined_tx.release();
   stencil_value_tx.release();
@@ -246,6 +253,7 @@ gpu::FrameBuffer *RenderBuffers::raycast_mesh_framebuffer()
   raycast_fb_.ensure(GPU_ATTACHMENT_TEXTURE(raycast_depth_tx),
                      GPU_ATTACHMENT_TEXTURE(raycast_normal_snapshot_tx_),
                      GPU_ATTACHMENT_TEXTURE(raycast_object_id_snapshot_tx_));
+  raycast_fb_configured_ = true;
   return raycast_fb_;
 }
 

@@ -404,6 +404,7 @@ def test_world_perspective_depth(directory):
 
 def test_world_preserves_screen_raycast(directory):
     scene = setup_scene()
+
     material, tree, surface = material_tree('Screen Raycast reader')
     ray = tree.nodes.new('ShaderNodeRaycast')
     ray.tracing_mode = 'SCREEN'
@@ -464,6 +465,40 @@ def test_world_preserves_screen_raycast(directory):
     assert_close('First refraction layer reads the hidden target mesh',
                  pixel(refracted, u=0.25), (1.0,) * 4)
     assert_close('World still wins camera depth', pixel(refracted, 'Depth', 'Z', u=0.75), (3.0,))
+
+    gpu.init()
+    if (gpu.platform.backend_type_get() == 'VULKAN' and
+            scene.eevee.is_hardware_raytracing_supported):
+        scene.eevee.ray_tracing_method = 'PROBE'
+        scene.eevee.use_shadows = True
+        scene.eevee.use_hardware_raytracing_shadows = True
+        scene.eevee.ray_tracing_options.use_hardware_shadows = True
+        world.links.remove(gbuffer_final_color(output).links[0])
+        shadow_material, shadow_tree, shadow_surface = material_tree(
+            'Raycast World hardware shadow receiver'
+        )
+        principled = shadow_tree.nodes.new('ShaderNodeBsdfPrincipled')
+        shadow_tree.links.new(principled.outputs['BSDF'], shadow_surface.inputs['Surface'])
+        output.surface_material = shadow_material
+        shadow_light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
+        shadow_light.shadow_soft_size = 0.0
+        shadow_light.use_shadow_jitter = False
+        shadow_caster = make_plane('Screen Raycast World shadow caster',
+                                   emission_material('Screen Raycast caster', MESH_COLOR), 4.0,
+                                   size=0.65)
+        shadow_caster.location.x = -0.2
+        shadow_light.use_shadow = False
+        world_surface = render(scene, directory, 'raycast-refraction-hardware-shadows-unoccluded')
+        shadow_light.use_shadow = True
+        hardware_refracted = render(scene, directory, 'raycast-refraction-hardware-shadows-occluded')
+        assert_close('Hardware shadows preserve the first refraction mesh raycast',
+                     pixel(hardware_refracted, u=0.25), (1.0,) * 4)
+        assert_close('World still wins camera depth with hardware shadows',
+                     pixel(hardware_refracted, 'Depth', 'Z', u=0.75), (3.0,))
+        assert pixel(world_surface, u=0.9)[0] > 0.02
+        assert_close('Hardware shadow leaves the adjacent world sample lit',
+                     pixel(hardware_refracted, u=0.9), pixel(world_surface, u=0.9),
+                     tolerance=0.02)
 
     previous_material = emission_material('Earlier refraction surface', MESH_COLOR)
     previous_material.use_raytrace_refraction = True
@@ -669,6 +704,14 @@ def test_world_hardware_shadows(directory):
     blocker.location.x = -0.5
     mesh_material, mesh_tree, surface = material_tree('Ordinary mesh receiver')
     principled = mesh_tree.nodes.new('ShaderNodeBsdfPrincipled')
+    principled.inputs['Emission Color'].default_value = (0.8, 0.1, 0.05, 1.0)
+    ray = mesh_tree.nodes.new('ShaderNodeRaycast')
+    ray.tracing_mode = 'SCREEN'
+    link_vector(mesh_tree, ray.inputs['Position'], (1.0, 0.0, 4.0))
+    link_vector(mesh_tree, ray.inputs['Direction'], (0.0, 0.0, -1.0))
+    ray.inputs['Length'].default_value = 4.0
+    principled.inputs['Emission Strength'].default_value = 0.0
+    mesh_tree.links.new(ray.outputs['Is Hit'], principled.inputs['Emission Strength'])
     mesh_tree.links.new(principled.outputs[0], surface.inputs['Surface'])
     mesh = make_plane('Adjacent mesh receiver', mesh_material, 3.05, size=0.6)
     mesh.location.x = 1.21
@@ -687,6 +730,9 @@ def test_world_hardware_shadows(directory):
             assert pixel(shaded, u=u)[0] > 0.02
             assert_close(f'{method} keeps unoccluded sample lit', pixel(shaded, u=u),
                          pixel(lit, u=u), tolerance=0.02)
+    assert_close('Screen raycast on an adjacent mesh remains visible',
+                 pixel(shaded, u=0.8), pixel(lit, u=0.8), tolerance=0.02)
+    assert pixel(shaded, u=0.8)[0] > 0.5, pixel(shaded, u=0.8)
 
 
 def test_pbr(directory):
