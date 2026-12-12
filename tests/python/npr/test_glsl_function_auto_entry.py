@@ -154,12 +154,12 @@ vec3 entry(float x) { return vec3(helper(x)); }''')
     assert fresh.inputs[0].identifier == 'In_pasted'
 
     external_path = OUT / 'auto_entry_external.glsl'
-    external_path.write_text('vec3 file_entry(float external) { return vec3(external); }', encoding='utf-8')
+    external_path.write_text('vec3 file_entry(float value) { return vec3(value); }', encoding='utf-8')
     external = tree.nodes.new('ShaderNodeGLSLFunction')
     external.source_mode = 'EXTERNAL'
     external.filepath = str(external_path)
     assert external.function_name == '' and external.parse_status == 'READY'
-    external_path.write_text('vec3 file_renamed(float external) { return vec3(external); }', encoding='utf-8')
+    external_path.write_text('vec3 file_renamed(float value) { return vec3(value); }', encoding='utf-8')
     with editor_context(tree):
         tree.nodes.active = external
         assert bpy.ops.node.glsl_function_refresh() == {'FINISHED'}
