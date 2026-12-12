@@ -23,6 +23,7 @@
 #include <sstream>
 
 #include "node_exec.hh"
+#include "node_shader_glsl_interface.hh"
 #include "node_shader_util.hh"
 #include "NOD_shader_numeric.hh"
 
@@ -191,6 +192,22 @@ namespace blender
     {
       static constexpr int legacy_text_edit_baseline_flag = 1 << 2;
       NodeShaderGLSLFunction& storage = node_storage(node);
+      /* Early builds saved the unused Native setting with a split interface. The socket types
+       * and labels are already available here, before the first declaration refresh. */
+      if (storage.interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE) {
+        for (const auto *sockets : {&node.inputs, &node.outputs}) {
+          for (const bNodeSocket &socket : *sockets) {
+            const bNodeSocket *w = socket.next;
+            if (w && STREQ(socket.idname, "NodeSocketVector") && STREQ(w->idname, "NodeSocketFloat") &&
+                StringRef(w->identifier).endswith("_w") &&
+                StringRef(w->name) == std::string(socket.name) + " W")
+            {
+              storage.interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
+              break;
+            }
+          }
+        }
+      }
       BLO_read_string(&reader, &storage.packed_source);
       BLO_read_string(&reader, &storage.edit_source);
       if ((storage.flags & SHD_GLSL_FUNCTION_EDIT_FUNCTION) != 0)
@@ -11123,9 +11140,14 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         return;
       }
 
-      const bool use_color_socket = !is_output && glsl_param_uses_color_socket(param);
+      const bool use_color_socket = glsl_param_uses_color_socket(param) &&
+                                    (!is_output || param.type == GLSLBoundaryType::Vec4);
       if (use_color_socket)
       {
+        if (is_output) {
+          b.add_output<decl::Color>(socket_name, socket_identifier);
+          return;
+        }
         auto& decl = b.add_input<decl::Color>(socket_name, socket_identifier);
         if (param.meta.has_default_value)
         {
@@ -11419,6 +11441,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           GLSLFunctionParam output_param;
           output_param.type = parse_result.analysis->function.return_type;
           output_param.split_vec4 = parse_result.analysis->function.split_return();
+          output_param.meta = parse_result.analysis->function.return_meta;
           output_param.type_name = parse_result.analysis->function.return_type_name;
           output_param.bundle = parse_result.analysis->function.return_bundle;
           output_param.dimensions = glsl_boundary_dimensions(parse_result.analysis->function.return_type);
@@ -12468,6 +12491,65 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     std::stringstream ss;
     ss << "bundle_" << std::hex << hash;
     return ss.str();
+  }
+
+  bool glsl_interface_layout(bNode &node,
+                             const int target_mode,
+                             Vector<GLSLVectorPort> &ports,
+                             std::string &error)
+  {
+    using namespace node_shader_glsl_function_cc;
+    if (node.inputs.is_empty() && node.outputs.is_empty()) {
+      return true;
+    }
+    /* Check both layouts before changing links. An otherwise valid Native signature can collide
+     * with a generated Legacy W identifier. */
+    const auto current = parse_glsl_for_node(node);
+    if (!current.ok) {
+      error = current.error;
+      return false;
+    }
+    auto &storage = node_storage(node);
+    const int old_mode = storage.interface_mode;
+    storage.interface_mode = target_mode;
+    const auto candidate = parse_glsl_for_node(node);
+    storage.interface_mode = old_mode;
+    if (!candidate.ok) {
+      error = candidate.error;
+      return false;
+    }
+    for (const auto &callback : candidate.analysis->closure_callbacks) {
+      const auto &fn = callback.function;
+      const bool changes = fn.return_type == GLSLBoundaryType::Vec4 ||
+          std::any_of(fn.params.begin(), fn.params.end(), [](const GLSLFunctionParam &param) {
+            return param.type == GLSLBoundaryType::Vec4;
+          });
+      const auto *socket = bke::node_find_socket(node, SOCK_IN, UString("closure." + fn.name));
+      if (changes && socket && socket->is_directly_linked()) {
+        error = "Disconnect and re-sync the linked vec4 Closure '" + fn.name +
+                "' before changing its signature";
+        return false;
+      }
+    }
+    const auto add_port = [&](eNodeSocketInOut direction, const std::string &identifier) {
+      ports.append({direction, UString(identifier),
+                    UString(make_split_vec4_w_socket_identifier(identifier))});
+    };
+    const auto &fn = candidate.analysis->function;
+    if (fn.return_type == GLSLBoundaryType::Vec4) {
+      add_port(SOCK_OUT, result_socket_identifier);
+    }
+    for (const auto &param : fn.params) {
+      if (param.type == GLSLBoundaryType::Vec4) {
+        if (glsl_param_has_input_socket(param)) {
+          add_port(SOCK_IN, param.identifier);
+        }
+        if (glsl_param_has_output_socket(param)) {
+          add_port(SOCK_OUT, make_socket_identifier("Out", param.name));
+        }
+      }
+    }
+    return true;
   }
 
   bool shader_glsl_bundle_interface(const bNode &node,

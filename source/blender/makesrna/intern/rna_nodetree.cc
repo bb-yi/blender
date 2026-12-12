@@ -5496,6 +5496,15 @@ static void rna_ShaderNodeGLSLFunction_display_mode_set(PointerRNA *ptr, int val
   SET_FLAG_FROM_TEST(data->flags, value == 1, SHD_GLSL_FUNCTION_CODE_MODE);
 }
 
+static void rna_ShaderNodeGLSLFunction_interface_mode_set(PointerRNA *ptr, int mode)
+{
+  auto &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  std::string error;
+  if (!node_shader_glsl_function_set_interface(tree, *ptr->data_as<bNode>(), mode, error)) {
+    WM_global_report(RPT_WARNING, error.c_str());
+  }
+}
+
 static void rna_ShaderNodeGLSLFunction_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   rna_ShaderNodeGLSLFunction_tag_dirty(ptr);
@@ -10253,6 +10262,8 @@ static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "interface_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "interface_mode");
   RNA_def_property_enum_items(prop, node_glsl_function_interface_mode_items);
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_ShaderNodeGLSLFunction_interface_mode_set", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_ui_text(prop, "Interface Mode", "Socket interface used for the selected function");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
 

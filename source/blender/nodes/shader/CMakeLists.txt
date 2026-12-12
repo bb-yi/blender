@@ -177,7 +177,9 @@ set(SRC
 
   # Preserve existing Unity batches when adding the new node.
   nodes/node_shader_draw_info.cc
+  node_shader_glsl_interface.cc
 
+  node_shader_glsl_interface.hh
   node_shader_register.hh
   node_shader_util.hh
   include/NOD_filter_graph.hh
