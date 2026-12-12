@@ -151,6 +151,11 @@ static void node_declare(NodeDeclarationBuilder &b)
 
 void update_types(bNodeTree &tree)
 {
+  /* Inlining has already resolved the declarations. Its new node IDs and folded links no
+   * longer describe the editable graph, including implicit conversions on vec4 adapters. */
+  if (tree.flag & NTREE_IS_GPU_SHADER_INTERNAL) {
+    return;
+  }
   tree.ensure_topology_cache();
   if (tree.nodes_by_type("ShaderNodeSwizzle"_ustr).is_empty() &&
       tree.nodes_by_type("ShaderNodeAppend"_ustr).is_empty() &&
@@ -162,7 +167,16 @@ void update_types(bNodeTree &tree)
    * whose endpoints are remapped by update_node_declaration_and_sockets. */
   Vector<bNode *> order(tree.toposort_left_to_right());
   Map<const bNode *, Vector<bNodeLink *, 2>> incoming;
+  Set<const bNode *> input_adapters;
   for (bNodeLink *link : tree.all_links()) {
+    /* An adapter feeding a migrated port inherits the old destination's implicit conversion.
+     * E.g. Color -> XYZ must still drop alpha before appending the separate W. Once detached
+     * from that port it behaves like any other operation. */
+    if (is_operation(*link->fromnode) &&
+        node_storage(*link->fromnode).interface_owner == link->tonode->identifier)
+    {
+      input_adapters.add(link->fromnode);
+    }
     if (is_operation(*link->tonode) || link->tonode->is_reroute()) {
       incoming.lookup_or_add_default(link->tonode).append(link);
     }
@@ -175,7 +189,7 @@ void update_types(bNodeTree &tree)
     int a = data.input_type, b = data.input_type_b;
     bool has_a = false, has_b = false;
     const auto *links = incoming.lookup_ptr(node);
-    if (links) {
+    if (links && !input_adapters.contains(node)) {
       for (bNodeLink *link : *links) {
         const bNodeLink *origin = link;
         int steps = 0;

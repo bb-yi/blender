@@ -1192,8 +1192,7 @@ void apply_closure_signature(bNodeTree &tree,
   }
   for (auto &&[from_socket, to_socket] : internal_links) {
     if (!tree.typeinfo->validate_link ||
-        tree.typeinfo->validate_link(from_socket->typeinfo->type,
-                                                to_socket->typeinfo->type))
+        tree.typeinfo->validate_link(from_socket->typeinfo->type, to_socket->typeinfo->type))
     {
       bke::node_add_link(
           tree, closure_input_node, *from_socket, closure_output_node, *to_socket);

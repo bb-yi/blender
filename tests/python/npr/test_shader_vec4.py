@@ -9,7 +9,8 @@ from pathlib import Path
 
 import bpy
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (0, 1)]
+from bl_node_glsl_function import refresh_glsl_node_with_operator, reset_glsl_node_defaults_with_operator
 from material_compat_test_utils import OUT, center, glsl, near, render, scene
 
 
@@ -37,6 +38,13 @@ assert [s.bl_idname for s in native.outputs] == ['NodeSocketVector4D', 'NodeSock
 assert tuple(native.inputs[0].default_value) == (0.125, 0.25, 0.5, 0.75)
 assert tuple(native.inputs[1].default_value) == (0.25, 0.5, 0.75, 0.625)
 assert len(legacy.inputs) == 4 and len(legacy.outputs) == 5
+native.inputs[0].default_value[3] = 0.875
+native.inputs[1].default_value[3] = 0.375
+assert refresh_glsl_node_with_operator(native, tree) == {'FINISHED'}
+assert native.inputs[0].default_value[3] == 0.875 and native.inputs[1].default_value[3] == 0.375
+assert reset_glsl_node_defaults_with_operator(native, tree) == {'FINISHED'}
+assert tuple(native.inputs[0].default_value) == (0.125, 0.25, 0.5, 0.75)
+assert tuple(native.inputs[1].default_value) == (0.25, 0.5, 0.75, 0.625)
 native.inputs[0].default_value[3] = 0.875
 probe = glsl(tree, '''vec3 check_native(vec4 v, vec4 other, float alpha) {
   return vec3(v.w, other.x, alpha);

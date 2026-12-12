@@ -186,6 +186,8 @@ namespace blender
       writer.write_struct_array(storage.define_values_num, storage.define_values);
     }
 
+    static std::string make_split_vec4_w_socket_identifier(const StringRef identifier);
+
     static void node_storage_blend_read(bNodeTree& /*tree*/,
                                         bNode& node,
                                         BlendDataReader& reader)
@@ -199,7 +201,7 @@ namespace blender
           for (const bNodeSocket &socket : *sockets) {
             const bNodeSocket *w = socket.next;
             if (w && STREQ(socket.idname, "NodeSocketVector") && STREQ(w->idname, "NodeSocketFloat") &&
-                StringRef(w->identifier).endswith("_w") &&
+                StringRef(w->identifier) == make_split_vec4_w_socket_identifier(socket.identifier) &&
                 StringRef(w->name) == std::string(socket.name) + " W")
             {
               storage.interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
@@ -605,7 +607,6 @@ namespace blender
       GLSLFunctionDefinition& r_function,
       std::string& r_error);
     static bool is_sampler_sampling_function_name(const StringRef name);
-    static std::string make_split_vec4_w_socket_identifier(const StringRef identifier);
     static GPUType gpu_node_link_output_type(const GPUNodeLink& link);
 
     static bool is_identifier_start(const char c)

@@ -37,6 +37,7 @@ struct Migration {
   std::array<bNodeSocket *, 2> target = {};
   std::array<bNodeSocket *, 2> external = {};
   bool passthrough = false;
+  bool was_color = false;
 };
 
 static Vector<Endpoint> peers(bNodeSocket &socket)
@@ -99,8 +100,12 @@ static void find_inverse(const bNode &owner, const bool native, Migration &chang
                owner.identifier;
   };
   const auto split = [&](const Endpoint &end, const char *mask) {
-    return owned(end, "ShaderNodeSwizzle"_ustr) &&
-           STREQ(static_cast<const NodeShaderNumeric *>(end.node->storage)->mask, mask);
+    if (!owned(end, "ShaderNodeSwizzle"_ustr)) {
+      return false;
+    }
+    const auto &data = *static_cast<const NodeShaderNumeric *>(end.node->storage);
+    return ELEM(data.input_type, nodes::shader_numeric::Vec4, nodes::shader_numeric::Color) &&
+           STREQ(data.mask, mask);
   };
   if (xyz.is_empty()) {
     return;
@@ -108,7 +113,9 @@ static void find_inverse(const bNode &owner, const bool native, Migration &chang
   bNode &first = *xyz.first().node;
   if (!native && input && xyz.size() == 1 && owned(xyz.first(), "ShaderNodeAppend"_ustr) &&
       first.output_socket(0).directly_linked_links().size() == 1 &&
-      first.input_socket(0).type == SOCK_VECTOR && first.input_socket(1).type == SOCK_FLOAT)
+      first.input_socket(0).type == SOCK_VECTOR &&
+      first.input_socket(0).default_value_typed<bNodeSocketValueVector>()->dimensions == 3 &&
+      first.input_socket(1).type == SOCK_FLOAT)
   {
     change.value = read_default(first.input_socket(0), &first.input_socket(1));
     change.exposed[0] = {&first.input_socket(0)};
@@ -199,7 +206,7 @@ static void prepare_adapters(bNodeTree &tree, const bool native, Migration &chan
     node.flag &= ~NODE_SELECT;
     auto &data = *static_cast<NodeShaderNumeric *>(node.storage);
     data.interface_owner = owner.identifier;
-    data.input_type = mask ? Vec4 : Vec3;
+    data.input_type = mask ? (change.was_color ? Color : Vec4) : Vec3;
     data.input_type_b = Float;
     if (mask) {
       STRNCPY(data.mask, mask);
@@ -277,11 +284,14 @@ bool node_shader_glsl_function_set_interface(bNodeTree &tree,
     bNodeSocket *main = bke::node_find_socket(owner, port.direction, port.identifier);
     bNodeSocket *w = native ? bke::node_find_socket(owner, port.direction, port.w_identifier) :
                               nullptr;
-    if (!main || !ELEM(main->type, SOCK_VECTOR, SOCK_RGBA) || (native && (!w || w->type != SOCK_FLOAT))) {
+    if (!main || !ELEM(main->type, SOCK_VECTOR, SOCK_RGBA) ||
+        (native && (!w || w->type != SOCK_FLOAT)))
+    {
       error = "Refresh the GLSL parameters before changing the vec4 interface";
       return false;
     }
     Migration change{port};
+    change.was_color = main->type == SOCK_RGBA;
     if (port.direction == SOCK_IN) {
       change.value = read_default(*main, w);
     }
