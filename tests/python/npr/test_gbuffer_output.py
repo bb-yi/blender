@@ -1140,6 +1140,66 @@ def test_roundtrip(directory):
                  PLATE_COLOR)
 
 
+def test_legacy_pbr(directory):
+    # The fixture uses the old PBR toggle, with red emission and a green ordinary surface.
+    fixture = Path(__file__).with_name('data') / 'gbuffer_legacy_pbr.blend'
+    saved = directory / 'migrated-pbr.blend'
+    cases = ('No link', 'Muted roughness', 'Empty reroute', 'Empty group', 'Linked roughness',
+             'Driven roughness', 'All muted', 'Driver', 'Group default')
+    for path in (fixture, saved):
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+        scene = bpy.context.scene
+        carrier = bpy.data.objects['Carrier']
+        for case in cases:
+            material = bpy.data.materials[case]
+            carrier.data.materials[0] = material
+            tree = material.node_tree
+            output, = (node for node in tree.nodes if node.bl_idname == 'ShaderNodeOutputGBuffer')
+            assert all(len(socket.links) <= 1 for socket in output.inputs), case
+            roughness = output.inputs['Roughness']
+            if case == 'Muted roughness':
+                assert roughness.links[0].is_muted
+            elif case == 'Empty reroute':
+                assert roughness.links[0].from_node.type == 'REROUTE'
+            elif case in ('Empty group', 'Group default'):
+                assert output.inputs['Base Color'].links[0].from_node.type == 'GROUP'
+            elif case == 'All muted':
+                assert sum(link.is_muted for link in tree.links) == 8
+            elif case == 'Linked roughness':
+                assert_close(case, roughness.links[0].from_socket.default_value, 0.8)
+
+            # The empty group and reroute stay connected but supply no value.
+            source, = (link for link in tree.links if link.to_node == output and not link.is_muted
+                       and link.from_node.type != 'REROUTE'
+                       and not (case == 'Empty group' and link.from_node.type == 'GROUP'))
+            if case in ('Driven roughness', 'Driver'):
+                animation = tree.animation_data
+                value = source.from_socket
+                value_path = value.path_from_id('default_value')
+                if case == 'Driven roughness':
+                    assert not animation.drivers
+                    strip = animation.action.layers[0].strips[0]
+                    curve = strip.channelbag(animation.action_slot).fcurves.find(value_path)
+                    assert curve and len(curve.keyframe_points) == 2
+                    expected = (0.33, 0.77, 0.33)
+                else:
+                    driver, = animation.drivers
+                    assert driver.data_path == value_path
+                    expected = (0.2, 0.4, 0.2)
+                for frame, sample in zip((1, 2, 1), expected):
+                    scene.frame_set(frame)
+                    assert_close(case, value.default_value, sample)
+
+            passes = render(scene, directory, f'{path.stem}-{case}')
+            assert_close(f'{case} preserves PBR', pixel(passes), PLATE_COLOR)
+            if path == saved:
+                tree.links.remove(source)
+                restored = render(scene, directory, f'legacy-disconnected-{case}')
+                assert_close(f'{case} restores the original surface', pixel(restored), MESH_COLOR)
+        if path == fixture:
+            bpy.ops.wm.save_as_mainfile(filepath=str(saved))
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('BLENDER_TEST_OUTPUT_DIR')) as directory:
         path = Path(directory)
@@ -1161,6 +1221,7 @@ def main():
         test_custom_shadow(path, world=False)
         test_custom_shadow(path, world=True)
         test_roundtrip(path)
+        test_legacy_pbr(path)
     print('GBUFFER_OUTPUT_PASS', flush=True)
 
 

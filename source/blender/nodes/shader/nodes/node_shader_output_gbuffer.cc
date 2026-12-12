@@ -9,6 +9,8 @@
 
 #include "DNA_material_types.h"
 
+#include "NOD_shader.h"
+
 #include "RNA_access.hh"
 
 #include "UI_interface_c.hh"
@@ -122,15 +124,15 @@ static void node_draw(ui::Layout &layout, bContext *context, PointerRNA *ptr)
   const bNodeTree &tree = node.owner_tree();
   tree.ensure_topology_cache();
   const bNodeSocket *color = node.input_by_identifier("Color"_ustr);
-  const bool has_color = color != nullptr && color->is_available() &&
-                         color->is_logically_linked();
+  const bool has_color = color && ntreeShaderGBufferInputHasSource(*color);
   bool has_pbr = false;
   for (const bNodeSocket *input : node.input_sockets()) {
     const SocketDeclaration *declaration = input->runtime->declaration;
-    if (input->is_available() && input->is_logically_linked() && declaration &&
-        declaration->parent && declaration->parent->name == "PBR"_ustr)
+    if (declaration && declaration->parent && declaration->parent->name == "PBR"_ustr &&
+        ntreeShaderGBufferInputHasSource(*input))
     {
       has_pbr = true;
+      break;
     }
   }
   layout.label(has_color ? "Final Color" : has_pbr ? "PBR" : "Material Surface", 0);

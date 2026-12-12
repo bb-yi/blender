@@ -188,7 +188,7 @@ void World::sync_surface()
   }
   const auto linked = [&](const UString identifier) {
     const bNodeSocket *socket = output->input_by_identifier(identifier);
-    return socket != nullptr && socket->is_available() && socket->is_logically_linked();
+    return socket && ntreeShaderGBufferInputHasSource(*socket);
   };
   const bool has_color = linked("Color"_ustr);
   const bool has_depth = linked("Depth"_ustr);

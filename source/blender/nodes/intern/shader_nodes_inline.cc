@@ -31,6 +31,7 @@
 #include "NOD_multi_function.hh"
 #include "NOD_node_declaration.hh"
 #include "NOD_node_in_compute_context.hh"
+#include "NOD_shader.h"
 #include "NOD_shader_nodes_inline.hh"
 #include "NOD_shader_nodes_multi_function.hh"
 #include "NOD_shader_glsl_bundle.hh"
@@ -615,7 +616,7 @@ class ShaderNodesInliner {
 
     const bNodeSocket *depth = output.input_by_identifier("Depth"_ustr);
     /* A World without depth only has a background and cannot shade a PBR surface. */
-    if (!params_.gbuffer_output_only || (depth && depth->is_logically_linked())) {
+    if (!params_.gbuffer_output_only || (depth && ntreeShaderGBufferInputHasSource(*depth))) {
       for (const SocketInContext &input : pbr_inputs) {
         this->schedule_socket(input);
       }

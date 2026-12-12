@@ -35,6 +35,8 @@ void ntreeShaderEndExecTree(struct bNodeTreeExec *exec);
 struct bNode *ntreeShaderOutputNode(struct bNodeTree *ntree, int target);
 /** The enabled top-level G-buffer output, if present. */
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree);
+/** Follow group boundaries as well as reroutes, ignoring unset optional group sockets. */
+bool ntreeShaderGBufferInputHasSource(const bNodeSocket &input);
 /** Whether the output can affect shading or the prepass. Links are resolved during inlining. */
 bool ntreeShaderGBufferOutputHasInputs(const bNode &node);
 

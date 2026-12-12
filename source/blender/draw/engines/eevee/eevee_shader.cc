@@ -4145,7 +4145,6 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
                                 material_pipeline_supports_gbuffer(pipeline_type, geometry_type);
-  const bool has_gbuffer_output = supports_gbuffer && ntreeShaderGBufferOutputNode(nodetree);
   eMaterialDisplacement displacement_type = outline_shell ? MAT_DISPLACEMENT_VERTEX_WITH_BUMP :
                                                             to_displacement_type(
                                                                 blender_mat->displacement_method);
@@ -4176,9 +4175,13 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   /* The self-depth pipeline must execute material output nodes too: they carry displacement,
    * tessellation and Depth Offset. Its fragment entry point never calls nodetree_surface(), so
    * body Alpha and full surface shading are still excluded from the depth draw. */
-  const bool compile_surface_graph = outline_shell || (pipeline_type != MAT_PIPE_DEFERRED_NPR) ||
-                                     needs_npr_vertex_displacement || needs_npr_depth_offset ||
-                                     needs_npr_tessellation || has_gbuffer_output;
+  bool compile_surface_graph = outline_shell || (pipeline_type != MAT_PIPE_DEFERRED_NPR) ||
+                               needs_npr_vertex_displacement || needs_npr_depth_offset ||
+                               needs_npr_tessellation;
+  if (!compile_surface_graph && supports_gbuffer) {
+    const bNode *output = ntreeShaderGBufferOutputNode(nodetree);
+    compile_surface_graph = output && ntreeShaderGBufferOutputHasInputs(*output);
+  }
   /* The tessellation settings are uniforms, so the normal mode doesn't change the node graph
    * code. It changes the generated shader and must be part of the shader key. */
   ShaderTessellationSettings tessellation_settings;

@@ -1106,6 +1106,45 @@ const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)
   return first && !first->is_muted() ? first : nullptr;
 }
 
+bool ntreeShaderGBufferInputHasSource(const bNodeSocket &input)
+{
+  /* A pass-through group can lead back to its own instance after popping its context. */
+  if (input.owner_tree().has_available_link_cycle()) {
+    return false;
+  }
+  const bNodeSocket *socket = &input;
+  Vector<const bNode *> groups;
+  while (socket && socket->is_available()) {
+    const Span<const bNodeSocket *> origins = socket->logically_linked_sockets();
+    if (origins.is_empty()) {
+      /* A group default provides a value, unless its socket is optional. */
+      return socket != &input && !(socket->flag & SOCK_HIDE_VALUE);
+    }
+    const bNodeSocket &origin = *origins.first();
+    const bNode &node = origin.owner_node();
+    if (node.is_group()) {
+      const bNodeTree *group = reinterpret_cast<const bNodeTree *>(node.id);
+      if (!group || ID_MISSING(&group->id) || groups.contains(&node)) {
+        return false;
+      }
+      group->ensure_topology_cache();
+      const bNode *output = group->group_output_node();
+      if (!output || group->has_available_link_cycle()) {
+        return false;
+      }
+      groups.append(&node);
+      socket = output->input_by_identifier(UString(origin.identifier));
+    }
+    else if (node.is_group_input() && !groups.is_empty()) {
+      socket = groups.pop_last()->input_by_identifier(UString(origin.identifier));
+    }
+    else {
+      return !node.is_undefined();
+    }
+  }
+  return false;
+}
+
 bool ntreeShaderGBufferOutputHasInputs(const bNode &node)
 {
   node.owner_tree().ensure_topology_cache();
@@ -1113,7 +1152,7 @@ bool ntreeShaderGBufferOutputHasInputs(const bNode &node)
     if (!socket->is_available()) {
       continue;
     }
-    if (socket->is_logically_linked() ||
+    if (ntreeShaderGBufferInputHasSource(*socket) ||
         (socket->identifier == "Coverage"_ustr &&
          socket->default_value_typed<bNodeSocketValueFloat>()->value < 0.5f))
     {
