@@ -22,6 +22,7 @@
 #include "BKE_type_conversions.hh"
 
 #include "BLI_listbase.hh"
+#include "BLI_math_rotation.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_stack.hh"
 #include "BLI_string.hh"
@@ -118,7 +119,18 @@ struct VectorPrimitiveSocketValue {
 };
 
 struct PrimitiveSocketValue {
-  std::variant<int, float, bool, ColorGeometry4f, VectorPrimitiveSocketValue, MenuValue, std::string> value;
+  std::variant<int,
+               int3,
+               int4,
+               float,
+               bool,
+               ColorGeometry4f,
+               VectorPrimitiveSocketValue,
+               math::Quaternion,
+               float4x4,
+               MenuValue,
+               std::string>
+      value;
 
   const void *buffer() const
   {
@@ -146,6 +158,12 @@ struct PrimitiveSocketValue {
     if (type.is<int>()) {
       return {*static_cast<const int *>(value.get())};
     }
+    if (type.is<int3>()) {
+      return {*static_cast<const int3 *>(value.get())};
+    }
+    if (type.is<int4>()) {
+      return {*static_cast<const int4 *>(value.get())};
+    }
     if (type.is<float>()) {
       return {*static_cast<const float *>(value.get())};
     }
@@ -157,6 +175,12 @@ struct PrimitiveSocketValue {
     }
     if (type.is<float3>()) {
       return {VectorPrimitiveSocketValue{*static_cast<const float3 *>(value.get()), 0.0f, 3}};
+    }
+    if (type.is<math::Quaternion>()) {
+      return {*static_cast<const math::Quaternion *>(value.get())};
+    }
+    if (type.is<float4x4>()) {
+      return {*static_cast<const float4x4 *>(value.get())};
     }
     if (type.is<MenuValue>()) {
       return {*static_cast<const MenuValue *>(value.get())};
@@ -229,6 +253,11 @@ struct SocketValue {
           return PrimitiveSocketValue{socket.default_value_typed<bNodeSocketValueFloat>()->value};
         case SOCK_INT:
           return PrimitiveSocketValue{socket.default_value_typed<bNodeSocketValueInt>()->value};
+        case SOCK_INT_VECTOR: {
+          const auto &value = *socket.default_value_typed<bNodeSocketValueIntVector>();
+          return value.dimensions == 4 ? PrimitiveSocketValue{int4(value.value)} :
+                                         PrimitiveSocketValue{int3(value.value)};
+        }
         case SOCK_BOOLEAN:
           return PrimitiveSocketValue{
               bool(socket.default_value_typed<bNodeSocketValueBoolean>()->value)};
@@ -243,6 +272,12 @@ struct SocketValue {
         case SOCK_RGBA:
           return PrimitiveSocketValue{
               ColorGeometry4f(socket.default_value_typed<bNodeSocketValueRGBA>()->value)};
+        case SOCK_ROTATION: {
+          const auto &value = *socket.default_value_typed<bNodeSocketValueRotation>();
+          return PrimitiveSocketValue{math::to_quaternion(math::EulerXYZ(float3(value.value_euler)))};
+        }
+        case SOCK_MATRIX:
+          return PrimitiveSocketValue{float4x4::identity()};
         case SOCK_MENU:
           return PrimitiveSocketValue{
               MenuValue(socket.default_value_typed<bNodeSocketValueMenu>()->value)};
@@ -256,14 +291,18 @@ struct SocketValue {
     if (std::get_if<FallbackValue>(&this->value)) {
       switch (type.type) {
         case SOCK_INT:
+        case SOCK_INT_VECTOR:
         case SOCK_BOOLEAN:
         case SOCK_VECTOR:
         case SOCK_RGBA:
         case SOCK_FLOAT:
         case SOCK_STRING:
         case SOCK_MENU:
+        case SOCK_ROTATION:
           return PrimitiveSocketValue::from_value(
               {type.base_cpp_type, type.base_cpp_type->default_value()});
+        case SOCK_MATRIX:
+          return PrimitiveSocketValue{float4x4::identity()};
         default:
           return std::nullopt;
       }
@@ -403,6 +442,12 @@ class ShaderNodesInliner {
       case SOCK_VECTOR: {
         const int dimensions = socket.default_value_typed<bNodeSocketValueVector>()->dimensions;
         return dimensions == 0 ? 3 : dimensions;
+      }
+      case SOCK_INT:
+        return 1;
+      case SOCK_INT_VECTOR: {
+        const auto *value = socket.default_value_typed<bNodeSocketValueIntVector>();
+        return value == nullptr || value->dimensions == 0 ? 3 : value->dimensions;
       }
       default:
         return 0;
@@ -2049,9 +2094,11 @@ class ShaderNodesInliner {
     /* If the switch condition is not a constant value, imitate the Switch node using a mix node.
      * This allows using the Switch node with rendering backends which don't support it natively.
      */
+    const bool use_gpu_switch = params_.target_engine_ == SHD_OUTPUT_EEVEE &&
+                                ELEM(storage.input_type, SOCK_MATRIX, SOCK_ROTATION, SOCK_INT, SOCK_INT_VECTOR, SOCK_BOOLEAN);
     const std::optional<eNodeSocketDatatype> internal_mix_type =
         this->get_internal_mix_socket_type(storage.input_type);
-    if (!internal_mix_type) {
+    if (!use_gpu_switch && !internal_mix_type) {
       this->report_required_constant_input_or_backtrack(
           node, TIP_("Switch must be a constant value for this data type"));
       this->store_socket_value_fallback(socket);
@@ -2061,6 +2108,11 @@ class ShaderNodesInliner {
     const EnsureInputsResult ensured_inputs = this->ensure_node_inputs(node);
     if (ensured_inputs.has_missing_inputs) {
       /* Wait until all inputs values are available. */
+      return;
+    }
+
+    if (use_gpu_switch) {
+      this->handle_output_socket__eval_copy_node(node);
       return;
     }
 
@@ -3236,6 +3288,24 @@ class ShaderNodesInliner {
     }
     this->uniform_source_unsafe(src_value);
     if (std::get_if<LinkedSocketValue>(&src_value.value)) {
+      /* Rotation uses quaternion storage on the GPU. Make conversions explicit so codegen
+       * doesn't confuse it with a color or a four-component numeric vector. */
+      const auto from = from_socket_type.type;
+      const auto to = to_socket_type.type;
+      if (to == SOCK_ROTATION && ELEM(from, SOCK_FLOAT, SOCK_VECTOR, SOCK_MATRIX)) {
+        bNode &convert = *this->add_node(from == SOCK_MATRIX ? "FunctionNodeSeparateTransform"_ustr :
+                                                            "FunctionNodeEulerToRotation"_ustr);
+        this->set_input_socket_value({}, convert, *convert.inputs.first(), src_value);
+        return {LinkedSocketValue{&convert,
+                                  bke::node_find_socket(convert, SOCK_OUT, "Rotation"_ustr)}};
+      }
+      if (from == SOCK_ROTATION && ELEM(to, SOCK_MATRIX, SOCK_VECTOR)) {
+        bNode &convert = *this->add_node(to == SOCK_MATRIX ? "FunctionNodeCombineTransform"_ustr :
+                                                          "FunctionNodeRotationToEuler"_ustr);
+        bNodeSocket &rotation = *bke::node_find_socket(convert, SOCK_IN, "Rotation"_ustr);
+        this->set_input_socket_value({}, convert, rotation, src_value);
+        return {LinkedSocketValue{&convert, convert.outputs.first()}};
+      }
       if (to_socket_type.type == SOCK_BOOLEAN) {
         if (ELEM(from_socket_type.type, SOCK_FLOAT, SOCK_INT, SOCK_RGBA)) {
           /* The same to-bool conversion happens to work for integer and color sockets too. */
@@ -3364,7 +3434,21 @@ class ShaderNodesInliner {
     if (const std::optional<PrimitiveSocketValue> primitive_value = value.to_primitive(
             *dst_socket.typeinfo))
     {
-      if (dst_socket.flag & SOCK_HIDE_VALUE) {
+      if (dst_socket.type == SOCK_MATRIX) {
+        const float4x4 &matrix = std::get<float4x4>(primitive_value->value);
+        if (matrix != float4x4::identity()) {
+          /* Matrix sockets have no stored default. Materialize a folded value as a node. */
+          bNode &constant = *this->add_node("FunctionNodeCombineMatrix"_ustr);
+          int component = 0;
+          for (bNodeSocket &input : constant.inputs) {
+            input.default_value_typed<bNodeSocketValueFloat>()->value =
+                matrix[component / 4][component % 4];
+            component++;
+          }
+          bke::node_add_link(dst_tree_, constant, *constant.outputs.first(), dst_node, dst_socket);
+        }
+      }
+      else if (dst_socket.flag & SOCK_HIDE_VALUE) {
         /* Can't store the primitive value directly on the socket. So create a new input node and
          * link it instead. */
         const NodeAndSocket node_and_socket = this->try_primitive_value_to_output_socket(
@@ -3482,7 +3566,9 @@ class ShaderNodesInliner {
       copy_v4_v4(socket_storage->value, *value_color);
       return {node, output_socket};
     }
-    if (std::get_if<std::string>(&value.value) || std::get_if<MenuValue>(&value.value)) {
+    if (std::get_if<std::string>(&value.value) || std::get_if<MenuValue>(&value.value) ||
+        std::get_if<math::Quaternion>(&value.value))
+    {
       /* There is no node that outputs these values in the destination tree. */
       return {};
     }
@@ -3511,6 +3597,17 @@ class ShaderNodesInliner {
         socket.default_value_typed<bNodeSocketValueInt>()->value = std::get<int>(value.value);
         break;
       }
+      case SOCK_INT_VECTOR: {
+        auto &data = *socket.default_value_typed<bNodeSocketValueIntVector>();
+        if (const int4 *v = std::get_if<int4>(&value.value)) {
+          std::copy_n(&v->x, data.dimensions, data.value);
+        }
+        else {
+          const int3 &v3 = std::get<int3>(value.value);
+          std::copy_n(&v3.x, std::min(data.dimensions, 3), data.value);
+        }
+        break;
+      }
       case SOCK_BOOLEAN: {
         socket.default_value_typed<bNodeSocketValueBoolean>()->value = std::get<bool>(value.value);
         break;
@@ -3529,6 +3626,12 @@ class ShaderNodesInliner {
       case SOCK_RGBA: {
         copy_v4_v4(socket.default_value_typed<bNodeSocketValueRGBA>()->value,
                    std::get<ColorGeometry4f>(value.value));
+        break;
+      }
+      case SOCK_ROTATION: {
+        const auto &rotation = std::get<math::Quaternion>(value.value);
+        copy_v3_v3(socket.default_value_typed<bNodeSocketValueRotation>()->value_euler,
+                   float3(math::to_euler(rotation)));
         break;
       }
       case SOCK_MENU: {

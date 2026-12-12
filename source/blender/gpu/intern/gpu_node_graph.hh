@@ -104,7 +104,7 @@ struct GPUNode {
   bool skip_call;
 };
 
-using GPUNodeLinkData = std::variant<const float *, const int *, const bool *>;
+using GPUNodeLinkData = std::variant<const float *, const int *, const uint32_t *, const bool *>;
 
 struct GPUNodeLink {
   uint32_t uniform_source_index = 0;
@@ -153,10 +153,25 @@ struct GPUOutput {
 };
 
 using GPUInputConstantData =
-    std::variant<float, float2, float3, float4, float3x3, float4x4, int, int2, int3, int4, bool>;
+    std::variant<float,
+                 float2,
+                 float3,
+                 float4,
+                 float3x3,
+                 float4x4,
+                 int,
+                 int2,
+                 int3,
+                 int4,
+                 uint32_t,
+                 uint2,
+                 uint3,
+                 uint4,
+                 bool>;
 
 Span<float> gpu_constant_to_float_span(const GPUInputConstantData &data, const GPUType type);
 Span<int> gpu_constant_to_int_span(const GPUInputConstantData &data, const GPUType type);
+Span<uint32_t> gpu_constant_to_uint_span(const GPUInputConstantData &data, const GPUType type);
 bool gpu_constant_to_bool(const GPUInputConstantData &data);
 
 struct GPUInput {

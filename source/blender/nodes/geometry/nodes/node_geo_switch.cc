@@ -38,6 +38,21 @@ static void node_declare(NodeDeclarationBuilder &b)
   const NodeSwitch &storage = node_storage(*node);
   const eNodeSocketDatatype socket_type = storage.input_type;
 
+  if (node_tree->type == NTREE_SHADER && socket_type == SOCK_INT_VECTOR) {
+    const int dimensions = node->custom1 == 0 ? 3 : node->custom1;
+    const PropertySubType subtype = PropertySubType(node->custom2);
+    b.add_input<decl::IntVector>("False"_ustr).dimensions(dimensions).subtype(subtype);
+    b.add_input<decl::IntVector>("True"_ustr).dimensions(dimensions).subtype(subtype);
+    b.add_output<decl::IntVector>("Output"_ustr).dimensions(dimensions).subtype(subtype);
+    return;
+  }
+  if (node_tree->type == NTREE_SHADER && socket_type == SOCK_INT && node->custom2 == PROP_UNSIGNED) {
+    b.add_input<decl::Int>("False"_ustr).subtype(PROP_UNSIGNED);
+    b.add_input<decl::Int>("True"_ustr).subtype(PROP_UNSIGNED);
+    b.add_output<decl::Int>("Output"_ustr).subtype(PROP_UNSIGNED);
+    return;
+  }
+
   auto &false_decl = b.add_input(socket_type, "False"_ustr);
   auto &true_decl = b.add_input(socket_type, "True"_ustr);
   auto &output_decl = b.add_output(socket_type, "Output"_ustr).propagate_all();
@@ -74,13 +89,37 @@ static void node_declare(NodeDeclarationBuilder &b)
 static void node_layout(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "input_type", UI_ITEM_NONE, "", ICON_NONE);
+  const bNode &node = *static_cast<const bNode *>(ptr->data);
+  if (node.owner_tree().type == NTREE_SHADER) {
+    if (node_storage(node).input_type == SOCK_INT_VECTOR) {
+      layout.prop(ptr, "dimensions", UI_ITEM_NONE, "", ICON_NONE);
+      layout.prop(ptr, "integer_type", UI_ITEM_NONE, "", ICON_NONE);
+    }
+    else if (node_storage(node).input_type == SOCK_INT) {
+      layout.prop(ptr, "integer_type", UI_ITEM_NONE, "", ICON_NONE);
+    }
+  }
 }
 
 static void node_init(bNodeTree *tree, bNode *node)
 {
   NodeSwitch *data = MEM_new<NodeSwitch>(__func__);
   data->input_type = tree->type == NTREE_GEOMETRY ? SOCK_FLOAT : SOCK_RGBA;
+  node->custom1 = 3;
   node->storage = data;
+}
+
+static void set_switch_type(bNode &node, const bNodeSocket &socket)
+{
+  node_storage(node).input_type = socket.type;
+  if (socket.type == SOCK_INT_VECTOR) {
+    node.custom1 = socket.default_value_typed<bNodeSocketValueIntVector>()->dimensions;
+  }
+  if (ELEM(socket.type, SOCK_INT, SOCK_INT_VECTOR) &&
+      ELEM(socket.typeinfo->subtype, PROP_UNSIGNED, PROP_BOOL_VECTOR))
+  {
+    node.custom2 = socket.typeinfo->subtype;
+  }
 }
 
 static void node_gather_link_searches(GatherLinkSearchOpParams &params)
@@ -88,7 +127,7 @@ static void node_gather_link_searches(GatherLinkSearchOpParams &params)
   if (params.in_out() == SOCK_OUT) {
     params.add_item(IFACE_("Output"), [](LinkSearchOpParams &params) {
       bNode &node = params.add_node("GeometryNodeSwitch"_ustr);
-      node_storage(node).input_type = params.socket.type;
+      set_switch_type(node, params.socket);
       params.update_and_connect_available_socket(node, "Output"_ustr);
     });
   }
@@ -107,7 +146,7 @@ static void node_gather_link_searches(GatherLinkSearchOpParams &params)
         IFACE_("False"),
         [](LinkSearchOpParams &params) {
           bNode &node = params.add_node("GeometryNodeSwitch"_ustr);
-          node_storage(node).input_type = params.socket.type;
+          set_switch_type(node, params.socket);
           params.update_and_connect_available_socket(node, "False"_ustr);
         },
         true_false_weights);
@@ -115,7 +154,7 @@ static void node_gather_link_searches(GatherLinkSearchOpParams &params)
         IFACE_("True"),
         [](LinkSearchOpParams &params) {
           bNode &node = params.add_node("GeometryNodeSwitch"_ustr);
-          node_storage(node).input_type = params.socket.type;
+          set_switch_type(node, params.socket);
           params.update_and_connect_available_socket(node, "True"_ustr);
         },
         true_false_weights);
@@ -271,6 +310,44 @@ static NodeOperation *get_compositor_operation(Context &context, const bNode &no
   return new SwitchOperation(context, node);
 }
 
+static int node_gpu_material(GPUMaterial *material,
+                             bNode *node,
+                             bNodeExecData * /*execdata*/,
+                             GPUNodeStack *in,
+                             GPUNodeStack *out)
+{
+  switch (in[1].type) {
+    case GPU_BOOL:
+      return GPU_stack_link(material, node, "node_switch_bool", in, out);
+    case GPU_INT:
+      return GPU_stack_link(material, node, "node_switch_int", in, out);
+    case GPU_UINT:
+      return GPU_stack_link(material, node, "node_switch_uint", in, out);
+    case GPU_INT2:
+      return GPU_stack_link(material, node, "node_switch_int2", in, out);
+    case GPU_INT3:
+      return GPU_stack_link(material, node, "node_switch_int3", in, out);
+    case GPU_INT4:
+      return GPU_stack_link(material, node, "node_switch_int4", in, out);
+    case GPU_UINT2:
+      return GPU_stack_link(material, node, "node_switch_uint2", in, out);
+    case GPU_UINT3:
+      return GPU_stack_link(material, node, "node_switch_uint3", in, out);
+    case GPU_UINT4:
+      return GPU_stack_link(material, node, "node_switch_uint4", in, out);
+    default:
+      break;
+  }
+  switch (node_storage(*node).input_type) {
+    case SOCK_MATRIX:
+      return GPU_stack_link(material, node, "node_switch_matrix", in, out);
+    case SOCK_ROTATION:
+      return GPU_stack_link(material, node, "node_switch_rotation", in, out);
+    default:
+      return 0;
+  }
+}
+
 static const bNodeSocket *node_internally_linked_input(const bNodeTree & /*tree*/,
                                                        const bNode &node,
                                                        const bNodeSocket & /*output_socket*/)
@@ -281,6 +358,26 @@ static const bNodeSocket *node_internally_linked_input(const bNodeTree & /*tree*
 
 static void node_rna(StructRNA *srna)
 {
+  static const EnumPropertyItem dimensions[] = {
+      {2, "2D", 0, "2D", ""}, {3, "3D", 0, "3D", ""}, {4, "4D", 0, "4D", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem integer_types[] = {
+      {PROP_NONE, "SIGNED", 0, "Signed", ""},
+      {PROP_UNSIGNED, "UNSIGNED", 0, "Unsigned", ""},
+      {PROP_BOOL_VECTOR, "BOOLEAN", 0, "Boolean", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  RNA_def_node_enum(srna, "dimensions", "Dimensions", "", dimensions, NOD_inline_enum_accessors(custom1), 3);
+  RNA_def_node_enum(srna, "integer_type", "Integer Type", "", integer_types,
+                    NOD_inline_enum_accessors(custom2), PROP_NONE,
+                    [](bContext *, PointerRNA *ptr, PropertyRNA *, bool *r_free) {
+                      *r_free = true;
+                      const bNode &node = *static_cast<const bNode *>(ptr->data);
+                      return enum_items_filter(integer_types, [&](const EnumPropertyItem &item) {
+                        return item.value != PROP_BOOL_VECTOR || node_storage(node).input_type == SOCK_INT_VECTOR;
+                      });
+                    });
   RNA_def_node_enum(srna,
                     "input_type",
                     "Input Type",
@@ -318,6 +415,7 @@ static void register_node()
   ntype.ignore_inferred_input_socket_visibility = true;
   ntype.internally_linked_input = node_internally_linked_input;
   ntype.get_compositor_operation = get_compositor_operation;
+  ntype.gpu_fn = node_gpu_material;
 
   bke::node_register_type(ntype);
 

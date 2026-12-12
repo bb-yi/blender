@@ -6,6 +6,7 @@
  * \ingroup nodes
  */
 
+#include <algorithm>
 #include <optional>
 
 #include "BLI_listbase.hh"
@@ -448,7 +449,9 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
 
     /* Keep same-type integer values separate from the floating-point conversions. */
     float4 vec(0.0f);
-    if (gs->link == nullptr && !(socket->type == SOCK_INT && ns->sockettype == SOCK_INT)) {
+    if (gs->link == nullptr && !ELEM(socket->type, SOCK_MATRIX, SOCK_INT_VECTOR) &&
+        !(socket->type == SOCK_INT && ns->sockettype == SOCK_INT))
+    {
       nodestack_get_vec(vec, socket->type, ns);
     }
 
@@ -459,8 +462,57 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
         break;
       case SOCK_INT:
         gs->type = GPU_INT;
-        gs->value = ns->sockettype == SOCK_INT ? ns->integer : int(vec.x);
+        if (socket->typeinfo && socket->typeinfo->subtype == PROP_UNSIGNED) {
+          gs->type = GPU_UINT;
+          gs->value = ns->sockettype == SOCK_INT ? uint32_t(ns->integer) : uint32_t(vec.x);
+        }
+        else {
+          gs->value = ns->sockettype == SOCK_INT ? ns->integer : int(vec.x);
+        }
         break;
+      case SOCK_INT_VECTOR: {
+        const int dimensions = socket->default_value_typed<bNodeSocketValueIntVector>()->dimensions;
+        const int subtype = socket->typeinfo ? socket->typeinfo->subtype : PROP_NONE;
+        if (subtype == PROP_UNSIGNED) {
+          switch (dimensions) {
+            case 2:
+              gs->type = GPU_UINT2;
+              gs->value = uint2(int2(ns->integer_vector));
+              break;
+            case 3:
+              gs->type = GPU_UINT3;
+              gs->value = uint3(int3(ns->integer_vector));
+              break;
+            case 4:
+              gs->type = GPU_UINT4;
+              gs->value = uint4(int4(ns->integer_vector));
+              break;
+            default:
+              BLI_assert_unreachable();
+              break;
+          }
+        }
+        else {
+          switch (dimensions) {
+            case 2:
+              gs->type = GPU_INT2;
+              gs->value = int2(ns->integer_vector);
+              break;
+            case 3:
+              gs->type = GPU_INT3;
+              gs->value = int3(ns->integer_vector);
+              break;
+            case 4:
+              gs->type = GPU_INT4;
+              gs->value = int4(ns->integer_vector);
+              break;
+            default:
+              BLI_assert_unreachable();
+              break;
+          }
+        }
+        break;
+      }
       case SOCK_BOOLEAN:
         gs->type = GPU_BOOL;
         gs->value = vec.x > 0.0f;
@@ -488,6 +540,11 @@ void node_gpu_stack_from_data(GPUNodeStack *gs, bNodeSocket *socket, bNodeStack 
       case SOCK_ROTATION:
         gs->type = GPU_VEC4;
         gs->value = vec;
+        break;
+      case SOCK_MATRIX:
+        gs->type = GPU_MAT4;
+        /* Matrix sockets have no stored default. Use the identity like Geometry Nodes. */
+        gs->value = float4x4::identity();
         break;
       case SOCK_IMAGE:
         gs->type = GPU_TEX_HANDLE;
@@ -523,6 +580,39 @@ void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs)
     case GPU_INT:
       ns->integer = std::get<int>(gs->value);
       break;
+    case GPU_UINT:
+      ns->integer = int(std::get<uint32_t>(gs->value));
+      break;
+    case GPU_INT2: {
+      const int2 value = std::get<int2>(gs->value);
+      std::copy_n(&value.x, 2, ns->integer_vector);
+      break;
+    }
+    case GPU_INT3: {
+      const int3 value = std::get<int3>(gs->value);
+      std::copy_n(&value.x, 3, ns->integer_vector);
+      break;
+    }
+    case GPU_INT4: {
+      const int4 value = std::get<int4>(gs->value);
+      std::copy_n(&value.x, 4, ns->integer_vector);
+      break;
+    }
+    case GPU_UINT2: {
+      const uint2 value = std::get<uint2>(gs->value);
+      std::copy_n(&value.x, 2, ns->integer_vector);
+      break;
+    }
+    case GPU_UINT3: {
+      const uint3 value = std::get<uint3>(gs->value);
+      std::copy_n(&value.x, 3, ns->integer_vector);
+      break;
+    }
+    case GPU_UINT4: {
+      const uint4 value = std::get<uint4>(gs->value);
+      std::copy_n(&value.x, 4, ns->integer_vector);
+      break;
+    }
     case GPU_BOOL:
       vec.x = float(std::get<bool>(gs->value));
       break;
@@ -539,7 +629,7 @@ void node_data_from_gpu_stack(bNodeStack *ns, GPUNodeStack *gs)
       break;
   }
   copy_v4_v4(ns->vec, vec);
-  if (gs->type != GPU_INT) {
+  if (!ELEM(gs->type, GPU_INT, GPU_UINT)) {
     ns->integer = 0;
   }
   ns->data = gs->link;

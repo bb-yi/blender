@@ -354,6 +354,7 @@ bNodeSocket &IntVector::build(bNodeTree &ntree, bNode &node) const
   this->set_common_flags(socket);
   bNodeSocketValueIntVector &value = *static_cast<bNodeSocketValueIntVector *>(
       socket.default_value);
+  value.subtype = this->subtype;
   std::copy_n(&this->default_value[0], this->dimensions, value.value);
   value.dimensions = this->dimensions;
   value.min = this->soft_min_value;
@@ -617,10 +618,7 @@ bool Matrix::can_connect(const bNodeSocket &socket) const
   if (!sockets_can_connect(*this, socket)) {
     return false;
   }
-  if (this->in_out == SOCK_IN) {
-    return ELEM(socket.type, SOCK_MATRIX, SOCK_FLOAT, SOCK_VECTOR, SOCK_MATRIX);
-  }
-  return ELEM(socket.type, SOCK_MATRIX, SOCK_VECTOR, SOCK_MATRIX);
+  return ELEM(socket.type, SOCK_MATRIX, SOCK_ROTATION);
 }
 
 bNodeSocket &Matrix::update_or_build(bNodeTree &ntree, bNode &node, bNodeSocket &socket) const

@@ -684,8 +684,8 @@ void rna_NodeSocketStandard_int_vector_range(
     dval->max = dval->min;
   }
 
-  *min = (subtype == PROP_UNSIGNED ? 0 : INT_MIN);
-  *max = INT_MAX;
+  *min = (ELEM(subtype, PROP_UNSIGNED, PROP_BOOL_VECTOR) ? 0 : INT_MIN);
+  *max = subtype == PROP_BOOL_VECTOR ? 1 : INT_MAX;
   *softmin = dval->min;
   *softmax = dval->max;
 }
@@ -1710,7 +1710,9 @@ static void rna_def_node_socket_interface_int_vector(BlenderRNA *brna,
 
   prop = RNA_def_property(srna, "dimensions", PROP_INT, PROP_NONE);
   RNA_def_property_int_sdna(prop, nullptr, "dimensions");
-  RNA_def_property_range(prop, 2, 3);
+  RNA_def_property_range(prop, 2, 4);
+  RNA_def_property_int_funcs(
+      prop, nullptr, nullptr, "rna_NodeTreeInterfaceSocketIntVector_dimensions_range");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_ui_text(prop, "Dimensions", "Dimensions of the integer vector socket");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeTreeInterfaceItem_subtype_update");
@@ -2616,6 +2618,14 @@ static const bNodeSocketStaticTypeInfo node_socket_subtypes[] = {
      "NodeTreeInterfaceSocketIntVectorPixel3D",
      SOCK_INT_VECTOR,
      PROP_PIXEL},
+    {"NodeSocketIntVector4D", "NodeTreeInterfaceSocketIntVector4D", SOCK_INT_VECTOR, PROP_NONE},
+    {"NodeSocketIntVectorUnsigned4D",
+     "NodeTreeInterfaceSocketIntVectorUnsigned4D",
+     SOCK_INT_VECTOR,
+     PROP_UNSIGNED},
+    {"NodeSocketBoolVector2D", "NodeTreeInterfaceSocketBoolVector2D", SOCK_INT_VECTOR, PROP_BOOL_VECTOR},
+    {"NodeSocketBoolVector3D", "NodeTreeInterfaceSocketBoolVector3D", SOCK_INT_VECTOR, PROP_BOOL_VECTOR},
+    {"NodeSocketBoolVector4D", "NodeTreeInterfaceSocketBoolVector4D", SOCK_INT_VECTOR, PROP_BOOL_VECTOR},
 
     {"NodeSocketRotation", "NodeTreeInterfaceSocketRotation", SOCK_ROTATION, PROP_NONE},
     {"NodeSocketMatrix", "NodeTreeInterfaceSocketMatrix", SOCK_MATRIX, PROP_NONE},
@@ -2678,6 +2688,9 @@ static void rna_def_node_socket_subtypes(BlenderRNA *brna)
       case SOCK_INT_VECTOR:
         if (StringRef(identifier).endswith("2D")) {
           rna_def_node_socket_int_vector(brna, identifier, info.subtype, 2);
+        }
+        else if (StringRef(identifier).endswith("4D")) {
+          rna_def_node_socket_int_vector(brna, identifier, info.subtype, 4);
         }
         else {
           rna_def_node_socket_int_vector(brna, identifier, info.subtype, 3);
@@ -2818,6 +2831,9 @@ void rna_def_node_socket_interface_subtypes(BlenderRNA *brna)
       case SOCK_INT_VECTOR:
         if (StringRef(identifier).endswith("2D")) {
           rna_def_node_socket_interface_int_vector(brna, identifier, info.subtype, 2);
+        }
+        else if (StringRef(identifier).endswith("4D")) {
+          rna_def_node_socket_interface_int_vector(brna, identifier, info.subtype, 4);
         }
         else {
           rna_def_node_socket_interface_int_vector(brna, identifier, info.subtype, 3);

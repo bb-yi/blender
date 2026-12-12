@@ -10,6 +10,7 @@
 #include "UI_resources.hh"
 
 #include "node_function_util.hh"
+#include "node_shader_util.hh"
 
 namespace blender::nodes::node_fn_input_rotation_cc {
 
@@ -47,7 +48,7 @@ static void node_register()
 {
   static bke::bNodeType ntype;
 
-  fn_cmp_node_type_base(&ntype, "FunctionNodeInputRotation"_ustr, FN_NODE_INPUT_ROTATION);
+  common_node_type_base(&ntype, "FunctionNodeInputRotation"_ustr, FN_NODE_INPUT_ROTATION);
   ntype.ui_name = "Rotation";
   ntype.ui_description =
       "Provide a rotation value that can be connected to other nodes in the tree";

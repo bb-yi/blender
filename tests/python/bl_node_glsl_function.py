@@ -289,7 +289,7 @@ class GLSLFunctionNodeTest(unittest.TestCase):
         self.assertAlmostEqual(find_socket(node.inputs, "color").default_value[0], 0.0)
         self.assertAlmostEqual(find_socket(node.inputs, "In_color_w").default_value, 0.0)
 
-    def test_matrix_boundaries_split_into_column_sockets(self):
+    def test_matrix_boundaries_use_native_sockets(self):
         _, tree = self.make_material_tree()
         node = tree.nodes.new("ShaderNodeGLSLFunction")
         source = (
@@ -303,32 +303,28 @@ class GLSLFunctionNodeTest(unittest.TestCase):
         self.configure_glsl_node(node, "glsl_matrix_boundaries.glsl", "matrix_boundaries")
 
         self.assertEqual(node.parse_status, 'READY')
-        for column in range(2):
-            socket = find_socket(node.inputs, f"In_m2_c{column}")
-            self.assertEqual(socket.name, f"m2 C{column + 1}")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector2D")
-            self.assertEqual(len(socket.default_value), 2)
-        for column in range(3):
-            socket = find_socket(node.inputs, f"In_m3_c{column}")
-            self.assertEqual(socket.name, f"m3 C{column + 1}")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(len(socket.default_value), 3)
-            out_socket = find_socket(node.outputs, f"Out_out_m3_c{column}")
-            self.assertEqual(out_socket.name, f"out_m3 C{column + 1}")
-            self.assertEqual(out_socket.bl_idname, "NodeSocketVector")
-        for column in range(4):
-            socket = find_socket(node.inputs, f"In_m4_c{column}")
-            w_socket = find_socket(node.inputs, f"In_m4_c{column}_w")
-            result_socket = find_socket(node.outputs, f"Result_c{column}")
-            result_w_socket = find_socket(node.outputs, f"Result_c{column}_w")
-            self.assertEqual(socket.name, f"m4 C{column + 1}")
-            self.assertEqual(w_socket.name, f"m4 C{column + 1} W")
-            self.assertEqual(result_socket.name, f"Result C{column + 1}")
-            self.assertEqual(result_w_socket.name, f"Result C{column + 1} W")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(w_socket.bl_idname, "NodeSocketFloat")
-            self.assertEqual(result_socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(result_w_socket.bl_idname, "NodeSocketFloat")
+        self.assertEqual(len(node.inputs), 3)
+        self.assertEqual(len(node.outputs), 2)
+        for name in ("m2", "m3", "m4"):
+            self.assertEqual(find_socket(node.inputs, name).bl_idname, "NodeSocketMatrix")
+        for name in ("Result", "out_m3"):
+            self.assertEqual(find_socket(node.outputs, name).bl_idname, "NodeSocketMatrix")
+
+    def test_numeric_interface_refresh(self):
+        _, tree = self.make_material_tree()
+        node = tree.nodes.new("ShaderNodeGLSLFunction")
+        text = make_text_block("numeric_refresh.glsl", "ivec2 relay(ivec2 v) { return v; }")
+        self.configure_glsl_node(node, text.name, "relay")
+        for kind, socket_type in (("ivec2", "NodeSocketIntVector2D"),
+                                  ("uvec4", "NodeSocketIntVectorUnsigned4D"),
+                                  ("bvec3", "NodeSocketBoolVector3D"),
+                                  ("mat3", "NodeSocketMatrix")):
+            text.clear()
+            text.write(f"{kind} relay({kind} v) {{ return v; }}")
+            refresh_glsl_node(node)
+            self.assertEqual(node.parse_status, 'READY', node.error_message)
+            self.assertEqual([s.bl_idname for s in node.inputs], [socket_type])
+            self.assertEqual([s.bl_idname for s in node.outputs], [socket_type])
 
     def test_legacy_interface_mode_default_and_split_links_survive_reload(self):
         material, tree = self.make_material_tree()
@@ -376,13 +372,6 @@ class GLSLFunctionNodeTest(unittest.TestCase):
                 "vec4_collision",
                 "vec4 vec4_collision(vec4 color2, float color2_w){\n"
                 "  return color2 + vec4(vec3(color2_w), 0.0);\n"
-                "}\n",
-            ),
-            (
-                "glsl_mat4_split_identifier_collision.glsl",
-                "mat4_collision",
-                "mat4 mat4_collision(mat4 m4, float m4_c0_w){\n"
-                "  return m4 + mat4(vec4(vec3(m4_c0_w), 0.0), vec4(0.0), vec4(0.0), vec4(0.0));\n"
                 "}\n",
             ),
         ]

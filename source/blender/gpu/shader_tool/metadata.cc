@@ -243,6 +243,14 @@ static std::string enum_to_string(metadata::Type type_enum)
       return "int3";
     case metadata::Type::int4:
       return "int4";
+    case metadata::Type::uint1:
+      return "uint1";
+    case metadata::Type::uint2:
+      return "uint2";
+    case metadata::Type::uint3:
+      return "uint3";
+    case metadata::Type::uint4:
+      return "uint4";
     case metadata::Type::bool1:
       return "bool1";
     case metadata::Type::sampler1DArray:

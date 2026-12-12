@@ -739,6 +739,7 @@ static const EnumPropertyItem rna_enum_mix_data_type_items[] = {
     {SOCK_VECTOR, "VECTOR", ICON_NODE_SOCKET_VECTOR, "Vector", ""},
     {SOCK_RGBA, "RGBA", ICON_NODE_SOCKET_RGBA, "Color", ""},
     {SOCK_ROTATION, "ROTATION", ICON_NODE_SOCKET_ROTATION, "Rotation", ""},
+    {SOCK_MATRIX, "MATRIX", ICON_NODE_SOCKET_MATRIX, "Matrix", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -4479,18 +4480,21 @@ static const EnumPropertyItem *rna_ShaderNodeMix_data_type_itemf(bContext * /*C*
 {
   *r_free = true;
 
-  const auto rotation_supported_mix = [&](const EnumPropertyItem *item) -> bool {
+  const auto supported_mix = [&](const EnumPropertyItem *item) -> bool {
     const eNodeSocketDatatype data_type = eNodeSocketDatatype(item->value);
+    const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+    if (data_type == SOCK_MATRIX) {
+      return tree->type == NTREE_SHADER;
+    }
     if (data_type == SOCK_ROTATION) {
-      const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
-      if (ELEM(tree->type, NTREE_GEOMETRY, NTREE_COMPOSIT)) {
+      if (ELEM(tree->type, NTREE_GEOMETRY, NTREE_COMPOSIT, NTREE_SHADER)) {
         return true;
       }
     }
     return ELEM(data_type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA);
   };
 
-  return itemf_function_check(rna_enum_mix_data_type_items, rotation_supported_mix);
+  return itemf_function_check(rna_enum_mix_data_type_items, supported_mix);
 }
 
 static const EnumPropertyItem *rna_ShaderNodeRenderTexture_itemf(bContext *C,

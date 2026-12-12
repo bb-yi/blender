@@ -184,6 +184,14 @@ static void update(bNodeTree *ntree)
 
 static bool shader_validate_link(eNodeSocketDatatype from, eNodeSocketDatatype to)
 {
+  if (ELEM(SOCK_INT_VECTOR, from, to)) {
+    return from == to;
+  }
+  if (ELEM(from, SOCK_MATRIX, SOCK_ROTATION) || ELEM(to, SOCK_MATRIX, SOCK_ROTATION)) {
+    return from == to || (from == SOCK_MATRIX && to == SOCK_ROTATION) ||
+           (from == SOCK_ROTATION && ELEM(to, SOCK_VECTOR, SOCK_MATRIX)) ||
+           (ELEM(from, SOCK_FLOAT, SOCK_VECTOR) && to == SOCK_ROTATION);
+  }
   /* Can't connect shader into other socket types, other way around is fine
    * since it will be interpreted as emission. */
   if (from == SOCK_SHADER) {
@@ -203,9 +211,12 @@ static bool shader_node_tree_socket_type_valid(bke::bNodeTreeType * /*ntreetype*
   return bke::node_is_static_socket_type(*socket_type) && ELEM(socket_type->type,
                                                                SOCK_FLOAT,
                                                                SOCK_INT,
+                                                               SOCK_INT_VECTOR,
                                                                SOCK_BOOLEAN,
                                                                SOCK_VECTOR,
                                                                SOCK_RGBA,
+                                                               SOCK_ROTATION,
+                                                               SOCK_MATRIX,
                                                                SOCK_SHADER,
                                                                SOCK_BUNDLE,
                                                                SOCK_CLOSURE,

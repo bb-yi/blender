@@ -1027,11 +1027,24 @@ void GPU_material_uniform_capture_input(GPUMaterial *material,
     return;
   }
   const auto &source = material->uniform_origins[input.uniform_source_index - 1];
-  if (int(input.type) != source.components || !ELEM(input.type, GPU_FLOAT, GPU_VEC3, GPU_VEC4)) {
+  if (gpu_type_element_count(input.type) != source.components ||
+      !ELEM(input.type,
+            GPU_FLOAT,
+            GPU_INT,
+            GPU_INT2,
+            GPU_INT3,
+            GPU_INT4,
+            GPU_VEC3,
+            GPU_VEC4,
+            GPU_UINT,
+            GPU_UINT2,
+            GPU_UINT3,
+            GPU_UINT4))
+  {
     material->uniform_unsafe_sources.append(source);
     return;
   }
-  material->uniform_bindings.append({source, byte_offset, int(input.type)});
+  material->uniform_bindings.append({source, byte_offset, source.components});
 }
 
 void GPU_material_uniform_capture_data(GPUMaterial *material, const void *data, size_t size)
@@ -2674,6 +2687,18 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
     case GPU_FLOAT:
       GPU_link(material, "set_value", *link, link);
       break;
+    case GPU_INT:
+      GPU_link(material, "set_int", *link, link);
+      break;
+    case GPU_INT2:
+      GPU_link(material, "set_int2", *link, link);
+      break;
+    case GPU_INT3:
+      GPU_link(material, "set_int3", *link, link);
+      break;
+    case GPU_INT4:
+      GPU_link(material, "set_int4", *link, link);
+      break;
     case GPU_UINT:
       GPU_link(material, "set_uint", *link, link);
       break;
@@ -2715,6 +2740,10 @@ static bool gpu_material_sub_function_type_supported(const GPUType type)
 {
   return ELEM(type,
               GPU_FLOAT,
+              GPU_INT,
+              GPU_INT2,
+              GPU_INT3,
+              GPU_INT4,
               GPU_VEC3,
               GPU_VEC4,
               GPU_UINT,
@@ -2774,6 +2803,18 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
     switch (output.type) {
       case GPU_FLOAT:
         linked = GPU_link(material, "set_value", source, &serialized);
+        break;
+      case GPU_INT:
+        linked = GPU_link(material, "set_int", source, &serialized);
+        break;
+      case GPU_INT2:
+        linked = GPU_link(material, "set_int2", source, &serialized);
+        break;
+      case GPU_INT3:
+        linked = GPU_link(material, "set_int3", source, &serialized);
+        break;
+      case GPU_INT4:
+        linked = GPU_link(material, "set_int4", source, &serialized);
         break;
       case GPU_UINT:
         linked = GPU_link(material, "set_uint", source, &serialized);

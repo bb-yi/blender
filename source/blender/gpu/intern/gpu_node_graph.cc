@@ -62,6 +62,14 @@ static GPUInputConstantData gpu_input_constant_data_from_link(const GPUNodeLink 
       return int3(std::get<const int *>(link->data));
     case GPU_INT4:
       return int4(std::get<const int *>(link->data));
+    case GPU_UINT:
+      return *std::get<const uint32_t *>(link->data);
+    case GPU_UINT2:
+      return uint2(std::get<const uint32_t *>(link->data));
+    case GPU_UINT3:
+      return uint3(std::get<const uint32_t *>(link->data));
+    case GPU_UINT4:
+      return uint4(std::get<const uint32_t *>(link->data));
     case GPU_BOOL:
       return *std::get<const bool *>(link->data);
     default:
@@ -117,6 +125,31 @@ Span<int> gpu_constant_to_int_span(const GPUInputConstantData &data, const GPUTy
     case GPU_INT4: {
       const int4 &value = std::get<int4>(data);
       return Span<int>(&value.x, 4);
+    }
+    default:
+      break;
+  }
+
+  BLI_assert_unreachable();
+  return {};
+}
+
+Span<uint32_t> gpu_constant_to_uint_span(const GPUInputConstantData &data, const GPUType type)
+{
+  switch (type) {
+    case GPU_UINT:
+      return Span<uint32_t>(&std::get<uint32_t>(data), 1);
+    case GPU_UINT2: {
+      const uint2 &value = std::get<uint2>(data);
+      return Span<uint32_t>(&value.x, 2);
+    }
+    case GPU_UINT3: {
+      const uint3 &value = std::get<uint3>(data);
+      return Span<uint32_t>(&value.x, 3);
+    }
+    case GPU_UINT4: {
+      const uint4 &value = std::get<uint4>(data);
+      return Span<uint32_t>(&value.x, 4);
     }
     default:
       break;
@@ -214,7 +247,18 @@ static void gpu_node_input_link(GPUNode *node, GPUNodeLink *link, const GPUType 
     name = outnode->name;
     input = outnode->inputs.first();
 
-    if (STR_ELEM(name, "set_value", "set_vec2", "set_rgb", "set_rgba") && (input->type == type)) {
+    if (STR_ELEM(name,
+                 "set_value",
+                 "set_int",
+                 "set_uint",
+                 "set_uint2",
+                 "set_uint3",
+                 "set_uint4",
+                 "set_vec2",
+                 "set_rgb",
+                 "set_rgba") &&
+        (input->type == type))
+    {
       input = MEM_dupalloc(outnode->inputs.first());
 
       switch (input->source) {
@@ -379,6 +423,22 @@ GPUNodeLink *GPU_uniform(const int *num)
   return link;
 }
 
+GPUNodeLink *GPU_constant(const uint32_t *num)
+{
+  GPUNodeLink *link = gpu_node_link_create();
+  link->link_type = GPU_NODE_LINK_CONSTANT;
+  link->data = num;
+  return link;
+}
+
+GPUNodeLink *GPU_uniform(const uint32_t *num)
+{
+  GPUNodeLink *link = gpu_node_link_create();
+  link->link_type = GPU_NODE_LINK_UNIFORM;
+  link->data = num;
+  return link;
+}
+
 GPUNodeLink *GPU_constant(const bool *num)
 {
   GPUNodeLink *link = gpu_node_link_create();
@@ -466,6 +526,20 @@ static const char *gpu_uniform_set_function_from_type(GPUType type)
       return "set_value";
     case GPU_INT:
       return "set_int";
+    case GPU_INT2:
+      return "set_int2";
+    case GPU_INT3:
+      return "set_int3";
+    case GPU_INT4:
+      return "set_int4";
+    case GPU_UINT:
+      return "set_uint";
+    case GPU_UINT2:
+      return "set_uint2";
+    case GPU_UINT3:
+      return "set_uint3";
+    case GPU_UINT4:
+      return "set_uint4";
     case GPU_BOOL:
       return "set_bool";
     case GPU_VEC2:
@@ -508,7 +582,7 @@ static GPUNodeLink *gpu_uniformbuffer_link(GPUMaterial *mat,
     return nullptr;
   }
 
-  if (!ELEM(socket->type, SOCK_BOOLEAN, SOCK_INT, SOCK_FLOAT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA)) {
+  if (!ELEM(socket->type, SOCK_BOOLEAN, SOCK_INT, SOCK_FLOAT, SOCK_INT_VECTOR, SOCK_VECTOR, SOCK_RGBA)) {
     return nullptr;
   }
 

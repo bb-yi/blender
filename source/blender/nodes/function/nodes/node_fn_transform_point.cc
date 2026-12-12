@@ -7,6 +7,7 @@
 #include "GPU_material.hh"
 
 #include "node_function_util.hh"
+#include "node_shader_util.hh"
 
 namespace blender::nodes::node_fn_transform_point_cc {
 
@@ -37,7 +38,7 @@ static int node_gpu_material(GPUMaterial *material,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(&ntype, "FunctionNodeTransformPoint"_ustr, FN_NODE_TRANSFORM_POINT);
+  common_node_type_base(&ntype, "FunctionNodeTransformPoint"_ustr, FN_NODE_TRANSFORM_POINT);
   ntype.ui_name = "Transform Point";
   ntype.ui_description = "Apply a transformation matrix to the given vector";
   ntype.enum_name_legacy = "TRANSFORM_POINT";

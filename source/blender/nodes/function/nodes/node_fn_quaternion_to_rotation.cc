@@ -41,7 +41,7 @@ static int node_gpu_material(GPUMaterial *mat,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(
+  common_node_type_base(
       &ntype, "FunctionNodeQuaternionToRotation"_ustr, FN_NODE_QUATERNION_TO_ROTATION);
   ntype.ui_name = "Quaternion to Rotation";
   ntype.ui_description = "Build a rotation from quaternion components";

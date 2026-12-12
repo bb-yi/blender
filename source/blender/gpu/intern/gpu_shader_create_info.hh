@@ -365,6 +365,14 @@ static inline Type to_type(const GPUType type)
       return Type::int3_t;
     case GPU_INT4:
       return Type::int4_t;
+    case GPU_UINT:
+      return Type::uint_t;
+    case GPU_UINT2:
+      return Type::uint2_t;
+    case GPU_UINT3:
+      return Type::uint3_t;
+    case GPU_UINT4:
+      return Type::uint4_t;
     case GPU_BOOL:
       return Type::bool_t;
     case GPU_NONE:

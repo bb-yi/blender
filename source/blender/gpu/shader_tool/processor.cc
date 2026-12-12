@@ -1217,6 +1217,10 @@ void SourceProcessor::parse_library_functions(Parser &parser)
             case metadata::Type::int2:
             case metadata::Type::int3:
             case metadata::Type::int4:
+            case metadata::Type::uint1:
+            case metadata::Type::uint2:
+            case metadata::Type::uint3:
+            case metadata::Type::uint4:
             case metadata::Type::bool1:
             case metadata::Type::sampler1DArray:
             case metadata::Type::sampler2DArray:
@@ -1294,6 +1298,10 @@ void SourceProcessor::parse_library_functions_ast(Parser &parser)
           case Type::int2:
           case Type::int3:
           case Type::int4:
+          case Type::uint1:
+          case Type::uint2:
+          case Type::uint3:
+          case Type::uint4:
           case Type::bool1:
           case Type::sampler1DArray:
           case Type::sampler2DArray:

@@ -1765,6 +1765,8 @@ struct bNodeStack {
   short external = 0;
   /** Integer sockets use a typed value to preserve all 32 bits. */
   int integer = 0;
+  /** Integer vector sockets use typed values to preserve all 32 bits. */
+  int integer_vector[4] = {};
 };
 
 struct bNodeSocket {
@@ -2442,9 +2444,9 @@ struct bNodeSocketValueIntVector {
   /** RNA subtype. */
   int subtype = 0;
   /* Only some of the values might be used depending on the dimensions. */
-  int value[3] = {};
+  int value[4] = {};
   int min = 0, max = 0;
-  /* The number of dimensions of the vector. Can be 2 or 3. */
+  /* The number of dimensions of the vector. Can be 2, 3, or 4. */
   int dimensions = 0;
 };
 

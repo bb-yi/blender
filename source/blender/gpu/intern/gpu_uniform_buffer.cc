@@ -363,7 +363,7 @@ gpu::UniformBuf *GPU_uniformbuf_create_from_list(ListBaseT<LinkData> *inputs,
     for (LinkData &link : *inputs) {
       const GPUInput &input = *static_cast<GPUInput *>(link.data);
       GPU_material_uniform_capture_input(material, input, offset);
-      offset += get_padded_gpu_type(&link) * sizeof(float);
+      offset += size_t(gpu_type_element_count(get_padded_gpu_type(&link))) * sizeof(float);
     }
     GPU_material_uniform_capture_data(material, data, buffer_size);
   }

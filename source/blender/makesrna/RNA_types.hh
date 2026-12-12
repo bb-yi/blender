@@ -280,6 +280,9 @@ enum PropertyScaleType {
 enum PropertySubType {
   PROP_NONE = 0,
 
+  /* Shader-only boolean vector socket subtype. */
+  PROP_BOOL_VECTOR = 50,
+
   /* strings */
   PROP_FILEPATH = 1,
   PROP_DIRPATH = 2,

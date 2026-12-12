@@ -7,6 +7,7 @@
 #include "GPU_material.hh"
 
 #include "node_function_util.hh"
+#include "node_shader_util.hh"
 
 namespace blender::nodes::node_fn_matrix_determinant_cc {
 
@@ -36,7 +37,7 @@ static int node_gpu_material(GPUMaterial *material,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(&ntype, "FunctionNodeMatrixDeterminant"_ustr, FN_NODE_MATRIX_DETERMINANT);
+  common_node_type_base(&ntype, "FunctionNodeMatrixDeterminant"_ustr, FN_NODE_MATRIX_DETERMINANT);
   ntype.ui_name = "Matrix Determinant";
   ntype.ui_description = "Compute the determinant of the given matrix";
   ntype.enum_name_legacy = "MATRIX_DETERMINANT";

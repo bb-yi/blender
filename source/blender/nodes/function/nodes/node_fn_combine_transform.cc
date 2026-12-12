@@ -122,7 +122,7 @@ static int node_gpu_material(GPUMaterial *mat,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(&ntype, "FunctionNodeCombineTransform"_ustr, FN_NODE_COMBINE_TRANSFORM);
+  common_node_type_base(&ntype, "FunctionNodeCombineTransform"_ustr, FN_NODE_COMBINE_TRANSFORM);
   ntype.ui_name = "Combine Transform";
   ntype.ui_description =
       "Combine a translation vector, a rotation, and a scale vector into a transformation matrix";

@@ -19,6 +19,30 @@ void set_int(int val, int &outval)
 }
 
 [[node]]
+void set_uint(uint val, uint &outval)
+{
+  outval = val;
+}
+
+[[node]]
+void set_uint2(uint2 val, uint2 &outval)
+{
+  outval = val;
+}
+
+[[node]]
+void set_uint3(uint3 val, uint3 &outval)
+{
+  outval = val;
+}
+
+[[node]]
+void set_uint4(uint4 val, uint4 &outval)
+{
+  outval = val;
+}
+
+[[node]]
 void set_bool(bool val, bool &outval)
 {
   outval = val;

@@ -1484,10 +1484,15 @@ static bke::bNodeSocketType *make_socket_type_int_vector(PropertySubType subtype
                                                          const int dimensions)
 {
   bke::bNodeSocketType *socktype = make_standard_socket_type(SOCK_INT_VECTOR, subtype, dimensions);
-  socktype->base_cpp_type = &CPPType::get<int3>();
+  socktype->base_cpp_type = dimensions == 4 ? &CPPType::get<int4>() : &CPPType::get<int3>();
   socktype->get_base_cpp_value = [](const void *socket_value, void *r_value) {
-    *static_cast<int3 *>(r_value) =
-        (static_cast<bNodeSocketValueIntVector *>(const_cast<void *>(socket_value)))->value;
+    const auto &value = *static_cast<const bNodeSocketValueIntVector *>(socket_value);
+    if (value.dimensions == 4) {
+      *static_cast<int4 *>(r_value) = int4(value.value);
+    }
+    else {
+      *static_cast<int3 *>(r_value) = int3(value.value);
+    }
   };
   socktype->make_compositor_nodes_input_srna = [](const bNodeTree & /*tree*/,
                                                   StructRNA &srna,
@@ -2289,6 +2294,11 @@ void register_standard_node_socket_types()
   bke::node_register_socket_type(*make_socket_type_int_vector(PROP_FACTOR, 3));
   bke::node_register_socket_type(*make_socket_type_int_vector(PROP_PERCENTAGE, 3));
   bke::node_register_socket_type(*make_socket_type_int_vector(PROP_PIXEL, 3));
+  bke::node_register_socket_type(*make_socket_type_int_vector(PROP_NONE, 4));
+  bke::node_register_socket_type(*make_socket_type_int_vector(PROP_UNSIGNED, 4));
+  bke::node_register_socket_type(*make_socket_type_int_vector(PROP_BOOL_VECTOR, 2));
+  bke::node_register_socket_type(*make_socket_type_int_vector(PROP_BOOL_VECTOR, 3));
+  bke::node_register_socket_type(*make_socket_type_int_vector(PROP_BOOL_VECTOR, 4));
 
   bke::node_register_socket_type(*make_socket_type_rgba());
   bke::node_register_socket_type(*make_socket_type_rotation());
