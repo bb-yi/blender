@@ -375,6 +375,36 @@ void MaterialModule::begin_sync()
 void MaterialModule::end_sync()
 {
   queued_textures_count = inst_.manager->deferred_texture_count();
+  if (inst_.is_baking() || !DEG_is_active(inst_.depsgraph)) {
+    return;
+  }
+
+  /* Material settings and the hardware tracing route can change without a node tree update.
+   * Reconcile this warning once after all users of the material have chosen their pipelines. */
+  static const nodes::NodeWarning forward_warning{
+      nodes::NodeWarningType::Warning,
+      "G-buffer Output requires deferred shading. Set Render Method to Dithered, "
+      "enable Depth Write, and use the default Depth Test."};
+  for (const auto item : node_tree_info_.items()) {
+    bNodeTree *tree = item.key ? item.key->nodetree : nullptr;
+    const bNode *output = ntreeShaderGBufferOutputNode(tree);
+    if (!output) {
+      continue;
+    }
+    const bool warn = item.value.uses_forward_mesh_surface &&
+                      ntreeShaderGBufferOutputHasInputs(*output);
+    const bNodeTree *original = DEG_get_original(tree);
+    std::lock_guard lock(original->runtime->shader_node_errors_mutex);
+    auto &errors = original->runtime->shader_node_errors;
+    if (warn) {
+      errors.lookup_or_add_default(output->identifier).add(forward_warning);
+    }
+    else if (auto *warnings = errors.lookup_ptr(output->identifier)) {
+      if (warnings->remove(forward_warning) && warnings->is_empty()) {
+        errors.remove(output->identifier);
+      }
+    }
+  }
 }
 
 int MaterialModule::npr_material_count() const
@@ -853,20 +883,6 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
   if (use_forward_pipeline) {
     surface_pipe = MAT_PIPE_FORWARD;
     prepass_pipe = has_motion ? MAT_PIPE_PREPASS_FORWARD_VELOCITY : MAT_PIPE_PREPASS_FORWARD;
-    if (!hide_on_camera && color_write && !inst_.is_baking() && !is_filter_material &&
-        blender_mat->stencil_mode != MA_STENCIL_MARKER_ONLY && DEG_is_active(inst_.depsgraph))
-    {
-      bNodeTree *tree = blender_mat->nodetree;
-      const bNode *output = ntreeShaderGBufferOutputNode(tree);
-      if (output && ntreeShaderGBufferOutputHasInputs(*output)) {
-        const bNodeTree *original = DEG_get_original(tree);
-        std::lock_guard lock(original->runtime->shader_node_errors_mutex);
-        original->runtime->shader_node_errors.lookup_or_add_default(output->identifier)
-            .add({nodes::NodeWarningType::Warning,
-                  "G-buffer Output requires deferred shading. Set Render Method to Dithered, "
-                  "enable Depth Write, and use the default Depth Test."});
-      }
-    }
   }
   else {
     surface_pipe = MAT_PIPE_DEFERRED;
@@ -956,6 +972,9 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
     }
     else {
       if (!hide_on_camera) {
+        if (use_forward_pipeline && color_write && geometry_type_is_mesh(geometry_type)) {
+          node_tree_info_.lookup(blender_mat).uses_forward_mesh_surface = true;
+        }
         mat.prepass = material_pass_get(ob, blender_mat, prepass_pipe, geometry_type);
       }
 

@@ -69,6 +69,7 @@ struct MaterialNodeTreeInfo {
   bool uses_outline_control = false;
   bool has_depth_offset = false;
   bool has_outline_shell = false;
+  bool uses_forward_mesh_surface = false;
   float outline_shell_bounds_inflation = 0.0f;
 };
 
