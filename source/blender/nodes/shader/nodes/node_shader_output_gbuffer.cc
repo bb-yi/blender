@@ -115,18 +115,31 @@ static void node_declare(NodeDeclarationBuilder &b)
       .default_value({0.0f, 0.0f, 0.0f, 1.0f})
       .description("Scene-linear RGB, independent of material emission and coverage");
   external.add_input<decl::Float>("External Strength"_ustr).default_value(1.0f).min(0.0f);
+  external.add_input<decl::Float>("External Factor"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .description("Weight of external color on finite surfaces, independent of coverage");
 }
 
 static void node_update(bNodeTree *tree, bNode *node)
 {
+  const bool unlit = node->custom1 == SHD_GBUFFER_UNLIT;
+  const bool composite = !unlit && node->custom2 != SHD_GBUFFER_EXTERNAL_DISABLED;
   for (bNodeSocket &input : node->inputs) {
     const UString id = input.identifier_ustr();
     if (ELEM(id, "Depth"_ustr, "Normal"_ustr, "Coverage"_ustr)) {
       continue;
     }
-    const bool external = ELEM(id, "External Color"_ustr, "External Strength"_ustr);
-    bke::node_set_socket_availability(
-        *tree, input, node->custom1 == (external ? SHD_GBUFFER_UNLIT : SHD_GBUFFER_PBR));
+    bool available = node->custom1 == SHD_GBUFFER_PBR;
+    if (ELEM(id, "External Color"_ustr, "External Strength"_ustr)) {
+      available = unlit || composite;
+    }
+    else if (id == "External Factor"_ustr) {
+      available = composite;
+    }
+    bke::node_set_socket_availability(*tree, input, available);
   }
 }
 
@@ -134,6 +147,9 @@ static void node_draw(ui::Layout &layout, bContext *context, PointerRNA *ptr)
 {
   const bNode &node = *static_cast<bNode *>(ptr->data);
   layout.prop(ptr, "surface_source", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  if (node.custom1 != SHD_GBUFFER_UNLIT) {
+    layout.prop(ptr, "external_mode", UI_ITEM_NONE, IFACE_("External"), ICON_NONE);
+  }
   if (node.custom1 == SHD_GBUFFER_MATERIAL && CTX_wm_space_node(context) &&
       world_shader_nodes_poll(context))
   {
@@ -163,14 +179,19 @@ static int node_gpu(GPUMaterial *mat,
     }
   };
 
-  if (node->custom1 == SHD_GBUFFER_UNLIT) {
+  const bool unlit = node->custom1 == SHD_GBUFFER_UNLIT;
+  if (unlit || node->custom2 != SHD_GBUFFER_EXTERNAL_DISABLED) {
+    const float full_weight = 1.0f;
     GPUNodeLink *result = nullptr;
     GPU_link(mat,
              "node_output_gbuffer_color",
              GPU_node_get_input_link(*node, in, "External Color"),
              GPU_node_get_input_link(*node, in, "External Strength"),
+             unlit ? GPU_constant(&full_weight) : GPU_node_get_input_link(*node, in, "External Factor"),
              &result);
-    GPU_material_output_gbuffer(mat, GPU_GBUFFER_COLOR, result);
+    const auto channel = node->custom2 == SHD_GBUFFER_EXTERNAL_ADD ? GPU_GBUFFER_EXTERNAL_ADD :
+                                                                    GPU_GBUFFER_EXTERNAL_MIX;
+    GPU_material_output_gbuffer(mat, unlit ? GPU_GBUFFER_COLOR : channel, result);
   }
   output("Depth"_ustr, "node_output_material_depth_offset", GPU_GBUFFER_DEPTH);
   output("Normal"_ustr, "node_output_material_displacement", GPU_GBUFFER_NORMAL);

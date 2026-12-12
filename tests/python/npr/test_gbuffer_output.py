@@ -1128,6 +1128,88 @@ def test_constant_pbr(directory):
     assert abs(metal[1] - green[1]) > 0.01 and abs(rough[1] - metal[1]) > 0.01, (green, metal, rough)
 
 
+def test_external_radiance(directory):
+    scene = setup_scene()
+    scene.eevee.use_raytracing = False
+    bpy.context.view_layer.use_pass_emit = True
+    bpy.context.view_layer.use_pass_diffuse_direct = True
+    bpy.context.view_layer.use_pass_glossy_direct = True
+    material = emission_material('Surface', MESH_COLOR)
+    tree = material.node_tree
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    assert output.external_mode == 'DISABLED'
+    output.surface_source = 'PBR'
+    output.inputs['Emission Color'].default_value = MESH_COLOR
+    carrier = make_plane('Surface', material, 0.0)
+    light = make_light(scene, (0, 0, 3), 100)
+    reference = render(scene, directory, 'external-disabled')
+    base = np.array(pixel(reference)[:3])
+    output.external_mode = 'ADD'
+    output.inputs['External Color'].default_value = (*PLATE_COLOR[:3], 0.0)
+    output.inputs['External Strength'].default_value = 2.0
+    external = np.array(PLATE_COLOR[:3]) * 2
+    added = render(scene, directory, 'external-add')
+    np.testing.assert_allclose(pixel(added), (*np.add(base, external), 1.0), atol=0.005, rtol=0.002)
+    for name, channels in [('Emission', 'RGB'), ('Diffuse Direct', 'RGB'), ('Glossy Direct', 'RGB'),
+                           ('Depth', 'Z'), ('Normal', 'XYZ'), ('Position', 'XYZ')]:
+        assert_close(name, pixel(added, name, channels), pixel(reference, name, channels))
+    output.external_mode = 'MIX'
+    factor = output.inputs['External Factor']
+    for frame, weight in enumerate((0.0, 0.5, 1.0), 1):
+        factor.default_value = weight
+        factor.keyframe_insert(data_path='default_value', frame=frame)
+    for frame in (1, 2, 3, 1):
+        scene.frame_set(frame)
+        weight = (frame - 1) * 0.5
+        mixed = render(scene, directory, f'external-mix-{frame}')
+        assert_close('Mix', pixel(mixed)[:3], base * (1 - weight) + external * weight)
+    mask = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(tree.nodes.new('ShaderNodeTexCoord').outputs['Window'], mask.inputs[0])
+    tree.links.new(mask.outputs['X'], factor)
+    masked = render(scene, directory, 'external-mask')
+    for horizontal in (0.25, 0.75):
+        weight = horizontal + 0.5 / 64
+        original = np.array(pixel(reference, u=horizontal)[:3])
+        assert_close('Mask', pixel(masked, u=horizontal)[:3], original * (1 - weight) + external * weight)
+    tree.links.remove(factor.links[0])
+    scene.frame_set(3)
+    output.surface_source = 'MATERIAL'
+    output.external_mode = 'ADD'
+    npr = bpy.data.node_groups.new('Square', 'ShaderNodeTree')
+    npr_input = npr.nodes.new('ShaderNodeNPR_Input')
+    square = npr.nodes.new('ShaderNodeVectorMath')
+    square.operation = 'MULTIPLY'
+    for socket in square.inputs[:2]:
+        npr.links.new(npr_input.outputs['Combined Color'], socket)
+    npr.links.new(square.outputs[0], npr.nodes.new('ShaderNodeNPR_Output').inputs['Color'])
+    tree.nodes['Material Output'].nprtree = npr
+    stylized = render(scene, directory, 'external-after-npr')
+    assert_close('After NPR', pixel(stylized)[:3], np.square(MESH_COLOR[:3]) + external)
+    blocker = make_plane('Blocker', emission_material('Blocker', SKY_COLOR), 1.0)
+    assert_close('Occlusion', pixel(render(scene, directory, 'external-blocker')), SKY_COLOR)
+    blocker.hide_render = carrier.hide_render = True
+    light.energy = 0
+    world = make_world(scene, SKY_COLOR)
+    output = world.nodes.new('ShaderNodeOutputGBuffer')
+    output.surface_source = 'PBR'
+    output.external_mode = 'MIX'
+    output.inputs['External Strength'].default_value = 2.0
+    output.inputs['External Color'].default_value = PLATE_COLOR
+    output.inputs['External Factor'].default_value = 0.25
+    output.inputs['Emission Color'].default_value = MESH_COLOR
+    output.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    output.inputs['Specular IOR Level'].default_value = 0.0
+    assert_close('No depth', pixel(render(scene, directory, 'external-sky'))[:3], external)
+    split_world_depth(world, output)
+    finite = render(scene, directory, 'external-world')
+    assert_close('Finite World', pixel(finite, u=0.25)[:3], np.array(MESH_COLOR[:3]) * 0.75 + external * 0.25)
+    assert_close('Sky ignores factor', pixel(finite, u=0.75)[:3], external)
+    scene.render.film_transparent = True
+    transparent = render(scene, directory, 'external-transparent')
+    assert_close('Transparent sky', pixel(transparent, u=0.75), (0.0,) * 4)
+    assert_close('Finite remains visible', pixel(transparent, u=0.25), pixel(finite, u=0.25))
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('BLENDER_TEST_OUTPUT_DIR')) as directory:
         path = Path(directory)
@@ -1150,6 +1232,7 @@ def main():
         test_custom_shadow(path, world=True)
         test_roundtrip(path)
         test_constant_pbr(path)
+        test_external_radiance(path)
     print('GBUFFER_OUTPUT_PASS', flush=True)
 
 

@@ -70,6 +70,8 @@ enum eGPUMaterialGBufferOutput : uint8_t {
   GPU_GBUFFER_DEPTH,
   GPU_GBUFFER_NORMAL,
   GPU_GBUFFER_COVERAGE,
+  GPU_GBUFFER_EXTERNAL_ADD,
+  GPU_GBUFFER_EXTERNAL_MIX,
   GPU_GBUFFER_OUTPUT_COUNT,
 };
 
@@ -357,6 +359,11 @@ bool GPU_material_has_volume_output(GPUMaterial *mat);
 bool GPU_material_has_displacement_output(GPUMaterial *mat);
 bool GPU_material_has_depth_offset_output(GPUMaterial *mat);
 bool GPU_material_has_gbuffer_output(const GPUMaterial *mat, eGPUMaterialGBufferOutput channel);
+inline bool GPU_material_has_external_radiance(const GPUMaterial *mat)
+{
+  return GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_EXTERNAL_ADD) ||
+         GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_EXTERNAL_MIX);
+}
 bool GPU_material_has_tessellation_output(GPUMaterial *mat);
 bool GPU_material_has_filter_output(GPUMaterial *mat);
 bool GPU_material_has_light_shader_output(GPUMaterial *mat);

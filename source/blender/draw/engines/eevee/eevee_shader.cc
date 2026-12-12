@@ -2097,11 +2097,17 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool gbuffer_depth = !codegen.gbuffer[GPU_GBUFFER_DEPTH].empty();
   const bool gbuffer_normal = !codegen.gbuffer[GPU_GBUFFER_NORMAL].empty();
   const bool gbuffer_coverage = !codegen.gbuffer[GPU_GBUFFER_COVERAGE].empty();
-  const bool evaluate_gbuffer_color = gbuffer_color &&
-                                      (pipeline_type == MAT_PIPE_DEFERRED || gbuffer_sky);
-  const bool evaluate_gbuffer_auxiliary = evaluate_gbuffer_color && !gbuffer_sky;
+  const bool external_add = !codegen.gbuffer[GPU_GBUFFER_EXTERNAL_ADD].empty();
+  const bool external_mix = !codegen.gbuffer[GPU_GBUFFER_EXTERNAL_MIX].empty();
+  const bool evaluate_external = (external_add || external_mix) &&
+                                 (pipeline_type == MAT_PIPE_DEFERRED_NPR || gbuffer_sky);
+  const bool evaluate_unlit = gbuffer_color && (pipeline_type == MAT_PIPE_DEFERRED || gbuffer_sky);
+  const bool evaluate_gbuffer_color = evaluate_unlit || evaluate_external;
+  const bool evaluate_gbuffer_auxiliary = evaluate_unlit && !gbuffer_sky;
   const bool emit_surface_dependencies = !gbuffer_color || evaluate_gbuffer_auxiliary;
-  const GPUGraphOutput &color_graph = codegen.gbuffer[GPU_GBUFFER_COLOR];
+  const auto external_channel = external_add ? GPU_GBUFFER_EXTERNAL_ADD : GPU_GBUFFER_EXTERNAL_MIX;
+  const GPUGraphOutput &color_graph = codegen.gbuffer[evaluate_external ? external_channel :
+                                                                         GPU_GBUFFER_COLOR];
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
@@ -2393,7 +2399,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool npr_graph_uses_glsl_light_access =
       supports_surface_light_access &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_BAKE_COLOR) &&
-      material_graph_uses_glsl_light_access(gpumat, codegen.npr);
+      (material_graph_uses_glsl_light_access(gpumat, codegen.npr) ||
+       (evaluate_external && material_graph_uses_glsl_light_access(gpumat, color_graph)));
   const bool surface_pass_uses_glsl_light_access = surface_graph_uses_glsl_light_access ||
                                                    npr_graph_uses_glsl_light_access;
   bool material_pass_uses_glsl_light_access = surface_pass_uses_glsl_light_access;
@@ -2730,8 +2737,17 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
   }
 
-  if (gbuffer_color) {
+  if (gbuffer_color || (evaluate_external && gbuffer_sky)) {
     info.define("MAT_GBUFFER_COLOR");
+  }
+  if (evaluate_external && !gbuffer_sky) {
+    info.define("MAT_GBUFFER_EXTERNAL");
+    if (external_add) {
+      info.define("MAT_GBUFFER_EXTERNAL_ADD");
+    }
+    if (!GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR)) {
+      info.define("MAT_GBUFFER_EXTERNAL_ONLY");
+    }
   }
   if (gbuffer_depth) {
     info.define("MAT_GBUFFER_DEPTH");
@@ -3561,7 +3577,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                          generated_source_block);
     }
     const bool gbuffer_graph_used[GPU_GBUFFER_OUTPUT_COUNT] = {
-        evaluate_gbuffer_color, gbuffer_depth, gbuffer_normal && !gbuffer_sky, gbuffer_coverage};
+        evaluate_unlit, gbuffer_depth, gbuffer_normal && !gbuffer_sky, gbuffer_coverage,
+        evaluate_external && external_add, evaluate_external && external_mix};
     for (int i = 0; i < GPU_GBUFFER_OUTPUT_COUNT; ++i) {
       if (gbuffer_graph_used[i]) {
         material_graph_dependencies_append(gpumat,
@@ -3587,6 +3604,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
         "float nodetree_gbuffer_depth",
         "float3 nodetree_gbuffer_normal",
         "float nodetree_gbuffer_coverage",
+        "float4 nodetree_gbuffer_color",
+        "float4 nodetree_gbuffer_color",
     };
     for (int i = 0; i < GPU_GBUFFER_OUTPUT_COUNT; ++i) {
       if (gbuffer_graph_used[i]) {

@@ -43,6 +43,9 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_npr)
 /* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
 #ifndef GPU_METAL
 Closure nodetree_surface(KernelGlobals kg, ShadingData &sd, float closure_rand);
+#  ifdef MAT_GBUFFER_EXTERNAL
+float4 nodetree_gbuffer_color(KernelGlobals kg, ShadingData &sd);
+#  endif
 #endif
 
 
@@ -632,6 +635,9 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #endif
 
   int2 texel = int2(gl_FragCoord.xy);
+#ifdef MAT_GBUFFER_EXTERNAL_ONLY
+  out_radiance = texelFetch(radiance_tx, texel, 0);
+#else
   DeferredCombine dc = deferred_combine(texel);
   deferred_combine_clamp(dc);
 
@@ -646,6 +652,15 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
   g_specular_indirect = float4(dc.specular_indirect, 1.0f);
 
   out_radiance = swap_alpha(nodetree_npr(kg, sd));
+#endif
+#ifdef MAT_GBUFFER_EXTERNAL
+  float4 external_color = nodetree_gbuffer_color(kg, sd);
+#  ifdef MAT_GBUFFER_EXTERNAL_ADD
+  out_radiance.rgb += external_color.rgb * external_color.a;
+#  else
+  out_radiance.rgb = mix(out_radiance.rgb, external_color.rgb, external_color.a);
+#  endif
+#endif
   npr_layer_coverage = 1u;
   nodetree_surface(kg, sd, 0.0f);
 }

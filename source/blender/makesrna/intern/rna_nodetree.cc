@@ -7617,6 +7617,12 @@ static void def_sh_output(BlenderRNA * /*brna*/, StructRNA *srna)
 
 static void def_sh_output_gbuffer(BlenderRNA * /*brna*/, StructRNA *srna)
 {
+  static const EnumPropertyItem external_items[] = {
+      {SHD_GBUFFER_EXTERNAL_DISABLED, "DISABLED", 0, "Disabled", "Use only the shaded surface"},
+      {SHD_GBUFFER_EXTERNAL_ADD, "ADD", 0, "Add", "Add external color after shading and NPR"},
+      {SHD_GBUFFER_EXTERNAL_MIX, "MIX", 0, "Mix", "Blend from the shaded surface to external color"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
   static const EnumPropertyItem surface_items[] = {
       {SHD_GBUFFER_UNLIT, "UNLIT", 0, "Unlit", "Use external color without lighting"},
       {SHD_GBUFFER_PBR, "PBR", 0, "PBR", "Shade the surface using the built-in Principled inputs"},
@@ -7634,6 +7640,12 @@ static void def_sh_output_gbuffer(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_enum_sdna(prop, nullptr, "custom1");
   RNA_def_property_enum_items(prop, surface_items);
   RNA_def_property_ui_text(prop, "Surface", "Shading source for the visible surface");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  prop = RNA_def_property(srna, "external_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, external_items);
+  RNA_def_property_ui_text(prop, "Mode", "Combine external radiance after lighting and NPR");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 
   prop = RNA_def_property(srna, "surface_material", PROP_POINTER, PROP_NONE);

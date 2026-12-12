@@ -987,11 +987,12 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
       const bool has_deferred_npr_tree = !hide_on_camera && (surface_pipe == MAT_PIPE_DEFERRED) &&
                                          (node_tree_info.npr_tree != nullptr);
-      const bool has_surface_npr_tree = has_deferred_npr_tree && color_write &&
-                                        material_has_flag(mat.shading, GPU_MATFLAG_NPR);
-      mat.npr = has_surface_npr_tree ? material_pass_get(
-                                   ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
-                               MaterialPass();
+      const bool needs_npr_pass = !hide_on_camera && color_write && surface_pipe == MAT_PIPE_DEFERRED &&
+                                  ((node_tree_info.npr_tree && material_has_flag(mat.shading, GPU_MATFLAG_NPR)) ||
+                                   GPU_material_has_external_radiance(mat.shading.gpumat));
+      mat.npr = needs_npr_pass ? material_pass_get(
+                                     ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
+                                 MaterialPass();
       const bool is_default_surface = blender_mat == BKE_material_default_surface();
       const bool needs_raytrace_transmission_depth =
           (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0;

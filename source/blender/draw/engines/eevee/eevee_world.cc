@@ -190,7 +190,8 @@ void World::sync_surface()
     const bNodeSocket *socket = output->input_by_identifier(identifier);
     return socket && ntreeShaderGBufferInputHasSource(*socket);
   };
-  const bool has_color = output->custom1 == SHD_GBUFFER_UNLIT;
+  const bool has_color = output->custom1 == SHD_GBUFFER_UNLIT ||
+                         output->custom2 != SHD_GBUFFER_EXTERNAL_DISABLED;
   const bool has_depth = linked("Depth"_ustr);
   if (!has_color && !has_depth) {
     return;
@@ -220,7 +221,9 @@ void World::sync_surface()
 
   if (has_color && inst_.film.background_opacity_get() > 0.0f) {
     GPUMaterial *sky = get_material(MAT_PIPE_WORLD_SURFACE_SKY, nullptr);
-    if (GPU_material_has_gbuffer_output(sky, GPU_GBUFFER_COLOR)) {
+    if (GPU_material_has_gbuffer_output(sky, GPU_GBUFFER_COLOR) ||
+        GPU_material_has_external_radiance(sky))
+    {
       inst_.pipelines.background.surface_sky_sync(sky);
       uses_scene_time_ |= GPU_material_is_time_dependent(sky);
     }
@@ -243,7 +246,9 @@ void World::sync_surface()
     return;
   }
   GPUMaterial *npr = nullptr;
-  if (surface && GPU_material_flag_get(surface, GPU_MATFLAG_NPR)) {
+  if (surface && (GPU_material_flag_get(surface, GPU_MATFLAG_NPR) ||
+                  GPU_material_has_external_radiance(surface)))
+  {
     npr = get_material(MAT_PIPE_DEFERRED_NPR, material);
   }
   inst_.pipelines.deferred.world_surface_sync(material, prepass, surface, npr);
