@@ -77,22 +77,34 @@ static GPUType get_padded_gpu_type(LinkData *link)
 {
   GPUInput *input = static_cast<GPUInput *>(link->data);
   GPUType gputype = input->type;
-  /* Metal cannot pack scalars after vec3/int3. */
+  /* Metal cannot pack scalars after vec3/int3/uint3. */
   if (GPU_backend_get_type() == GPU_BACKEND_METAL) {
     switch (gputype) {
       case GPU_VEC3:
         return GPU_VEC4;
       case GPU_INT3:
         return GPU_INT4;
+      case GPU_UINT3:
+        return GPU_UINT4;
       default:
         return gputype;
     }
   }
-  /* Unless vec3/int3 is followed by a scalar we need to treat it as a vec4/int4. */
-  if (ELEM(gputype, GPU_VEC3, GPU_INT3) && (link->next != nullptr)) {
+  /* Unless vec3/int3/uint3 is followed by a scalar we need to treat it as a vec4/int4/uint4. */
+  if (ELEM(gputype, GPU_VEC3, GPU_INT3, GPU_UINT3) && (link->next != nullptr)) {
     const GPUType next_type = static_cast<GPUInput *>(link->next->data)->type;
     if (!gpu_type_is_ubo_scalar(next_type)) {
-      return (gputype == GPU_VEC3) ? GPU_VEC4 : GPU_INT4;
+      switch (gputype) {
+        case GPU_VEC3:
+          return GPU_VEC4;
+        case GPU_INT3:
+          return GPU_INT4;
+        case GPU_UINT3:
+          return GPU_UINT4;
+        default:
+          BLI_assert_unreachable();
+          break;
+      }
     }
   }
   return gputype;
@@ -120,6 +132,14 @@ static void gpu_constant_populate_ubo(void *destination,
       memcpy(destination, span.data(), size_t(span.size_in_bytes()));
       return;
     }
+    case GPU_UINT:
+    case GPU_UINT2:
+    case GPU_UINT3:
+    case GPU_UINT4: {
+      const Span<uint32_t> span = gpu_constant_to_uint_span(data, type);
+      memcpy(destination, span.data(), size_t(span.size_in_bytes()));
+      return;
+    }
     case GPU_BOOL: {
       /* Pad bool to 4 bytes in UBO. */
       const bool32_t value = gpu_constant_to_bool(data) ? 1 : 0;
@@ -138,7 +158,7 @@ static void buffer_reorder_scalar_after_size3_vec(ListBaseT<LinkData> *inputs,
                                                   Map<GPUType, LinkData *> &first_links)
 {
   const GPUType size3_vec_type = static_cast<GPUInput *>(size3_vec_link->data)->type;
-  BLI_assert(ELEM(size3_vec_type, GPU_VEC3, GPU_INT3));
+  BLI_assert(ELEM(size3_vec_type, GPU_VEC3, GPU_INT3, GPU_UINT3));
 
   LinkData *link = size3_vec_link;
   while (link != nullptr && static_cast<GPUInput *>(link->data)->type == size3_vec_type) {
@@ -151,7 +171,7 @@ static void buffer_reorder_scalar_after_size3_vec(ListBaseT<LinkData> *inputs,
       break;
     }
 
-    for (const GPUType scalar_type : {GPU_FLOAT, GPU_INT, GPU_BOOL}) {
+    for (const GPUType scalar_type : {GPU_FLOAT, GPU_INT, GPU_UINT, GPU_BOOL}) {
       LinkData **scalar_link_ptr = first_links.lookup_ptr(scalar_type);
       if (scalar_link_ptr != nullptr && *scalar_link_ptr != nullptr) {
         LinkData *scalar_input = *scalar_link_ptr;
@@ -171,7 +191,8 @@ static void buffer_reorder_scalar_after_size3_vec(ListBaseT<LinkData> *inputs,
  * Returns 1 if the first item should be after second item.
  * Primary key: from larger to smaller element counts.
  * Secondary key: GPUType, so equal-sized types are grouped together.
- * Resulting order: mat4, vec4, int4, vec3, int3, vec2, int2, float, int, bool.
+ * Resulting order: mat4, vec4, int4, uint4, vec3, int3, uint3, vec2, int2, uint2, float, int,
+ * uint, bool.
  */
 static int inputs_cmp(const void *a, const void *b)
 {
@@ -199,6 +220,10 @@ static inline bool is_ubo_supported_type(const GPUType type)
     case GPU_INT2:
     case GPU_INT3:
     case GPU_INT4:
+    case GPU_UINT:
+    case GPU_UINT2:
+    case GPU_UINT3:
+    case GPU_UINT4:
     case GPU_BOOL:
       return true;
     case GPU_NONE:
@@ -226,10 +251,10 @@ static inline bool is_ubo_supported_type(const GPUType type)
  */
 void GPU_uniformbuf_inputs_sort(ListBaseT<LinkData> *inputs)
 {
-  /* Order them as mat4, vec4, int4, vec3, int3, vec2, int2, float, int, bool. */
+  /* Order them as mat4, vec4, int4/uint4, vec3/int3/uint3, vec2/int2/uint2, scalar, bool. */
   BLI_listbase_sort(inputs, inputs_cmp);
 
-  /* Metal cannot pack scalars after vec3/int3. */
+  /* Metal cannot pack scalars after vec3/int3/uint3. */
   if (GPU_backend_get_type() == GPU_BACKEND_METAL) {
     return;
   }
@@ -264,6 +289,9 @@ void GPU_uniformbuf_inputs_sort(ListBaseT<LinkData> *inputs)
   }
   if (first_links.contains(GPU_INT3)) {
     buffer_reorder_scalar_after_size3_vec(inputs, first_links.lookup(GPU_INT3), first_links);
+  }
+  if (first_links.contains(GPU_UINT3)) {
+    buffer_reorder_scalar_after_size3_vec(inputs, first_links.lookup(GPU_UINT3), first_links);
   }
 }
 

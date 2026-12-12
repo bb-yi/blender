@@ -2674,6 +2674,18 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
     case GPU_FLOAT:
       GPU_link(material, "set_value", *link, link);
       break;
+    case GPU_UINT:
+      GPU_link(material, "set_uint", *link, link);
+      break;
+    case GPU_UINT2:
+      GPU_link(material, "set_uint2", *link, link);
+      break;
+    case GPU_UINT3:
+      GPU_link(material, "set_uint3", *link, link);
+      break;
+    case GPU_UINT4:
+      GPU_link(material, "set_uint4", *link, link);
+      break;
     case GPU_VEC3:
       GPU_link(material, "set_rgb", *link, link);
       break;
@@ -2701,7 +2713,14 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
 
 static bool gpu_material_sub_function_type_supported(const GPUType type)
 {
-  return ELEM(type, GPU_FLOAT, GPU_VEC3, GPU_VEC4);
+  return ELEM(type,
+              GPU_FLOAT,
+              GPU_VEC3,
+              GPU_VEC4,
+              GPU_UINT,
+              GPU_UINT2,
+              GPU_UINT3,
+              GPU_UINT4);
 }
 
 char *GPU_material_split_sub_function_multi(GPUMaterial *material,
@@ -2755,6 +2774,18 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
     switch (output.type) {
       case GPU_FLOAT:
         linked = GPU_link(material, "set_value", source, &serialized);
+        break;
+      case GPU_UINT:
+        linked = GPU_link(material, "set_uint", source, &serialized);
+        break;
+      case GPU_UINT2:
+        linked = GPU_link(material, "set_uint2", source, &serialized);
+        break;
+      case GPU_UINT3:
+        linked = GPU_link(material, "set_uint3", source, &serialized);
+        break;
+      case GPU_UINT4:
+        linked = GPU_link(material, "set_uint4", source, &serialized);
         break;
       case GPU_VEC3:
         linked = GPU_link(material, "set_rgb", source, &serialized);
