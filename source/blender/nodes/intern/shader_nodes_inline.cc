@@ -3466,6 +3466,13 @@ class ShaderNodesInliner {
       }
       return src_value.converted_primitive(numeric_value(to, bits));
     }
+    if (to == Color && ELEM(from, Float, Vec2, Vec3, Int, Bool) &&
+        std::holds_alternative<LinkedSocketValue>(src_value.value))
+    {
+      bNode &node = *this->add_node("ShaderNodeSetAlpha"_ustr);
+      this->set_input_socket_value({}, node, *node.inputs.first(), src_value);
+      return {LinkedSocketValue{&node, node.outputs.first()}};
+    }
     SocketValue value = src_value;
     const auto adapt = [&](const UString id) {
       bNode &node = *this->add_node(id);
