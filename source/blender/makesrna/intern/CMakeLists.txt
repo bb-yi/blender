@@ -419,6 +419,16 @@ target_link_libraries(makesrna PRIVATE bf::dependencies::optional::tbb)
 target_link_libraries(makesrna PRIVATE bf::dependencies::pthreads)
 target_link_libraries(makesrna PRIVATE bf::dependencies::fmt)
 
+if(WIN32 AND WITH_TBB AND EXISTS "${LIBDIR}/tbb/bin/tbb12.dll")
+  add_custom_command(
+    TARGET makesrna POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${LIBDIR}/tbb/bin/tbb12$<$<CONFIG:Debug>:_debug>.dll"
+      "$<TARGET_FILE_DIR:makesrna>"
+    VERBATIM
+  )
+endif()
+
 # Output `rna_*_gen.cc`.
 # NOTE: (Linux only): with crashes try add this after COMMAND:
 # `valgrind --leak-check=full --track-origins=yes`
