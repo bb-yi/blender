@@ -999,11 +999,14 @@ void rna_NodeTreeInterfaceSocketFloat_default_value_range(
   *softmax = dval->max;
 }
 
-static const EnumPropertyItem *rna_NodeTreeInterfaceSocketInt_subtype_itemf(bContext * /*C*/,
-                                                                            PointerRNA * /*ptr*/,
-                                                                            PropertyRNA * /*prop*/,
-                                                                            bool *r_free)
+static const EnumPropertyItem *rna_NodeTreeInterfaceSocketInt_subtype_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
 {
+  const auto *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+  if (tree && tree->type == NTREE_SHADER) {
+    return rna_subtype_filter_itemf(
+        {PROP_UNSIGNED, PROP_PERCENTAGE, PROP_FACTOR, PROP_PIXEL, PROP_NONE}, r_free);
+  }
   return rna_subtype_filter_itemf({PROP_PERCENTAGE, PROP_FACTOR, PROP_PIXEL, PROP_NONE}, r_free);
 }
 
@@ -1042,10 +1045,22 @@ static const EnumPropertyItem *rna_NodeTreeInterfaceSocketVector_subtype_itemf(
 }
 
 static const EnumPropertyItem *rna_NodeTreeInterfaceSocketIntVector_subtype_itemf(
-    bContext * /*C*/, PointerRNA * /*ptr*/, PropertyRNA * /*prop*/, bool *r_free)
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
 {
+  const auto *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+  if (tree && tree->type == NTREE_SHADER) {
+    return rna_subtype_filter_itemf({PROP_UNSIGNED, PROP_BOOL_VECTOR, PROP_NONE}, r_free);
+  }
   return rna_subtype_filter_itemf(
       {PROP_UNSIGNED, PROP_FACTOR, PROP_PERCENTAGE, PROP_PIXEL, PROP_NONE}, r_free);
+}
+
+void rna_NodeTreeInterfaceSocketIntVector_dimensions_range(
+    PointerRNA *ptr, int *min, int *max, int *softmin, int *softmax)
+{
+  const auto *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+  *min = *softmin = 2;
+  *max = *softmax = tree && tree->type == NTREE_SHADER ? 4 : 3;
 }
 
 void rna_NodeTreeInterfaceSocketVector_default_value_range(
@@ -1076,8 +1091,8 @@ void rna_NodeTreeInterfaceSocketIntVector_default_value_range(
     dval->max = dval->min;
   }
 
-  *min = (subtype == PROP_UNSIGNED ? 0 : INT_MIN);
-  *max = INT_MAX;
+  *min = (ELEM(subtype, PROP_UNSIGNED, PROP_BOOL_VECTOR) ? 0 : INT_MIN);
+  *max = subtype == PROP_BOOL_VECTOR ? 1 : INT_MAX;
   *softmin = dval->min;
   *softmax = dval->max;
 }

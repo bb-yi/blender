@@ -1480,6 +1480,11 @@ enum NodeGLSLFunctionSourceMode {
   SHD_GLSL_FUNCTION_SOURCE_EXTERNAL = 1,
 };
 
+enum NodeGLSLFunctionInterfaceMode {
+  SHD_GLSL_FUNCTION_INTERFACE_LEGACY = 0,
+  SHD_GLSL_FUNCTION_INTERFACE_NATIVE = 1,
+};
+
 enum NodeGLSLFunctionParseStatus {
   SHD_GLSL_FUNCTION_PARSE_DIRTY = 0,
   SHD_GLSL_FUNCTION_PARSE_READY = 1,
@@ -1773,7 +1778,10 @@ struct bNodeStack {
   short is_copy = 0;
   /** Data is used by external nodes (no freeing). */
   short external = 0;
-  char _pad[4] = {};
+  /** Integer sockets use a typed value to preserve all 32 bits. */
+  int integer = 0;
+  /** Integer vector sockets use typed values to preserve all 32 bits. */
+  int integer_vector[4] = {};
 };
 
 struct bNodeSocket {
@@ -2451,9 +2459,9 @@ struct bNodeSocketValueIntVector {
   /** RNA subtype. */
   int subtype = 0;
   /* Only some of the values might be used depending on the dimensions. */
-  int value[3] = {};
+  int value[4] = {};
   int min = 0, max = 0;
-  /* The number of dimensions of the vector. Can be 2 or 3. */
+  /* The number of dimensions of the vector. Can be 2, 3, or 4. */
   int dimensions = 0;
 };
 
@@ -3426,6 +3434,19 @@ struct NodeShaderScriptExpression {
 #endif
 };
 
+struct NodeShaderNumeric {
+  DNA_DEFINE_CXX_METHODS(NodeShaderNumeric)
+
+  /** Last inferred input types, also used for unlinked sockets. */
+  int input_type = 0;
+  int input_type_b = 0;
+  int target_type = 0;
+  int mode = 0;
+  char mask[16] = "xyz";
+  /** Identifier of the GLSL node that created this interface adapter, or zero. */
+  int interface_owner = 0;
+};
+
 struct NodeShaderGLSLDefineValue {
   DNA_DEFINE_CXX_METHODS(NodeShaderGLSLDefineValue)
 
@@ -3451,7 +3472,8 @@ struct NodeShaderGLSLFunction {
   char filepath[/*FILE_MAX*/ 1024] = "";
   int define_values_num = 0;
   unsigned int edit_source_session_uid = 0;
-  int _pad = 0;
+  /** Zero preserves the split socket layout when reading files without this field. */
+  int interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
   uint64_t edit_source_hash = 0;
   char *packed_source = nullptr;
   char *edit_source = nullptr;

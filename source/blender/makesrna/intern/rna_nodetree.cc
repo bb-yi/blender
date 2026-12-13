@@ -739,6 +739,7 @@ static const EnumPropertyItem rna_enum_mix_data_type_items[] = {
     {SOCK_VECTOR, "VECTOR", ICON_NODE_SOCKET_VECTOR, "Vector", ""},
     {SOCK_RGBA, "RGBA", ICON_NODE_SOCKET_RGBA, "Color", ""},
     {SOCK_ROTATION, "ROTATION", ICON_NODE_SOCKET_ROTATION, "Rotation", ""},
+    {SOCK_MATRIX, "MATRIX", ICON_NODE_SOCKET_MATRIX, "Matrix", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -4525,18 +4526,21 @@ static const EnumPropertyItem *rna_ShaderNodeMix_data_type_itemf(bContext * /*C*
 {
   *r_free = true;
 
-  const auto rotation_supported_mix = [&](const EnumPropertyItem *item) -> bool {
+  const auto supported_mix = [&](const EnumPropertyItem *item) -> bool {
     const eNodeSocketDatatype data_type = eNodeSocketDatatype(item->value);
+    const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
+    if (data_type == SOCK_MATRIX) {
+      return tree->type == NTREE_SHADER;
+    }
     if (data_type == SOCK_ROTATION) {
-      const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(ptr->owner_id);
-      if (ELEM(tree->type, NTREE_GEOMETRY, NTREE_COMPOSIT)) {
+      if (ELEM(tree->type, NTREE_GEOMETRY, NTREE_COMPOSIT, NTREE_SHADER)) {
         return true;
       }
     }
     return ELEM(data_type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA);
   };
 
-  return itemf_function_check(rna_enum_mix_data_type_items, rotation_supported_mix);
+  return itemf_function_check(rna_enum_mix_data_type_items, supported_mix);
 }
 
 static const EnumPropertyItem *rna_ShaderNodeRenderTexture_itemf(bContext *C,
@@ -5536,6 +5540,15 @@ static void rna_ShaderNodeGLSLFunction_display_mode_set(PointerRNA *ptr, int val
     return;
   }
   SET_FLAG_FROM_TEST(data->flags, value == 1, SHD_GLSL_FUNCTION_CODE_MODE);
+}
+
+static void rna_ShaderNodeGLSLFunction_interface_mode_set(PointerRNA *ptr, int mode)
+{
+  auto &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  std::string error;
+  if (!node_shader_glsl_function_set_interface(tree, *ptr->data_as<bNode>(), mode, error)) {
+    WM_global_report(RPT_WARNING, error.c_str());
+  }
 }
 
 static void rna_ShaderNodeGLSLFunction_update(Main *bmain, Scene *scene, PointerRNA *ptr)
@@ -6919,6 +6932,20 @@ static const EnumPropertyItem node_glsl_function_source_mode_items[] = {
 static const EnumPropertyItem node_glsl_function_display_mode_items[] = {
     {0, "NODE", 0, "Node", "Show the GLSL Function node controls"},
     {1, "CODE", 0, "Code", "Edit GLSL source code in the node"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_interface_mode_items[] = {
+    {SHD_GLSL_FUNCTION_INTERFACE_LEGACY,
+     "LEGACY",
+     0,
+     "Legacy",
+     "Use the split socket interface for existing node connections"},
+    {SHD_GLSL_FUNCTION_INTERFACE_NATIVE,
+     "NATIVE",
+     0,
+     "Native",
+     "Use native sockets for supported GLSL types"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -8655,7 +8682,7 @@ static void def_sh_light_info(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
-static void def_sh_filter_object_info(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_sh_object_reference(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -8664,8 +8691,7 @@ static void def_sh_filter_object_info(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_struct_type(prop, "Object");
   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(
-      prop, "Object", "Object to read the world-space location from for filter materials");
+  RNA_def_property_ui_text(prop, "Object", "Object whose evaluated world transform to read");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
 }
 
@@ -10322,6 +10348,14 @@ static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(
       prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_display_mode_update");
 
+  prop = RNA_def_property(srna, "interface_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "interface_mode");
+  RNA_def_property_enum_items(prop, node_glsl_function_interface_mode_items);
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_ShaderNodeGLSLFunction_interface_mode_set", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Interface Mode", "Socket interface used for the selected function");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
   prop = RNA_def_property(srna, "source_code", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop,
                                 "rna_ShaderNodeGLSLFunction_source_code_get",
@@ -10354,8 +10388,7 @@ static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
                                 "rna_ShaderNodeGLSLFunction_error_message_length",
                                 nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
-  RNA_def_property_ui_text(
-      prop, "Error", "Current source or revision-owned bundle interface diagnostic");
+  RNA_def_property_ui_text(prop, "Error", "Current GLSL source or material compilation diagnostic");
 
   prop = RNA_def_property(srna, "signature_hash", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_sdna(prop, nullptr, "signature_hash");
@@ -15957,6 +15990,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeWorldEnvironment");
   define("ShaderNode", "ShaderNodeLightProbeColor");
   define("ShaderNode", "ShaderNodePlanarProbe", def_sh_planar_probe);
+  define("ShaderNode", "ShaderNodeSetAlpha", nullptr);
   define("ShaderNode", "ShaderNodeWorldToTangent", def_sh_world_to_tangent);
   define("ShaderNode", "ShaderNodeBasisTransform", def_sh_basis_transform);
   define("ShaderNode", "ShaderNodeSdfPrimitive", def_sh_sdf_primitive);
@@ -15966,8 +16000,12 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeShaderInfo", def_sh_shader_info);
   define("ShaderNode", "ShaderNodeNPRLightInfo", def_sh_light_info);
   define("ShaderNode", "ShaderNodeFilterObjectMask", def_sh_filter_object_mask);
-  define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_filter_object_info);
+  define("ShaderNode", "ShaderNodeFilterObjectInfo", def_sh_object_reference);
+  define("ShaderNode", "ShaderNodeObjectTransform", def_sh_object_reference);
   define("ShaderNode", "ShaderNodeGLSLFunction", def_sh_glsl_function);
+  define("ShaderNode", "ShaderNodeSwizzle");
+  define("ShaderNode", "ShaderNodeAppend");
+  define("ShaderNode", "ShaderNodeCast");
   define("ShaderNode", "ShaderNodeScriptExpression", def_sh_script_expression);
   define("ShaderNode", "ShaderNodeScreenspaceInfo");
   define("ShaderNode", "ShaderNodeSceneColor", def_sh_scene_color);

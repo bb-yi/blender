@@ -22,7 +22,7 @@ namespace blender::nodes {
 /** Describes the names and types of the inputs and outputs of a closure. */
 class ClosureSignature {
  public:
-  using ItemDefaultValue = std::variant<float, int, bool, float4>;
+  using ItemDefaultValue = std::variant<float, int, bool, float4, int4>;
   using ItemMinMaxValue = std::variant<float, int>;
 
   struct ItemUIData {
@@ -47,7 +47,17 @@ class ClosureSignature {
     NodeSocketInterfaceStructureType structure_type;
     /** Vector dimensions in the range [2, 4]. Zero for all non-vector socket types. */
     int dimensions = 0;
-    /** UI-only data. This does not participate in closure ABI compatibility. */
+    /** Integer signedness and boolean lanes are part of the material ABI. */
+    PropertySubType integer_subtype() const
+    {
+      if (type && ELEM(type->type, SOCK_INT, SOCK_INT_VECTOR) &&
+          ELEM(ui.subtype.value_or(PROP_NONE), PROP_UNSIGNED, PROP_BOOL_VECTOR))
+      {
+        return *ui.subtype;
+      }
+      return PROP_NONE;
+    }
+
     ItemUIData ui;
 
     bool has_same_abi(const Item &other) const;

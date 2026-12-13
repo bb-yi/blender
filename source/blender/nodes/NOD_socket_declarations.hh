@@ -131,7 +131,7 @@ class IntVector : public SocketDeclaration {
  public:
   static constexpr eNodeSocketDatatype static_socket_type = SOCK_INT_VECTOR;
 
-  int3 default_value = {0, 0, 0};
+  int4 default_value = {0, 0, 0, 0};
   int soft_min_value = INT_MIN;
   int soft_max_value = INT_MAX;
   int dimensions = 3;
@@ -151,6 +151,7 @@ class IntVectorBuilder : public SocketDeclarationBuilder<IntVector> {
  public:
   IntVectorBuilder &default_value(const int2 value);
   IntVectorBuilder &default_value(const int3 value);
+  IntVectorBuilder &default_value(const int4 value);
   IntVectorBuilder &subtype(PropertySubType subtype);
   IntVectorBuilder &dimensions(int dimensions);
   IntVectorBuilder &min(int min);
@@ -675,11 +676,17 @@ inline VectorBuilder &VectorBuilder::compact()
 
 inline IntVectorBuilder &IntVectorBuilder::default_value(const int2 value)
 {
-  decl_->default_value = int3(value, 0);
+  decl_->default_value = int4(value, 0, 0);
   return *this;
 }
 
 inline IntVectorBuilder &IntVectorBuilder::default_value(const int3 value)
+{
+  decl_->default_value = int4(value, 0);
+  return *this;
+}
+
+inline IntVectorBuilder &IntVectorBuilder::default_value(const int4 value)
 {
   decl_->default_value = value;
   return *this;
@@ -693,7 +700,7 @@ inline IntVectorBuilder &IntVectorBuilder::subtype(PropertySubType subtype)
 
 inline IntVectorBuilder &IntVectorBuilder::dimensions(int dimensions)
 {
-  BLI_assert(dimensions >= 2 && dimensions <= 3);
+  BLI_assert(dimensions >= 2 && dimensions <= 4);
   decl_->dimensions = dimensions;
   return *this;
 }

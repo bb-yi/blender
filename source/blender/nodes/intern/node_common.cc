@@ -306,12 +306,12 @@ static BaseSocketDeclarationBuilder &build_interface_socket_declaration(
       case SOCK_INT_VECTOR: {
         const auto &value = node_interface::get_socket_data_as<bNodeSocketValueIntVector>(
             io_socket);
-        decl = &b.add_socket<decl::IntVector>(name, identifier, in_out)
-                    .subtype(PropertySubType(value.subtype))
-                    .default_value(int3(value.value))
-                    .dimensions(value.dimensions)
-                    .min(value.min)
-                    .max(value.max);
+        auto &int_vector_decl = b.add_socket<decl::IntVector>(name, identifier, in_out)
+                                    .subtype(PropertySubType(value.subtype))
+                                    .dimensions(value.dimensions)
+                                    .min(value.min)
+                                    .max(value.max);
+        decl = &int_vector_decl.default_value(int4(value.value));
         break;
       }
       case SOCK_RGBA: {

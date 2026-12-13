@@ -8,12 +8,19 @@
 
 #include "node_shader_util.hh"
 
+#include "NOD_rna_define.hh"
+
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
 namespace blender {
 
 namespace nodes::node_shader_bevel_cc {
+
+enum BevelFlag : short {
+  HardBevel = 1 << 0,
+  IncludeOtherObjects = 1 << 1,
+};
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
@@ -22,9 +29,30 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_output<decl::Vector>("Normal"_ustr);
 }
 
-static void node_shader_buts_bevel(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+static void node_shader_buts_bevel(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
   layout.prop(ptr, "samples", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+  const Scene *scene = C ? CTX_data_scene(C) : nullptr;
+  if (scene && StringRef(scene->r.engine) == RE_engine_id_BLENDER_EEVEE) {
+    layout.prop(ptr, "hard_bevel", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "include_other_objects", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+  }
+}
+
+static void node_rna(StructRNA *srna)
+{
+  RNA_def_node_boolean(srna,
+                       "hard_bevel",
+                       "Hard Bevel",
+                       "Round only sharp edges using the closest neighboring face in EEVEE",
+                       NOD_inline_boolean_accessors(custom2, HardBevel),
+                       false);
+  RNA_def_node_boolean(srna,
+                       "include_other_objects",
+                       "Other Objects",
+                       "Include visible surfaces of nearby objects in the EEVEE bevel",
+                       NOD_inline_boolean_accessors(custom2, IncludeOtherObjects),
+                       false);
 }
 
 static void node_shader_init_bevel(bNodeTree * /*ntree*/, bNode *node)
@@ -45,9 +73,19 @@ static int gpu_shader_bevel(GPUMaterial *mat,
   GPU_material_flag_set(mat, GPU_MATFLAG_RAYCAST);
   GPU_material_hiz_data_set(mat);
 
-  const float f_samples = (node->custom1 > 0) ? float(node->custom1) : 1.0f;
-  return GPU_stack_link(mat, node, "node_bevel", in, out, GPU_constant(&f_samples),
-                        GPU_kernel_globals(), GPU_shading_data());
+  const int samples = node->custom1;
+  const int hard = (node->custom2 & HardBevel) != 0;
+  const int include_others = (node->custom2 & IncludeOtherObjects) != 0;
+  return GPU_stack_link(mat,
+                        node,
+                        "node_bevel",
+                        in,
+                        out,
+                        GPU_constant(&samples),
+                        GPU_constant(&hard),
+                        GPU_constant(&include_others),
+                        GPU_kernel_globals(),
+                        GPU_shading_data());
 }
 
 NODE_SHADER_MATERIALX_BEGIN
@@ -72,7 +110,7 @@ void register_node_type_sh_bevel()
   ntype.ui_name = "Bevel";
   ntype.ui_description =
       "Generates normals with round corners.\nCycles traces true bevel rays; Eevee uses a "
-      "same-object screen-space approximation";
+      "screen-space approximation based on visible surfaces";
   ntype.enum_name_legacy = "BEVEL";
   ntype.nclass = NODE_CLASS_INPUT;
   ntype.declare = file_ns::node_declare;
@@ -82,6 +120,7 @@ void register_node_type_sh_bevel()
   ntype.materialx_fn = file_ns::node_shader_materialx;
 
   bke::node_register_type(ntype);
+  file_ns::node_rna(ntype.rna_ext.srna);
 }
 
 }  // namespace blender

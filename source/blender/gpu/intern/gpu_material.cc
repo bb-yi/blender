@@ -315,14 +315,10 @@ static bool gpu_material_bundle_error_record(GPUMaterial *material, const bNode 
 {
   CLOG_ERROR(&LOG_BUNDLE, "GLSL Bundle '%s': %.*s", material->name.c_str(), int(message.size()), message.data());
   if (!ELEM(node.type_legacy, SH_NODE_GLSL_FUNCTION, NODE_SEPARATE_BUNDLE)) { return false; }
-  const int previous_count = material->expression_origins.size();
-  GPU_material_expression_source_add(material, node,
-      {"glsl_bundle_inline_" + std::to_string(node.identifier), "", ""},
-      nodes::shader_glsl_bundle_error_signature(node));
-  if (material->expression_origins.size() != previous_count) {
-    const auto &origin = material->expression_origins.last();
-    material->inline_diagnostics.append({origin.tree_uid, origin.node_id, origin.signature, std::string(message)});
-  }
+  GPU_material_node_error_record(material,
+                                 node,
+                                 nodes::shader_glsl_bundle_error_signature(node),
+                                 std::string(message));
   /* An expired revision must not fall back to the unversioned warning map. */
   return true;
 }
@@ -1202,11 +1198,24 @@ void GPU_material_uniform_capture_input(GPUMaterial *material,
     return;
   }
   const auto &source = material->uniform_origins[input.uniform_source_index - 1];
-  if (int(input.type) != source.components || !ELEM(input.type, GPU_FLOAT, GPU_VEC3, GPU_VEC4)) {
+  if (gpu_type_element_count(input.type) != source.components ||
+      !ELEM(input.type,
+            GPU_FLOAT,
+            GPU_INT,
+            GPU_INT2,
+            GPU_INT3,
+            GPU_INT4,
+            GPU_VEC3,
+            GPU_VEC4,
+            GPU_UINT,
+            GPU_UINT2,
+            GPU_UINT3,
+            GPU_UINT4))
+  {
     material->uniform_unsafe_sources.append(source);
     return;
   }
-  material->uniform_bindings.append({source, byte_offset, int(input.type)});
+  material->uniform_bindings.append({source, byte_offset, source.components});
 }
 
 void GPU_material_uniform_capture_data(GPUMaterial *material, const void *data, size_t size)
@@ -1662,6 +1671,24 @@ void GPU_material_expression_source_add(GPUMaterial *material,
   material->expression_sources.push_back(std::move(source));
   material->expression_origins.append(
       {tree.id.session_uid, original.identifier, std::move(signature)});
+}
+
+void GPU_material_node_error_record(GPUMaterial *material,
+                                    const bNode &node,
+                                    std::string signature,
+                                    std::string message)
+{
+  const int64_t previous_count = material->expression_origins.size();
+  GPU_material_expression_source_add(
+      material,
+      node,
+      {"node_inline_error_" + std::to_string(node.identifier), "", ""},
+      std::move(signature));
+  if (material->expression_origins.size() != previous_count) {
+    const auto &origin = material->expression_origins.last();
+    material->inline_diagnostics.append(
+        {origin.tree_uid, origin.node_id, origin.signature, std::move(message)});
+  }
 }
 
 const std::vector<gpu::ShaderDiagnosticSource> &GPU_material_expression_diagnostic_sources(
@@ -2855,20 +2882,9 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
         "sub-function");
   }
 
-  /* Force cast to return type. */
-  switch (return_type) {
-    case GPU_FLOAT:
-      GPU_link(material, "set_value", *link, link);
-      break;
-    case GPU_VEC3:
-      GPU_link(material, "set_rgb", *link, link);
-      break;
-    case GPU_VEC4:
-      GPU_link(material, "set_rgba", *link, link);
-      break;
-    default:
-      BLI_assert(0);
-      break;
+  const char *set_function = GPU_material_set_function(return_type);
+  if (!set_function || !GPU_link(material, set_function, *link, link)) {
+    return nullptr;
   }
 
   GPUNodeGraphFunctionLink *func_link = MEM_new_zeroed<GPUNodeGraphFunctionLink>(__func__);
@@ -2883,11 +2899,6 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
   BLI_addtail(&material->graph.material_functions, func_link);
 
   return func_link->name;
-}
-
-static bool gpu_material_sub_function_type_supported(const GPUType type)
-{
-  return ELEM(type, GPU_FLOAT, GPU_VEC3, GPU_VEC4);
 }
 
 char *GPU_material_split_sub_function_multi(GPUMaterial *material,
@@ -2905,15 +2916,15 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
   }
 
   for (const GPUType type : input_types) {
-    BLI_assert(gpu_material_sub_function_type_supported(type));
-    if (!gpu_material_sub_function_type_supported(type)) {
+    BLI_assert(GPU_material_set_function(type));
+    if (!GPU_material_set_function(type)) {
       return nullptr;
     }
   }
   for (const GPUMaterialFunctionOutput &output : outputs) {
-    BLI_assert(gpu_material_sub_function_type_supported(output.type));
+    BLI_assert(GPU_material_set_function(output.type));
     BLI_assert(output.link != nullptr && *output.link != nullptr);
-    if (!gpu_material_sub_function_type_supported(output.type) || output.link == nullptr ||
+    if (!GPU_material_set_function(output.type) || output.link == nullptr ||
         *output.link == nullptr)
     {
       return nullptr;
@@ -2937,22 +2948,7 @@ char *GPU_material_split_sub_function_multi(GPUMaterial *material,
       continue;
     }
     GPUNodeLink *serialized = nullptr;
-    bool linked = false;
-    switch (output.type) {
-      case GPU_FLOAT:
-        linked = GPU_link(material, "set_value", source, &serialized);
-        break;
-      case GPU_VEC3:
-        linked = GPU_link(material, "set_rgb", source, &serialized);
-        break;
-      case GPU_VEC4:
-        linked = GPU_link(material, "set_rgba", source, &serialized);
-        break;
-      default:
-        BLI_assert_unreachable();
-        break;
-    }
-    if (!linked) {
+    if (!GPU_link(material, GPU_material_set_function(output.type), source, &serialized)) {
       return nullptr;
     }
     shared_serialized.add_new(key, serialized);

@@ -8,6 +8,17 @@
 #include "gpu_shader_math_rotation_conversion.bsl.hh"
 
 [[node]]
+void node_object_transform_components(float4x4 transform,
+                                      float3 &location,
+                                      float4 &rotation,
+                                      float3 &scale)
+{
+  Quaternion quat;
+  to_loc_rot_scale(transform, location, quat, scale, true);
+  rotation = quat.as_float4();
+}
+
+[[node]]
 void separate_transform(float4x4 transform, float3 &translation, float4 &rotation, float3 &scale)
 {
   Quaternion quat;

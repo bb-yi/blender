@@ -7,6 +7,17 @@
 #include "gpu_shader_material_interface.bsl.hh"
 
 [[node]]
+void node_object_matrices([[resource_table]] KernelGlobals &kg,
+                          ShadingData &sd,
+                          float4x4 &object_to_world,
+                          float4x4 &world_to_object)
+{
+  const ObjectMatrices object = kg.object_matrices_get(sd);
+  object_to_world = object.model;
+  world_to_object = object.model_inverse;
+}
+
+[[node]]
 void node_object_info(float mat_index,
                       [[resource_table]] KernelGlobals &kg,
                       ShadingData &sd,

@@ -236,6 +236,15 @@ def test_object(directory):
     direct_group = render(scene, directory, 'object-group-color-direct')
     assert_close('Linked group color replaces NPR', pixel(direct_group), PLATE_COLOR)
 
+    group.interface.new_socket(name='Value', in_out='INPUT', socket_type='NodeSocketFloat').hide_value = True
+    group_input = group.nodes.new('NodeGroupInput')
+    group.links.new(group_input.outputs['Value'], group_output.inputs['Color'])
+    converted = render(scene, directory, 'object-group-color-unset')
+    assert_close('Unset value keeps G-buffer default after conversion', pixel(converted), MESH_COLOR)
+    link_value(tree, group_node.inputs['Value'], 0.375)
+    connected = render(scene, directory, 'object-group-color-connected')
+    assert_close('Connected scalar overrides G-buffer default', pixel(connected), (0.375, 0.375, 0.375, 1.0))
+
 
 def test_animated_unlinked_coverage(directory):
     scene = setup_scene()

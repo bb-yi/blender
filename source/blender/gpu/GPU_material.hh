@@ -246,6 +246,11 @@ void GPU_material_expression_source_add(GPUMaterial *material,
                                         const bNode &node,
                                         gpu::ShaderDiagnosticSource source,
                                         std::string signature);
+/** Record a graph compilation error under the authored node's current material revision. */
+void GPU_material_node_error_record(GPUMaterial *material,
+                                    const bNode &node,
+                                    std::string signature,
+                                    std::string message);
 const std::vector<gpu::ShaderDiagnosticSource> &GPU_material_expression_diagnostic_sources(
     const GPUMaterial *material);
 void GPU_material_expression_diagnostics_publish(GPUMaterial *material,
@@ -443,6 +448,10 @@ enum GPUType {
   GPU_INT2,
   GPU_INT3,
   GPU_INT4,
+  GPU_UINT,
+  GPU_UINT2,
+  GPU_UINT3,
+  GPU_UINT4,
   GPU_BOOL,
   GPU_TEX1D_ARRAY,
   GPU_TEX2D,
@@ -481,16 +490,20 @@ constexpr int gpu_type_element_count(const GPUType type)
   switch (type) {
     case GPU_FLOAT:
     case GPU_INT:
+    case GPU_UINT:
     case GPU_BOOL:
       return 1;
     case GPU_VEC2:
     case GPU_INT2:
+    case GPU_UINT2:
       return 2;
     case GPU_VEC3:
     case GPU_INT3:
+    case GPU_UINT3:
       return 3;
     case GPU_VEC4:
     case GPU_INT4:
+    case GPU_UINT4:
       return 4;
     case GPU_MAT3:
       return 9;
@@ -546,6 +559,23 @@ constexpr GPUType gpu_int_type_from_element_count(const int count)
       return GPU_INT3;
     case 4:
       return GPU_INT4;
+  }
+
+  BLI_assert_unreachable();
+  return GPU_NONE;
+}
+
+constexpr GPUType gpu_uint_type_from_element_count(const int count)
+{
+  switch (count) {
+    case 1:
+      return GPU_UINT;
+    case 2:
+      return GPU_UINT2;
+    case 3:
+      return GPU_UINT3;
+    case 4:
+      return GPU_UINT4;
   }
 
   BLI_assert_unreachable();
@@ -646,6 +676,10 @@ using GPUNodeStackValue = std::variant<std::monostate,
                                        int2,
                                        int3,
                                        int4,
+                                       uint32_t,
+                                       uint2,
+                                       uint3,
+                                       uint4,
                                        bool>;
 
 /**
@@ -674,6 +708,14 @@ inline GPUNodeStackValue GPU_node_stack_default_value(const GPUType type)
       return int3(0);
     case GPU_INT4:
       return int4(0);
+    case GPU_UINT:
+      return uint32_t(0);
+    case GPU_UINT2:
+      return uint2(0);
+    case GPU_UINT3:
+      return uint3(0);
+    case GPU_UINT4:
+      return uint4(0);
     case GPU_BOOL:
       return false;
     case GPU_NONE:
@@ -873,9 +915,13 @@ GPUNodeLink *GPU_uniform_from_socket(GPUMaterial *material,
 GPUNodeLink *GPU_function_call(StringRefNull function_call);
 GPUNodeLink *GPU_constant(const int *num);
 GPUNodeLink *GPU_uniform(const int *num);
+GPUNodeLink *GPU_constant(const uint32_t *num);
+GPUNodeLink *GPU_uniform(const uint32_t *num);
 GPUNodeLink *GPU_constant(const bool *num);
 GPUNodeLink *GPU_uniform(const bool *num);
 GPUNodeLink *GPU_constant(const GPUNodeStack &stack);
+/** Materialize a numeric value in the node graph. Returns null for non-numeric types. */
+const char *GPU_material_set_function(GPUType type);
 GPUNodeLink *GPU_uniform(const GPUNodeStack &stack);
 GPUNodeLink *GPU_attribute(GPUMaterial *mat, eCustomDataType type, const char *name);
 /**

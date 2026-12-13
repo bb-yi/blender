@@ -758,6 +758,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_sheen.bsl.hh
   shaders/material/gpu_shader_material_squeeze.bsl.hh
   shaders/material/gpu_shader_material_subsurface_scattering.bsl.hh
+  shaders/material/gpu_shader_material_switch.bsl.hh
   shaders/material/gpu_shader_material_tangent.bsl.hh
   shaders/material/gpu_shader_material_twirl.glsl
   shaders/material/gpu_shader_material_water_ripples.glsl

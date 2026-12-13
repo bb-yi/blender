@@ -119,6 +119,19 @@ static std::ostream &operator<<(std::ostream &stream, const Span<int> &span)
   return stream;
 }
 
+static std::ostream &operator<<(std::ostream &stream, const Span<uint32_t> &span)
+{
+  stream << gpu_uint_type_from_element_count(span.size()) << "(";
+  for (const uint32_t &element : span) {
+    stream << element << "u";
+    if (&element != &span.last()) {
+      stream << ", ";
+    }
+  }
+  stream << ")";
+  return stream;
+}
+
 /* Trick type to change overload and keep a somewhat nice syntax. */
 struct GPUConstant : public GPUInput {};
 
@@ -137,6 +150,11 @@ static std::ostream &operator<<(std::ostream &stream, const GPUConstant *input)
     case GPU_INT3:
     case GPU_INT4:
       return stream << gpu_constant_to_int_span(input->constant_data, input->type);
+    case GPU_UINT:
+    case GPU_UINT2:
+    case GPU_UINT3:
+    case GPU_UINT4:
+      return stream << gpu_constant_to_uint_span(input->constant_data, input->type);
     case GPU_BOOL:
       return stream << "bool(" << (gpu_constant_to_bool(input->constant_data) ? "true" : "false")
                     << ")";

@@ -1610,6 +1610,9 @@ class NodeTreeMainUpdater {
                                             const Span<ShaderNodeAncestorFlags> input_ancestors)
   {
     const bNode &from_node = *link.fromnode;
+    if (const char *error = nodes::shader_numeric_link_error(link)) {
+      return error;
+    }
     if (!is_lighting_node(from_node)) {
       return nullptr;
     }

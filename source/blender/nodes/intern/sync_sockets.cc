@@ -131,6 +131,11 @@ static void apply_closure_item_default_value(
         socket.default_value_typed<bNodeSocketValueBoolean>()->value = *value;
       }
       break;
+    case SOCK_INT_VECTOR:
+      if (const int4 *value = std::get_if<int4>(&*default_value)) {
+        std::copy_n(&value->x, 4, socket.default_value_typed<bNodeSocketValueIntVector>()->value);
+      }
+      break;
     case SOCK_VECTOR:
       if (const float4 *value = std::get_if<float4>(&*default_value)) {
         std::copy_n(&(*value)[0], 4, socket.default_value_typed<bNodeSocketValueVector>()->value);
@@ -185,6 +190,15 @@ static void apply_closure_item_ui_data(const ClosureSignature::Item &item,
       break;
     }
     case SOCK_BOOLEAN: {
+      break;
+    }
+    case SOCK_INT_VECTOR: {
+      auto &value = *socket.default_value_typed<bNodeSocketValueIntVector>();
+      value.subtype = item.integer_subtype();
+      value.dimensions = normalized_vector_dimensions(item.dimensions);
+      value.min = value.subtype == PROP_NONE ? INT_MIN : 0;
+      value.max = value.subtype == PROP_BOOL_VECTOR ? 1 : INT_MAX;
+      update_socket_typeinfo(socket, PropertySubType(value.subtype), value.dimensions);
       break;
     }
     case SOCK_VECTOR: {
@@ -1052,8 +1066,19 @@ void sync_sockets_closure(SpaceNode &snode,
     case NodeSyncState::CanBeSynced:
       break;
   }
-  const nodes::ClosureSignature &signature = *sync_state.source_signature;
+  apply_closure_signature(*snode.edittree,
+                          closure_input_node,
+                          closure_output_node,
+                          *sync_state.source_signature,
+                          true);
+}
 
+void apply_closure_signature(bNodeTree &tree,
+                             bNode &closure_input_node,
+                             bNode &closure_output_node,
+                             const ClosureSignature &signature,
+                             const bool link_new_items)
+{
   auto &storage = *static_cast<NodeClosureOutput *>(closure_output_node.storage);
   const ClosureSignature old_signature = ClosureSignature::from_closure_output_node(
       closure_output_node, true);
@@ -1077,7 +1102,7 @@ void sync_sockets_closure(SpaceNode &snode,
   for (const nodes::ClosureSignature::Item &item : signature.inputs) {
     NodeClosureInputItem &new_item =
         *nodes::socket_items::add_item_with_socket_type_and_name<nodes::ClosureInputItemsAccessor>(
-            *snode.edittree, closure_output_node, item.type->type, item.key.c_str());
+            tree, closure_output_node, item.type->type, item.key.c_str());
     new_item.structure_type = item.structure_type;
     const int old_index = old_signature.inputs.index_of_try_as(item.key);
     if (old_index != -1 &&
@@ -1092,7 +1117,7 @@ void sync_sockets_closure(SpaceNode &snode,
   for (const nodes::ClosureSignature::Item &item : signature.outputs) {
     NodeClosureOutputItem &new_item = *nodes::socket_items::add_item_with_socket_type_and_name<
         nodes::ClosureOutputItemsAccessor>(
-        *snode.edittree, closure_output_node, item.type->type, item.key.c_str());
+        tree, closure_output_node, item.type->type, item.key.c_str());
     new_item.structure_type = item.structure_type;
     const int old_index = old_signature.outputs.index_of_try_as(item.key);
     if (old_index != -1 &&
@@ -1104,12 +1129,12 @@ void sync_sockets_closure(SpaceNode &snode,
       }
     }
   }
-  BKE_ntree_update_tag_node_property(snode.edittree, &closure_input_node);
-  BKE_ntree_update_tag_node_property(snode.edittree, &closure_output_node);
+  BKE_ntree_update_tag_node_property(&tree, &closure_input_node);
+  BKE_ntree_update_tag_node_property(&tree, &closure_output_node);
 
-  nodes::update_node_declaration_and_sockets(*snode.edittree, closure_input_node);
-  nodes::update_node_declaration_and_sockets(*snode.edittree, closure_output_node);
-  snode.edittree->ensure_topology_cache();
+  nodes::update_node_declaration_and_sockets(tree, closure_input_node);
+  nodes::update_node_declaration_and_sockets(tree, closure_output_node);
+  tree.ensure_topology_cache();
 
   for (const int i : signature.inputs.index_range()) {
     const ClosureSignature::Item &item = signature.inputs[i];
@@ -1141,9 +1166,12 @@ void sync_sockets_closure(SpaceNode &snode,
   }
 
   /* Rebuild declarations from the now-persisted socket UI data. */
-  nodes::update_node_declaration_and_sockets(*snode.edittree, closure_input_node);
-  nodes::update_node_declaration_and_sockets(*snode.edittree, closure_output_node);
+  nodes::update_node_declaration_and_sockets(tree, closure_input_node);
+  nodes::update_node_declaration_and_sockets(tree, closure_output_node);
 
+  if (!link_new_items) {
+    return;
+  }
   /* Create internal zone links for newly created sockets. */
   Vector<std::pair<bNodeSocket *, bNodeSocket *>> internal_links;
   for (const int input_i : signature.inputs.index_range()) {
@@ -1163,12 +1191,11 @@ void sync_sockets_closure(SpaceNode &snode,
     };
   }
   for (auto &&[from_socket, to_socket] : internal_links) {
-    if (!snode.edittree->typeinfo->validate_link ||
-        snode.edittree->typeinfo->validate_link(from_socket->typeinfo->type,
-                                                to_socket->typeinfo->type))
+    if (!tree.typeinfo->validate_link ||
+        tree.typeinfo->validate_link(from_socket->typeinfo->type, to_socket->typeinfo->type))
     {
       bke::node_add_link(
-          *snode.edittree, closure_input_node, *from_socket, closure_output_node, *to_socket);
+          tree, closure_input_node, *from_socket, closure_output_node, *to_socket);
     }
   }
 }

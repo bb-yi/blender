@@ -100,6 +100,19 @@ static void configure_socket_declaration(decl::BoolBuilder &decl, const bNodeSoc
   decl.default_value(bool(value.value));
 }
 
+static void configure_socket_declaration(decl::IntVectorBuilder &decl, const bNodeSocket *socket)
+{
+  if (!socket || socket->type != SOCK_INT_VECTOR || !socket->default_value) {
+    return;
+  }
+  const auto &value = *socket->default_value_typed<bNodeSocketValueIntVector>();
+  decl.default_value(int4(value.value))
+      .dimensions(value.dimensions)
+      .min(value.min)
+      .max(value.max)
+      .subtype(PropertySubType(value.subtype));
+}
+
 static void configure_socket_declaration(decl::VectorBuilder &decl, const bNodeSocket *socket)
 {
   if (!socket || socket->type != SOCK_VECTOR || !socket->default_value) {
@@ -146,6 +159,11 @@ static BaseSocketDeclarationBuilder &add_closure_input_declaration(
       configure_socket_declaration(decl, socket);
       return decl;
     }
+    case SOCK_INT_VECTOR: {
+      auto &decl = b.add_input<decl::IntVector>(name, identifier);
+      configure_socket_declaration(decl, socket);
+      return decl;
+    }
     case SOCK_VECTOR: {
       auto &decl = b.add_input<decl::Vector>(name, identifier);
       configure_socket_declaration(decl, socket);
@@ -181,6 +199,11 @@ static BaseSocketDeclarationBuilder &add_closure_output_declaration(
     }
     case SOCK_BOOLEAN: {
       auto &decl = b.add_output<decl::Bool>(name, identifier);
+      configure_socket_declaration(decl, socket);
+      return decl;
+    }
+    case SOCK_INT_VECTOR: {
+      auto &decl = b.add_output<decl::IntVector>(name, identifier);
       configure_socket_declaration(decl, socket);
       return decl;
     }
@@ -361,10 +384,7 @@ static int gpu_shader_closure_input(GPUMaterial *mat,
             is_ancestor_capture))
     {
       found_callback_input = true;
-      const bool extract_xy = callback_type == GPU_VEC3 && out[output_index].type == GPU_VEC2;
-      const bool scalar_conversion = callback_type == GPU_FLOAT &&
-                                     ELEM(out[output_index].type, GPU_INT, GPU_BOOL);
-      if ((!extract_xy && !scalar_conversion && callback_type != out[output_index].type) ||
+      if (callback_type != out[output_index].type ||
           callback_type == GPU_NONE ||
           function_input_index < 0)
       {
@@ -403,23 +423,9 @@ static int gpu_shader_closure_input(GPUMaterial *mat,
                 std::string(node->output_socket(index).name) + "'");
         return 0;
       }
-      std::string input_value = "in" + std::to_string(binding.function_input_index);
-      /* The public callback ABI retains its exact-range float transport. Shader sockets
-       * now use native Int/Bool GPU values, so materialize those explicitly at the boundary. */
-      if (out[index].type == GPU_INT) {
-        input_value = "int(round(" + input_value + "))";
-      }
-      else if (out[index].type == GPU_BOOL) {
-        input_value = "(" + input_value + " != 0.0)";
-      }
-      const std::string input_expr = "$OUT = " + input_value;
+      const std::string input_expr = "$OUT = in" + std::to_string(binding.function_input_index);
       GPUNodeLink *input_link = GPU_function_call(input_expr.c_str());
-      const char *set_function = out[index].type == GPU_INT          ? "set_int" :
-                                 out[index].type == GPU_BOOL         ? "set_bool" :
-                                 binding.transport_type == GPU_FLOAT ? "set_value" :
-                                 binding.transport_type == GPU_VEC3  ? "set_rgb" :
-                                 binding.transport_type == GPU_VEC4  ? "set_rgba" :
-                                                                      nullptr;
+      const char *set_function = GPU_material_set_function(binding.transport_type);
       if (set_function == nullptr || !GPU_link(mat, set_function, input_link, &out[index].link)) {
         GPU_material_closure_callback_input_frame_error_set(
             mat,

@@ -186,6 +186,14 @@ struct GPUSource {
         return GPU_INT3;
       case metadata::Type::int4:
         return GPU_INT4;
+      case metadata::Type::uint1:
+        return GPU_UINT;
+      case metadata::Type::uint2:
+        return GPU_UINT2;
+      case metadata::Type::uint3:
+        return GPU_UINT3;
+      case metadata::Type::uint4:
+        return GPU_UINT4;
       case metadata::Type::bool1:
         return GPU_BOOL;
       case metadata::Type::sampler1DArray:

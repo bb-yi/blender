@@ -88,6 +88,7 @@ void register_shader_nodes()
   register_node_type_sh_mix_shader();
   register_node_type_sh_mix();
   register_node_type_sh_normal_map();
+  register_node_type_sh_numeric();
   register_node_type_sh_normal();
   register_node_type_sh_npr_image_sample();
   register_node_type_sh_npr_input();
@@ -114,6 +115,7 @@ void register_shader_nodes()
   register_node_type_sh_screenspace_info();
   register_node_type_sh_scene_color();
   register_node_type_sh_object_info();
+  register_node_type_sh_object_transform();
   register_node_type_sh_output_outline_shell();
   register_node_type_sh_output_aov();
   register_node_type_sh_output_gbuffer();
@@ -132,6 +134,7 @@ void register_shader_nodes()
   register_node_type_sh_script();
   register_node_type_sh_script_expression();
   register_node_type_sh_sepcolor();
+  register_node_type_sh_set_alpha();
   register_node_type_sh_sepxyz();
   register_node_type_sh_shadertorgb();
   register_node_type_sh_shadow_raycast();

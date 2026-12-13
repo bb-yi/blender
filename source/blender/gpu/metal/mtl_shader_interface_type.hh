@@ -356,6 +356,14 @@ inline MTLInterfaceDataType gpu_type_to_mtl_type(GPUType type)
       return MTL_DATATYPE_INT3;
     case GPU_INT4:
       return MTL_DATATYPE_INT4;
+    case GPU_UINT:
+      return MTL_DATATYPE_UINT;
+    case GPU_UINT2:
+      return MTL_DATATYPE_UINT2;
+    case GPU_UINT3:
+      return MTL_DATATYPE_UINT3;
+    case GPU_UINT4:
+      return MTL_DATATYPE_UINT4;
     case GPU_BOOL:
       return MTL_DATATYPE_BOOL;
     default:

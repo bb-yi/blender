@@ -15,6 +15,7 @@
 namespace blender {
 namespace nodes {
 struct InlineShaderNodeTreeParams;
+const char *shader_numeric_link_error(const bNodeLink &link);
 }
 
 extern struct bke::bNodeTreeType *ntreeType_Shader;
@@ -117,5 +118,9 @@ bool node_shader_glsl_function_refresh_text_users(Main &bmain,
                                                   bNode &node,
                                                   std::string &r_error);
 bool node_shader_glsl_function_reset_defaults(bNode &node, std::string &r_error);
+bool node_shader_glsl_function_set_interface(bNodeTree &tree,
+                                             bNode &node,
+                                             int mode,
+                                             std::string &error);
 
 }  // namespace blender

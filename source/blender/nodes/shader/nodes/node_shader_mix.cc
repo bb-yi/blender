@@ -103,10 +103,14 @@ static void sh_node_mix_declare(NodeDeclarationBuilder &b)
       .translation_context(BLT_I18NCONTEXT_ID_NODETREE)
       .compositor_domain_priority(1);
 
+  b.add_input<decl::Matrix>("A"_ustr, "A_Matrix"_ustr).is_default_link_socket();
+  b.add_input<decl::Matrix>("B"_ustr, "B_Matrix"_ustr);
+
   b.add_output<decl::Float>("Result"_ustr, "Result_Float"_ustr);
   b.add_output<decl::Vector>("Result"_ustr, "Result_Vector"_ustr);
   b.add_output<decl::Color>("Result"_ustr, "Result_Color"_ustr);
   b.add_output<decl::Rotation>("Result"_ustr, "Result_Rotation"_ustr);
+  b.add_output<decl::Matrix>("Result"_ustr, "Result_Matrix"_ustr);
 };
 
 static void sh_node_mix_layout(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
@@ -123,6 +127,7 @@ static void sh_node_mix_layout(ui::Layout &layout, bContext * /*C*/, PointerRNA 
       layout.prop(ptr, "blend_type", UI_ITEM_NONE, "", ICON_NONE);
       layout.prop(ptr, "clamp_result", UI_ITEM_NONE, std::nullopt, ICON_NONE);
       break;
+    case SOCK_MATRIX:
     case SOCK_ROTATION:
       break;
     default:
@@ -216,6 +221,12 @@ static void node_mix_gather_link_searches(GatherLinkSearchOpParams &params)
     case SOCK_RGBA:
       type = SOCK_RGBA;
       break;
+    case SOCK_MATRIX:
+      if (params.node_tree().type != NTREE_SHADER) {
+        return;
+      }
+      type = SOCK_MATRIX;
+      break;
     case SOCK_ROTATION:
       type = SOCK_ROTATION;
       break;
@@ -263,7 +274,7 @@ static void node_mix_gather_link_searches(GatherLinkSearchOpParams &params)
           weight);
       weight--;
     }
-    if (type != SOCK_ROTATION) {
+    if (!ELEM(type, SOCK_ROTATION, SOCK_MATRIX)) {
       params.add_item(
           IFACE_("Factor"),
           [type](LinkSearchOpParams &params) {
@@ -276,7 +287,7 @@ static void node_mix_gather_link_searches(GatherLinkSearchOpParams &params)
     }
   }
 
-  if (type == SOCK_ROTATION) {
+  if (ELEM(type, SOCK_ROTATION, SOCK_MATRIX)) {
     return;
   }
 
@@ -357,6 +368,8 @@ static const char *gpu_shader_get_name(eNodeSocketDatatype data_type,
           BLI_assert_unreachable();
           return nullptr;
       }
+    case SOCK_MATRIX:
+      return "node_mix_matrix";
     case SOCK_ROTATION:
       return "node_mix_rotation";
     default:
@@ -443,6 +456,14 @@ static int gpu_shader_mix(GPUMaterial *mat,
                      GPU_node_get_input_link(*node, in, "A_Color"),
                      GPU_node_get_input_link(*node, in, "B_Color"),
                      &GPU_node_get_output(*node, out, "Result_Color").link);
+      break;
+    case SOCK_MATRIX:
+      ret = GPU_link(mat,
+                     name,
+                     GPU_node_get_input_link(*node, in, "Factor_Float"),
+                     GPU_node_get_input_link(*node, in, "A_Matrix"),
+                     GPU_node_get_input_link(*node, in, "B_Matrix"),
+                     &GPU_node_get_output(*node, out, "Result_Matrix").link);
       break;
     case SOCK_ROTATION:
       ret = GPU_link(mat,
@@ -576,6 +597,21 @@ static const mf::MultiFunction *get_multi_function(const bNode &node)
           "Mix Vector Non Uniform", [](const float3 t, const float3 a, const float3 b) {
             return a * (float3(1.0f) - t) + b * t;
           });
+      return &fn;
+    }
+    case SOCK_MATRIX: {
+      static auto fn = mf::build::SI3_SO<float, float4x4, float4x4, float4x4>(
+          "Mix Matrix", [](float t, const float4x4 &a, const float4x4 &b) {
+            return a * (1.0f - t) + b * t;
+          });
+      static auto clamped_fn = mf::build::SI3_SO<float, float4x4, float4x4, float4x4>(
+          "Clamp Mix Matrix", [](float t, const float4x4 &a, const float4x4 &b) {
+            t = math::clamp(t, 0.0f, 1.0f);
+            return a * (1.0f - t) + b * t;
+          });
+      if (clamp_factor) {
+        return &clamped_fn;
+      }
       return &fn;
     }
     case SOCK_ROTATION: {

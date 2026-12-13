@@ -90,6 +90,7 @@ set(SRC
   nodes/node_shader_mix_shader.cc
   nodes/node_shader_normal.cc
   nodes/node_shader_normal_map.cc
+  nodes/node_shader_numeric.cc
   nodes/node_shader_oklab_color_ramp.cc
   nodes/node_shader_npr_image_sample.cc
   nodes/node_shader_npr_input.cc
@@ -114,6 +115,7 @@ set(SRC
   nodes/node_shader_screenspace_info.cc
   nodes/node_shader_scene_color.cc
   nodes/node_shader_object_info.cc
+  nodes/node_shader_object_transform.cc
   nodes/node_shader_output_outline_shell.cc
   nodes/node_shader_output_aov.cc
   nodes/node_shader_output_gbuffer.cc
@@ -177,7 +179,9 @@ set(SRC
 
   # Preserve existing Unity batches when adding the new node.
   nodes/node_shader_draw_info.cc
+  node_shader_glsl_interface.cc
 
+  node_shader_glsl_interface.hh
   node_shader_register.hh
   node_shader_util.hh
   include/NOD_filter_graph.hh

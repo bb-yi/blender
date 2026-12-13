@@ -10,6 +10,7 @@
 #include "GPU_material.hh"
 
 #include "node_function_util.hh"
+#include "node_shader_util.hh"
 
 namespace blender::nodes::node_fn_matrix_multiply_cc {
 
@@ -61,7 +62,7 @@ static int node_gpu_material(GPUMaterial *material,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(&ntype, "FunctionNodeMatrixMultiply"_ustr, FN_NODE_MATRIX_MULTIPLY);
+  common_node_type_base(&ntype, "FunctionNodeMatrixMultiply"_ustr, FN_NODE_MATRIX_MULTIPLY);
   ntype.ui_name = "Multiply Matrices";
   ntype.ui_description = "Perform a matrix multiplication on two input matrices";
   ntype.enum_name_legacy = "MATRIX_MULTIPLY";

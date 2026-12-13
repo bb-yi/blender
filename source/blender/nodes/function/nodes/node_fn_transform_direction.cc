@@ -7,6 +7,7 @@
 #include "GPU_material.hh"
 
 #include "node_function_util.hh"
+#include "node_shader_util.hh"
 
 namespace blender::nodes::node_fn_transform_direction_cc {
 
@@ -41,7 +42,7 @@ static int node_gpu_material(GPUMaterial *material,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(
+  common_node_type_base(
       &ntype, "FunctionNodeTransformDirection"_ustr, FN_NODE_TRANSFORM_DIRECTION);
   ntype.ui_name = "Transform Direction";
   ntype.ui_description =

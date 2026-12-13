@@ -2795,6 +2795,8 @@ static const char *rna_property_subtypename(PropertySubType type)
   switch (type) {
     case PROP_NONE:
       return "PROP_NONE";
+    case PROP_BOOL_VECTOR:
+      return "PROP_BOOL_VECTOR";
     case PROP_FILEPATH:
       return "PROP_FILEPATH";
     case PROP_FILENAME:

@@ -218,6 +218,43 @@ class GLSLFunctionNodeTest(unittest.TestCase):
 
         self.assertEqual(node.parse_status, 'ERROR')
 
+    def test_entry_array_parameters_are_rejected_without_changing_sockets(self):
+        _, tree = self.make_material_tree()
+        node = tree.nodes.new("ShaderNodeGLSLFunction")
+        text = make_text_block("glsl_entry_array.glsl", "float entry(float value) { return value; }")
+        self.configure_glsl_node(node, text.name, "entry")
+        find_socket(node.inputs, "In_value").default_value = 0.375
+        source_node = tree.nodes.new("ShaderNodeValue")
+        tree.links.new(source_node.outputs[0], find_socket(node.inputs, "In_value"))
+
+        declarations = (
+            "in float samples[2]",
+            "out float samples[2]",
+            "float[2] samples",
+            "vec3 samples[2 * 2]",
+        )
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                node.source_code = f"float entry({declaration}) {{ return 0.5; }}"
+                refresh_glsl_node(node)
+                self.assertEqual(node.parse_status, 'ERROR')
+                self.assertIn("array", node.error_message.lower())
+                self.assertIn("samples", node.error_message)
+                self.assertEqual([socket.identifier for socket in node.inputs], ["In_value"])
+                self.assertEqual([socket.identifier for socket in node.outputs], ["Result"])
+                self.assertEqual(find_socket(node.inputs, "In_value").default_value, 0.375)
+                self.assertEqual(tree.links[0].from_node, source_node)
+                self.assertEqual(tree.links[0].to_socket.identifier, "In_value")
+
+    def test_entry_inout_remains_rejected(self):
+        _, tree = self.make_material_tree()
+        node = tree.nodes.new("ShaderNodeGLSLFunction")
+        text = make_text_block("glsl_entry_inout.glsl", "void entry(inout float value) { value *= 0.5; }")
+        self.configure_glsl_node(node, text.name, "entry")
+
+        self.assertEqual(node.parse_status, 'ERROR')
+        self.assertIn("inout", node.error_message)
+
     def test_vec4_input_splits_xyz_and_w_sockets(self):
         _, tree = self.make_material_tree()
         node = tree.nodes.new("ShaderNodeGLSLFunction")
@@ -252,7 +289,7 @@ class GLSLFunctionNodeTest(unittest.TestCase):
         self.assertAlmostEqual(find_socket(node.inputs, "color").default_value[0], 0.0)
         self.assertAlmostEqual(find_socket(node.inputs, "In_color_w").default_value, 0.0)
 
-    def test_matrix_boundaries_split_into_column_sockets(self):
+    def test_matrix_boundaries_use_native_sockets(self):
         _, tree = self.make_material_tree()
         node = tree.nodes.new("ShaderNodeGLSLFunction")
         source = (
@@ -266,32 +303,67 @@ class GLSLFunctionNodeTest(unittest.TestCase):
         self.configure_glsl_node(node, "glsl_matrix_boundaries.glsl", "matrix_boundaries")
 
         self.assertEqual(node.parse_status, 'READY')
-        for column in range(2):
-            socket = find_socket(node.inputs, f"In_m2_c{column}")
-            self.assertEqual(socket.name, f"m2 C{column + 1}")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector2D")
-            self.assertEqual(len(socket.default_value), 2)
-        for column in range(3):
-            socket = find_socket(node.inputs, f"In_m3_c{column}")
-            self.assertEqual(socket.name, f"m3 C{column + 1}")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(len(socket.default_value), 3)
-            out_socket = find_socket(node.outputs, f"Out_out_m3_c{column}")
-            self.assertEqual(out_socket.name, f"out_m3 C{column + 1}")
-            self.assertEqual(out_socket.bl_idname, "NodeSocketVector")
-        for column in range(4):
-            socket = find_socket(node.inputs, f"In_m4_c{column}")
-            w_socket = find_socket(node.inputs, f"In_m4_c{column}_w")
-            result_socket = find_socket(node.outputs, f"Result_c{column}")
-            result_w_socket = find_socket(node.outputs, f"Result_c{column}_w")
-            self.assertEqual(socket.name, f"m4 C{column + 1}")
-            self.assertEqual(w_socket.name, f"m4 C{column + 1} W")
-            self.assertEqual(result_socket.name, f"Result C{column + 1}")
-            self.assertEqual(result_w_socket.name, f"Result C{column + 1} W")
-            self.assertEqual(socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(w_socket.bl_idname, "NodeSocketFloat")
-            self.assertEqual(result_socket.bl_idname, "NodeSocketVector")
-            self.assertEqual(result_w_socket.bl_idname, "NodeSocketFloat")
+        self.assertEqual(len(node.inputs), 3)
+        self.assertEqual(len(node.outputs), 2)
+        for name in ("m2", "m3", "m4"):
+            self.assertEqual(find_socket(node.inputs, name).bl_idname, "NodeSocketMatrix")
+        for name in ("Result", "out_m3"):
+            self.assertEqual(find_socket(node.outputs, name).bl_idname, "NodeSocketMatrix")
+
+    def test_numeric_interface_refresh(self):
+        _, tree = self.make_material_tree()
+        node = tree.nodes.new("ShaderNodeGLSLFunction")
+        text = make_text_block("numeric_refresh.glsl", "ivec2 relay(ivec2 v) { return v; }")
+        self.configure_glsl_node(node, text.name, "relay")
+        for kind, socket_type in (("ivec2", "NodeSocketIntVector2D"),
+                                  ("uvec4", "NodeSocketIntVectorUnsigned4D"),
+                                  ("bvec3", "NodeSocketBoolVector3D"),
+                                  ("mat3", "NodeSocketMatrix")):
+            text.clear()
+            text.write(f"{kind} relay({kind} v) {{ return v; }}")
+            refresh_glsl_node(node)
+            self.assertEqual(node.parse_status, 'READY', node.error_message)
+            self.assertEqual([s.bl_idname for s in node.inputs], [socket_type])
+            self.assertEqual([s.bl_idname for s in node.outputs], [socket_type])
+
+    def test_legacy_interface_mode_default_and_split_links_survive_reload(self):
+        material, tree = self.make_material_tree()
+        source = (
+            "/* @glsl_meta v1\n"
+            "value: default=vec4(0.1, 0.2, 0.3, 0.4)\n"
+            "*/\n"
+            "vec4 entry(vec4 value) { return value; }\n"
+        )
+        text = make_text_block("glsl_legacy_interface.glsl", source)
+        node = tree.nodes.new("ShaderNodeGLSLFunction")
+        self.configure_glsl_node(node, text.name, "entry")
+        self.assertEqual(node.interface_mode, 'LEGACY')
+        self.assertAlmostEqual(find_socket(node.inputs, "In_value_w").default_value, 0.4)
+        find_socket(node.inputs, "In_value_w").default_value = 0.625
+        emission = tree.nodes.new("ShaderNodeEmission")
+        tree.links.new(find_socket(node.outputs, "Result"), emission.inputs["Color"])
+        tree.links.new(find_socket(node.outputs, "Result_w"), emission.inputs["Strength"])
+
+        native = tree.nodes.new("ShaderNodeGLSLFunction")
+        native.interface_mode = 'NATIVE'
+        material_name, node_name, native_name = material.name, node.name, native.name
+        material.use_fake_user = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "glsl_interface_modes.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+            bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False)
+
+        tree = bpy.data.materials[material_name].node_tree
+        node = tree.nodes[node_name]
+        self.assertEqual(node.interface_mode, 'LEGACY')
+        self.assertEqual(tree.nodes[native_name].interface_mode, 'NATIVE')
+        self.assertEqual(refresh_glsl_node_with_operator(node, tree), {'FINISHED'})
+        self.assertEqual(node.parse_status, 'READY')
+        self.assertAlmostEqual(find_socket(node.inputs, "In_value_w").default_value, 0.625)
+        self.assertEqual(
+            {link.from_socket.identifier: link.to_socket.identifier for link in tree.links},
+            {"Result": "Color", "Result_w": "Strength"},
+        )
 
     def test_split_boundary_generated_identifier_collisions_error(self):
         cases = [
@@ -300,13 +372,6 @@ class GLSLFunctionNodeTest(unittest.TestCase):
                 "vec4_collision",
                 "vec4 vec4_collision(vec4 color2, float color2_w){\n"
                 "  return color2 + vec4(vec3(color2_w), 0.0);\n"
-                "}\n",
-            ),
-            (
-                "glsl_mat4_split_identifier_collision.glsl",
-                "mat4_collision",
-                "mat4 mat4_collision(mat4 m4, float m4_c0_w){\n"
-                "  return m4 + mat4(vec4(vec3(m4_c0_w), 0.0), vec4(0.0), vec4(0.0), vec4(0.0));\n"
                 "}\n",
             ),
         ]
@@ -1728,11 +1793,6 @@ class GLSLFunctionNodeTest(unittest.TestCase):
                 "bad_inout",
                 "/* @glsl_closure v1\n*/\nfloat helper(inout float value){return value;}\n"
                 "vec4 bad_inout(float value){return vec4(helper(value));}\n",
-            ),
-            (
-                "bad_matrix",
-                "/* @glsl_closure v1\n*/\nmat3 helper(mat3 value){return value;}\n"
-                "vec4 bad_matrix(float value){return vec4(helper(mat3(value))[0], 1.0);}\n",
             ),
             (
                 "bad_sampler",

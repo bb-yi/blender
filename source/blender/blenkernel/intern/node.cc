@@ -3718,6 +3718,11 @@ std::optional<StringRefNull> node_static_socket_type(const int type,
         return "NodeSocketVector";
       }
     case SOCK_INT_VECTOR:
+      if (dimensions.has_value() && dimensions.value() == 4) {
+        return subtype == PROP_UNSIGNED ? "NodeSocketIntVectorUnsigned4D" :
+               (subtype == PROP_BOOL_VECTOR ? "NodeSocketBoolVector4D" :
+                "NodeSocketIntVector4D");
+      }
       if (!dimensions.has_value() || dimensions.value() == 3) {
         switch (PropertySubType(subtype)) {
           case PROP_UNSIGNED:
@@ -3728,6 +3733,8 @@ std::optional<StringRefNull> node_static_socket_type(const int type,
             return "NodeSocketIntVectorPercentage3D";
           case PROP_PIXEL:
             return "NodeSocketIntVectorPixel3D";
+          case PROP_BOOL_VECTOR:
+            return "NodeSocketBoolVector3D";
           case PROP_NONE:
           default:
             return "NodeSocketIntVector3D";
@@ -3743,6 +3750,8 @@ std::optional<StringRefNull> node_static_socket_type(const int type,
             return "NodeSocketIntVectorPercentage2D";
           case PROP_PIXEL:
             return "NodeSocketIntVectorPixel2D";
+          case PROP_BOOL_VECTOR:
+            return "NodeSocketBoolVector2D";
           case PROP_NONE:
           default:
             return "NodeSocketIntVector2D";
@@ -3932,6 +3941,11 @@ std::optional<StringRefNull> node_static_socket_interface_type_new(
         return "NodeTreeInterfaceSocketVector";
       }
     case SOCK_INT_VECTOR:
+      if (dimensions.has_value() && dimensions.value() == 4) {
+        return subtype == PROP_UNSIGNED ? "NodeTreeInterfaceSocketIntVectorUnsigned4D" :
+               (subtype == PROP_BOOL_VECTOR ? "NodeTreeInterfaceSocketBoolVector4D" :
+                "NodeTreeInterfaceSocketIntVector4D");
+      }
       if (!dimensions.has_value() || dimensions.value() == 3) {
         switch (PropertySubType(subtype)) {
           case PROP_UNSIGNED:
@@ -3942,6 +3956,8 @@ std::optional<StringRefNull> node_static_socket_interface_type_new(
             return "NodeTreeInterfaceSocketIntVectorPercentage3D";
           case PROP_PIXEL:
             return "NodeTreeInterfaceSocketIntVectorPixel3D";
+          case PROP_BOOL_VECTOR:
+            return "NodeTreeInterfaceSocketBoolVector3D";
           case PROP_NONE:
           default:
             return "NodeTreeInterfaceSocketIntVector3D";
@@ -3957,6 +3973,8 @@ std::optional<StringRefNull> node_static_socket_interface_type_new(
             return "NodeTreeInterfaceSocketIntVectorPercentage2D";
           case PROP_PIXEL:
             return "NodeTreeInterfaceSocketIntVectorPixel2D";
+          case PROP_BOOL_VECTOR:
+            return "NodeTreeInterfaceSocketBoolVector2D";
           case PROP_NONE:
           default:
             return "NodeTreeInterfaceSocketIntVector2D";

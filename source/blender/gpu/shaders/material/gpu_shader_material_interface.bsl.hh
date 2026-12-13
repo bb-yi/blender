@@ -482,10 +482,16 @@ template void node_light_evaluation_impl<true>(
 template void node_light_evaluation_impl<false>(
     KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);
 
-/* Ray-cast Node. */
+/* Bevel Node. */
 
-void bevel_eval([[resource_table]] KernelGlobals & /*kg*/, ShadingData & /*sd*/,
-                float /*radius*/, float3 N, float /*samples*/, float3 &result)
+void bevel_eval([[resource_table]] KernelGlobals & /*kg*/,
+                ShadingData & /*sd*/,
+                float /*radius*/,
+                float3 N,
+                int /*samples*/,
+                bool /*hard*/,
+                bool /*include_others*/,
+                float3 &result)
 {
   result = N;
 }

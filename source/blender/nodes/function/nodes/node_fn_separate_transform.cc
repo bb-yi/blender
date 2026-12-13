@@ -117,7 +117,7 @@ static int node_gpu_material(GPUMaterial *mat,
 static void node_register()
 {
   static bke::bNodeType ntype;
-  fn_cmp_node_type_base(&ntype, "FunctionNodeSeparateTransform"_ustr, FN_NODE_SEPARATE_TRANSFORM);
+  common_node_type_base(&ntype, "FunctionNodeSeparateTransform"_ustr, FN_NODE_SEPARATE_TRANSFORM);
   ntype.ui_name = "Separate Transform";
   ntype.ui_description =
       "Split a transformation matrix into a translation vector, a rotation, and a scale vector";

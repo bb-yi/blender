@@ -6,6 +6,8 @@
  * \ingroup nodes
  */
 
+#include <algorithm>
+
 #include "DNA_node_types.h"
 
 #include "BLI_listbase.hh"
@@ -25,15 +27,16 @@ namespace blender {
 
 static int node_exec_socket_use_stack(bNodeSocket *sock)
 {
-  /* NOTE: INT and BOOL supported as FLOAT. Only for EEVEE. */
   return ELEM(sock->type,
               SOCK_INT,
+              SOCK_INT_VECTOR,
               SOCK_BOOLEAN,
               SOCK_FLOAT,
               SOCK_VECTOR,
               SOCK_RGBA,
               SOCK_SHADER,
               SOCK_IMAGE,
+              SOCK_MATRIX,
               SOCK_ROTATION);
 }
 
@@ -130,8 +133,16 @@ static bNodeStack *setup_stack(bNodeStack *stack, bNodeTree *ntree, bNode *node,
 
   switch (sock->type) {
     case SOCK_INT:
-      ns->vec[0] = node_socket_get_int(ntree, node, sock);
+      ns->integer = node_socket_get_int(ntree, node, sock);
       break;
+    case SOCK_INT_VECTOR: {
+      const bNodeSocketValueIntVector *value =
+          static_cast<const bNodeSocketValueIntVector *>(sock->default_value);
+      if (value != nullptr) {
+        std::copy_n(value->value, value->dimensions, ns->integer_vector);
+      }
+      break;
+    }
     case SOCK_BOOLEAN:
       ns->vec[0] = node_socket_get_bool(ntree, node, sock);
       break;

@@ -975,6 +975,8 @@ if(WITH_GPU_RENDER_TESTS)
     eevee_deferred_refraction_light_passes
     npr_input_emission
     gbuffer_output
+    shader_numeric_sockets
+    shader_transform_sockets
     instance_motion_history
     instance_pointcloud_alpha
     shader_info_pcf_radius

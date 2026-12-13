@@ -23,7 +23,9 @@
 #include <sstream>
 
 #include "node_exec.hh"
+#include "node_shader_glsl_interface.hh"
 #include "node_shader_util.hh"
+#include "NOD_shader_numeric.hh"
 
 #include "BLO_read_write.hh"
 
@@ -185,12 +187,30 @@ namespace blender
       writer.write_struct_array(storage.define_values_num, storage.define_values);
     }
 
+    static std::string make_split_vec4_w_socket_identifier(const StringRef identifier);
+
     static void node_storage_blend_read(bNodeTree& /*tree*/,
                                         bNode& node,
                                         BlendDataReader& reader)
     {
       static constexpr int legacy_text_edit_baseline_flag = 1 << 2;
       NodeShaderGLSLFunction& storage = node_storage(node);
+      /* Early builds saved the unused Native setting with a split interface. The socket types
+       * and labels are already available here, before the first declaration refresh. */
+      if (storage.interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE) {
+        for (const auto *sockets : {&node.inputs, &node.outputs}) {
+          for (const bNodeSocket &socket : *sockets) {
+            const bNodeSocket *w = socket.next;
+            if (w && STREQ(socket.idname, "NodeSocketVector") && STREQ(w->idname, "NodeSocketFloat") &&
+                StringRef(w->identifier) == make_split_vec4_w_socket_identifier(socket.identifier) &&
+                StringRef(w->name) == std::string(socket.name) + " W")
+            {
+              storage.interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
+              break;
+            }
+          }
+        }
+      }
       BLO_read_string(&reader, &storage.packed_source);
       BLO_read_string(&reader, &storage.edit_source);
       if ((storage.flags & SHD_GLSL_FUNCTION_EDIT_FUNCTION) != 0)
@@ -220,10 +240,20 @@ namespace blender
       Unsupported = 0,
       Float,
       Int,
+      UInt,
       Bool,
       Vec2,
       Vec3,
       Vec4,
+      IVec2,
+      IVec3,
+      IVec4,
+      UVec2,
+      UVec3,
+      UVec4,
+      BVec2,
+      BVec3,
+      BVec4,
       Mat2,
       Mat3,
       Mat4,
@@ -269,6 +299,7 @@ namespace blender
         bool has_default_value = false;
         float4 default_value = float4(0.0f);
         std::optional<int> int_default_value;
+        int4 int_vector_default = int4(0);
         std::optional<std::string> default_expression;
         std::optional<std::string> panel_name;
         std::optional<std::string> description;
@@ -299,6 +330,7 @@ namespace blender
       std::string identifier;
       int dimensions = 0;
       bool is_array = false;
+      bool split_vec4 = false;
       std::shared_ptr<GLSLBundleField> bundle;
       int64_t type_source_start = -1;
       int64_t type_source_end = -1;
@@ -342,6 +374,21 @@ namespace blender
       std::string name;
       std::string return_type_name;
       GLSLBoundaryType return_type = GLSLBoundaryType::Unsupported;
+      bool native_vectors = false;
+
+      bool split_return() const
+      {
+        return !native_vectors && return_type == GLSLBoundaryType::Vec4;
+      }
+
+      void set_interface(const bool native)
+      {
+        native_vectors = native;
+        for (GLSLFunctionParam &param : params) {
+          param.split_vec4 = !native && param.type == GLSLBoundaryType::Vec4;
+        }
+      }
+
       GLSLFunctionParam::Meta return_meta;
       std::shared_ptr<GLSLBundleField> return_bundle;
       Vector<GLSLFunctionParam> params;
@@ -466,10 +513,11 @@ namespace blender
           show_label.has_value();
       }
 
-      bool has_only_output_supported_meta() const
+      bool has_only_output_supported_meta(const GLSLBoundaryType type) const
       {
-        return label.has_value() && !default_value.has_value() && !min_value.has_value() &&
-          !max_value.has_value() && !hide_value.has_value() && !subtype.has_value() &&
+        const bool color = type == GLSLBoundaryType::Vec4 && subtype == "color";
+        return (label.has_value() || color) && !default_value.has_value() && !min_value.has_value() &&
+          !max_value.has_value() && !hide_value.has_value() && (!subtype.has_value() || color) &&
           !items.has_value() && !show_label.has_value() && !panel_name.has_value() &&
           !description.has_value();
       }
@@ -560,9 +608,6 @@ namespace blender
       GLSLFunctionDefinition& r_function,
       std::string& r_error);
     static bool is_sampler_sampling_function_name(const StringRef name);
-    static std::string make_split_vec4_w_socket_identifier(const StringRef identifier);
-    static std::string make_split_matrix_column_socket_identifier(const StringRef identifier,
-                                                                  const int column);
     static GPUType gpu_node_link_output_type(const GPUNodeLink& link);
 
     static bool is_identifier_start(const char c)
@@ -585,6 +630,10 @@ namespace blender
       {
         return GLSLBoundaryType::Int;
       }
+      if (type_name == "uint")
+      {
+        return GLSLBoundaryType::UInt;
+      }
       if (type_name == "bool")
       {
         return GLSLBoundaryType::Bool;
@@ -601,6 +650,15 @@ namespace blender
       {
         return GLSLBoundaryType::Vec4;
       }
+      if (type_name == "ivec2") return GLSLBoundaryType::IVec2;
+      if (type_name == "ivec3") return GLSLBoundaryType::IVec3;
+      if (type_name == "ivec4") return GLSLBoundaryType::IVec4;
+      if (type_name == "uvec2") return GLSLBoundaryType::UVec2;
+      if (type_name == "uvec3") return GLSLBoundaryType::UVec3;
+      if (type_name == "uvec4") return GLSLBoundaryType::UVec4;
+      if (type_name == "bvec2") return GLSLBoundaryType::BVec2;
+      if (type_name == "bvec3") return GLSLBoundaryType::BVec3;
+      if (type_name == "bvec4") return GLSLBoundaryType::BVec4;
       if (type_name == "mat2")
       {
         return GLSLBoundaryType::Mat2;
@@ -641,6 +699,18 @@ namespace blender
         return 3;
       case GLSLBoundaryType::Vec4:
         return 4;
+      case GLSLBoundaryType::IVec2:
+      case GLSLBoundaryType::UVec2:
+      case GLSLBoundaryType::BVec2:
+        return 2;
+      case GLSLBoundaryType::IVec3:
+      case GLSLBoundaryType::UVec3:
+      case GLSLBoundaryType::BVec3:
+        return 3;
+      case GLSLBoundaryType::IVec4:
+      case GLSLBoundaryType::UVec4:
+      case GLSLBoundaryType::BVec4:
+        return 4;
       default:
         return 0;
       }
@@ -666,27 +736,6 @@ namespace blender
       }
     }
 
-    static int glsl_matrix_column_dimensions(const GLSLBoundaryType type)
-    {
-      return glsl_matrix_columns(type);
-    }
-
-    static StringRefNull glsl_vector_type_name(const int dimensions)
-    {
-      switch (dimensions)
-      {
-      case 2:
-        return StringRefNull("vec2");
-      case 3:
-        return StringRefNull("vec3");
-      case 4:
-        return StringRefNull("vec4");
-      default:
-        BLI_assert_unreachable();
-        return StringRefNull("vec3");
-      }
-    }
-
     static bool glsl_boundary_type_is_sampler(const GLSLBoundaryType type)
     {
       return ELEM(type,
@@ -695,9 +744,50 @@ namespace blender
                   GLSLBoundaryType::SampleCube);
     }
 
-    static bool glsl_boundary_type_uses_float_transport(const GLSLBoundaryType type)
+    static bool glsl_boundary_type_is_integer_vector(const GLSLBoundaryType type)
     {
-      return ELEM(type, GLSLBoundaryType::Int, GLSLBoundaryType::Bool);
+      return ELEM(type,
+                  GLSLBoundaryType::IVec2,
+                  GLSLBoundaryType::IVec3,
+                  GLSLBoundaryType::IVec4,
+                  GLSLBoundaryType::UVec2,
+                  GLSLBoundaryType::UVec3,
+                  GLSLBoundaryType::UVec4,
+                  GLSLBoundaryType::BVec2,
+                  GLSLBoundaryType::BVec3,
+                  GLSLBoundaryType::BVec4);
+    }
+
+    static bool glsl_boundary_type_is_unsigned_integer_vector(const GLSLBoundaryType type)
+    {
+      return ELEM(type,
+                  GLSLBoundaryType::UVec2,
+                  GLSLBoundaryType::UVec3,
+                  GLSLBoundaryType::UVec4);
+    }
+
+    static bool glsl_boundary_type_is_boolean_vector(const GLSLBoundaryType type)
+    {
+      return ELEM(type,
+                  GLSLBoundaryType::BVec2,
+                  GLSLBoundaryType::BVec3,
+                  GLSLBoundaryType::BVec4);
+    }
+
+    /* GLSL boolean vectors use 32-bit integer lanes at the material boundary. */
+    static StringRefNull glsl_boolean_vector_transport_type(const GLSLBoundaryType type)
+    {
+      switch (type) {
+        case GLSLBoundaryType::BVec2:
+          return "ivec2";
+        case GLSLBoundaryType::BVec3:
+          return "ivec3";
+        case GLSLBoundaryType::BVec4:
+          return "ivec4";
+        default:
+          BLI_assert_unreachable();
+          return "";
+      }
     }
 
     static bool glsl_boundary_type_is_sample2d(const GLSLBoundaryType type)
@@ -782,7 +872,7 @@ namespace blender
     static bool glsl_function_input_is_directly_linked(const bNode& node,
       const GLSLFunctionParam& param)
     {
-      if (param.type == GLSLBoundaryType::Vec4)
+      if (param.split_vec4)
       {
         if (glsl_input_socket_is_directly_linked(node, param.identifier))
         {
@@ -793,22 +883,7 @@ namespace blender
       }
       if (glsl_boundary_type_is_matrix(param.type))
       {
-        for (const int column : IndexRange(glsl_matrix_columns(param.type)))
-        {
-          const std::string column_identifier = make_split_matrix_column_socket_identifier(
-            param.identifier, column);
-          if (glsl_input_socket_is_directly_linked(node, column_identifier))
-          {
-            return true;
-          }
-          if (glsl_matrix_column_dimensions(param.type) == 4 &&
-              glsl_input_socket_is_directly_linked(
-                node, make_split_vec4_w_socket_identifier(column_identifier)))
-          {
-            return true;
-          }
-        }
-        return false;
+        return glsl_input_socket_is_directly_linked(node, param.identifier);
       }
 
       const bNodeSocket* socket = find_glsl_function_input_socket(node, param);
@@ -1258,6 +1333,7 @@ namespace blender
         GLSLFunctionDefinition function;
         if (!find_glsl_function_definition(tokens, function_name, function, r_error))
         {
+          r_error = "In GLSL function '" + function_name + "': " + r_error;
           return false;
         }
         r_functions.append(function);
@@ -1760,17 +1836,6 @@ namespace blender
       return std::string(name) + " W";
     }
 
-    static std::string make_split_matrix_column_socket_identifier(const StringRef identifier,
-                                                                  const int column)
-    {
-      return make_derived_socket_identifier(identifier, "_c" + std::to_string(column));
-    }
-
-    static std::string make_split_matrix_column_socket_name(const StringRef name, const int column)
-    {
-      return std::string(name) + " C" + std::to_string(column + 1);
-    }
-
     static std::string make_wrapper_vec4_temp_name(const StringRef name)
     {
       return make_derived_socket_identifier(name, "_vec4_tmp");
@@ -1783,7 +1848,8 @@ namespace blender
 
     static bool glsl_param_uses_color_socket(const GLSLFunctionParam& param)
     {
-      return param.type == GLSLBoundaryType::Vec3 &&
+      return (param.type == GLSLBoundaryType::Vec3 ||
+              (param.type == GLSLBoundaryType::Vec4 && !param.split_vec4)) &&
         param.meta.subtype.has_value() && *param.meta.subtype == PROP_COLOR;
     }
 
@@ -3820,7 +3886,7 @@ namespace blender
         case SOCK_RGBA: {
           bNodeSocketValueRGBA& value = *static_cast<bNodeSocketValueRGBA*>(
             socket.default_value);
-          const float4 color_default(default_value.x, default_value.y, default_value.z, 1.0f);
+          const float4 color_default = default_value;
           bool changed = false;
           for (const int i : IndexRange(4))
           {
@@ -3852,7 +3918,7 @@ namespace blender
 
         if (bNodeSocket* socket = find_node_input_socket_by_identifier(node, param.identifier))
         {
-          if (param.type == GLSLBoundaryType::Int)
+          if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
           {
             BLI_assert(param.meta.int_default_value.has_value());
             changed |= set_glsl_int_socket_default_from_meta(
@@ -3860,11 +3926,24 @@ namespace blender
           }
           else
           {
-            changed |= set_glsl_socket_default_from_meta(*socket, param.meta.default_value);
+            if (glsl_boundary_type_is_integer_vector(param.type)) {
+              auto &data = *socket->default_value_typed<bNodeSocketValueIntVector>();
+              for (const int i : IndexRange(param.dimensions)) {
+                changed |= data.value[i] != param.meta.int_vector_default[i];
+                data.value[i] = param.meta.int_vector_default[i];
+              }
+            }
+            else {
+              float4 value = param.meta.default_value;
+              if (socket->type == SOCK_RGBA && param.dimensions == 3) {
+                value.w = 1.0f;
+              }
+              changed |= set_glsl_socket_default_from_meta(*socket, value);
+            }
           }
         }
 
-        if (param.type == GLSLBoundaryType::Vec4)
+        if (param.split_vec4)
         {
           if (bNodeSocket* w_socket = find_node_input_socket_by_identifier(
                 node, make_split_vec4_w_socket_identifier(param.identifier)))
@@ -4286,13 +4365,29 @@ namespace blender
       return true;
     }
 
+    static bool parse_glsl_meta_uint_literal(const StringRef text, int &value, std::string &error)
+    {
+      std::string literal = trim_copy(text);
+      if (!literal.empty() && ELEM(literal.back(), 'u', 'U')) {
+        literal.pop_back();
+      }
+      /* Larger uint literals stay GLSL expressions, beyond the RNA integer range. */
+      return parse_glsl_meta_int_literal(literal, value, error) && value >= 0;
+    }
+
+    template<typename T>
     static bool parse_glsl_meta_vector_default(const StringRef text,
       const int dimensions,
-      float4& r_value,
-      std::string& r_error)
+      T& r_value,
+      std::string& r_error,
+      const GLSLBoundaryType type = GLSLBoundaryType::Vec3)
     {
       const std::string trimmed = trim_copy(text);
-      const std::string prefix = "vec" + std::to_string(dimensions);
+      std::string prefix = "vec" + std::to_string(dimensions);
+      if constexpr (std::is_same_v<T, int4>) {
+        prefix = (glsl_boundary_type_is_unsigned_integer_vector(type) ? "u" :
+                  glsl_boundary_type_is_boolean_vector(type) ? "b" : "i") + prefix;
+      }
       if (!StringRef(trimmed).startswith(prefix) || !StringRef(trimmed).endswith(")"))
       {
         r_error = "GLSL meta vector defaults must use " + prefix + "(...)";
@@ -4335,25 +4430,26 @@ namespace blender
         return false;
       }
 
-      r_value = float4(0.0f);
-      if (args.size() == 1)
-      {
-        float scalar = 0.0f;
-        if (!parse_glsl_meta_float_literal(args[0], scalar, r_error))
-        {
-          return false;
+      for (const int i : IndexRange(dimensions)) {
+        const std::string &arg = args[args.size() == 1 ? 0 : i];
+        if constexpr (std::is_same_v<T, float4>) {
+          if (!parse_glsl_meta_float_literal(arg, r_value[i], r_error)) {
+            return false;
+          }
         }
-        for (const int i : IndexRange(dimensions))
-        {
-          r_value[i] = scalar;
+        else if (glsl_boundary_type_is_boolean_vector(type)) {
+          bool value;
+          if (!parse_glsl_meta_bool_literal(arg, value, r_error)) {
+            return false;
+          }
+          r_value[i] = int(value);
         }
-        return true;
-      }
-
-      for (const int i : IndexRange(dimensions))
-      {
-        if (!parse_glsl_meta_float_literal(args[i], r_value[i], r_error))
-        {
+        else if (glsl_boundary_type_is_unsigned_integer_vector(type)) {
+          if (!parse_glsl_meta_uint_literal(arg, r_value[i], r_error)) {
+            return false;
+          }
+        }
+        else if (!parse_glsl_meta_int_literal(arg, r_value[i], r_error)) {
           return false;
         }
       }
@@ -4490,12 +4586,15 @@ namespace blender
       }
       if (!glsl_param_has_input_socket(r_param))
       {
-        if (glsl_param_has_output_socket(r_param) && raw_meta.has_only_output_supported_meta())
+        if (glsl_param_has_output_socket(r_param) && raw_meta.has_only_output_supported_meta(r_param.type))
         {
-          r_param.meta.label = *raw_meta.label;
+          r_param.meta.label = raw_meta.label;
+          if (raw_meta.subtype) {
+            r_param.meta.subtype = PROP_COLOR;
+          }
           return true;
         }
-        r_error = "GLSL meta only supports input parameters, except label on output parameters";
+        r_error = "GLSL meta outputs only support label and vec4 subtype=color";
         return false;
       }
       if (glsl_boundary_type_is_sampler(r_param.type))
@@ -4568,6 +4667,25 @@ namespace blender
           if (parse_glsl_meta_float_literal(*raw_meta.default_value, literal_default, r_error))
           {
             r_param.meta.default_value.x = literal_default;
+            r_param.meta.has_default_value = true;
+            parsed_literal_default = true;
+          }
+        }
+        else if (r_param.type == GLSLBoundaryType::UInt) {
+          int value;
+          if (parse_glsl_meta_uint_literal(*raw_meta.default_value, value, r_error)) {
+            r_param.meta.int_default_value = value;
+            r_param.meta.has_default_value = true;
+            parsed_literal_default = true;
+          }
+        }
+        else if (glsl_boundary_type_is_integer_vector(r_param.type)) {
+          if (parse_glsl_meta_vector_default(*raw_meta.default_value,
+                                             r_param.dimensions,
+                                             r_param.meta.int_vector_default,
+                                             r_error,
+                                             r_param.type))
+          {
             r_param.meta.has_default_value = true;
             parsed_literal_default = true;
           }
@@ -4646,7 +4764,7 @@ namespace blender
 
       if (raw_meta.min_value.has_value())
       {
-        if (r_param.type == GLSLBoundaryType::Int)
+        if (ELEM(r_param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
         {
           int min_value = 0;
           if (!parse_glsl_meta_int_literal(*raw_meta.min_value, min_value, r_error))
@@ -4669,7 +4787,7 @@ namespace blender
 
       if (raw_meta.max_value.has_value())
       {
-        if (r_param.type == GLSLBoundaryType::Int)
+        if (ELEM(r_param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
         {
           int max_value = 0;
           if (!parse_glsl_meta_int_literal(*raw_meta.max_value, max_value, r_error))
@@ -4700,7 +4818,7 @@ namespace blender
 
       if (r_param.meta.has_min && r_param.meta.has_max)
       {
-        const bool invalid_range = r_param.type == GLSLBoundaryType::Int ?
+        const bool invalid_range = ELEM(r_param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt) ?
           r_param.meta.int_min_value.value_or(0) > r_param.meta.int_max_value.value_or(0) :
           r_param.meta.min_value > r_param.meta.max_value;
         if (invalid_range)
@@ -4755,7 +4873,7 @@ namespace blender
         if (param.meta.has_default_value)
         {
           ss << "default=";
-          if (param.type == GLSLBoundaryType::Int)
+          if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
           {
             BLI_assert(param.meta.int_default_value.has_value());
             ss << param.meta.int_default_value.value_or(0);
@@ -4768,7 +4886,12 @@ namespace blender
               {
                 ss << ',';
               }
-              ss << param.meta.default_value[i];
+              if (glsl_boundary_type_is_integer_vector(param.type)) {
+                ss << param.meta.int_vector_default[i];
+              }
+              else {
+                ss << param.meta.default_value[i];
+              }
             }
           }
           ss << ';';
@@ -4792,7 +4915,7 @@ namespace blender
         if (param.meta.has_min)
         {
           ss << "min=";
-          if (param.type == GLSLBoundaryType::Int)
+          if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
           {
             BLI_assert(param.meta.int_min_value.has_value());
             ss << param.meta.int_min_value.value_or(0);
@@ -4806,7 +4929,7 @@ namespace blender
         if (param.meta.has_max)
         {
           ss << "max=";
-          if (param.type == GLSLBoundaryType::Int)
+          if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt))
           {
             BLI_assert(param.meta.int_max_value.has_value());
             ss << param.meta.int_max_value.value_or(0);
@@ -5048,6 +5171,16 @@ namespace blender
         GLSLBundleField *bundle = nullptr;
         bool bundle_output = false;
         if (item.value.version >= 2 && root_name == "return") {
+          if (dot == StringRef::not_found && r_function.return_type == GLSLBoundaryType::Vec4) {
+            GLSLFunctionParam result;
+            result.type = r_function.return_type;
+            result.qualifier = GLSLFunctionParam::Qualifier::Out;
+            if (!apply_glsl_meta_to_param(item.value, result, r_error)) {
+              return false;
+            }
+            r_function.return_meta = std::move(result.meta);
+            continue;
+          }
           bundle = r_function.return_bundle.get();
           bundle_output = true;
         }
@@ -5155,18 +5288,10 @@ namespace blender
 
     static bool glsl_closure_boundary_type_supported(const GLSLBoundaryType type)
     {
-      return ELEM(type,
-        GLSLBoundaryType::Float,
-        GLSLBoundaryType::Int,
-        GLSLBoundaryType::Bool,
-        GLSLBoundaryType::Vec2,
-        GLSLBoundaryType::Vec3,
-        GLSLBoundaryType::Vec4);
+      return ELEM(type, GLSLBoundaryType::Float, GLSLBoundaryType::Int,
+                  GLSLBoundaryType::UInt, GLSLBoundaryType::Bool) ||
+             glsl_boundary_dimensions(type) != 0 || glsl_boundary_type_is_matrix(type);
     }
-
-    /* Scalar GPU node sockets use float transport. Every integer in this inclusive range is
-     * represented exactly by that transport. */
-    static constexpr int glsl_closure_exact_int_limit = 1 << 24;
 
     static bool apply_glsl_closure_item_meta(const GLSLRawParamMeta& raw_meta,
       GLSLFunctionParam& r_param,
@@ -5216,7 +5341,7 @@ namespace blender
       r_param.meta.label = raw_meta.label;
       r_param.meta.description = raw_meta.description;
 
-      if (r_param.type == GLSLBoundaryType::Vec4 && r_param.meta.subtype.has_value())
+      if (r_param.split_vec4 && r_param.meta.subtype.has_value())
       {
         r_error = "GLSL closure vec4 items do not support subtype in v1";
         return false;
@@ -5288,6 +5413,7 @@ namespace blender
         GLSLFunctionParam result_param;
         result_param.name = "Result";
         result_param.type = r_function.return_type;
+        result_param.split_vec4 = r_function.split_return();
         result_param.type_name = r_function.return_type_name;
         result_param.dimensions = glsl_boundary_dimensions(r_function.return_type);
         result_param.qualifier = GLSLFunctionParam::Qualifier::Out;
@@ -5300,13 +5426,13 @@ namespace blender
           }
         }
         r_function.return_meta = std::move(result_param.meta);
-        if ((r_function.return_type == GLSLBoundaryType::Vec4 &&
+        if ((r_function.split_return() &&
              !validate_glsl_closure_socket_text(
                "Result.__w", "item key", r_function.name, r_error)) ||
             (r_function.return_meta.label.has_value() &&
              !validate_glsl_closure_socket_text(
                *r_function.return_meta.label, "item label", r_function.name, r_error)) ||
-            (r_function.return_type == GLSLBoundaryType::Vec4 &&
+            (r_function.split_return() &&
              r_function.return_meta.label.has_value() &&
              !validate_glsl_closure_socket_text(
                make_split_vec4_w_socket_name(*r_function.return_meta.label),
@@ -5330,6 +5456,12 @@ namespace blender
             "' uses an unsupported array type";
           return false;
         }
+        if (param.qualifier == GLSLFunctionParam::Qualifier::InOut)
+        {
+          r_error = "GLSL closure helper '" + r_function.name + "' parameter '" + param.name +
+            "' uses the unsupported 'inout' qualifier";
+          return false;
+        }
         if (!glsl_closure_boundary_type_supported(param.type))
         {
           r_error = "GLSL closure helper '" + r_function.name + "' parameter '" + param.name +
@@ -5350,12 +5482,12 @@ namespace blender
 
         const std::string key_w = param.name + ".__w";
         if (!validate_glsl_closure_socket_text(param.name, "item key", r_function.name, r_error) ||
-            (param.type == GLSLBoundaryType::Vec4 &&
+            (param.split_vec4 &&
              !validate_glsl_closure_socket_text(key_w, "item key", r_function.name, r_error)) ||
             (param.meta.label.has_value() &&
              !validate_glsl_closure_socket_text(
                *param.meta.label, "item label", r_function.name, r_error)) ||
-            (param.type == GLSLBoundaryType::Vec4 && param.meta.label.has_value() &&
+            (param.split_vec4 && param.meta.label.has_value() &&
              !validate_glsl_closure_socket_text(make_split_vec4_w_socket_name(*param.meta.label),
                                                 "generated item label",
                                                 r_function.name,
@@ -5793,7 +5925,6 @@ namespace blender
       bool has_out_qualifier = false;
       bool has_inout_qualifier = false;
       bool has_array_declarator = false;
-      bool has_unsupported_punctuation = false;
       int array_bracket_depth = 0;
 
       for (const GLSLToken& token : tokens)
@@ -5805,32 +5936,36 @@ namespace blender
         }
         else if (token.kind == GLSLToken::Kind::Punctuation && token.punctuation == ']')
         {
-          has_array_declarator = true;
-          array_bracket_depth = std::max(array_bracket_depth - 1, 0);
+          if (--array_bracket_depth < 0)
+          {
+            r_error = "Unmatched bracket in GLSL parameter declaration";
+            return false;
+          }
         }
-        else if (token.kind == GLSLToken::Kind::Identifier && array_bracket_depth == 0)
+        else if (array_bracket_depth == 0)
         {
+          if (token.kind != GLSLToken::Kind::Identifier)
+          {
+            r_error = "Unsupported GLSL parameter syntax";
+            return false;
+          }
           identifiers.append(&token);
           has_out_qualifier |= token.text == "out";
           has_inout_qualifier |= token.text == "inout";
         }
-        else if (token.kind == GLSLToken::Kind::Punctuation)
-        {
-          has_unsupported_punctuation = true;
-        }
       }
 
+      if (array_bracket_depth != 0)
+      {
+        r_error = "Unmatched bracket in GLSL parameter declaration";
+        return false;
+      }
       if (has_out_qualifier && has_inout_qualifier)
       {
         r_error = "A parameter cannot be both 'out' and 'inout'";
         return false;
       }
-      if (has_unsupported_punctuation)
-      {
-        r_error = "Unsupported GLSL parameter syntax";
-        return false;
-      }
-      if (identifiers.size() == 1 && identifiers[0]->text == "void")
+      if (identifiers.size() == 1 && identifiers[0]->text == "void" && !has_array_declarator)
       {
         r_param = {};
         return true;
@@ -5848,43 +5983,18 @@ namespace blender
       if (boundary_type == GLSLBoundaryType::Unsupported) {
         boundary_type = GLSLBoundaryType::Struct;
       }
-      if (!ELEM(boundary_type,
-                GLSLBoundaryType::Float,
-                GLSLBoundaryType::Int,
-                GLSLBoundaryType::Bool,
-                GLSLBoundaryType::Vec2,
-                GLSLBoundaryType::Vec3,
-                GLSLBoundaryType::Vec4,
-                GLSLBoundaryType::Mat2,
-                GLSLBoundaryType::Mat3,
-                GLSLBoundaryType::Mat4,
-                GLSLBoundaryType::Sample2D,
-                GLSLBoundaryType::Sample3D,
-                GLSLBoundaryType::SampleCube,
-                GLSLBoundaryType::Struct))
-      {
-        r_error =
-            "Supported parameter types are float, int, bool, vec2, vec3, vec4, mat2, mat3, mat4, "
-            "sampler2D, sampler3D, and samplerCube";
-        return false;
-      }
 
       r_param.type = boundary_type;
       if (has_inout_qualifier)
       {
-        r_error = "The 'inout' qualifier is not supported yet";
-        return false;
+        r_param.qualifier = GLSLFunctionParam::Qualifier::InOut;
       }
-      if (has_out_qualifier && glsl_boundary_type_is_sampler(boundary_type))
+      else if (has_out_qualifier)
       {
-        r_error = "sampler parameters only support input qualifiers";
-        return false;
+        r_param.qualifier = GLSLFunctionParam::Qualifier::Out;
       }
-      r_param.qualifier = has_out_qualifier ? GLSLFunctionParam::Qualifier::Out :
-        GLSLFunctionParam::Qualifier::In;
       r_param.type_name = type_name;
       r_param.name = std::string(param_name);
-      r_param.identifier = make_socket_identifier(has_out_qualifier ? "Out" : "In", param_name);
       r_param.dimensions = glsl_boundary_dimensions(boundary_type);
       r_param.is_array = has_array_declarator;
       r_param.type_source_start = type_token.source_start;
@@ -5920,25 +6030,6 @@ namespace blender
       if (r_function.return_type == GLSLBoundaryType::Unsupported) {
         r_function.return_type = GLSLBoundaryType::Struct;
       }
-      if (!ELEM(r_function.return_type,
-                GLSLBoundaryType::Void,
-                GLSLBoundaryType::Float,
-                GLSLBoundaryType::Int,
-                GLSLBoundaryType::Bool,
-                GLSLBoundaryType::Vec2,
-                GLSLBoundaryType::Vec3,
-                GLSLBoundaryType::Vec4,
-                GLSLBoundaryType::Mat2,
-                GLSLBoundaryType::Mat3,
-                GLSLBoundaryType::Mat4,
-                GLSLBoundaryType::Struct))
-      {
-        r_error =
-          "Supported return types are void, float, int, bool, vec2, vec3, vec4, mat2, mat3, and "
-          "mat4";
-        return false;
-      }
-
       Vector<GLSLToken> parameter_tokens;
       int parameter_depth = 0;
       for (int i = paren_index + 1; i < closing_paren_index; i++)
@@ -5961,11 +6052,11 @@ namespace blender
         }
         if (token.kind == GLSLToken::Kind::Punctuation)
         {
-          if (token.punctuation == '(')
+          if (ELEM(token.punctuation, '(', '['))
           {
             parameter_depth++;
           }
-          else if (token.punctuation == ')')
+          else if (ELEM(token.punctuation, ')', ']'))
           {
             parameter_depth--;
           }
@@ -5984,12 +6075,6 @@ namespace blender
         {
           r_function.params.append(parameter);
         }
-      }
-
-      if (r_function.return_type == GLSLBoundaryType::Void && glsl_function_output_count(r_function) == 0)
-      {
-        r_error = "The selected function does not expose any node outputs";
-        return false;
       }
 
       const int opening_brace_index = closing_paren_index + 1;
@@ -6033,6 +6118,40 @@ namespace blender
       r_function.body_source_start = tokens[opening_brace_index].source_end;
       r_function.body_source_end = tokens[closing_brace_index].source_start;
 
+      return true;
+    }
+
+    static bool prepare_glsl_entry_interface(GLSLFunctionDefinition &function, std::string &r_error)
+    {
+      if (glsl_boundary_type_is_sampler(function.return_type)) {
+        r_error = "The selected function cannot return a sampler";
+        return false;
+      }
+      for (GLSLFunctionParam &param : function.params) {
+        if (param.is_array) {
+          r_error = "Array parameter '" + param.name + "' is not supported on the node interface";
+          return false;
+        }
+        if (param.qualifier == GLSLFunctionParam::Qualifier::InOut) {
+          r_error = "The 'inout' qualifier is not supported on the node interface for '" +
+                    param.name + "'";
+          return false;
+        }
+        if (param.type == GLSLBoundaryType::Void) {
+          r_error = "Parameter '" + param.name + "' cannot have type void";
+          return false;
+        }
+        const bool is_output = glsl_param_has_output_socket(param);
+        if (is_output && glsl_boundary_type_is_sampler(param.type)) {
+          r_error = "sampler parameters only support input qualifiers";
+          return false;
+        }
+        param.identifier = make_socket_identifier(is_output ? "Out" : "In", param.name);
+      }
+      if (glsl_function_output_count(function) == 0) {
+        r_error = "The selected function does not expose any node outputs";
+        return false;
+      }
       return true;
     }
 
@@ -6801,6 +6920,7 @@ namespace blender
         {
           continue;
         }
+        function.set_interface(entry_function.native_vectors);
         if (!apply_glsl_closure_meta_to_function(*raw_closure, function, r_error))
         {
           return false;
@@ -6866,6 +6986,10 @@ namespace blender
           case GLSLBoundaryType::Int:
             field.socket_type = SOCK_INT;
             return true;
+          case GLSLBoundaryType::UInt:
+            field.socket_type = SOCK_INT;
+            field.subtype = PROP_UNSIGNED;
+            return true;
           case GLSLBoundaryType::Bool:
             field.socket_type = SOCK_BOOLEAN;
             return true;
@@ -6873,6 +6997,23 @@ namespace blender
           case GLSLBoundaryType::Vec3:
           case GLSLBoundaryType::Vec4:
             field.socket_type = SOCK_VECTOR;
+            return true;
+          case GLSLBoundaryType::IVec2:
+          case GLSLBoundaryType::IVec3:
+          case GLSLBoundaryType::IVec4:
+            field.socket_type = SOCK_INT_VECTOR;
+            return true;
+          case GLSLBoundaryType::UVec2:
+          case GLSLBoundaryType::UVec3:
+          case GLSLBoundaryType::UVec4:
+            field.socket_type = SOCK_INT_VECTOR;
+            field.subtype = PROP_UNSIGNED;
+            return true;
+          case GLSLBoundaryType::BVec2:
+          case GLSLBoundaryType::BVec3:
+          case GLSLBoundaryType::BVec4:
+            field.socket_type = SOCK_INT_VECTOR;
+            field.subtype = PROP_BOOL_VECTOR;
             return true;
           case GLSLBoundaryType::Mat2:
           case GLSLBoundaryType::Mat3:
@@ -6958,10 +7099,6 @@ namespace blender
       for (GLSLFunctionParam &param : function.params) {
         if (param.type != GLSLBoundaryType::Struct) {
           continue;
-        }
-        if (param.is_array) {
-          error = "Struct array parameter '" + param.name + "' is not supported";
-          return false;
         }
         param.bundle = std::make_shared<GLSLBundleField>();
         param.bundle->name = param.name;
@@ -7418,25 +7555,10 @@ namespace blender
       return true;
     }
 
-    static GPUType glsl_closure_callback_item_gpu_type(const ClosureSignature::Item& item)
+    static GPUType glsl_closure_callback_item_gpu_type(const ClosureSignature::Item &item)
     {
-      if (item.type == nullptr)
-      {
-        return GPU_NONE;
-      }
-      switch (item.type->type)
-      {
-      case SOCK_FLOAT:
-      case SOCK_INT:
-      case SOCK_BOOLEAN:
-        return GPU_FLOAT;
-      case SOCK_VECTOR:
-        return GPU_VEC3;
-      case SOCK_RGBA:
-        return GPU_VEC4;
-      default:
-        return GPU_NONE;
-      }
+      return item.type ? shader_numeric::gpu_type(item.type->type, item.integer_subtype(),
+                                                  item.dimensions) : GPU_NONE;
     }
 
     static bool glsl_closure_callback_signatures_have_same_abi(
@@ -7575,6 +7697,8 @@ namespace blender
         const bNodeSocket* sample_socket = nullptr;
         GPUType type = GPU_NONE;
         GPUNodeLink* link = nullptr;
+        /* GPU_constant borrows the storage until the split function consumes the link. */
+        GPUNodeStack constant = {};
       };
       Vector<OutputBinding> output_bindings;
       output_bindings.reserve(actual_signature.outputs.size());
@@ -7678,7 +7802,9 @@ namespace blender
         }
         if (binding.link == nullptr && stack != nullptr)
         {
-          binding.link = GPU_constant(stack->vec);
+          node_gpu_stack_from_data(&binding.constant,
+                                   const_cast<bNodeSocket *>(binding.sample_socket), stack);
+          binding.link = GPU_constant(binding.constant);
         }
         if (binding.link == nullptr)
         {
@@ -8303,22 +8429,6 @@ namespace blender
       return nullptr;
     }
 
-    static const char* glsl_closure_callback_gpu_type_name(const GPUType type)
-    {
-      switch (type)
-      {
-      case GPU_FLOAT:
-        return "float";
-      case GPU_VEC3:
-        return "vec3";
-      case GPU_VEC4:
-        return "vec4";
-      default:
-        BLI_assert_unreachable();
-        return "float";
-      }
-    }
-
     static std::string build_glsl_closure_callback_helper_block(
       const Span<GLSLClosureCallbackHelper> helpers)
     {
@@ -8340,7 +8450,7 @@ namespace blender
           {
             ss << ", ";
           }
-          ss << glsl_closure_callback_gpu_type_name(helper.input_types[i]) << " in" << i;
+          ss << shader_numeric::glsl_name(helper.input_types[i]) << " in" << i;
           needs_separator = true;
         }
         for (const int i : helper.output_types.index_range())
@@ -8349,7 +8459,7 @@ namespace blender
           {
             ss << ", ";
           }
-          ss << "out " << glsl_closure_callback_gpu_type_name(helper.output_types[i]) << " out"
+          ss << "out " << shader_numeric::glsl_name(helper.output_types[i]) << " out"
              << i;
           needs_separator = true;
         }
@@ -8359,99 +8469,91 @@ namespace blender
       return ss.str();
     }
 
-    static void append_glsl_closure_callback_input_expressions(
-      const GLSLFunctionParam& param,
-      const Span<GPUType> input_types,
-      int& r_input_index,
-      Vector<std::string>& r_expressions)
+    static std::string make_wrapper_matrix_constructor_expression(const GLSLBoundaryType type,
+                                                                  const StringRef type_name,
+                                                                  const StringRef matrix_name)
     {
-      switch (param.type)
-      {
-      case GLSLBoundaryType::Int:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
-        r_input_index++;
-        r_expressions.append("float(clamp(" + param.name + ", -16777216, 16777216))");
-        break;
+      switch (type) {
+        case GLSLBoundaryType::Mat2:
+          return "mat2(" + std::string(matrix_name) + "[0].xy, " +
+                 std::string(matrix_name) + "[1].xy)";
+        case GLSLBoundaryType::Mat3:
+          return "mat3(" + std::string(matrix_name) + "[0].xyz, " +
+                 std::string(matrix_name) + "[1].xyz, " + std::string(matrix_name) + "[2].xyz)";
+        case GLSLBoundaryType::Mat4:
+          return std::string(matrix_name);
+        default:
+          BLI_assert_unreachable();
+          return std::string(type_name) + "(" + std::string(matrix_name) + ")";
       }
-      case GLSLBoundaryType::Bool:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
-        r_input_index++;
-        r_expressions.append("(" + param.name + " ? 1.0 : 0.0)");
-        break;
+    }
+
+    static std::string make_wrapper_matrix_output_expression(const GLSLBoundaryType type,
+                                                             const StringRef value_name)
+    {
+      switch (type) {
+        case GLSLBoundaryType::Mat2:
+          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0, 0.0), vec4(" +
+                 std::string(value_name) + "[1], 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), "
+                 "vec4(0.0, 0.0, 0.0, 1.0))";
+        case GLSLBoundaryType::Mat3:
+          return "mat4(vec4(" + std::string(value_name) + "[0], 0.0), vec4(" +
+                 std::string(value_name) + "[1], 0.0), vec4(" + std::string(value_name) +
+                 "[2], 0.0), vec4(0.0, 0.0, 0.0, 1.0))";
+        case GLSLBoundaryType::Mat4:
+          return std::string(value_name);
+        default:
+          BLI_assert_unreachable();
+          return std::string(value_name);
       }
-      case GLSLBoundaryType::Vec2:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_VEC3);
-        r_input_index++;
-        r_expressions.append("vec3(" + param.name + ", 0.0)");
-        break;
-      }
-      case GLSLBoundaryType::Vec3:
-      {
-        const GPUType transport_type = input_types[r_input_index++];
-        BLI_assert(ELEM(transport_type, GPU_VEC3, GPU_VEC4));
-        r_expressions.append(transport_type == GPU_VEC4 ?
-                               "vec4(" + param.name + ", 1.0)" : param.name);
-        break;
-      }
-      case GLSLBoundaryType::Vec4:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_VEC3);
-        BLI_assert(input_types[r_input_index + 1] == GPU_FLOAT);
-        r_input_index += 2;
+    }
+
+    static void append_glsl_closure_callback_input_expressions(
+        const GLSLFunctionParam &param,
+        const Span<GPUType> input_types,
+        int &r_input_index,
+        Vector<std::string> &r_expressions)
+    {
+      const GPUType transport_type = input_types[r_input_index++];
+      if (param.split_vec4) {
         r_expressions.append(param.name + ".xyz");
         r_expressions.append(param.name + ".w");
-        break;
-      }
-      case GLSLBoundaryType::Float:
-      default:
-      {
-        BLI_assert(input_types[r_input_index] == GPU_FLOAT);
         r_input_index++;
-        r_expressions.append(param.name);
-        break;
       }
+      else if (param.type == GLSLBoundaryType::Vec3 && transport_type == GPU_VEC4) {
+        r_expressions.append("vec4(" + param.name + ", 1.0)");
+      }
+      else if (glsl_boundary_type_is_matrix(param.type)) {
+        r_expressions.append(make_wrapper_matrix_output_expression(param.type, param.name));
+      }
+      else if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        r_expressions.append(std::string(glsl_boolean_vector_transport_type(param.type)) +
+                             "(" + param.name + ")");
+      }
+      else {
+        r_expressions.append(param.name);
       }
     }
 
     static std::string glsl_closure_callback_output_expression(
-      const GLSLFunctionParam& param,
-      const Span<GPUType> output_types,
-      int& r_output_index)
+        const GLSLFunctionParam &param, const Span<GPUType> output_types, int &r_output_index)
     {
-      const int value_index = r_output_index++;
-      const GPUType transport_type = output_types[value_index];
-      const std::string value_name = "npr_closure_callback_out_" +
-        std::to_string(value_index);
-      switch (param.type)
-      {
-      case GLSLBoundaryType::Int:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return "int(round(clamp(" + value_name + ", -16777216.0, 16777216.0)))";
-      case GLSLBoundaryType::Bool:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return "(" + value_name + " != 0.0)";
-      case GLSLBoundaryType::Vec2:
-        BLI_assert(transport_type == GPU_VEC3);
-        return value_name + ".xy";
-      case GLSLBoundaryType::Vec3:
-        BLI_assert(ELEM(transport_type, GPU_VEC3, GPU_VEC4));
-        return transport_type == GPU_VEC4 ? value_name + ".rgb" : value_name;
-      case GLSLBoundaryType::Vec4:
-      {
-        BLI_assert(transport_type == GPU_VEC3);
-        BLI_assert(output_types[r_output_index] == GPU_FLOAT);
-        const std::string w_name = "npr_closure_callback_out_" +
-          std::to_string(r_output_index++);
-        return "vec4(" + value_name + ".xyz, " + w_name + ")";
+      const int index = r_output_index++;
+      const std::string value = "npr_closure_callback_out_" + std::to_string(index);
+      if (param.split_vec4) {
+        return "vec4(" + value + ".xyz, npr_closure_callback_out_" +
+               std::to_string(r_output_index++) + ")";
       }
-      case GLSLBoundaryType::Float:
-      default:
-        BLI_assert(transport_type == GPU_FLOAT);
-        return value_name;
+      if (param.type == GLSLBoundaryType::Vec3 && output_types[index] == GPU_VEC4) {
+        return value + ".rgb";
       }
+      if (glsl_boundary_type_is_matrix(param.type)) {
+        return make_wrapper_matrix_constructor_expression(param.type, param.type_name, value);
+      }
+      if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        return param.type_name + "(" + value + ")";
+      }
+      return value;
     }
 
     static std::string build_glsl_closure_callback_body(
@@ -8460,7 +8562,7 @@ namespace blender
       std::stringstream ss;
       for (const int i : helper.output_types.index_range())
       {
-        ss << "\n  " << glsl_closure_callback_gpu_type_name(helper.output_types[i])
+        ss << "\n  " << shader_numeric::glsl_name(helper.output_types[i])
            << " npr_closure_callback_out_" << i << ";";
       }
 
@@ -8498,6 +8600,7 @@ namespace blender
         GLSLFunctionParam result;
         result.name = "Result";
         result.type = callback.function.return_type;
+        result.split_vec4 = callback.function.split_return();
         result.type_name = callback.function.return_type_name;
         result.dimensions = glsl_boundary_dimensions(result.type);
         result.qualifier = GLSLFunctionParam::Qualifier::Out;
@@ -8952,9 +9055,9 @@ vec3 glsl_ambient_lighting()
       {
         return StringRefNull("vec4");
       }
-      if (glsl_boundary_type_uses_float_transport(param.type))
+      if (glsl_boundary_type_is_boolean_vector(param.type))
       {
-        return StringRefNull("float");
+        return glsl_boolean_vector_transport_type(param.type);
       }
       if (!glsl_boundary_type_is_sampler(param.type))
       {
@@ -8971,48 +9074,16 @@ vec3 glsl_ambient_lighting()
 
     static StringRefNull emitted_type_name(const GLSLBoundaryType type, const StringRefNull type_name)
     {
-      return glsl_boundary_type_uses_float_transport(type) ? StringRefNull("float") : type_name;
+      if (glsl_boundary_type_is_boolean_vector(type)) {
+        return glsl_boolean_vector_transport_type(type);
+      }
+      return type_name;
     }
 
     static std::string make_wrapper_split_vec4_expression(const StringRef vector_name)
     {
       const std::string name = std::string(vector_name);
       return "vec4(" + name + ", " + make_split_vec4_w_socket_identifier(name) + ")";
-    }
-
-    static std::string make_wrapper_matrix_column_name(const StringRef matrix_name,
-                                                       const int column)
-    {
-      return make_split_matrix_column_socket_identifier(matrix_name, column);
-    }
-
-    static std::string make_wrapper_matrix_column_expression(const GLSLBoundaryType type,
-                                                             const StringRef matrix_name,
-                                                             const int column)
-    {
-      const std::string column_name = make_wrapper_matrix_column_name(matrix_name, column);
-      if (glsl_matrix_column_dimensions(type) == 4)
-      {
-        return make_wrapper_split_vec4_expression(column_name);
-      }
-      return column_name;
-    }
-
-    static std::string make_wrapper_matrix_constructor_expression(const GLSLBoundaryType type,
-                                                                  const StringRef type_name,
-                                                                  const StringRef matrix_name)
-    {
-      std::string expression = std::string(type_name) + "(";
-      for (const int column : IndexRange(glsl_matrix_columns(type)))
-      {
-        if (column != 0)
-        {
-          expression += ", ";
-        }
-        expression += make_wrapper_matrix_column_expression(type, matrix_name, column);
-      }
-      expression += ")";
-      return expression;
     }
 
     static void append_wrapper_split_vec4_assignment(std::stringstream& ss,
@@ -9024,33 +9095,13 @@ vec3 glsl_ambient_lighting()
          << ".w;\n";
     }
 
-    static void append_wrapper_matrix_column_assignment(std::stringstream& ss,
-                                                        const GLSLBoundaryType type,
-                                                        const StringRef output_name,
-                                                        const StringRef value_name,
-                                                        const int column)
-    {
-      const std::string column_output = make_wrapper_matrix_column_name(output_name, column);
-      std::string column_value = std::string(value_name) + "[" + std::to_string(column) + "]";
-      if (glsl_matrix_column_dimensions(type) == 4)
-      {
-        append_wrapper_split_vec4_assignment(ss, column_output, column_value);
-      }
-      else
-      {
-        ss << "  " << column_output << " = " << column_value << ";\n";
-      }
-    }
-
     static void append_wrapper_matrix_assignment(std::stringstream& ss,
                                                  const GLSLBoundaryType type,
                                                  const StringRef output_name,
                                                  const StringRef value_name)
     {
-      for (const int column : IndexRange(glsl_matrix_columns(type)))
-      {
-        append_wrapper_matrix_column_assignment(ss, type, output_name, value_name, column);
-      }
+      ss << "  " << output_name << " = " << make_wrapper_matrix_output_expression(type, value_name)
+         << ";\n";
     }
 
     static std::string wrapper_argument_expression(const bNode& node, const GLSLFunctionParam& param)
@@ -9065,7 +9116,7 @@ vec3 glsl_ambient_lighting()
       {
         return argument_name + ".rgb";
       }
-      if (param.type == GLSLBoundaryType::Vec4)
+      if (param.split_vec4)
       {
         return make_wrapper_split_vec4_expression(argument_name);
       }
@@ -9073,30 +9124,16 @@ vec3 glsl_ambient_lighting()
       {
         return make_wrapper_matrix_constructor_expression(param.type, param.type_name, argument_name);
       }
-      if (param.type == GLSLBoundaryType::Int)
-      {
-        return "int(round(" + argument_name + "))";
-      }
-      if (param.type == GLSLBoundaryType::Bool)
-      {
-        return "(" + argument_name + " != 0.0)";
+      if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        return param.type_name + "(" + argument_name + ")";
       }
       return argument_name;
     }
 
-    static bool glsl_output_is_split_vec4(const GLSLFunctionParam& param)
+    static bool glsl_boundary_type_uses_output_temp(const GLSLBoundaryType type, const bool split_vec4)
     {
-      return param.type == GLSLBoundaryType::Vec4;
-    }
-
-    static bool glsl_boundary_type_uses_output_temp(const GLSLBoundaryType type)
-    {
-      return ELEM(type,
-                  GLSLBoundaryType::Vec4,
-                  GLSLBoundaryType::Int,
-                  GLSLBoundaryType::Bool,
-                  GLSLBoundaryType::Struct) ||
-             glsl_boundary_type_is_matrix(type);
+      return split_vec4 || type == GLSLBoundaryType::Struct ||
+             glsl_boundary_type_is_boolean_vector(type) || glsl_boundary_type_is_matrix(type);
     }
 
     static void foreach_bundle_leaf(const GLSLBundleField &field,
@@ -9158,12 +9195,6 @@ vec3 glsl_ambient_lighting()
         return expression + ")";
       }
       const std::string argument = shader_glsl_bundle_leaf_identifier(root_identifier, path);
-      if (field.socket_type == SOCK_INT) {
-        return "int(round(" + argument + "))";
-      }
-      if (field.socket_type == SOCK_BOOLEAN) {
-        return "(" + argument + " != 0.0)";
-      }
       if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
         return argument + ".rgb";
       }
@@ -9189,13 +9220,7 @@ vec3 glsl_ambient_lighting()
         return;
       }
       ss << "  " << shader_glsl_bundle_leaf_identifier(root_identifier, path) << " = ";
-      if (field.socket_type == SOCK_INT) {
-        ss << "float(" << value << ')';
-      }
-      else if (field.socket_type == SOCK_BOOLEAN) {
-        ss << value << " ? 1.0 : 0.0";
-      }
-      else if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
+      if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
         ss << "vec4(" << value << ", 1.0)";
       }
       else {
@@ -9206,9 +9231,6 @@ vec3 glsl_ambient_lighting()
 
     static StringRefNull bundle_transport_type(const GLSLBundleField &field)
     {
-      if (ELEM(field.socket_type, SOCK_INT, SOCK_BOOLEAN)) {
-        return "float";
-      }
       if (field.socket_type == SOCK_RGBA) {
         return "vec4";
       }
@@ -9283,35 +9305,13 @@ vec3 glsl_ambient_lighting()
         };
       auto append_wrapper_matrix_input = [&](const GLSLBoundaryType type, const StringRef name)
         {
-          const int column_dimensions = glsl_matrix_column_dimensions(type);
-          for (const int column : IndexRange(glsl_matrix_columns(type)))
-          {
-            const std::string column_name = make_wrapper_matrix_column_name(name, column);
-            if (column_dimensions == 4)
-            {
-              append_wrapper_split_vec4_input(column_name);
-            }
-            else
-            {
-              append_wrapper_input(glsl_vector_type_name(column_dimensions), column_name);
-            }
-          }
+          UNUSED_VARS(type);
+          append_wrapper_input("mat4", name);
         };
       auto append_wrapper_matrix_output = [&](const GLSLBoundaryType type, const StringRef name)
         {
-          const int column_dimensions = glsl_matrix_column_dimensions(type);
-          for (const int column : IndexRange(glsl_matrix_columns(type)))
-          {
-            const std::string column_name = make_wrapper_matrix_column_name(name, column);
-            if (column_dimensions == 4)
-            {
-              append_wrapper_split_vec4_output(column_name);
-            }
-            else
-            {
-              append_wrapper_output(glsl_vector_type_name(column_dimensions), column_name);
-            }
-          }
+          UNUSED_VARS(type);
+          append_wrapper_output("mat4", name);
         };
       for (const GLSLFunctionParam& param : function.params)
       {
@@ -9328,7 +9328,7 @@ vec3 glsl_ambient_lighting()
           continue;
         }
         const std::string input_name = make_wrapper_argument_name("in", param.name);
-        if (param.type == GLSLBoundaryType::Vec4)
+        if (param.split_vec4)
         {
           append_wrapper_split_vec4_input(input_name);
           continue;
@@ -9354,7 +9354,7 @@ vec3 glsl_ambient_lighting()
                                                           result_socket_identifier, path));
                               });
         }
-        else if (function.return_type == GLSLBoundaryType::Vec4) {
+        else if (function.split_return()) {
           append_wrapper_split_vec4_output("out_result");
         }
         else if (glsl_boundary_type_is_matrix(function.return_type))
@@ -9380,7 +9380,7 @@ vec3 glsl_ambient_lighting()
                                       shader_glsl_bundle_leaf_identifier(param.identifier, path));
               });
         }
-        else if (glsl_output_is_split_vec4(param)) {
+        else if (param.split_vec4) {
           append_wrapper_split_vec4_output(make_wrapper_argument_name("out", param.name));
         }
         else if (glsl_boundary_type_is_matrix(param.type))
@@ -9394,9 +9394,9 @@ vec3 glsl_ambient_lighting()
         }
       }
       ss << ")\n{\n";
-      if (glsl_boundary_type_uses_output_temp(function.return_type))
+      if (glsl_boundary_type_uses_output_temp(function.return_type, function.split_return()))
       {
-        if (function.return_type == GLSLBoundaryType::Vec4)
+        if (function.split_return())
         {
           ss << "  vec4 " << make_wrapper_vec4_temp_name("out_result") << ";\n";
         }
@@ -9408,9 +9408,9 @@ vec3 glsl_ambient_lighting()
       }
       for (const GLSLFunctionParam& param : function.params)
       {
-        if (glsl_param_has_output_socket(param) && glsl_boundary_type_uses_output_temp(param.type))
+        if (glsl_param_has_output_socket(param) && glsl_boundary_type_uses_output_temp(param.type, param.split_vec4))
         {
-          if (glsl_output_is_split_vec4(param))
+          if (param.split_vec4)
           {
             ss << "  vec4 "
               << make_wrapper_vec4_temp_name(make_wrapper_argument_name("out", param.name))
@@ -9427,11 +9427,11 @@ vec3 glsl_ambient_lighting()
       ss << "  ";
       if (function.return_type != GLSLBoundaryType::Void)
       {
-        if (function.return_type == GLSLBoundaryType::Vec4)
+        if (function.split_return())
         {
           ss << make_wrapper_vec4_temp_name("out_result") << " = ";
         }
-        else if (glsl_boundary_type_uses_output_temp(function.return_type))
+        else if (glsl_boundary_type_uses_output_temp(function.return_type, function.split_return()))
         {
           ss << make_wrapper_temp_name("out_result") << " = ";
         }
@@ -9450,11 +9450,11 @@ vec3 glsl_ambient_lighting()
         }
         if (glsl_param_has_output_socket(param))
         {
-          if (glsl_output_is_split_vec4(param))
+          if (param.split_vec4)
           {
             ss << make_wrapper_vec4_temp_name(make_wrapper_argument_name("out", param.name));
           }
-          else if (glsl_boundary_type_uses_output_temp(param.type))
+          else if (glsl_boundary_type_uses_output_temp(param.type, param.split_vec4))
           {
             ss << make_wrapper_temp_name(make_wrapper_argument_name("out", param.name));
           }
@@ -9483,7 +9483,7 @@ vec3 glsl_ambient_lighting()
                                          "return",
                                          make_wrapper_temp_name("out_result"));
       }
-      else if (function.return_type == GLSLBoundaryType::Vec4) {
+      else if (function.split_return()) {
         append_wrapper_split_vec4_assignment(ss, "out_result", make_wrapper_vec4_temp_name("out_result"));
       }
       else if (glsl_boundary_type_is_matrix(function.return_type))
@@ -9491,17 +9491,14 @@ vec3 glsl_ambient_lighting()
         append_wrapper_matrix_assignment(
           ss, function.return_type, "out_result", make_wrapper_temp_name("out_result"));
       }
-      else if (function.return_type == GLSLBoundaryType::Int)
+      else if (glsl_boundary_type_is_boolean_vector(function.return_type))
       {
-        ss << "  out_result = float(" << make_wrapper_temp_name("out_result") << ");\n";
-      }
-      else if (function.return_type == GLSLBoundaryType::Bool)
-      {
-        ss << "  out_result = " << make_wrapper_temp_name("out_result") << " ? 1.0 : 0.0;\n";
+        ss << "  out_result = " << glsl_boolean_vector_transport_type(function.return_type)
+           << "(" << make_wrapper_temp_name("out_result") << ");\n";
       }
       for (const GLSLFunctionParam& param : function.params)
       {
-        if (glsl_param_has_output_socket(param) && glsl_boundary_type_uses_output_temp(param.type))
+        if (glsl_param_has_output_socket(param) && glsl_boundary_type_uses_output_temp(param.type, param.split_vec4))
         {
           const std::string output_name = make_wrapper_argument_name("out", param.name);
           if (param.bundle) {
@@ -9511,7 +9508,7 @@ vec3 glsl_ambient_lighting()
                                              param.name,
                                              make_wrapper_temp_name(output_name));
           }
-          else if (glsl_output_is_split_vec4(param)) {
+          else if (param.split_vec4) {
             const std::string temp_name = make_wrapper_vec4_temp_name(output_name);
             append_wrapper_split_vec4_assignment(ss, output_name, temp_name);
           }
@@ -9520,15 +9517,11 @@ vec3 glsl_ambient_lighting()
             append_wrapper_matrix_assignment(
               ss, param.type, output_name, make_wrapper_temp_name(output_name));
           }
-          else if (param.type == GLSLBoundaryType::Int)
+          else if (glsl_boundary_type_is_boolean_vector(param.type))
           {
-            ss << "  " << output_name << " = float(" << make_wrapper_temp_name(output_name)
-              << ");\n";
-          }
-          else if (param.type == GLSLBoundaryType::Bool)
-          {
-            ss << "  " << output_name << " = " << make_wrapper_temp_name(output_name)
-              << " ? 1.0 : 0.0;\n";
+            ss << "  " << output_name << " = "
+               << glsl_boolean_vector_transport_type(param.type) << "("
+               << make_wrapper_temp_name(output_name) << ");\n";
           }
         }
       }
@@ -9558,11 +9551,12 @@ vec3 glsl_ambient_lighting()
       }
       r_error = "Generated GLSL Function " + std::string(scope) + " identifier '" + identifier +
         "' is duplicated after splitting vec4 or matrix boundary sockets; rename parameters that "
-        "end with generated suffixes such as _w, _c0, or _tmp";
+        "end with generated suffixes such as _w or _tmp";
       return false;
     }
 
-    static bool add_generated_boundary_identifiers(Set<std::string>& identifiers,
+    static bool add_generated_boundary_identifiers(const bool native_vectors,
+                                                   Set<std::string>& identifiers,
                                                    const GLSLBoundaryType type,
                                                    const StringRef base_identifier,
                                                    const StringRef scope,
@@ -9572,34 +9566,12 @@ vec3 glsl_ambient_lighting()
       {
         return true;
       }
-      if (type == GLSLBoundaryType::Vec4)
+      if (!native_vectors && type == GLSLBoundaryType::Vec4)
       {
         return add_unique_generated_identifier(
                  identifiers, std::string(base_identifier), scope, r_error) &&
           add_unique_generated_identifier(
                  identifiers, make_split_vec4_w_socket_identifier(base_identifier), scope, r_error);
-      }
-      if (glsl_boundary_type_is_matrix(type))
-      {
-        for (const int column : IndexRange(glsl_matrix_columns(type)))
-        {
-          const std::string column_identifier = make_split_matrix_column_socket_identifier(
-            base_identifier, column);
-          if (!add_unique_generated_identifier(identifiers, column_identifier, scope, r_error))
-          {
-            return false;
-          }
-          if (glsl_matrix_column_dimensions(type) == 4 &&
-              !add_unique_generated_identifier(identifiers,
-                                               make_split_vec4_w_socket_identifier(
-                                                 column_identifier),
-                                               scope,
-                                               r_error))
-          {
-            return false;
-          }
-        }
-        return true;
       }
       return add_unique_generated_identifier(
         identifiers, std::string(base_identifier), scope, r_error);
@@ -9615,7 +9587,7 @@ vec3 glsl_ambient_lighting()
       for (const GLSLFunctionParam& param : function.params)
       {
         if (glsl_param_has_input_socket(param) &&
-            !add_generated_boundary_identifiers(input_socket_identifiers,
+            !add_generated_boundary_identifiers(function.native_vectors, input_socket_identifiers,
                                                 param.type,
                                                 param.identifier,
                                                 "input socket",
@@ -9626,7 +9598,7 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_output_socket(param))
         {
           const std::string output_identifier = make_socket_identifier("Out", param.name);
-          if (!add_generated_boundary_identifiers(output_socket_identifiers,
+          if (!add_generated_boundary_identifiers(function.native_vectors, output_socket_identifiers,
                                                  param.type,
                                                  output_identifier,
                                                  "output socket",
@@ -9637,7 +9609,7 @@ vec3 glsl_ambient_lighting()
         }
       }
 
-      if (!add_generated_boundary_identifiers(output_socket_identifiers,
+      if (!add_generated_boundary_identifiers(function.native_vectors, output_socket_identifiers,
                                              function.return_type,
                                              result_socket_identifier,
                                              "output socket",
@@ -9651,7 +9623,7 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_input_socket(param))
         {
           const std::string input_name = make_wrapper_argument_name("in", param.name);
-          if (!add_generated_boundary_identifiers(
+          if (!add_generated_boundary_identifiers(function.native_vectors,
                 wrapper_identifiers, param.type, input_name, "wrapper", r_error))
           {
             return false;
@@ -9660,12 +9632,12 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_output_socket(param))
         {
           const std::string output_name = make_wrapper_argument_name("out", param.name);
-          if (!add_generated_boundary_identifiers(
+          if (!add_generated_boundary_identifiers(function.native_vectors,
                 wrapper_identifiers, param.type, output_name, "wrapper", r_error))
           {
             return false;
           }
-          if (glsl_output_is_split_vec4(param) &&
+          if (param.split_vec4 &&
               !add_unique_generated_identifier(wrapper_identifiers,
                                                make_wrapper_vec4_temp_name(output_name),
                                                "wrapper",
@@ -9674,7 +9646,7 @@ vec3 glsl_ambient_lighting()
             return false;
           }
           if (param.type != GLSLBoundaryType::Vec4 &&
-              glsl_boundary_type_uses_output_temp(param.type) &&
+              glsl_boundary_type_uses_output_temp(param.type, param.split_vec4) &&
               !add_unique_generated_identifier(wrapper_identifiers,
                                                make_wrapper_temp_name(output_name),
                                                "wrapper",
@@ -9685,19 +9657,19 @@ vec3 glsl_ambient_lighting()
         }
       }
 
-      if (!add_generated_boundary_identifiers(
+      if (!add_generated_boundary_identifiers(function.native_vectors,
             wrapper_identifiers, function.return_type, "out_result", "wrapper", r_error))
       {
         return false;
       }
-      if (function.return_type == GLSLBoundaryType::Vec4)
+      if (function.split_return())
       {
         return add_unique_generated_identifier(wrapper_identifiers,
                                                make_wrapper_vec4_temp_name("out_result"),
                                                "wrapper",
                                                r_error);
       }
-      if (glsl_boundary_type_uses_output_temp(function.return_type))
+      if (glsl_boundary_type_uses_output_temp(function.return_type, function.split_return()))
       {
         return add_unique_generated_identifier(wrapper_identifiers,
                                                make_wrapper_temp_name("out_result"),
@@ -10123,7 +10095,9 @@ vec3 glsl_ambient_lighting()
       {
         return analysis;
       }
-      if (!resolve_glsl_bundle_types(tokens, result.function, result.error)) {
+      result.function.set_interface(node_storage(node).interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE);
+      if (!prepare_glsl_entry_interface(result.function, result.error) ||
+          !resolve_glsl_bundle_types(tokens, result.function, result.error)) {
         return analysis;
       }
       if (!apply_glsl_meta_to_function(
@@ -10206,11 +10180,8 @@ vec3 glsl_ambient_lighting()
         if (type == GLSLBoundaryType::Void) {
           return 0;
         }
-        if (type == GLSLBoundaryType::Vec4) {
+        if (!result.function.native_vectors && type == GLSLBoundaryType::Vec4) {
           return 2;
-        }
-        if (glsl_boundary_type_is_matrix(type)) {
-          return glsl_matrix_columns(type) * (type == GLSLBoundaryType::Mat4 ? 2 : 1);
         }
         return 1;
       };
@@ -10238,7 +10209,8 @@ vec3 glsl_ambient_lighting()
       result.source = std::move(stripped_source);
 
       const std::string signature_key = build_function_signature_key(result.function) +
-        build_glsl_closure_signature_key(result.closure_callbacks);
+        build_glsl_closure_signature_key(result.closure_callbacks) +
+        (result.function.native_vectors ? "#native" : "");
       const uint signature_hash = BLI_ghashutil_strhash_p(signature_key.c_str());
       result.signature_hash = int(signature_hash);
 
@@ -10249,6 +10221,9 @@ vec3 glsl_ambient_lighting()
       result.define_hash = int(define_hash);
 
       std::string source_hash_key = source;
+      if (result.function.native_vectors) {
+        source_hash_key += "\n#native";
+      }
       if (!define_signature_key.empty())
       {
         source_hash_key += "\n\x1fglsl_defines\x1f";
@@ -10436,8 +10411,8 @@ vec3 glsl_ambient_lighting()
         /* The source includes defaults for defines not yet materialized in node storage.
          * Preserve the exact stored name/type/value sequence as well: including obsolete or
          * unclamped entries can only cause a conservative miss, never alias distinct inputs. */
-        std::string defines;
         const NodeShaderGLSLFunction &storage = node_storage(node);
+        std::string defines = std::to_string(storage.interface_mode) + ";";
         if (storage.define_values != nullptr) {
           for (const int i : IndexRange(storage.define_values_num)) {
             const NodeShaderGLSLDefineValue &value = storage.define_values[i];
@@ -10785,6 +10760,16 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                               b.add_input<decl::Vector>(name, identifier);
         decl.dimensions(field.dimensions);
       }
+      else if (field.socket_type == SOCK_INT_VECTOR) {
+        auto &decl = output ? b.add_output<decl::IntVector>(name, identifier) :
+                              b.add_input<decl::IntVector>(name, identifier);
+        decl.dimensions(field.dimensions).subtype(field.subtype);
+      }
+      else if (field.socket_type == SOCK_INT) {
+        auto &decl = output ? b.add_output<decl::Int>(name, identifier) :
+                              b.add_input<decl::Int>(name, identifier);
+        decl.subtype(field.subtype);
+      }
       else {
         if (output) {
           b.add_output(field.socket_type, name, identifier);
@@ -10868,6 +10853,9 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
             case 3:
               decl.default_value(float3(default_value.x, default_value.y, default_value.z));
               break;
+            case 4:
+              decl.default_value(default_value);
+              break;
             default:
               break;
             }
@@ -10902,38 +10890,6 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
             UString(make_split_vec4_w_socket_identifier(identifier.c_str())));
           configure_float_input_decl(w_decl, default_value.w);
         };
-      auto add_matrix_declarations =
-        [&](const UString name, const UString identifier)
-        {
-          const int column_dimensions = glsl_matrix_column_dimensions(param.type);
-          for (const int column : IndexRange(glsl_matrix_columns(param.type)))
-          {
-            const std::string column_name = make_split_matrix_column_socket_name(name.c_str(),
-                                                                                column);
-            const std::string column_identifier = make_split_matrix_column_socket_identifier(
-              identifier.c_str(), column);
-            if (column_dimensions == 4)
-            {
-              add_split_vec4_declarations(UString(column_name),
-                                          UString(column_identifier),
-                                          float4(0.0f));
-              continue;
-            }
-            if (is_output)
-            {
-              auto& vector_decl = b.add_output<decl::Vector>(UString(column_name),
-                                                             UString(column_identifier));
-              vector_decl.dimensions(column_dimensions);
-            }
-            else
-            {
-              auto& vector_decl = b.add_input<decl::Vector>(UString(column_name),
-                                                            UString(column_identifier));
-              configure_vector_decl(vector_decl, column_dimensions, float4(0.0f));
-            }
-          }
-        };
-
       if (glsl_boundary_type_is_sampler(param.type))
       {
         BLI_assert(!is_output);
@@ -11015,6 +10971,31 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         return;
       }
 
+      if (param.type == GLSLBoundaryType::UInt)
+      {
+        if (is_output)
+        {
+          b.add_output<decl::Int>(socket_name, socket_identifier).subtype(PROP_UNSIGNED);
+        }
+        else
+        {
+          auto &decl = b.add_input<decl::Int>(socket_name, socket_identifier)
+                           .subtype(PROP_UNSIGNED)
+                           .min(param.meta.has_min ? param.meta.int_min_value.value_or(0) : 0)
+                           .max(param.meta.has_max ? param.meta.int_max_value.value_or(INT_MAX) : INT_MAX);
+          if (param.meta.has_default_value)
+          {
+            decl.default_value(param.meta.int_default_value.value_or(0));
+          }
+          if (param.meta.hide_value)
+          {
+            decl.hide_value();
+          }
+          apply_input_description(decl);
+        }
+        return;
+      }
+
       if (param.type == GLSLBoundaryType::Bool)
       {
         if (is_output)
@@ -11037,28 +11018,73 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         return;
       }
 
-      if (param.type == GLSLBoundaryType::Vec4)
+      if (param.split_vec4)
       {
         add_split_vec4_declarations(socket_name, socket_identifier, param.meta.default_value);
         return;
       }
 
-      if (glsl_boundary_type_is_matrix(param.type))
+      if (glsl_boundary_type_is_integer_vector(param.type))
       {
-        add_matrix_declarations(socket_name, socket_identifier);
+        const PropertySubType subtype = glsl_boundary_type_is_unsigned_integer_vector(param.type) ?
+                                            PROP_UNSIGNED :
+                                        glsl_boundary_type_is_boolean_vector(param.type) ?
+                                            PROP_BOOL_VECTOR :
+                                            PROP_NONE;
+        if (is_output)
+        {
+          auto &decl = b.add_output<decl::IntVector>(socket_name, socket_identifier);
+          decl.dimensions(param.dimensions).subtype(subtype);
+        }
+        else
+        {
+          auto &decl = b.add_input<decl::IntVector>(socket_name, socket_identifier);
+          decl.dimensions(param.dimensions).subtype(subtype);
+          if (subtype != PROP_NONE) {
+            decl.min(0);
+          }
+          if (subtype == PROP_BOOL_VECTOR) {
+            decl.max(1);
+          }
+          if (param.meta.has_default_value) {
+            decl.default_value(param.meta.int_vector_default);
+          }
+          if (param.meta.hide_value) {
+            decl.hide_value();
+          }
+          apply_input_description(decl);
+        }
         return;
       }
 
-      const bool use_color_socket = !is_output && glsl_param_uses_color_socket(param);
+      if (glsl_boundary_type_is_matrix(param.type))
+      {
+        if (is_output)
+        {
+          b.add_output<decl::Matrix>(socket_name, socket_identifier);
+        }
+        else
+        {
+          b.add_input<decl::Matrix>(socket_name, socket_identifier);
+        }
+        return;
+      }
+
+      const bool use_color_socket = glsl_param_uses_color_socket(param) &&
+                                    (!is_output || param.type == GLSLBoundaryType::Vec4);
       if (use_color_socket)
       {
+        if (is_output) {
+          b.add_output<decl::Color>(socket_name, socket_identifier);
+          return;
+        }
         auto& decl = b.add_input<decl::Color>(socket_name, socket_identifier);
         if (param.meta.has_default_value)
         {
           decl.default_value(ColorGeometry4f(param.meta.default_value.x,
             param.meta.default_value.y,
             param.meta.default_value.z,
-            1.0f));
+            param.dimensions == 4 ? param.meta.default_value.w : 1.0f));
         }
         if (param.meta.hide_value)
         {
@@ -11095,10 +11121,14 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       {
         ui.subtype = param.meta.subtype;
       }
-      if (param.type == GLSLBoundaryType::Int)
-      {
-        ui.min_value = ClosureSignature::ItemMinMaxValue(-glsl_closure_exact_int_limit);
-        ui.max_value = ClosureSignature::ItemMinMaxValue(glsl_closure_exact_int_limit);
+      if (param.type == GLSLBoundaryType::UInt || glsl_boundary_type_is_unsigned_integer_vector(param.type)) {
+        ui.subtype = PROP_UNSIGNED;
+        if (param.type == GLSLBoundaryType::UInt) {
+          ui.min_value = 0;
+        }
+      }
+      else if (glsl_boundary_type_is_boolean_vector(param.type)) {
+        ui.subtype = PROP_BOOL_VECTOR;
       }
       return ui;
     }
@@ -11111,39 +11141,22 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     {
       eNodeSocketDatatype socket_type = SOCK_FLOAT;
       int dimensions = 0;
-      if (!w_component)
-      {
-        switch (param.type)
-        {
-        case GLSLBoundaryType::Int:
+      if (!w_component) {
+        if (ELEM(param.type, GLSLBoundaryType::Int, GLSLBoundaryType::UInt)) {
           socket_type = SOCK_INT;
-          break;
-        case GLSLBoundaryType::Bool:
+        }
+        else if (param.type == GLSLBoundaryType::Bool) {
           socket_type = SOCK_BOOLEAN;
-          break;
-        case GLSLBoundaryType::Vec2:
-          socket_type = SOCK_VECTOR;
-          dimensions = 2;
-          break;
-        case GLSLBoundaryType::Vec3:
-          if (glsl_param_uses_color_socket(param))
-          {
-            socket_type = SOCK_RGBA;
-          }
-          else
-          {
-            socket_type = SOCK_VECTOR;
-            dimensions = 3;
-          }
-          break;
-        case GLSLBoundaryType::Vec4:
-          socket_type = SOCK_VECTOR;
-          dimensions = 3;
-          break;
-        case GLSLBoundaryType::Float:
-        default:
-          socket_type = SOCK_FLOAT;
-          break;
+        }
+        else if (glsl_boundary_type_is_matrix(param.type)) {
+          socket_type = SOCK_MATRIX;
+        }
+        else if (glsl_param_uses_color_socket(param)) {
+          socket_type = SOCK_RGBA;
+        }
+        else if (param.dimensions) {
+          socket_type = glsl_boundary_type_is_integer_vector(param.type) ? SOCK_INT_VECTOR : SOCK_VECTOR;
+          dimensions = param.split_vec4 ? 3 : param.dimensions;
         }
       }
 
@@ -11170,7 +11183,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                            const StringRef key,
                            const bool is_output) {
         add_glsl_closure_signature_item(signature, param, key, is_output);
-        if (param.type == GLSLBoundaryType::Vec4)
+        if (param.split_vec4)
         {
           add_glsl_closure_signature_item(
             signature, param, std::string(key) + ".__w", is_output, true);
@@ -11182,6 +11195,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         GLSLFunctionParam result;
         result.name = "Result";
         result.type = callback.function.return_type;
+        result.split_vec4 = callback.function.split_return();
         result.type_name = callback.function.return_type_name;
         result.dimensions = glsl_boundary_dimensions(result.type);
         result.qualifier = GLSLFunctionParam::Qualifier::Out;
@@ -11356,12 +11370,15 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         {
           GLSLFunctionParam output_param;
           output_param.type = parse_result.analysis->function.return_type;
+          output_param.split_vec4 = parse_result.analysis->function.split_return();
+          output_param.meta = parse_result.analysis->function.return_meta;
           output_param.type_name = parse_result.analysis->function.return_type_name;
           output_param.bundle = parse_result.analysis->function.return_bundle;
           output_param.dimensions = glsl_boundary_dimensions(parse_result.analysis->function.return_type);
           add_glsl_socket_declaration(builder,
                                       output_param,
                                       true,
+                                      output_param.meta.label ? UString(*output_param.meta.label) :
                                       output_param.bundle && !output_param.bundle->label.empty() ?
                                           UString(output_param.bundle->label) :
                                           "Result"_ustr,
@@ -11709,6 +11726,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         draw_code_layout_content(layout, C, ptr);
         return;
       }
+      layout.prop(ptr, "interface_mode", UI_ITEM_NONE, IFACE_("Interface"), ICON_NONE);
       const GLSLParseResult parse_result = draw_node_layout_content(layout, C, ptr);
       draw_glsl_define_panel(layout,
                              C,
@@ -12078,6 +12096,41 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       return result;
     }
 
+    static int glsl_zero_outputs(GPUNodeStack *out)
+    {
+      /* Links retain pointers until downstream nodes consume them. */
+      static const float zero_float[16] = {};
+      static const int zero_int[4] = {};
+      static const uint32_t zero_uint[4] = {};
+      static const bool zero_bool = false;
+      for (GPUNodeStack *socket = out; socket && !socket->end; socket++) {
+        if (!socket->hasoutput || socket->type == GPU_NONE) {
+          continue;
+        }
+        switch (socket->type) {
+          case GPU_INT:
+          case GPU_INT2:
+          case GPU_INT3:
+          case GPU_INT4:
+            socket->link = GPU_constant(zero_int);
+            break;
+          case GPU_UINT:
+          case GPU_UINT2:
+          case GPU_UINT3:
+          case GPU_UINT4:
+            socket->link = GPU_constant(zero_uint);
+            break;
+          case GPU_BOOL:
+            socket->link = GPU_constant(&zero_bool);
+            break;
+          default:
+            socket->link = GPU_constant(zero_float);
+            break;
+        }
+      }
+      return 1;
+    }
+
     static int gpu_shader_glsl_function(GPUMaterial* mat,
       bNode* node,
       bNodeExecData* /*execdata*/,
@@ -12102,17 +12155,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                          logical_node->name);
               return 0;
             }
-            static float zero_value[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            if (out != nullptr)
-            {
-              for (int i = 0; !out[i].end; i++)
-              {
-                if (out[i].type != GPU_NONE && out[i].hasoutput) {
-                  out[i].link = GPU_constant(zero_value);
-                }
-              }
-            }
-            return 1;
+            return glsl_zero_outputs(out);
           }
         }
       }
@@ -12137,17 +12180,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         {
           return 0;
         }
-        static float zero_value[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (out != nullptr)
-        {
-          for (int i = 0; !out[i].end; i++)
-          {
-            if (out[i].type != GPU_NONE && out[i].hasoutput) {
-              out[i].link = GPU_constant(zero_value);
-            }
-          }
-        }
-        return 1;
+        return glsl_zero_outputs(out);
       }
       if (parse_result.analysis->uses_eevee_light_access)
       {
@@ -12179,17 +12212,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           "GLSL Function material '%s' node '%s' sampler preparation failed",
           glsl_function_material_name(mat),
           node->name);
-        static float zero_value[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (out != nullptr)
-        {
-          for (int i = 0; !out[i].end; i++)
-          {
-            if (out[i].type != GPU_NONE && out[i].hasoutput) {
-              out[i].link = GPU_constant(zero_value);
-            }
-          }
-        }
-        return 1;
+        return glsl_zero_outputs(out);
       }
 
       std::string library_source = parse_result.library_source;
@@ -12198,6 +12221,10 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       if (!build_specialized_glsl_sources(
         mat, *node, parse_result, library_source, wrapper_source, specialized_error))
       {
+        GPU_material_node_error_record(mat,
+                                       *node,
+                                       shader_glsl_bundle_error_signature(*node),
+                                       "GLSL Function specialization failed: " + specialized_error);
         if (const std::optional<std::string> helper_name =
               find_connected_glsl_closure_callback_name(*node, specialized_error))
         {
@@ -12216,17 +12243,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           glsl_function_material_name(mat),
           node->name,
           specialized_error.c_str());
-        static float zero_value[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        if (out != nullptr)
-        {
-          for (int i = 0; !out[i].end; i++)
-          {
-            if (out[i].type != GPU_NONE && out[i].hasoutput) {
-              out[i].link = GPU_constant(zero_value);
-            }
-          }
-        }
-        return 1;
+        return glsl_zero_outputs(out);
       }
       /* Pick hidden identifiers absent from this user's source, including locals and macros. */
       std::string context_prefix = "npr_material_context_";
@@ -12356,28 +12373,6 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         wrapper_source.c_str(),
         parse_result.analysis->shadow_independent);
 
-      /* The public GLSL boundary keeps its float transport (including integer clamping).
-       * Blender 5.3 sockets are natively typed: retain typed default uniforms, then let
-       * codegen convert their links to the wrapper's transport type. */
-      Vector<std::pair<GPUNodeStack *, GPUType>> transport_stacks;
-      for (GPUNodeStack *stack = in; stack != nullptr && !stack->end; stack++) {
-        if (ELEM(stack->type, GPU_INT, GPU_BOOL)) {
-          if (stack->link == nullptr) {
-            GPU_link(mat,
-                     stack->type == GPU_INT ? "set_int" : "set_bool",
-                     GPU_uniform(*stack),
-                     &stack->link);
-          }
-          transport_stacks.append({stack, stack->type});
-          stack->type = GPU_FLOAT;
-        }
-      }
-      for (GPUNodeStack *stack = out; stack != nullptr && !stack->end; stack++) {
-        if (ELEM(stack->type, GPU_INT, GPU_BOOL)) {
-          transport_stacks.append({stack, stack->type});
-          stack->type = GPU_FLOAT;
-        }
-      }
       const int link_result = GPU_stack_link_custom(mat,
                                                     node,
                                                     parse_result.wrapper_name.c_str(),
@@ -12385,9 +12380,6 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                                                     dependency_flags,
                                                     in,
                                                     out);
-      for (const auto &[stack, type] : transport_stacks) {
-        stack->type = type;
-      }
       if (link_result == 0)
       {
         if (const std::optional<std::string> helper_name =
@@ -12430,6 +12422,110 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     std::stringstream ss;
     ss << "bundle_" << std::hex << hash;
     return ss.str();
+  }
+
+  bool glsl_interface_layout(bNodeTree &tree,
+                             bNode &node,
+                             const int target_mode,
+                             Vector<GLSLVectorPort> &ports,
+                             Vector<GLSLClosureLayout> &zones,
+                             std::string &error)
+  {
+    using namespace node_shader_glsl_function_cc;
+    if (node.inputs.is_empty() && node.outputs.is_empty()) {
+      return true;
+    }
+    /* Check both layouts before changing links. An otherwise valid Native signature can collide
+     * with a generated Legacy W identifier. */
+    const auto current = parse_glsl_for_node(node);
+    if (!current.ok) {
+      error = current.error;
+      return false;
+    }
+    auto &storage = node_storage(node);
+    const int old_mode = storage.interface_mode;
+    storage.interface_mode = target_mode;
+    const auto candidate = parse_glsl_for_node(node);
+    storage.interface_mode = old_mode;
+    if (!candidate.ok) {
+      error = candidate.error;
+      return false;
+    }
+    for (const auto &callback : candidate.analysis->closure_callbacks) {
+      const auto &fn = callback.function;
+      const bool changes = fn.return_type == GLSLBoundaryType::Vec4 ||
+          std::any_of(fn.params.begin(), fn.params.end(), [](const GLSLFunctionParam &param) {
+            return param.type == GLSLBoundaryType::Vec4;
+          });
+      auto *socket = bke::node_find_socket(node, SOCK_IN, UString("closure." + fn.name));
+      if (!changes || !socket || !socket->is_directly_linked()) {
+        continue;
+      }
+      bNodeLink *link = socket->directly_linked_links().first();
+      while (link->fromnode->is_reroute() && link->fromsock->directly_linked_links().size() == 1 &&
+             link->fromnode->input_socket(0).is_directly_linked() && (link->flag & NODE_LINK_VALID))
+      {
+        link = link->fromnode->input_socket(0).directly_linked_links().first();
+      }
+      bNode &exit = *link->fromnode;
+      if (!exit.is_type("NodeClosureOutput"_ustr) || link->fromsock->directly_linked_links().size() != 1) {
+        error = "Resolve the shared or indirect vec4 Closure signature for '" + fn.name +
+                "' before changing the interface";
+        return false;
+      }
+      bNode *entry = bke::zone_type_by_node_type(NODE_CLOSURE_OUTPUT)->get_corresponding_input(tree, exit);
+      if (!entry) {
+        error = "Pair the Closure Input for '" + fn.name + "' before changing the interface";
+        return false;
+      }
+      GLSLClosureCallback previous = callback;
+      previous.function.set_interface(old_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE);
+      const ClosureSignature before = build_glsl_closure_signature(previous);
+      if (!glsl_closure_callback_signatures_have_same_abi(
+              before, ClosureSignature::from_closure_output_node(exit, false), fn.name, error))
+      {
+        return false;
+      }
+      ClosureSignature after = build_glsl_closure_signature(callback);
+      const auto add_zone_port = [&](const std::string &key, const bool output) {
+        bNode &owner = output ? exit : *entry;
+        const auto &old_items = output ? before.outputs : before.inputs;
+        const auto &new_items = output ? after.outputs : after.inputs;
+        const int index = old_items.index_of_try_as(key);
+        const auto sockets = output ? owner.input_sockets() : owner.output_sockets();
+        const UString w = fn.native_vectors ? sockets[index + 1]->identifier_ustr() : ""_ustr;
+        ports.append({output ? SOCK_IN : SOCK_OUT, sockets[index]->identifier_ustr(), w,
+                      &owner, int(new_items.index_of_try_as(key))});
+      };
+      if (fn.return_type == GLSLBoundaryType::Vec4) {
+        add_zone_port("Result", true);
+      }
+      for (const auto &param : fn.params) {
+        if (param.type == GLSLBoundaryType::Vec4) {
+          add_zone_port(param.name, glsl_param_has_output_socket(param));
+        }
+      }
+      zones.append({entry, &exit, std::move(after)});
+    }
+    const auto add_port = [&](eNodeSocketInOut direction, const std::string &identifier) {
+      ports.append({direction, UString(identifier),
+                    UString(make_split_vec4_w_socket_identifier(identifier)), &node});
+    };
+    const auto &fn = candidate.analysis->function;
+    if (fn.return_type == GLSLBoundaryType::Vec4) {
+      add_port(SOCK_OUT, result_socket_identifier);
+    }
+    for (const auto &param : fn.params) {
+      if (param.type == GLSLBoundaryType::Vec4) {
+        if (glsl_param_has_input_socket(param)) {
+          add_port(SOCK_IN, param.identifier);
+        }
+        if (glsl_param_has_output_socket(param)) {
+          add_port(SOCK_OUT, make_socket_identifier("Out", param.name));
+        }
+      }
+    }
+    return true;
   }
 
   bool shader_glsl_bundle_interface(const bNode &node,
