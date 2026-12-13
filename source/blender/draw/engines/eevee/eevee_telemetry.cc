@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -24,6 +25,9 @@
 #include "BKE_scene_runtime.hh"
 
 #include "DNA_scene_types.h"
+
+#include "GPU_context.hh"
+#include "GPU_state.hh"
 
 #include "RE_engine.h"
 
@@ -484,8 +488,7 @@ void TelemetryModule::source_deactivate()
     return;
   }
 
-  frame_active_ = false;
-  scope_stack_.clear();
+  reset();
   source_state_->closed = true;
 
   /* Profiler disable is a live transition, so the Instance's Scene pointer is still valid and a
@@ -675,9 +678,19 @@ void TelemetryModule::frame_begin(const TelemetryRuntimeMode mode)
                                     int(inst_.sampling.sample_index());
   current_frame_.sample_count = inst_.sampling.sample_count();
   frame_start_time_ = BLI_time_now_seconds();
-  if (mode == TelemetryRuntimeMode::FinalRender && (inst_.scene->eevee.performance_profiler_viewport_pause & 2)) {
-    gpu_queries_ = gpu::TimestampPool::create();
-    gpu_frame_begin_ = gpu_queries_ ? gpu_queries_->timestamp_write() : -1;
+  if (inst_.scene->eevee.performance_profiler_viewport_pause & 2) {
+    if (mode == TelemetryRuntimeMode::FinalRender) {
+      gpu_queries_ = gpu::TimestampPool::create();
+      gpu_frame_begin_ = gpu_queries_ ? gpu_queries_->timestamp_write() : -1;
+    }
+    else if (mode == TelemetryRuntimeMode::Viewport && !viewport_publish_paused() &&
+             GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_context_active_get())
+    {
+      const char *timings = std::getenv("BLENDER_EEVEE_VIEWPORT_GPU_TIMINGS");
+      if (timings && STREQ(timings, "1")) {
+        gpu_queries_ = gpu::TimestampPool::create();
+      }
+    }
   }
   frame_active_ = true;
 }
@@ -755,6 +768,9 @@ void TelemetryModule::frame_end()
   }
   snapshot_features();
   if (gpu_queries_) {
+    if (current_frame_.runtime_mode == TelemetryRuntimeMode::Viewport && !gpu_intervals_.is_empty()) {
+      GPU_finish();
+    }
     gpu_queries_->timestamp_resolve();
     for (const GpuInterval &interval : gpu_intervals_) {
       double ms;
@@ -765,6 +781,7 @@ void TelemetryModule::frame_end()
       }
     }
     gpu_queries_.reset();
+    gpu_frame_begin_ = -1;
     gpu_intervals_.clear();
   }
   {
@@ -983,9 +1000,7 @@ void TelemetryModule::maybe_end_final_frame()
 
 void TelemetryModule::cancel_frame()
 {
-  frame_active_ = false;
-  profiler_accounting_start_time_ = 0.0;
-  scope_stack_.clear();
+  reset();
 }
 
 void TelemetryModule::maybe_publish_cached_viewport()
@@ -1016,6 +1031,7 @@ void TelemetryModule::maybe_publish_cached_viewport()
 void TelemetryModule::reset()
 {
   gpu_queries_.reset();
+  gpu_frame_begin_ = -1;
   gpu_intervals_.clear();
   frame_active_ = false;
   profiler_accounting_start_time_ = 0.0;
@@ -2109,6 +2125,11 @@ std::string TelemetryModule::viewport_report() const
                           avg_ms,
         stage.call_count,
         ms_per_call);
+  }
+  for (const TelemetryScopeNode &node : record->scope_nodes) {
+    if (node.gpu_calls > 0 && node.stage != TelemetryStageId::Count) {
+      result += fmt::format("  GPU {} {:.6f} ms\n", stage_label(node.stage), node.gpu_ms);
+    }
   }
   result += format_material_sync_report(*record);
   result += format_shader_waits_report(*record);

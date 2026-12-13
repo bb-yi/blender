@@ -516,6 +516,9 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
       exponential_frame_count = 0;
     }
 
+    if (data_.use_hybrid && inst_.discard_viewport_history()) {
+      valid_history_ = false;
+    }
     if (!valid_history_) {
       history_frame_count_ = 0;
     }
@@ -568,7 +571,7 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
   /* Wrap to keep first sample centered (0,0) and scale to convert to NDC. */
   jitter = math::fract(jitter + 0.5f) * 2.0f - 1.0f;
   /* Convert to pixel size. */
-  jitter /= float2(detail_size_.xy());
+  jitter *= use_detail_ ? 1.0f / float2(detail_size_.xy()) : float2(data_.inv_tex_size.xy());
   /* Apply jitter to both matrices. */
   winmat_infinite = math::projection::translate(winmat_infinite, jitter);
   winmat_finite = math::projection::translate(winmat_finite, jitter);

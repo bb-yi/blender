@@ -902,6 +902,7 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
   if (inst_.get_recalc_flags(ob_ref) != 0 || !light.initialized ||
       (is_local_light(light.type) && light.light_shader_range_scale != light_shader_range_scale))
   {
+    inst_.volume.invalidate_lighting_history();
     light.initialized = true;
     light.sync(inst_.shadows,
                ob_ref.object_to_world(),
@@ -1128,6 +1129,7 @@ void LightModule::end_sync()
     Light &light = (*it).value;
     /* Do not discard casters in baking mode. See WORKAROUND in `surfels_create`. */
     if (!light.used && !inst_.is_baking()) {
+      inst_.volume.invalidate_lighting_history();
       light_names_.remove((*it).key);
       light_map_.remove(it);
       continue;

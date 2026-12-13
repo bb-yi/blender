@@ -190,6 +190,13 @@ class VolumeModule {
 
   void world_sync(const WorldHandle &world_handle);
 
+  void invalidate_lighting_history()
+  {
+    if (data_.use_hybrid) {
+      valid_history_ = false;
+    }
+  }
+
   void object_sync(const ObjectHandle &ob_handle, int grid_extent = 0);
 
   void end_sync();
