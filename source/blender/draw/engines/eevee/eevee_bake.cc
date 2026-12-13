@@ -607,26 +607,14 @@ static bool output_node_inputs_contain_unsupported_bake_dependency(
   return false;
 }
 
-static bool material_tree_contains_unsupported_bake_node(const bNodeTree &ntree,
-                                                         Set<const bNodeTree *> &visited_trees,
-                                                         const bNode *&r_node,
-                                                         const char *&r_feature)
+static bool tree_contains_unsupported_bake_node(const bNodeTree &ntree,
+                                                const int output_type,
+                                                Set<const bNodeTree *> &visited_trees,
+                                                const bNode *&r_node,
+                                                const char *&r_feature)
 {
-  const bNode *output_node = find_active_output_node(ntree, SH_NODE_OUTPUT_MATERIAL);
-  if (output_node == nullptr || output_node->input_sockets().is_empty()) {
-    return false;
-  }
-  Map<const bNodeTree *, const bNode *> group_node_by_tree;
-  return output_node_inputs_contain_unsupported_bake_dependency(
-      ntree, *output_node, visited_trees, group_node_by_tree, r_node, r_feature);
-}
-
-static bool npr_tree_contains_unsupported_bake_node(const bNodeTree &ntree,
-                                                    Set<const bNodeTree *> &visited_trees,
-                                                    const bNode *&r_node,
-                                                    const char *&r_feature)
-{
-  const bNode *output_node = find_active_output_node(ntree, SH_NODE_NPR_OUTPUT);
+  ntree.ensure_topology_cache();
+  const bNode *output_node = find_active_output_node(ntree, output_type);
   if (output_node == nullptr || output_node->input_sockets().is_empty()) {
     return false;
   }
@@ -685,8 +673,11 @@ static bool validate_material_node_trees_for_bake(RenderEngine *engine, blender:
       return false;
     }
 
-    if (material_tree_contains_unsupported_bake_node(
-            *material->nodetree, visited, unsupported_node, unsupported_feature))
+    if (tree_contains_unsupported_bake_node(*material->nodetree,
+                                           SH_NODE_OUTPUT_MATERIAL,
+                                           visited,
+                                           unsupported_node,
+                                           unsupported_feature))
     {
       report_unsupported();
       return false;
@@ -705,8 +696,8 @@ static bool validate_material_node_trees_for_bake(RenderEngine *engine, blender:
       return false;
     }
 
-    if (npr_tree_contains_unsupported_bake_node(
-            *npr_tree, visited, unsupported_node, unsupported_feature))
+    if (tree_contains_unsupported_bake_node(
+            *npr_tree, SH_NODE_NPR_OUTPUT, visited, unsupported_node, unsupported_feature))
     {
       report_unsupported();
       return false;
