@@ -356,7 +356,9 @@ void node_mix_clamp_value(float value, float min, float max, float &outfloat)
 [[node]]
 void node_mix_matrix(float fac, float4x4 a, float4x4 b, float4x4 &result)
 {
-  result = a * (1.0f - fac) + b * fac;
+  for (int column = 0; column < 4; column++) {
+    result[column] = endvalue_preserving_mix(a[column], b[column], fac);
+  }
 }
 
 [[node]]
