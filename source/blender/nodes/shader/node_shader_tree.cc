@@ -186,12 +186,9 @@ static void update(bNodeTree *ntree)
 
 static bool shader_validate_link(eNodeSocketDatatype from, eNodeSocketDatatype to)
 {
-  if (ELEM(SOCK_INT_VECTOR, from, to)) {
-    return from == to;
-  }
   if (ELEM(from, SOCK_MATRIX, SOCK_ROTATION) || ELEM(to, SOCK_MATRIX, SOCK_ROTATION)) {
     return from == to || (from == SOCK_MATRIX && to == SOCK_ROTATION) ||
-           (from == SOCK_ROTATION && ELEM(to, SOCK_VECTOR, SOCK_MATRIX)) ||
+           (from == SOCK_ROTATION && ELEM(to, SOCK_VECTOR, SOCK_MATRIX, SOCK_RGBA, SOCK_SHADER)) ||
            (ELEM(from, SOCK_FLOAT, SOCK_VECTOR) && to == SOCK_ROTATION);
   }
   /* Can't connect shader into other socket types, other way around is fine

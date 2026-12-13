@@ -78,7 +78,7 @@ assert tuple(meta.inputs['b'].default_value) == (1, 0, 1)
 for kind in ('ivec3', 'uvec4', 'bvec4'):
     link = tree.links.new(instance.outputs[kind], meta.inputs['v'])
     bpy.context.view_layer.update()
-    assert not link.is_valid, kind
+    assert link.is_valid, kind
     tree.links.remove(link)
 tree.links.new(meta.outputs[0], emission.inputs['Color'])
 near(center(render('numeric_defaults')), (0.5, 0.5, 0.5))

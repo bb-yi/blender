@@ -1692,16 +1692,7 @@ class NodeTreeMainUpdater {
       if (ntree.typeinfo->validate_link) {
         const eNodeSocketDatatype from_type = link.fromsock->type;
         const eNodeSocketDatatype to_type = link.tosock->type;
-        /* The material graph has no implicit conversions between integer vector widths or
-         * signed, unsigned and boolean lanes. The datatype alone omits both distinctions. */
-        const bool mismatched_vector = ntree.type == NTREE_SHADER && from_type == SOCK_INT_VECTOR &&
-                                       to_type == SOCK_INT_VECTOR &&
-                                       link.fromsock->typeinfo != link.tosock->typeinfo;
-        const bool from_uint = from_type == SOCK_INT && link.fromsock->typeinfo->subtype == PROP_UNSIGNED;
-        const bool to_uint = to_type == SOCK_INT && link.tosock->typeinfo->subtype == PROP_UNSIGNED;
-        if (mismatched_vector || (ntree.type == NTREE_SHADER && from_uint != to_uint) ||
-            !ntree.typeinfo->validate_link(from_type, to_type))
-        {
+        if (!ntree.typeinfo->validate_link(from_type, to_type)) {
           link.flag &= ~NODE_LINK_VALID;
           ntree.runtime->link_errors.add(
               NodeLinkKey{link},

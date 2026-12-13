@@ -15,6 +15,7 @@
 #include "NOD_shader_numeric.hh"
 #include "NOD_socket.hh"
 #include "NOD_socket_search_link.hh"
+#include "RNA_access.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
@@ -22,9 +23,9 @@ namespace blender::nodes::shader_numeric {
 
 NODE_STORAGE_FUNCS(NodeShaderNumeric)
 
-static std::optional<Type> socket_type(const bNodeSocket &socket)
+std::optional<Type> socket_type(const bke::bNodeSocketType &socket)
 {
-  const int subtype = socket.typeinfo->subtype;
+  const int subtype = socket.subtype;
   switch (socket.type) {
     case SOCK_FLOAT:
       return Float;
@@ -34,18 +35,27 @@ static std::optional<Type> socket_type(const bNodeSocket &socket)
       return Color;
     case SOCK_INT:
       return subtype == PROP_UNSIGNED ? UInt : Int;
-    case SOCK_INT_VECTOR: {
-      const int size = socket.default_value_typed<bNodeSocketValueIntVector>()->dimensions;
-      const Type base = subtype == PROP_UNSIGNED ? UInt : subtype == PROP_BOOL_VECTOR ? Bool : Int;
-      return vector_type(base, size ? size : 3);
-    }
+    case SOCK_INT_VECTOR:
     case SOCK_VECTOR: {
-      const int size = socket.default_value_typed<bNodeSocketValueVector>()->dimensions;
-      return vector_type(Float, size ? size : 3);
+      const Type base = socket.type == SOCK_VECTOR ? Float :
+                        subtype == PROP_UNSIGNED   ? UInt :
+                        subtype == PROP_BOOL_VECTOR ? Bool : Int;
+      /* Inlined group values only retain the registered type, not the editable socket. */
+      for (const int size : {2, 4}) {
+        if (socket.idname == *bke::node_static_socket_type(socket.type, subtype, size)) {
+          return vector_type(base, size);
+        }
+      }
+      return vector_type(base, 3);
     }
     default:
       return std::nullopt;
   }
+}
+
+static std::optional<Type> socket_type(const bNodeSocket &socket)
+{
+  return socket_type(*socket.typeinfo);
 }
 
 const char *validation_error(const bNode &node)
@@ -57,11 +67,11 @@ const char *validation_error(const bNode &node)
       return N_("Use one to four components");
     }
     for (const char c : mask) {
-      if (c == '0' || c == '1') {
+      if (ELEM(c, '0', '1', '#')) {
         continue;
       }
       if (component_index(c) < 0) {
-        return N_("Use xyzw, rgba, 0 or 1");
+        return N_("Use xyzw, rgba, 0, 1 or #");
       }
       if (component_index(c) >= width(data.input_type)) {
         return N_("Component exceeds input dimensions");
@@ -94,12 +104,15 @@ Type result_type(const bNode &node)
   return vector_type(data.input_type, std::clamp(size, 1, 4));
 }
 
-static void declare_socket(NodeDeclarationBuilder &b, int type, UString name, bool output)
+static BaseSocketDeclarationBuilder &declare_socket(NodeDeclarationBuilder &b,
+                                                     int type,
+                                                     UString name,
+                                                     bool output)
 {
   const Type base = scalar(type);
   const int size = width(type);
   if (type == Color) {
-    b.add_input<decl::Color>(name);
+    return b.add_input<decl::Color>(name);
   }
   else if (size == 1) {
     if (base == Int || base == UInt) {
@@ -107,20 +120,17 @@ static void declare_socket(NodeDeclarationBuilder &b, int type, UString name, bo
       if (base == UInt) {
         decl.subtype(PROP_UNSIGNED).min(0);
       }
+      return decl;
     }
     else {
       const auto socket = base == Float ? SOCK_FLOAT : SOCK_BOOLEAN;
-      if (output) {
-        b.add_output(socket, name);
-      }
-      else {
-        b.add_input(socket, name);
-      }
+      return output ? b.add_output(socket, name) : b.add_input(socket, name);
     }
   }
   else if (base == Float) {
     auto &decl = output ? b.add_output<decl::Vector>(name) : b.add_input<decl::Vector>(name);
     decl.dimensions(size);
+    return decl;
   }
   else {
     auto &decl = output ? b.add_output<decl::IntVector>(name) : b.add_input<decl::IntVector>(name);
@@ -131,6 +141,7 @@ static void declare_socket(NodeDeclarationBuilder &b, int type, UString name, bo
     if (base == Bool) {
       decl.subtype(PROP_BOOL_VECTOR).min(0).max(1);
     }
+    return decl;
   }
 }
 
@@ -146,7 +157,23 @@ static void node_declare(NodeDeclarationBuilder &b)
   if (append) {
     declare_socket(b, data.input_type_b, "B"_ustr, false);
   }
-  declare_socket(b, result_type(*node), "Result"_ustr, true);
+  const Type result = result_type(*node);
+  if (node->is_type("ShaderNodeSwizzle"_ustr)) {
+    /* Stable indices preserve animation and links when a value is temporarily hidden. */
+    static const UString names[] = {"X Value"_ustr, "Y Value"_ustr, "Z Value"_ustr, "W Value"_ustr};
+    for (const int i : IndexRange(4)) {
+      declare_socket(b, scalar(data.input_type), names[i], false)
+          .available(i < width(result) && data.mask[i] == '#')
+          .no_muted_links();
+    }
+    static const char *labels[] = {"Float", "Vec2", "Vec3", "Vec4", "Int", "IVec2", "IVec3", "IVec4",
+                                   "UInt", "UVec2", "UVec3", "UVec4", "Bool", "BVec2", "BVec3", "BVec4"};
+    declare_socket(b, result, "Result"_ustr, true)
+        .label_fn([result](const bNode &) { return labels[result]; });
+  }
+  else {
+    declare_socket(b, result, "Result"_ustr, true);
+  }
 }
 
 void update_types(bNodeTree &tree)
@@ -208,7 +235,7 @@ void update_types(bNodeTree &tree)
             a = *type;
             has_a = true;
           }
-          else {
+          else if (node->is_type("ShaderNodeAppend"_ustr)) {
             b = *type;
             has_b = true;
           }
@@ -234,7 +261,7 @@ void update_types(bNodeTree &tree)
 
 /* Keep the exact representation of all four lanes through the inliner, including NaNs and
  * unsigned values that cannot be represented by an editable socket default. */
-static uint32_t cast_lane(const NodeShaderNumeric &data, const uint32_t bits)
+uint32_t cast_lane(const NodeShaderNumeric &data, const uint32_t bits)
 {
   const Type from = scalar(data.input_type);
   const Type to = Type(data.target_type);
@@ -268,6 +295,10 @@ uint4 evaluate(const bNode &node, const uint4 &a, const uint4 &b)
   uint4 result(0);
   for (const int i : IndexRange(width(result_type(node)))) {
     if (node.is_type("ShaderNodeSwizzle"_ustr)) {
+      if (data.mask[i] == '#') {
+        result[i] = b[i];
+        continue;
+      }
       const int index = component_index(data.mask[i]);
       const uint32_t one = scalar(data.input_type) == Float ? std::bit_cast<uint32_t>(1.0f) : 1;
       result[i] = index >= 0 ? a[index] : (data.mask[i] == '1' ? one : 0);
@@ -329,7 +360,10 @@ static int gpu_operation(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNode
   const std::string operation = append ? "append" : swizzle ? "swizzle" : "cast";
   std::string name = "node_numeric_" + operation + "_" + std::to_string(data.input_type);
   if (swizzle) {
-    name += "_" + std::string(data.mask);
+    name += '_';
+    for (const char c : StringRef(data.mask)) {
+      name += c == '#' ? 'v' : c;
+    }
   }
   else if (append) {
     name += "_" + std::to_string(data.input_type_b);
@@ -343,6 +377,17 @@ static int gpu_operation(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNode
   if (append) {
     source += std::string(", ") + glsl_name(in[1].type) + " b";
   }
+  if (swizzle) {
+    const auto values = node->input_sockets().drop_front(1);
+    for (const int i : values.index_range()) {
+      const bNodeSocket *socket = values[i];
+      if (!socket->is_available()) {
+        in[i + 1].type = GPU_NONE;
+        continue;
+      }
+      source += std::string(", ") + glsl_name(in[i + 1].type) + " v" + std::to_string(i);
+    }
+  }
   source += ", out " + output_type + " result)\n{\n  result = " + output_type + "(";
   if (append) {
     source += "a, b";
@@ -353,6 +398,10 @@ static int gpu_operation(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNode
         source += ", ";
       }
       if (swizzle) {
+        if (data.mask[i] == '#') {
+          source += "v" + std::to_string(i);
+          continue;
+        }
         const int index = component_index(data.mask[i]);
         source += index < 0 ? std::string(1, data.mask[i]) : lane("a", data.input_type, index);
       }
@@ -366,6 +415,9 @@ static int gpu_operation(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNode
   return GPU_stack_link_custom(mat, node, name, file, GPU_CUSTOM_NODE_DEPENDENCY_NONE, in, out);
 }
 
+static constexpr const char *component_props[] = {
+    "component_x", "component_y", "component_z", "component_w"};
+
 static void draw(ui::Layout &layout, bContext *, PointerRNA *ptr)
 {
   const bNode &node = *static_cast<const bNode *>(ptr->data);
@@ -378,7 +430,21 @@ static void draw(ui::Layout &layout, bContext *, PointerRNA *ptr)
     }
   }
   else if (node.is_type("ShaderNodeSwizzle"_ustr)) {
-    layout.prop(ptr, "mask", UI_ITEM_NONE, "", ICON_NONE);
+    const NodeShaderNumeric &data = node_storage(node);
+    const int size = width(result_type(node));
+    layout.row(true).prop(ptr, "output_dimensions", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
+    ui::Layout &channels = layout.split(0.0f, true);
+    for (const int i : IndexRange(size)) {
+      static const char *axes[] = {"X", "Y", "Z", "W"};
+      ui::Layout &column = channels.column(true);
+      ui::Layout &label = column.row(false);
+      label.alignment_set(ui::LayoutAlign::Center);
+      label.label(size == 1 ? IFACE_("Value") : axes[i], ICON_NONE);
+      column.prop(ptr, component_props[i], UI_ITEM_NONE, "", ICON_NONE);
+    }
+    if (!strchr(data.mask, '#') || validation_error(node)) {
+      layout.prop(ptr, "mask", UI_ITEM_NONE, IFACE_("Mask"), ICON_NONE);
+    }
   }
   else {
     layout.prop(ptr, "mode", UI_ITEM_NONE, "", ICON_NONE);
@@ -412,7 +478,7 @@ static void gather_search(GatherLinkSearchOpParams &params)
       }
     }
     else if (id == "ShaderNodeSwizzle"_ustr) {
-      STRNCPY_UTF8(data.mask, "xyzw");
+      STRNCPY_UTF8(data.mask, *type == Color ? "rgba" : "xyzw");
       data.mask[width(*type)] = '\0';
     }
     else if (output) {
@@ -443,6 +509,94 @@ static const EnumPropertyItem types[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+/* The mask is the only active state. Keep the last selection of each hidden channel in
+ * three bits of custom1 so shrinking and expanding the output restores its routing. */
+static int swizzle_selection(const char c)
+{
+  switch (c) {
+    case '0': return 4;
+    case '1': return 5;
+    case '#': return 6;
+    default: return component_index(c);
+  }
+}
+
+static char swizzle_char(const NodeShaderNumeric &data, const int selection)
+{
+  return (data.input_type == Color ? "rgba01#" : "xyzw01#")[selection];
+}
+
+static void resize_swizzle(bNode &node, const int size)
+{
+  auto &data = node_storage(node);
+  const int previous = int(strlen(data.mask));
+  for (int i = size; i < std::min(previous, 4); i++) {
+    const int shift = 3 * i;
+    const int saved = swizzle_selection(data.mask[i]) + 1;
+    node.custom1 = (node.custom1 & ~(7 << shift)) | (saved << shift);
+  }
+  for (int i = previous; i < size; i++) {
+    const int saved = ((node.custom1 >> (3 * i)) & 7) - 1;
+    const int index = saved < 0 ? i : saved;
+    const bool missing = index < 4 && index >= width(data.input_type);
+    data.mask[i] = swizzle_char(data, missing ? (i == 3 ? 5 : 4) : index);
+  }
+  data.mask[size] = '\0';
+}
+
+static const EnumPropertyItem swizzle_sources[] = {
+    {0, "X", 0, "X", "First component"},
+    {1, "Y", 0, "Y", "Second component"},
+    {2, "Z", 0, "Z", "Third component"},
+    {3, "W", 0, "W", "Fourth component"},
+    {4, "ZERO", 0, "0", "Constant zero"},
+    {5, "ONE", 0, "1", "Constant one"},
+    {6, "VALUE", 0, "Value", "Use a separate input socket for this component"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem *swizzle_items(bContext *, PointerRNA *ptr, PropertyRNA *, bool *r_free)
+{
+  const auto &data = node_storage(*static_cast<const bNode *>(ptr->data));
+  if (data.input_type == Color) {
+    static const EnumPropertyItem colors[] = {
+        {0, "X", 0, "R", "Red"},
+        {1, "Y", 0, "G", "Green"},
+        {2, "Z", 0, "B", "Blue"},
+        {3, "W", 0, "A", "Alpha"},
+        swizzle_sources[4], swizzle_sources[5], swizzle_sources[6],
+        {0, nullptr, 0, nullptr, nullptr},
+    };
+    *r_free = false;
+    return colors;
+  }
+  *r_free = true;
+  return enum_items_filter(swizzle_sources, [&](const EnumPropertyItem &item) {
+    return item.value >= 4 || item.value < width(data.input_type);
+  });
+}
+
+template<int I> static void def_swizzle_component(StructRNA *srna)
+{
+  static const char *labels[] = {"X Source", "Y Source", "Z Source", "W Source"};
+  RNA_def_node_enum(
+      srna, component_props[I], labels[I], "Source of this output component", swizzle_sources,
+      {[](PointerRNA *ptr, PropertyRNA *) -> int {
+         const auto &data = node_storage(*static_cast<const bNode *>(ptr->data));
+         const int source = I < strlen(data.mask) ? swizzle_selection(data.mask[I]) : -1;
+         return source < 0 ? 0 : source;
+       },
+       [](PointerRNA *ptr, PropertyRNA *, int value) {
+         bNode &node = *static_cast<bNode *>(ptr->data);
+         auto &data = node_storage(node);
+         if (strlen(data.mask) <= I) {
+           resize_swizzle(node, I + 1);
+         }
+         data.mask[I] = swizzle_char(data, value);
+       }},
+      I, swizzle_items);
+}
+
 static void node_rna(StructRNA *srna, const UString id)
 {
   const bool swizzle = id == "ShaderNodeSwizzle"_ustr;
@@ -456,6 +610,25 @@ static void node_rna(StructRNA *srna, const UString id)
     return error ? error : "";
   }, nullptr, nullptr, nullptr, nullptr);
   if (swizzle) {
+    static const EnumPropertyItem dimensions[] = {
+        {1, "1", 0, "1", "Scalar"},
+        {2, "2", 0, "2", "Two components"},
+        {3, "3", 0, "3", "Three components"},
+        {4, "4", 0, "4", "Four components"},
+        {0, nullptr, 0, nullptr, nullptr},
+    };
+    RNA_def_node_enum(
+        srna, "output_dimensions", "Output Dimensions", "Number of output components", dimensions,
+        {[](PointerRNA *ptr, PropertyRNA *) -> int {
+           return width(result_type(*static_cast<const bNode *>(ptr->data)));
+         },
+         [](PointerRNA *ptr, PropertyRNA *, int value) {
+           resize_swizzle(*static_cast<bNode *>(ptr->data), value);
+         }}, 3);
+    def_swizzle_component<0>(srna);
+    def_swizzle_component<1>(srna);
+    def_swizzle_component<2>(srna);
+    def_swizzle_component<3>(srna);
     prop = RNA_def_property(srna, "mask", PROP_STRING, PROP_NONE);
     RNA_def_property_string_funcs_runtime(
         prop,
@@ -468,7 +641,7 @@ static void node_rna(StructRNA *srna, const UString id)
           STRNCPY_UTF8(data.mask, value.c_str());
         },
         nullptr, nullptr);
-    RNA_def_property_ui_text(prop, "Mask", "One to four components from xyzw or rgba, 0 or 1");
+    RNA_def_property_ui_text(prop, "Mask", "Use xyzw, rgba, 0, 1 or # for a value input");
     RNA_def_property_string_default(prop, "xyz");
     RNA_def_property_update_runtime(prop, rna_Node_socket_update);
     RNA_def_property_update_notifier(prop, NC_NODE | NA_EDITED);
@@ -499,6 +672,13 @@ static void register_operation(bke::bNodeType &ntype, const UString id, const ch
   ntype.ui_description = description;
   ntype.nclass = id == "ShaderNodeCast"_ustr ? NODE_CLASS_CONVERTER : NODE_CLASS_OP_VECTOR;
   ntype.declare = node_declare;
+  if (id == "ShaderNodeSwizzle"_ustr) {
+    ntype.default_width = bke::NodeWidth::_240;
+    ntype.labelfunc = [](const bNodeTree *, const bNode *node, char *label, int max_len) {
+      const auto &data = node_storage(*node);
+      BLI_strncpy_utf8(label, (std::string(IFACE_("Swizzle")) + "  " + data.mask).c_str(), max_len);
+    };
+  }
   ntype.initfunc = [](bNodeTree *, bNode *node) {
     auto *data = MEM_new<NodeShaderNumeric>(__func__);
     node->storage = data;

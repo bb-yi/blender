@@ -75,6 +75,8 @@ inline int component_index(const char c)
   }
 }
 
+std::optional<Type> socket_type(const bke::bNodeSocketType &socket);
+uint32_t cast_lane(const NodeShaderNumeric &data, uint32_t bits);
 void update_types(bNodeTree &tree);
 const char *validation_error(const bNode &node);
 Type result_type(const bNode &node);
