@@ -360,7 +360,11 @@
 #define VELOCITY_CAMERA_PREV_BUF 4
 #define VELOCITY_CAMERA_CURR_BUF 5
 #define VELOCITY_CAMERA_NEXT_BUF 6
-#define CLIP_PLANE_BUF 13
+/* Only used by the planar probe pre-pass. Must stay below 12: the Metal backend maps uniform
+ * buffers to bind points `16 + slot` and only has room for 12 of them (slot 13 lands on the
+ * push constant buffer). Slot 10 is the draw view culling UBO, which is never part of a
+ * pre-pass material, while 7 is taken by the world sun light on the Vulkan shadow query path. */
+#define CLIP_PLANE_BUF 10
 #define RENDER_TEXTURE_BUF_SLOT 12
 /* Only during subsurface scattering */
 #define SUBSURFACE_BUF_SLOT 4

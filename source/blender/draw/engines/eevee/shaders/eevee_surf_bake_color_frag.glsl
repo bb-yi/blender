@@ -19,9 +19,12 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_bake_color)
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 Closure nodetree_surface(KernelGlobals kg, ShadingData &sd, float closure_rand);
 float nodetree_thickness(KernelGlobals kg, ShadingData &sd);
 float4 bake_lighting_eval(KernelGlobals kg, ShadingData &sd);
+#endif
 
 float bake_closure_rand_get(KernelGlobals kg, ShadingData &sd)
 {
@@ -72,15 +75,15 @@ void npr_input_impl(out TextureHandle combined_color,
                     out TextureHandle position,
                     out TextureHandle normal)
 {
-  combined_color = TextureHandle(TEX_HANDLE_COMBINED_COLOR, 0);
-  diffuse_color = TextureHandle(TEX_HANDLE_DIFFUSE_COLOR, 0);
-  diffuse_direct = TextureHandle(TEX_HANDLE_DIFFUSE_DIRECT, 0);
-  diffuse_indirect = TextureHandle(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
-  specular_color = TextureHandle(TEX_HANDLE_SPECULAR_COLOR, 0);
-  specular_direct = TextureHandle(TEX_HANDLE_SPECULAR_DIRECT, 0);
-  specular_indirect = TextureHandle(TEX_HANDLE_SPECULAR_INDIRECT, 0);
-  position = TextureHandle(TEX_HANDLE_POSITION, 0);
-  normal = TextureHandle(TEX_HANDLE_NORMAL, 0);
+  combined_color = TextureHandle_new(TEX_HANDLE_COMBINED_COLOR, 0);
+  diffuse_color = TextureHandle_new(TEX_HANDLE_DIFFUSE_COLOR, 0);
+  diffuse_direct = TextureHandle_new(TEX_HANDLE_DIFFUSE_DIRECT, 0);
+  diffuse_indirect = TextureHandle_new(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
+  specular_color = TextureHandle_new(TEX_HANDLE_SPECULAR_COLOR, 0);
+  specular_direct = TextureHandle_new(TEX_HANDLE_SPECULAR_DIRECT, 0);
+  specular_indirect = TextureHandle_new(TEX_HANDLE_SPECULAR_INDIRECT, 0);
+  position = TextureHandle_new(TEX_HANDLE_POSITION, 0);
+  normal = TextureHandle_new(TEX_HANDLE_NORMAL, 0);
   emission = TEXTURE_HANDLE_DEFAULT;
 }
 

@@ -72,7 +72,9 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *,
   const std::string wrapper = std::string("npr_diffusion_") + function;
   const std::string filename = wrapper + ".glsl";
   std::stringstream source;
-  source << "float " << function << "(KernelGlobals kg, _ref(ShadingData, sd));\nvoid " << wrapper
+  /* The prototype is a redeclaration inside the MSL wrapper class. */
+  source << "#ifndef GPU_METAL\nfloat " << function
+         << "(KernelGlobals kg, _ref(ShadingData, sd));\n#endif\nvoid " << wrapper
          << "(float strength, float3 radius, float scale, float weight, "
             "KernelGlobals kg, _ref(ShadingData, sd), out Closure result) {\n"
          << "float4 saved = sd.npr_diffusion;\n"

@@ -247,5 +247,5 @@ void main()
   out_color = coverage_mask ? float4(alpha) : float4(color * alpha, alpha);
   out_depth = float4(depth, 0.0f, 0.0f, 1.0f);
   /* Match eevee::velocity::pack: native camera effects unpack stored UV motion by 100. */
-  out_motion = mix(instance.motion_a, instance.motion_b, t) / float4(line_extent, line_extent) * 0.01f;
+  out_motion = mix(instance.motion_a, instance.motion_b, t) / float4(float2(line_extent), float2(line_extent)) * 0.01f;
 }

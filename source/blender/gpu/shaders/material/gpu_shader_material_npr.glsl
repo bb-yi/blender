@@ -414,7 +414,7 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 void node_filter_graph_input(float index, TextureHandle &image)
 {
 #if defined(MAT_FILTER)
-  image = TextureHandle(TEX_HANDLE_FILTER_GRAPH_INPUT, int(index));
+  image = TextureHandle_new(TEX_HANDLE_FILTER_GRAPH_INPUT, int(index));
 #else
   image = TEXTURE_HANDLE_DEFAULT;
 #endif

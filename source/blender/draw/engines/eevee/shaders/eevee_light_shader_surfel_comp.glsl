@@ -17,7 +17,10 @@ COMPUTE_SHADER_CREATE_INFO(eevee_light_shader_surfel)
 #include "eevee_nodetree_frag_lib.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
 
+/* Prototypes are not needed with the MSL wrapper class, where they are redeclarations. */
+#ifndef GPU_METAL
 float4 nodetree_light_shader(KernelGlobals kg, ShadingData &sd);
+#endif
 
 void main()
 {

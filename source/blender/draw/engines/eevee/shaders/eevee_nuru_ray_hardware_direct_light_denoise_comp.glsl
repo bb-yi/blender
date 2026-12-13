@@ -246,8 +246,13 @@ void resolve_direct_pixel(int2 texel, uint word_offset)
   }
 
   float3 radiance = float3(0.0f);
-  float3 closure_radiance[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
-  float3 closure_unshadowed[3] = float3[3](float3(0.0f), float3(0.0f), float3(0.0f));
+  /* No GLSL array constructor: it is not supported by the MSL translation. */
+  float3 closure_radiance[3];
+  float3 closure_unshadowed[3];
+  for (int i = 0; i < 3; i++) {
+    closure_radiance[i] = float3(0.0f);
+    closure_unshadowed[i] = float3(0.0f);
+  }
 
   if (use_exact_local_lights) {
     for (uint local_light_index = 0u;

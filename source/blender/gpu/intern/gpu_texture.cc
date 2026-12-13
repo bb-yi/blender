@@ -157,7 +157,9 @@ bool Texture::init_view(Texture *src,
     type_ = (type_ & ~GPU_TEXTURE_CUBE) | GPU_TEXTURE_2D_ARRAY;
   }
 
-  if (type & GPU_TEXTURE_ARRAY) {
+  /* Test the view type: a cube map viewed as an array is an array view and must honor
+   * `layer_len`. OpenGL clamps an overflowing layer range, Metal fails validation. */
+  if (type_ & GPU_TEXTURE_ARRAY) {
     view_extent[src->dimensions_count() - 1] = std::min(layer_len,
                                                         (src->layer_count() - view_layer_start_));
   }

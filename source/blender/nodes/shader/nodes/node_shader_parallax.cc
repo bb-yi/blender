@@ -650,6 +650,8 @@ static std::string build_wrapper_source(const StringRef wrapper_name,
   const bool uses_refinement = mode_uses_refinement(mode);
   ss << build_height_helper_block(height_helper);
   if (!height_helper.uses_image) {
+    /* The prototype is a redeclaration inside the MSL wrapper class. */
+    ss << "#ifndef GPU_METAL\n";
     ss << "void node_parallax_closure_mode_" << wrapper_name
        << "(float3 uv_in, float scale, float height_offset, ";
     ss << "float min_steps, float max_steps, ";
@@ -660,7 +662,7 @@ static std::string build_wrapper_source(const StringRef wrapper_name,
       ss << "float3 sun_direction, ";
     }
     ss << "float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out, out float3 normal_out, out float shadow_out";
-    ss << ");\n\n";
+    ss << ");\n#endif\n\n";
   }
   ss << "void " << wrapper_name << "(";
   if (height_helper.uses_image) {

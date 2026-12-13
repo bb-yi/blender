@@ -21,9 +21,10 @@ void main()
   }
   float2 lower = min(instance.a.xy, instance.b.xy) - padding;
   float2 upper = max(instance.a.xy, instance.b.xy) + padding;
-  uint vertex = uint(gl_VertexID) % 6u;
-  float2 corner = float2(vertex == 1u || vertex == 2u || vertex == 4u ? 1.0f : 0.0f,
-                         vertex == 2u || vertex == 4u || vertex == 5u ? 1.0f : 0.0f);
+  /* Not named `vertex`: it is a reserved keyword in MSL. */
+  uint corner_id = uint(gl_VertexID) % 6u;
+  float2 corner = float2(corner_id == 1u || corner_id == 2u || corner_id == 4u ? 1.0f : 0.0f,
+                         corner_id == 2u || corner_id == 4u || corner_id == 5u ? 1.0f : 0.0f);
   float2 p = mix(lower, upper, corner);
   gl_Position = float4(p / float2(line_extent) * 2.0f - 1.0f, 0.0f, 1.0f);
 }

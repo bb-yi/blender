@@ -67,7 +67,10 @@ void node_planar_probe(float3 position,
         return;
       }
     }
-    float object_determinant = determinant(float3x3(probe.world_to_object_transposed));
+    /* Explicit columns: MSL has no float3x3(float3x4) constructor. */
+    float object_determinant = determinant(float3x3(probe.world_to_object_transposed[0].xyz,
+                                                    probe.world_to_object_transposed[1].xyz,
+                                                    probe.world_to_object_transposed[2].xyz));
     float projection_determinant = determinant(probe.wininv);
     if (!(abs(object_determinant) > 0.0f && abs(object_determinant) < 3.402823e+38f) ||
         !(abs(projection_determinant) > 0.0f && abs(projection_determinant) < 3.402823e+38f) ||

@@ -48,6 +48,6 @@ void main()
   }
   barrier();
   if (gl_LocalInvocationIndex == 0u && group_flags != 0u) {
-    atomicOr(outline_flags.x, group_flags);
+    atomicOr(outline_flags[0], group_flags);
   }
 }

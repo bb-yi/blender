@@ -625,7 +625,7 @@ static uint64_t get_samplers_binding_mask(NSArray<MTLArgument *> *args)
     if ([arg type] == MTLArgumentTypeTexture && [arg isActive] == TRUE) {
       int index = [arg index];
       if (index >= MTL_MAX_IMAGE_SLOTS && index < MTL_MAX_TEXTURE_SLOTS) {
-        mask |= (1 << (index - MTL_MAX_IMAGE_SLOTS));
+        mask |= (uint64_t(1) << (index - MTL_MAX_IMAGE_SLOTS));
       }
     }
   }

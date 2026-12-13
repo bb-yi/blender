@@ -7,6 +7,9 @@
 VERTEX_SHADER_CREATE_INFO(eevee_fullscreen)
 
 #include "draw_shader_shared.hh"
+/* Types of resources declared by passes reusing this vertex shader. Metal declares every
+ * resource in every stage, so they need to be defined here as well. */
+#include "eevee_filter_material_shared.hh"
 #include "eevee_uniform_shared.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
