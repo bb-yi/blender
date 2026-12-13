@@ -1053,7 +1053,8 @@ static void ntree_shader_pruned_unused(bNodeTree *ntree,
 
   for (bNode &node : ntree->nodes) {
     if (node.type_legacy == SH_NODE_OUTPUT_AOV ||
-        (keep_outline_control && node.type_legacy == SH_NODE_OUTLINE_CONTROL))
+        (keep_outline_control &&
+         ELEM(node.type_legacy, SH_NODE_OUTLINE_CONTROL, SH_NODE_OUTPUT_GBUFFER)))
     {
       node.runtime->tmp_flag = 1;
       bke::node_chain_iterator_backwards(ntree, &node, ntree_branch_node_tag, nullptr, 0);
@@ -1083,6 +1084,85 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
     return nullptr;
   }
   return reinterpret_cast<bNodeTree *>(output->id);
+}
+
+const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return nullptr;
+  }
+  const bNode *first = nullptr;
+  for (const bNode &node : ntree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_GBUFFER) {
+      continue;
+    }
+    if (node.flag & NODE_DO_OUTPUT) {
+      return node.is_muted() ? nullptr : &node;
+    }
+    if (first == nullptr) {
+      first = &node;
+    }
+  }
+  return first && !first->is_muted() ? first : nullptr;
+}
+
+bool ntreeShaderGBufferInputHasSource(const bNodeSocket &input)
+{
+  /* A pass-through group can lead back to its own instance after popping its context. */
+  if (input.owner_tree().has_available_link_cycle()) {
+    return false;
+  }
+  const bNodeSocket *socket = &input;
+  Vector<const bNode *> groups;
+  while (socket && socket->is_available()) {
+    const Span<const bNodeSocket *> origins = socket->logically_linked_sockets();
+    if (origins.is_empty()) {
+      /* A group default provides a value, unless its socket is optional. */
+      return socket != &input && !(socket->flag & SOCK_HIDE_VALUE);
+    }
+    const bNodeSocket &origin = *origins.first();
+    const bNode &node = origin.owner_node();
+    if (node.is_group()) {
+      const bNodeTree *group = reinterpret_cast<const bNodeTree *>(node.id);
+      if (!group || ID_MISSING(&group->id) || groups.contains(&node)) {
+        return false;
+      }
+      group->ensure_topology_cache();
+      const bNode *output = group->group_output_node();
+      if (!output || group->has_available_link_cycle()) {
+        return false;
+      }
+      groups.append(&node);
+      socket = output->input_by_identifier(UString(origin.identifier));
+    }
+    else if (node.is_group_input() && !groups.is_empty()) {
+      socket = groups.pop_last()->input_by_identifier(UString(origin.identifier));
+    }
+    else {
+      return !node.is_undefined();
+    }
+  }
+  return false;
+}
+
+bool ntreeShaderGBufferOutputHasInputs(const bNode &node)
+{
+  if (node.custom1 != SHD_GBUFFER_MATERIAL || node.custom2 != SHD_GBUFFER_EXTERNAL_DISABLED) {
+    return true;
+  }
+  node.owner_tree().ensure_topology_cache();
+  for (const bNodeSocket *socket : node.input_sockets()) {
+    if (!socket->is_available()) {
+      continue;
+    }
+    if (ntreeShaderGBufferInputHasSource(*socket) ||
+        (socket->identifier == "Coverage"_ustr &&
+         socket->default_value_typed<bNodeSocketValueFloat>()->value < 0.5f))
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 bNodeTree *npr_tree_get_from_mat(Material *material)
@@ -1337,9 +1417,9 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
 
   if (valid_tree) {
     ntree_shader_pruned_unused(localtree, output, !is_outline_shell);
-    if (!is_filter_material && output != nullptr) {
+    if (!is_filter_material && (output != nullptr || ntreeShaderGBufferOutputNode(localtree))) {
       ntree_shader_shader_to_rgba_branches(localtree);
-      if (!is_outline_shell) {
+      if (!is_outline_shell && output != nullptr) {
         ntree_shader_weight_tree_invert(localtree, output);
       }
       ntree_shader_setup_custom_lighting_zone(localtree);
@@ -1375,10 +1455,18 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat, const bool pr
   if (output != nullptr) {
     iter_shader_to_rgba_depth_count(localtree, output, max_depth);
   }
+  const bNode *gbuffer_output = !is_outline_shell ? ntreeShaderGBufferOutputNode(localtree) :
+                                                    nullptr;
+  if (gbuffer_output != nullptr) {
+    iter_shader_to_rgba_depth_count(localtree, const_cast<bNode *>(gbuffer_output), max_depth);
+  }
   ntree_shader_to_rgba_depth_count_of_type(localtree, SH_NODE_OUTPUT_AOV, max_depth);
   for (int depth = max_depth; depth >= 0; depth--) {
     ntreeExecGPUNodes(exec, mat, output, &depth);
     ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTPUT_AOV, &depth);
+    if (gbuffer_output != nullptr) {
+      ntreeExecGPUNodes(exec, mat, const_cast<bNode *>(gbuffer_output), &depth);
+    }
   }
   if (!is_outline_shell) {
     ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);

@@ -28,6 +28,7 @@
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "NOD_shader.h"
+#include "NOD_warning.hh"
 #include "eevee_instance.hh"
 #include "eevee_material.hh"
 
@@ -76,11 +77,12 @@ static bool material_has_depth_offset_output(const MaterialPass &pass)
   return (pass.gpumat != nullptr) && GPU_material_has_depth_offset_output(pass.gpumat);
 }
 
-static bool material_depth_offset_disables_shadow(const blender::Material &material,
-                                                  const MaterialPass &surface_pass)
+static bool material_uses_virtual_depth(const blender::Material &material,
+                                        const MaterialPass &surface_pass)
 {
-  return material_depth_offset_affects_lighting(material) &&
-         material_has_depth_offset_output(surface_pass);
+  return GPU_material_has_gbuffer_output(surface_pass.gpumat, GPU_GBUFFER_DEPTH) ||
+         (material_depth_offset_affects_lighting(material) &&
+          material_has_depth_offset_output(surface_pass));
 }
 
 static void material_surface_stencil_state_set(PassMain::Sub &pass,
@@ -373,6 +375,36 @@ void MaterialModule::begin_sync()
 void MaterialModule::end_sync()
 {
   queued_textures_count = inst_.manager->deferred_texture_count();
+  if (inst_.is_baking() || !DEG_is_active(inst_.depsgraph)) {
+    return;
+  }
+
+  /* Material settings and the hardware tracing route can change without a node tree update.
+   * Reconcile this warning once after all users of the material have chosen their pipelines. */
+  static const nodes::NodeWarning forward_warning{
+      nodes::NodeWarningType::Warning,
+      "G-buffer Output requires deferred shading. Set Render Method to Dithered, "
+      "enable Depth Write, and use the default Depth Test."};
+  for (const auto item : node_tree_info_.items()) {
+    bNodeTree *tree = item.key ? item.key->nodetree : nullptr;
+    const bNode *output = ntreeShaderGBufferOutputNode(tree);
+    if (!output) {
+      continue;
+    }
+    const bool warn = item.value.uses_forward_mesh_surface &&
+                      ntreeShaderGBufferOutputHasInputs(*output);
+    const bNodeTree *original = DEG_get_original(tree);
+    std::lock_guard lock(original->runtime->shader_node_errors_mutex);
+    auto &errors = original->runtime->shader_node_errors;
+    if (warn) {
+      errors.lookup_or_add_default(output->identifier).add(forward_warning);
+    }
+    else if (auto *warnings = errors.lookup_ptr(output->identifier)) {
+      if (warnings->remove(forward_warning) && warnings->is_empty()) {
+        errors.remove(output->identifier);
+      }
+    }
+  }
 }
 
 int MaterialModule::npr_material_count() const
@@ -509,7 +541,6 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
 
   inst_.render_textures.material_sync(matpass.gpumat, true, true);
   has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);
-
 
   const GPUMaterialStatus material_status = GPU_material_status(matpass.gpumat);
   expression_diagnostics_publish(matpass.gpumat);
@@ -941,6 +972,9 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
     }
     else {
       if (!hide_on_camera) {
+        if (use_forward_pipeline && color_write && geometry_type_is_mesh(geometry_type)) {
+          node_tree_info_.lookup(blender_mat).uses_forward_mesh_surface = true;
+        }
         mat.prepass = material_pass_get(ob, blender_mat, prepass_pipe, geometry_type);
       }
 
@@ -953,10 +987,12 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
       const bool has_deferred_npr_tree = !hide_on_camera && (surface_pipe == MAT_PIPE_DEFERRED) &&
                                          (node_tree_info.npr_tree != nullptr);
-      const bool has_surface_npr_tree = has_deferred_npr_tree && color_write;
-      mat.npr = has_surface_npr_tree ? material_pass_get(
-                                   ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
-                               MaterialPass();
+      const bool needs_npr_pass = !hide_on_camera && color_write && surface_pipe == MAT_PIPE_DEFERRED &&
+                                  ((node_tree_info.npr_tree && material_has_flag(mat.shading, GPU_MATFLAG_NPR)) ||
+                                   GPU_material_has_external_radiance(mat.shading.gpumat));
+      mat.npr = needs_npr_pass ? material_pass_get(
+                                     ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
+                                 MaterialPass();
       const bool is_default_surface = blender_mat == BKE_material_default_surface();
       const bool needs_raytrace_transmission_depth =
           (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0;
@@ -989,6 +1025,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       if (mat.prepass.sub_pass && !use_forward_pipeline && color_write && depth_write &&
           ob->type == OB_MESH && inst_.raytracing.use_hardware_shadows() &&
           !GPU_material_has_depth_offset_output(mat.shading.gpumat) &&
+          !GPU_material_has_gbuffer_output(mat.shading.gpumat, GPU_GBUFFER_DEPTH) &&
           !(blender_mat->blend_flag & MA_BL_SS_REFRACTION) &&
           (GPU_material_has_shader_info_cast_shadow(mat.shading.gpumat) ||
            GPU_material_has_shader_info_cast_shadow(mat.npr.gpumat)))
@@ -1090,7 +1127,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
 
     const MaterialPass surface_pass_for_depth_offset = mat.shading.gpumat != nullptr ? mat.shading :
                                                                                        mat.prepass;
-    const bool disable_depth_offset_shadow = material_depth_offset_disables_shadow(
+    const bool disable_depth_offset_shadow = material_uses_virtual_depth(
         *blender_mat, surface_pass_for_depth_offset);
     /* Shadow maps cannot represent this material mode consistently because lighting evaluates the
      * depth-offset position while the caster geometry remains at the original surface. */

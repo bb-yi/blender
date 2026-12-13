@@ -49,3 +49,9 @@ void node_output_material_depth_offset(float depth_offset, float &out_depth_offs
 {
   out_depth_offset = depth_offset;
 }
+
+[[node]]
+void node_output_gbuffer_color(float4 color, float strength, float factor, float4 &out_color)
+{
+  out_color = float4(color.rgb * max(strength, 0.0f), saturate(factor));
+}

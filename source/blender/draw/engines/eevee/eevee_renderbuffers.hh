@@ -42,6 +42,9 @@ class RenderBuffers {
   TextureFromPool object_id_tx;
   TextureFromPool hwrt_receiver_id_tx;
   TextureFromPool prepass_normal_tx;
+  /* Raycasts keep mesh normals and IDs across the World depth composition. */
+  gpu::Texture *raycast_normal_tx = nullptr;
+  gpu::Texture *raycast_object_id_tx = nullptr;
   TextureFromPool cryptomatte_tx;
   TextureFromPool outline_color_tx;
   TextureFromPool outline_info_tx;
@@ -51,6 +54,10 @@ class RenderBuffers {
 
  private:
   Instance &inst_;
+  TextureFromPool raycast_normal_snapshot_tx_{"Raycast.Normal"};
+  TextureFromPool raycast_object_id_snapshot_tx_{"Raycast.ObjectID"};
+  Framebuffer raycast_fb_{"Raycast.MeshPrepass"};
+  bool raycast_fb_configured_ = false;
 
   int2 extent_;
   int emission_pass_id_ = -1;
@@ -83,6 +90,10 @@ class RenderBuffers {
   /* Acquire render buffers and return the number of persistent textures recreated. */
   int acquire(int2 extent);
   void release();
+
+  void raycast_use_prepass();
+  void raycast_snapshot_prepass();
+  gpu::FrameBuffer *raycast_mesh_framebuffer();
 
   /* Return the size of the allocated render buffers. Undefined if called before `acquire()`. */
   int2 extent_get() const

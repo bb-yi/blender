@@ -8,6 +8,8 @@
 
 #define DNA_DEPRECATED_ALLOW
 
+#include <optional>
+
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
 #include "DNA_camera_types.h"
@@ -17,6 +19,7 @@
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_tree_interface_types.h"
+#include "DNA_node_types.h"
 #include "DNA_object_types.h"
 #include "DNA_pointcloud_types.h"
 #include "DNA_scene_types.h"
@@ -27,9 +30,11 @@
 
 #include "BLI_listbase_iterator.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_sys_types.hh"
 
+#include "BKE_animsys.hh"
 #include "BKE_attribute.h"
 #include "BKE_attribute.hh"
 #include "BKE_camera.h"
@@ -39,10 +44,12 @@
 #include "BKE_main.hh"
 #include "BKE_mesh_legacy_convert.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_screen.hh"
+#include "MEM_guardedalloc.h"
 
 #include "NOD_geometry_nodes_srna.hh"
 
@@ -723,6 +730,24 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
         }
       }
     }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 34)) {
+    FOREACH_NODETREE_BEGIN (bmain, tree, id) {
+      if (tree->type != NTREE_SHADER) {
+        continue;
+      }
+      for (bNodeLink &link : tree->links) {
+        /* The old toggle hid these sockets. Keep their saved links dormant as the sockets
+         * become available, so opening the file preserves its displayed surface. */
+        if (link.tonode && link.tonode->type_legacy == SH_NODE_OUTPUT_GBUFFER && link.tosock &&
+            (link.tosock->flag & SOCK_UNAVAIL))
+        {
+          link.flag |= NODE_LINK_MUTED;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   /**

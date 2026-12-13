@@ -78,9 +78,24 @@ enum GPUNodeTag {
   GPU_NODE_TAG_OUTLINE = (1 << 10),
   GPU_NODE_TAG_LIGHT_SHADER = (1 << 11),
   GPU_NODE_TAG_TESSELLATION = (1 << 12),
+  GPU_NODE_TAG_GBUFFER_COLOR = (1 << 13),
+  GPU_NODE_TAG_GBUFFER_DEPTH = (1 << 14),
+  GPU_NODE_TAG_GBUFFER_NORMAL = (1 << 15),
+  GPU_NODE_TAG_GBUFFER_COVERAGE = (1 << 16),
+  GPU_NODE_TAG_GBUFFER_EXTERNAL_ADD = (1 << 17),
+  GPU_NODE_TAG_GBUFFER_EXTERNAL_MIX = (1 << 18),
 };
 
 ENUM_OPERATORS(GPUNodeTag)
+
+inline constexpr GPUNodeTag gbuffer_output_tags[GPU_GBUFFER_OUTPUT_COUNT] = {
+    GPU_NODE_TAG_GBUFFER_COLOR,
+    GPU_NODE_TAG_GBUFFER_DEPTH,
+    GPU_NODE_TAG_GBUFFER_NORMAL,
+    GPU_NODE_TAG_GBUFFER_COVERAGE,
+    GPU_NODE_TAG_GBUFFER_EXTERNAL_ADD,
+    GPU_NODE_TAG_GBUFFER_EXTERNAL_MIX,
+};
 
 struct GPUNode {
   GPUNode *next, *prev;
@@ -235,6 +250,7 @@ struct GPUNodeGraph {
   GPUNodeLink *outlink_displacement;
   GPUNodeLink *outlink_thickness;
   GPUNodeLink *outlink_depth_offset;
+  std::array<GPUNodeLink *, GPU_GBUFFER_OUTPUT_COUNT> outlink_gbuffer = {};
   GPUNodeLink *outlink_tessellation;
   GPUNodeLink *outlink_npr;
   GPUNodeLink *outlink_filter;

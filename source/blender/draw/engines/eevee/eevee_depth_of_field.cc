@@ -122,9 +122,13 @@ void DepthOfField::sync()
 
   float jitter_radius, fx_radius;
 
+  /* Lens jitter moves the camera origin. A World surface is tied to the camera projection
+   * of its images, so handle its depth of field in the post effect. */
+  const bool has_world_gbuffer = inst_.pipelines.deferred.has_world_surface() ||
+                                 inst_.pipelines.background.has_surface_sky();
   /* Balance blur radius between fx dof and jitter dof. */
   if (do_jitter_ && (inst_.sampling.dof_ring_count_get() > 0) && !camera.is_panoramic() &&
-      !inst_.is_viewport())
+      !inst_.is_viewport() && !has_world_gbuffer)
   {
     /* Compute a minimal overblur radius to fill the gaps between the samples.
      * This is just the simplified form of dividing the area of the bokeh by

@@ -563,8 +563,10 @@ void Instance::begin_sync()
 
   {
     ScopedTelemetrySample phase(telemetry, TelemetryStageId::SyncBeginViewEffects);
-    depth_of_field.sync();
     raytracing.sync();
+    /* Register World material draws after ray tracing clears its per-frame pass list. */
+    world.sync_surface();
+    depth_of_field.sync();
     motion_blur.sync();
     hiz_buffer.sync();
     main_view.sync();

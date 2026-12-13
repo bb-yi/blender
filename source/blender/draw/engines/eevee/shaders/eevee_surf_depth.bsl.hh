@@ -127,6 +127,15 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
       init_globals_pointcloud(ptcloud_interp, sd);
     }
 
+  bool covered = true;
+#ifdef MAT_GBUFFER_OUTPUT
+  covered = material_gbuffer_prepare(kg, sd, out_depth);
+#endif
+  if (!covered) {
+    gpu_discard_fragment();
+    return;
+  }
+
   if (pipe.use_transparency) [[static_branch]] {
     nodetree_surface(kg, sd, 0.0f);
 
@@ -197,7 +206,11 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
 #endif
 
   /* Always written, but may be optimized out by frame-buffer/subpass setup. */
+#ifdef MAT_GBUFFER_NORMAL
+  frag_out.normal = float4(sd.N * 0.5f + 0.5f, 0.0f);
+#else
   frag_out.normal = float4(normalize(interp.N) * 0.5f + 0.5f, 0.0f);
+#endif
 #ifdef MAT_NODE_SHADOW_CACHE_RECEIVER
   frag_out.normal.a = 1.0f;
 #endif
@@ -257,7 +270,16 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
       init_globals_pointcloud(ptcloud_interp, sd);
     }
 
-#if defined(MAT_DEPTH_OFFSET) && defined(MAT_MATERIAL_HW_SHADOW) && !defined(MAT_HWRT_RECEIVER_SURFACE_DEPTH)
+  bool covered = true;
+#ifdef MAT_GBUFFER_OUTPUT
+  covered = material_gbuffer_prepare(kg, sd, out_depth);
+#endif
+  if (!covered) {
+    gpu_discard_fragment();
+    return;
+  }
+
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH) && defined(MAT_MATERIAL_HW_SHADOW) && !defined(MAT_HWRT_RECEIVER_SURFACE_DEPTH)
   if (kg.pipe.use_material_shadow_query) [[static_branch]] {
     if (kg.material_shadow.is_enabled()) {
       ShadingData geometry = sd;
@@ -308,11 +330,15 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
   }
 
   float depth_offset = 0.0f;
-#ifdef MAT_DEPTH_OFFSET
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   depth_offset = nodetree_depth_offset(kg, sd);
 #endif
 
   if constexpr (with_velocity) {
+#ifdef MAT_GBUFFER_DEPTH
+    /* Screen-space source data provides no local object motion. */
+    frag_out.velocity = float4(VELOCITY_INVALID);
+#else
     if (pipe.use_velocity) [[static_branch]] {
       const ViewMatrices view = views.get(0);
       float3 P_prv = interp.P + motion.prev;
@@ -331,14 +357,24 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
 #  endif
       frag_out.velocity = velocity::pack(geo_vel.camera.surface_velocity_local(view, P_prv, P, P_nxt));
     }
+#endif
   }
 
-#ifdef MAT_DEPTH_OFFSET
+#if defined(MAT_DEPTH_OFFSET) && !defined(MAT_GBUFFER_DEPTH)
   material_depth_offset_write(kg, sd, depth_offset, out_depth);
 #endif
 
   /* Always written, but may be optimized out by frame-buffer/subpass setup. */
+#if defined(MAT_GBUFFER_WORLD_SURFACE)
+  frag_out.normal = float4(sd.N * 0.5f + 0.5f, 1.0f / 3.0f);
+  frag_out.hwrt_receiver_id = uint2(0xFFFFFFFFu, 0u);
+  frag_out.object_id = 0u;
+#else
+#  ifdef MAT_GBUFFER_NORMAL
+  frag_out.normal = float4(sd.N * 0.5f + 0.5f, 0.0f);
+#  else
   frag_out.normal = float4(normalize(interp.N) * 0.5f + 0.5f, 0.0f);
+#  endif
   frag_out.hwrt_receiver_id = uint2(interp.resource_id_raw & 0x7FFFFFFFu, 0u);
 #ifdef MAT_HWRT_RECEIVER_SURFACE_DEPTH
   frag_out.hwrt_receiver_id.y = floatBitsToUint(frag_co.z);
@@ -347,6 +383,7 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
   if (pipe.is_stencil_writer_surface) [[static_branch]] {
     frag_out.object_id = uint(stencil_writer.stencil_writer_reference) & 15u;
   }
+#endif
 }
 
 

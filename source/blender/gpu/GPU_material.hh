@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -62,6 +63,17 @@ enum eGPUMaterialEngine {
   GPU_MAT_EEVEE,
   GPU_MAT_COMPOSITOR,
   GPU_MAT_ENGINE_MAX,
+};
+
+/** The independent inputs of an enabled G-buffer output. */
+enum eGPUMaterialGBufferOutput : uint8_t {
+  GPU_GBUFFER_COLOR = 0,
+  GPU_GBUFFER_DEPTH,
+  GPU_GBUFFER_NORMAL,
+  GPU_GBUFFER_COVERAGE,
+  GPU_GBUFFER_EXTERNAL_ADD,
+  GPU_GBUFFER_EXTERNAL_MIX,
+  GPU_GBUFFER_OUTPUT_COUNT,
 };
 
 enum GPUMaterialStatus {
@@ -257,7 +269,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUCodegenCallbackFn callback,
     void *thunk,
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb = nullptr,
-    bool outline_shell_root = false);
+    bool outline_shell_root = false,
+    bool enable_gbuffer_output = false,
+    bNodeTree *world_gbuffer_tree = nullptr);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -345,6 +359,12 @@ StringRef GPU_material_stencil_marker_error(const GPUMaterial *mat);
 bool GPU_material_has_volume_output(GPUMaterial *mat);
 bool GPU_material_has_displacement_output(GPUMaterial *mat);
 bool GPU_material_has_depth_offset_output(GPUMaterial *mat);
+bool GPU_material_has_gbuffer_output(const GPUMaterial *mat, eGPUMaterialGBufferOutput channel);
+inline bool GPU_material_has_external_radiance(const GPUMaterial *mat)
+{
+  return GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_EXTERNAL_ADD) ||
+         GPU_material_has_gbuffer_output(mat, GPU_GBUFFER_EXTERNAL_MIX);
+}
 bool GPU_material_has_tessellation_output(GPUMaterial *mat);
 bool GPU_material_has_filter_output(GPUMaterial *mat);
 bool GPU_material_has_light_shader_output(GPUMaterial *mat);
@@ -825,6 +845,8 @@ struct GPUCodegenOutput {
   GPUGraphOutput volume;
   GPUGraphOutput thickness;
   std::optional<GPUGraphOutput> depth_offset;
+  std::array<GPUGraphOutput, GPU_GBUFFER_OUTPUT_COUNT> gbuffer;
+  std::optional<GPUGraphOutput> gbuffer_auxiliary;
   std::optional<GPUGraphOutput> tessellation;
   GPUGraphOutput npr;
   GPUGraphOutput filter;
@@ -974,6 +996,9 @@ void GPU_material_output_volume(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_displacement(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_thickness(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_depth_offset(GPUMaterial *material, GPUNodeLink *link);
+void GPU_material_output_gbuffer(GPUMaterial *material,
+                                 eGPUMaterialGBufferOutput channel,
+                                 GPUNodeLink *link);
 /** \param link: Packed tessellation parameters (see `node_shader_tessellation_control.cc`). */
 void GPU_material_output_tessellation(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_npr(GPUMaterial *material, GPUNodeLink *link);

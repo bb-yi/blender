@@ -60,6 +60,8 @@ enum eMaterialPipeline {
   MAT_PIPE_HIT_EVAL,
   MAT_PIPE_SHADOW_TINT,
   MAT_PIPE_HARDWARE_SHELL_GEOMETRY,
+  /* The zero-depth portion of a World G-buffer output. */
+  MAT_PIPE_WORLD_SURFACE_SKY,
 };
 
 /**
@@ -83,6 +85,8 @@ enum eMaterialGeometry {
 
   /* Special case: The world background / HDRI environment shader. */
   MAT_GEOM_WORLD,
+  /* A finite main-camera surface supplied by the World G-buffer output. */
+  MAT_GEOM_WORLD_SURFACE,
 };
 
 #ifndef GPU_SHADER

@@ -78,11 +78,17 @@ class BackgroundPipeline {
 
   PassSimple clear_ps_ = {"World.Background.Clear"};
   PassSimple world_ps_ = {"World.Background"};
+  PassSimple surface_sky_ps_ = {"World.Surface.Sky"};
 
  public:
   BackgroundPipeline(Instance &inst) : inst_(inst) {};
 
   void sync(GPUMaterial *gpumat, float background_opacity, float background_blur);
+  void surface_sky_sync(GPUMaterial *gpumat);
+  bool has_surface_sky() const
+  {
+    return !surface_sky_ps_.is_empty();
+  }
   void clear(View &view);
   void render(View &view, Framebuffer &combined_fb);
 };
@@ -260,7 +266,8 @@ class Prepass {
   void init(DRWState extra_state = DRW_STATE_NO_DRAW,
             bool supports_motion_vectors = true,
             bool supports_raycast_visibility = true,
-            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {});
+            FunctionRef<void(PassMain &pass, bool first)> pass_setup_cb = {},
+            bool separate_raycast_pass = false);
 
   PassMain::Sub *add(const SurfaceDrawState &state,
                      GPUMaterial *gpumat,
@@ -270,7 +277,10 @@ class Prepass {
 
   void end_sync(bool needs_receiver_normals = false, bool write_hwrt_receiver_id = false);
 
-  void render(View &view, gpu::Texture *fb_depth_tx, bool can_raycast);
+  void render(View &view,
+              gpu::Texture *fb_depth_tx,
+              bool can_raycast,
+              gpu::FrameBuffer *raycast_mesh_fb = nullptr);
 };
 
 /** \} */
@@ -670,6 +680,7 @@ class DeferredLayer : DeferredLayerBase {
 
   /* Evaluate all light objects contribution. */
   PassSimple eval_light_ps_ = {"EvalLights"};
+  PassMain world_surface_prepass_ps_ = {"World.Surface.Depth"};
   /* Combine direct and indirect light contributions and apply BSDF color. */
   PassSimple combine_ps_ = {"Combine"};
   /* Clear render-pass outputs for pixels touched by secondary deferred layers. */
@@ -727,8 +738,12 @@ class DeferredLayer : DeferredLayerBase {
                           data);
   }
 
-  void begin_sync();
+  void begin_sync(bool refraction_layer = false);
   void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
+  void world_surface_sync(blender::Material *material,
+                          GPUMaterial *prepass,
+                          GPUMaterial *surface,
+                          GPUMaterial *npr);
 
   PassMain::Sub *prepass_add(const SurfaceDrawState &state,
                              GPUMaterial *gpumat,
@@ -816,6 +831,17 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
+  bool has_world_surface() const
+  {
+    return !opaque_layer_.world_surface_prepass_ps_.is_empty();
+  }
+  void world_surface_sync(blender::Material *material,
+                          GPUMaterial *prepass,
+                          GPUMaterial *surface,
+                          GPUMaterial *npr)
+  {
+    opaque_layer_.world_surface_sync(material, prepass, surface, npr);
+  }
 
   PassMain::Sub *early_stencil_add(blender::Material *material, GPUMaterial *gpumat);
   PassMain::Sub *stencil_surface_add(blender::Material *material, GPUMaterial *gpumat);

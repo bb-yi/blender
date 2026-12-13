@@ -1323,6 +1323,18 @@ enum NodeShaderOutputTarget {
   SHD_OUTPUT_CYCLES = 2,
 };
 
+enum NodeGBufferSurface {
+  SHD_GBUFFER_UNLIT = 0,
+  SHD_GBUFFER_PBR = 1,
+  SHD_GBUFFER_MATERIAL = 2,
+};
+
+enum NodeGBufferExternalMode {
+  SHD_GBUFFER_EXTERNAL_DISABLED = 0,
+  SHD_GBUFFER_EXTERNAL_ADD = 1,
+  SHD_GBUFFER_EXTERNAL_MIX = 2,
+};
+
 /* Water ripples node mode. */
 enum {
   NODE_WATER_RIPPLES_DROPS = 0,

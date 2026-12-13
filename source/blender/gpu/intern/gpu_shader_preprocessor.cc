@@ -983,6 +983,10 @@ struct Preprocessor {
     entry_points.append(lex_.hash("nodetree_displacement"));
     entry_points.append(lex_.hash("nodetree_thickness"));
     entry_points.append(lex_.hash("nodetree_depth_offset"));
+    entry_points.append(lex_.hash("nodetree_gbuffer_color"));
+    entry_points.append(lex_.hash("nodetree_gbuffer_depth"));
+    entry_points.append(lex_.hash("nodetree_gbuffer_normal"));
+    entry_points.append(lex_.hash("nodetree_gbuffer_coverage"));
     entry_points.append(lex_.hash("nodetree_npr"));
     entry_points.append(lex_.hash("nodetree_filter"));
     entry_points.append(lex_.hash("nodetree_light_shader"));

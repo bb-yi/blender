@@ -44,7 +44,7 @@ class Instance;
 
 static inline bool geometry_type_has_surface(eMaterialGeometry geometry_type)
 {
-  return geometry_type < MAT_GEOM_VOLUME;
+  return geometry_type < MAT_GEOM_VOLUME || geometry_type == MAT_GEOM_WORLD_SURFACE;
 }
 
 static inline bool geometry_type_is_mesh(eMaterialGeometry geometry_type)
@@ -69,6 +69,7 @@ struct MaterialNodeTreeInfo {
   bool uses_outline_control = false;
   bool has_depth_offset = false;
   bool has_outline_shell = false;
+  bool uses_forward_mesh_surface = false;
   float outline_shell_bounds_inflation = 0.0f;
 };
 

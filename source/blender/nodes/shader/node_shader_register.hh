@@ -112,6 +112,7 @@ void register_node_type_sh_scene_color();
 void register_node_type_sh_object_info();
 void register_node_type_sh_output_outline_shell();
 void register_node_type_sh_output_aov();
+void register_node_type_sh_output_gbuffer();
 void register_node_type_sh_output_eevee_material();
 void register_node_type_sh_output_light();
 void register_node_type_sh_output_linestyle();
