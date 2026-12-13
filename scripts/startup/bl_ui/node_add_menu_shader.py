@@ -209,10 +209,14 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "ShaderNodeAmbientOcclusion", poll=object_material_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeAttribute")
         self.node_operator(layout, "ShaderNodeBevel", poll=object_material_shader_nodes_poll(context))
-        self.node_operator_with_outputs(
-            context, layout, "ShaderNodeCameraData",
-            ["View Vector", "View Z Depth", "View Distance"],
-        )
+        camera_outputs = ["View Vector", "View Z Depth", "View Distance"]
+        if eevee_shader_nodes_poll(context):
+            camera_outputs.extend([
+                "View Direction", "Screen UV", "Camera Position", "Is Orthographic",
+                "Camera Matrix", "Projection Matrix", "View Projection",
+                "Inverse Camera Matrix", "Inverse Projection Matrix", "Inverse View Projection",
+            ])
+        self.node_operator_with_outputs(context, layout, "ShaderNodeCameraData", camera_outputs)
         self.node_operator(layout, "ShaderNodeVertexColor", poll=object_material_shader_nodes_poll(context))
         self.node_operator_with_outputs(
             context, layout, "ShaderNodeHairInfo",
@@ -266,7 +270,12 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             ["Location", "Color", "Alpha", "Object Index", "Material Index", "Random"],
             poll=object_shader_nodes_poll(context)
         )
-        self.node_operator(layout, "ShaderNodeObjectTransform", poll=object_eevee_shader_nodes_poll(context))
+        self.node_operator_with_outputs(
+            context, layout, "ShaderNodeObjectTransform",
+            ["Location", "Rotation", "Scale", "Object to World", "World to Object",
+             "Model View", "Model View Projection"],
+            poll=object_eevee_shader_nodes_poll(context),
+        )
         if eevee_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeDrawInfo")
             self.node_operator(

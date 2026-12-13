@@ -19,7 +19,8 @@ assert node.object is None
 assert [(output.name, output.bl_idname) for output in node.outputs] == [
     ('Location', 'NodeSocketVector'), ('Rotation', 'NodeSocketRotation'),
     ('Scale', 'NodeSocketVector'), ('Object to World', 'NodeSocketMatrix'),
-    ('World to Object', 'NodeSocketMatrix')]
+    ('World to Object', 'NodeSocketMatrix'), ('Model View', 'NodeSocketMatrix'),
+    ('Model View Projection', 'NodeSocketMatrix')]
 point = tree.nodes.new('FunctionNodeTransformPoint')
 probe = Vector((.125, .25, .375))
 point.inputs['Vector'].default_value = probe

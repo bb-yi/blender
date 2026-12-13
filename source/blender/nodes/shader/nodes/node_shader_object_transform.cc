@@ -20,6 +20,10 @@ static void node_declare(NodeDeclarationBuilder &builder)
       .description("Transform from local to world space, including shear");
   builder.add_output<decl::Matrix>("World to Object"_ustr)
       .description("Transform from world to local space");
+  builder.add_output<decl::Matrix>("Model View"_ustr)
+      .description("Transform from local to camera space (View × Model)");
+  builder.add_output<decl::Matrix>("Model View Projection"_ustr)
+      .description("Transform from local to homogeneous clip space (Projection × View × Model)");
 }
 
 static void node_layout(ui::Layout &layout, bContext *, PointerRNA *ptr)
@@ -54,6 +58,20 @@ static int node_gpu(
     return false;
   }
 
+  auto &model_view = GPU_node_get_output(*node, out, "Model View");
+  auto &model_view_projection = GPU_node_get_output(*node, out, "Model View Projection");
+  if (model_view.hasoutput || model_view_projection.hasoutput) {
+    if (!GPU_link(mat,
+                  "node_model_view_matrices",
+                  forward.link,
+                  GPU_kernel_globals(),
+                  GPU_shading_data(),
+                  &model_view.link,
+                  &model_view_projection.link))
+    {
+      return false;
+    }
+  }
   if (out[0].hasoutput || out[1].hasoutput || out[2].hasoutput) {
     return GPU_link(mat,
                     "node_object_transform_components",
@@ -76,6 +94,7 @@ void register_node_type_sh_object_transform()
   ntype.ui_description =
       "Read the world transform of a selected object or, when empty, the shaded instance";
   ntype.nclass = NODE_CLASS_INPUT;
+  ntype.default_width = bke::NodeWidth::_200;
   ntype.declare = file_ns::node_declare;
   ntype.draw_buttons = file_ns::node_layout;
   ntype.add_ui_poll = object_eevee_shader_nodes_poll;
