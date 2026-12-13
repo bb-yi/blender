@@ -80,6 +80,7 @@ bool npr_shader_nodes_poll(const bContext *C);
 bool filter_or_npr_eevee_shader_nodes_poll(const bContext *C);
 void draw_aov_name_search(ui::Layout &layout, bContext *C, PointerRNA *ptr);
 void node_shader_declare_hybrid_volume_inputs(nodes::NodeDeclarationBuilder &builder);
+void node_shader_tag_volume_phase(GPUMaterial *mat, const bNode &node, GPUNodeStack *inputs);
 
 /* ********* exec data struct, remains internal *********** */
 

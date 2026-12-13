@@ -1779,7 +1779,7 @@ void LightModule::eval_uniform_light_shaders(View &view)
   GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
 }
 
-void LightModule::eval_volume_light_shaders(View &view)
+void LightModule::eval_volume_light_shaders(View &view, const int3 extent)
 {
   if (volume_light_shader_materials_.is_empty() || !volume_light_shader_valid_) {
     return;
@@ -1798,19 +1798,23 @@ void LightModule::eval_volume_light_shaders(View &view)
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     pass.bind_ssbo(LIGHT_BUF_SLOT, &volume_light_shader_light_buf_);
     pass.bind_image("out_light_shader_img", &volume_light_shader_tx_);
-    pass.dispatch(math::divide_ceil(volume_batch_size_, int3(VOLUME_GROUP_SIZE)));
+    pass.dispatch(math::divide_ceil(extent, int3(VOLUME_GROUP_SIZE)));
     inst_.manager->submit(pass, view);
   }
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
 }
 
-void LightModule::submit_volume_scatter(View &view, PassSimple &scatter_pass, const int3 grid_size)
+void LightModule::submit_volume_scatter(View &view,
+                                        PassSimple &scatter_pass,
+                                        const int3 grid_size,
+                                        const int start)
 {
   for (int depth = 0; depth < grid_size.z; depth += volume_batch_size_.z) {
     for (int row = 0; row < grid_size.y; row += volume_batch_size_.y) {
       for (int column = 0; column < grid_size.x; column += volume_batch_size_.x) {
-        volume_batch_offset_ = int3(column, row, depth);
-        eval_volume_light_shaders(view);
+        volume_batch_offset_ = int3(column, row, start + depth);
+        const int3 remaining = grid_size - int3(column, row, depth);
+        eval_volume_light_shaders(view, math::min(volume_batch_size_, remaining));
         inst_.manager->submit(scatter_pass, view);
       }
     }

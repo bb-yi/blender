@@ -151,6 +151,7 @@ enum eGPUMaterialFlag : uint64_t {
   GPU_MATFLAG_RAW_SHADOW_MAP = (1ull << 41),
   /** This Forward variant can render all its outputs without receiving direct-light shadows. */
   GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT = (1ull << 42),
+  GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT = (1ull << 43),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),

@@ -133,10 +133,14 @@ static int node_shader_gpu_volume_coefficients(GPUMaterial *mat,
                                                GPUNodeStack *out)
 {
   if (in[SOCK_SCATTER_COEFFICIENTS_ID].socket_not_black()) {
+    if (in[SOCK_SCATTER_ANISOTROPY_ID].link || GPU_material_flag_get(mat, GPU_MATFLAG_VOLUME_SCATTER))
+    {
+      GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT);
+    }
     GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_SCATTER | GPU_MATFLAG_VOLUME_ABSORPTION);
   }
   if (in[SOCK_ABSORPTION_COEFFICIENTS_ID].socket_not_black()) {
-    GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_ABSORPTION);
+    GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_ABSORPTION | GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT);
   }
   return GPU_stack_link(
       mat, node, "node_volume_coefficients", in, out, GPU_kernel_globals(), GPU_shading_data());

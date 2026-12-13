@@ -337,7 +337,9 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
   float3 extinction = imageLoadFast(volume.in_extinction_img, froxel).rgb;
   float3 scattering = imageLoadFast(volume.in_scattering_img, froxel).rgb;
 
-  if (is_zero(extinction) || is_zero(scattering)) {
+  bool refine = imageSize(volume.in_phase_weight_img).z > 2 * uni.uniform_buf.volumes.lighting_size.z;
+  if ((is_zero(extinction) || is_zero(scattering)) &&
+      !(refine && volume_in_detail_bounds(uni, froxel.xy))) {
     return;
   }
 
@@ -349,17 +351,19 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
   float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, jitter)) /
                float3(uni.uniform_buf.volumes.lighting_size);
   float3 ss_P = volume_resolve_to_screen(uni, view, uvw);
+  if (any(greaterThanEqual(ss_P.xy, float2(1.0f)))) {
+    return;
+  }
   float3 vP = view.point_screen_to_view(float3(ss_P.xy, ss_P.z));
   float3 P = view.point_view_to_world(vP);
 
-  float depth = texelFetch(hiz.hiz_tx, froxel.xy, uni.uniform_buf.volumes.tile_size_lod).r;
+  float2 pixel = ss_P.xy * uni.uniform_buf.volumes.main_view_extent;
+  int bias = uni.uniform_buf.volumes.tile_size_lod;
+  int2 hiz_texel = min(int2(pixel) >> bias, textureSize(hiz.hiz_tx, bias) - 1);
+  float depth = texelFetch(hiz.hiz_tx, hiz_texel, bias).r;
   if (depth < ss_P.z) {
     return;
   }
-
-  float2 pixel = uvw.xy * uni.uniform_buf.volumes.main_view_extent;
-
-  int bias = uni.uniform_buf.volumes.tile_size_lod;
 
   TagPixelCtx ctx = {
       .P = P,

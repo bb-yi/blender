@@ -64,6 +64,8 @@ class VolumeModule {
   bool use_reprojection_;
   bool use_lights_;
   bool use_detail_ = false;
+  bool has_sequence_ = false;
+  int detail_slab_depth_ = 0;
   std::optional<Bounds<float2>> detail_bounds_;
   int3 detail_size_ = int3(0);
   int4 detail_tiles_ = int4(0);
@@ -92,6 +94,11 @@ class VolumeModule {
   Texture detail_occupancy_tx_ = {"detail_occupancy_tx"};
   Texture detail_depth_tx_ = {"detail_depth_tx"};
   Framebuffer detail_fb_ = {"detail_fb"};
+  Texture detail_scattering_tx_ = {"detail_scattering_tx"};
+  Texture detail_extinction_tx_ = {"detail_extinction_tx"};
+  Texture detail_emission_tx_ = {"detail_emission_tx"};
+  Texture detail_phase_tx_ = {"detail_phase_tx"};
+  Texture detail_phase_weight_tx_ = {"detail_phase_weight_tx"};
 
   /* Material Parameters */
   Texture prop_scattering_tx_;
@@ -102,6 +109,7 @@ class VolumeModule {
 
   /* Light Scattering. */
   PassSimple scatter_ps_ = {"Volumes.Scatter"};
+  PassSimple detail_scatter_ps_ = {"Volumes.RefinePhase"};
   SwapChain<Texture, 2> scatter_tx_;
   SwapChain<Texture, 2> extinction_tx_;
 
@@ -197,7 +205,12 @@ class VolumeModule {
     }
   }
 
-  void object_sync(const ObjectHandle &ob_handle, int grid_extent = 0);
+  bool uses_scene_time() const
+  {
+    return data_.use_hybrid && has_sequence_;
+  }
+
+  void object_sync(const ObjectHandle &ob_handle, int grid_extent = 0, bool is_sequence = false);
 
   void end_sync();
 
@@ -237,6 +250,7 @@ class VolumeModule {
     gpu::Texture *direct_tx_ = nullptr;
     gpu::Texture *indirect_tx_ = nullptr;
     gpu::Texture *light_weight_tx_ = nullptr;
+    gpu::Texture *multiple_tx_ = nullptr;
 
     template<typename PassType> void bind_lighting(PassType &pass)
     {
@@ -246,6 +260,7 @@ class VolumeModule {
       pass.bind_texture(VOLUME_SCATTERING_TEX_SLOT, &direct_tx_, sampler);
       pass.bind_texture(VOLUME_TRANSMITTANCE_TEX_SLOT, &indirect_tx_, sampler);
       pass.bind_texture(VOLUME_LIGHT_WEIGHT_TEX_SLOT, &light_weight_tx_, sampler);
+      pass.bind_texture(VOLUME_MULTIPLE_TEX_SLOT, &multiple_tx_, sampler);
     }
 
     template<typename PassType> void bind_resources(PassType &pass)

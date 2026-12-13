@@ -139,11 +139,17 @@ class WorldVolumePipeline {
  private:
   Instance &inst_;
   bool is_valid_;
+  bool needs_refinement_ = false;
 
   PassSimple world_ps_ = {"World.Volume"};
 
  public:
   WorldVolumePipeline(Instance &inst) : inst_(inst) {};
+
+  bool needs_medium_refinement() const
+  {
+    return is_valid_ && needs_refinement_;
+  }
 
   void sync(GPUMaterial *gpumat);
   void render(View &view);
@@ -961,6 +967,7 @@ class VolumeLayer {
   bool is_empty = true;
   bool finalized = false;
   bool has_scatter = false;
+  bool needs_refinement = false;
   bool has_absorption = false;
 
  private:
@@ -1018,6 +1025,20 @@ class VolumePipeline {
   VolumeLayer *register_and_get_layer(const VolumeObjectBounds &object_bounds);
 
   std::optional<Bounds<float>> object_integration_range() const;
+
+  bool needs_medium_refinement(bool has_scatter, bool has_extinction) const
+  {
+    for (const auto &layer : layers_) {
+      if (layer->needs_refinement || (layer->has_scatter && has_extinction) ||
+          (layer->has_absorption && has_scatter))
+      {
+        return true;
+      }
+      has_scatter |= layer->has_scatter;
+      has_extinction |= layer->has_absorption || layer->has_scatter;
+    }
+    return false;
+  }
 
   bool has_scatter() const
   {

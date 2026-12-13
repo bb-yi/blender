@@ -108,6 +108,7 @@ static int node_shader_gpu_volume_scatter(GPUMaterial *mat,
   if (in[SOCK_DENSITY_ID].socket_not_zero() && in[SOCK_COLOR_ID].socket_not_black()) {
     /* Consider there is absorption phenomenon when there is scattering since
      * `extinction = scattering + absorption`. */
+    node_shader_tag_volume_phase(mat, *node, in);
     GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_SCATTER | GPU_MATFLAG_VOLUME_ABSORPTION);
   }
   return GPU_stack_link(

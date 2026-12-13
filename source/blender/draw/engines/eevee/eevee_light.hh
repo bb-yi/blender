@@ -287,7 +287,7 @@ class LightModule {
                                Texture &normal_tx);
   void eval_uniform_light_shaders(View &view);
   int3 sync_volume_light_shaders(const int3 grid_size);
-  void submit_volume_scatter(View &view, PassSimple &scatter_pass, const int3 grid_size);
+  void submit_volume_scatter(View &view, PassSimple &scatter_pass, int3 grid_size, int start = 0);
   void eval_surfel_light_shaders(View &view,
                                  draw::StorageArrayBuffer<Surfel, 64> &surfels_buf,
                                  draw::StorageBuffer<CaptureInfoData> &capture_info_buf,
@@ -427,7 +427,7 @@ class LightModule {
   void light_shader_pass_sync(const int2 extent);
   void front_light_shader_pass_sync(const int2 extent);
   void uniform_light_shader_pass_sync();
-  void eval_volume_light_shaders(View &view);
+  void eval_volume_light_shaders(View &view, int3 extent);
   void surfel_light_shader_pass_sync(uint surfel_len);
   void shape_display_pass_sync();
   void debug_pass_sync();

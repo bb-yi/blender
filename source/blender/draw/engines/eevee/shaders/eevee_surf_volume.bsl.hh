@@ -38,6 +38,7 @@ struct SurfVolume {
   [[sampler(VOLUME_SCATTERING_TEX_SLOT)]] sampler3D detail_direct_tx;
   [[sampler(VOLUME_TRANSMITTANCE_TEX_SLOT)]] sampler3D detail_indirect_tx;
   [[sampler(VOLUME_LIGHT_WEIGHT_TEX_SLOT)]] sampler3D detail_weight_tx;
+  [[sampler(VOLUME_MULTIPLE_TEX_SLOT)]] sampler3D detail_multiple_tx;
 
   [[image(VOLUME_OCCUPANCY_SLOT, read, UINT_32)]] uimage3DAtomic occupancy_img;
 
@@ -54,15 +55,18 @@ struct SurfVolume {
     float3 extinction = prop.scattering + prop.absorption;
     float3 source = prop.emission;
     if (reduce_max(prop.scattering) > 0.0f) {
-      float3 uvw = (float3(froxel) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size;
-      float light_step = 1.0f / float(uni.uniform_buf.volumes.lighting_size.z);
-      uvw.z += 0.5f * light_step - jitter * uni.uniform_buf.volumes.inv_tex_size.z;
-      float mask_depth = 0.5f * min(uvw.z, 1.0f - 0.5f * light_step);
-      float valid = textureLod(detail_weight_tx, float3(uvw.xy, mask_depth), 0.0f).r;
+      float3 uvw = volume_lighting_coord(uni, froxel, jitter);
+      float valid = textureLod(detail_weight_tx, volume_lighting_slice(uvw, 0.0f, 2.0f), 0.0f).r;
+      float3 direct = textureLod(detail_direct_tx, uvw, 0.0f).rgb;
+      float strength = prop.phase_moments.w * safe_rcp(average(prop.scattering));
+      if (strength > 0.0f && uni.uniform_buf.volumes.multiple_scattering > 0.0f) {
+        float3 extra = textureLod(detail_multiple_tx, volume_lighting_slice(uvw, 1.0f, 2.0f), 0.0f).rgb;
+        direct += extra * volume_multiple_factor(uni, strength, prop.scattering, extinction);
+      }
       source = volume_source(uni,
                              prop.scattering * safe_rcp(valid),
                              prop.emission,
-                             textureLod(detail_direct_tx, uvw, 0.0f).rgb,
+                             direct,
                              textureLod(detail_indirect_tx, uvw, 0.0f).rgb);
     }
     if (!is_world) [[static_branch]] {
@@ -76,7 +80,7 @@ struct SurfVolume {
     imageStoreFast(out_extinction_img, froxel, extinction.xyzz);
   }
 
-  void write_froxel(int3 froxel, VolumeProperties prop, bool hybrid)
+  void write_froxel(int3 froxel, VolumeProperties prop, bool hybrid, bool refine)
   {
     float2 phase = float2(prop.anisotropy, 1.0f);
 
@@ -85,7 +89,7 @@ struct SurfVolume {
       phase = float2(0.0f);
     }
 
-    float3 extinction = prop.scattering + prop.absorption;
+    float3 extinction = refine ? prop.absorption : prop.scattering + prop.absorption;
     int3 secondary = froxel + int3(0, 0, imageSize(out_scattering_img).z);
     float weight = average(prop.scattering);
 
@@ -232,12 +236,16 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
     }
   }
 
-  /* Check all occupancy bits. */
-  for (int j = 0; j < 8; j++) {
+  int first = max(uni.uniform_buf.volumes.detail_begin, 0);
+  int last = min(first + imageSize(srt.out_scattering_img).z, uni.uniform_buf.volumes.tex_size.z);
+  for (int j = first / 32; j * 32 < last; j++) {
     for (int i = 0; i < 32; i++) {
       froxel.z = j * 32 + i;
 
-      if (froxel.z >= imageSize(srt.out_scattering_img).z) {
+      if (froxel.z < first) {
+        continue;
+      }
+      if (froxel.z >= last) {
         break;
       }
 
@@ -251,11 +259,14 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
         /* Heterogeneous volumes evaluate properties at every froxel position. */
         prop = srt.eval_froxel(kg, sd, uni, view, obj, ob_infos, froxel, jitter);
       }
-      if (detail) {
+      if (detail && uni.uniform_buf.volumes.detail_begin < 0) {
         srt.write_detail(uni, froxel, prop, jitter);
       }
       else {
-        srt.write_froxel(froxel, prop, uni.uniform_buf.volumes.use_hybrid != 0);
+        srt.write_froxel(froxel - int3(0, 0, first),
+                         prop,
+                         uni.uniform_buf.volumes.use_hybrid != 0,
+                         detail);
       }
     }
   }

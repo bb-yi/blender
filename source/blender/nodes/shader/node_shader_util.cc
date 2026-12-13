@@ -831,6 +831,17 @@ void ntreeExecGPUNodes(bNodeTreeExec *exec,
   }
 }
 
+void node_shader_tag_volume_phase(GPUMaterial *mat, const bNode &node, GPUNodeStack *inputs)
+{
+  if (GPU_material_flag_get(mat, GPU_MATFLAG_VOLUME_SCATTER) ||
+      GPU_node_get_input(node, inputs, "Anisotropy").link ||
+      GPU_node_get_input(node, inputs, "Secondary Anisotropy").link ||
+      GPU_node_get_input(node, inputs, "Phase Blend").link)
+  {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT);
+  }
+}
+
 void node_shader_declare_hybrid_volume_inputs(nodes::NodeDeclarationBuilder &builder)
 {
   nodes::PanelDeclarationBuilder &panel = builder.add_panel("EEVEE Hybrid"_ustr).default_closed(true);

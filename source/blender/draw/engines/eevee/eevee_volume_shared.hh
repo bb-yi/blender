@@ -61,6 +61,10 @@ struct [[host_shared]] VolumesInfoData {
   packed_int3 lighting_size;
   int use_hybrid;
   int4 detail_bounds;
+  int detail_begin;
+  int _pad0;
+  int _pad1;
+  int _pad2;
 };
 
 #ifndef GPU_SHADER

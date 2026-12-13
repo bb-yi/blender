@@ -19,7 +19,7 @@
 struct UnifiedVolumeProperties {
   [[image(VOLUME_PROP_SCATTERING_IMG_SLOT, read, UFLOAT_11_11_10)]] image3D in_scattering_img;
   [[image(VOLUME_PROP_EXTINCTION_IMG_SLOT, read, UFLOAT_11_11_10)]] image3D in_extinction_img;
-  [[image(VOLUME_PROP_EMISSION_IMG_SLOT, read, UFLOAT_11_11_10)]] image3D in_emission_img;
+  [[image(VOLUME_PROP_EMISSION_IMG_SLOT, read_write, UFLOAT_11_11_10)]] image3D in_emission_img;
   [[image(VOLUME_PROP_PHASE_IMG_SLOT, read, SFLOAT_16)]] image3D in_phase_img;
   [[image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read_write, SFLOAT_16)]] image3D in_phase_weight_img;
 };
@@ -29,6 +29,30 @@ bool volume_in_detail_bounds(const eevee::Uniform &uni, int2 texel)
   int4 bounds = uni.uniform_buf.volumes.detail_bounds;
   int2 tile = texel / (uni.uniform_buf.volumes.tex_size.xy / uni.uniform_buf.volumes.lighting_size.xy);
   return all(greaterThanEqual(tile, bounds.xy)) && all(lessThan(tile, bounds.zw));
+}
+
+float3 volume_lighting_coord(const eevee::Uniform &uni, int3 froxel, float jitter)
+{
+  float3 uvw = (float3(froxel) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size;
+  float half_step = 0.5f / float(uni.uniform_buf.volumes.lighting_size.z);
+  uvw.z = clamp(uvw.z + half_step - jitter * uni.uniform_buf.volumes.inv_tex_size.z,
+                half_step,
+                1.0f - half_step);
+  return uvw;
+}
+
+float3 volume_lighting_slice(float3 uvw, float slice, float count)
+{
+  return float3(uvw.xy, (uvw.z + slice) / count);
+}
+
+float3 volume_multiple_factor(const eevee::Uniform &uni,
+                              float strength,
+                              float3 scattering,
+                              float3 extinction)
+{
+  return uni.uniform_buf.volumes.multiple_scattering * strength *
+         saturate(scattering * safe_rcp(extinction));
 }
 
 float3 volume_source(const eevee::Uniform &uni,

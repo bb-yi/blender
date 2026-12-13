@@ -595,6 +595,8 @@ void WorldVolumePipeline::sync(GPUMaterial *gpumat)
     return;
   }
 
+  needs_refinement_ = GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_SCATTER) &&
+                      GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT);
   world_ps_.init();
   world_ps_.state_set(DRW_STATE_WRITE_COLOR);
   world_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
@@ -619,6 +621,14 @@ void WorldVolumePipeline::render(View &view)
 {
   if (!is_valid_) {
     /* Clear the properties buffer instead of rendering if there is no valid shader. */
+    if (inst_.volume.data_.detail_begin >= 0) {
+      inst_.volume.detail_scattering_tx_.clear(float4(0.0f));
+      inst_.volume.detail_extinction_tx_.clear(float4(0.0f));
+      inst_.volume.detail_emission_tx_.clear(float4(0.0f));
+      inst_.volume.detail_phase_tx_.clear(float4(0.0f));
+      inst_.volume.detail_phase_weight_tx_.clear(float4(0.0f));
+      return;
+    }
     if (inst_.volume.properties.scattering_tx_ == inst_.volume.integrated_scatter_result_tx_) {
       const float clear[4] = {};
       GPU_texture_clear(inst_.volume.properties.scattering_tx_, GPU_DATA_FLOAT, clear);
@@ -3754,6 +3764,7 @@ void VolumeLayer::sync()
   is_empty = true;
   finalized = false;
   has_scatter = false;
+  needs_refinement = false;
   has_absorption = false;
 
   draw::PassMain &layer_pass = volume_layer_ps_;
@@ -3814,6 +3825,7 @@ PassMain::Sub *VolumeLayer::material_add(const Object *ob,
   pass->material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_SCATTER)) {
     has_scatter = true;
+    needs_refinement |= GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT);
   }
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_VOLUME_ABSORPTION)) {
     has_absorption = true;

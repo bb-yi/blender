@@ -896,7 +896,8 @@ void SyncModule::sync_volume(const ObjectRef &ob_ref)
     return;
   }
 
-  inst_.volume.object_sync(ob_handle, grid_extent);
+  const Volume &volume = DRW_object_get_data_for_drawing<Volume>(*ob_handle.object);
+  inst_.volume.object_sync(ob_handle, grid_extent, volume.is_sequence);
 
   inst_.manager->extract_object_attributes(
       ob_handle.res_handle, ob_handle, material.volume_material.gpumat);
