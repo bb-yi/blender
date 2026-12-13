@@ -5166,7 +5166,7 @@ namespace blender
       if (scalar.meta.has_max) {
         field.max_value = scalar.meta.max_value;
       }
-      field.subtype = scalar.meta.subtype.value_or(PROP_NONE);
+      field.subtype = scalar.meta.subtype.value_or(field.subtype);
       return true;
     }
 
@@ -9252,6 +9252,9 @@ vec3 glsl_ambient_lighting()
         return expression + ")";
       }
       const std::string argument = shader_glsl_bundle_leaf_identifier(root_identifier, path);
+      if (field.subtype == PROP_BOOL_VECTOR) {
+        return field.type_name + "(" + argument + ")";
+      }
       if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
         return argument + ".rgb";
       }
@@ -9277,7 +9280,11 @@ vec3 glsl_ambient_lighting()
         return;
       }
       ss << "  " << shader_glsl_bundle_leaf_identifier(root_identifier, path) << " = ";
-      if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
+      if (field.subtype == PROP_BOOL_VECTOR) {
+        ss << glsl_boolean_vector_transport_type(glsl_boundary_type_from_name(field.type_name))
+           << "(" << value << ")";
+      }
+      else if (field.socket_type == SOCK_RGBA && field.dimensions == 3) {
         ss << "vec4(" << value << ", 1.0)";
       }
       else {
@@ -9291,7 +9298,7 @@ vec3 glsl_ambient_lighting()
       if (field.socket_type == SOCK_RGBA) {
         return "vec4";
       }
-      return field.type_name.c_str();
+      return emitted_type_name(glsl_boundary_type_from_name(field.type_name), field.type_name.c_str());
     }
 
     static std::string build_wrapper_glsl_source(

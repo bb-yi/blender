@@ -3093,10 +3093,11 @@ class ShaderNodesInliner {
       auto bundle = std::make_shared<BundleSocketValue>();
       bundle->strict = true;
       for (const GLSLBundleField &member : field.members) {
-        bundle->items.append({member.name,
-                              output_value(member, root, path + "." + member.name),
-                              bke::node_socket_type_find_static(member.socket_type),
-                              member.dimensions});
+        SocketValue value = output_value(member, root, path + "." + member.name);
+        const auto *linked = std::get_if<LinkedSocketValue>(&value.value);
+        const auto *type = linked ? linked->socket->typeinfo :
+                                    bke::node_socket_type_find_static(member.socket_type);
+        bundle->items.append({member.name, std::move(value), type, member.dimensions});
       }
       return {bundle};
     };

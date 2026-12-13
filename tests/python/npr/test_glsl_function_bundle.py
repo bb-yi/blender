@@ -103,6 +103,33 @@ vec3 read_data(Data data) {
     pixel('numeric_edit_w_and_zero', (0.125, 0.5, 0.625))
 
 
+def test_typed_members():
+    _, material, emission = scene()
+    tree = material.node_tree
+    source = '''
+struct Payload { uint word; uvec4 wide; ivec2 pair; bvec4 flags; };
+Payload produce() {
+    return Payload(4294967295u, uvec4(1u, 2u, 3u, 16777217u), ivec2(-1, 7),
+                   bvec4(true, false, false, true));
+}
+/* @glsl_meta v2
+result.word: label="Word"
+result.wide: label="Wide"
+result.flags: label="Flags"
+*/
+vec3 consume(Payload result) {
+    bool exact = result.word == 4294967295u && result.wide.w == 16777217u &&
+                 result.pair == ivec2(-1, 7) && result.flags == bvec4(true, false, false, true);
+    return exact ? vec3(0.25, 0.5, 0.75) : vec3(0.0);
+}
+'''
+    producer = function(tree, source, 'produce')
+    consumer = function(tree, source, 'consume')
+    tree.links.new(producer.outputs['Result'], consumer.inputs[0])
+    tree.links.new(consumer.outputs[0], emission.inputs['Color'])
+    pixel('typed_members', (0.25, 0.5, 0.75))
+
+
 def test_defaults_and_presence():
     _, material, emission = scene()
     tree = material.node_tree
@@ -657,7 +684,7 @@ def main():
         pixel('reopened_bundle', (0.25, 0.5, 0.625))
         print('GLSL_BUNDLE_REOPEN_OK', flush=True)
         return
-    tests = [test_numeric_members, test_defaults_and_presence, test_return_out_and_matrices]
+    tests = [test_numeric_members, test_typed_members, test_defaults_and_presence, test_return_out_and_matrices]
     if '--smoke' not in sys.argv:
         tests += [test_parse_rejections_preserve_interface, test_missing_invalid_and_recovery,
                   test_same_type_name_different_schema, test_schema_edits_and_limits,
