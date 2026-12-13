@@ -324,18 +324,12 @@ void ShadingView::render()
     inst_.pipelines.forward.filter_volume_end(render_view_, combined_fb_);
   }
 
-  {
-    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeCompute);
-    if (!volume_compute_done) {
-      inst_.volume.draw_compute(main_view_, extent_);
-    }
+  if (!volume_compute_done) {
+    inst_.volume.draw_compute(main_view_, extent_);
   }
 
-  {
-    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeResolve);
-    if (!inst_.pipelines.forward.volume_resolved()) {
-      inst_.volume.draw_resolve(main_view_);
-    }
+  if (!inst_.pipelines.forward.volume_resolved()) {
+    inst_.volume.draw_resolve(main_view_);
   }
 
   {

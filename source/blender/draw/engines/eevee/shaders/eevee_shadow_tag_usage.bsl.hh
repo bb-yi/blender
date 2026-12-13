@@ -195,9 +195,10 @@ struct TagPixelCtx {
   float radius;
   int lod_bias;
 
-  void eval_directional(TagUsage &srt, uint index, LightData /*light*/)
+  void eval_directional(TagUsage &srt, uint index, LightData light)
   {
-    srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, lod_bias);
+    int level_bias = light.type == LIGHT_SUN_ORTHO ? 0 : lod_bias;
+    srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, level_bias);
   }
 
   void eval_local(TagUsage &srt, uint index, LightData /*light*/)

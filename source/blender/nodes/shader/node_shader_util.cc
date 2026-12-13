@@ -831,6 +831,28 @@ void ntreeExecGPUNodes(bNodeTreeExec *exec,
   }
 }
 
+void node_shader_declare_hybrid_volume_inputs(nodes::NodeDeclarationBuilder &builder)
+{
+  nodes::PanelDeclarationBuilder &panel = builder.add_panel("EEVEE Hybrid"_ustr).default_closed(true);
+  panel.add_input<nodes::decl::Float>("Multiple Scattering"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(4.0f)
+      .description("Multiplier for the scene's multiple scattering strength");
+  panel.add_input<nodes::decl::Float>("Secondary Anisotropy"_ustr)
+      .default_value(-0.25f)
+      .min(-1.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .description("Directionality of the second scattering lobe");
+  panel.add_input<nodes::decl::Float>("Phase Blend"_ustr)
+      .default_value(0.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .subtype(PROP_FACTOR)
+      .description("Fraction of scattering that uses the second lobe");
+}
+
 void node_shader_gpu_bump_tex_coord(GPUMaterial *mat, bNode * /*node*/, GPUNodeLink **link)
 {
   GPU_link(mat, "differentiate_texco", *link, link);

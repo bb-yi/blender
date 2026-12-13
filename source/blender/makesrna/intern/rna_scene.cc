@@ -10541,6 +10541,41 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  static const EnumPropertyItem volume_methods[] = {
+      {SCE_EEVEE_VOLUME_DEFAULT, "EEVEE", 0, "EEVEE", "Single scattering with light probes"},
+      {SCE_EEVEE_VOLUME_HYBRID,
+       "HYBRID",
+       0,
+       "Hybrid Volumetrics",
+       "Approximate multiple scattering with independent volume detail and lighting resolution"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "volumetric_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, volume_methods);
+  RNA_def_property_ui_text(prop, "Method", "Volume rendering method");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "volumetric_multiple_scattering", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 8.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 1, 3);
+  RNA_def_property_ui_text(prop,
+                           "Multiple Scattering",
+                           "Strength of additional scattering from lights with volume shadows");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_volumetric_detail", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_ui_text(prop, "VDB Detail", "Sample volume object media more finely than lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "volumetric_detail_scale", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 2);
+  RNA_def_property_ui_text(prop, "Detail Scale", "Medium sampling multiplier, up to 256 depth steps");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "volumetric_tile_size", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_resolution_scale_items);
   RNA_def_property_ui_text(prop,

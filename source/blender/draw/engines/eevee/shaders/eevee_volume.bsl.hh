@@ -57,7 +57,7 @@ float3 volume_shadow(const Uniform &uni,
                      sampler3D extinction_tx)
 {
   if (uni.uniform_buf.volumes.shadow_steps == 0.0f) {
-    return float3(1.0f);
+    return float3(uni.uniform_buf.volumes.use_hybrid != 0 ? 0.0f : 1.0f);
   }
 
   /* Heterogeneous volume shadows. */
@@ -87,8 +87,11 @@ float3 volume_shadow(const Uniform &uni,
   }
 
   /* TODO use shadow maps instead. */
-  float3 shadow = float3(1.0f);
-  for (float t = 1.0f; t < VOLUMETRIC_SHADOW_MAX_STEP && t <= uni.uniform_buf.volumes.shadow_steps;
+  bool hybrid = uni.uniform_buf.volumes.use_hybrid != 0;
+  float3 shadow = float3(hybrid ? 0.0f : 1.0f);
+  float last_step = min(uni.uniform_buf.volumes.shadow_steps,
+                        hybrid ? VOLUMETRIC_SHADOW_MAX_STEP : VOLUMETRIC_SHADOW_MAX_STEP - 1.0f);
+  for (float t = 1.0f; t <= last_step;
        t += 1.0f)
   {
     float3 w_pos = P + L * t;
@@ -98,7 +101,12 @@ float3 volume_shadow(const Uniform &uni,
     /* Let the texture be clamped to edge. This reduce visual glitches. */
     float3 s_extinction = texture(extinction_tx, volume_co).rgb;
 
-    shadow *= exp(-s_extinction * dd);
+    if (hybrid) {
+      shadow += s_extinction * dd;
+    }
+    else {
+      shadow *= exp(-s_extinction * dd);
+    }
   }
   return shadow;
 }
@@ -109,6 +117,8 @@ struct ScatterConstants {
 
 struct Scatter {
   [[resource_table]] ScatterConstants constants;
+  [[push_constant]] int3 volume_batch_size;
+  [[push_constant]] int3 volume_batch_offset;
 
   [[resource_table]] Uniform uniforms;
   [[resource_table]] draw::View views_;
@@ -146,6 +156,18 @@ struct LightEvalCtx {
   float3 V;
   int3 froxel;
   float anisotropy;
+  float secondary;
+  float blend;
+  float3 multiple;
+
+  float phase_eval(float3 direction, float scale) const
+  {
+    float primary = volume_phase_function(-V, direction, anisotropy * scale);
+    if (blend == 0.0f) {
+      return primary;
+    }
+    return mix(primary, volume_phase_function(-V, direction, secondary * scale), blend);
+  }
 
   float3 light_eval_single(Scatter &srt, uint l_idx,
                            LightData light, const bool is_directional)
@@ -178,10 +200,11 @@ struct LightEvalCtx {
         }
       }
       else if (light_shader_index >= 0) {
-        int layer = light_shader_index * uni.uniform_buf.volumes.tex_size.z + froxel.z;
-        float4 light_shader = texelFetch(light_shader_data.light_shader_tx,
-                                         int3(froxel.xy, layer),
-                                         0);
+        int3 texel = volume_light_shader_texel(light_shader_index,
+                                              froxel - srt.volume_batch_offset,
+                                              srt.volume_batch_size,
+                                              textureSize(light_shader_data.light_shader_tx, 0));
+        float4 light_shader = texelFetch(light_shader_data.light_shader_tx, texel, 0);
         light.color = light_shader.rgb;
         attenuation = light_attenuation_common(light, is_directional, lv.L) * light_shader.a;
         use_light_shader_no_distance = true;
@@ -202,8 +225,12 @@ struct LightEvalCtx {
         return float3(0);
       }
     }
-    visibility *= volume_phase_function(-V, lv.L, anisotropy);
-    if (visibility < LIGHT_ATTENUATION_THRESHOLD) {
+    float phase = phase_eval(lv.L, 1.0f);
+    bool hybrid = uni.uniform_buf.volumes.use_hybrid != 0;
+    if (!hybrid) {
+      visibility *= phase;
+    }
+    if (!hybrid && visibility < LIGHT_ATTENUATION_THRESHOLD) {
       return float3(0);
     }
 
@@ -212,12 +239,23 @@ struct LightEvalCtx {
                     (volume_light(light, is_directional, lv) * visibility);
 
     if (srt.constants.use_volume_light) [[static_branch]] {
-      if (light.tilemap_index != LIGHT_NO_SHADOW) {
-        Li *= volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
+      if (light.tilemap_index != LIGHT_NO_SHADOW && uni.uniform_buf.volumes.shadow_steps > 0.0f) {
+        float3 shadow = volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
+        if (hybrid) {
+          float3 response = phase * exp(-shadow);
+          if (reduce_max(multiple) > 0.0f) {
+            float3 extra = 0.174f * phase_eval(lv.L, 0.48f) * exp(-0.42f * shadow) +
+                           0.068f * phase_eval(lv.L, 0.19f) * exp(-0.16f * shadow) +
+                           0.021f * volume_phase_function_isotropic() * exp(-0.064f * shadow);
+            response += multiple * (1.0f - exp(-1.25f * shadow)) * extra;
+          }
+          return Li * response;
+        }
+        Li *= shadow;
       }
     }
 
-    return Li;
+    return hybrid ? Li * phase : Li;
   }
 
   void eval_directional(Scatter &srd, uint l_idx, LightData light)
@@ -252,7 +290,13 @@ void scatter_main([[resource_table]] Scatter &srt,
 {
   int3 froxel = int3(global_id);
 
-  if (any(greaterThanEqual(froxel, uni.uniform_buf.volumes.tex_size))) {
+  if (srt.constants.use_volume_light) [[static_branch]] {
+    if (any(greaterThanEqual(froxel, srt.volume_batch_size))) {
+      return;
+    }
+    froxel += srt.volume_batch_offset;
+  }
+  if (any(greaterThanEqual(froxel, uni.uniform_buf.volumes.lighting_size))) {
     return;
   }
 
@@ -277,6 +321,19 @@ void scatter_main([[resource_table]] Scatter &srt,
   float phase_weight = imageLoadFast(props.in_phase_weight_img, froxel).r;
   /* Divide by phase total weight, to compute the mean anisotropy. */
   float s_anisotropy = phase / max(1.0f, phase_weight);
+  float secondary = 0.0f;
+  float blend = 0.0f;
+  float3 multiple = float3(0.0f);
+  bool hybrid = uni.uniform_buf.volumes.use_hybrid != 0;
+  if (hybrid) {
+    int3 second = froxel + int3(0, 0, uni.uniform_buf.volumes.tex_size.z);
+    blend = saturate(imageLoadFast(props.in_phase_img, second).r);
+    s_anisotropy = phase * safe_rcp(1.0f - blend);
+    secondary = phase_weight * safe_rcp(blend);
+    float strength = imageLoadFast(props.in_phase_weight_img, second).r;
+    multiple = uni.uniform_buf.volumes.multiple_scattering * strength *
+               saturate(s_scattering * safe_rcp(extinction));
+  }
 
   float3 direct_radiance = float3(0.0f);
 
@@ -288,6 +345,9 @@ void scatter_main([[resource_table]] Scatter &srt,
           .V = V,
           .froxel = froxel,
           .anisotropy = s_anisotropy,
+          .secondary = secondary,
+          .blend = blend,
+          .multiple = multiple,
       };
 
       float2 pixel = ((float2(froxel.xy) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size.xy) *
@@ -298,7 +358,11 @@ void scatter_main([[resource_table]] Scatter &srt,
     }
   }
 
-  float3 indirect_radiance = srt.volume_lightprobe_eval(sampling, P, V, s_anisotropy).xyz;
+  float3 indirect_radiance = float3(0.0f);
+  if (!hybrid || reduce_max(s_scattering) > 0.0f) {
+    indirect_radiance = srt.volume_lightprobe_eval(
+        sampling, P, V, mix(s_anisotropy, secondary, blend)).xyz;
+  }
 
   direct_radiance *= s_scattering;
   indirect_radiance *= s_scattering;
@@ -384,7 +448,7 @@ void integration_main([[resource_table]] Integrate &srt,
     prev_ray_len = view_cell.z;
   }
 
-  for (int i = 0; i <= uni.uniform_buf.volumes.tex_size.z; i++) {
+  for (int i = 0; i < uni.uniform_buf.volumes.tex_size.z; i++) {
     int3 froxel = int3(texel, i);
 
     float3 froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;

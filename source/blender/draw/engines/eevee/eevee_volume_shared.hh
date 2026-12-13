@@ -57,7 +57,9 @@ struct [[host_shared]] VolumesInfoData {
   /* Amount of history to blend during the scatter phase. */
   float history_opacity;
 
-  float _pad1;
+  float multiple_scattering;
+  packed_int3 lighting_size;
+  int use_hybrid;
 };
 
 #ifndef GPU_SHADER

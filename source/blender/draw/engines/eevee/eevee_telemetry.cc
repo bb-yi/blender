@@ -1225,7 +1225,10 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
   }
   if (gpu_queries_ && ELEM(stage, TelemetryStageId::PlanarCapture, TelemetryStageId::ShadowSurface,
                            TelemetryStageId::MainDeferred, TelemetryStageId::MainForward,
-                           TelemetryStageId::MainVolumeCompute, TelemetryStageId::MainFilmAccumulate))
+                           TelemetryStageId::MainVolumePrepass, TelemetryStageId::MainVolumeCompute,
+                           TelemetryStageId::MainVolumeComputeSetup, TelemetryStageId::MainVolumeScatter,
+                           TelemetryStageId::MainVolumeIntegration, TelemetryStageId::MainVolumeResolve,
+                           TelemetryStageId::MainFilmAccumulate))
   {
     return gpu_queries_->timestamp_write();
   }

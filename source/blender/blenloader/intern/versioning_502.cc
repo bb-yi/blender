@@ -1215,6 +1215,16 @@ void blo_do_versions_502(FileData *fd, Library * /*lib*/, Main *bmain)
     FOREACH_NODETREE_END;
   }
 
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "int", "volumetric_method")) {
+    const SceneEEVEE defaults{};
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.volumetric_method = defaults.volumetric_method;
+      scene.eevee.volumetric_multiple_scattering = defaults.volumetric_multiple_scattering;
+      scene.eevee.use_volumetric_detail = defaults.use_volumetric_detail;
+      scene.eevee.volumetric_detail_scale = defaults.volumetric_detail_scale;
+    }
+  }
+
   /* DLSS first shipped on a branch: main's 502.50 files do not contain these
    * fields, while DLSS 502.49 files already contain user settings. File version
    * alone cannot distinguish them. Initialize only absent data, once before linking. */

@@ -26,6 +26,7 @@ struct VolumeProperties {
   float3 absorption;
   float3 emission;
   float anisotropy;
+  float4 phase_moments;
 };
 
 struct SurfVolume {
@@ -44,7 +45,7 @@ struct SurfVolume {
   [[image(VOLUME_PROP_PHASE_IMG_SLOT, read_write, SFLOAT_16)]] image3D out_phase_img;
   [[image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read_write, SFLOAT_16)]] image3D out_phase_weight_img;
 
-  void write_froxel(int3 froxel, VolumeProperties prop)
+  void write_froxel(int3 froxel, VolumeProperties prop, bool hybrid)
   {
     float2 phase = float2(prop.anisotropy, 1.0f);
 
@@ -54,22 +55,44 @@ struct SurfVolume {
     }
 
     float3 extinction = prop.scattering + prop.absorption;
+    int3 secondary = froxel + int3(0, 0, imageSize(out_scattering_img).z);
+    float weight = average(prop.scattering);
 
     if (!is_world) [[static_branch]] {
       /* Additive Blending. No race condition since we have a barrier between each conflicting
        * invocations. */
-      prop.scattering += imageLoadFast(out_scattering_img, froxel).rgb;
+      float3 previous = imageLoadFast(out_scattering_img, froxel).rgb;
+      prop.scattering += previous;
       prop.emission += imageLoadFast(out_emissive_img, froxel).rgb;
       extinction += imageLoadFast(out_extinction_img, froxel).rgb;
-      phase.x += imageLoadFast(out_phase_img, froxel).r;
-      phase.y += imageLoadFast(out_phase_weight_img, froxel).r;
+      if (hybrid) {
+        float4 moments = float4(imageLoadFast(out_phase_img, froxel).r,
+                                imageLoadFast(out_phase_weight_img, froxel).r,
+                                imageLoadFast(out_phase_img, secondary).r,
+                                imageLoadFast(out_phase_weight_img, secondary).r);
+        prop.phase_moments += moments * average(previous);
+        weight += average(previous);
+      }
+      else {
+        phase.x += imageLoadFast(out_phase_img, froxel).r;
+        phase.y += imageLoadFast(out_phase_weight_img, froxel).r;
+      }
     }
 
     imageStoreFast(out_scattering_img, froxel, prop.scattering.xyzz);
     imageStoreFast(out_extinction_img, froxel, extinction.xyzz);
     imageStoreFast(out_emissive_img, froxel, prop.emission.xyzz);
-    imageStoreFast(out_phase_img, froxel, phase.xxxx);
-    imageStoreFast(out_phase_weight_img, froxel, phase.yyyy);
+    if (hybrid) {
+      float4 moments = prop.phase_moments * safe_rcp(weight);
+      imageStoreFast(out_phase_img, froxel, moments.xxxx);
+      imageStoreFast(out_phase_weight_img, froxel, moments.yyyy);
+      imageStoreFast(out_phase_img, secondary, moments.zzzz);
+      imageStoreFast(out_phase_weight_img, secondary, moments.wwww);
+    }
+    else {
+      imageStoreFast(out_phase_img, froxel, phase.xxxx);
+      imageStoreFast(out_phase_weight_img, froxel, phase.yyyy);
+    }
   }
 
   VolumeProperties eval_froxel(KernelGlobals &kg,
@@ -115,6 +138,7 @@ struct SurfVolume {
     prop.absorption = sd.volume_absorption;
     prop.emission = sd.emission;
     prop.anisotropy = sd.volume_anisotropy;
+    prop.phase_moments = sd.volume_phase_moments * volume.drw_volume.density_scale;
     return prop;
   }
 };
@@ -192,7 +216,7 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
         /* Heterogeneous volumes evaluate properties at every froxel position. */
         prop = srt.eval_froxel(kg, sd, uni, view, obj, ob_infos, froxel, jitter);
       }
-      srt.write_froxel(froxel, prop);
+      srt.write_froxel(froxel, prop, uni.uniform_buf.volumes.use_hybrid != 0);
     }
   }
 }

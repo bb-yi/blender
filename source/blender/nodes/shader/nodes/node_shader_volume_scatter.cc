@@ -24,6 +24,8 @@ static void node_declare(NodeDeclarationBuilder &b)
   const bNodeTree *ntree = b.tree_or_null();
   const bool is_gpu_internal = ntree && (ntree->flag & NTREE_IS_GPU_SHADER_INTERNAL);
 
+  b.use_custom_socket_order();
+  b.add_output<decl::Shader>("Volume"_ustr).translation_context(BLT_I18NCONTEXT_ID_ID);
   b.add_input<decl::Color>("Color"_ustr).default_value({0.8f, 0.8f, 0.8f, 1.0f});
 #define SOCK_COLOR_ID 0
   b.add_input<decl::Float>("Density"_ustr).default_value(1.0f).min(0.0f).max(1000.0f);
@@ -63,7 +65,7 @@ static void node_declare(NodeDeclarationBuilder &b)
       .description("Diameter of the water droplets, in micrometers")
       .make_available([](bNode &node) { node.custom1 = SHD_PHASE_MIE; });
   b.add_input<decl::Float>("Weight"_ustr).available(is_gpu_internal);
-  b.add_output<decl::Shader>("Volume"_ustr).translation_context(BLT_I18NCONTEXT_ID_ID);
+  node_shader_declare_hybrid_volume_inputs(b);
 }
 
 static void node_shader_buts_scatter(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)

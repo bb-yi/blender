@@ -19,6 +19,9 @@ void node_volume_principled(float4 color,
                             float4 blackbody_tint,
                             float temperature,
                             float weight,
+                            float multiple_scattering,
+                            float secondary_anisotropy,
+                            float phase_blend,
                             float4 density_attribute,
                             float4 color_attribute,
                             float4 temperature_attribute,
@@ -83,6 +86,8 @@ void node_volume_principled(float4 color,
   ClosureVolumeScatter volume_scatter_data;
   volume_scatter_data.scattering = scatter_coeff * weight;
   volume_scatter_data.anisotropy = anisotropy * weight;
+  volume_scatter_data.phase_parameters = float4(
+      anisotropy, secondary_anisotropy, phase_blend, multiple_scattering);
 
   ClosureVolumeAbsorption volume_absorption_data;
   volume_absorption_data.absorption = absorption_coeff * weight;

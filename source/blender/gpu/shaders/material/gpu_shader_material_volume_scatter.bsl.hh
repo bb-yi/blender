@@ -15,6 +15,9 @@ void node_volume_scatter(float4 color,
                          float /*alpha*/,
                          float /*diameter*/,
                          float weight,
+                         float multiple_scattering,
+                         float secondary_anisotropy,
+                         float phase_blend,
                          KernelGlobals &kg,
                          ShadingData &sd,
                          Closure &result)
@@ -25,6 +28,8 @@ void node_volume_scatter(float4 color,
   ClosureVolumeScatter volume_scatter_data;
   volume_scatter_data.scattering = color.rgb * (density * weight);
   volume_scatter_data.anisotropy = anisotropy * weight;
+  volume_scatter_data.phase_parameters = float4(
+      anisotropy, secondary_anisotropy, phase_blend, multiple_scattering);
 
   result = closure_eval(kg, sd, volume_scatter_data);
 }

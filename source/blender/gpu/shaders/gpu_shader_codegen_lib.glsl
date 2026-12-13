@@ -367,6 +367,7 @@ struct ClosureHair {
 struct ClosureVolumeScatter {
   packed_float3 scattering;
   float anisotropy;
+  packed_float4 phase_parameters;
 };
 
 struct ClosureVolumeAbsorption {

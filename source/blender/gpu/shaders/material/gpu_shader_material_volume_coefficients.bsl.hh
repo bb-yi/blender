@@ -23,6 +23,7 @@ void node_volume_coefficients(float weight,
   ClosureVolumeScatter volume_scatter_data;
   volume_scatter_data.scattering = scatter_coefficients * weight;
   volume_scatter_data.anisotropy = anisotropy * weight;
+  volume_scatter_data.phase_parameters = float4(anisotropy, 0.0f, 0.0f, 1.0f);
 
   ClosureVolumeAbsorption volume_absorption_data;
   volume_absorption_data.absorption = absorption_coefficients * weight;

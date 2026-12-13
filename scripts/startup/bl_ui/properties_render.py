@@ -4,6 +4,7 @@
 
 from bpy.types import Panel
 from bpy.app.translations import contexts as i18n_contexts
+from bpy.app.translations import pgettext_iface as iface_
 from bl_ui.properties_grease_pencil_common import GreasePencilSimplifyPanel
 from bl_ui.space_view3d import (
     VIEW3D_PT_shading_lighting,
@@ -373,6 +374,18 @@ class RENDER_PT_eevee_volumes(RenderButtonsPanel, Panel):
 
         scene = context.scene
         props = scene.eevee
+
+        layout.prop(props, "volumetric_method")
+        if props.volumetric_method == 'HYBRID':
+            col = layout.column(align=True)
+            col.prop(props, "volumetric_multiple_scattering")
+            if not props.use_volumetric_shadows:
+                col.label(text="Multiple scattering needs volume shadows", icon='INFO')
+            col.prop(props, "use_volumetric_detail")
+            if props.use_volumetric_detail:
+                col.prop(props, "volumetric_detail_scale")
+                layers = min(256, props.volumetric_samples * props.volumetric_detail_scale)
+                col.label(text=iface_("Detail Steps: {:d}").format(layers), translate=False)
 
         col = layout.column(align=True)
         col.prop(props, "volumetric_tile_size", text="Resolution")

@@ -148,6 +148,7 @@ struct ShadingData {
 
   packed_float3 volume_scattering;
   float volume_anisotropy;
+  packed_float4 volume_phase_moments;
   packed_float3 volume_absorption;
 
   /* Global thickness set after nodetree_thickness evaluation. Otherwise set to 0.0f. */
@@ -353,6 +354,7 @@ void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_ran
 
   sd.volume_scattering = float3(0.0f);
   sd.volume_anisotropy = 0.0f;
+  sd.volume_phase_moments = float4(0.0f);
   sd.volume_absorption = float3(0.0f);
 
   sd.emission = float3(0.0f);
@@ -864,6 +866,11 @@ Closure closure_eval(KernelGlobals & /*kg*/, ShadingData &sd, ClosureVolumeScatt
 {
   sd.volume_scattering += volume_scatter.scattering;
   sd.volume_anisotropy += volume_scatter.anisotropy;
+  float4 phase = volume_scatter.phase_parameters;
+  float blend = saturate(phase.z);
+  float2 lobes = clamp(phase.xy, -1.0f, 1.0f) * float2(1.0f - blend, blend);
+  sd.volume_phase_moments += average(volume_scatter.scattering) *
+                             float4(lobes, blend, max(phase.w, 0.0f));
   return Closure(0);
 }
 

@@ -100,6 +100,28 @@ float light_influence_cutoff(float dist, float inv_sqr_influence)
   return float(square(dist) * inv_sqr_influence < 1.0f);
 }
 
+int3 volume_light_shader_texel(int index, int3 local_coord, int3 batch_size, int3 atlas_size)
+{
+  int layer = index * batch_size.z + local_coord.z;
+  if (layer < atlas_size.z) {
+    return int3(local_coord.xy, layer);
+  }
+  int tile = layer / atlas_size.z;
+  int columns = atlas_size.x / batch_size.x;
+  int2 offset = int2(tile % columns, tile / columns) * batch_size.xy;
+  return int3(local_coord.xy + offset, layer % atlas_size.z);
+}
+
+bool volume_light_shader_influence(LightData light, float3 position)
+{
+  if (is_sun_light(light.type)) {
+    return true;
+  }
+  LightVector vector_to_light = LightVector::get_shape_closest(light, false, position);
+  return light_influence_cutoff(vector_to_light.dist,
+                                light.local.local.influence_radius_invsqr_volume) > 0.0f;
+}
+
 float light_spot_attenuation(LightData light, float3 L)
 {
   LightSpotData spot = light.spot;

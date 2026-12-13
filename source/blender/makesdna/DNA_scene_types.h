@@ -2660,6 +2660,11 @@ struct RaytraceEEVEE {
   int gi_spatial_samples = RAYTRACE_EEVEE_GI_SPATIAL_16;
 };
 
+enum eSceneEEVEE_VolumeMethod : int {
+  SCE_EEVEE_VOLUME_DEFAULT = 0,
+  SCE_EEVEE_VOLUME_HYBRID = 1,
+};
+
 /** #SceneEEVEE::flag */
 enum eSceneEEVEE_Flag : int {
   // SCE_EEVEE_VOLUMETRIC_ENABLED = (1 << 0), /* Unused */
@@ -2800,7 +2805,11 @@ struct SceneEEVEE {
   int taa_render_samples = 64;
   /** Writer-surface buffer size: full, half or quarter per dimension. */
   int stencil_surface_resolution = 0;
-  char _pad_stencil_surface[4] = {};
+  int volumetric_method = SCE_EEVEE_VOLUME_DEFAULT;
+  float volumetric_multiple_scattering = 1.0f;
+  char volumetric_detail_scale = 2;
+  char use_volumetric_detail = true;
+  char _pad_volume[2] = {};
 
   float volumetric_start = 0.1f;
   float volumetric_end = 100.0f;

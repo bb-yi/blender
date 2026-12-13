@@ -25,9 +25,10 @@ float4 nodetree_light_shader(KernelGlobals kg, ShadingData &sd);
 
 void main()
 {
-  int3 froxel = int3(gl_GlobalInvocationID);
-
-  if (any(greaterThanEqual(froxel, uniform_buf.volumes.tex_size))) {
+  int3 local_coord = int3(gl_GlobalInvocationID);
+  int3 froxel = volume_batch_offset + local_coord;
+  if (any(greaterThanEqual(local_coord, volume_batch_size)) ||
+      any(greaterThanEqual(froxel, uniform_buf.volumes.lighting_size))) {
     return;
   }
 
@@ -37,11 +38,17 @@ void main()
 
   float offset = eevee_sampling_rng_1D_get(SAMPLING_VOLUME_W);
   float jitter = volume_froxel_jitter(froxel.xy, offset);
-  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) *
-               uniform_buf.volumes.inv_tex_size;
+  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) /
+               float3(uniform_buf.volumes.lighting_size);
   [[resource_table]] const eevee::Uniform &uni = resource_table_get(eevee::Uniform);
   float3 vP = volume_jitter_to_view(uni, drw_view(), uvw);
   float3 P = drw_point_view_to_world(vP);
+  int3 texel = volume_light_shader_texel(
+      light_index, local_coord, volume_batch_size, imageSize(out_light_shader_img));
+  if (!volume_light_shader_influence(light_buf[light_index], P)) {
+    imageStoreFast(out_light_shader_img, texel, float4(0.0f));
+    return;
+  }
 
   sd.P = P;
   sd.N = sd.Ni = drw_world_incident_vector(P);
@@ -50,8 +57,7 @@ void main()
 
   attrib_load(WorldPoint{float3(0.0f)});
 
-  int layer = light_index * uniform_buf.volumes.tex_size.z + froxel.z;
   imageStoreFast(out_light_shader_img,
-                 int3(froxel.xy, layer),
+                 texel,
                  light_shader_result_clamp(nodetree_light_shader(kg, sd)));
 }

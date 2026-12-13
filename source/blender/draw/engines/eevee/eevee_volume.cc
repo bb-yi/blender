@@ -59,6 +59,9 @@ void VolumeModule::init()
   data_.tile_size_lod = int(log2(tile_size));
   data_.tex_size = tex_size;
   data_.inv_tex_size = 1.0f / float3(tex_size);
+  data_.lighting_size = tex_size;
+  data_.use_hybrid = scene_eval->eevee.volumetric_method == SCE_EEVEE_VOLUME_HYBRID;
+  data_.multiple_scattering = scene_eval->eevee.volumetric_multiple_scattering;
 
   const bool shadow_enabled = (scene_eval->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
   data_.shadow_steps = (shadow_enabled) ? scene_eval->eevee.volumetric_shadow_samples : 0;
@@ -110,7 +113,7 @@ void VolumeModule::world_sync(const WorldHandle &world_handle)
     return;
   }
 
-  if (world_handle.recalc && !inst_.is_playback) {
+  if (world_handle.recalc && (data_.use_hybrid || !inst_.is_playback)) {
     valid_history_ = false;
   }
 }
@@ -125,7 +128,7 @@ void VolumeModule::object_sync(const ObjectHandle &ob_handle)
     return;
   }
 
-  if (ob_handle.recalc && !inst_.is_playback) {
+  if (ob_handle.recalc && (data_.use_hybrid || !inst_.is_playback)) {
     valid_history_ = false;
   }
 }
@@ -251,8 +254,12 @@ void VolumeModule::end_sync()
   prop_extinction_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
   prop_emission_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
   /* We need 2 separate images to prevent bugs in Nvidia drivers (See #122454). */
-  prop_phase_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, data_.tex_size, usage);
-  prop_phase_weight_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, data_.tex_size, usage);
+  int3 phase_size = data_.tex_size;
+  if (data_.use_hybrid) {
+    phase_size.z *= 2;
+  }
+  prop_phase_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, phase_size, usage);
+  prop_phase_weight_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, phase_size, usage);
 
   int occupancy_layers = divide_ceil_u(data_.tex_size.z, 32u);
   eGPUTextureUsage occupancy_usage = GPU_TEXTURE_USAGE_SHADER_READ |
@@ -339,9 +346,8 @@ void VolumeModule::end_sync()
   scatter_ps_.init();
   scatter_ps_.shader_set(
       inst_.shaders.static_shader_get(use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER));
-  if (use_lights_) {
-    inst_.lights.sync_volume_light_shaders(data_.tex_size);
-  }
+  const int3 batch_size = use_lights_ ? inst_.lights.sync_volume_light_shaders(data_.lighting_size) :
+                                       int3(data_.lighting_size);
   scatter_ps_.bind_resources(inst_.hiz_buffer.front);
   scatter_ps_.bind_resources(inst_.lights);
   if (use_lights_) {
@@ -365,7 +371,7 @@ void VolumeModule::end_sync()
   scatter_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
   /* Sync with the property pass. */
   scatter_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
-  scatter_ps_.dispatch(math::divide_ceil(data_.tex_size, int3(VOLUME_GROUP_SIZE)));
+  scatter_ps_.dispatch(math::divide_ceil(batch_size, int3(VOLUME_GROUP_SIZE)));
 
   integration_ps_.init();
   integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
@@ -415,6 +421,9 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
     }
     else if (!use_reprojection_ || inst_.camera.is_panoramic()) {
       /* No re-projection if TAA is disabled. */
+      exponential_frame_count = 0;
+    }
+    else if (data_.use_hybrid && (inst_.is_playback || inst_.is_transforming)) {
       exponential_frame_count = 0;
     }
     else if (inst_.is_playback) {
@@ -532,6 +541,7 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
   if (!enabled_) {
     return;
   }
+  ScopedTelemetrySample compute_sample(inst_.telemetry, TelemetryStageId::MainVolumeCompute);
 
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeComputeSetup);
@@ -545,7 +555,6 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
       inst_.shadows.render(main_view, extent);
     }
     inst_.lights.eval_uniform_light_shaders(main_view);
-    inst_.lights.eval_volume_light_shaders(main_view, data_.tex_size);
 
     if (use_history_) {
       scatter_tx_.swap();
@@ -556,7 +565,12 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
 
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeScatter);
-    inst_.manager->submit(scatter_ps_, main_view);
+    if (use_lights_) {
+      inst_.lights.submit_volume_scatter(main_view, scatter_ps_, data_.lighting_size);
+    }
+    else {
+      inst_.manager->submit(scatter_ps_, main_view);
+    }
   }
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeIntegration);
@@ -582,6 +596,7 @@ void VolumeModule::draw_resolve(View &view)
   if (!enabled_) {
     return;
   }
+  ScopedTelemetrySample resolve_sample(inst_.telemetry, TelemetryStageId::MainVolumeResolve);
 
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry,

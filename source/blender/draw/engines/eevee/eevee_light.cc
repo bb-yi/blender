@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "draw_debug.hh"
@@ -1519,44 +1520,53 @@ void LightModule::disable_point_dependent_front_light_shader_indices()
   front_light_shader_index_buf_.push_update();
 }
 
-void LightModule::volume_light_shader_pass_sync(const int3 grid_size)
+int3 LightModule::sync_volume_light_shaders(const int3 grid_size)
 {
   constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ |
                                      GPU_TEXTURE_USAGE_SHADER_WRITE;
   const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   volume_light_shader_valid_ = false;
+  volume_batch_size_ = grid_size;
+  volume_batch_offset_ = int3(0);
   volume_light_shader_dummy_tx_.ensure_2d_array(
       gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1), 1, usage, white);
   if (volume_light_shader_materials_.is_empty()) {
     volume_light_shader_tx_.free();
-    return;
+    return volume_batch_size_;
   }
 
-  const int layer_len = volume_light_shader_materials_.size() * max_ii(grid_size.z, 1);
-  if (layer_len > GPU_max_texture_layers()) {
-    volume_light_shader_tx_.free();
-    light_shader_index_buf_disable_point_dependent(volume_light_shader_src_index_buf_,
-                                                   max_ii(lights_len_, 1));
-    volume_light_shader_src_index_buf_.push_update();
-    light_shader_index_buf_disable_point_dependent(volume_light_shader_index_buf_,
-                                                   max_ii(lights_len_, 1));
-    volume_light_shader_index_buf_.push_update();
-    inst_.info_append_i18n("Error: Too many custom light shader volume layers.");
-    return;
+  constexpr int64_t texel_budget = (256LL * 1024 * 1024) / 8;
+  const int light_count = volume_light_shader_materials_.size();
+  const int max_layers = GPU_max_texture_layers();
+  const int tiles = divide_ceil_u(light_count, max_layers);
+  const int columns = int(std::ceil(std::sqrt(float(tiles))));
+  const int rows = divide_ceil_u(tiles, columns);
+  const int layers_per_slice = std::min(light_count, max_layers);
+  const int64_t slice_cost = int64_t(columns) * rows * layers_per_slice;
+  const int64_t max_area = texel_budget / slice_cost;
+  volume_batch_size_.x = std::min(grid_size.x, GPU_max_texture_size() / columns);
+  volume_batch_size_.y = std::min(grid_size.y, GPU_max_texture_size() / rows);
+  while (int64_t(volume_batch_size_.x) * volume_batch_size_.y > max_area) {
+    int &axis = volume_batch_size_.x >= volume_batch_size_.y ? volume_batch_size_.x :
+                                                             volume_batch_size_.y;
+    axis = divide_ceil_u(axis, 2);
   }
+  const int batch_area = volume_batch_size_.x * volume_batch_size_.y;
+  volume_batch_size_.z = std::min({grid_size.z, max_layers / layers_per_slice,
+                                   int(max_area / batch_area)});
+  const int layer_len = layers_per_slice * volume_batch_size_.z;
+  const int2 extent = int2(volume_batch_size_) * int2(columns, rows);
 
-  volume_light_shader_tx_.ensure_2d_array(gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                          math::max(int2(grid_size), int2(1)),
-                                          layer_len,
-                                          usage);
-  const int lights_allocated = ceil_to_multiple_u(max_ii(volume_light_shader_materials_.size(), 1),
-                                                  LIGHT_CHUNK);
+  volume_light_shader_tx_.ensure_2d_array(
+      gpu::TextureFormat::SFLOAT_16_16_16_16, extent, layer_len, usage);
+  const int lights_allocated = ceil_to_multiple_u(light_count, LIGHT_CHUNK);
   volume_light_shader_light_buf_.resize(lights_allocated);
   for (const int layer : volume_light_shader_lights_.index_range()) {
     volume_light_shader_light_buf_[layer] = volume_light_shader_lights_[layer];
   }
   volume_light_shader_light_buf_.push_update();
   volume_light_shader_valid_ = volume_light_shader_tx_.is_valid();
+  return volume_batch_size_;
 }
 
 void LightModule::surfel_light_shader_pass_sync(uint surfel_len)
@@ -1767,26 +1777,18 @@ void LightModule::eval_uniform_light_shaders(View &view)
   GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
 }
 
-void LightModule::sync_volume_light_shaders(const int3 grid_size)
-{
-  volume_light_shader_pass_sync(grid_size);
-}
-
-void LightModule::eval_volume_light_shaders(View &view, const int3 grid_size)
+void LightModule::eval_volume_light_shaders(View &view)
 {
   if (volume_light_shader_materials_.is_empty() || !volume_light_shader_valid_) {
     return;
   }
-  if (!volume_light_shader_tx_.is_valid()) {
-    return;
-  }
-
-  volume_light_shader_tx_.clear(float4(1.0f));
-
+  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   for (const int layer : volume_light_shader_materials_.index_range()) {
     PassSimple pass = {"VolumeLightShader.Pass"};
     pass.material_set(*inst_.manager, volume_light_shader_materials_[layer]);
     pass.push_constant("light_index", layer);
+    pass.push_constant("volume_batch_size", volume_batch_size_);
+    pass.push_constant("volume_batch_offset", volume_batch_offset_);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
     pass.bind_resources(inst_.lights);
@@ -1794,10 +1796,23 @@ void LightModule::eval_volume_light_shaders(View &view, const int3 grid_size)
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     pass.bind_ssbo(LIGHT_BUF_SLOT, &volume_light_shader_light_buf_);
     pass.bind_image("out_light_shader_img", &volume_light_shader_tx_);
-    pass.dispatch(math::divide_ceil(grid_size, int3(VOLUME_GROUP_SIZE)));
+    pass.dispatch(math::divide_ceil(volume_batch_size_, int3(VOLUME_GROUP_SIZE)));
     inst_.manager->submit(pass, view);
   }
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+}
+
+void LightModule::submit_volume_scatter(View &view, PassSimple &scatter_pass, const int3 grid_size)
+{
+  for (int depth = 0; depth < grid_size.z; depth += volume_batch_size_.z) {
+    for (int row = 0; row < grid_size.y; row += volume_batch_size_.y) {
+      for (int column = 0; column < grid_size.x; column += volume_batch_size_.x) {
+        volume_batch_offset_ = int3(column, row, depth);
+        eval_volume_light_shaders(view);
+        inst_.manager->submit(scatter_pass, view);
+      }
+    }
+  }
 }
 
 void LightModule::eval_surfel_light_shaders(View &view,

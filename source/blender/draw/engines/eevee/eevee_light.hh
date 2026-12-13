@@ -212,6 +212,8 @@ class LightModule {
   Texture front_light_shader_tx_ = {"FrontLightShader"};
   Texture volume_light_shader_dummy_tx_ = {"VolumeLightShader.Dummy"};
   Texture volume_light_shader_tx_ = {"VolumeLightShader"};
+  int3 volume_batch_size_ = int3(1);
+  int3 volume_batch_offset_ = int3(0);
   Vector<std::unique_ptr<Framebuffer>> light_shader_fbs_;
   Vector<std::unique_ptr<Framebuffer>> front_light_shader_fbs_;
   Vector<GPUMaterial *> light_shader_materials_;
@@ -284,8 +286,8 @@ class LightModule {
                                Texture &position_tx,
                                Texture &normal_tx);
   void eval_uniform_light_shaders(View &view);
-  void sync_volume_light_shaders(const int3 grid_size);
-  void eval_volume_light_shaders(View &view, const int3 grid_size);
+  int3 sync_volume_light_shaders(const int3 grid_size);
+  void submit_volume_scatter(View &view, PassSimple &scatter_pass, const int3 grid_size);
   void eval_surfel_light_shaders(View &view,
                                  draw::StorageArrayBuffer<Surfel, 64> &surfels_buf,
                                  draw::StorageBuffer<CaptureInfoData> &capture_info_buf,
@@ -400,6 +402,8 @@ class LightModule {
 
   template<typename PassType> void bind_volume_light_shader_resources(PassType &pass)
   {
+    pass.push_constant("volume_batch_size", &volume_batch_size_);
+    pass.push_constant("volume_batch_offset", &volume_batch_offset_);
     pass.bind_texture(LIGHT_SHADER_TEX_SLOT,
                       (!volume_light_shader_valid_ || volume_light_shader_materials_.is_empty() ||
                        !volume_light_shader_tx_.is_valid()) ?
@@ -423,7 +427,7 @@ class LightModule {
   void light_shader_pass_sync(const int2 extent);
   void front_light_shader_pass_sync(const int2 extent);
   void uniform_light_shader_pass_sync();
-  void volume_light_shader_pass_sync(const int3 grid_size);
+  void eval_volume_light_shaders(View &view);
   void surfel_light_shader_pass_sync(uint surfel_len);
   void shape_display_pass_sync();
   void debug_pass_sync();
