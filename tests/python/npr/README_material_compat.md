@@ -4,6 +4,10 @@ These tests generate isolated scenes and compare rendered pixels. They cover nat
 
 `WITH_GPU_RENDER_TESTS` registers the self-contained tests in CTest for enabled OpenGL/Vulkan backends. Output and all Blender user resource directories are isolated per test. Each script can also run with `blender --background --factory-startup --gpu-backend <backend> --python <script>` after setting `BLENDER_USER_RESOURCES`, `BLENDER_USER_CONFIG`, `BLENDER_USER_SCRIPTS`, `BLENDER_USER_DATAFILES` and `BLENDER_USER_EXTENSIONS` to disposable directories. Set `BLENDER_TEST_OUTPUT_DIR` to retain generated renders and temporary blend files. Do not run factory-reset scripts against real user directories.
 
+`test_render_info_buffer_uv.py` compares absolute UV with current-pixel NPR and Filter reads.
+`WITH_GPU_RENDER_TESTS_HEADED` also registers `test_render_info_buffer_uv_viewport.py`, which
+reads pixels from a rendered camera viewport after changing its framing, extent and pixel size.
+
 The Windows-only `test_filter_scale_memory.py` additionally uses PowerShell 7 and Windows GPU Process Memory counters. It runs 300 distinct sizes in one persistent offscreen viewport; separate F12 renders cannot detect this cache-lifetime regression. `test_filter_stage_pool.py` checks actual GPU texture allocation logs: stable stages must stop allocating after warmup, and removing stage outputs must release their pools.
 
 `test_glsl_sampler_failure_memory.py` runs the sampler3D render regression and repeated failing/successful helper compilations in a guarded-memory child. The parent checks allocator diagnostics after child shutdown, since leaked `GPUNodeLink` allocations do not make Blender return a failing exit code. This covers orphan 3D Closure UV expressions, unused sampler placeholders and disconnected fallback outputs.

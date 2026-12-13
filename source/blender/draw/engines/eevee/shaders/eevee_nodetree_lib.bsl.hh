@@ -38,6 +38,10 @@ void input_aov_impl(uint hash, TextureHandle &color, TextureHandle &value);
 bool TextureHandle_is_scene_depth(TextureHandle tex);
 #endif
 
+#ifdef MAT_DEFERRED_NPR
+int2 npr_image_extent();
+#endif
+
 #ifdef MAT_FILTER
 int2 filter_graph_output_extent();
 bool TextureHandle_stores_transmittance_alpha(TextureHandle tex);

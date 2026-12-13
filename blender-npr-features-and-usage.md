@@ -390,9 +390,10 @@
 
 #### 说明
 
-- `Frag Coord.xy` 为归一化到 `0-1` 的屏幕 UV
+- `Frag Coord.xy` 为归一化的相机画幅坐标
 - `Frag Coord.z` 为当前片元深度
 - `Width` / `Height` 为当前渲染区域的像素尺寸
+- `Buffer UV.xy` 覆盖整个渲染缓冲区的 `0–1` 范围，Z 为零。在 NPR 树里可以接到 `Image Sample` 的 `UV` 模式 `Offset`，也可以先用 `Vector Math`、`Mapping` 或 GLSL 调整坐标。
 
 ### Scene Time
 

@@ -24,6 +24,8 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_output<decl::Vector>("Resolution"_ustr);
   b.add_output<decl::Float>("Current Sample"_ustr);
   b.add_output<decl::Float>("Total Samples"_ustr);
+  b.add_output<decl::Vector>("Buffer UV"_ustr)
+      .description("Normalized XY coordinates across the render buffer, with Z set to zero");
 }
 
 static int node_shader_gpu_render_info(GPUMaterial *mat,

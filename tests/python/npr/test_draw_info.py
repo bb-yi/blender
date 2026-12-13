@@ -196,7 +196,7 @@ def test_registration():
     query_count = len(node.outputs)
     ri = m.node_tree.nodes.new('ShaderNodeRenderInfo')
     assert [socket.name for socket in ri.outputs] == [
-        'Frag Coord', 'Width', 'Height', 'Resolution', 'Current Sample', 'Total Samples']
+        'Frag Coord', 'Width', 'Height', 'Resolution', 'Current Sample', 'Total Samples', 'Buffer UV']
     combine = m.node_tree.nodes.new('ShaderNodeCombineXYZ')
     for query, target in [('IMAGE_RENDER', 'X'), ('DEFERRED', 'Y'), ('OUTLINE_SHELL', 'Z')]:
         connect(m.node_tree, node.outputs[OUTPUTS[query]], combine.inputs[target])
