@@ -70,6 +70,8 @@ def test_raycast_attributes():
     paint.data.foreach_set('color', (.1, .3, .6, .7, .8, .4, .2, .3))
     byte = mesh.attributes.new('Byte', 'BYTE_COLOR', 'CORNER')
     byte.data.foreach_set('color_srgb', (.5, .5, .5, .4) * 6)
+    point_color = mesh.attributes.new('111', 'FLOAT_COLOR', 'POINT')
+    point_color.data.foreach_set('color', (.2, .5, .8, 1) * len(mesh.vertices))
     mesh.update()
     first = bpy.data.objects.new('Off-screen target', mesh)
     first.location.x = 10
@@ -165,6 +167,18 @@ def test_raycast_attributes():
         check('Named position follows the GPU limit surface', ray.outputs['UV'], (.5, .5, 0))
         first.location.z = -.125
         check('GPU subdivided attribute survives a transform', ray.outputs['UV'], (.5, .5, 0))
+
+        # Reading Object.data also evaluates CPU subdivision while GPU subdivision stays enabled.
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        assert len(first.evaluated_get(depsgraph).data.vertices) > len(mesh.vertices)
+        assert bpy.context.preferences.system.use_gpu_subdivision
+
+        item = ray.sample_attribute_items.new('RGBA', '111')
+        assert ray.inputs['111'].default_value == '111'
+        check('New color output after CPU subdivision', ray.outputs['111'], (.2, .5, .8))
+        item.name = 'Point Color'
+        assert ray.inputs['Point Color'].default_value == '111'
+        check('Renamed output keeps its attribute name', ray.outputs['Point Color'], (.2, .5, .8))
     finally:
         target.free()
 

@@ -180,10 +180,14 @@ void RayTraceModule::prepare_hardware_material_scene()
           const Mesh *evaluated = id_cast<Mesh *>(entry.hit_eval_object->data);
           if (evaluated) {
             const Mesh &draw_mesh = DRW_object_get_data_for_drawing<Mesh>(*entry.hit_eval_object);
-            if (draw_mesh.runtime->wrapper_type == ME_WRAPPER_TYPE_MDATA &&
-                !draw_mesh.runtime->edit_mesh)
+            const bool has_gpu_subdiv = BKE_subsurf_modifier_has_gpu_subdiv(evaluated);
+            const auto wrapper_type = draw_mesh.runtime->wrapper_type;
+            /* CPU evaluation can mark the coarse mesh as SUBD while GPU drawing still uses it. */
+            if (!draw_mesh.runtime->edit_mesh &&
+                (wrapper_type == ME_WRAPPER_TYPE_MDATA ||
+                 (has_gpu_subdiv && wrapper_type == ME_WRAPPER_TYPE_SUBD)))
             {
-              if (BKE_subsurf_modifier_has_gpu_subdiv(evaluated)) {
+              if (has_gpu_subdiv) {
                 source.subdiv_corners_num = draw::mesh_batch_cache_subdiv_corners_num(draw_mesh);
                 if (source.subdiv_corners_num != 0) {
                   source.mesh = &draw_mesh;

@@ -63,6 +63,7 @@ static void node_declare(NodeDeclarationBuilder &b)
       const UString output_identifier(
           RaycastSampleAttributeItemsAccessor::output_socket_identifier_for_item(item));
       panel.add_input<decl::String>(name, input_identifier)
+          .default_value(name.ref())
           .socket_name_ptr(
               &tree->id, *RaycastSampleAttributeItemsAccessor::item_srna, &item, "name")
           .optional_label();
