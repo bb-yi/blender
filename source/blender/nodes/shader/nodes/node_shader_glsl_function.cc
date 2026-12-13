@@ -189,6 +189,11 @@ namespace blender
 
     static std::string make_split_vec4_w_socket_identifier(const StringRef identifier);
 
+    static bool uses_matrix_columns(const bNode &node)
+    {
+      return (node_storage(node).flags & SHD_GLSL_FUNCTION_MATRIX_COLUMNS) != 0;
+    }
+
     static void node_storage_blend_read(bNodeTree& /*tree*/,
                                         bNode& node,
                                         BlendDataReader& reader)
@@ -197,17 +202,23 @@ namespace blender
       NodeShaderGLSLFunction& storage = node_storage(node);
       /* Early builds saved the unused Native setting with a split interface. The socket types
        * and labels are already available here, before the first declaration refresh. */
-      if (storage.interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE) {
-        for (const auto *sockets : {&node.inputs, &node.outputs}) {
-          for (const bNodeSocket &socket : *sockets) {
-            const bNodeSocket *w = socket.next;
-            if (w && STREQ(socket.idname, "NodeSocketVector") && STREQ(w->idname, "NodeSocketFloat") &&
-                StringRef(w->identifier) == make_split_vec4_w_socket_identifier(socket.identifier) &&
-                StringRef(w->name) == std::string(socket.name) + " W")
-            {
-              storage.interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
-              break;
-            }
+      for (const auto *sockets : {&node.inputs, &node.outputs}) {
+        for (const bNodeSocket &socket : *sockets) {
+          const StringRef identifier(socket.identifier);
+          if ((identifier.endswith("_c0") || identifier.endswith("_c1") ||
+               identifier.endswith("_c2") || identifier.endswith("_c3")) &&
+              (STREQ(socket.idname, "NodeSocketVector") || STREQ(socket.idname, "NodeSocketVector2D")))
+          {
+            storage.flags |= SHD_GLSL_FUNCTION_MATRIX_COLUMNS;
+            continue;
+          }
+          const bNodeSocket *w = socket.next;
+          if (storage.interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE && w &&
+              STREQ(socket.idname, "NodeSocketVector") && STREQ(w->idname, "NodeSocketFloat") &&
+              StringRef(w->identifier) == make_split_vec4_w_socket_identifier(identifier) &&
+              StringRef(w->name) == std::string(socket.name) + " W")
+          {
+            storage.interface_mode = SHD_GLSL_FUNCTION_INTERFACE_LEGACY;
           }
         }
       }
@@ -375,6 +386,7 @@ namespace blender
       std::string return_type_name;
       GLSLBoundaryType return_type = GLSLBoundaryType::Unsupported;
       bool native_vectors = false;
+      bool matrix_columns = false;
 
       bool split_return() const
       {
@@ -869,6 +881,8 @@ namespace blender
       return socket != nullptr && socket->is_directly_linked();
     }
 
+    static std::string matrix_column_identifier(StringRef identifier, int column);
+
     static bool glsl_function_input_is_directly_linked(const bNode& node,
       const GLSLFunctionParam& param)
     {
@@ -883,6 +897,18 @@ namespace blender
       }
       if (glsl_boundary_type_is_matrix(param.type))
       {
+        if (uses_matrix_columns(node)) {
+          for (const int column : IndexRange(glsl_matrix_columns(param.type))) {
+            const std::string name = matrix_column_identifier(param.identifier, column);
+            if (glsl_input_socket_is_directly_linked(node, name) ||
+                (param.type == GLSLBoundaryType::Mat4 &&
+                 glsl_input_socket_is_directly_linked(node, make_split_vec4_w_socket_identifier(name))))
+            {
+              return true;
+            }
+          }
+          return false;
+        }
         return glsl_input_socket_is_directly_linked(node, param.identifier);
       }
 
@@ -1783,6 +1809,11 @@ namespace blender
       }
       identifier.append(suffix);
       return identifier;
+    }
+
+    static std::string matrix_column_identifier(StringRef identifier, int column)
+    {
+      return make_derived_socket_identifier(identifier, "_c" + std::to_string(column));
     }
 
     static int make_panel_identifier(const StringRef name)
@@ -9096,10 +9127,24 @@ vec3 glsl_ambient_lighting()
     }
 
     static void append_wrapper_matrix_assignment(std::stringstream& ss,
+                                                 const bool matrix_columns,
                                                  const GLSLBoundaryType type,
                                                  const StringRef output_name,
                                                  const StringRef value_name)
     {
+      if (matrix_columns) {
+        for (const int column : IndexRange(glsl_matrix_columns(type))) {
+          const std::string name = matrix_column_identifier(output_name, column);
+          const std::string value = std::string(value_name) + "[" + std::to_string(column) + "]";
+          if (type == GLSLBoundaryType::Mat4) {
+            append_wrapper_split_vec4_assignment(ss, name, value);
+          }
+          else {
+            ss << "  " << name << " = " << value << ";\n";
+          }
+        }
+        return;
+      }
       ss << "  " << output_name << " = " << make_wrapper_matrix_output_expression(type, value_name)
          << ";\n";
     }
@@ -9122,6 +9167,18 @@ vec3 glsl_ambient_lighting()
       }
       if (glsl_boundary_type_is_matrix(param.type))
       {
+        if (uses_matrix_columns(node)) {
+          std::string expression = param.type_name + "(";
+          for (const int column : IndexRange(glsl_matrix_columns(param.type))) {
+            if (column != 0) {
+              expression += ", ";
+            }
+            const std::string name = matrix_column_identifier(argument_name, column);
+            expression += param.type == GLSLBoundaryType::Mat4 ?
+                              make_wrapper_split_vec4_expression(name) : name;
+          }
+          return expression + ")";
+        }
         return make_wrapper_matrix_constructor_expression(param.type, param.type_name, argument_name);
       }
       if (glsl_boundary_type_is_boolean_vector(param.type)) {
@@ -9303,16 +9360,19 @@ vec3 glsl_ambient_lighting()
           append_wrapper_output("vec3", name);
           append_wrapper_output("float", make_split_vec4_w_socket_identifier(name));
         };
-      auto append_wrapper_matrix_input = [&](const GLSLBoundaryType type, const StringRef name)
-        {
-          UNUSED_VARS(type);
-          append_wrapper_input("mat4", name);
-        };
-      auto append_wrapper_matrix_output = [&](const GLSLBoundaryType type, const StringRef name)
-        {
-          UNUSED_VARS(type);
-          append_wrapper_output("mat4", name);
-        };
+      auto append_wrapper_matrix = [&](GLSLBoundaryType type, StringRef name, const auto &append) {
+        if (!function.matrix_columns) {
+          append("mat4", name);
+          return;
+        }
+        for (const int column : IndexRange(glsl_matrix_columns(type))) {
+          const std::string identifier = matrix_column_identifier(name, column);
+          append(type == GLSLBoundaryType::Mat2 ? "vec2" : "vec3", identifier);
+          if (type == GLSLBoundaryType::Mat4) {
+            append("float", make_split_vec4_w_socket_identifier(identifier));
+          }
+        }
+      };
       for (const GLSLFunctionParam& param : function.params)
       {
         if (!glsl_param_has_input_socket(param))
@@ -9335,7 +9395,7 @@ vec3 glsl_ambient_lighting()
         }
         if (glsl_boundary_type_is_matrix(param.type))
         {
-          append_wrapper_matrix_input(param.type, input_name);
+          append_wrapper_matrix(param.type, input_name, append_wrapper_input);
           continue;
         }
         const GLSLSamplerSourceKind source_kind = sampler_source_kinds.lookup_ptr(param.name) ?
@@ -9359,7 +9419,7 @@ vec3 glsl_ambient_lighting()
         }
         else if (glsl_boundary_type_is_matrix(function.return_type))
         {
-          append_wrapper_matrix_output(function.return_type, "out_result");
+          append_wrapper_matrix(function.return_type, "out_result", append_wrapper_output);
         }
         else
         {
@@ -9385,7 +9445,7 @@ vec3 glsl_ambient_lighting()
         }
         else if (glsl_boundary_type_is_matrix(param.type))
         {
-          append_wrapper_matrix_output(param.type, make_wrapper_argument_name("out", param.name));
+          append_wrapper_matrix(param.type, make_wrapper_argument_name("out", param.name), append_wrapper_output);
         }
         else
         {
@@ -9489,7 +9549,7 @@ vec3 glsl_ambient_lighting()
       else if (glsl_boundary_type_is_matrix(function.return_type))
       {
         append_wrapper_matrix_assignment(
-          ss, function.return_type, "out_result", make_wrapper_temp_name("out_result"));
+          ss, function.matrix_columns, function.return_type, "out_result", make_wrapper_temp_name("out_result"));
       }
       else if (glsl_boundary_type_is_boolean_vector(function.return_type))
       {
@@ -9515,7 +9575,7 @@ vec3 glsl_ambient_lighting()
           else if (glsl_boundary_type_is_matrix(param.type))
           {
             append_wrapper_matrix_assignment(
-              ss, param.type, output_name, make_wrapper_temp_name(output_name));
+              ss, function.matrix_columns, param.type, output_name, make_wrapper_temp_name(output_name));
           }
           else if (glsl_boundary_type_is_boolean_vector(param.type))
           {
@@ -9555,7 +9615,7 @@ vec3 glsl_ambient_lighting()
       return false;
     }
 
-    static bool add_generated_boundary_identifiers(const bool native_vectors,
+    static bool add_generated_boundary_identifiers(const GLSLFunctionDefinition &function,
                                                    Set<std::string>& identifiers,
                                                    const GLSLBoundaryType type,
                                                    const StringRef base_identifier,
@@ -9566,7 +9626,20 @@ vec3 glsl_ambient_lighting()
       {
         return true;
       }
-      if (!native_vectors && type == GLSLBoundaryType::Vec4)
+      if (function.matrix_columns && glsl_boundary_type_is_matrix(type)) {
+        for (const int column : IndexRange(glsl_matrix_columns(type))) {
+          const std::string name = matrix_column_identifier(base_identifier, column);
+          if (!add_unique_generated_identifier(identifiers, name, scope, r_error) ||
+              (type == GLSLBoundaryType::Mat4 &&
+               !add_unique_generated_identifier(
+                   identifiers, make_split_vec4_w_socket_identifier(name), scope, r_error)))
+          {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (!function.native_vectors && type == GLSLBoundaryType::Vec4)
       {
         return add_unique_generated_identifier(
                  identifiers, std::string(base_identifier), scope, r_error) &&
@@ -9587,7 +9660,7 @@ vec3 glsl_ambient_lighting()
       for (const GLSLFunctionParam& param : function.params)
       {
         if (glsl_param_has_input_socket(param) &&
-            !add_generated_boundary_identifiers(function.native_vectors, input_socket_identifiers,
+            !add_generated_boundary_identifiers(function, input_socket_identifiers,
                                                 param.type,
                                                 param.identifier,
                                                 "input socket",
@@ -9598,7 +9671,7 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_output_socket(param))
         {
           const std::string output_identifier = make_socket_identifier("Out", param.name);
-          if (!add_generated_boundary_identifiers(function.native_vectors, output_socket_identifiers,
+          if (!add_generated_boundary_identifiers(function, output_socket_identifiers,
                                                  param.type,
                                                  output_identifier,
                                                  "output socket",
@@ -9609,7 +9682,7 @@ vec3 glsl_ambient_lighting()
         }
       }
 
-      if (!add_generated_boundary_identifiers(function.native_vectors, output_socket_identifiers,
+      if (!add_generated_boundary_identifiers(function, output_socket_identifiers,
                                              function.return_type,
                                              result_socket_identifier,
                                              "output socket",
@@ -9623,7 +9696,7 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_input_socket(param))
         {
           const std::string input_name = make_wrapper_argument_name("in", param.name);
-          if (!add_generated_boundary_identifiers(function.native_vectors,
+          if (!add_generated_boundary_identifiers(function,
                 wrapper_identifiers, param.type, input_name, "wrapper", r_error))
           {
             return false;
@@ -9632,7 +9705,7 @@ vec3 glsl_ambient_lighting()
         if (glsl_param_has_output_socket(param))
         {
           const std::string output_name = make_wrapper_argument_name("out", param.name);
-          if (!add_generated_boundary_identifiers(function.native_vectors,
+          if (!add_generated_boundary_identifiers(function,
                 wrapper_identifiers, param.type, output_name, "wrapper", r_error))
           {
             return false;
@@ -9657,7 +9730,7 @@ vec3 glsl_ambient_lighting()
         }
       }
 
-      if (!add_generated_boundary_identifiers(function.native_vectors,
+      if (!add_generated_boundary_identifiers(function,
             wrapper_identifiers, function.return_type, "out_result", "wrapper", r_error))
       {
         return false;
@@ -10096,6 +10169,7 @@ vec3 glsl_ambient_lighting()
         return analysis;
       }
       result.function.set_interface(node_storage(node).interface_mode == SHD_GLSL_FUNCTION_INTERFACE_NATIVE);
+      result.function.matrix_columns = uses_matrix_columns(node);
       if (!prepare_glsl_entry_interface(result.function, result.error) ||
           !resolve_glsl_bundle_types(tokens, result.function, result.error)) {
         return analysis;
@@ -10183,6 +10257,9 @@ vec3 glsl_ambient_lighting()
         if (!result.function.native_vectors && type == GLSLBoundaryType::Vec4) {
           return 2;
         }
+        if (result.function.matrix_columns && glsl_boundary_type_is_matrix(type)) {
+          return glsl_matrix_columns(type) * (type == GLSLBoundaryType::Mat4 ? 2 : 1);
+        }
         return 1;
       };
       output_count += count_boundary(
@@ -10210,7 +10287,8 @@ vec3 glsl_ambient_lighting()
 
       const std::string signature_key = build_function_signature_key(result.function) +
         build_glsl_closure_signature_key(result.closure_callbacks) +
-        (result.function.native_vectors ? "#native" : "");
+        (result.function.native_vectors ? "#native" : "") +
+        (result.function.matrix_columns ? "#columns" : "");
       const uint signature_hash = BLI_ghashutil_strhash_p(signature_key.c_str());
       result.signature_hash = int(signature_hash);
 
@@ -10223,6 +10301,9 @@ vec3 glsl_ambient_lighting()
       std::string source_hash_key = source;
       if (result.function.native_vectors) {
         source_hash_key += "\n#native";
+      }
+      if (result.function.matrix_columns) {
+        source_hash_key += "\n#columns";
       }
       if (!define_signature_key.empty())
       {
@@ -10413,6 +10494,9 @@ vec3 glsl_ambient_lighting()
          * unclamped entries can only cause a conservative miss, never alias distinct inputs. */
         const NodeShaderGLSLFunction &storage = node_storage(node);
         std::string defines = std::to_string(storage.interface_mode) + ";";
+        if (uses_matrix_columns(node)) {
+          defines += "columns;";
+        }
         if (storage.define_values != nullptr) {
           for (const int i : IndexRange(storage.define_values_num)) {
             const NodeShaderGLSLDefineValue &value = storage.define_values[i];
@@ -11059,6 +11143,24 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
 
       if (glsl_boundary_type_is_matrix(param.type))
       {
+        if (node && uses_matrix_columns(*node)) {
+          const int dimensions = glsl_matrix_columns(param.type);
+          for (const int column : IndexRange(dimensions)) {
+            const UString name(std::string(socket_name.c_str()) + " C" + std::to_string(column + 1));
+            const UString identifier(matrix_column_identifier(socket_identifier.c_str(), column));
+            if (dimensions == 4) {
+              add_split_vec4_declarations(name, identifier, float4(0.0f));
+            }
+            else if (is_output) {
+              b.add_output<decl::Vector>(name, identifier).dimensions(dimensions);
+            }
+            else {
+              auto &decl = b.add_input<decl::Vector>(name, identifier);
+              configure_vector_decl(decl, dimensions, float4(0.0f));
+            }
+          }
+          return;
+        }
         if (is_output)
         {
           b.add_output<decl::Matrix>(socket_name, socket_identifier);

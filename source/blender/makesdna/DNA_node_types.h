@@ -1494,6 +1494,7 @@ enum NodeGLSLFunctionParseStatus {
 enum NodeGLSLFunctionFlag {
   SHD_GLSL_FUNCTION_CODE_MODE = 1 << 0,
   SHD_GLSL_FUNCTION_EDIT_FUNCTION = 1 << 1,
+  SHD_GLSL_FUNCTION_MATRIX_COLUMNS = 1 << 3,
 };
 
 enum NodeGLSLFunctionDefineType {
