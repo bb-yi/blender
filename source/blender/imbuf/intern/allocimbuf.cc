@@ -15,6 +15,7 @@
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
+#include "IMB_volume.hh"
 #include "IMB_partial_update.hh"
 
 #include "IMB_colormanagement_intern.hh"
@@ -446,6 +447,7 @@ ImBuf *IMB_dupImBuf(const ImBuf *ibuf1)
   ibuf2->userflags = ibuf1->userflags;
   ibuf2->metadata_ptr = ibuf1->metadata_ptr;
   ibuf2->metadata_sharing_info = ibuf1->metadata_sharing_info;
+  ibuf2->volume = ibuf1->volume;
   ibuf2->ftype = ibuf1->ftype;
   ibuf2->foptions = ibuf1->foptions;
   ibuf2->filepath = ibuf1->filepath;
@@ -475,6 +477,11 @@ size_t IMB_get_size_in_memory(const ImBuf *ibuf)
   }
 
   size += channel_size * IMB_get_pixel_count(ibuf) * size_t(ibuf->channels);
+  if (ibuf->volume) {
+    for (const auto &level : ibuf->volume->levels) {
+      size += level.size();
+    }
+  }
 
   return size;
 }

@@ -678,7 +678,7 @@ void GLTexture::samplers_init()
                                              GL_LINEAR_MIPMAP_LINEAR :
                                              GL_LINEAR;
         const GLenum nearest_min_filter = (filtering & GPU_SAMPLER_FILTERING_MIPMAP) ?
-                                              GL_NEAREST_MIPMAP_LINEAR :
+                                              GL_NEAREST_MIPMAP_NEAREST :
                                               GL_NEAREST;
         const GLenum min_filter = (filtering & GPU_SAMPLER_FILTERING_LINEAR) ? linear_min_filter :
                                                                                nearest_min_filter;

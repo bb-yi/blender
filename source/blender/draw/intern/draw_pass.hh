@@ -1273,7 +1273,7 @@ inline void PassBase<T>::material_set(Manager &manager,
           BKE_image_acquire_gpu_material_cube_texture(tex->ima, iuser, deferred_texture_loading) :
           tex->use_3d_lut_strip ?
           BKE_image_acquire_gpu_material_3d_lut_texture(tex->ima, iuser, tex->lut_3d_width,
-              tex->lut_3d_height, tex->lut_3d_depth, deferred_texture_loading) :
+              tex->lut_3d_height, tex->lut_3d_depth, tex->volume_options, deferred_texture_loading) :
           BKE_image_acquire_gpu_material_texture(tex->ima, iuser, use_tile_mapping,
               deferred_texture_loading);
 
@@ -1292,6 +1292,7 @@ inline void PassBase<T>::material_set(Manager &manager,
         deferred.use_cube_strip = tex->use_cube_strip;
         deferred.use_3d_lut_strip = tex->use_3d_lut_strip;
         deferred.lut_dimensions = int3(tex->lut_3d_width, tex->lut_3d_height, tex->lut_3d_depth);
+        deferred.volume_options = tex->volume_options;
         bind_texture(tex->sampler_name, &deferred.texture, sampler_state);
         if (gputex.need_tile_mapping) {
           bind_texture(tex->tiled_mapping_name, &deferred.tile_mapping, sampler_state);

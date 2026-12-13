@@ -29,6 +29,7 @@
 
 #include "GPU_shader.hh"  /* for GPUShaderCreateInfo */
 #include "GPU_texture.hh" /* for GPUSamplerState */
+#include "BLI_volume_texture.hh"
 
 namespace blender {
 
@@ -572,6 +573,7 @@ struct GPUMaterialTexture {
   int lut_3d_width = 0;
   int lut_3d_height = 0;
   int lut_3d_depth = 0;
+  GPUVolumeOptions volume_options;
   gpu::Texture **colorband = nullptr;
   gpu::Texture **sky = nullptr;
   char sampler_name[32] = {};       /* Name of sampler in GLSL. */
@@ -887,7 +889,8 @@ GPUNodeLink *GPU_image_3d_lut_strip(GPUMaterial *mat,
                                     int width,
                                     int height,
                                     int depth,
-                                    GPUSamplerState sampler_state);
+                                    GPUSamplerState sampler_state,
+                                    const GPUVolumeOptions &options);
 void GPU_image_tiled(GPUMaterial *mat,
                      Image *ima,
                      ImageUser *iuser,

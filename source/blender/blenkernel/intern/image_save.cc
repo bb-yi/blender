@@ -348,7 +348,7 @@ static bool image_save_single(ReportList *reports,
   RenderResult *rr = nullptr;
   bool ok = false;
 
-  if (ibuf == nullptr || (!ibuf->byte_data() && !ibuf->float_data())) {
+  if (ibuf == nullptr || ibuf->volume || (!ibuf->byte_data() && !ibuf->float_data())) {
     BKE_image_release_ibuf(ima, ibuf, lock);
     return ok;
   }

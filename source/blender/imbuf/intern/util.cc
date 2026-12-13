@@ -61,6 +61,9 @@ const char *imb_ext_image[] = {
     ".hdr",
     /* #IMB_FTYPE_DDS */
     ".dds",
+#ifdef WITH_KTX
+    ".ktx2",
+#endif
 #ifdef WITH_IMAGE_CINEON
     /* #IMB_FTYPE_DPX */
     ".dpx",

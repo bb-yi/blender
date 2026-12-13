@@ -17,6 +17,7 @@
 #include "BLI_string_utf8.hh"
 
 #include "DNA_image_types.h"
+#include "DNA_node_types.h"
 
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
@@ -998,7 +999,44 @@ static PyObject *pygpu_texture_from_image(PyObject * /*self*/, PyObject *arg)
   return result;
 }
 
+PyDoc_STRVAR(pygpu_texture_from_volume_doc,
+             ".. function:: from_volume(image)\n"
+             "\n"
+             "   Share the native 3D texture and mip levels of a volume image.\n"
+             "\n"
+             "   :param image: A DDS or KTX2 volume.\n"
+             "   :type image: :class:`bpy.types.Image`\n"
+             "   :rtype: :class:`gpu.types.GPUTexture`\n");
+static PyObject *pygpu_texture_from_volume(PyObject * /*self*/, PyObject *arg)
+{
+  Image *image = static_cast<Image *>(PyC_RNA_AsPointer(arg, "Image"));
+  if (!image) {
+    return nullptr;
+  }
+  NodeShaderImageToClosure settings;
+  settings.use_mipmap = true;
+  ImageVolumeInfo info;
+  std::string error;
+  if (!BKE_image_volume_info(image, settings, info, error) || !info.native) {
+    PyErr_SetString(PyExc_ValueError, "Expected a loadable native 3D volume image");
+    return nullptr;
+  }
+  ImageUser iuser;
+  BKE_imageuser_default(&iuser);
+  gpu::Texture *tex = BKE_image_acquire_gpu_material_3d_lut_texture(
+                          image, &iuser, info.width, info.height, info.depth, info.options, false)
+                          .texture;
+  if (!tex) {
+    PyErr_SetString(PyExc_RuntimeError, "Could not acquire the 3D texture");
+    return nullptr;
+  }
+  PyObject *result = BPyGPUTexture_CreatePyObject(tex, true);
+  GPU_texture_free(tex);
+  return result;
+}
+
 static PyMethodDef pygpu_texture__m_methods[] = {
+    {"from_volume", static_cast<PyCFunction>(pygpu_texture_from_volume), METH_O, pygpu_texture_from_volume_doc},
     {"from_image",
      static_cast<PyCFunction>(pygpu_texture_from_image),
      METH_O,

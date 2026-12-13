@@ -214,6 +214,13 @@ const ImFileType IMB_FILE_TYPES[] = {
     },
 #endif
     {
+#ifdef WITH_KTX
+        nullptr, nullptr, imb_is_ktx2, imb_load_volume, nullptr, nullptr, nullptr, nullptr,
+        IM_FTYPE_FLOAT, eImFileTypeCapability::File | eImFileTypeCapability::Memory,
+        eImFileTypeCapability::Zero, IMB_FTYPE_KTX2, "KTX2", imb_file_extensions_ktx2, COLOR_ROLE_DATA,
+    },
+    {
+#endif
         /*init*/ imb_init_dds,
         /*exit*/ nullptr,
         /*is_a*/ imb_is_a_dds,

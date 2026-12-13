@@ -669,7 +669,13 @@ static void version_init_image_to_closure_node_storage(Main *bmain)
       if (node.type_legacy != SH_NODE_IMAGE_TO_CLOSURE) {
         continue;
       }
-      version_ensure_image_to_closure_node_storage(node);
+      NodeShaderImageToClosure *settings = version_ensure_image_to_closure_node_storage(node);
+      if (settings->texture_type == IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP) {
+        settings->gpu_format = 4;
+        settings->use_mipmap = 0;
+      }
+      settings->grid_columns = 1;
+      settings->grid_rows = 1;
     }
   }
   FOREACH_NODETREE_END;
@@ -1285,8 +1291,7 @@ void blo_do_versions_501(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
-  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 501, 44) ||
-      !DNA_struct_exists(fd->filesdna, "NodeShaderImageToClosure"))
+  if (!DNA_struct_member_exists(fd->filesdna, "NodeShaderImageToClosure", "int", "use_mipmap"))
   {
     version_init_image_to_closure_node_storage(bmain);
   }

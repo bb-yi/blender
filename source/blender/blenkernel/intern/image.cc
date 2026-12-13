@@ -1675,6 +1675,9 @@ static bool image_memorypack_imbuf(
 
 bool BKE_image_memorypack(Image *ima)
 {
+  if (BKE_image_is_volume(ima)) {
+    return false;
+  }
   bool ok = true;
 
   image_free_packedfiles(ima);

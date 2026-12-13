@@ -806,7 +806,8 @@ static GPUMaterialTexture *gpu_node_graph_add_texture(GPUNodeGraph *graph,
                                                       int lut_3d_height,
                                                       int lut_3d_depth,
                                                       GPUSamplerState sampler_state,
-                                                      bool use_cube_strip = false)
+                                                      bool use_cube_strip = false,
+                                                      const GPUVolumeOptions &options = {})
 {
   if (!use_3d_lut_strip) {
     lut_3d_width = 0;
@@ -827,6 +828,7 @@ static GPUMaterialTexture *gpu_node_graph_add_texture(GPUNodeGraph *graph,
         tex->use_3d_lut_strip == use_3d_lut_strip && tex->use_cube_strip == use_cube_strip &&
         tex->lut_3d_width == lut_3d_width && tex->lut_3d_height == lut_3d_height &&
         tex->lut_3d_depth == lut_3d_depth &&
+        tex->volume_options == options &&
         tex->sampler_state == sampler_state && gpu_image_user_match(tex, iuser))
     {
       break;
@@ -849,6 +851,7 @@ static GPUMaterialTexture *gpu_node_graph_add_texture(GPUNodeGraph *graph,
     tex->lut_3d_width = lut_3d_width;
     tex->lut_3d_height = lut_3d_height;
     tex->lut_3d_depth = lut_3d_depth;
+    tex->volume_options = options;
     tex->sampler_state = sampler_state;
     SNPRINTF(tex->sampler_name, "samp%d", num_textures);
     if (is_tiled) {
@@ -1040,13 +1043,14 @@ GPUNodeLink *GPU_image_3d_lut_strip(GPUMaterial *mat,
                                     const int width,
                                     const int height,
                                     const int depth,
-                                    GPUSamplerState sampler_state)
+                                    GPUSamplerState sampler_state,
+                                    const GPUVolumeOptions &options)
 {
   GPUNodeGraph *graph = gpu_material_node_graph(mat);
   GPUNodeLink *link = gpu_node_link_create();
   link->link_type = GPU_NODE_LINK_IMAGE;
   link->texture = gpu_node_graph_add_texture(
-      graph, ima, iuser, nullptr, nullptr, false, true, width, height, depth, sampler_state);
+      graph, ima, iuser, nullptr, nullptr, false, true, width, height, depth, sampler_state, false, options);
   return link;
 }
 

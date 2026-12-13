@@ -87,6 +87,12 @@ struct ImFileColorSpace {
 };
 
 extern const ImFileType IMB_FILE_TYPES[];
+bool imb_is_volume_dds(const uchar *mem, size_t size);
+ImBuf *imb_load_volume(const uchar *mem, size_t size, ImBufFlags flags, ImFileColorSpace &space);
+#ifdef WITH_KTX
+bool imb_is_ktx2(const uchar *mem, size_t size);
+extern const char *imb_file_extensions_ktx2[];
+#endif
 extern const ImFileType *IMB_FILE_TYPES_LAST;
 
 const ImFileType *IMB_file_type_from_ftype(eImbFileType ftype);

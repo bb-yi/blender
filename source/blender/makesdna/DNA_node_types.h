@@ -685,6 +685,9 @@ enum {
 enum {
   IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO = 0,
   IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL = 1,
+  IMA_VOLUME_HORIZONTAL = 2,
+  IMA_VOLUME_VERTICAL = 3,
+  IMA_VOLUME_GRID = 4,
 };
 
 /* image texture */
@@ -3024,6 +3027,10 @@ struct NodeShaderImageToClosure {
   int texture_width = 16;
   int texture_height = 16;
   int texture_depth = 16;
+  int grid_columns = 1;
+  int grid_rows = 1;
+  int gpu_format = 0;
+  int use_mipmap = 0;
   char _pad[4] = {};
 };
 

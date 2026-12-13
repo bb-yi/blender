@@ -91,6 +91,7 @@ class Manager {
     bool use_3d_lut_strip = false;
     bool use_cube_strip = false;
     int3 lut_dimensions = int3(0);
+    GPUVolumeOptions volume_options;
 
     /* Loaded textures. */
     gpu::Texture *texture = nullptr;

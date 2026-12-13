@@ -1853,9 +1853,10 @@ void MTLContext::sampler_state_cache_init()
         descriptor.magFilter = (filtering & GPU_SAMPLER_FILTERING_LINEAR) ?
                                    MTLSamplerMinMagFilterLinear :
                                    MTLSamplerMinMagFilterNearest;
-        descriptor.mipFilter = (filtering & GPU_SAMPLER_FILTERING_MIPMAP) ?
-                                   MTLSamplerMipFilterLinear :
-                                   MTLSamplerMipFilterNotMipmapped;
+        descriptor.mipFilter = !(filtering & GPU_SAMPLER_FILTERING_MIPMAP) ?
+                                   MTLSamplerMipFilterNotMipmapped :
+                               (filtering & GPU_SAMPLER_FILTERING_LINEAR) ?
+                                   MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
         descriptor.lodMinClamp = -1000;
         descriptor.lodMaxClamp = 1000;
         float aniso_filter = min_ff(float(GPU_anisotropic_samples_get(filtering)), 16.0f);

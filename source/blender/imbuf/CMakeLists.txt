@@ -26,6 +26,7 @@ set(SRC
   intern/format_avif.cc
   intern/format_bmp.cc
   intern/format_dds.cc
+  intern/format_volume.cc
   intern/format_hdr.cc
   intern/format_iris.cc
   intern/format_jpeg.cc
@@ -56,6 +57,7 @@ set(SRC
   IMB_imbuf.hh
   IMB_imbuf_enums.h
   IMB_imbuf_types.hh
+  IMB_volume.hh
   IMB_interp.hh
   IMB_metadata.hh
   IMB_openexr.hh
@@ -87,6 +89,7 @@ set(LIB
   PRIVATE bf::dependencies::zlib
   PRIVATE bf::dependencies::openimageio
   PRIVATE bf::dependencies::jpeg
+  PRIVATE bf::dependencies::optional::ktx
 )
 
 if(WITH_IMAGE_OPENJPEG)

@@ -268,7 +268,8 @@ static bool image_paint_poll_ex(bContext *C, bool check_tool)
 
   if (SpaceImage *sima = CTX_wm_space_image(C)) {
     if (sima->image != nullptr &&
-        (!ID_IS_EDITABLE(sima->image) || ID_IS_OVERRIDE_LIBRARY(sima->image)))
+        (!ID_IS_EDITABLE(sima->image) || ID_IS_OVERRIDE_LIBRARY(sima->image) ||
+         BKE_image_is_volume(sima->image)))
     {
       return false;
     }

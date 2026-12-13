@@ -28,6 +28,7 @@
 #include "BLO_read_write.hh"
 
 #include "BKE_image.hh"
+#include "BKE_image_gpu.hh"
 #include "BKE_idtype.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_library.hh"
@@ -934,13 +935,6 @@ namespace blender
       return id_cast<Image*>(link.fromnode->id);
     }
 
-    struct ResolvedLut3DStripDimensions
-    {
-      int width = 0;
-      int height = 0;
-      int depth = 0;
-    };
-
     static const NodeShaderImageToClosure* image_to_closure_storage(const bNode& node)
     {
       return static_cast<const NodeShaderImageToClosure*>(node.storage);
@@ -950,12 +944,6 @@ namespace blender
     {
       const NodeShaderImageToClosure* storage = image_to_closure_storage(node);
       return storage ? storage->texture_type : IMA_IMAGE_TO_CLOSURE_TEXTURE_2D;
-    }
-
-    static int image_to_closure_texture_size_mode(const bNode& node)
-    {
-      const NodeShaderImageToClosure* storage = image_to_closure_storage(node);
-      return storage ? storage->texture_size_mode : IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO;
     }
 
     static int image_to_closure_interpolation(const bNode& node)
@@ -968,82 +956,6 @@ namespace blender
     {
       const NodeShaderImageToClosure* storage = image_to_closure_storage(node);
       return storage ? storage->extension : SHD_IMAGE_EXTENSION_REPEAT;
-    }
-
-    static bool resolve_3d_lut_strip_dimensions(const bNode& image_to_closure_node,
-      const Image& image,
-      ResolvedLut3DStripDimensions& r_dimensions,
-      std::string& r_error)
-    {
-      if (image.source == IMA_SRC_TILED)
-      {
-        r_error = "3D LUT Strip does not support UDIM tiled images";
-        return false;
-      }
-
-      ImageUser iuser = {};
-      BKE_imageuser_default(&iuser);
-      void* lock = nullptr;
-      ImBuf* ibuf = BKE_image_acquire_ibuf(const_cast<Image*>(&image), &iuser, &lock);
-      if (ibuf == nullptr)
-      {
-        BKE_image_release_ibuf(const_cast<Image*>(&image), ibuf, lock);
-        r_error = "Could not load the 3D LUT Strip image";
-        return false;
-      }
-
-      const int width = ibuf->x;
-      const int height = ibuf->y;
-      const int max_size = GPU_max_texture_3d_size();
-      BKE_image_release_ibuf(const_cast<Image*>(&image), ibuf, lock);
-
-      if (image_to_closure_texture_size_mode(image_to_closure_node) ==
-          IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL)
-      {
-        const NodeShaderImageToClosure* storage = image_to_closure_storage(image_to_closure_node);
-        const int lut_width = storage ? storage->texture_width : 16;
-        const int lut_height = storage ? storage->texture_height : 16;
-        const int lut_depth = storage ? storage->texture_depth : 16;
-        if (lut_width <= 0 || lut_height <= 0 || lut_depth <= 0)
-        {
-          r_error = "Manual 3D LUT Strip dimensions must be greater than zero";
-          return false;
-        }
-        if (int64_t(width) != int64_t(lut_width) * int64_t(lut_depth) ||
-            height != lut_height)
-        {
-          r_error =
-            "Manual 3D LUT Strip dimensions require source width = Width * Depth and source "
-            "height = Height";
-          return false;
-        }
-        if (max_size > 0 &&
-            (lut_width > max_size || lut_height > max_size || lut_depth > max_size))
-        {
-          r_error = "Manual 3D LUT Strip dimensions exceed the GPU 3D texture limit";
-          return false;
-        }
-        r_dimensions.width = lut_width;
-        r_dimensions.height = lut_height;
-        r_dimensions.depth = lut_depth;
-        return true;
-      }
-
-      if (height <= 0 || int64_t(width) != int64_t(height) * int64_t(height))
-      {
-        r_error =
-          "Auto 3D LUT Strip images must be horizontal cubic strips where width = height * height";
-        return false;
-      }
-      if (max_size > 0 && height > max_size)
-      {
-        r_error = "3D LUT Strip size exceeds the GPU 3D texture limit";
-        return false;
-      }
-      r_dimensions.width = height;
-      r_dimensions.height = height;
-      r_dimensions.depth = height;
-      return true;
     }
 
     static GPUSamplerState sampler_state_from_image_to_closure_node(const bNode& node)
@@ -1086,6 +998,9 @@ namespace blender
         sampler_state.filtering = GPU_SAMPLER_FILTERING_MIPMAP;
       }
 
+      if (use_3d_lut_strip && image_to_closure_storage(node)->use_mipmap) {
+        sampler_state.filtering = sampler_state.filtering | GPU_SAMPLER_FILTERING_MIPMAP;
+      }
       return sampler_state;
     }
 
@@ -12828,13 +12743,13 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         stack.link = GPU_image(mat, image, nullptr, sampler_state);
         break;
       case IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP: {
-        file_ns::ResolvedLut3DStripDimensions dimensions;
-        if (!file_ns::resolve_3d_lut_strip_dimensions(source, *image, dimensions, r_error)) {
+        ImageVolumeInfo dimensions;
+        if (!BKE_image_volume_info(image, *file_ns::image_to_closure_storage(source), dimensions, r_error)) {
           return false;
         }
         stack.type = GPU_TEX3D;
         stack.link = GPU_image_3d_lut_strip(mat, image, nullptr, dimensions.width,
-                                          dimensions.height, dimensions.depth, sampler_state);
+                                          dimensions.height, dimensions.depth, sampler_state, dimensions.options);
         break;
       }
       case IMA_IMAGE_TO_CLOSURE_TEXTURE_CUBE_STRIP:

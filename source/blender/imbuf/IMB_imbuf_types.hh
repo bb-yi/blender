@@ -21,6 +21,7 @@
 #include "IMB_imbuf_enums.h"
 
 #include <atomic>
+#include <memory>
 #include <string>
 
 namespace blender {
@@ -35,6 +36,7 @@ struct Tracker;
 }
 
 namespace imbuf {
+struct Volume;
 using ChangesetID = int64_t;
 }
 
@@ -229,6 +231,7 @@ struct ImBuf {
    * \note Formats that support higher more than 8 but channels load as floats.
    */
   ImBufFloatBuffer float_buffer;
+  std::shared_ptr<const imbuf::Volume> volume;
 
   /** Image buffer on the GPU. */
   ImBufGPU gpu;

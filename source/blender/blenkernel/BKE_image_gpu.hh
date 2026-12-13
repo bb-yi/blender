@@ -12,6 +12,8 @@
  */
 
 #include <cstdint>
+#include <string>
+#include "BLI_volume_texture.hh"
 
 namespace blender {
 
@@ -23,6 +25,18 @@ struct ImBuf;
 struct Image;
 struct ImageTile;
 struct ImageUser;
+struct NodeShaderImageToClosure;
+struct ImageVolumeInfo {
+  int width = 0, height = 0, depth = 0;
+  int levels = 0;
+  int64_t bytes = 0;
+  bool native = false, embedded = false;
+  const char *format_name = "";
+  GPUVolumeOptions options;
+};
+bool BKE_image_volume_info(Image *image, const NodeShaderImageToClosure &settings,
+                           ImageVolumeInfo &result, std::string &error);
+bool BKE_image_is_volume(Image *image);
 struct Main;
 
 /**
@@ -64,7 +78,8 @@ ImageGPUTextures BKE_image_acquire_gpu_material_cube_texture(Image *image,
                                                             ImageUser *iuser,
                                                             bool try_only);
 ImageGPUTextures BKE_image_acquire_gpu_material_3d_lut_texture(
-    Image *image, ImageUser *iuser, int width, int height, int depth, bool try_only);
+    Image *image, ImageUser *iuser, int width, int height, int depth,
+    const GPUVolumeOptions &options, bool try_only);
 
 void BKE_image_free_gpu_3d_lut_textures(Image *image);
 

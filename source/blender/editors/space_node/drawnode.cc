@@ -20,6 +20,8 @@
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
 #include "BKE_image.hh"
+#include "BKE_image_gpu.hh"
+#include <fmt/format.h>
 #include "BKE_main.hh"
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
@@ -432,7 +434,7 @@ static void node_shader_buts_tex_environment_ex(ui::Layout &layout, bContext *C,
   layout.prop(ptr, "projection", DEFAULT_FLAGS, IFACE_("Projection"), ICON_NONE);
 }
 
-static void node_shader_buts_image_to_closure(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+static void node_shader_buts_image_to_closure(ui::Layout &layout, bContext *C, PointerRNA *ptr, bool advanced = false)
 {
   PointerRNA imaptr = RNA_pointer_get(ptr, "image");
   template_id(&layout, C, ptr, "image", "IMAGE_OT_new", "IMAGE_OT_open", nullptr);
@@ -446,17 +448,48 @@ static void node_shader_buts_image_to_closure(ui::Layout &layout, bContext *C, P
     return;
   }
 
-  layout.prop(ptr, "texture_type", DEFAULT_FLAGS, IFACE_("Texture Type"), ICON_NONE);
-  if (RNA_enum_get(ptr, "texture_type") == IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP) {
-    layout.prop(ptr, "texture_size_mode", DEFAULT_FLAGS, IFACE_("Size Mode"), ICON_NONE);
-    if (RNA_enum_get(ptr, "texture_size_mode") == IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL) {
-      layout.prop(ptr, "texture_width", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
-      layout.prop(ptr, "texture_height", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
-      layout.prop(ptr, "texture_depth", DEFAULT_FLAGS, IFACE_("Depth"), ICON_NONE);
+  const bool volume = RNA_enum_get(ptr, "texture_type") == IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP;
+  ImageVolumeInfo info;
+  std::string error;
+  const auto *settings = static_cast<const NodeShaderImageToClosure *>(ptr->data_as<bNode>()->storage);
+  if (volume && settings) {
+    BKE_image_volume_info(static_cast<Image *>(imaptr.data), *settings, info, error);
+  }
+  ui::Layout &type = layout.row(false);
+  type.enabled_set(!info.native);
+  type.prop(ptr, "texture_type", DEFAULT_FLAGS, IFACE_("Texture Type"), ICON_NONE);
+  if (volume) {
+    if (!info.native) {
+      layout.prop(ptr, "texture_layout", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+      const int mode = RNA_enum_get(ptr, "texture_layout");
+      if (mode == IMA_VOLUME_GRID) {
+        layout.prop(ptr, "grid_columns", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+        layout.prop(ptr, "grid_rows", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+      }
+      if (mode == IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL) {
+        layout.prop(ptr, "texture_width", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
+        layout.prop(ptr, "texture_height", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
+      }
+      if (mode != IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO) {
+        layout.prop(ptr, "texture_depth", DEFAULT_FLAGS, IFACE_("Depth"), ICON_NONE);
+      }
+    }
+    if (advanced) {
+      layout.prop(ptr, "gpu_format", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+    }
+    if (info.levels) {
+      layout.label(fmt::format("{} × {} × {} · {}", info.width, info.height, info.depth, info.format_name), ICON_NONE);
+      if (advanced) {
+        layout.label(fmt::format("{:.2f} MiB · {}", double(info.bytes) / 1048576.0,
+                                 !info.options.mipmap ? IFACE_("Off") : info.embedded ? IFACE_("Embedded") : IFACE_("Generated")), ICON_NONE);
+      }
+    }
+    else {
+      layout.label(error, ICON_ERROR);
     }
   }
 
-  if (imaptr.data) {
+  if (!info.native) {
     Image *image = static_cast<Image *>(imaptr.data);
     PointerRNA colorspace_settings_ptr = RNA_pointer_get(&imaptr, "colorspace_settings");
     ui::Layout &split = layout.split(0.33f, true);
@@ -479,6 +512,13 @@ static void node_shader_buts_image_to_closure(ui::Layout &layout, bContext *C, P
   }
   layout.prop(ptr, "interpolation", DEFAULT_FLAGS, "", ICON_NONE);
   layout.prop(ptr, "extension", DEFAULT_FLAGS, "", ICON_NONE);
+  if (volume) {
+    ui::Layout &row = layout.row(true);
+    row.prop(ptr, "use_mipmap", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+    if (info.levels) {
+      row.label(std::to_string(info.levels), ICON_NONE);
+    }
+  }
 }
 
 static void node_shader_buts_displacement(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
@@ -549,7 +589,12 @@ static void node_shader_set_butfunc(bke::bNodeType *ntype)
       ntype->draw_buttons_ex = node_shader_buts_tex_environment_ex;
       break;
     case SH_NODE_IMAGE_TO_CLOSURE:
-      ntype->draw_buttons = node_shader_buts_image_to_closure;
+      ntype->draw_buttons = [](ui::Layout &layout, bContext *context, PointerRNA *ptr) {
+        node_shader_buts_image_to_closure(layout, context, ptr);
+      };
+      ntype->draw_buttons_ex = [](ui::Layout &layout, bContext *context, PointerRNA *ptr) {
+        node_shader_buts_image_to_closure(layout, context, ptr, true);
+      };
       break;
     case SH_NODE_DISPLACEMENT:
     case SH_NODE_VECTOR_DISPLACEMENT:

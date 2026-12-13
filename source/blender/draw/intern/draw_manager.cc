@@ -855,7 +855,7 @@ void Manager::load_deferred_textures()
         deferred->use_3d_lut_strip ?
         BKE_image_acquire_gpu_material_3d_lut_texture(deferred->image,
             deferred->image_user, deferred->lut_dimensions.x, deferred->lut_dimensions.y,
-            deferred->lut_dimensions.z, false) :
+            deferred->lut_dimensions.z, deferred->volume_options, false) :
         BKE_image_acquire_gpu_material_texture(
             deferred->image, deferred->image_user, deferred->use_tile_mapping, false);
     deferred->texture = textures.texture;

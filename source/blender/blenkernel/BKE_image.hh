@@ -15,6 +15,7 @@
 #include "BLI_string_ref.hh"
 
 #include "IMB_imbuf_enums.h"
+#include "BLI_volume_texture.hh"
 
 #include <cstdint>
 #include <limits>
@@ -68,6 +69,7 @@ struct ImageRuntimeGPUTexture3DLutStrip {
   int height = 0;
   int depth = 0;
   bool is_cube = false;
+  GPUVolumeOptions volume_options;
 };
 
 struct ImageRuntime {

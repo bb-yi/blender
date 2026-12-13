@@ -41,6 +41,7 @@
 #include "BKE_global.hh"
 #include "BKE_icons.hh"
 #include "BKE_image.hh"
+#include "BKE_image_gpu.hh"
 #include "BKE_image_format.hh"
 #include "BKE_image_save.hh"
 #include "BKE_layer.hh"
@@ -263,7 +264,7 @@ static bool image_from_context_editable_has_data_poll_active_tile(bContext *C)
 {
   Image *ima = image_from_context(C);
 
-  if (ima && !ID_IS_EDITABLE(&ima->id)) {
+  if (ima && (!ID_IS_EDITABLE(&ima->id) || BKE_image_is_volume(ima))) {
     CTX_wm_operator_poll_msg_set(C, "Image is not editable");
     return false;
   }
@@ -2165,7 +2166,7 @@ static void image_save_as_draw(bContext *C, wmOperator *op)
 
 static bool image_save_as_poll(bContext *C)
 {
-  if (!image_from_context_has_data_poll(C)) {
+  if (!image_from_context_has_data_poll(C) || BKE_image_is_volume(image_from_context(C))) {
     return false;
   }
 
@@ -2254,7 +2255,7 @@ static bool image_file_format_writable(Image *ima, ImageUser *iuser)
 static bool image_save_poll(bContext *C)
 {
   /* Can't save if there are no pixels. */
-  if (image_from_context_has_data_poll(C) == false) {
+  if (!image_from_context_has_data_poll(C) || BKE_image_is_volume(image_from_context(C))) {
     return false;
   }
 

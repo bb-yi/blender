@@ -7,6 +7,8 @@
  */
 
 #include <mutex>
+#include <bit>
+#include <vector>
 
 #include "MEM_guardedalloc.h"
 
@@ -21,6 +23,8 @@
 #include "BLI_time.hh"
 
 #include "DNA_image_types.h"
+#include "DNA_node_types.h"
+#include "IMB_volume.hh"
 
 #include "IMB_cache.hh"
 #include "IMB_colormanagement.hh"
@@ -143,21 +147,96 @@ bool BKE_image_has_gpu_texture_premultiplied_alpha(Image *image, ImBuf *ibuf)
 
 /** \} */
 
-static bool image_gpu_3d_lut_strip_dimensions_valid(const ImBuf *ibuf,
-                                                    const int width,
-                                                    const int height,
-                                                    const int depth)
+bool BKE_image_is_volume(Image *image)
 {
-  if (ibuf == nullptr || width <= 0 || height <= 0 || depth <= 0) {
+  if (!image || image->source != IMA_SRC_FILE) {
     return false;
   }
-  if (int64_t(ibuf->x) != int64_t(width) * int64_t(depth) || ibuf->y != height)
-  {
+  void *lock = nullptr;
+  ImBuf *buffer = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  const bool result = buffer && buffer->volume;
+  BKE_image_release_ibuf(image, buffer, lock);
+  return result;
+}
+
+static gpu::TextureFormat volume_format(int channels, int bytes)
+{
+  using Format = gpu::TextureFormat;
+  if (bytes == 1) {
+    return channels == 1 ? Format::UNORM_8 : channels == 2 ? Format::UNORM_8_8 : Format::UNORM_8_8_8_8;
+  }
+  if (bytes == 2) {
+    return channels == 1 ? Format::SFLOAT_16 : channels == 2 ? Format::SFLOAT_16_16 : Format::SFLOAT_16_16_16_16;
+  }
+  return channels == 1 ? Format::SFLOAT_32 : Format::SFLOAT_32_32_32_32;
+}
+
+bool BKE_image_volume_info(Image *image, const NodeShaderImageToClosure &settings,
+                           ImageVolumeInfo &result, std::string &error)
+{
+  if (!image || image->source == IMA_SRC_TILED) {
+    error = "Choose a non-UDIM image";
     return false;
   }
-  const int max_size = GPU_max_texture_3d_size();
-  if (max_size > 0 && (width > max_size || height > max_size || depth > max_size)) {
+  void *lock = nullptr;
+  ImBuf *buffer = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  if (!buffer) {
+    BKE_image_release_ibuf(image, buffer, lock);
+    error = "Could not load the 3D texture";
     return false;
+  }
+  const int source_width = buffer->x, source_height = buffer->y;
+  const auto native = buffer->volume;
+  const int source_bytes = native ? native->component_size :
+                           !buffer->float_data() ? 1 : (buffer->foptions.flag & OPENEXR_HALF) ? 2 : 4;
+  BKE_image_release_ibuf(image, buffer, lock);
+  auto &options = result.options;
+  options.mipmap = settings.use_mipmap != 0;
+  options.format = settings.gpu_format;
+  result.native = bool(native);
+  if (native) {
+    result.width = native->width;
+    result.height = native->height;
+    result.depth = native->depth;
+    result.embedded = native->levels.size() > 1;
+  }
+  else {
+    const int layout = settings.texture_size_mode;
+    result.depth = layout == IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO ? source_height : settings.texture_depth;
+    options.columns = layout == IMA_VOLUME_GRID ? settings.grid_columns : layout == IMA_VOLUME_VERTICAL ? 1 : result.depth;
+    options.rows = layout == IMA_VOLUME_GRID ? settings.grid_rows : layout == IMA_VOLUME_VERTICAL ? result.depth : 1;
+    if (options.columns <= 0 || options.rows <= 0 || result.depth <= 0 ||
+        int64_t(options.columns) * options.rows < result.depth ||
+        source_width % options.columns || source_height % options.rows) {
+      error = "Slice layout must divide the image and contain all depth slices";
+      return false;
+    }
+    result.width = source_width / options.columns;
+    result.height = source_height / options.rows;
+    if (layout == IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_AUTO && result.width != source_height) {
+      error = "Auto requires a horizontal cube strip";
+      return false;
+    }
+    if (layout == IMA_IMAGE_TO_CLOSURE_3D_LUT_SIZE_MANUAL &&
+        (settings.texture_width != result.width || settings.texture_height != result.height)) {
+      error = "Manual dimensions do not match the strip";
+      return false;
+    }
+  }
+  const int largest = std::max({result.width, result.height, result.depth});
+  const int limit = GPU_max_texture_3d_size();
+  if (limit > 0 && largest > limit) {
+    error = "3D texture exceeds GPU dimensions";
+    return false;
+  }
+  const int channels = native && !options.format ? native->channels : 4;
+  const int bytes = options.format ? options.format : source_bytes;
+  result.format_name = GPU_texture_format_name(volume_format(channels, bytes));
+  result.levels = !options.mipmap ? 1 : result.embedded ? int(native->levels.size()) :
+                                                          int(std::bit_width(uint(largest)));
+  for (int level = 0; level < result.levels; level++) {
+    result.bytes += int64_t(std::max(1, result.width >> level)) * std::max(1, result.height >> level) *
+                    std::max(1, result.depth >> level) * bytes * channels;
   }
   return true;
 }
@@ -166,68 +245,59 @@ static gpu::Texture *image_gpu_texture_3d_lut_strip_create(Image *ima,
                                                            ImBuf *ibuf,
                                                            const int width,
                                                            const int height,
-                                                           const int depth)
+                                                           const int depth,
+                                                           const GPUVolumeOptions &options)
 {
-  if (!image_gpu_3d_lut_strip_dimensions_valid(ibuf, width, height, depth)) {
-    CLOG_ERROR(&LOG,
-               "Image '%s' is not a valid horizontal 3D LUT strip for dimensions %dx%dx%d. "
-               "Expected source width = width * depth and source height = height.",
-               ima->id.name + 2,
-               width,
-               height,
-               depth);
+  const auto &native = ibuf->volume;
+  if (native ? (options.columns || native->width != width || native->height != height || native->depth != depth) :
+               (int64_t(width) * options.columns != ibuf->x || int64_t(height) * options.rows != ibuf->y)) {
+    CLOG_ERROR(&LOG, "Image '%s' changed volume dimensions", ima->id.name + 2);
     return nullptr;
   }
-  const int64_t voxel_count = int64_t(width) * int64_t(height) * int64_t(depth);
-  if (voxel_count <= 0 || voxel_count > int64_t(SIZE_MAX / sizeof(float[4]))) {
-    CLOG_ERROR(&LOG,
-               "Image '%s' 3D LUT Strip dimensions %dx%dx%d are too large.",
-               ima->id.name + 2,
-               width,
-               height,
-               depth);
+  const int source_bytes = native ? native->component_size :
+                           !ibuf->float_data() ? 1 : (ibuf->foptions.flag & OPENEXR_HALF) ? 2 : 4;
+  const int channels = native && !options.format ? native->channels : 4;
+  const int bytes = options.format ? options.format : source_bytes;
+  const int uploaded = options.mipmap && native ? int(native->levels.size()) : 1;
+  const int levels = options.mipmap && uploaded == 1 ? int(std::bit_width(uint(std::max({width, height, depth})))) : uploaded;
+  gpu::Texture *tex = GPU_texture_create_3d(ima->id.name + 2, width, height, depth, levels,
+                                            volume_format(channels, bytes), GPU_TEXTURE_USAGE_SHADER_READ, nullptr);
+  if (!tex) {
     return nullptr;
   }
-
-  float *strip_buffer = MEM_new_array_uninitialized<float>(
-      4 * size_t(ibuf->x) * size_t(ibuf->y), __func__);
-  if (strip_buffer == nullptr) {
-    return nullptr;
-  }
-
-  const bool store_premultiplied = BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf);
-  IMB_colormanagement_imbuf_to_float_texture(
-      strip_buffer, 0, 0, ibuf->x, ibuf->y, ibuf, store_premultiplied);
-
-  float *lut_buffer = MEM_new_array_uninitialized<float>(4 * size_t(voxel_count), __func__);
-  if (lut_buffer == nullptr) {
-    MEM_delete(strip_buffer);
-    return nullptr;
-  }
-
-  for (int z = 0; z < depth; z++) {
-    for (int y = 0; y < height; y++) {
-      const size_t src_offset = 4 * size_t(y * ibuf->x + z * width);
-      const size_t dst_offset = 4 * size_t((z * height + y) * width);
-      memcpy(lut_buffer + dst_offset, strip_buffer + src_offset, sizeof(float[4]) * width);
+  if (native) {
+    for (int level = 0; level < uploaded; level++) {
+      const auto &pixels = native->levels[level];
+      if (source_bytes == bytes && channels == native->channels) {
+        const eGPUDataFormat type = bytes == 1 ? GPU_DATA_UBYTE : bytes == 2 ? GPU_DATA_HALF_FLOAT : GPU_DATA_FLOAT;
+        GPU_texture_update_mipmap(tex, level, type, pixels.data());
+      }
+      else {
+        const size_t stride = native->channels * source_bytes;
+        std::vector<float> converted(pixels.size() / stride * 4);
+        for (size_t index = 0; index < pixels.size() / stride; index++) {
+          native->read_rgba(pixels.data() + index * stride, converted.data() + index * 4);
+        }
+        GPU_texture_update_mipmap(tex, level, GPU_DATA_FLOAT, converted.data());
+      }
     }
   }
-
-  gpu::Texture *tex = GPU_texture_create_3d(ima->id.name + 2,
-                                            width,
-                                            height,
-                                            depth,
-                                            1,
-                                            gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                            GPU_TEXTURE_USAGE_SHADER_READ,
-                                            lut_buffer);
-  if (tex != nullptr) {
-    GPU_texture_original_size_set(tex, ibuf->x, ibuf->y);
-    GPU_texture_mipmap_mode(tex, false, true);
+  else {
+    const bool premul = BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf);
+    std::vector<float> pixels(size_t(width) * height * depth * 4);
+    for (int slice = 0; slice < depth; slice++) {
+      const int column = slice % options.columns;
+      const int row = options.rows - 1 - slice / options.columns;
+      IMB_colormanagement_imbuf_to_float_texture(pixels.data() + size_t(slice) * width * height * 4,
+                                                column * width, row * height, width, height, ibuf, premul);
+    }
+    GPU_texture_update_mipmap(tex, 0, GPU_DATA_FLOAT, pixels.data());
   }
-
-  MEM_delete(lut_buffer);
-  MEM_delete(strip_buffer);
+  if (levels > uploaded) {
+    GPU_texture_update_mipmap_chain(tex);
+  }
+  GPU_texture_original_size_set(tex, ibuf->x, ibuf->y);
+  GPU_texture_mipmap_mode(tex, options.mipmap, true);
   return tex;
 }
 
@@ -279,7 +349,7 @@ static gpu::Texture *image_gpu_texture_cube_strip_create(Image *image, ImBuf *ib
 }
 
 ImageGPUTextures BKE_image_acquire_gpu_material_3d_lut_texture(
-    Image *ima, ImageUser *iuser, int width, int height, int depth, bool try_only)
+    Image *ima, ImageUser *iuser, int width, int height, int depth, const GPUVolumeOptions &options, bool try_only)
 {
   if (ima == nullptr) {
     return {};
@@ -292,7 +362,7 @@ ImageGPUTextures BKE_image_acquire_gpu_material_3d_lut_texture(
   }
   bke::ImageRuntimeGPUTexture3DLutStrip *cached = nullptr;
   for (bke::ImageRuntimeGPUTexture3DLutStrip &lut : ima->runtime->gputextures_3d_lut_strip) {
-    if (!lut.is_cube && lut.width == width && lut.height == height && lut.depth == depth) {
+    if (!lut.is_cube && lut.width == width && lut.height == height && lut.depth == depth && lut.volume_options == options) {
       cached = &lut;
       break;
     }
@@ -311,9 +381,10 @@ ImageGPUTextures BKE_image_acquire_gpu_material_3d_lut_texture(
       cached->width = width;
       cached->height = height;
       cached->depth = depth;
+      cached->volume_options = options;
       BLI_addtail(&ima->runtime->gputextures_3d_lut_strip, cached);
     }
-    cached->texture = image_gpu_texture_3d_lut_strip_create(ima, ibuf, width, height, depth);
+    cached->texture = image_gpu_texture_3d_lut_strip_create(ima, ibuf, width, height, depth, options);
     if (cached->texture == nullptr) {
       cached->texture = GPU_texture_create_error(3, false);
     }

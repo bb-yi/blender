@@ -4304,6 +4304,42 @@ static int rna_ShaderNodeImageToClosure_texture_type_get(PointerRNA *ptr)
   return storage ? storage->texture_type : IMA_IMAGE_TO_CLOSURE_TEXTURE_2D;
 }
 
+static ImageVolumeInfo rna_image_volume_info(PointerRNA *ptr)
+{
+  ImageVolumeInfo info;
+  std::string error;
+  if (const auto *settings = rna_ShaderNodeImageToClosure_storage(ptr)) {
+    if (!BKE_image_volume_info(id_cast<Image *>(ptr->data_as<bNode>()->id), *settings, info, error)) {
+      return {};
+    }
+  }
+  return info;
+}
+
+static int rna_image_volume_levels(PointerRNA *ptr)
+{
+  return rna_image_volume_info(ptr).levels;
+}
+
+static void rna_image_volume_dimensions(PointerRNA *ptr, int *values)
+{
+  const auto info = rna_image_volume_info(ptr);
+  values[0] = info.width;
+  values[1] = info.height;
+  values[2] = info.depth;
+}
+
+static int rna_image_volume_format_length(PointerRNA *ptr)
+{
+  return int(strlen(rna_image_volume_info(ptr).format_name));
+}
+
+static void rna_image_volume_format(PointerRNA *ptr, char *value)
+{
+  const char *name = rna_image_volume_info(ptr).format_name;
+  memcpy(value, name, strlen(name) + 1);
+}
+
 static void rna_ShaderNodeImageToClosure_texture_type_set(PointerRNA *ptr, int value)
 {
   rna_ShaderNodeImageToClosure_storage_ensure(ptr)->texture_type = value;
@@ -4448,6 +4484,16 @@ static void rna_ShaderNodeImageToClosure_settings_update(Main *bmain,
   WM_main_add_notifier(NC_NODE | NA_EDITED, ntree);
   WM_main_add_notifier(NC_IMAGE, node->id);
   WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, nullptr);
+}
+
+static void rna_image_closure_image_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  if (BKE_image_is_volume(rna_ShaderNodeImageToClosure_get_image_id(ptr))) {
+    auto *settings = rna_ShaderNodeImageToClosure_storage_ensure(ptr);
+    settings->texture_type = IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP;
+    settings->use_mipmap = 1;
+  }
+  rna_ShaderNodeImageToClosure_settings_update(bmain, scene, ptr);
 }
 
 static void rna_Node_image_layer_view_update(Main *bmain, Scene *scene, PointerRNA *ptr)
@@ -10897,12 +10943,12 @@ static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
       {IMA_IMAGE_TO_CLOSURE_TEXTURE_3D_LUT_STRIP,
        "LUT_STRIP_3D",
        0,
-       "3D LUT Strip",
-       "Convert a horizontal LUT strip into a real 3D texture sampler"},
+       "3D Texture",
+       "Sample a native volume or an image containing Z slices"},
       {IMA_IMAGE_TO_CLOSURE_TEXTURE_CUBE_STRIP,
        "CUBE_STRIP",
        0,
-       "Cube Strip",
+       "Cube Texture",
        "Six square faces in a horizontal +X, -X, +Y, -Y, +Z, -Z strip; native cube sampling"},
       {0, nullptr, 0, nullptr, nullptr},
   };
@@ -10917,6 +10963,9 @@ static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Manual",
        "Use explicit 3D LUT width, height, and depth"},
+      {IMA_VOLUME_HORIZONTAL, "HORIZONTAL", 0, "Horizontal", "Slices from left to right"},
+      {IMA_VOLUME_VERTICAL, "VERTICAL", 0, "Vertical", "Slices from top to bottom"},
+      {IMA_VOLUME_GRID, "GRID", 0, "Grid", "Rows of slices, starting at the top left"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -10928,7 +10977,7 @@ static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_flag(prop, PROP_EDITABLE);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop, "Image", "");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_image_closure_image_update");
   RNA_def_property_pointer_funcs(
       prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
 
@@ -10963,6 +11012,29 @@ static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_ui_text(prop, "Size Mode", "How 3D LUT strip dimensions are determined");
   RNA_def_property_update(
       prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "texture_layout", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, texture_size_mode_items);
+  RNA_def_property_enum_funcs(prop, "rna_ShaderNodeImageToClosure_size_mode_get",
+                              "rna_ShaderNodeImageToClosure_size_mode_set", nullptr);
+  RNA_def_property_ui_text(prop, "Layout", "Arrangement of Z slices");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  prop = RNA_def_property(srna, "mip_count", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop, "rna_image_volume_levels", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE | PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Mip Levels", "Number of accessible mip levels");
+
+  prop = RNA_def_property(srna, "resolved_dimensions", PROP_INT, PROP_NONE);
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_int_funcs(prop, "rna_image_volume_dimensions", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE | PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Dimensions", "Width, height and depth in voxels");
+
+  prop = RNA_def_property(srna, "resolved_gpu_format", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop, "rna_image_volume_format", "rna_image_volume_format_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE | PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Resolved Format", "GPU storage format");
 
   prop = RNA_def_property(srna, "texture_width", PROP_INT, PROP_NONE);
   RNA_def_property_int_default(prop, 16);
@@ -11021,6 +11093,31 @@ static void def_sh_image_to_closure(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_IMAGE);
   RNA_def_property_update(
       prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderImageToClosure", "storage");
+  prop = RNA_def_property(srna, "use_mipmap", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_mipmap", 1);
+  RNA_def_property_ui_text(prop, "Mipmap", "Use embedded mip levels or generate them from the volume");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  static const EnumPropertyItem format_items[] = {
+      {0, "AUTO", 0, "Auto", "Use the source precision"},
+      {1, "RGBA8", 0, "RGBA8", "Normalized bytes"},
+      {2, "RGBA16F", 0, "RGBA16F", "Half precision"},
+      {4, "RGBA32F", 0, "RGBA32F", "Full precision"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "gpu_format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, format_items);
+  RNA_def_property_ui_text(prop, "GPU Format", "Storage precision of the volume");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+
+  for (const char *field : {"grid_columns", "grid_rows"}) {
+    prop = RNA_def_property(srna, field, PROP_INT, PROP_NONE);
+    RNA_def_property_range(prop, 1, 16384);
+    RNA_def_property_ui_text(prop, STREQ(field, "grid_columns") ? "Columns" : "Rows", "Slice grid size");
+    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeImageToClosure_settings_update");
+  }
 }
 
 static void def_sh_outline_control(BlenderRNA * /*brna*/, StructRNA *srna)
