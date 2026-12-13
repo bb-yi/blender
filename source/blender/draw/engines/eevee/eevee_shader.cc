@@ -2234,7 +2234,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool hardware_raycast_requested = GPU_material_flag_get(gpumat,
                                                                GPU_MATFLAG_HARDWARE_RAYCAST);
   const bool supports_surface_raycast = ELEM(
-      pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD);
+      pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD, MAT_PIPE_BAKE_COLOR);
   const bool is_camera_depth_pass = ELEM(pipeline_type,
                                          MAT_PIPE_PREPASS_DEFERRED,
                                          MAT_PIPE_PREPASS_DEFERRED_VELOCITY,
@@ -2263,6 +2263,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     if (evaluates_surface) {
       check_raycast(shading_graph);
     }
+    if (pipeline_type == MAT_PIPE_BAKE_COLOR) {
+      check_raycast(codegen.npr);
+    }
     if (evaluate_gbuffer_color) {
       check_raycast(color_graph);
     }
@@ -2282,16 +2285,16 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   if (use_hardware_raycast && use_hardware_raycast_attributes) {
     info.define("MAT_HARDWARE_RAYCAST_ATTRIBUTES");
   }
-  if (use_hardware_raycast && geometry_type == MAT_GEOM_MESH) {
+  if (use_hardware_raycast && geometry_type == MAT_GEOM_MESH &&
+      pipeline_type != MAT_PIPE_BAKE_COLOR)
+  {
     info.define("MAT_HARDWARE_RAYCAST_SOURCE_TRIANGLE");
   }
-  if (hardware_raycast_requested &&
-      (probe_capture != MAT_PROBE_NONE || pipeline_type == MAT_PIPE_BAKE_COLOR))
-  {
+  if (hardware_raycast_requested && probe_capture != MAT_PROBE_NONE) {
     GPU_material_flag_set(gpumat, GPU_MATFLAG_RAYCAST);
   }
   const bool use_raycast = GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST) &&
-                           (supports_surface_raycast || pipeline_type == MAT_PIPE_BAKE_COLOR);
+                           supports_surface_raycast;
   const bool use_hiz_data = (gbuffer_depth || gbuffer_coverage ||
                              GPU_material_uses_hiz_data(gpumat) || use_raycast ||
                              material_codegen_uses_hiz_data(gpumat, codegen)) &&

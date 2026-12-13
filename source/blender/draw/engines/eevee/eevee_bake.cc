@@ -57,6 +57,7 @@
 #include "ED_mesh.hh"
 
 #include "GPU_batch.hh"
+#include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "GPU_material.hh"
 #include "GPU_pass.hh"
@@ -381,7 +382,12 @@ static const char *unsupported_bake_feature_for_node(const bNode &node)
     case SH_NODE_CURVATURE:
       return "Curvature screen-space depth sampling";
     case SH_NODE_RAYCAST:
-      return "Raycast screen-space tracing";
+      if (node.custom2 != SHD_RAYCAST_HARDWARE) {
+        return "Raycast screen-space tracing";
+      }
+      return GPU_viewport_hardware_raytracing_support() ?
+                 nullptr :
+                 "Hardware Raycast without hardware ray queries";
     case SH_NODE_BSDF_TRANSPARENT:
       return "Transparent BSDF layering";
     case SH_NODE_BSDF_RAY_PORTAL:
@@ -1472,8 +1478,12 @@ static GPUMaterial *compile_bake_material(RenderEngine *engine,
   return gpumat;
 }
 
-static bool sync_scene_for_bake(RenderEngine *engine, Depsgraph *depsgraph, Instance &inst)
+static draw::ResourceHandleRange sync_scene_for_bake(RenderEngine *engine,
+                                                     Depsgraph *depsgraph,
+                                                     Instance &inst,
+                                                     const Object *receiver)
 {
+  draw::ResourceHandleRange receiver_handle;
   DRW_render_object_iter(
       engine, depsgraph, [&](draw::ObjectRef &ob_ref, RenderEngine *, Depsgraph *) {
         const Object *ob = ob_ref.object;
@@ -1481,11 +1491,14 @@ static bool sync_scene_for_bake(RenderEngine *engine, Depsgraph *depsgraph, Inst
           return;
         }
         inst.object_sync(ob_ref, *inst.manager);
+        if (ob == receiver && !ob_ref.is_dupli()) {
+          receiver_handle = inst.manager->unique_handle(ob_ref);
+        }
       });
-  return true;
+  return receiver_handle;
 }
 
-static void bind_bake_resources(PassSimple::Sub &sub, Instance &inst)
+static void bind_bake_resources(PassMain::Sub &sub, Instance &inst)
 {
   sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst.pipelines.utility_tx);
   sub.bind_resources(inst.uniform_data);
@@ -1533,8 +1546,15 @@ static void draw_bake_light_shader_surface_context(
   GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
 }
 
+struct BakeSurfacePass {
+  PassMain pass{"Eevee.ColorBake"};
+  draw::Framebuffer framebuffer{"EeveeColorBake.Framebuffer"};
+  gpu::Texture *primitive_tx = nullptr;
+};
+
 static bool draw_bake_groups(RenderEngine *engine,
                              Instance &inst,
+                             BakeSurfacePass &surface,
                              const Vector<BakeDrawGroup> &draw_groups,
                              const draw::ResourceHandleRange resource_handle,
                              const BakePrimitiveMask &primitive_mask,
@@ -1552,13 +1572,14 @@ static bool draw_bake_groups(RenderEngine *engine,
     return true;
   }
 
-  gpu::Texture *primitive_tx = GPU_texture_create_2d("EeveeColorBake.PrimitiveMask",
-                                                     width,
-                                                     height,
-                                                     1,
-                                                     gpu::TextureFormat::SINT_32,
-                                                     GPU_TEXTURE_USAGE_SHADER_READ,
-                                                     nullptr);
+  gpu::Texture *&primitive_tx = surface.primitive_tx;
+  primitive_tx = GPU_texture_create_2d("EeveeColorBake.PrimitiveMask",
+                                       width,
+                                       height,
+                                       1,
+                                       gpu::TextureFormat::SINT_32,
+                                       GPU_TEXTURE_USAGE_SHADER_READ,
+                                       nullptr);
   if (primitive_tx == nullptr) {
     eevee_bake_report_error(engine, "Eevee Color Bake failed to create the primitive mask");
     return false;
@@ -1573,8 +1594,7 @@ static bool draw_bake_groups(RenderEngine *engine,
                      GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ |
                          GPU_TEXTURE_USAGE_HOST_READ);
 
-  draw::Framebuffer framebuffer("EeveeColorBake.Framebuffer");
-  framebuffer.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(color_tx));
+  surface.framebuffer.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(color_tx));
 
   draw::Texture light_shader_position_tx("EeveeColorBake.LightShaderPosition");
   draw::Texture light_shader_normal_tx("EeveeColorBake.LightShaderNormal");
@@ -1624,6 +1644,15 @@ static bool draw_bake_groups(RenderEngine *engine,
     DRW_submission_start();
 
     inst.sampling.step();
+    if (sample == 0 && inst.raytracing.use_hardware_raycast()) {
+      inst.raytracing.prepare_hardware_material_scene();
+      if (!inst.raytracing.hardware_shadow_error().empty()) {
+        DRW_submission_end();
+        GPU_TEXTURE_FREE_SAFE(primitive_tx);
+        eevee_bake_report_error(engine, inst.raytracing.hardware_shadow_error());
+        return false;
+      }
+    }
     inst.capture_view.render_world();
 
     inst.volume_probes.set_view(view);
@@ -1645,25 +1674,7 @@ static bool draw_bake_groups(RenderEngine *engine,
           view, int2(width, height), light_shader_position_tx, light_shader_normal_tx);
     }
 
-    PassSimple pass("Eevee.ColorBake");
-    pass.framebuffer_set(&framebuffer);
-    pass.clear_color(float4(0.0f));
-    pass.state_set(DRW_STATE_WRITE_COLOR);
-
-    for (const BakeDrawGroup &group : draw_groups) {
-      if (group.batch == nullptr || group.gpumat == nullptr) {
-        continue;
-      }
-      PassSimple::Sub &sub = pass.sub(material_name(group.material));
-      sub.material_set(*inst.manager, group.gpumat, false);
-      bind_bake_resources(sub, inst);
-      sub.bind_texture("bake_primitive_tx", primitive_tx);
-      sub.push_constant("surface_cull_mode",
-                        int(BKE_material_surface_cull_method_get(group.material)));
-      sub.draw(group.batch, resource_handle);
-    }
-
-    inst.manager->submit(pass, view);
+    inst.manager->submit(surface.pass, view);
 
     DRW_submission_end();
 
@@ -1814,7 +1825,8 @@ static bool run_gpu_bake(RenderEngine *engine,
         inst.camera.override(bake_camera_data, true);
       }
 
-      sync_scene_for_bake(engine, depsgraph, inst);
+      const draw::ResourceHandleRange scene_handle = sync_scene_for_bake(
+          engine, depsgraph, inst, object);
 
       draw::ObjectRef object_ref(object);
       const BakeLocalBounds receiver_bounds = compute_bake_local_bounds(mesh);
@@ -1867,7 +1879,24 @@ static bool run_gpu_bake(RenderEngine *engine,
         draw_groups.append(group);
       }
 
+      BakeSurfacePass surface;
       if (ok) {
+        surface.pass.framebuffer_set(&surface.framebuffer);
+        surface.pass.clear_color(float4(0.0f));
+        surface.pass.state_set(DRW_STATE_WRITE_COLOR);
+        for (const BakeDrawGroup &group : draw_groups) {
+          PassMain::Sub &sub = surface.pass.sub(material_name(group.material));
+          sub.material_set(manager, group.gpumat, false);
+          bind_bake_resources(sub, inst);
+          inst.raytracing.bind_hardware_material_scene(sub, group.gpumat);
+          sub.bind_texture("bake_primitive_tx", &surface.primitive_tx);
+          sub.push_constant("surface_cull_mode",
+                            int(BKE_material_surface_cull_method_get(group.material)));
+          const bool use_scene_handle = scene_handle.is_valid() &&
+                                        GPU_material_flag_get(group.gpumat,
+                                                              GPU_MATFLAG_HARDWARE_RAYCAST);
+          sub.draw(group.batch, use_scene_handle ? scene_handle : resource_handle);
+        }
         manager.extract_object_attributes(resource_handle, object_ref, gpu_materials);
         inst.shadows.sync_bake_receiver_bounds(resource_handle);
       }
@@ -1876,8 +1905,15 @@ static bool run_gpu_bake(RenderEngine *engine,
       manager.end_sync();
 
       if (ok && !draw_groups.is_empty()) {
-        ok = draw_bake_groups(
-            engine, inst, draw_groups, resource_handle, primitive_mask, combined_pass, width, height);
+        ok = draw_bake_groups(engine,
+                              inst,
+                              surface,
+                              draw_groups,
+                              resource_handle,
+                              primitive_mask,
+                              combined_pass,
+                              width,
+                              height);
       }
       else if (ok) {
         float *combined_data = combined_pass->ibuf->float_data_for_write();
