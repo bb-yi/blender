@@ -2110,6 +2110,27 @@ std::string TelemetryModule::viewport_report() const
       record->features.raycast_material_count,
       record->features.glsl_function_material_count);
 
+  if (record->features.has_volume && inst_.volume.enabled()) {
+    const auto &volumes = inst_.uniform_data.data.volumes;
+    const int2 extent = inst_.film.render_extent_get();
+    result += fmt::format(
+        "Volume Grid: render={}x{} light={}x{}x{} medium={}x{}x{} shadows={} navigating={} "
+        "history={:.4f} playback={} transforming={}\n",
+        extent.x,
+        extent.y,
+        volumes.lighting_size.x,
+        volumes.lighting_size.y,
+        volumes.lighting_size.z,
+        volumes.tex_size.x,
+        volumes.tex_size.y,
+        volumes.tex_size.z,
+        int(volumes.shadow_steps),
+        int(inst_.is_navigating),
+        volumes.history_opacity,
+        int(inst_.is_playback),
+        int(inst_.is_transforming));
+  }
+
   for (const int stage_index : sorted_stage_indices(*record)) {
     const TelemetryStageSample &stage = record->stages[stage_index];
     const double avg_ms = averages[stage_index];
