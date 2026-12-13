@@ -74,6 +74,7 @@ void VolumeModule::init()
 
 void VolumeModule::begin_sync()
 {
+  detail_bounds_.reset();
   previous_objects_ = current_objects_;
   current_objects_.clear();
 }
@@ -118,10 +119,33 @@ void VolumeModule::world_sync(const WorldHandle &world_handle)
   }
 }
 
-void VolumeModule::object_sync(const ObjectHandle &ob_handle)
+void VolumeModule::object_sync(const ObjectHandle &ob_handle, const int grid_extent)
 {
+  const SceneEEVEE &settings = inst_.scene->eevee;
   for (int i : IndexRange(ob_handle.instances_count())) {
     current_objects_.add(ObjectKey(ob_handle, i));
+    if (grid_extent > 0 && data_.use_hybrid && settings.use_volumetric_detail &&
+        settings.volumetric_detail_scale > 1)
+    {
+      if (inst_.camera.is_panoramic() || inst_.render_textures.has_active()) {
+        detail_bounds_ = Bounds<float2>(float2(0.0f), float2(1.0f));
+        continue;
+      }
+      const VolumeObjectBounds projected(inst_.camera, ob_handle, i);
+      const Bounds<float2> &ndc = *projected.screen_bounds;
+      const float2 lower = math::max(ndc.min * 0.5f + 0.5f, float2(0.0f));
+      const float2 upper = math::min(ndc.max * 0.5f + 0.5f, float2(1.0f));
+      const float2 extent = float2(data_.lighting_size.xy());
+      const float diameter = math::reduce_max((upper - lower) * extent);
+      if (math::reduce_min(upper - lower) > 0 && diameter >= 2.0f &&
+          diameter / grid_extent >= 0.03125f &&
+          projected.z_range->min < -inst_.camera.data_get().clip_near &&
+          projected.z_range->max > -inst_.camera.data_get().clip_far)
+      {
+        detail_bounds_ = bounds::min_max(detail_bounds_, lower);
+        detail_bounds_ = bounds::min_max(detail_bounds_, upper);
+      }
+    }
   }
 
   if (!use_reprojection_) {
@@ -146,6 +170,31 @@ void VolumeModule::end_sync()
   viewport_sampling_is_reset_ = inst_.is_viewport() && inst_.sampling.is_reset();
 
   const Scene *scene_eval = inst_.scene;
+
+  data_.tex_size = data_.lighting_size;
+  data_.inv_tex_size = 1.0f / float3(data_.tex_size);
+  detail_size_ = data_.lighting_size;
+  detail_tiles_ = int4(0);
+  if (enabled_ && detail_bounds_) {
+    const int scale = scene_eval->eevee.volumetric_detail_scale;
+    const int2 extent = data_.lighting_size.xy();
+    if (data_.tile_size >= scale && math::reduce_max(extent) * scale < GPU_max_texture_3d_size()) {
+      detail_size_.x *= scale;
+      detail_size_.y *= scale;
+    }
+    detail_size_.z = std::min(256, detail_size_.z * scale);
+    const int2 lower = math::max(int2(detail_bounds_->min * float2(extent)) - 2, int2(0));
+    const int2 upper = math::min(int2(detail_bounds_->max * float2(extent)) + 3, extent);
+    detail_tiles_ = int4(lower.x, lower.y, upper.x, upper.y);
+  }
+  if (assign_if_different(use_detail_, detail_size_ != int3(data_.lighting_size))) {
+    valid_history_ = false;
+  }
+  if (!use_detail_) {
+    detail_tiles_ = int4(0);
+    detail_depth_tx_.free();
+    detail_occupancy_tx_.free();
+  }
 
   const bool custom_range = scene_eval->eevee.flag & SCE_EEVEE_VOLUME_CUSTOM_RANGE;
   const float camera_clip_start = inst_.camera.data_get().clip_near;
@@ -276,7 +325,7 @@ void VolumeModule::end_sync()
     int hit_list_layer = 1;
     if (inst_.pipelines.volume.use_hit_list()) {
       hit_list_layer = clamp_i(inst_.scene->eevee.volumetric_ray_depth, 1, 16);
-      hit_list_size = data_.tex_size.xy();
+      hit_list_size = detail_size_.xy();
     }
     hit_depth_tx_.ensure_3d(
         gpu::TextureFormat::SFLOAT_32, int3(hit_list_size, hit_list_layer), hit_depth_usage);
@@ -290,6 +339,14 @@ void VolumeModule::end_sync()
   front_depth_tx_.ensure_2d(
       gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8, data_.tex_size.xy(), front_depth_usage);
   occupancy_fb_.ensure(GPU_ATTACHMENT_TEXTURE(front_depth_tx_));
+  if (use_detail_) {
+    detail_depth_tx_.ensure_2d(
+        gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8, detail_size_.xy(), front_depth_usage);
+    detail_fb_.ensure(GPU_ATTACHMENT_TEXTURE(detail_depth_tx_));
+    detail_occupancy_tx_.ensure_3d(gpu::TextureFormat::UINT_32,
+                                   int3(detail_size_.xy(), divide_ceil_u(detail_size_.z, 32u)),
+                                   occupancy_usage);
+  }
 
   bool created = false;
   created |= scatter_tx_.current().ensure_3d(
@@ -305,8 +362,8 @@ void VolumeModule::end_sync()
     valid_history_ = false;
   }
 
-  integrated_scatter_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
-  integrated_transmit_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
+  integrated_scatter_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
+  integrated_transmit_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
 
   if (inst_.render_textures.has_active()) {
     capture_scatter_tx_.ensure_3d(
@@ -314,9 +371,9 @@ void VolumeModule::end_sync()
     capture_extinction_tx_.ensure_3d(
         gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
     capture_integrated_scatter_tx_.ensure_3d(
-        gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
+        gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
     capture_integrated_transmit_tx_.ensure_3d(
-        gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
+        gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
   }
   else {
     capture_scatter_tx_.free();
@@ -333,6 +390,9 @@ void VolumeModule::end_sync()
   properties.phase_tx_ = prop_phase_tx_;
   properties.phase_weight_tx_ = prop_phase_weight_tx_;
   properties.occupancy_tx_ = occupancy_tx_;
+  properties.direct_tx_ = dummy_scatter_tx_;
+  properties.indirect_tx_ = dummy_scatter_tx_;
+  properties.light_weight_tx_ = dummy_transmit_tx_;
   occupancy.occupancy_tx_ = occupancy_tx_;
   occupancy.hit_depth_tx_ = hit_depth_tx_;
   occupancy.hit_count_tx_ = hit_count_tx_;
@@ -377,14 +437,17 @@ void VolumeModule::end_sync()
   integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
   integration_ps_.bind_resources(inst_.uniform_data);
   integration_ps_.bind_resources(inst_.sampling);
-  integration_ps_.bind_texture("in_scattering_tx", &scatter_result_tx_);
-  integration_ps_.bind_texture("in_extinction_tx", &extinction_result_tx_);
+  integration_ps_.bind_texture("in_scattering_tx", &scatter_result_tx_, history_sampler);
+  integration_ps_.bind_texture("in_extinction_tx", &extinction_result_tx_, history_sampler);
+  integration_ps_.bind_texture("medium_scattering_tx", &prop_scattering_tx_, history_sampler);
+  integration_ps_.bind_texture("medium_extinction_tx", &prop_extinction_tx_, history_sampler);
+  integration_ps_.bind_texture("medium_emission_tx", &prop_emission_tx_, history_sampler);
   integration_ps_.bind_image("out_scattering_img", &integrated_scatter_result_tx_);
   integration_ps_.bind_image("out_transmittance_img", &integrated_transmit_result_tx_);
   /* Sync with the scatter pass. */
-  integration_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  integration_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
   integration_ps_.dispatch(
-      math::divide_ceil(int2(data_.tex_size), int2(VOLUME_INTEGRATION_GROUP_SIZE)));
+      math::divide_ceil(detail_size_.xy(), int2(VOLUME_INTEGRATION_GROUP_SIZE)));
 
   resolve_ps_.init();
   resolve_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
@@ -407,6 +470,9 @@ void VolumeModule::set_view(View &main_view, int2 render_extent)
 void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_history)
 {
   compute_resources_select(use_history);
+  data_.tex_size = data_.lighting_size;
+  data_.inv_tex_size = 1.0f / float3(data_.tex_size);
+  data_.detail_bounds = detail_tiles_;
 
   data_.coord_scale = float2(extent) / float2(data_.tile_size * data_.tex_size.xy());
   data_.main_view_extent = float2(extent);
@@ -502,7 +568,7 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
   /* Wrap to keep first sample centered (0,0) and scale to convert to NDC. */
   jitter = math::fract(jitter + 0.5f) * 2.0f - 1.0f;
   /* Convert to pixel size. */
-  jitter *= data_.inv_tex_size.xy();
+  jitter /= float2(detail_size_.xy());
   /* Apply jitter to both matrices. */
   winmat_infinite = math::projection::translate(winmat_infinite, jitter);
   winmat_finite = math::projection::translate(winmat_finite, jitter);
@@ -534,6 +600,33 @@ void VolumeModule::draw_prepass(View &main_view)
     inst_.pipelines.volume.render(volume_view, occupancy_tx_);
   }
   GPU_debug_group_end();
+}
+
+void VolumeModule::draw_detail(View &main_view)
+{
+  gpu::FrameBuffer *previous_fb = GPU_framebuffer_active_get();
+  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  data_.tex_size = detail_size_;
+  data_.inv_tex_size = 1.0f / float3(detail_size_);
+  inst_.uniform_data.data.push_update();
+  properties.direct_tx_ = scatter_result_tx_;
+  properties.indirect_tx_ = extinction_result_tx_;
+  properties.light_weight_tx_ = prop_phase_weight_tx_;
+  properties.scattering_tx_ = integrated_scatter_result_tx_;
+  properties.extinction_tx_ = integrated_transmit_result_tx_;
+  properties.occupancy_tx_ = detail_occupancy_tx_;
+  occupancy.occupancy_tx_ = detail_occupancy_tx_;
+  detail_fb_.bind();
+  inst_.pipelines.world_volume.render(main_view);
+  inst_.pipelines.volume.render(volume_view, detail_occupancy_tx_);
+  properties.scattering_tx_ = prop_scattering_tx_;
+  properties.extinction_tx_ = prop_extinction_tx_;
+  properties.occupancy_tx_ = occupancy_tx_;
+  occupancy.occupancy_tx_ = occupancy_tx_;
+  properties.direct_tx_ = dummy_scatter_tx_;
+  properties.indirect_tx_ = dummy_scatter_tx_;
+  properties.light_weight_tx_ = dummy_transmit_tx_;
+  GPU_framebuffer_bind(previous_fb);
 }
 
 void VolumeModule::draw_compute(View &main_view, int2 extent)
@@ -574,6 +667,9 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
   }
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeIntegration);
+    if (use_detail_) {
+      draw_detail(main_view);
+    }
     inst_.manager->submit(integration_ps_, main_view);
   }
   /* NPR deferred passes sample the integrated images before the final volume resolve. */

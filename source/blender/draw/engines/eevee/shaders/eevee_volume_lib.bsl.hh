@@ -7,6 +7,7 @@
 #include "draw_shader_shared.hh"
 #include "draw_view.bsl.hh"
 #include "eevee_camera_lib.bsl.hh"
+#include "eevee_colorspace_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "gpu_shader_math_matrix_transform.bsl.hh"
@@ -20,8 +21,28 @@ struct UnifiedVolumeProperties {
   [[image(VOLUME_PROP_EXTINCTION_IMG_SLOT, read, UFLOAT_11_11_10)]] image3D in_extinction_img;
   [[image(VOLUME_PROP_EMISSION_IMG_SLOT, read, UFLOAT_11_11_10)]] image3D in_emission_img;
   [[image(VOLUME_PROP_PHASE_IMG_SLOT, read, SFLOAT_16)]] image3D in_phase_img;
-  [[image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read, SFLOAT_16)]] image3D in_phase_weight_img;
+  [[image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read_write, SFLOAT_16)]] image3D in_phase_weight_img;
 };
+
+bool volume_in_detail_bounds(const eevee::Uniform &uni, int2 texel)
+{
+  int4 bounds = uni.uniform_buf.volumes.detail_bounds;
+  int2 tile = texel / (uni.uniform_buf.volumes.tex_size.xy / uni.uniform_buf.volumes.lighting_size.xy);
+  return all(greaterThanEqual(tile, bounds.xy)) && all(lessThan(tile, bounds.zw));
+}
+
+float3 volume_source(const eevee::Uniform &uni,
+                     float3 scattering,
+                     float3 emission,
+                     float3 direct,
+                     float3 indirect)
+{
+  direct = colorspace::brightness_clamp_max(direct * scattering, uni.uniform_buf.clamp.volume_direct);
+  indirect = colorspace::brightness_clamp_max(indirect * scattering,
+                                              uni.uniform_buf.clamp.volume_indirect);
+  return emission + (direct * uni.uniform_buf.clamp.direct_scale +
+                     indirect * uni.uniform_buf.clamp.indirect_scale);
+}
 
 /* Per froxel jitter to break slices and flickering.
  * Wrapped so that changing it is easier. */

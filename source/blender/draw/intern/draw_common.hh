@@ -93,7 +93,8 @@ gpu::Batch *gsplat_sub_pass_setup(PassSimple::Sub &sub_ps,
 PassMain::Sub *volume_sub_pass(PassMain::Sub &ps,
                                Scene *scene,
                                Object *ob,
-                               GPUMaterial *gpu_material);
+                               GPUMaterial *gpu_material,
+                               int *r_grid_extent = nullptr);
 /**
  * Add attribute bindings of volume grids to an existing pass.
  * No draw call is added so the caller can decide how to use the data.

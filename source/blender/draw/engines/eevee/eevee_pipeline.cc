@@ -600,6 +600,7 @@ void WorldVolumePipeline::sync(GPUMaterial *gpumat)
   world_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
   world_ps_.bind_resources(inst_.uniform_data);
   world_ps_.bind_resources(inst_.volume.properties);
+  inst_.volume.properties.bind_lighting(world_ps_);
   world_ps_.bind_resources(inst_.sampling);
 
   world_ps_.material_set(*inst_.manager, gpumat, false, inst_.anisotropic_filtering);
@@ -618,6 +619,12 @@ void WorldVolumePipeline::render(View &view)
 {
   if (!is_valid_) {
     /* Clear the properties buffer instead of rendering if there is no valid shader. */
+    if (inst_.volume.properties.scattering_tx_ == inst_.volume.integrated_scatter_result_tx_) {
+      const float clear[4] = {};
+      GPU_texture_clear(inst_.volume.properties.scattering_tx_, GPU_DATA_FLOAT, clear);
+      GPU_texture_clear(inst_.volume.properties.extinction_tx_, GPU_DATA_FLOAT, clear);
+      return;
+    }
     inst_.volume.prop_scattering_tx_.clear(float4(0.0f));
     inst_.volume.prop_extinction_tx_.clear(float4(0.0f));
     inst_.volume.prop_emission_tx_.clear(float4(0.0f));
@@ -3771,6 +3778,7 @@ void VolumeLayer::sync()
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.volume.properties);
+    inst_.volume.properties.bind_lighting(pass);
     pass.bind_resources(inst_.sampling);
     pass.bind_resources(inst_.render_textures);
     material_ps_ = &pass;

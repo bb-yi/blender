@@ -364,20 +364,19 @@ void scatter_main([[resource_table]] Scatter &srt,
         sampling, P, V, mix(s_anisotropy, secondary, blend)).xyz;
   }
 
-  direct_radiance *= s_scattering;
-  indirect_radiance *= s_scattering;
+  bool detail = uni.uniform_buf.volumes.detail_bounds.z > 0;
+  if (detail) {
+    float valid = reduce_max(s_scattering) > 0.0f ? 1.0f : 0.0f;
+    imageStoreFast(props.in_phase_weight_img, froxel, float4(valid));
+    scattering = direct_radiance;
+    extinction = indirect_radiance;
+  }
+  else {
+    scattering = volume_source(uni, s_scattering, scattering, direct_radiance, indirect_radiance);
+  }
 
-  float clamp_direct = uni.uniform_buf.clamp.volume_direct;
-  float clamp_indirect = uni.uniform_buf.clamp.volume_indirect;
-  direct_radiance = colorspace::brightness_clamp_max(direct_radiance, clamp_direct);
-  indirect_radiance = colorspace::brightness_clamp_max(indirect_radiance, clamp_indirect);
-
-  direct_radiance *= uni.uniform_buf.clamp.direct_scale;
-  indirect_radiance *= uni.uniform_buf.clamp.indirect_scale;
-
-  scattering += direct_radiance + indirect_radiance;
-
-  if (uni.uniform_buf.volumes.history_opacity > 0.0f) {
+  if (uni.uniform_buf.volumes.history_opacity > 0.0f &&
+      (!detail || reduce_max(s_scattering) > 0.0f)) {
     /* Temporal reprojection. */
     float3 uvw_history = volume_history_uvw_get(uni, view, froxel);
     if (uvw_history.x != -1.0f) {
@@ -400,9 +399,12 @@ void scatter_main([[resource_table]] Scatter &srt,
 struct Integrate {
   [[sampler(0)]] sampler3D in_scattering_tx;
   [[sampler(1)]] sampler3D in_extinction_tx;
+  [[sampler(2)]] sampler3D medium_scattering_tx;
+  [[sampler(3)]] sampler3D medium_extinction_tx;
+  [[sampler(4)]] sampler3D medium_emission_tx;
 
-  [[image(0, write, UFLOAT_11_11_10)]] image3D out_scattering_img;
-  [[image(1, write, UFLOAT_11_11_10)]] image3D out_transmittance_img;
+  [[image(0, read_write, UFLOAT_11_11_10)]] image3D out_scattering_img;
+  [[image(1, read_write, UFLOAT_11_11_10)]] image3D out_transmittance_img;
 };
 
 /* Step 3 : Integrate for each froxel the final amount of light
@@ -448,11 +450,30 @@ void integration_main([[resource_table]] Integrate &srt,
     prev_ray_len = view_cell.z;
   }
 
+  bool detail = any(notEqual(uni.uniform_buf.volumes.tex_size, uni.uniform_buf.volumes.lighting_size));
+  bool fine = detail && volume_in_detail_bounds(uni, texel);
   for (int i = 0; i < uni.uniform_buf.volumes.tex_size.z; i++) {
     int3 froxel = int3(texel, i);
 
-    float3 froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
-    float3 extinction = texelFetch(srt.in_extinction_tx, froxel, 0).rgb;
+    float3 froxel_scattering;
+    float3 extinction;
+    if (fine) {
+      froxel_scattering = imageLoadFast(srt.out_scattering_img, froxel).rgb;
+      extinction = imageLoadFast(srt.out_transmittance_img, froxel).rgb;
+    }
+    else if (detail) {
+      float3 coord = (float3(froxel) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size;
+      extinction = textureLod(srt.medium_extinction_tx, coord, 0.0f).rgb;
+      froxel_scattering = volume_source(uni,
+                                         textureLod(srt.medium_scattering_tx, coord, 0.0f).rgb,
+                                         textureLod(srt.medium_emission_tx, coord, 0.0f).rgb,
+                                         textureLod(srt.in_scattering_tx, coord, 0.0f).rgb,
+                                         textureLod(srt.in_extinction_tx, coord, 0.0f).rgb);
+    }
+    else {
+      froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
+      extinction = texelFetch(srt.in_extinction_tx, froxel, 0).rgb;
+    }
 
     float step_len;
     if (uses_radial_depth) {

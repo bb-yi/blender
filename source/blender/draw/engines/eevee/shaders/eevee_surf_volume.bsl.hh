@@ -35,6 +35,10 @@ struct SurfVolume {
 
   [[resource_table]] draw::Volume volume;
 
+  [[sampler(VOLUME_SCATTERING_TEX_SLOT)]] sampler3D detail_direct_tx;
+  [[sampler(VOLUME_TRANSMITTANCE_TEX_SLOT)]] sampler3D detail_indirect_tx;
+  [[sampler(VOLUME_LIGHT_WEIGHT_TEX_SLOT)]] sampler3D detail_weight_tx;
+
   [[image(VOLUME_OCCUPANCY_SLOT, read, UINT_32)]] uimage3DAtomic occupancy_img;
 
   [[image(
@@ -44,6 +48,33 @@ struct SurfVolume {
   [[image(VOLUME_PROP_EMISSION_IMG_SLOT, read_write, UFLOAT_11_11_10)]] image3D out_emissive_img;
   [[image(VOLUME_PROP_PHASE_IMG_SLOT, read_write, SFLOAT_16)]] image3D out_phase_img;
   [[image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read_write, SFLOAT_16)]] image3D out_phase_weight_img;
+
+  void write_detail(const Uniform &uni, int3 froxel, VolumeProperties prop, float jitter)
+  {
+    float3 extinction = prop.scattering + prop.absorption;
+    float3 source = prop.emission;
+    if (reduce_max(prop.scattering) > 0.0f) {
+      float3 uvw = (float3(froxel) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size;
+      float light_step = 1.0f / float(uni.uniform_buf.volumes.lighting_size.z);
+      uvw.z += 0.5f * light_step - jitter * uni.uniform_buf.volumes.inv_tex_size.z;
+      float mask_depth = 0.5f * min(uvw.z, 1.0f - 0.5f * light_step);
+      float valid = textureLod(detail_weight_tx, float3(uvw.xy, mask_depth), 0.0f).r;
+      source = volume_source(uni,
+                             prop.scattering * safe_rcp(valid),
+                             prop.emission,
+                             textureLod(detail_direct_tx, uvw, 0.0f).rgb,
+                             textureLod(detail_indirect_tx, uvw, 0.0f).rgb);
+    }
+    if (!is_world) [[static_branch]] {
+      if (is_zero(extinction) && is_zero(source)) {
+        return;
+      }
+      source += imageLoadFast(out_scattering_img, froxel).rgb;
+      extinction += imageLoadFast(out_extinction_img, froxel).rgb;
+    }
+    imageStoreFast(out_scattering_img, froxel, source.xyzz);
+    imageStoreFast(out_extinction_img, froxel, extinction.xyzz);
+  }
 
   void write_froxel(int3 froxel, VolumeProperties prop, bool hybrid)
   {
@@ -161,6 +192,10 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
                  [[front_facing]] const bool front_face)
 {
   int3 froxel = int3(int2(frag_co.xy), 0);
+  bool detail = any(notEqual(uni.uniform_buf.volumes.tex_size, uni.uniform_buf.volumes.lighting_size));
+  if (detail && !volume_in_detail_bounds(uni, froxel.xy)) {
+    return;
+  }
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
   float jitter = volume_froxel_jitter(froxel.xy, offset);
 
@@ -192,7 +227,7 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
   occupancy::Bits occupancy;
 
   if (!srt.is_world) [[static_branch]] {
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < imageSize(srt.occupancy_img).z; j++) {
       occupancy.bits[j] = imageLoad(srt.occupancy_img, int3(froxel.xy, j)).r;
     }
   }
@@ -216,7 +251,12 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
         /* Heterogeneous volumes evaluate properties at every froxel position. */
         prop = srt.eval_froxel(kg, sd, uni, view, obj, ob_infos, froxel, jitter);
       }
-      srt.write_froxel(froxel, prop, uni.uniform_buf.volumes.use_hybrid != 0);
+      if (detail) {
+        srt.write_detail(uni, froxel, prop, jitter);
+      }
+      else {
+        srt.write_froxel(froxel, prop, uni.uniform_buf.volumes.use_hybrid != 0);
+      }
     }
   }
 }

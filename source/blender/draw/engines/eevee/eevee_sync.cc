@@ -876,6 +876,7 @@ void SyncModule::sync_volume(const ObjectRef &ob_ref)
   /* Use bounding box tag empty spaces. */
   gpu::Batch *geom = inst_.volume.unit_cube_batch_get();
   bool is_rendered = false;
+  int grid_extent = 0;
 
   sync_volume_passes(ob_handle, material, [&](const MaterialPass &pass, int /*instance*/) {
     if (pass.sub_pass == nullptr) {
@@ -884,7 +885,7 @@ void SyncModule::sync_volume(const ObjectRef &ob_ref)
     BLI_assert_msg(!ob_handle.is_range(),
                    "volume_object_grids_init pass setup is object/instance specific.");
     PassMain::Sub *object_pass = volume_sub_pass(
-        *pass.sub_pass, inst_.scene, ob_handle.object, pass.gpumat);
+        *pass.sub_pass, inst_.scene, ob_handle.object, pass.gpumat, &grid_extent);
     if (object_pass != nullptr) {
       object_pass->draw(geom, ob_handle.res_handle);
       is_rendered = true;
@@ -895,7 +896,7 @@ void SyncModule::sync_volume(const ObjectRef &ob_ref)
     return;
   }
 
-  inst_.volume.object_sync(ob_handle);
+  inst_.volume.object_sync(ob_handle, grid_extent);
 
   inst_.manager->extract_object_attributes(
       ob_handle.res_handle, ob_handle, material.volume_material.gpumat);

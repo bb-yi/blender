@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include "BLI_bounds.hh"
 #include "BLI_set.hh"
 
 #include "DRW_gpu_wrapper.hh"
@@ -62,6 +63,10 @@ class VolumeModule {
   bool viewport_sampling_is_reset_ = false;
   bool use_reprojection_;
   bool use_lights_;
+  bool use_detail_ = false;
+  std::optional<Bounds<float2>> detail_bounds_;
+  int3 detail_size_ = int3(0);
+  int4 detail_tiles_ = int4(0);
 
   /* Track added/removed volume objects to reset the accumulation history. */
   Set<ObjectKey> previous_objects_;
@@ -84,6 +89,9 @@ class VolumeModule {
   Texture hit_depth_tx_ = {"hit_depth_tx"};
   Texture front_depth_tx_ = {"front_depth_tx"};
   Framebuffer occupancy_fb_ = {"occupancy_fb"};
+  Texture detail_occupancy_tx_ = {"detail_occupancy_tx"};
+  Texture detail_depth_tx_ = {"detail_depth_tx"};
+  Framebuffer detail_fb_ = {"detail_fb"};
 
   /* Material Parameters */
   Texture prop_scattering_tx_;
@@ -168,7 +176,7 @@ class VolumeModule {
 
   int3 grid_size()
   {
-    return data_.tex_size;
+    return data_.lighting_size;
   }
 
   gpu::Batch *unit_cube_batch_get()
@@ -182,7 +190,7 @@ class VolumeModule {
 
   void world_sync(const WorldHandle &world_handle);
 
-  void object_sync(const ObjectHandle &ob_handle);
+  void object_sync(const ObjectHandle &ob_handle, int grid_extent = 0);
 
   void end_sync();
 
@@ -219,6 +227,19 @@ class VolumeModule {
     gpu::Texture *phase_tx_ = nullptr;
     gpu::Texture *phase_weight_tx_ = nullptr;
     gpu::Texture *occupancy_tx_ = nullptr;
+    gpu::Texture *direct_tx_ = nullptr;
+    gpu::Texture *indirect_tx_ = nullptr;
+    gpu::Texture *light_weight_tx_ = nullptr;
+
+    template<typename PassType> void bind_lighting(PassType &pass)
+    {
+      const GPUSamplerState sampler = {GPU_SAMPLER_FILTERING_LINEAR,
+                                       GPU_SAMPLER_EXTEND_MODE_EXTEND,
+                                       GPU_SAMPLER_EXTEND_MODE_EXTEND};
+      pass.bind_texture(VOLUME_SCATTERING_TEX_SLOT, &direct_tx_, sampler);
+      pass.bind_texture(VOLUME_TRANSMITTANCE_TEX_SLOT, &indirect_tx_, sampler);
+      pass.bind_texture(VOLUME_LIGHT_WEIGHT_TEX_SLOT, &light_weight_tx_, sampler);
+    }
 
     template<typename PassType> void bind_resources(PassType &pass)
     {
@@ -248,5 +269,6 @@ class VolumeModule {
 
  private:
   void compute_resources_select(bool use_history);
+  void draw_detail(View &main_view);
 };
 }  // namespace blender::eevee

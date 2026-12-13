@@ -135,7 +135,8 @@ PassType *volume_world_grids_init(PassType &ps, ListBaseWrapper<GPUMaterialAttri
 template<typename PassType>
 PassType *volume_object_grids_init(PassType &ps,
                                    Object *ob,
-                                   ListBaseWrapper<GPUMaterialAttribute> &attrs)
+                                   ListBaseWrapper<GPUMaterialAttribute> &attrs,
+                                   int *r_grid_extent)
 {
   Volume &volume = DRW_object_get_data_for_drawing<Volume>(*ob);
   BKE_volume_load(&volume, G.main);
@@ -162,6 +163,12 @@ PassType *volume_object_grids_init(PassType &ps,
     const DRWVolumeGrid *drw_grid = (volume_grid) ?
                                         DRW_volume_batch_cache_get_grid(&volume, volume_grid) :
                                         nullptr;
+    if (r_grid_extent && drw_grid && drw_grid->texture) {
+      *r_grid_extent = std::max({*r_grid_extent,
+                                 GPU_texture_width(drw_grid->texture),
+                                 GPU_texture_height(drw_grid->texture),
+                                 GPU_texture_depth(drw_grid->texture)});
+    }
     /* Handle 3 cases here:
      * - Grid exists and texture was loaded -> use texture.
      * - Grid exists but has zero size or failed to load -> use zero.
@@ -273,7 +280,8 @@ template<typename PassType>
 PassType *volume_sub_pass_implementation(PassType &ps,
                                          Scene *scene,
                                          Object *ob,
-                                         GPUMaterial *gpu_material)
+                                         GPUMaterial *gpu_material,
+                                         int *r_grid_extent)
 {
   ListBaseT<GPUMaterialAttribute> attr_list = GPU_material_attributes(gpu_material);
   ListBaseWrapper<GPUMaterialAttribute> attrs(attr_list);
@@ -281,7 +289,7 @@ PassType *volume_sub_pass_implementation(PassType &ps,
     return volume_world_grids_init(ps, attrs);
   }
   if (ob->type == OB_VOLUME) {
-    return volume_object_grids_init(ps, ob, attrs);
+    return volume_object_grids_init(ps, ob, attrs, r_grid_extent);
   }
   return drw_volume_object_mesh_init(ps, scene, ob, attrs);
 }
@@ -289,9 +297,10 @@ PassType *volume_sub_pass_implementation(PassType &ps,
 PassMain::Sub *volume_sub_pass(PassMain::Sub &ps,
                                Scene *scene,
                                Object *ob,
-                               GPUMaterial *gpu_material)
+                               GPUMaterial *gpu_material,
+                               int *r_grid_extent)
 {
-  return volume_sub_pass_implementation(ps, scene, ob, gpu_material);
+  return volume_sub_pass_implementation(ps, scene, ob, gpu_material, r_grid_extent);
 }
 
 PassSimple::Sub *volume_sub_pass(PassSimple::Sub &ps,
@@ -299,7 +308,7 @@ PassSimple::Sub *volume_sub_pass(PassSimple::Sub &ps,
                                  Object *ob,
                                  GPUMaterial *gpu_material)
 {
-  return volume_sub_pass_implementation(ps, scene, ob, gpu_material);
+  return volume_sub_pass_implementation(ps, scene, ob, gpu_material, nullptr);
 }
 
 /** \} */
