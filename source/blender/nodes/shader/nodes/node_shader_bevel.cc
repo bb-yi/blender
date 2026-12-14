@@ -64,7 +64,7 @@ static void node_init_api(const bContext *C, PointerRNA *ptr)
 {
   const Scene *scene = CTX_data_scene(C);
   if (scene && StringRef(scene->r.engine) == RE_engine_id_BLENDER_EEVEE) {
-    ptr->data_as<bNode>()->custom1 = 32;
+    ptr->data_as<bNode>()->custom1 = 16;
   }
 }
 

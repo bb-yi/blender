@@ -43,9 +43,8 @@ remap.inputs[1].default_value = (0.5,) * 3
 remap.inputs[2].default_value = (0.5,) * 3
 tree.links.new(bevel.outputs['Normal'], remap.inputs[0])
 tree.links.new(remap.outputs[0], emission.inputs['Color'])
-default_samples = bevel.samples
+assert bevel.samples == 16, bevel.samples
 sc.eevee.taa_render_samples = 32
-bevel.samples = 32
 
 
 def profile(label, radius):
@@ -108,5 +107,3 @@ for hard_mode in (False, True):
     curve = accumulated.mean(axis=0)
     assert curve[-1] - curve[0] > .25, (mode, curve)
     assert np.max(np.abs(np.diff(curve))) < .045, (mode, curve)
-
-assert default_samples == 32, default_samples
