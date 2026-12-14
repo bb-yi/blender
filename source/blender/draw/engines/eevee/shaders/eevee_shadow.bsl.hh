@@ -13,6 +13,8 @@
 
 namespace eevee {
 
+static constexpr float SHADOW_MISSING_DEPTH_DELTA = 1e10f;
+
 struct ShadowRenderConstants {
   [[compilation_constant]] bool shadow_random;
   /* Use a fixed seed for the noise input. */
@@ -72,12 +74,15 @@ struct ShadowRenderData {
     float3 lP = transform_point_inversed(light.object_to_world, P);
     lP -= shadow_position;
     int face_id = shadow_punctual_face_index_get(lP);
+    if (all(equal(lP, float3(0.0f))) || light.tilemap_index + face_id > light.tilemap_max_get()) {
+      return SHADOW_MISSING_DEPTH_DELTA;
+    }
     lP = shadow_punctual_local_position_to_face_local(face_id, lP);
     ShadowCoordinates coord = shadow_punctual_coordinates(light, lP, face_id);
 
     float radial_dist = read_depth(coord);
     if (radial_dist == -1.0f) {
-      return 1e10f;
+      return SHADOW_MISSING_DEPTH_DELTA;
     }
     float receiver_dist = length(lP);
     float occluder_dist = radial_dist;
@@ -96,7 +101,7 @@ struct ShadowRenderData {
 
     float depth = read_depth(coord);
     if (depth == -1.0f) {
-      return 1e10f;
+      return SHADOW_MISSING_DEPTH_DELTA;
     }
     /* Use increasing distance from the light. */
     float receiver_dist = -lP.z - orderedIntBitsToFloat(light.clip_near);

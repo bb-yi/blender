@@ -76,8 +76,8 @@ struct SurfVolume {
       source += imageLoadFast(out_scattering_img, froxel).rgb;
       extinction += imageLoadFast(out_extinction_img, froxel).rgb;
     }
-    imageStoreFast(out_scattering_img, froxel, source.xyzz);
-    imageStoreFast(out_extinction_img, froxel, extinction.xyzz);
+    imageStoreFast(out_scattering_img, froxel, volume_finite_light(source).xyzz);
+    imageStoreFast(out_extinction_img, froxel, volume_finite_light(extinction).xyzz);
   }
 
   void write_froxel(int3 froxel, VolumeProperties prop, bool hybrid, bool refine)
@@ -139,8 +139,7 @@ struct SurfVolume {
                                int3 froxel,
                                float jitter)
   {
-    float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) *
-                 uni.uniform_buf.volumes.inv_tex_size;
+    float3 uvw = volume_sample_coord(uni, froxel, jitter);
 
     float3 vP = volume_jitter_to_view(uni, view, uvw);
     float3 wP = view.point_view_to_world(vP);

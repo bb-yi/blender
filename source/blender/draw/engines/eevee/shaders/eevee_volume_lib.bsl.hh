@@ -31,13 +31,22 @@ bool volume_in_detail_bounds(const eevee::Uniform &uni, int2 texel)
   return all(greaterThanEqual(tile, bounds.xy)) && all(lessThan(tile, bounds.zw));
 }
 
+float3 volume_finite_light(float3 light)
+{
+  return select(float3(0.0f), min(light, float3(64512.0f)), lessThanEqual(abs(light), float3(FLT_MAX)));
+}
+
+float3 volume_sample_coord(const eevee::Uniform &uni, int3 froxel, float jitter)
+{
+  return (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) *
+         uni.uniform_buf.volumes.inv_tex_size;
+}
+
 float3 volume_lighting_coord(const eevee::Uniform &uni, int3 froxel, float jitter)
 {
-  float3 uvw = (float3(froxel) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size;
+  float3 uvw = volume_sample_coord(uni, froxel, jitter);
   float half_step = 0.5f / float(uni.uniform_buf.volumes.lighting_size.z);
-  uvw.z = clamp(uvw.z + half_step - jitter * uni.uniform_buf.volumes.inv_tex_size.z,
-                half_step,
-                1.0f - half_step);
+  uvw.z = clamp(uvw.z, half_step, 1.0f - half_step);
   return uvw;
 }
 
@@ -72,7 +81,7 @@ float3 volume_source(const eevee::Uniform &uni,
  * Wrapped so that changing it is easier. */
 float volume_froxel_jitter(int2 froxel, float offset)
 {
-  return random::interleaved_gradient(float2(froxel), 0.0f, offset);
+  return random::interleaved_gradient(float2(froxel), 0.0f, offset) - 0.5f;
 }
 
 /* Volume froxel texture normalized linear Z to view space Z.
@@ -84,7 +93,7 @@ float volume_z_to_view_z(const eevee::Uniform &uni, const ViewMatrices view, flo
   float distribution = uni.uniform_buf.volumes.depth_distribution;
   if (view.is_perspective()) {
     /* Exponential distribution. */
-    return (exp2(z / distribution) - near) / far;
+    return near + (exp2(z / distribution) - 1.0f) / far;
   }
   else {
     /* Linear distribution. */
@@ -99,7 +108,7 @@ float view_z_to_volume_z(
 {
   if (view.is_perspective()) {
     /* Exponential distribution. */
-    return distribution * log2(max(1e-8, depth * far + near));
+    return distribution * log2(max(1e-8f, 1.0f + (depth - near) * far));
   }
   else {
     /* Linear distribution. */
@@ -125,21 +134,13 @@ bool volume_uses_radial_depth(const eevee::Uniform &uni)
 }
 
 /* Reconstruct a view-space point at a known view-space Z. */
-float3 volume_screen_to_view(const eevee::Uniform &uni,
+float3 volume_screen_to_view(float4x4 wininv,
                              const ViewMatrices view,
                              float2 screen_uv,
                              float view_z)
 {
-  /* Since we use an infinite projection matrix for rendering inside the jittered volumes,
-   * we need to use a different matrix to reconstruct positions as the infinite matrix is not
-   * always invertible. */
-  float4x4 winmat = uni.uniform_buf.volumes.winmat_finite;
-  float4x4 wininv = uni.uniform_buf.volumes.wininv_finite;
-  /* We need to recover the NDC position for correct perspective divide. */
-  float ndc_z = view.perspective_divide(winmat * float4(0.0f, 0.0f, view_z, 1.0f)).z;
-  float2 ndc_xy = view.screen_to_ndc(screen_uv);
-  /* NDC to view. */
-  return view.perspective_divide(wininv * float4(ndc_xy, ndc_z, 1.0f)).xyz;
+  float4 plane = wininv * float4(view.screen_to_ndc(screen_uv), 0.0f, 1.0f);
+  return float3(plane.xy * (view.is_perspective() ? view_z / plane.z : 1.0f), view_z);
 }
 
 /* Return the signed depth that is used to address a volume Z slice. */
@@ -153,11 +154,21 @@ float3 volume_jitter_to_view(const eevee::Uniform &uni, const ViewMatrices view,
 {
   /* Input coordinates are in jittered volume texture space. */
   float view_z = volume_z_to_view_z(uni, view, coord.z);
-  float3 vP = volume_screen_to_view(uni, view, coord.xy(), view_z);
+  float3 vP = volume_screen_to_view(uni.uniform_buf.volumes.wininv_finite, view, coord.xy(), view_z);
   if (volume_uses_radial_depth(uni)) {
     return normalize(vP) * -view_z;
   }
   return vP;
+}
+
+float3 volume_shadow_offset(const eevee::Uniform &uni,
+                            const ViewMatrices view,
+                            float3 uvw,
+                            float jitter,
+                            float3 view_position)
+{
+  uvw.z += 2.0f * jitter * uni.uniform_buf.volumes.inv_tex_size.z;
+  return view.normal_view_to_world(volume_jitter_to_view(uni, view, uvw) - view_position);
 }
 
 /* View space position to jittered volume texture normalized coordinates. */
@@ -174,21 +185,6 @@ float3 volume_view_to_jitter(const eevee::Uniform &uni, const ViewMatrices view,
                 view_z_to_volume_z(uni, view, volume_view_depth_get(uni, vP)));
 }
 
-/* Volume texture normalized coordinates (UVW) to render screen (UV).
- * Expect active view to be the main view. */
-float3 volume_resolve_to_screen(const eevee::Uniform &uni, const ViewMatrices view, float3 coord)
-{
-  if (volume_uses_radial_depth(uni)) {
-    float3 vP = volume_jitter_to_view(uni, view, coord);
-    coord.z = view.depth_view_to_screen(vP.z);
-  }
-  else {
-    coord.z = volume_z_to_view_z(uni, view, coord.z);
-    coord.z = view.depth_view_to_screen(coord.z);
-  }
-  coord.xy /= uni.uniform_buf.volumes.coord_scale;
-  return coord;
-}
 /* Render screen (UV) to volume texture normalized coordinates (UVW).
  * Expect active view to be the main view. */
 float3 volume_screen_to_resolve(const eevee::Uniform &uni, const ViewMatrices view, float3 coord)
@@ -196,7 +192,7 @@ float3 volume_screen_to_resolve(const eevee::Uniform &uni, const ViewMatrices vi
   coord.xy *= uni.uniform_buf.volumes.coord_scale;
   float view_z = view.depth_screen_to_view(coord.z);
   if (volume_uses_radial_depth(uni)) {
-    float3 vP = volume_screen_to_view(uni, view, coord.xy(), view_z);
+    float3 vP = volume_screen_to_view(uni.uniform_buf.volumes.wininv_finite, view, coord.xy(), view_z);
     coord.z = view_z_to_volume_z(uni, view, volume_view_depth_get(uni, vP));
   }
   else {
@@ -217,14 +213,8 @@ float3 volume_history_uvw_get(const eevee::Uniform &uni, const ViewMatrices view
     vs_P = volume_jitter_to_view(uni, view, uvw);
   }
   else {
-    float4x4 wininv = uni.uniform_buf.volumes.wininv_stable;
-    float4x4 winmat = uni.uniform_buf.volumes.winmat_stable;
-    float3 ndc_P = view.screen_to_ndc(uvw);
-    /* We need to recover the NDC position for correct perspective divide. */
     float view_z = volume_z_to_view_z(uni, view, uvw.z);
-    ndc_P.z = view.perspective_divide(winmat * float4(0.0f, 0.0f, view_z, 1.0f)).z;
-    /* NDC to view. */
-    vs_P = project_point(wininv, ndc_P);
+    vs_P = volume_screen_to_view(uni.uniform_buf.volumes.wininv_stable, view, uvw.xy(), view_z);
   }
 
   /* Transform to previous camera view space. */
@@ -232,11 +222,10 @@ float3 volume_history_uvw_get(const eevee::Uniform &uni, const ViewMatrices view
 
   /* View to NDC. */
   float4 hs_P_history = uni.uniform_buf.volumes.history_winmat_stable * float4(vs_P_history, 1.0f);
-  float3 ndc_P_history = view.perspective_divide(hs_P_history);
-
-  if (hs_P_history.w < 0.0f || any(greaterThan(abs(ndc_P_history.xy), float2(1.0f)))) {
+  if (hs_P_history.w <= 0.0f || any(greaterThan(abs(hs_P_history.xy), float2(hs_P_history.w)))) {
     return float3(-1.0f);
   }
+  float3 ndc_P_history = view.perspective_divide(hs_P_history);
 
   float3 uvw_history;
   uvw_history.xy = view.ndc_to_screen(ndc_P_history.xy());
@@ -260,7 +249,7 @@ float volume_phase_function_isotropic()
 float volume_phase_function(float3 V, float3 L, float g)
 {
   /* Henyey-Greenstein. */
-  float cos_theta = dot(V, L);
+  float cos_theta = clamp(dot(V, L), -1.0f, 1.0f);
   g = clamp(g, -1.0f + 1e-3f, 1.0f - 1e-3f);
   float sqr_g = g * g;
   return (1 - sqr_g) / max(1e-8f, 4.0f * M_PI * pow(1 + sqr_g - 2 * g * cos_theta, 3.0f / 2.0f));

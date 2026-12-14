@@ -3882,6 +3882,7 @@ void VolumeLayer::render(View &view, Texture &occupancy_tx)
 void VolumePipeline::sync()
 {
   object_integration_range_ = std::nullopt;
+  capture_corners_.clear();
   has_scatter_ = false;
   has_absorption_ = false;
   for (auto &layer : layers_) {
@@ -3909,13 +3910,13 @@ VolumeObjectBounds::VolumeObjectBounds(const Camera &camera,
   const Bounds<float3> bounds =
       BKE_object_boundbox_get(ob_handle.object).value_or(Bounds(float3(0.0f)));
 
-  const std::array<float3, 8> corners = bounds::corners(bounds);
+  world_corners = bounds::corners(bounds);
 
   screen_bounds = std::nullopt;
   z_range = std::nullopt;
 
-  for (const float3 &l_corner : corners) {
-    float3 ws_corner = math::transform_point(ob_handle.object_to_world(instance_index), l_corner);
+  for (float3 &ws_corner : world_corners) {
+    ws_corner = math::transform_point(ob_handle.object_to_world(instance_index), ws_corner);
     /* Split view and projection for precision. */
     float3 vs_corner = math::transform_point(view_matrix, ws_corner);
     float3 ss_corner = math::project_point(projection_matrix, vs_corner);
@@ -3942,6 +3943,9 @@ VolumeLayer *VolumePipeline::register_and_get_layer(const VolumeObjectBounds &ob
   }
 
   object_integration_range_ = bounds::merge(object_integration_range_, object_bounds.z_range);
+  if (inst_.render_textures.has_enabled()) {
+    capture_corners_.extend(object_bounds.world_corners);
+  }
 
   /* Do linear search in all layers in order. This can be optimized. */
   for (auto &layer : layers_) {
@@ -3956,9 +3960,17 @@ VolumeLayer *VolumePipeline::register_and_get_layer(const VolumeObjectBounds &ob
   return layers_[index].get();
 }
 
-std::optional<Bounds<float>> VolumePipeline::object_integration_range() const
+std::optional<Bounds<float>> VolumePipeline::object_integration_range(
+    const float4x4 *capture_view) const
 {
-  return object_integration_range_;
+  if (!capture_view) {
+    return object_integration_range_;
+  }
+  std::optional<Bounds<float>> range;
+  for (const float3 &corner : capture_corners_) {
+    range = bounds::min_max(range, math::transform_point(*capture_view, corner).z);
+  }
+  return range;
 }
 
 bool VolumePipeline::use_hit_list() const

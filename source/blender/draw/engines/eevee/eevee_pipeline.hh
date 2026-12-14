@@ -950,6 +950,7 @@ class DeferredPipeline {
  * \{ */
 
 struct VolumeObjectBounds {
+  std::array<float3, 8> world_corners;
   /* Screen 2D bounds for layer intersection check. */
   std::optional<Bounds<float2>> screen_bounds;
   /* Combined bounds in Z. Allow tighter integration bounds. */
@@ -1012,6 +1013,7 @@ class VolumePipeline {
 
   /* Combined bounds in Z. Allow tighter integration bounds. */
   std::optional<Bounds<float>> object_integration_range_;
+  Vector<float3> capture_corners_;
   /* Aggregated properties of all volume objects. */
   bool has_scatter_ = false;
   bool has_absorption_ = false;
@@ -1024,7 +1026,7 @@ class VolumePipeline {
 
   VolumeLayer *register_and_get_layer(const VolumeObjectBounds &object_bounds);
 
-  std::optional<Bounds<float>> object_integration_range() const;
+  std::optional<Bounds<float>> object_integration_range(const float4x4 *capture_view) const;
 
   bool needs_medium_refinement(bool has_scatter, bool has_extinction) const
   {

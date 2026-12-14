@@ -64,6 +64,7 @@ class VolumeModule {
   bool use_reprojection_;
   bool use_lights_;
   bool use_detail_ = false;
+  bool has_detail_volume_ = false;
   bool has_sequence_ = false;
   int detail_slab_depth_ = 0;
   std::optional<Bounds<float2>> detail_bounds_;

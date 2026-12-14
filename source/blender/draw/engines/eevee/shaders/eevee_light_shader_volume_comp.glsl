@@ -38,9 +38,8 @@ void main()
 
   float offset = eevee_sampling_rng_1D_get(SAMPLING_VOLUME_W);
   float jitter = volume_froxel_jitter(froxel.xy, offset);
-  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) /
-               float3(uniform_buf.volumes.tex_size);
   [[resource_table]] const eevee::Uniform &uni = resource_table_get(eevee::Uniform);
+  float3 uvw = volume_sample_coord(uni, froxel, jitter);
   float3 vP = volume_jitter_to_view(uni, drw_view(), uvw);
   float3 P = drw_point_view_to_world(vP);
   int3 texel = volume_light_shader_texel(

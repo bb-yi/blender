@@ -46,69 +46,47 @@ float3 volume_light(LightData light, const bool is_directional, LightVector lv)
   return light.color * eevee::light::power_get(light, LIGHT_VOLUME) * power;
 }
 
-#define VOLUMETRIC_SHADOW_MAX_STEP 128.0f
+float volume_ray_length(const Uniform &uni, float3 origin, float3 direction)
+{
+  float distance_z = direction.z > 0.0f ? uni.uniform_buf.volumes.depth_near - origin.z :
+                                         origin.z - uni.uniform_buf.volumes.view_z_end;
+  float limit = direction.z == 0.0f ? FLT_MAX : distance_z / abs(direction.z);
+  float4x4 projection = uni.uniform_buf.volumes.winmat_finite;
+  float4 position = projection * float4(origin, 1.0f);
+  float4 slope = projection * float4(direction, 0.0f);
+  float4 margins = position.w + float4(position.xy, -position.xy);
+  float4 rates = -slope.w - float4(slope.xy, -slope.xy);
+  float4 exits = select(float4(FLT_MAX), margins / max(rates, float4(1e-20f)),
+                        greaterThan(rates, float4(0.0f)));
+  return max(0.0f, min(limit, reduce_min(exits)));
+}
 
 float3 volume_shadow(const Uniform &uni,
                      const ViewMatrices &view,
-                     LightData /*ld*/,
                      const bool is_directional,
-                     float3 P,
+                     float3 view_position,
                      LightVector lv,
                      sampler3D extinction_tx)
 {
-  if (uni.uniform_buf.volumes.shadow_steps == 0.0f) {
-    return float3(uni.uniform_buf.volumes.use_hybrid != 0 ? 0.0f : 1.0f);
+  float3 direction = view.normal_world_to_view(lv.L);
+  float ray_length = lv.dist;
+  if (volume_uses_radial_depth(uni)) {
+    ray_length = is_directional ? length(view_position) : lv.dist;
   }
-
-  /* Heterogeneous volume shadows. */
-  float dd = lv.dist / uni.uniform_buf.volumes.shadow_steps;
-  float3 L = lv.L * lv.dist / uni.uniform_buf.volumes.shadow_steps;
-
-  if (is_directional) {
-    if (is_panoramic(uni.uniform_buf.camera.type)) {
-      /* Panoramic cameras render 6 identical but differently oriented frustums, so we can't use
-       * NDC box to bound the ray like below. Use distance to the camera instead because it's
-       * view-independent. */
-      float3 L_world = lv.L * distance(P, view.position());
-      L = L_world / uni.uniform_buf.volumes.shadow_steps;
-      dd = length(L);
-    }
-    else {
-      /* For sun light we scan the whole frustum. So we need to get the correct endpoints. */
-      float3 ndcP = view.point_world_to_ndc(P);
-      float3 ndcL = view.point_world_to_ndc(P + lv.L * lv.dist) - ndcP;
-
-      float3 ndc_frustum_isect = ndcP + ndcL * line_unit_box_intersect_dist_safe(ndcP, ndcL);
-
-      L = view.point_ndc_to_world(ndc_frustum_isect) - P;
-      L /= uni.uniform_buf.volumes.shadow_steps;
-      dd = length(L);
-    }
+  else {
+    float exit_distance = volume_ray_length(uni, view_position, direction);
+    ray_length = is_directional ? exit_distance : min(exit_distance, lv.dist);
   }
-
-  /* TODO use shadow maps instead. */
-  bool hybrid = uni.uniform_buf.volumes.use_hybrid != 0;
-  float3 shadow = float3(hybrid ? 0.0f : 1.0f);
-  float last_step = min(uni.uniform_buf.volumes.shadow_steps,
-                        hybrid ? VOLUMETRIC_SHADOW_MAX_STEP : VOLUMETRIC_SHADOW_MAX_STEP - 1.0f);
-  for (float t = 1.0f; t <= last_step;
-       t += 1.0f)
-  {
-    float3 w_pos = P + L * t;
-
-    float3 v_pos = view.point_world_to_view(w_pos);
-    float3 volume_co = volume_view_to_jitter(uni, view, v_pos);
-    /* Let the texture be clamped to edge. This reduce visual glitches. */
-    float3 s_extinction = texture(extinction_tx, volume_co).rgb;
-
-    if (hybrid) {
-      shadow += s_extinction * dd;
-    }
-    else {
-      shadow *= exp(-s_extinction * dd);
-    }
+  float steps = uni.uniform_buf.volumes.shadow_steps;
+  float step_length = ray_length / steps;
+  float3 step_vector = direction * step_length;
+  float3 extinction_sum = float3(0.0f);
+  for (float sample_index = 0.5f; sample_index < steps; sample_index += 1.0f) {
+    float3 position = view_position + step_vector * sample_index;
+    float3 coord = volume_view_to_jitter(uni, view, position);
+    extinction_sum += textureLod(extinction_tx, coord, 0.0f).rgb;
   }
-  return shadow;
+  return extinction_sum * step_length;
 }
 
 struct ScatterConstants {
@@ -157,6 +135,8 @@ struct Scatter {
 struct LightEvalCtx {
   float3 radiance;
   float3 P;
+  float3 view_position;
+  float3 shadow_offset;
   float3 V;
   int3 froxel;
   float anisotropy;
@@ -226,7 +206,16 @@ struct LightEvalCtx {
     float visibility = attenuation;
     if (light.tilemap_index != LIGHT_NO_SHADOW) {
       float delta = srd.shadow_sample(is_directional, light, P);
-      if (delta > 0.0f) {
+      if (uni.uniform_buf.volumes.use_hybrid != 0) {
+        float other = srd.shadow_sample(is_directional, light, P + shadow_offset);
+        float valid = float(delta != SHADOW_MISSING_DEPTH_DELTA) +
+                      float(other != SHADOW_MISSING_DEPTH_DELTA);
+        visibility *= (float(delta <= 0.0f) + float(other <= 0.0f)) / max(valid, 1.0f);
+      }
+      else if (delta > 0.0f) {
+        visibility = 0.0f;
+      }
+      if (visibility == 0.0f) {
         return float3(0);
       }
     }
@@ -245,7 +234,8 @@ struct LightEvalCtx {
 
     if (srt.constants.use_volume_light) [[static_branch]] {
       if (light.tilemap_index != LIGHT_NO_SHADOW && uni.uniform_buf.volumes.shadow_steps > 0.0f) {
-        float3 shadow = volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
+        float3 shadow = volume_shadow(
+            uni, views.get(0), is_directional, view_position, lv, srt.extinction_tx);
         if (hybrid) {
           if (reduce_max(multiple) > 0.0f) {
             float3 extra = 0.174f * phase_eval(lv.L, 0.48f) * exp(-0.42f * shadow) +
@@ -255,7 +245,7 @@ struct LightEvalCtx {
           }
           return Li * phase * exp(-shadow);
         }
-        Li *= shadow;
+        Li *= exp(-shadow);
       }
     }
 
@@ -349,12 +339,11 @@ void scatter_main([[resource_table]] Scatter &srt,
 
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
   float jitter = volume_froxel_jitter(froxel.xy, offset);
-  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) *
-               uni.uniform_buf.volumes.inv_tex_size;
+  float3 uvw = volume_sample_coord(uni, froxel, jitter);
   float3 vP = volume_jitter_to_view(uni, view, uvw);
 
   float3 P = view.point_view_to_world(vP);
-  float3 V = view.world_incident_vector(P);
+  float3 V = view.normal_view_to_world(view.view_incident_vector(vP));
 
   float phase = imageLoadFast(props.in_phase_img, cell).r;
   float phase_weight = imageLoadFast(props.in_phase_weight_img, cell).r;
@@ -403,6 +392,8 @@ void scatter_main([[resource_table]] Scatter &srt,
       volume::LightEvalCtx ctx = {
           .radiance = float3(0.0f),
           .P = P,
+          .view_position = vP,
+          .shadow_offset = hybrid ? volume_shadow_offset(uni, view, uvw, jitter, vP) : float3(0.0f),
           .V = V,
           .froxel = froxel,
           .anisotropy = s_anisotropy,
@@ -426,6 +417,7 @@ void scatter_main([[resource_table]] Scatter &srt,
         sampling, P, V, mix(s_anisotropy, secondary, blend)).xyz;
   }
 
+  extra_radiance = volume_finite_light(extra_radiance);
   if (detail) {
     float valid = reduce_max(s_scattering) > 0.0f ? 1.0f : 0.0f;
     imageStoreFast(props.in_phase_weight_img, froxel, float4(valid));
@@ -456,11 +448,8 @@ void scatter_main([[resource_table]] Scatter &srt,
     }
   }
 
-  /* Catch NaNs. */
-  if (any(isnan(scattering)) || any(isnan(extinction))) {
-    scattering = float3(0.0f);
-    extinction = float3(0.0f);
-  }
+  scattering = volume_finite_light(scattering);
+  extinction = volume_finite_light(extinction);
 
   imageStoreFast(srt.out_scattering_img, froxel, float4(scattering, 1.0f));
   imageStoreFast(srt.out_extinction_img, froxel, float4(extinction, 1.0f));
@@ -598,7 +587,7 @@ void integration_main([[resource_table]] Integrate &srt,
     scattering += transmittance * froxel_scattering;
     transmittance *= froxel_transmittance;
 
-    imageStoreFast(srt.out_scattering_img, froxel, float4(scattering, 1.0f));
+    imageStoreFast(srt.out_scattering_img, froxel, float4(volume_finite_light(scattering), 1.0f));
     imageStoreFast(srt.out_transmittance_img, froxel, float4(transmittance, 1.0f));
   }
 }

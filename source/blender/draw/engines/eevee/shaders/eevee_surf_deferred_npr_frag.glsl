@@ -214,9 +214,9 @@ float3 npr_volume_screen_to_resolve(float2 screen_uv, float depth)
   coord.xy = screen_uv * uniform_buf.volumes.coord_scale;
   const float view_z = npr_volume_depth_screen_to_view(depth);
   if (uniform_buf.volumes.depth_distribution > 0.0f) {
+    float offset = view_z - uniform_buf.volumes.depth_near;
     coord.z = uniform_buf.volumes.depth_distribution *
-              log2(max(1.0e-8f,
-                       view_z * uniform_buf.volumes.depth_far + uniform_buf.volumes.depth_near));
+              log2(max(1.0e-8f, 1.0f + offset * uniform_buf.volumes.depth_far));
   }
   else {
     coord.z = (view_z - uniform_buf.volumes.depth_near) /

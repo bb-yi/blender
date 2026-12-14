@@ -86,10 +86,10 @@ struct TagUsage {
     else {
       float3 start_lP = light_world_to_local_direction(light, P - V * radius);
       float3 end_lP = light_world_to_local_direction(light, P + V * radius);
-      int min_level = shadow_directional_level(light, start_lP - light.position(), pixel_size);
-      int max_level = shadow_directional_level(light, end_lP - light.position(), pixel_size);
-      min_level = clamp(min_level + lod_bias, sun.clipmap_lod_min, sun.clipmap_lod_max);
-      max_level = clamp(max_level + lod_bias, sun.clipmap_lod_min, sun.clipmap_lod_max);
+      int start_level = shadow_directional_level(light, start_lP - light.position(), pixel_size);
+      int end_level = shadow_directional_level(light, end_lP - light.position(), pixel_size);
+      int min_level = clamp(min(start_level, end_level) + lod_bias, sun.clipmap_lod_min, sun.clipmap_lod_max);
+      int max_level = clamp(max(start_level, end_level) + lod_bias, sun.clipmap_lod_min, sun.clipmap_lod_max);
 
       for (int level = min_level; level <= max_level; level++) {
         ShadowCoordinates coord_min = shadow_directional_coordinates_at_level(
@@ -135,6 +135,9 @@ struct TagUsage {
 
     /* Transform to shadow local space. */
     lP -= light.local.local.shadow_position;
+    if (all(equal(lP, float3(0.0f))) && radius == 0.0f) {
+      return;
+    }
 
     const ViewMatrices view = views.get(0);
 
@@ -195,10 +198,9 @@ struct TagPixelCtx {
   float radius;
   int lod_bias;
 
-  void eval_directional(TagUsage &srt, uint index, LightData light)
+  void eval_directional(TagUsage &srt, uint index, LightData /*light*/)
   {
-    int level_bias = light.type == LIGHT_SUN_ORTHO ? 0 : lod_bias;
-    srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, level_bias);
+    srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, 0);
   }
 
   void eval_local(TagUsage &srt, uint index, LightData /*light*/)
@@ -346,33 +348,31 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
   const ViewMatrices view = views.get(0);
 
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
-  float jitter = random::interleaved_gradient(float2(froxel.xy), 0.0f, offset);
-
-  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, jitter)) /
-               float3(uni.uniform_buf.volumes.lighting_size);
-  float3 ss_P = volume_resolve_to_screen(uni, view, uvw);
-  if (any(greaterThanEqual(ss_P.xy, float2(1.0f)))) {
-    return;
-  }
-  float3 vP = view.point_screen_to_view(float3(ss_P.xy, ss_P.z));
+  float jitter = volume_froxel_jitter(froxel.xy, offset);
+  float3 uvw = volume_sample_coord(uni, froxel, jitter);
+  float3 vP = volume_jitter_to_view(uni, view, uvw);
   float3 P = view.point_view_to_world(vP);
-
-  float2 pixel = ss_P.xy * uni.uniform_buf.volumes.main_view_extent;
+  float2 extent = uni.uniform_buf.volumes.main_view_extent;
+  float2 pixel = min(uvw.xy / uni.uniform_buf.volumes.coord_scale * extent, extent - 0.5f);
   int bias = uni.uniform_buf.volumes.tile_size_lod;
   int2 hiz_texel = min(int2(pixel) >> bias, textureSize(hiz.hiz_tx, bias) - 1);
   float depth = texelFetch(hiz.hiz_tx, hiz_texel, bias).r;
-  if (depth < ss_P.z) {
+  if (depth < view.depth_view_to_screen(vP.z)) {
     return;
   }
 
   TagPixelCtx ctx = {
       .P = P,
-      .V = view.world_incident_vector(P),
-      .radius = 0.01f,
+      .V = view.normal_view_to_world(view.view_incident_vector(vP)),
+      .radius = refine ? 0.01f : 0.0f,
       .lod_bias = bias,
   };
 
   light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);
+  if (uni.uniform_buf.volumes.use_hybrid != 0) {
+    ctx.P += volume_shadow_offset(uni, view, uvw, jitter, vP);
+    light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);
+  }
 }
 
 }  // namespace eevee::shadow::usage

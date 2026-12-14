@@ -76,6 +76,7 @@ void VolumeModule::init()
 void VolumeModule::begin_sync()
 {
   has_sequence_ = false;
+  has_detail_volume_ = false;
   detail_bounds_.reset();
   previous_objects_ = current_objects_;
   current_objects_.clear();
@@ -132,7 +133,8 @@ void VolumeModule::object_sync(const ObjectHandle &ob_handle,
     if (grid_extent > 0 && data_.use_hybrid && settings.use_volumetric_detail &&
         settings.volumetric_detail_scale > 1)
     {
-      if (inst_.camera.is_panoramic() || inst_.render_textures.has_active()) {
+      has_detail_volume_ = true;
+      if (inst_.camera.is_panoramic()) {
         detail_bounds_ = Bounds<float2>(float2(0.0f), float2(1.0f));
         continue;
       }
@@ -180,6 +182,9 @@ void VolumeModule::end_sync()
   data_.inv_tex_size = 1.0f / float3(data_.tex_size);
   detail_size_ = data_.lighting_size;
   detail_tiles_ = int4(0);
+  if (has_detail_volume_ && inst_.render_textures.has_active()) {
+    detail_bounds_ = Bounds<float2>(float2(0.0f), float2(1.0f));
+  }
   if (enabled_ && detail_bounds_) {
     const int scale = scene_eval->eevee.volumetric_detail_scale;
     const int2 extent = data_.lighting_size.xy();
@@ -497,22 +502,24 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
   if (!inst_.camera.is_camera_object() && inst_.camera.is_orthographic()) {
     integration_start = -integration_end;
   }
-  if (use_history && !inst_.world.has_volume() && !inst_.camera.is_panoramic()) {
-    if (const auto bounds = inst_.pipelines.volume.object_integration_range()) {
+  if (!inst_.world.has_volume() && !inst_.camera.is_panoramic()) {
+    const float4x4 *capture_view = use_history ? nullptr : &main_view.viewmat();
+    if (const auto bounds = inst_.pipelines.volume.object_integration_range(capture_view)) {
       integration_start = math::max(integration_start, -bounds->max);
       integration_end = math::min(integration_end, -bounds->min);
     }
   }
-  const float start = -math::max(integration_start, camera.clip_near - 1e-4f);
-  const float end = -math::min(integration_end, camera.clip_far + 1e-4f);
+  const float start = -math::max(integration_start, camera.clip_near);
+  const float end = math::min(-math::min(integration_end, camera.clip_far),
+                              start - math::max(1e-6f, math::abs(start) * 1e-6f));
+  data_.depth_near = start;
+  data_.view_z_end = end;
   if (main_view.is_persp()) {
     const float distribution = 4.0f * math::max(1.0f - settings.volumetric_sample_distribution, 1e-2f);
-    data_.depth_near = (end - start * exp2(1.0f / distribution)) / (end - start);
-    data_.depth_far = (1.0f - data_.depth_near) / start;
+    data_.depth_far = (exp2(1.0f / distribution) - 1.0f) / (end - start);
     data_.depth_distribution = distribution;
   }
   else {
-    data_.depth_near = start;
     data_.depth_far = end;
     data_.depth_distribution = 0.0f;
   }
