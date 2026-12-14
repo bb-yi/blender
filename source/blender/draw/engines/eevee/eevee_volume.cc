@@ -527,8 +527,9 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
   if (use_history) {
     /* Number of frame to consider for blending with exponential (infinite) average. */
     int exponential_frame_count = 16;
-    if (inst_.is_image_render) {
-      /* Disable reprojection for rendering. */
+    if (inst_.is_image_render ||
+        (use_detail_ && !inst_.sampling.interactive_mode() && !inst_.is_navigating))
+    {
       exponential_frame_count = 0;
     }
     else if (!use_reprojection_ || inst_.camera.is_panoramic()) {

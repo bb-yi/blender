@@ -438,13 +438,20 @@ void scatter_main([[resource_table]] Scatter &srt,
       float3 scattering_history = texture(srt.scattering_history_tx, uvw_history).rgb;
       float3 extinction_history = texture(srt.extinction_history_tx, uvw_history).rgb;
       float opacity = uni.uniform_buf.volumes.history_opacity;
+      float indirect_opacity = opacity;
       if (hybrid) {
         float change = reduce_max(abs(scattering - scattering_history));
         float peak = reduce_max(max(scattering, scattering_history));
         opacity *= 1.0f - smoothstep(0.35f, 0.85f, change * safe_rcp(peak));
+        if (detail) {
+          float3 difference = abs(extinction - extinction_history);
+          float3 scale = max(extinction, extinction_history);
+          float mismatch = reduce_max(difference * safe_rcp(scale));
+          indirect_opacity *= 1.0f - smoothstep(0.04f, 0.2f, mismatch);
+        }
       }
       scattering = mix(scattering, scattering_history, opacity);
-      extinction = mix(extinction, extinction_history, opacity);
+      extinction = mix(extinction, extinction_history, detail ? indirect_opacity : opacity);
     }
   }
 
