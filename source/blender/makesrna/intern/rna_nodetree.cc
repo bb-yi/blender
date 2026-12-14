@@ -10888,6 +10888,40 @@ static void def_sh_image_sample(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
+static void def_sh_npr_screen_displace(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem spaces[] = {
+      {SHD_IMG_SAMPLE_OFFSET_PIXEL, "PIXEL", 0, "Pixel", "Offset in output pixels"},
+      {SHD_IMG_SAMPLE_OFFSET_UV, "UV", 0, "UV", "Offset relative to the output width and height"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, spaces);
+  RNA_def_property_enum_default(prop, SHD_IMG_SAMPLE_OFFSET_PIXEL);
+  RNA_def_property_ui_text(prop, "Space", "Units of the displacement vector");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "max_distance", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_float_sdna(prop, nullptr, "custom3");
+  RNA_def_property_range(prop, 0.0f, 32.0f);
+  RNA_def_property_float_default(prop, 16.0f);
+  RNA_def_property_ui_text(prop, "Max Distance", "Maximum displacement length in output pixels");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "affect_silhouette", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_SCREEN_DISPLACE_SILHOUETTE);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop, "Affect Silhouette", "Extend the displacement across object edges");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "depth_occlusion", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_SCREEN_DISPLACE_OCCLUSION);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop, "Depth Occlusion", "Protect objects in front of the displaced surface");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
 static void def_sh_parallax(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   static const EnumPropertyItem mode_items[] = {
@@ -15971,6 +16005,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeNormal");
   define("ShaderNode", "ShaderNodeNormalMap", def_sh_normal_map);
   define("ShaderNode", "ShaderNodeNPR_ImageSample", def_sh_image_sample);
+  define("ShaderNode", "ShaderNodeNPR_ScreenDisplace", def_sh_npr_screen_displace);
   define("ShaderNode", "ShaderNodeForeachLightInput", def_sh_foreach_light_input);
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
   define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);

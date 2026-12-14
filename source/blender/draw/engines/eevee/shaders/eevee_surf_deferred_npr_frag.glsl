@@ -640,6 +640,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #endif
 
   int2 texel = int2(gl_FragCoord.xy);
+  sd.npr_screen_displace = float4(0.0f);
 #ifdef MAT_GBUFFER_EXTERNAL_ONLY
   out_radiance = texelFetch(radiance_tx, texel, 0);
 #else
@@ -667,6 +668,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #  endif
 #endif
   npr_layer_coverage = 1u;
+  npr_displacement = sd.npr_screen_displace;
   nodetree_surface(kg, sd, 0.0f);
 }
 

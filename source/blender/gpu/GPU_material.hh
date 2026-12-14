@@ -196,6 +196,7 @@ enum eGPUMaterialNPRFeature : uint32_t {
   GPU_MAT_NPR_MAP_COMBINED = (1 << 9),
   GPU_MAT_NPR_MAP_TOTAL = (1 << 10),
   GPU_MAT_NPR_DRIVEN_RAMP = (1 << 11),
+  GPU_MAT_NPR_SCREEN_DISPLACE = (1 << 12),
 };
 ENUM_OPERATORS(eGPUMaterialNPRFeature);
 

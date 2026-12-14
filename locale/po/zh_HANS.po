@@ -168523,6 +168523,18 @@ msgstr "NPR 输入"
 msgid "NPR Output"
 msgstr "NPR 输出"
 
+msgid "Screen Displace"
+msgstr "屏幕置换"
+
+msgid "Affect Silhouette"
+msgstr "影响轮廓"
+
+msgid "Depth Occlusion"
+msgstr "深度遮挡"
+
+msgid "Connect Screen Displace directly to NPR Output, using only groups or reroutes"
+msgstr "请将屏幕置换直接连接到 NPR 输出，中间只允许节点组或转接点"
+
 msgid "NPR Refraction"
 msgstr "NPR 折射"
 

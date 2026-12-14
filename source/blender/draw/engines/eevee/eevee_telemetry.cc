@@ -468,6 +468,7 @@ static constexpr std::array<TelemetryStageInfo, stage_count> telemetry_stage_inf
     {TelemetryStageId::SampleQueueWait, "Sample.QueueWait", "Sample/GPU Queue Wait"},
     {TelemetryStageId::SampleSubmit, "Sample.Submit", "Sample/Submit"},
     {TelemetryStageId::PassReadback, "Pass.Readback", "Read Result/Pass Readback"},
+    {TelemetryStageId::ScreenDisplace, "Deferred.ScreenDisplace", "Main View/Deferred/Screen Displace"},
 }};
 
 bool TelemetryModule::enabled() const
@@ -1244,7 +1245,7 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
                            TelemetryStageId::MainVolumePrepass, TelemetryStageId::MainVolumeCompute,
                            TelemetryStageId::MainVolumeComputeSetup, TelemetryStageId::MainVolumeScatter,
                            TelemetryStageId::MainVolumeIntegration, TelemetryStageId::MainVolumeResolve,
-                           TelemetryStageId::MainFilmAccumulate))
+                           TelemetryStageId::MainFilmAccumulate, TelemetryStageId::ScreenDisplace))
   {
     return gpu_queries_->timestamp_write();
   }

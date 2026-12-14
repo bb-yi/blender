@@ -873,6 +873,12 @@ enum NodeShaderImageSampleOffsetType {
   SHD_IMG_SAMPLE_OFFSET_UV = 2,
 };
 
+/** Screen Displace node, #bNode.custom2. */
+enum NodeScreenDisplaceFlag {
+  SHD_SCREEN_DISPLACE_SILHOUETTE = 1 << 0,
+  SHD_SCREEN_DISPLACE_OCCLUSION = 1 << 1,
+};
+
 enum NodeShaderCurvatureRadiusType {
   SHD_CURVATURE_RADIUS_PIXEL = 0,
   SHD_CURVATURE_RADIUS_VIEW = 1,

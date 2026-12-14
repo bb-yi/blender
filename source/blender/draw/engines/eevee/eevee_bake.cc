@@ -360,6 +360,7 @@ static const char *unsupported_bake_feature_for_node(const bNode &node)
     case SH_NODE_NPR_INPUT:
       return "NPR Input screen/GBuffer reads";
     case SH_NODE_NPR_IMAGE_SAMPLE:
+    case SH_NODE_NPR_SCREEN_DISPLACE:
       return "NPR Image Sample";
     case SH_NODE_NPR_REFRACTION:
       return "NPR Refraction";

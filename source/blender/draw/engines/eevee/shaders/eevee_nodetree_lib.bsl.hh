@@ -134,6 +134,9 @@ struct ShadingData {
   float npr_diffusion_weight;
   bool npr_diffusion_scope;
   packed_float3 npr_rim;
+#ifdef MAT_DEFERRED_NPR
+  packed_float4 npr_screen_displace;
+#endif
   packed_float3 bake_color;
   float bake_color_weight;
   int bake_principled_depth;

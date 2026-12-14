@@ -1224,14 +1224,16 @@ void ForwardPipeline::begin_deferred_layer(int2 extent)
   profile_memory();
 }
 
-Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback)
+Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement)
 {
-  if (!layered_active_ || !coverage_enabled_) {
+  const bool coverage = layered_active_ && coverage_enabled_;
+  if (!coverage && !displacement) {
     return fallback;
   }
   npr_fb_.ensure(GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.depth_tx),
                  GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.combined_tx),
-                 GPU_ATTACHMENT_TEXTURE(coverage_));
+                 coverage ? GPU_ATTACHMENT_TEXTURE(coverage_) : GPU_ATTACHMENT_NONE,
+                 displacement ? GPU_ATTACHMENT_TEXTURE(displacement) : GPU_ATTACHMENT_NONE);
   return npr_fb_;
 }
 
@@ -2137,6 +2139,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_stencil_ = false;
   has_npr_aov_access_ = false;
   has_npr_refraction_ = false;
+  has_screen_displace_ = false;
   is_first_pass_ = true;
   stencil_ps_.init();
   world_surface_prepass_ps_.init();
@@ -2299,7 +2302,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
 {
   is_first_pass_ = is_first_pass;
   prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
-                    inst_.pipelines.needs_hardware_receiver_data());
+                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_);
 
   const bool has_any_closure = closure_bits_ != 0;
   /* We need the feedback output in case of refraction in the next pass (see #126455). */
@@ -3026,12 +3029,23 @@ gpu::Texture *DeferredLayer::render(View &main_view,
         extent, GPU_texture_format(rb.combined_tx), GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
     npr_radiance_input_tx_ = npr_radiance_input;
     GPU_texture_copy(npr_radiance_input_tx_, rb.combined_tx);
+    TextureFromPool field = {"NPR Screen Displace"};
+    if (has_screen_displace_) {
+      field.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16,
+                       GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+      field.clear(float4(0.0f));
+    }
     {
       ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
-      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb));
+      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field));
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
       inst_.raytracing.submit_material_pass(npr_ps_, render_view);
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    if (has_screen_displace_) {
+      combined_fb.bind();
+      resolve_screen_displace(extent, field, npr_radiance_input_tx_);
+      field.release();
     }
     npr_radiance_input_tx_ = nullptr;
     npr_radiance_input.release();
@@ -3544,6 +3558,8 @@ PassMain::Sub *DeferredPipeline::npr_add(blender::Material *blender_mat,
   if (!use_combined_lightprobe_eval && (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
     return get_refraction_layer(refraction_layer).npr_add(blender_mat, gpumat);
   }
+  opaque_layer_.has_screen_displace_ |= bool(GPU_material_npr_features_get(gpumat) &
+                                             GPU_MAT_NPR_SCREEN_DISPLACE);
   return opaque_layer_.npr_add(blender_mat, gpumat);
 }
 

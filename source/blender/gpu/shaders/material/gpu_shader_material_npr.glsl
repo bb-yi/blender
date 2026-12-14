@@ -400,6 +400,48 @@ void npr_output_texture_handle(TextureHandle color, [[resource_table]] KernelGlo
 }
 
 [[node]]
+void npr_displace_combined(float4 &color)
+{
+#if defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  color = g_combined_color;
+#else
+  color = float4(0.0f);
+#endif
+}
+
+[[node]]
+void npr_screen_displace(float4 image,
+                         float3 displacement,
+                         float scale,
+                         float mask,
+                         float max_distance,
+                         float3 options,
+                         ShadingData &sd,
+                         float4 &color)
+{
+  color = image;
+#if defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  [[resource_table]] const eevee::Uniform &uni = resource_table_get(eevee::Uniform);
+  float2 extent = float2(uni.uniform_buf.film.extent);
+  float2 render_size = float2(uni.uniform_buf.film.render_extent - uni.uniform_buf.film.overscan * 2);
+  float2 pixel_size = render_size / extent;
+  float2 delta = displacement.xy * (scale * saturate(mask));
+  if (options.x != 0.0f) {
+    delta *= extent;
+  }
+  float radius = clamp(max_distance, 0.0f, 32.0f);
+  delta *= min(1.0f, radius / max(length(delta), 1e-8f));
+  /* Some framebuffer conversions truncate to FP16. Avoid turning an integral translation
+   * into a fractional edge due to round-off in the length clamp. */
+  delta *= pixel_size;
+  delta = mix(delta, round(delta), lessThan(abs(delta - round(delta)), float2(1e-5f)));
+  /* Negative radius confines sampling to the original instance. */
+  float limit = radius * max(pixel_size.x, pixel_size.y);
+  sd.npr_screen_displace = float4(delta, options.y != 0.0f ? limit : -limit, options.z);
+#endif
+}
+
+[[node]]
 void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 {
 #if defined(NPR_SHADER) && defined(GPU_FRAGMENT_SHADER)

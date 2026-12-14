@@ -1606,10 +1606,53 @@ class NodeTreeMainUpdater {
     }
   }
 
+  static bool is_screen_displace_source(const bNodeSocket &source)
+  {
+    const bNodeSocket *socket = &source;
+    Vector<const bNode *> groups;
+    while (socket) {
+      const bNode &node = socket->owner_node();
+      if (node.type_legacy == SH_NODE_NPR_SCREEN_DISPLACE) {
+        return !node.is_muted();
+      }
+      const bNodeSocket *input = nullptr;
+      if (node.is_group()) {
+        const bNodeTree *group = reinterpret_cast<const bNodeTree *>(node.id);
+        if (!group || groups.contains(&node)) {
+          return false;
+        }
+        group->ensure_topology_cache();
+        const bNode *output = group->group_output_node();
+        if (!output || group->has_available_link_cycle()) {
+          return false;
+        }
+        groups.append(&node);
+        input = output->input_by_identifier(UString(socket->identifier));
+      }
+      else if (node.is_group_input() && !groups.is_empty()) {
+        input = groups.pop_last()->input_by_identifier(UString(socket->identifier));
+      }
+      else if (node.is_reroute()) {
+        input = &node.input_socket(0);
+      }
+      if (!input || input->owner_tree().has_available_link_cycle()) {
+        return false;
+      }
+      const Span<const bNodeSocket *> origins = input->logically_linked_sockets();
+      socket = origins.is_empty() ? nullptr : origins.first();
+    }
+    return false;
+  }
+
   static const char *shader_tree_link_error(bNodeLink &link,
                                             const Span<ShaderNodeAncestorFlags> input_ancestors)
   {
     const bNode &from_node = *link.fromnode;
+    if (!ELEM(link.tonode->type_legacy, SH_NODE_NPR_OUTPUT, NODE_REROUTE, NODE_GROUP_OUTPUT) &&
+        !link.tonode->is_group() && is_screen_displace_source(*link.fromsock))
+    {
+      return TIP_("Connect Screen Displace directly to NPR Output, using only groups or reroutes");
+    }
     if (const char *error = nodes::shader_numeric_link_error(link)) {
       return error;
     }

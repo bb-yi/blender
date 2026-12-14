@@ -121,6 +121,7 @@ set(SRC
   engines/eevee/eevee_motion_blur.cc
   engines/eevee/eevee_native_postfx_output.cc
   engines/eevee/eevee_outline.cc
+  engines/eevee/eevee_screen_displace.cc
   engines/eevee/eevee_geometry_lines_geometry.cc
   engines/eevee/eevee_geometry_lines_connection.cc
   engines/eevee/eevee_geometry_lines_graph.cc
@@ -418,6 +419,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/infos/eevee_native_postfx_output_infos.hh
   engines/eevee/shaders/infos/eevee_stencil_infos.hh
   engines/eevee/shaders/infos/eevee_outline_infos.hh
+  engines/eevee/shaders/infos/eevee_screen_displace_infos.hh
   engines/eevee/shaders/infos/eevee_geometry_lines_infos.hh
   engines/eevee/shaders/infos/eevee_render_texture_infos.hh
   engines/eevee/shaders/infos/eevee_sampling_infos.hh
@@ -558,6 +560,9 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_outline_detect_frag.glsl
   engines/eevee/shaders/eevee_outline_classify_comp.glsl
   engines/eevee/shaders/eevee_outline_dispatch_comp.glsl
+  engines/eevee/shaders/eevee_screen_displace_classify_comp.glsl
+  engines/eevee/shaders/eevee_screen_displace_compact_comp.glsl
+  engines/eevee/shaders/eevee_screen_displace_resolve_comp.glsl
   engines/eevee/shaders/eevee_outline_factor_blur_frag.glsl
   engines/eevee/shaders/eevee_outline_freestyle.bsl.hh
   engines/eevee/shaders/eevee_outline_jfa_init_frag.glsl

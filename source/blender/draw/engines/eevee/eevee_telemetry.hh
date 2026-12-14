@@ -160,6 +160,7 @@ enum class TelemetryStageId : uint8_t {
   DrawSubmissionFramebufferRestore = 95,
   ShaderWait, SampleWork, ShadowReadback, PlanarCapture, GeometryLines, ScreenOutline, ShadowRender,
   SampleQueueWait, SampleSubmit, PassReadback,
+  ScreenDisplace,
   Count,
 };
 

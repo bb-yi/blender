@@ -215,7 +215,7 @@ void ShadingView::render()
       with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
       with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
       GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx),
-      inst_.pipelines.needs_hardware_receiver_data() ?
+      inst_.pipelines.needs_prepass_instance_id() ?
           GPU_ATTACHMENT_TEXTURE(rbufs.hwrt_receiver_id_tx) :
           GPU_ATTACHMENT_NONE);
 
@@ -246,7 +246,7 @@ void ShadingView::render()
   if (with_prepass_normal) {
     rbufs.prepass_normal_tx.clear(float4(0.0f));
   }
-  if (inst_.pipelines.needs_hardware_receiver_data()) {
+  if (inst_.pipelines.needs_prepass_instance_id()) {
     rbufs.hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
   }
 
