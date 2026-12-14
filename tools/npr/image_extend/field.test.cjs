@@ -3,7 +3,40 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {makeField, shade} = require('./field.js');
+const {makeField, shade, directionAt} = require('./field.js');
+
+test('hole normals point into the hole and tangents turn 90 degrees', () => {
+  const w = 81;
+  const ring = Uint8Array.from({length: w * w}, (_, i) => {
+    const r = Math.hypot(i % w - 40, Math.floor(i / w) - 40);
+    return r >= 15 && r <= 30;
+  });
+  const f = makeField(ring, w, w, 6);
+  for (const [x, y, nx, ny] of [[73,40,1,0], [52,40,-1,0], [40,7,0,1], [40,28,0,-1]]) {
+    const i = x + y * w;
+    const angle = direction => directionAt({direction}, f.source[i], f, i);
+    const n = angle('normal'), t = angle('tangent');
+    assert.ok(Math.cos(n) * nx + Math.sin(n) * ny > 0.999);
+    assert.ok(Math.abs(t - n - Math.PI / 2) < 1e-6);
+  }
+});
+
+test('a source field can vary radius and alpha independently', () => {
+  const field = makeField(Uint8Array.of(1, 0, 0, 0, 0, 0, 1), 7, 1, 3);
+  const image = new Uint8ClampedArray(28).fill(255);
+  image.fill(85, 0, 3);
+  const layer = new Uint8ClampedArray(28);
+  shade(field, image, layer, {style: 'plain', radius: 3, opacity: 1, fade: 0, mix: 0,
+    tint: [0, 0, 0], fields: {radius: 'light', opacity: 'light'}});
+  assert.deepEqual([...layer.filter((_, i) => i % 4 === 3)], [0, 85, 0, 0, 255, 255, 0]);
+});
+
+test('flow RG is sampled at the source and rotated in Y-up coordinates', () => {
+  const params = {direction: 'flow', angle: 0, map: Uint8Array.of(255,128,0,255,128,255,0,255)};
+  assert.ok(Math.abs(directionAt(params, 0)) < 0.01);
+  assert.ok(Math.abs(directionAt(params, 1) - Math.PI / 2) < 0.01);
+  assert.ok(Math.abs(directionAt({...params, angle: 90}, 0) - Math.PI / 2) < 0.01);
+});
 
 test('nearest source, holes, viewport edges and equidistant ties match brute force', () => {
   const width = 17, height = 13;

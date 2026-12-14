@@ -86,6 +86,15 @@
             <button data-style="oil"><canvas></canvas>油画笔触</button>
             <button data-style="water"><canvas></canvas>水彩晕染</button>
           </div>
+          <div id="directions">
+            <div class="subheading">笔触方向</div>
+            <div class="segmented" id="direction">
+              <button data-direction="fixed">固定</button><button data-direction="tangent">切向</button>
+              <button data-direction="normal">法向</button><button data-direction="flow">流向图</button>
+            </div>
+            <div id="rotation"></div>
+            <label class="arrows"><input type="checkbox" id="arrows">显示方向箭头</label>
+          </div>
           <div class="subheading">颜色与透明度</div>
           <div id="color-line">
             <label for="tint">混合颜色</label>
@@ -102,6 +111,13 @@
               <button id="remove" title="移除贴图" hidden><i data-icon="close"></i></button>
             </div>
           </div>
+          <details id="fields">
+            <summary>参数场</summary>
+            <p>各参数乘以来源像素处的场值。流向图的 RG 控制方向，B 可作遮罩。</p>
+            <input type="file" id="map-file" accept="image/png,image/webp,image/jpeg" hidden>
+            <button id="load-map">载入流向图</button>
+            <div id="bindings"></div>
+          </details>
         </section>
       </div>
     </aside>
@@ -124,10 +140,14 @@
         <dt>Source UV</dt><dd>来源像素中心的屏幕 UV。接 Image Sample 的 UV 输入可重采样方向、颜色或笔触 AOV。</dd>
         <dt>Offset</dt><dd>目标减来源，单位为像素，向右和向上为正。目标屏幕坐标由 Buffer UV 提供。</dd>
         <dt>Distance</dt><dd>Offset 长度，单位为像素。用 Map Range 除以半径，再接 Color Ramp 控制边缘过渡。</dd>
+        <dt>Edge Normal</dt><dd>来源轮廓的屏幕空间单位外法向 N。屏幕 X 向右、Y 向上，孔洞处指向孔内。</dd>
+        <dt>Edge Tangent</dt><dd>来源轮廓的屏幕空间单位切向 T = (−N.y, N.x)。两者使用相同的像素坐标系，角度偏移只作用于笔触方向。</dd>
         <dt>Color / Alpha</dt><dd>Extend Output 接直通颜色与覆盖率，合成时预乘一次。Alpha 为零时保留原画面。导出 PNG 保存当前通道的完整画幅，外扩层保留透明度。</dd>
       </dl>
+      <h2>方向和参数场</h2>
+      <p>法向沿屏幕轮廓向外，切向由法向逆时针旋转 90° 得到。角度偏移在局部方向上继续旋转。箭头只用于预览。流向图按全画幅缩放，R 向右，G 向上，0.5 为中性，零向量沿轮廓法向。参数场在 Source UV 取样，半径场控制实际覆盖范围，距离场显示搜索上限。</p>
       <h2>试一张笔刷</h2>
-      <p>选油画笔触，载入一张横向笔刷图。左侧是笔根，右侧是笔尖。带透明度的图片取 Alpha，实底图片按白色着色、黑色留空。切到外扩层查看飞白，点击笔尖检查取色和覆盖率。双击预览可聚焦物体，按住空格可看原图。</p>
+      <p>选油画笔触，载入一张横向笔刷图。横轴沿走笔方向，纵轴按贴图宽度重复。带透明度的图片取 Alpha，实底图片按白色着色、黑色留空。切到外扩层查看飞白，点击笔尖检查取色和覆盖率。双击预览可聚焦物体，按住空格可看原图。</p>
       <h2>原生开发与验证</h2>
       <p><b>区域编译</b>　复用 Image Sample 句柄和现有 NPR 编译路径。编译独立的外扩着色入口，校验区域连线，以来源材质选择节点组。先用纯色、零半径、孔洞和透明底验证合成。</p>
       <p><b>候选与遮挡</b>　复用 EEVEE 实例 ID、深度和 16 × 16 分块调度。只传播可见边界，先判定前景保护，再按深度、距离和稳定实例顺序确定来源。按材质压缩目标列表，每个像素只运行一次着色。用双物体交叉、细孔和多材质检测漏色。</p>

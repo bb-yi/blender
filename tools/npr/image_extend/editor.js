@@ -70,12 +70,13 @@ const scenes = [
 ];
 const presets = {
   plain: {name: '基础外扩', opacity: 100, fade: 0, mix: 0},
-  oil: {name: '油画笔触', opacity: 92, fade: 26, mix: 24, grain: 76, angle: 24, brushWidth: 38},
+  oil: {name: '油画笔触', opacity: 92, fade: 26, mix: 24, grain: 76, angle: 0, brushWidth: 38},
   water: {name: '水彩晕染', opacity: 66, fade: 75, mix: 42, grain: 64, rim: 72},
 };
 const width = 1920, height = 1080, maxRadius = 64;
 const state = {
   scene: -1, style: 'oil', mode: 'result', enabled: true, unpacked: false,
+  direction: 'tangent', map: null, bindings: {oil: {}, plain: {}, water: {}},
   radius: 32, unit: 'pixel', ratio: 0, selected: 'extend', point: -1,
   color: '', customColor: false, brush: null, values: structuredClone(presets),
 };
@@ -155,6 +156,7 @@ function parameters() {
   const p = state.values[state.style];
   return {
     style: state.style, tint: rgb(state.color), radius: state.enabled ? state.radius : 0,
+    direction: state.direction, map: state.map, fields: state.bindings[state.style],
     mix: p.mix / 100, opacity: p.opacity / 100, fade: p.fade / 100, grain: p.grain / 100,
     angle: p.angle, rim: p.rim / 100, brush: state.brush, brushWidth: p.brushWidth,
   };
@@ -247,6 +249,36 @@ function draw() {
     ctx.fillRect(x, y, width * z, height * z);
   }
   ctx.drawImage(comparing ? original.canvas : channel.canvas, x, y, width * z, height * z);
+  if (!comparing && state.enabled && state.style === 'oil' && $('#arrows').checked) {
+    const p = parameters();
+    const occupied = new Set();
+    ctx.save();
+    ctx.beginPath();
+    for (const i of field.band) {
+      if (field.distance[i] > Math.min(state.radius, 2)) continue;
+      const s = field.source[i];
+      const a = x + (s % width + 0.5) * z, b = y + (Math.floor(s / width) + 0.5) * z;
+      if (a < 0 || b < 0 || a > w || b > h) continue;
+      const cell = Math.floor(a / 32) + Math.floor(b / 32) * 10000;
+      if (occupied.has(cell)) continue;
+      occupied.add(cell);
+      const angle = directionAt(p, s, field, i);
+      const dx = Math.cos(angle), dy = -Math.sin(angle);
+      ctx.moveTo(a - 6 * dx, b - 6 * dy);
+      ctx.lineTo(a + 12 * dx, b + 12 * dy);
+      for (const sign of [-1, 1]) {
+        ctx.moveTo(a + 6 * dx + sign * 4 * dy, b + 6 * dy - sign * 4 * dx);
+        ctx.lineTo(a + 12 * dx, b + 12 * dy);
+      }
+    }
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#10161bd9';
+    ctx.stroke();
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = '#8fffe1';
+    ctx.stroke();
+    ctx.restore();
+  }
   $('#zoom').textContent = `${Math.round(z * 100)}%`;
   $('#probe').hidden = state.point < 0 || comparing;
   if (!$('#probe').hidden) inspect(x, y, z);
@@ -268,6 +300,14 @@ function inspect(left, top, z) {
     info += line('Source UV', `${((sx + 0.5) / width).toFixed(4)}, ${(1 - (sy + 0.5) / height).toFixed(4)}`);
     info += line('Offset', `${x - sx}, ${sy - y} px`);
     info += line('Distance', `${field.distance[i].toFixed(2)} px`);
+    for (const [direction, name] of Object.entries(edgeOutputs)) {
+      const angle = directionAt({direction}, s, field, i);
+      info += line(name, `${Math.cos(angle).toFixed(3)}, ${Math.sin(angle).toFixed(3)}`);
+    }
+    if (state.style === 'oil') {
+      const angle = directionAt(parameters(), s, field, i);
+      info += line('笔触方向', `${Math.cos(angle).toFixed(2)}, ${Math.sin(angle).toFixed(2)}`);
+    }
     info += line('来源颜色', swatch(hex(pixels, s)));
     info += line('外扩颜色', rgba.data[i * 4 + 3] ? swatch(hex(rgba.data, i)) : '透明');
     ctx.beginPath();
@@ -342,7 +382,28 @@ function controls() {
   $('#unit').value = state.unit;
   $('#tint').value = state.color;
   $('#hex').value = state.color.toUpperCase();
-  for (const group of all('#radius-control, #mix-controls, #texture-controls')) group.replaceChildren();
+  for (const group of all('#radius-control, #mix-controls, #texture-controls, #rotation, #bindings')) group.replaceChildren();
+  $('#directions').hidden = state.style !== 'oil';
+  mark('#direction button', 'direction');
+  function bind(key, label) {
+    const row = document.createElement('label');
+    const select = document.createElement('select');
+    select.id = `field-${key}`;
+    for (const [mode, name] of Object.entries({constant: '常量', light: '来源亮度', noise: '噪波', blue: '流向图 B'})) {
+      const option = new Option(name, mode);
+      option.disabled = mode === 'blue' && !state.map;
+      select.add(option);
+    }
+    const fields = state.bindings[state.style];
+    select.value = fields[key] || 'constant';
+    select.onchange = () => {
+      fields[key] = select.value;
+      render();
+    };
+    row.append(label, select);
+    $('#bindings').append(row);
+  }
+  bind('radius', '外扩半径');
   const object = state.unit === 'object';
   slider('#radius-control', 'radius', '', object ? state.ratio * 100 : state.radius,
     object ? '%' : 'px', 0, object ? Math.max(10, Math.ceil(1000 * maxRadius / bounds.w) / 10, Math.ceil(state.ratio * 100)) : maxRadius,
@@ -353,6 +414,7 @@ function controls() {
     });
   const p = state.values[state.style];
   function groupInput(group, key, name, unit = '%', min = 0, max = 100) {
+    if (key !== 'angle') bind(key, name);
     slider(group, key, name, p[key], unit, min, max, 1, v => {
       p[key] = v;
       state.selected = state.unpacked ? (key === 'mix' ? 'color' : 'coverage') : 'style';
@@ -365,7 +427,7 @@ function controls() {
   $('#upload').hidden = state.style !== 'oil';
   if (state.style === 'oil') {
     $('#texture-label').textContent = '笔触纹理';
-    groupInput('#texture-controls', 'angle', '笔触方向', '°', -180, 180);
+    groupInput('#rotation', 'angle', state.direction === 'fixed' ? '笔触角度' : '角度偏移', '°', -180, 180);
     groupInput('#texture-controls', 'grain', '飞白');
     if (state.brush) groupInput('#texture-controls', 'brushWidth', '贴图宽度', 'px', 4, 160);
     $('#load span').textContent = state.brush ? state.brush.name : '载入笔刷贴图';
@@ -425,6 +487,7 @@ function previewStyles() {
   }
 }
 
+const edgeOutputs = {normal: 'Edge Normal', tangent: 'Edge Tangent'};
 const pins = {image: '#e887b5', color: '#f4d16b', vector: '#a69bed', value: '#c4c8cf'};
 let links = [];
 function buildGraph() {
@@ -442,16 +505,23 @@ function buildGraph() {
     </div>`;
   const source = node('input', 'NPR Input', '#764254', 'image',
     row(output('combined', 'image', 'Combined Color')));
+  const contour = state.style === 'oil' && Object.hasOwn(edgeOutputs, state.direction);
   const extend = node('extend', 'Image Extend', '#365e83', 'extend',
     row(input('image', 'image', 'Image'), output('color', 'color', 'Color')),
     row(output('uv', 'vector', 'Source UV')), row(output('offset', 'vector', 'Offset')),
-    row(output('distance', 'value', 'Distance')), value('Radius', 'radius'));
+    row(output('distance', 'value', 'Distance')),
+    ...Object.entries(edgeOutputs).map(([id, name]) => row(output(id, 'vector', name))),
+    value('Radius', 'radius'));
   const target = node('output', 'Extend Output', '#84403f', 'output',
     row(input('outcolor', 'color', 'Color')), row(input('outalpha', 'value', 'Alpha')));
   const texture = state.style !== 'plain';
   links = [['combined', 'image'], ['color', 'base'], ['distance', 'length'],
     ['result', 'outcolor'], ['alpha', 'outalpha']];
   if (state.style === 'oil') links.push(['offset', 'vector']);
+  if (contour) links.push([state.direction, 'axis']);
+  if (state.style === 'oil' && state.direction === 'flow') links.push(['uv', 'axis']);
+  const axis = contour ? row(input('axis', 'vector', 'Direction')) :
+    state.style === 'oil' && state.direction === 'flow' ? row(input('axis', 'vector', 'Source UV')) : '';
   let style;
   if (state.unpacked) {
     const mix = node('color', 'Mix Color', '#726036', 'tune',
@@ -461,7 +531,7 @@ function buildGraph() {
     const coverage = node('coverage', texture ? 'GLSL Function' : 'Color Ramp', '#4d6356', 'tree',
       texture ? row(input('paint', 'color', 'Color'), output('result', 'color', 'Color')) : '',
       state.style === 'oil' ? row(input('vector', 'vector', 'Offset')) : '',
-      row(input('length', 'value', 'Distance'), output('alpha', 'value', 'Alpha')), value('Opacity', 'opacity'));
+      row(input('length', 'value', 'Distance'), output('alpha', 'value', 'Alpha')), axis, value('Opacity', 'opacity'));
     style = `<div class="node-group">${mix}${coverage}</div>`;
   }
   else {
@@ -469,7 +539,7 @@ function buildGraph() {
       row(input('base', 'color', 'Color'), output('result', 'color', 'Color')),
       state.style === 'oil' ? row(input('vector', 'vector', 'Offset')) : '',
       row(input('length', 'value', 'Distance'), output('alpha', 'value', 'Alpha')),
-      value('Opacity', 'opacity'));
+      axis, value('Opacity', 'opacity'));
   }
   $('#nodes').innerHTML = source + extend + style + target;
   $('#crumb').textContent = state.unpacked ? presets[state.style].name : '图像外扩';
@@ -658,6 +728,8 @@ $('#enabled').onclick = () => {
   render();
 };
 $('#reset').onclick = () => {
+  state.bindings[state.style] = {};
+  if (state.style === 'oil') state.direction = 'tangent';
   state.values[state.style] = {...presets[state.style]};
   state.enabled = true;
   state.radius = 32;
@@ -672,6 +744,46 @@ $('#tint').oninput = e => setColor(e.target.value);
 $('#hex').onchange = e => setColor(e.target.value.trim());
 $('#hex').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
 $('#load').onclick = () => $('#file').click();
+$('#arrows').onchange = draw;
+let useFlow = false;
+for (const button of all('#direction button')) {
+  button.onclick = () => {
+    if (button.dataset.direction === 'flow' && !state.map) {
+      useFlow = true;
+      $('#map-file').click();
+      return;
+    }
+    state.direction = button.dataset.direction;
+    controls();
+    render();
+  };
+}
+$('#load-map').onclick = () => {
+  useFlow = false;
+  $('#map-file').click();
+};
+$('#map-file').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  e.target.value = '';
+  const activate = useFlow;
+  try {
+    const bitmap = await createImageBitmap(file, {colorSpaceConversion: 'none'});
+    const c = surface();
+    c.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close();
+    state.map = c.getImageData(0, 0, width, height).data;
+    $('#load-map').textContent = file.name;
+    if (activate) state.direction = 'flow';
+  }
+  catch (error) {
+    notify('流向图读取失败，请选择 PNG、WebP 或 JPEG');
+    console.error(error);
+    return;
+  }
+  controls();
+  render();
+};
 $('#remove').onclick = () => {
   state.brush = null;
   controls();

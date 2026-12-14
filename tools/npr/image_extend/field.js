@@ -61,7 +61,71 @@ function makeField(mask, width, height, limit) {
       band.push(i);
     }
   }
-  return {source, distance, width, band: Int32Array.from(band)};
+  // Estimate the outward vector once per source, including inner contours.
+  const normals = new Map();
+  for (const i of band) {
+    const s = source[i];
+    if (normals.has(s)) continue;
+    const x = s % width, y = Math.floor(s / width);
+    let nx = 0, ny = 0;
+    for (let dy = -9; dy <= 9; dy++) {
+      const row = Math.max(0, Math.min(height - 1, y + dy)) * width;
+      for (let dx = -9; dx <= 9; dx++) {
+        if (!mask[row + Math.max(0, Math.min(width - 1, x + dx))]) continue;
+        const weight = Math.max(0, 81 - dx * dx - dy * dy);
+        nx -= dx * weight;
+        ny += dy * weight;
+      }
+    }
+    normals.set(s, nx || ny ? Math.atan2(ny, nx) : null);
+  }
+  return {source, distance, width, normals, band: Int32Array.from(band)};
+}
+
+function directionAt(params, s, field, i) {
+  const rotation = (params.angle || 0) * Math.PI / 180;
+  if (params.direction === 'flow' && params.map) {
+    const x = params.map[4 * s] - 127.5, y = params.map[4 * s + 1] - 127.5;
+    if (x * x + y * y > 1) return Math.atan2(y, x) + rotation;
+  }
+  if (!params.direction || params.direction === 'fixed') return rotation;
+  const w = field.width;
+  const normal = field.normals.get(s) ?? Math.atan2(Math.floor(s / w) - Math.floor(i / w), i % w - s % w);
+  return normal + rotation + (params.direction === 'tangent' ? Math.PI / 2 : 0);
+}
+
+function weightAt(mode, s, image, width, map) {
+  switch (mode) {
+    case 'light': return (image[s * 4] * 0.2126 + image[s * 4 + 1] * 0.7152 + image[s * 4 + 2] * 0.0722) / 255;
+    case 'noise': return noise(s % width / 42, Math.floor(s / width) / 42);
+    case 'blue': return map[4 * s + 2] / 255;
+    default: return 1;
+  }
+}
+
+// Rotate around nearby lattice anchors so changing normals cannot amplify
+// texture phase by the distance to the screen origin.
+function bristles(x, y, cos, sin, spacing, brush) {
+  const size = 36;
+  const col = Math.floor(x / size), row = Math.floor(y / size);
+  const fx = smooth(x / size - col), fy = smooth(y / size - row);
+  let stripe = 0, dab = 0, coverage = 0;
+  for (let j = 0; j <= 1; j++) {
+    for (let k = 0; k <= 1; k++) {
+      const dx = x - (col + k) * size, dy = y - (row + j) * size;
+      const u = dx * cos - dy * sin, v = dx * sin + dy * cos;
+      const phase = hash(col + k, row + j) * 131;
+      const weight = (k ? fx : 1 - fx) * (j ? fy : 1 - fy);
+      stripe += weight * noise(u / 38 + phase, v / 2.1 + phase);
+      dab += weight * noise(u / 72 + phase, v / 13 + phase);
+      if (brush) {
+        const lane = v / spacing + phase;
+        const tip = Math.floor(clamp(u / (2 * size) + 0.5) * (brush.width - 1));
+        coverage += weight * brush.mask[Math.floor((lane - Math.floor(lane)) * brush.height) * brush.width + tip];
+      }
+    }
+  }
+  return {stripe, dab, coverage};
 }
 
 const clamp = value => Math.max(0, Math.min(1, value));
@@ -89,9 +153,7 @@ function noise(x, y) {
 // straight RGB. Canvas performs source-over when the layer is composited.
 function shade(field, image, layer, params) {
   const {source, distance, width, band} = field;
-  const {style, radius, opacity, mix, tint, fade, grain, brush} = params;
-  const angle = (params.angle || 0) * Math.PI / 180;
-  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const {style, radius, opacity, tint, brush, fields = {}} = params;
   layer.fill(0);
   if (!radius || !opacity) return 0;
   let count = 0;
@@ -100,28 +162,28 @@ function shade(field, image, layer, params) {
     if (d > radius) continue;
     const s = source[i];
     const x = i % width, y = Math.floor(i / width);
-    let t = d / radius;
-    let value = 1, alpha = opacity;
+    const factor = key => weightAt(fields[key], s, image, width, params.map);
+    const reachLimit = radius * factor('radius');
+    if (d > reachLimit + 1e-6 || !reachLimit) continue;
+    let t = d / reachLimit;
+    let value = 1, alpha = opacity * factor('opacity');
+    const mix = params.mix * factor('mix'), fade = params.fade * factor('fade');
+    const grain = params.grain * factor('grain');
     if (style === 'oil') {
       // Rotate brush coordinates in the image plane, with positive Y up.
-      const u = x * cos - y * sin;
-      const v = x * sin + y * cos + 3.5 * noise(u / 49, y / 75);
-      const stripe = noise(u / 30, v / 2.1);
-      const dab = noise(u / 72, v / 13);
+      const angle = directionAt(params, s, field, i);
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      const spacing = Math.max(1, params.brushWidth * factor('brushWidth'));
+      const {stripe, dab, coverage} = bristles(x, y, cos, sin, spacing, brush);
       const dx = x - s % width, dy = y - Math.floor(s / width);
       const alignment = Math.abs((dx * cos - dy * sin) / d);
-      const reach = (0.32 + 0.68 * alignment) * (0.42 + 0.42 * dab + 0.16 * stripe);
+      const reach = (0.63 + 0.37 * alignment) * (0.42 + 0.42 * dab + 0.16 * stripe);
       t /= reach;
       if (t >= 1) continue;
       const dry = smooth((stripe - grain * (0.21 + t * 0.46)) * 6);
       alpha *= (1 - grain + grain * dry) * smooth((1 - t) * 22);
       value += grain * ((stripe - 0.5) * 0.5 + (dab - 0.5) * 0.36);
-      if (brush) {
-        const tip = Math.floor(t * brush.width);
-        const lane = v / params.brushWidth;
-        const bristle = Math.floor((lane - Math.floor(lane)) * brush.height);
-        alpha *= brush.mask[bristle * brush.width + tip];
-      }
+      if (brush) alpha *= coverage;
     }
     else if (style === 'water') {
       const cloud = noise(x / 28, y / 28) * 0.62 + noise(x / 8, y / 8) * 0.38;
@@ -130,8 +192,9 @@ function shade(field, image, layer, params) {
       if (t >= 1) continue;
       const rim = smooth(1 - Math.abs(t - 0.88) / 0.105);
       alpha *= (1 - grain * (0.47 * paper + 0.25 * cloud)) * smooth((1 - t) * 11);
-      value -= params.rim * rim * 0.55;
-      alpha *= (1 - fade * smooth(t)) + params.rim * rim * 0.55;
+      const stain = params.rim * factor('rim') * rim * 0.55;
+      value -= stain;
+      alpha *= (1 - fade * smooth(t)) + stain;
     }
     if (style !== 'water' && fade > 0) alpha *= smooth((1 - t) / fade);
     if (alpha * 255 < 0.5) continue;
@@ -144,4 +207,4 @@ function shade(field, image, layer, params) {
   return count;
 }
 
-if (typeof module !== 'undefined') module.exports = {makeField, shade};
+if (typeof module !== 'undefined') module.exports = {makeField, shade, directionAt};

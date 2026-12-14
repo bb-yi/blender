@@ -99,6 +99,15 @@ input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border: 0; back
 #styles canvas { width: 100%; height: 45px; border-radius: 4px; }
 #styles button:hover { border-color: #818996; }
 #styles button[aria-pressed=true] { background: #80dfc710; border-color: var(--accent); color: var(--accent); }
+#direction button { flex: 1; padding: 5px 2px; font-size: 12px; }
+#direction [aria-pressed=true] { color: var(--accent); }
+.arrows, #bindings label { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; }
+#arrows { width: 14px; height: 14px; accent-color: var(--accent); }
+#fields { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 16px; }
+#fields summary { cursor: pointer; }
+#fields p { font-size: 12px; color: var(--muted); }
+#load-map { width: 100%; display: block; text-overflow: ellipsis; overflow: hidden; border: 1px solid var(--line); }
+#bindings select { margin-left: auto; background: #32363f; padding: 5px; min-width: 110px; }
 .subheading { margin: 22px 0 13px; font-size: 12px; color: var(--muted); font-weight: 500; display: flex; align-items: center; gap: 12px; }
 .subheading:after { content: ''; flex: 1; height: 1px; background: var(--line); }
 .color-field { gap: 9px; padding: 4px; width: calc(100% - 78px); height: 32px; }
@@ -114,7 +123,8 @@ input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border: 0; back
 #load span { overflow: hidden; text-overflow: ellipsis; }
 #crumb { color: var(--muted); font-size: 12px; }
 #graph-scroll { flex: 1; background: radial-gradient(#373b44 1px,transparent 1.2px) 0/17px 17px,#191c21; }
-#graph { position: relative; min-width: 745px; height: 100%; min-height: 193px; }
+#graph { position: relative; min-width: 745px; height: 100%; min-height: 224px; }
+#probe { max-height: calc(100% - 28px); overflow: auto; }
 #wires, #nodes { position: absolute; inset: 0; width: 100%; height: 100%; }
 #nodes { display: flex; align-items: center; justify-content: space-evenly; gap: 26px; padding: 0 9px; }
 .node { position: relative; width: clamp(148px,16%,216px); font-size: 12px; background: #353942; border-radius: 8px; box-shadow: 0 3px 10px #0005,0 0 0 1px #0d1015; padding-bottom: 7px; }
