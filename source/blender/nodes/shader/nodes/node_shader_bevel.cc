@@ -60,6 +60,14 @@ static void node_shader_init_bevel(bNodeTree * /*ntree*/, bNode *node)
   node->custom1 = 4; /* samples */
 }
 
+static void node_init_api(const bContext *C, PointerRNA *ptr)
+{
+  const Scene *scene = CTX_data_scene(C);
+  if (scene && StringRef(scene->r.engine) == RE_engine_id_BLENDER_EEVEE) {
+    ptr->data_as<bNode>()->custom1 = 32;
+  }
+}
+
 static int gpu_shader_bevel(GPUMaterial *mat,
                             bNode *node,
                             bNodeExecData * /*execdata*/,
@@ -116,6 +124,7 @@ void register_node_type_sh_bevel()
   ntype.declare = file_ns::node_declare;
   ntype.draw_buttons = file_ns::node_shader_buts_bevel;
   ntype.initfunc = file_ns::node_shader_init_bevel;
+  ntype.initfunc_api = file_ns::node_init_api;
   ntype.gpu_fn = file_ns::gpu_shader_bevel;
   ntype.materialx_fn = file_ns::node_shader_materialx;
 

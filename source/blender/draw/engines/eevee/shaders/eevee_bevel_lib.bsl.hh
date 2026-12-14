@@ -13,9 +13,8 @@ float3 bevel_normalize_or(float3 value, float3 fallback)
   return (len_sq > 1e-8f) ? value * inversesqrt(len_sq) : fallback;
 }
 
-/* Screen-space soft and hard profiles inspired by Malt's Filters/Bevel.glsl (BNPR).
- * Use a symmetric, stratified disk for stable single-sample previews. Distances for
- * both rejection and hard bevel falloff are in view-space units. */
+/* Screen-space sampling follows Malt's Filters/Bevel.glsl (BNPR). Keep both distance
+ * rejection and hard bevel falloff in view-space units. */
 void bevel_eval([[resource_table]] KernelGlobals &kg,
                 ShadingData &sd,
                 float radius,
@@ -62,41 +61,42 @@ void bevel_eval([[resource_table]] KernelGlobals &kg,
     float3 normal_sum = center_N;
     float3 closest_N = center_N;
     float closest_sq = radius * radius;
-    /* Fourfold rotational symmetry. Four samples on the node give 32 taps. */
-    int strata = clamp(samples * 2, 4, 32);
-    for (int i = 0; i < strata; i++) {
-      float angle = float(i) * 2.39996323f;
-      float r = (float(i) + 0.5f) / float(strata);
-      float2 dir = float2(cos(angle), sin(angle));
-      for (int j = 0; j < 4; j++) {
-        float2 offset = dir * r * pixel_radius;
-        dir = float2(-dir.y, dir.x);
-        int2 pixel = center + int2(round(offset));
-        if (any(lessThan(pixel, int2(0))) || any(greaterThanEqual(pixel, size))) {
-          continue;
-        }
-        if (!include_others && texelFetch(raycast.object_id_tx, pixel, 0).x != center_id) {
-          continue;
-        }
-        float sample_depth = texelFetch(hiz.hiz_tx, pixel, 0).r;
-        if (sample_depth >= 1.0f) {
-          continue;
-        }
-        float2 sample_uv = (float2(pixel) + 0.5f) * texel_size;
-        float3 delta = view.point_screen_to_view(float3(sample_uv, sample_depth)) - center_vP;
-        float distance_sq = dot(delta, delta);
-        if (distance_sq >= closest_sq) {
-          continue;
-        }
-        float3 sample_N = texelFetch(raycast.prepass_normal_tx, pixel, 0).xyz * 2.0f - 1.0f;
-        sample_N = bevel_normalize_or(sample_N, center_N);
-        if (!hard) {
-          normal_sum += sample_N;
-        }
-        else if (dot(center_N, sample_N) <= 0.75f) {
-          closest_sq = distance_sq;
-          closest_N = sample_N;
-        }
+    /* Vary the kernel across pixels and render samples so edge crossings do not form bands. */
+    float sample_index = float(kg.sampling.sampling_buf.sample_index);
+    for (int i = 0; i < samples; i++) {
+      float2 offset = random::pcg_4d(float4(uv, sample_index, float(i))).xy;
+      offset /= max(1.0f, length(offset));
+      offset = offset * 2.0f - 1.0f;
+      if (!hard) {
+        /* Malt's default soft distribution exponent is two. */
+        offset *= abs(offset);
+      }
+      float2 sample_co = float2(center) + 0.5f + offset * pixel_radius;
+      if (any(lessThan(sample_co, float2(0))) || any(greaterThanEqual(sample_co, float2(size)))) {
+        continue;
+      }
+      int2 pixel = int2(sample_co);
+      if (!include_others && texelFetch(raycast.object_id_tx, pixel, 0).x != center_id) {
+        continue;
+      }
+      float sample_depth = texelFetch(hiz.hiz_tx, pixel, 0).r;
+      if (sample_depth >= 1.0f) {
+        continue;
+      }
+      float2 sample_uv = sample_co * texel_size;
+      float3 delta = view.point_screen_to_view(float3(sample_uv, sample_depth)) - center_vP;
+      float distance_sq = dot(delta, delta);
+      if (distance_sq >= closest_sq) {
+        continue;
+      }
+      float3 sample_N = texelFetch(raycast.prepass_normal_tx, pixel, 0).xyz * 2.0f - 1.0f;
+      sample_N = bevel_normalize_or(sample_N, center_N);
+      if (!hard) {
+        normal_sum += sample_N;
+      }
+      else if (dot(center_N, sample_N) <= 0.75f) {
+        closest_sq = distance_sq;
+        closest_N = sample_N;
       }
     }
     if (hard) {

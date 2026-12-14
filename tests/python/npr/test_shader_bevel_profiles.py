@@ -43,6 +43,9 @@ remap.inputs[1].default_value = (0.5,) * 3
 remap.inputs[2].default_value = (0.5,) * 3
 tree.links.new(bevel.outputs['Normal'], remap.inputs[0])
 tree.links.new(remap.outputs[0], emission.inputs['Color'])
+default_samples = bevel.samples
+sc.eevee.taa_render_samples = 32
+bevel.samples = 32
 
 
 def profile(label, radius):
@@ -82,3 +85,28 @@ bevel.include_other_objects = True
 contact = profile('bevel_contact', 0.32)
 check_ridge(contact, 165)
 near(contact[:, 45:85], hard[:, 45:85], .015)
+
+# Zoom in on the left ridge. A fixed kernel produces coherent steps across whole columns.
+sc.camera.location.x = -1
+sc.camera.data.ortho_scale = 0.92
+bevel.include_other_objects = False
+for hard_mode in (False, True):
+    bevel.hard_bevel = hard_mode
+    mode = 'hard' if hard_mode else 'soft'
+    sc.eevee.taa_render_samples = 1
+    bevel.samples = 16
+    low = profile(mode + '_16', .32)[:, 119:155, 0]
+    bevel.samples = 128
+    high = profile(mode + '_128', .32)[:, 119:155, 0]
+    bevel.samples = 16
+    sc.eevee.taa_render_samples = 32
+    accumulated = profile(mode + '_accumulated', .32)[:, 119:155, 0]
+    noise = np.std(low, axis=0).mean()
+    assert noise > .02, (mode, noise)
+    assert np.std(high, axis=0).mean() < noise * .65, mode
+    assert np.std(accumulated, axis=0).mean() < noise * .35, mode
+    curve = accumulated.mean(axis=0)
+    assert curve[-1] - curve[0] > .25, (mode, curve)
+    assert np.max(np.abs(np.diff(curve))) < .045, (mode, curve)
+
+assert default_samples == 32, default_samples
