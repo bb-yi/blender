@@ -1,0 +1,143 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Blender Authors
+     SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Image Extend · NPR Tree 图像外扩</title>
+  <style>{{style.css}}</style>
+</head>
+<body>
+  <header>
+    <div class="brand"><i data-icon="logo"></i>NPR <span>Studio</span></div>
+    <span class="divider"></span>
+    <h1>Image Extend <small>图像外扩</small></h1>
+    <div class="spacer"></div>
+    <button id="guide" title="节点说明与开发路线"><i data-icon="book"></i><span>节点说明</span></button>
+    <button id="export"><i data-icon="save"></i>导出 PNG</button>
+  </header>
+  <main>
+    <section id="viewer" aria-label="外扩预览">
+      <div class="bar">
+        <div id="scene-menu">
+          <button id="scene" aria-haspopup="true" aria-expanded="false"><img alt=""><b></b><i data-icon="down"></i></button>
+          <div id="scenes" hidden></div>
+        </div>
+        <div id="modes" class="segmented">
+          <button data-mode="result" aria-pressed="true">合成</button>
+          <button data-mode="layer">外扩层</button>
+          <button data-mode="alpha">Alpha</button>
+          <button data-mode="distance">距离场</button>
+          <button data-mode="mask">遮罩</button>
+        </div>
+        <div class="actions">
+          <button id="compare" title="按住查看原图，或按住空格键"><i data-icon="compare"></i><span>按住对比</span></button>
+          <button id="big-view" title="放大预览" aria-label="放大预览"><i data-icon="expand"></i></button>
+        </div>
+      </div>
+      <div id="stage">
+        <canvas id="preview" aria-label="点击检查像素，滚轮缩放，拖动平移"></canvas>
+        <span id="notice" role="status">正在读取画面…</span>
+        <div id="probe" hidden>
+          <div><b id="location"></b><button id="clear-probe" title="关闭像素检查"><i data-icon="close"></i></button></div>
+          <div id="reading"></div>
+        </div>
+        <div id="nav">
+          <button id="minus" aria-label="缩小" title="缩小"><i data-icon="minus"></i></button>
+          <button id="zoom" title="原始像素大小">100%</button>
+          <button id="plus" aria-label="放大" title="放大"><i data-icon="plus"></i></button>
+          <span class="divider"></span>
+          <button id="fit" title="完整画面" aria-label="完整画面"><i data-icon="fit"></i></button>
+          <button id="focus" title="聚焦物体" aria-label="聚焦物体"><i data-icon="target"></i></button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tree" aria-label="NPR 节点图">
+      <div class="bar">
+        <i data-icon="tree"></i><b>NPR Tree</b><i data-icon="right"></i><span id="crumb">图像外扩</span>
+        <div class="spacer"></div>
+        <button id="unpack"><i data-icon="group"></i><span>展开节点组</span></button>
+        <button id="big-tree" title="放大节点图" aria-label="放大节点图"><i data-icon="expand"></i></button>
+      </div>
+      <div id="graph-scroll"><div id="graph"><canvas id="wires"></canvas><div id="nodes"></div></div></div>
+    </section>
+
+    <aside>
+      <div class="bar"><i data-icon="tune"></i><b>节点属性</b><div class="spacer"></div>
+        <button id="reset" title="恢复当前预设的默认值"><i data-icon="reset"></i>重置</button>
+      </div>
+      <div id="properties">
+        <section id="extent">
+          <h2><i data-icon="extend"></i>Image Extend <span>图像外扩</span>
+            <button id="enabled" role="switch" aria-checked="true" aria-label="启用外扩"></button></h2>
+          <div id="radius-row">
+            <label for="radius">外扩半径</label>
+            <div class="units"><select id="unit" aria-label="半径单位"><option value="pixel">像素</option><option value="object">物体比例</option></select></div>
+          </div>
+          <div id="radius-control"></div>
+          <small id="limit" hidden>当前画幅已达到 64 px 的演示上限</small>
+        </section>
+        <section id="shader">
+          <h2><i data-icon="group"></i>着色节点组</h2>
+          <div id="styles">
+            <button data-style="plain"><canvas></canvas>基础外扩</button>
+            <button data-style="oil"><canvas></canvas>油画笔触</button>
+            <button data-style="water"><canvas></canvas>水彩晕染</button>
+          </div>
+          <div class="subheading">颜色与透明度</div>
+          <div id="color-line">
+            <label for="tint">混合颜色</label>
+            <div class="color-field"><input type="color" id="tint" aria-label="选择混合颜色"><input id="hex" maxlength="7" aria-label="十六进制颜色" spellcheck="false"></div>
+          </div>
+          <div id="mix-controls"></div>
+          <div id="falloff"><canvas id="ramp" title="从轮廓到笔尖的透明度变化"></canvas></div>
+          <div id="texture">
+            <div class="subheading" id="texture-label"></div>
+            <div id="texture-controls"></div>
+            <div id="upload">
+              <input id="file" type="file" accept="image/png,image/webp,image/jpeg" hidden>
+              <button id="load" title="横向笔刷，左侧为笔根。透明图使用 Alpha，实底图使用亮度。"><i data-icon="image"></i><span>载入笔刷贴图</span></button>
+              <button id="remove" title="移除贴图" hidden><i data-icon="close"></i></button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </main>
+  <footer>
+    <span><i data-icon="pointer"></i>点击画面检查像素</span><span class="gesture">滚轮缩放 · 拖动平移</span>
+    <div class="spacer"></div><span id="pixels"></span><span class="size">1920 × 1080</span><span class="tag">二维交互原型</span>
+  </footer>
+
+  <dialog id="help">
+    <div class="bar"><i data-icon="book"></i><b>Image Extend · 图像外扩</b><div class="spacer"></div>
+      <button id="close" aria-label="关闭"><i data-icon="close"></i></button></div>
+    <div class="help-text">
+      <h2>只在轮廓外运行一段 NPR 节点</h2>
+      <p>材质继续通过 NPR Output 画物体内部。Image Extend 和 Extend Output 围出一个独立区域，外轮廓和孔洞边缘都可以向外着色。每个目标像素先选一个来源，再执行一次区域内的节点。</p>
+      <dl>
+        <dt>Image</dt><dd>连接 NPR Input 的 Combined Color 等图像句柄，按来源位置读取整幅图中的一个样本。</dd>
+        <dt>Radius</dt><dd>限制着色范围，网页上限为 64 px。物体比例以遮罩包围盒宽度为基准，双鱼共用一个包围盒。原生版计划按实例投影换算。</dd>
+        <dt>Color</dt><dd>来源像素颜色。可接 Mix Color 调色，也可直接输出。</dd>
+        <dt>Source UV</dt><dd>来源像素中心的屏幕 UV。接 Image Sample 的 UV 输入可重采样方向、颜色或笔触 AOV。</dd>
+        <dt>Offset</dt><dd>目标减来源，单位为像素，向右和向上为正。目标屏幕坐标由 Buffer UV 提供。</dd>
+        <dt>Distance</dt><dd>Offset 长度，单位为像素。用 Map Range 除以半径，再接 Color Ramp 控制边缘过渡。</dd>
+        <dt>Color / Alpha</dt><dd>Extend Output 接直通颜色与覆盖率，合成时预乘一次。Alpha 为零时保留原画面。导出 PNG 保存当前通道的完整画幅，外扩层保留透明度。</dd>
+      </dl>
+      <h2>试一张笔刷</h2>
+      <p>选油画笔触，载入一张横向笔刷图。左侧是笔根，右侧是笔尖。带透明度的图片取 Alpha，实底图片按白色着色、黑色留空。切到外扩层查看飞白，点击笔尖检查取色和覆盖率。双击预览可聚焦物体，按住空格可看原图。</p>
+      <h2>原生开发与验证</h2>
+      <p><b>区域编译</b>　复用 Image Sample 句柄和现有 NPR 编译路径。编译独立的外扩着色入口，校验区域连线，以来源材质选择节点组。先用纯色、零半径、孔洞和透明底验证合成。</p>
+      <p><b>候选与遮挡</b>　复用 EEVEE 实例 ID、深度和 16 × 16 分块调度。只传播可见边界，先判定前景保护，再按深度、距离和稳定实例顺序确定来源。按材质压缩目标列表，每个像素只运行一次着色。用双物体交叉、细孔和多材质检测漏色。</p>
+      <p><b>笔触附着</b>　从来源 AOV 取未裁剪的笔刷 UV、局部轴和比例，将 Offset 转回笔刷空间续采同一张贴图。用转台动画验证笔尖稳定性。需要笔根压入模型时，在原 NPR 路径复用同一个笔刷组。</p>
+      <p><b>性能验证</b>　对照关闭、零半径、8 / 16 / 32 px，分别测分类、传播、着色与合成的 GPU 时间和显存。覆盖视口、最终渲染、Vulkan 与 OpenGL。关闭时跳过专用缓冲与调度。</p>
+      <p class="note">网页使用三幅画的手绘二维遮罩、最近来源和屏幕坐标纹理。真实深度遮挡、表面附着、线性光合成与 GPU 耗时由 EEVEE 实机验证。</p>
+    </div>
+  </dialog>
+  <script>const paintings = {{paintings}};</script>
+  <script>{{field.js}}</script>
+  <script>{{editor.js}}</script>
+</body>
+</html>
