@@ -10559,9 +10559,11 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "volumetric_multiple_scattering", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, 8.0f);
   RNA_def_property_ui_range(prop, 0.0f, 2.0f, 1, 3);
-  RNA_def_property_ui_text(prop,
-                           "Multiple Scattering",
-                           "Strength of additional scattering from lights with volume shadows");
+  RNA_def_property_ui_text(
+      prop,
+      "Multiple Scattering",
+      "Scene strength multiplied by each material's multiple scattering value. "
+      "Requires volume shadows and lights that cast shadows");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
@@ -10573,6 +10575,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "volumetric_detail_scale", PROP_INT, PROP_NONE);
   RNA_def_property_range(prop, 1, 2);
   RNA_def_property_ui_text(prop, "Detail Scale", "Medium sampling multiplier, up to 256 depth steps");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_VOLUME);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 

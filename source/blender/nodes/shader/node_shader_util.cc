@@ -849,19 +849,21 @@ void node_shader_declare_hybrid_volume_inputs(nodes::NodeDeclarationBuilder &bui
       .default_value(1.0f)
       .min(0.0f)
       .max(4.0f)
-      .description("Multiplier for the scene's multiple scattering strength");
+      .description("Multiply the scene's multiple scattering strength for this material. "
+                   "Set to zero to disable additional scattering");
   panel.add_input<nodes::decl::Float>("Secondary Anisotropy"_ustr)
       .default_value(-0.25f)
       .min(-1.0f)
       .max(1.0f)
       .subtype(PROP_FACTOR)
-      .description("Directionality of the second scattering lobe");
+      .description("Direction of the second scattering lobe when Phase Blend is above zero. "
+                   "Positive values scatter forward and negative values scatter backward");
   panel.add_input<nodes::decl::Float>("Phase Blend"_ustr)
       .default_value(0.0f)
       .min(0.0f)
       .max(1.0f)
       .subtype(PROP_FACTOR)
-      .description("Fraction of scattering that uses the second lobe");
+      .description("Blend between Anisotropy (0) and Secondary Anisotropy (1)");
 }
 
 void node_shader_gpu_bump_tex_coord(GPUMaterial *mat, bNode * /*node*/, GPUNodeLink **link)

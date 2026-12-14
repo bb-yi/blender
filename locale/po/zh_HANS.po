@@ -172018,3 +172018,55 @@ msgstr "正在使用屏幕空间"
 
 msgid "Hardware Raycast requires a Vulkan device supporting ray queries"
 msgstr "硬件光线投射需要支持光线查询的 Vulkan 设备"
+
+msgid "Hybrid Volumetrics"
+msgstr "混合体积渲染"
+
+msgid "Volume rendering method"
+msgstr "体积渲染方法"
+
+msgid "Single scattering with light probes"
+msgstr "使用单次散射和光照探头"
+
+msgid "Approximate multiple scattering with independent volume detail and lighting resolution"
+msgstr "近似计算多重散射，可分别设置体积细节和光照的分辨率"
+
+msgid "Scene strength multiplied by each material's multiple scattering value. Requires volume shadows and lights that cast shadows"
+msgstr "场景强度与各材质的多重散射倍率相乘。需开启体积阴影，且仅投射阴影的灯光参与多重散射"
+
+msgid "Multiple scattering needs volume shadows"
+msgstr "请开启体积阴影以启用多重散射"
+
+msgid "VDB Detail"
+msgstr "VDB 细节增强"
+
+msgid "Sample volume object media more finely than lighting"
+msgstr "以高于光照网格的分辨率采样体积物体的密度等介质属性"
+
+msgctxt "Volume"
+msgid "Detail Scale"
+msgstr "细节倍率"
+
+msgid "Medium sampling multiplier, up to 256 depth steps"
+msgstr "相对于光照网格的介质采样倍率，深度方向最多 256 步"
+
+msgid "Detail Steps: {:d}"
+msgstr "细节步数：{:d}"
+
+msgid "EEVEE Hybrid"
+msgstr "EEVEE 混合体积"
+
+msgid "Multiply the scene's multiple scattering strength for this material. Set to zero to disable additional scattering"
+msgstr "将场景的多重散射强度乘以此倍率。设为 0 时，此材质不产生额外散射"
+
+msgid "Secondary Anisotropy"
+msgstr "第二各向异性"
+
+msgid "Direction of the second scattering lobe when Phase Blend is above zero. Positive values scatter forward and negative values scatter backward"
+msgstr "相位混合大于 0 时生效。正值偏向前向散射，负值偏向后向散射"
+
+msgid "Phase Blend"
+msgstr "相位混合"
+
+msgid "Blend between Anisotropy (0) and Secondary Anisotropy (1)"
+msgstr "设为 0 时仅使用原各向异性，设为 1 时仅使用第二各向异性，中间值按比例混合"
