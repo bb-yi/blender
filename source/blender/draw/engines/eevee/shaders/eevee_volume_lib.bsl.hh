@@ -8,6 +8,7 @@
 #include "draw_view.bsl.hh"
 #include "eevee_camera_lib.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
+#include "eevee_defines.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "gpu_shader_math_matrix_transform.bsl.hh"
@@ -53,6 +54,17 @@ float3 volume_lighting_coord(const eevee::Uniform &uni, int3 froxel, float jitte
 float3 volume_lighting_slice(float3 uvw, float slice, float count)
 {
   return float3(uvw.xy, (uvw.z + slice) / count);
+}
+
+float3 volume_diffused_light(const eevee::Uniform &uni,
+                            sampler3D diffusion_tx,
+                            float3 coord,
+                            float3 local_light)
+{
+  float3 extent = float3(textureSize(diffusion_tx, 0) * VOLUME_GROUP_SIZE);
+  float3 uvw = coord * float3(uni.uniform_buf.volumes.lighting_size) / extent;
+  float3 incoming = textureLod(diffusion_tx, uvw, 0.0f).rgb;
+  return max(float3(0.0f), 0.5f * incoming - local_light);
 }
 
 float3 volume_multiple_factor(const eevee::Uniform &uni,

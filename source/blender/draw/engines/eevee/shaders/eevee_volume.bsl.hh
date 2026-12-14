@@ -110,6 +110,7 @@ struct Scatter {
   [[sampler(10)]] sampler3D coarse_phase_tx;
   [[sampler(11)]] sampler3D coarse_weights_tx;
   [[sampler(12)]] sampler3D coarse_multiple_tx;
+  [[sampler(13)]] sampler3D coarse_diffusion_tx;
   [[shared]] uint active_block;
   /* Alias of UnifiedVolumeProperties::in_extinction_img but as a sampler. */
   [[sampler(9), condition(use_volume_light)]] sampler3D extinction_tx;
@@ -426,6 +427,14 @@ void scatter_main([[resource_table]] Scatter &srt,
     extinction = indirect_radiance;
   }
   else {
+    if (uni.uniform_buf.volumes.use_diffusion != 0) {
+      if (refine && reduce_max(multiple) > 0.0f) {
+        extra_radiance += volume_diffused_light(uni, srt.coarse_diffusion_tx, uvw, extra_radiance);
+      }
+      else if (!refine) {
+        imageStoreFast(props.in_emission_img, cell, float4(extra_radiance, 0.0f));
+      }
+    }
     direct_radiance += extra_radiance * multiple;
     scattering = volume_source(uni, s_scattering, scattering, direct_radiance, indirect_radiance);
   }
@@ -461,6 +470,120 @@ void scatter_main([[resource_table]] Scatter &srt,
   imageStoreFast(srt.out_scattering_img, froxel, float4(scattering, 1.0f));
   imageStoreFast(srt.out_extinction_img, froxel, float4(extinction, 1.0f));
 }
+
+struct DiffusionSeed {
+  [[sampler(0)]] sampler3D seed_scattering_tx;
+  [[sampler(1)]] sampler3D seed_extinction_tx;
+  [[sampler(2)]] sampler3D seed_multiple_tx;
+  [[sampler(4)]] sampler3D seed_weight_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image3D seed_img;
+};
+
+[[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
+void diffusion_seed_main([[resource_table]] DiffusionSeed &srt,
+                         [[resource_table]] const Uniform &uni,
+                         [[resource_table]] const HiZ &hiz,
+                         [[resource_table]] const draw::View &views,
+                         [[global_invocation_id]] const uint3 global_id)
+{
+  int3 block = int3(global_id);
+  if (any(greaterThanEqual(block, imageSize(srt.seed_img)))) {
+    return;
+  }
+  int3 size = uni.uniform_buf.volumes.lighting_size;
+  int3 origin = block * VOLUME_GROUP_SIZE;
+  int3 limit = min(origin + VOLUME_GROUP_SIZE, size);
+  int3 extra_offset = int3(0, 0, textureSize(srt.seed_multiple_tx, 0).z - size.z);
+  float3 energy = float3(0.0f);
+  float density = 0.0f;
+  const ViewMatrices view = views.get(0);
+  for (int slice = origin.z; slice < limit.z; slice++) {
+    for (int row = origin.y; row < limit.y; row++) {
+      for (int column = origin.x; column < limit.x; column++) {
+        int3 cell = int3(column, row, slice);
+        float3 scattering = texelFetch(srt.seed_scattering_tx, cell, 0).rgb;
+        if (is_zero(scattering)) {
+          continue;
+        }
+        float3 uvw = volume_sample_coord(uni, cell, 0.0f);
+        float2 extent = uni.uniform_buf.volumes.main_view_extent;
+        float2 pixel = min(uvw.xy / uni.uniform_buf.volumes.coord_scale * extent, extent - 0.5f);
+        float depth = texelFetch(hiz.hiz_tx, int2(pixel), 0).r;
+        if (depth < view.depth_view_to_screen(volume_jitter_to_view(uni, view, uvw).z)) {
+          continue;
+        }
+        float3 extinction = texelFetch(srt.seed_extinction_tx, cell, 0).rgb;
+        float3 albedo = saturate(scattering * safe_rcp(extinction));
+        float weight = average(extinction);
+        float strength = texelFetch(srt.seed_weight_tx, cell + int3(0, 0, size.z), 0).r;
+        float3 light = texelFetch(srt.seed_multiple_tx, cell + extra_offset, 0).rgb;
+        energy += weight * albedo * light * saturate(strength);
+        density += weight;
+      }
+    }
+  }
+  int3 count = limit - origin;
+  float average_density = density / float(count.x * count.y * count.z);
+  imageStoreFast(srt.seed_img, block, float4(energy * safe_rcp(density), average_density));
+}
+
+struct DiffusionFilter {
+  [[push_constant]] int filter_axis;
+  [[sampler(0)]] sampler3D diffusion_in_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image3D diffusion_out_img;
+};
+
+[[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
+void diffusion_filter_main([[resource_table]] DiffusionFilter &srt,
+                           [[resource_table]] const Uniform &uni,
+                           [[resource_table]] const draw::View &views,
+                           [[global_invocation_id]] const uint3 global_id)
+{
+  int3 cell = int3(global_id);
+  int3 size = imageSize(srt.diffusion_out_img);
+  if (any(greaterThanEqual(cell, size))) {
+    return;
+  }
+  float4 center = texelFetch(srt.diffusion_in_tx, cell, 0);
+  if (center.a == 0.0f) {
+    imageStoreFast(srt.diffusion_out_img, cell, float4(0.0f));
+    return;
+  }
+  const ViewMatrices view = views.get(0);
+  int3 axis = int3(0);
+  axis[srt.filter_axis] = 1;
+  float3 step_size = float(VOLUME_GROUP_SIZE) * uni.uniform_buf.volumes.inv_tex_size;
+  float3 coord = (float3(cell) + 0.5f) * step_size;
+  float3 delta = float3(axis) * step_size * 0.5f;
+  float distance = length(volume_jitter_to_view(uni, view, coord + delta) -
+                          volume_jitter_to_view(uni, view, coord - delta));
+  float3 energy = center.rgb * center.a;
+  float total = center.a;
+  for (int direction = -1; direction <= 1; direction += 2) {
+    float transmittance = 1.0f;
+    float previous = center.a;
+    for (int offset = 1; offset <= 16; offset++) {
+      int3 neighbor = cell + axis * (offset * direction);
+      if (neighbor[srt.filter_axis] < 0 || neighbor[srt.filter_axis] >= size[srt.filter_axis]) {
+        break;
+      }
+      float4 sample_value = texelFetch(srt.diffusion_in_tx, neighbor, 0);
+      if (sample_value.a == 0.0f) {
+        break;
+      }
+      transmittance *= exp(-0.08f * distance * (sample_value.a + previous));
+      if (transmittance < 0.001f) {
+        break;
+      }
+      float weight = sample_value.a * transmittance;
+      energy += sample_value.rgb * weight;
+      total += weight;
+      previous = sample_value.a;
+    }
+  }
+  imageStoreFast(srt.diffusion_out_img, cell, float4(energy / total, center.a));
+}
+
 struct Integrate {
   [[sampler(0)]] sampler3D in_scattering_tx;
   [[sampler(1)]] sampler3D in_extinction_tx;
@@ -468,6 +591,7 @@ struct Integrate {
   [[sampler(3)]] sampler3D medium_extinction_tx;
   [[sampler(4)]] sampler3D medium_emission_tx;
   [[sampler(5)]] sampler3D medium_weight_tx;
+  [[sampler(6)]] sampler3D medium_diffusion_tx;
 
   [[image(0, read_write, UFLOAT_11_11_10)]] image3D out_scattering_img;
   [[image(1, read_write, UFLOAT_11_11_10)]] image3D out_transmittance_img;
@@ -542,8 +666,12 @@ void integration_main([[resource_table]] Integrate &srt,
       float3 emission_co = volume_lighting_slice(coord, 0.0f, 2.0f);
       float3 extra_co = volume_lighting_slice(coord, 1.0f, 2.0f);
       float3 direct = textureLod(srt.in_scattering_tx, coord, 0.0f).rgb;
-      direct += textureLod(srt.medium_emission_tx, extra_co, 0.0f).rgb *
-                volume_multiple_factor(uni, strength, medium, extinction);
+      float3 extra = textureLod(srt.medium_emission_tx, extra_co, 0.0f).rgb;
+      if (uni.uniform_buf.volumes.use_diffusion != 0 && inv_valid > 0.0f) {
+        extra += volume_diffused_light(uni, srt.medium_diffusion_tx, coord, extra * inv_valid) /
+                 inv_valid;
+      }
+      direct += extra * volume_multiple_factor(uni, strength, medium, extinction);
       froxel_scattering = volume_source(uni,
                                         medium * inv_valid,
                                         textureLod(srt.medium_emission_tx, emission_co, 0.0f).rgb,
@@ -553,6 +681,16 @@ void integration_main([[resource_table]] Integrate &srt,
     else {
       froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
       extinction = texelFetch(srt.in_extinction_tx, froxel, 0).rgb;
+      if (uni.uniform_buf.volumes.use_diffusion != 0 && !is_zero(extinction)) {
+        float3 medium = texelFetch(srt.medium_scattering_tx, froxel, 0).rgb;
+        int3 weight_cell = froxel + int3(0, 0, uni.uniform_buf.volumes.lighting_size.z);
+        float strength = texelFetch(srt.medium_weight_tx, weight_cell, 0).r;
+        float3 local_light = texelFetch(srt.medium_emission_tx, froxel, 0).rgb;
+        float3 coord = volume_sample_coord(uni, froxel, 0.0f);
+        float3 incoming = volume_diffused_light(uni, srt.medium_diffusion_tx, coord, local_light);
+        incoming *= volume_multiple_factor(uni, strength, medium, extinction);
+        froxel_scattering += volume_source(uni, medium, float3(0.0f), incoming, float3(0.0f));
+      }
     }
 
     float step_len;
@@ -687,6 +825,12 @@ PipelineCompute scatter_with_lights(scatter_main,
                                     ScatterConstants{.use_volume_light = true},
                                     LightEvalConstants{.light_closure_count_reflect = 1,
                                                        .light_closure_count_transmit = 1});
+PipelineCompute diffusion_seed(diffusion_seed_main,
+                               LightEvalConstants{.light_closure_count_reflect = 1,
+                                                  .light_closure_count_transmit = 1});
+PipelineCompute diffusion_filter(diffusion_filter_main,
+                                 LightEvalConstants{.light_closure_count_reflect = 1,
+                                                    .light_closure_count_transmit = 1});
 PipelineCompute integration(integration_main,
                             LightEvalConstants{.light_closure_count_reflect = 1,
                                                .light_closure_count_transmit = 1});

@@ -797,6 +797,8 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {SHADOW_TILEMAP_TAG_USAGE_VOLUME,
+                                       VOLUME_DIFFUSION_SEED,
+                                       VOLUME_DIFFUSION_FILTER,
                                        VOLUME_INTEGRATION,
                                        VOLUME_OCCUPANCY_CONVERT,
                                        VOLUME_RESOLVE,
@@ -1267,6 +1269,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_forward_resolve";
     case VERTEX_COPY:
       return "eevee_vertex_copy";
+    case VOLUME_DIFFUSION_SEED:
+      return "eevee_volume_diffusion_seed";
+    case VOLUME_DIFFUSION_FILTER:
+      return "eevee_volume_diffusion_filter";
     case VOLUME_INTEGRATION:
       return "eevee_volume_integration";
     case VOLUME_OCCUPANCY_CONVERT:

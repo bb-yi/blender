@@ -63,7 +63,7 @@ struct [[host_shared]] VolumesInfoData {
   int4 detail_bounds;
   int detail_begin;
   float view_z_end;
-  int _pad0;
+  int use_diffusion;
   int _pad1;
 };
 

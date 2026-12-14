@@ -39,6 +39,7 @@ struct SurfVolume {
   [[sampler(VOLUME_TRANSMITTANCE_TEX_SLOT)]] sampler3D detail_indirect_tx;
   [[sampler(VOLUME_LIGHT_WEIGHT_TEX_SLOT)]] sampler3D detail_weight_tx;
   [[sampler(VOLUME_MULTIPLE_TEX_SLOT)]] sampler3D detail_multiple_tx;
+  [[sampler(VOLUME_DIFFUSION_TEX_SLOT)]] sampler3D detail_diffusion_tx;
 
   [[image(VOLUME_OCCUPANCY_SLOT, read, UINT_32)]] uimage3DAtomic occupancy_img;
 
@@ -61,6 +62,9 @@ struct SurfVolume {
       float strength = prop.phase_moments.w * safe_rcp(average(prop.scattering));
       if (strength > 0.0f && uni.uniform_buf.volumes.multiple_scattering > 0.0f) {
         float3 extra = textureLod(detail_multiple_tx, volume_lighting_slice(uvw, 1.0f, 2.0f), 0.0f).rgb;
+        if (uni.uniform_buf.volumes.use_diffusion != 0 && valid > 0.0f) {
+          extra += valid * volume_diffused_light(uni, detail_diffusion_tx, uvw, extra / valid);
+        }
         direct += extra * volume_multiple_factor(uni, strength, prop.scattering, extinction);
       }
       source = volume_source(uni,

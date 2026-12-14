@@ -236,6 +236,15 @@ void VolumeModule::end_sync()
     valid_history_ = false;
   }
 
+  use_lights_ = enabled_ &&
+                (inst_.world.has_volume_scatter() || inst_.pipelines.volume.has_scatter());
+  data_.use_diffusion = data_.use_hybrid && use_lights_ && data_.multiple_scattering > 0.0f &&
+                        data_.shadow_steps > 0.0f && inst_.shadows.has_casters();
+  if (!data_.use_diffusion) {
+    diffusion_tx_[0].free();
+    diffusion_tx_[1].free();
+  }
+
   if (!enabled_) {
     occupancy_tx_.free();
     prop_scattering_tx_.free();
@@ -273,10 +282,8 @@ void VolumeModule::end_sync()
     return;
   }
 
-  bool has_scatter = inst_.world.has_volume_scatter() || inst_.pipelines.volume.has_scatter();
   bool has_absorption = inst_.world.has_volume_absorption() ||
                         inst_.pipelines.volume.has_absorption();
-  use_lights_ = has_scatter;
   /* TODO(fclem): Allocate extinction texture as dummy (1px^3) if has_absorption are false. */
   UNUSED_VARS(has_absorption);
 
@@ -406,6 +413,36 @@ void VolumeModule::end_sync()
                                            GPU_SAMPLER_EXTEND_MODE_EXTEND,
                                            GPU_SAMPLER_EXTEND_MODE_EXTEND};
   const int3 light_size = data_.lighting_size;
+  if (data_.use_diffusion) {
+    const int3 size = math::divide_ceil(light_size, int3(VOLUME_GROUP_SIZE));
+    const int3 groups = math::divide_ceil(size, int3(VOLUME_GROUP_SIZE));
+    for (Texture &texture : diffusion_tx_) {
+      texture.ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16, size, usage);
+    }
+    diffusion_ps_.init();
+    PassSimple::Sub &seed = diffusion_ps_.sub("Seed");
+    seed.shader_set(inst_.shaders.static_shader_get(VOLUME_DIFFUSION_SEED));
+    seed.bind_resources(inst_.uniform_data);
+    seed.bind_resources(inst_.hiz_buffer.front);
+    seed.bind_texture("seed_scattering_tx", &prop_scattering_tx_);
+    seed.bind_texture("seed_extinction_tx", &prop_extinction_tx_);
+    seed.bind_texture("seed_multiple_tx", &prop_emission_tx_);
+    seed.bind_texture("seed_weight_tx", &prop_phase_weight_tx_);
+    seed.bind_image("seed_img", &diffusion_tx_[0]);
+    seed.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    seed.dispatch(groups);
+    for (int axis = 0; axis < 3; axis++) {
+      PassSimple::Sub &filter = diffusion_ps_.sub("Propagate");
+      filter.shader_set(inst_.shaders.static_shader_get(VOLUME_DIFFUSION_FILTER));
+      filter.bind_resources(inst_.uniform_data);
+      filter.push_constant("filter_axis", axis);
+      filter.bind_texture("diffusion_in_tx", &diffusion_tx_[axis % 2]);
+      filter.bind_image("diffusion_out_img", &diffusion_tx_[(axis + 1) % 2]);
+      filter.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      filter.dispatch(groups);
+    }
+  }
+  properties.diffusion_tx_ = data_.use_diffusion ? diffusion_tx_[1] : dummy_scatter_tx_;
   const int3 batch_size = use_lights_ ? inst_.lights.sync_volume_light_shaders(light_size) :
                                        light_size;
   auto sync_scatter = [&](PassSimple &pass, const bool refine) {
@@ -431,6 +468,7 @@ void VolumeModule::end_sync()
     pass.bind_texture("coarse_phase_tx", refine ? &prop_phase_tx_ : &dummy_scatter_tx_, history_sampler);
     pass.bind_texture("coarse_weights_tx", refine ? &prop_phase_weight_tx_ : &dummy_transmit_tx_, history_sampler);
     pass.bind_texture("coarse_multiple_tx", refine ? &prop_emission_tx_ : &dummy_scatter_tx_, history_sampler);
+    pass.bind_texture("coarse_diffusion_tx", &properties.diffusion_tx_, history_sampler);
     pass.bind_texture("scattering_history_tx", refine ? &scatter_result_tx_ : &scatter_history_tx_, history_sampler);
     pass.bind_texture("extinction_history_tx", refine ? &extinction_result_tx_ : &extinction_history_tx_, history_sampler);
     pass.bind_image("out_scattering_img", refine ? &integrated_scatter_result_tx_ : &scatter_result_tx_);
@@ -456,6 +494,7 @@ void VolumeModule::end_sync()
   integration_ps_.bind_texture("medium_extinction_tx", &prop_extinction_tx_, history_sampler);
   integration_ps_.bind_texture("medium_emission_tx", &prop_emission_tx_, history_sampler);
   integration_ps_.bind_texture("medium_weight_tx", &prop_phase_weight_tx_, history_sampler);
+  integration_ps_.bind_texture("medium_diffusion_tx", &properties.diffusion_tx_, history_sampler);
   integration_ps_.bind_image("out_scattering_img", &integrated_scatter_result_tx_);
   integration_ps_.bind_image("out_transmittance_img", &integrated_transmit_result_tx_);
   /* Sync with the scatter pass. */
@@ -739,6 +778,9 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
     }
     else {
       inst_.manager->submit(scatter_ps_, main_view);
+    }
+    if (data_.use_diffusion) {
+      inst_.manager->submit(diffusion_ps_, main_view);
     }
   }
   {

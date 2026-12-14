@@ -419,6 +419,10 @@ class ShadowModule {
   }
 
   void init();
+  bool has_casters() const
+  {
+    return enabled_ && curr_casters_.size() > 0;
+  }
   void log_consumer(const View &view, const char *stage, const char *source) const;
 
   void begin_sync();

@@ -110,6 +110,8 @@ class VolumeModule {
 
   /* Light Scattering. */
   PassSimple scatter_ps_ = {"Volumes.Scatter"};
+  PassSimple diffusion_ps_ = {"Volumes.Diffusion"};
+  Texture diffusion_tx_[2] = {{"volume_diffusion_seed"}, {"volume_diffusion_filtered"}};
   PassSimple detail_scatter_ps_ = {"Volumes.RefinePhase"};
   SwapChain<Texture, 2> scatter_tx_;
   SwapChain<Texture, 2> extinction_tx_;
@@ -252,6 +254,7 @@ class VolumeModule {
     gpu::Texture *indirect_tx_ = nullptr;
     gpu::Texture *light_weight_tx_ = nullptr;
     gpu::Texture *multiple_tx_ = nullptr;
+    gpu::Texture *diffusion_tx_ = nullptr;
 
     template<typename PassType> void bind_lighting(PassType &pass)
     {
@@ -262,6 +265,7 @@ class VolumeModule {
       pass.bind_texture(VOLUME_TRANSMITTANCE_TEX_SLOT, &indirect_tx_, sampler);
       pass.bind_texture(VOLUME_LIGHT_WEIGHT_TEX_SLOT, &light_weight_tx_, sampler);
       pass.bind_texture(VOLUME_MULTIPLE_TEX_SLOT, &multiple_tx_, sampler);
+      pass.bind_texture(VOLUME_DIFFUSION_TEX_SLOT, &diffusion_tx_, sampler);
     }
 
     template<typename PassType> void bind_resources(PassType &pass)
