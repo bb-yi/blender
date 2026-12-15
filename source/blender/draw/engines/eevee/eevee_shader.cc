@@ -13,6 +13,7 @@
 #include "GPU_context.hh"
 
 #include "BKE_material.hh"
+#include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 
 #include "DNA_light_types.h"
@@ -1608,6 +1609,8 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_BAKE;
     case MAT_PIPE_HIT_EVAL:
       return 9;
+    case MAT_PIPE_DECAL:
+      return PREPASS_NORMAL_TEX_SLOT;
     case MAT_PIPE_SHADOW_TINT:
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
     case MAT_PIPE_OUTLINE_FREESTYLE:
@@ -1868,6 +1871,15 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_bake_color.bsl.hh");
           info.fragment_function("eevee_surf_bake_color");
           break;
+        case MAT_PIPE_DECAL:
+          pipeline_info_name = "eevee_surf_decal_infos_";
+          info.name_ += "_decal";
+          info.define("MAT_DECAL");
+          info.compilation_constant(Type::bool_t, "use_velocity", false);
+          info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+          info.fragment_source("eevee_surf_decal.bsl.hh");
+          info.fragment_function("eevee_surf_decal");
+          break;
         case MAT_PIPE_HIT_EVAL:
           pipeline_info_name = "eevee_surf_hit_eval_infos_";
           info.name_ += "_hit_eval";
@@ -1976,7 +1988,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
       info.vertex_function("eevee_geom_gsplat");
       break;
     case MAT_GEOM_MESH:
-      if (pipeline_type == MAT_PIPE_SHADOW_TINT) {
+      if (pipeline_type == MAT_PIPE_DECAL) {
+        geometry_info_name = "eevee_geom_decal_infos_";
+        info.vertex_source("eevee_geom_decal.bsl.hh");
+        info.vertex_function("eevee_geom_decal");
+      }
+      else if (pipeline_type == MAT_PIPE_SHADOW_TINT) {
         geometry_info_name = "eevee_geom_shadow_tint_infos_";
         info.name_ += "_hit_mesh";
         info.vertex_source("eevee_geom_hit_eval.bsl.hh");
@@ -2538,8 +2555,6 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
           GPU_material_flag_get(gpumat, GPU_MATFLAG_SCREENSPACE_INFO));
   using gpuType = gpu::shader::Type;
   info.compilation_constant(
-      gpuType::bool_t, "use_diffuse", GPU_material_flag_get(gpumat, GPU_MATFLAG_DIFFUSE));
-  info.compilation_constant(
       gpuType::bool_t, "use_refraction", GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT));
   info.compilation_constant(
       gpuType::bool_t, "use_translucent", GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT));
@@ -2550,6 +2565,15 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   info.compilation_constant(
       gpuType::bool_t, "use_sss", GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE));
 
+  /* The graph key starts above the two material options in the UUID's extra key. */
+  const bool receive_decals = GPU_material_flag_get(gpumat, GPU_MATFLAG_DECAL_RECEIVER) &&
+                              !gbuffer_color && !gbuffer_depth && !gbuffer_normal &&
+                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) &&
+                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE) &&
+                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT);
+  const int decal_mask = receive_decals ? int((shader_uuid >> 27u) & 31u) : 0;
+  info.compilation_constant(
+      gpuType::bool_t, "use_diffuse", GPU_material_flag_get(gpumat, GPU_MATFLAG_DIFFUSE));
   const eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
 
   int32_t closure_bin_count = to_gbuffer_bin_count(closure_bits);
@@ -2696,6 +2720,25 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                                  use_ao_node,
                                                  use_raycast,
                                                  use_additional_data);
+  if (decal_mask) {
+    info.define("MAT_RECEIVE_DECALS");
+    if (decal_mask & DECAL_COLOR) {
+      info.define("MAT_DECAL_COLOR");
+    }
+    if (decal_mask & DECAL_ROUGHNESS) {
+      info.define("MAT_DECAL_ROUGHNESS");
+    }
+    if (decal_mask & DECAL_METALLIC) {
+      info.define("MAT_DECAL_METALLIC");
+    }
+    if (decal_mask & DECAL_NORMAL) {
+      info.define("MAT_DECAL_NORMAL");
+    }
+    if (decal_mask & DECAL_SPECULAR) {
+      info.define("MAT_DECAL_SPECULAR");
+    }
+    add_create_info_and_reserve(info, slots, "eevee_DecalInputs");
+  }
   if (shell_self_occlusion) {
     add_create_info_and_reserve(info, slots, "eevee_OutlineShellOcclusionData");
   }
@@ -3173,6 +3216,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
         /* Volume materials require these for loading the grid attributes from smoke sims. */
         info.additional_info("draw_volume_infos");
       }
+      else if (pipeline_type == MAT_PIPE_DECAL) {
+        vertex_inputs.clear();
+      }
       else if (is_hit_eval_mesh) {
         /* Reserve after all node dependencies have added their resources. */
         slots.reserve_slots(info);
@@ -3259,7 +3305,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool do_vertex_attrib_load =
       !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_WORLD_SURFACE, MAT_GEOM_VOLUME) &&
       (pipeline_type != MAT_PIPE_VOLUME_MATERIAL || !support_volume_attributes) &&
-      !is_hit_eval_mesh;
+      !is_hit_eval_mesh && pipeline_type != MAT_PIPE_DECAL;
 
   if (!do_vertex_attrib_load && !info.vertex_out_interfaces_.is_empty()) {
     /* Codegen outputs only one interface. */
@@ -3310,7 +3356,26 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   std::stringstream attr_load;
   attr_load << "{\n";
-  if (is_hit_eval_mesh) {
+  if (pipeline_type == MAT_PIPE_DECAL) {
+    domain_type_frag = "DecalPoint";
+    for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
+      attr_load << "  var_attrs.v" << attr.id << " = ";
+      if (attr.type == CD_ORCO) {
+        attr_load << "domain.uvw";
+      }
+      else if (attr.type == CD_TANGENT) {
+        attr_load << "domain.tangent";
+      }
+      else if (attr.is_hair_length || attr.is_hair_intercept) {
+        attr_load << "0.0";
+      }
+      else {
+        attr_load << "float4(domain.uvw.xy, 0.0, 1.0)";
+      }
+      attr_load << ";\n";
+    }
+  }
+  else if (is_hit_eval_mesh) {
     domain_type_frag = domain_type_vert = "HitMeshVertex";
     for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
       const int *slot = hit_eval_attr_slots.lookup_ptr(std::string(attr.input_name));
@@ -4177,7 +4242,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                bool use_outline,
                                                bool outline_shell,
                                                const MaterialNodeTreeInfo *node_tree_info,
-                                               bool stencil_writer_surface)
+                                               bool stencil_writer_surface,
+                                               bool receive_decals)
 {
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
@@ -4233,13 +4299,26 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
-  const uint64_t graph_key = outline_shell ?
+  uint64_t graph_key = outline_shell ?
                                  uint64_t(blender_mat->outline_shell_transparency_method) |
                                      (uint64_t(pipeline_type != MAT_PIPE_SHADOW &&
                                                bool(blender_mat->outline_shell_flag &
                                                     MA_OUTLINE_SHELL_SELF_OCCLUSION))
                                       << 2) :
                                  npr_tree_key;
+  int decal_mask = 0;
+  if (receive_decals && pipeline_type == MAT_PIPE_DEFERRED && geometry_type == MAT_GEOM_MESH &&
+      !outline_shell && !stencil_writer_surface && probe_capture == MAT_PROBE_NONE && !npr_tree &&
+      nodetree)
+  {
+    nodetree->ensure_topology_cache();
+    const bNode *output = ntreeShaderOutputNode(nodetree, SHD_OUTPUT_EEVEE);
+    const bNodeSocket *surface = output ? output->input_by_identifier("Surface"_ustr) : nullptr;
+    if (surface && surface->link && surface->link->fromnode->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      decal_mask = 31 & ~blender_mat->decal_exclude;
+      graph_key = uint64_t(decal_mask);
+    }
+  }
   const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
                                            blender_mat->blend_flag;
   uint64_t shader_uuid = shader_uuid_from_material_type(
@@ -4254,7 +4333,6 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       (graph_key << 2) | (uint64_t(use_tessellation_geometry_normal) << 1) |
           uint64_t(stencil_writer_surface),
       outline_shell);
-
   /* GSplats require transparency independent of the material type; default material must
    * be replaced for e.g. transmittance to be present. */
   bool is_default_material = default_mat == nullptr && geometry_type != MAT_GEOM_GSPLAT;
@@ -4278,7 +4356,9 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       &thunk,
       (is_default_material || stencil_writer_surface) ? nullptr : pass_replacement_cb,
       outline_shell,
-      supports_gbuffer);
+      supports_gbuffer,
+      nullptr,
+      decal_mask != 0);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);
@@ -4650,6 +4730,19 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
       break;
     }
 
+    case MAT_PIPE_DECAL: {
+      r_info.pipeline_state()
+          .primitive(GPU_PRIM_TRIS)
+          .state(GPU_WRITE_COLOR, GPU_BLEND_ALPHA_PREMULT, GPU_CULL_NONE, GPU_DEPTH_NONE,
+                 GPU_STENCIL_NONE, GPU_STENCIL_OP_NONE, GPU_VERTEX_LAST)
+          .viewports(1)
+          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
+          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
+          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
+          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
+          .color_format(gpu::TextureTargetFormat::SFLOAT_16_16_16_16);
+      break;
+    }
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()

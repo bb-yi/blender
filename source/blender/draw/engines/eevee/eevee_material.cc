@@ -537,7 +537,8 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
                                                      inst_.scene->eevee.use_outline != 0,
                                                      outline_shell,
                                                      &node_tree_info,
-                                                     stencil_writer_surface);
+                                                     stencil_writer_surface,
+                                                     inst_.decals.enabled());
 
   inst_.render_textures.material_sync(matpass.gpumat, true, true);
   has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);

@@ -819,7 +819,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb,
     bool outline_shell_root,
     bool enable_gbuffer_output,
-    bNodeTree *world_gbuffer_tree)
+    bNodeTree *world_gbuffer_tree,
+    bool decal_receiver_variant)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -869,6 +870,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   GPUMaterial *mat = MEM_new<GPUMaterial>(__func__, engine);
   GPU_material_profile_count(GPUMaterialProfileCounter::MaterialBuilds);
   mat->source_material = ma;
+  if (decal_receiver_variant) {
+    mat->flag |= GPU_MATFLAG_DECAL_RECEIVER;
+  }
   if (ma != nullptr && engine == GPU_MAT_EEVEE) {
     GPUMaterialProfileTimer profile(GPUMaterialProfileStage::AnimationState);
     if (animation_owner) {

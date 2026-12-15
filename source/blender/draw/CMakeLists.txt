@@ -100,6 +100,7 @@ set(SRC
   engines/eevee/eevee_bake.cc
   engines/eevee/eevee_camera.cc
   engines/eevee/eevee_cryptomatte.cc
+  engines/eevee/eevee_decal.cc
   engines/eevee/eevee_depth_of_field.cc
   engines/eevee/eevee_dlss5.cc
   engines/eevee/eevee_dlss_sr.cc
@@ -216,6 +217,7 @@ set(SRC
   engines/eevee/eevee_bake.hh
   engines/eevee/eevee_camera.hh
   engines/eevee/eevee_cryptomatte.hh
+  engines/eevee/eevee_decal.hh
   engines/eevee/eevee_depth_of_field.hh
   engines/eevee/eevee_dlss5.hh
   engines/eevee/eevee_dlss_sr.hh
@@ -626,8 +628,10 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_subsurface.bsl.hh
   engines/eevee/shaders/eevee_surf_bake_color_frag.glsl
   engines/eevee/shaders/eevee_surf_bake_color.bsl.hh
+  engines/eevee/shaders/eevee_geom_decal.bsl.hh
   engines/eevee/shaders/eevee_geom_hit_eval.bsl.hh
   engines/eevee/shaders/eevee_material_shadow.bsl.hh
+  engines/eevee/shaders/eevee_surf_decal.bsl.hh
   engines/eevee/shaders/eevee_surf_hit_eval.bsl.hh
   engines/eevee/shaders/eevee_surf_hit_eval_frag.glsl
   engines/eevee/shaders/eevee_surf_lib.glsl

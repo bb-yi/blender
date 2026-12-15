@@ -3652,6 +3652,7 @@ static void rna_def_object(BlenderRNA *brna)
   decal_channel("decal_write_roughness", "Roughness", DECAL_ROUGHNESS);
   decal_channel("decal_write_metallic", "Metallic", DECAL_METALLIC);
   decal_channel("decal_write_normal", "Normal", DECAL_NORMAL);
+  decal_channel("decal_write_specular", "Specular IOR Level", DECAL_SPECULAR);
 
   prop = RNA_def_property(srna, "receives_decals", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "hide_decals", 1);

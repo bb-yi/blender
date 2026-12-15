@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""Verify that the rendered viewport updates an existing receiver as projectors change."""
+
+import os
+from pathlib import Path
+import tempfile
+import time
+import traceback
+
+import bpy
+import gpu
+
+
+def run():
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.eevee.taa_samples = 1
+    scene.eevee.use_taa_reprojection = False
+    scene.view_settings.view_transform = 'Standard'
+    scene.world = None
+    for obj in list(scene.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.ops.object.camera_add(location=(0, 0, 5))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 4
+    bpy.ops.object.light_add(type='SUN', location=(0, 0, 3))
+    bpy.context.object.data.energy = 3
+    bpy.ops.mesh.primitive_plane_add(size=6)
+    ground = bpy.context.object
+    base = bpy.data.materials.new('Blue')
+    base.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0, 0, 1, 1)
+    base.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0
+    ground.data.materials.append(base)
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    space = area.spaces.active
+    space.overlay.show_overlays = False
+    space.show_gizmo = False
+    space.region_3d.view_perspective = 'CAMERA'
+    space.shading.type = 'RENDERED'
+
+    def expect(label, channel):
+        deadline = time.monotonic() + 35
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / (label + '.png'))
+            while time.monotonic() < deadline:
+                area.tag_redraw()
+                yield 0.25
+                with bpy.context.temp_override(area=area, region=region):
+                    assert bpy.ops.screen.screenshot_area(filepath=path) == {'FINISHED'}
+                image = bpy.data.images.load(path, check_existing=False)
+                try:
+                    w, h = image.size
+                    offset = (w * (h // 2) + w // 2) * 4
+                    rgb = tuple(image.pixels[offset:offset + 3])
+                finally:
+                    bpy.data.images.remove(image)
+                if rgb[channel] > 0.4 and sum(rgb) - rgb[channel] < 0.35:
+                    print(label, rgb, flush=True)
+                    return
+        raise AssertionError((label, rgb))
+
+    yield from expect('receiver', 2)
+    bpy.ops.object.empty_add(type='DECAL')
+    decal = bpy.context.object
+    decal.decal_size = (2, 2, 0.25)
+    decal.decal_material = bpy.data.materials.new('Paint')
+    color = decal.active_material.node_tree.nodes['Principled BSDF'].inputs['Base Color']
+    color.default_value = (1, 0, 0, 1)
+    yield from expect('add', 0)
+    decal.location.x = 2
+    yield from expect('move', 2)
+    decal.location.x = 0
+    yield from expect('restore', 0)
+    color.default_value = (0, 1, 0, 1)
+    yield from expect('edit', 1)
+    decal.decal_write_color = False
+    yield from expect('disable', 2)
+    decal.decal_write_color = True
+    yield from expect('enable', 1)
+    bpy.data.objects.remove(decal, do_unlink=True)
+    yield from expect('remove', 2)
+
+
+def tick():
+    try:
+        return next(job)
+    except StopIteration:
+        print('DECAL_VIEWPORT_PASS', gpu.platform.backend_type_get(), flush=True)
+        bpy.ops.wm.quit_blender()
+    except Exception:
+        traceback.print_exc()
+        os._exit(1)
+
+
+bpy.context.preferences.view.show_splash = False
+bpy.context.preferences.view.use_save_prompt = False
+job = run()
+bpy.app.timers.register(tick, first_interval=0.35)

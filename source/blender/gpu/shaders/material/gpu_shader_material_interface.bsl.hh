@@ -64,6 +64,9 @@ struct ObjectInfos {
 };
 
 struct ShadingData {
+  packed_float4 decal_color;
+  packed_float3 decal_normal;
+  packed_float3 decal_parameters;
   /** Fragment coordinate. */
   float4 frag_co;
   /** World position. */
@@ -146,6 +149,18 @@ Closure closure_mix(Closure /*cl1*/, Closure /*cl2*/, float /*fac*/)
 {
   return {};
 }
+#ifndef MAT_RECEIVE_DECALS
+void receive_decals(KernelGlobals & /*kg*/,
+                    const ShadingData & /*sd*/,
+                    float4 & /*base_color*/,
+                    float & /*metallic*/,
+                    float & /*roughness*/,
+                    float & /*specular_ior_level*/,
+                    float3 & /*normal*/)
+{
+}
+#endif
+
 Closure closure_eval(KernelGlobals & /*kg*/, ShadingData & /*sd*/, ClosureDiffuse /*diffuse*/)
 {
   return {};

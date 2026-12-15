@@ -407,7 +407,8 @@ class ShaderModule {
                                    bool use_outline = true,
                                    bool outline_shell = false,
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
-                                   bool stencil_writer_surface = false);
+                                   bool stencil_writer_surface = false,
+                                   bool receive_decals = false);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,

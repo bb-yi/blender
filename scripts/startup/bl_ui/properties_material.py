@@ -476,7 +476,7 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
 
         draw_material_surface_settings(layout, mat)
         col = layout.column(heading="Decal Response")
-        for channel in ("color", "roughness", "metallic", "normal"):
+        for channel in ("color", "roughness", "metallic", "normal", "specular"):
             col.prop(mat, "decal_receive_" + channel)
 
 

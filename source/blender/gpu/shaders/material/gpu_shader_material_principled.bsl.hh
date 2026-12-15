@@ -73,7 +73,7 @@ float3 principled_eval_gloss(KernelGlobals &kg,
 [[node]]
 void node_bsdf_principled(float4 base_color,
                           float metallic,
-                          const float roughness,
+                          float roughness,
                           const float ior,
                           float alpha,
                           const bool thin_wall,
@@ -85,7 +85,7 @@ void node_bsdf_principled(float4 base_color,
                           const float subsurface_scale,
                           const float /*subsurface_ior*/,
                           const float subsurface_anisotropy,
-                          const float specular_ior_level,
+                          float specular_ior_level,
                           const float4 specular_tint,
                           const float /*anisotropic*/,
                           const float /*anisotropic_rotation*/,
@@ -115,6 +115,15 @@ void node_bsdf_principled(float4 base_color,
   metallic = saturate(metallic);
   alpha = saturate(alpha);
   base_color = max(base_color, float4(0.0f));
+#ifdef MAT_DECAL
+  sd.decal_color = float4(saturate(base_color.rgb), alpha);
+  sd.decal_parameters = float3(saturate(roughness), metallic, specular_ior_level);
+  sd.decal_normal = normalize_fallback(N, sd.N);
+  return;
+#endif
+#ifdef MAT_RECEIVE_DECALS
+  receive_decals(kg, sd, base_color, metallic, roughness, specular_ior_level, N);
+#endif
   const float3 clamped_base_color = min(base_color.rgb, float3(1.0f));
 
   Subsurface subsurface;

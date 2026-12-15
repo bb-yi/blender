@@ -7,6 +7,11 @@
 #include "draw_shader_shared.hh"
 #include "gpu_shader_compat.hh"
 
+struct DecalPoint {
+  float3 uvw;
+  float4 tangent;
+};
+
 struct MeshVertex {
   float3 lP;
   /* Needed for tangent transformation. */

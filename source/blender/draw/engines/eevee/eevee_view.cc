@@ -207,6 +207,7 @@ void ShadingView::render()
 
   const bool with_raycast = inst_.pipelines.has_raycast;
   const bool with_prepass_normal = with_raycast || inst_.outline.enabled() ||
+                                   inst_.decals.has_draws() ||
                                    inst_.pipelines.deferred.has_world_surface() ||
                                    inst_.lights.needs_front_light_shader() ||
                                    inst_.pipelines.deferred.uses_hardware_shadow_prepass();

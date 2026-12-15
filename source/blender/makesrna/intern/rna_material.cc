@@ -1452,6 +1452,7 @@ void RNA_def_material(BlenderRNA *brna)
   decal_response("decal_receive_roughness", "Roughness", DECAL_ROUGHNESS);
   decal_response("decal_receive_metallic", "Metallic", DECAL_METALLIC);
   decal_response("decal_receive_normal", "Normal", DECAL_NORMAL);
+  decal_response("decal_receive_specular", "Specular IOR Level", DECAL_SPECULAR);
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);

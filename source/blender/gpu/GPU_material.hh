@@ -152,6 +152,8 @@ enum eGPUMaterialFlag : uint64_t {
   /** This Forward variant can render all its outputs without receiving direct-light shadows. */
   GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT = (1ull << 42),
   GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT = (1ull << 43),
+  /** Preserve Principled inputs that receiver decals can change at run time. */
+  GPU_MATFLAG_DECAL_RECEIVER = (1ull << 44),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),
@@ -278,7 +280,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb = nullptr,
     bool outline_shell_root = false,
     bool enable_gbuffer_output = false,
-    bNodeTree *world_gbuffer_tree = nullptr);
+    bNodeTree *world_gbuffer_tree = nullptr,
+    bool decal_receiver_variant = false);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */

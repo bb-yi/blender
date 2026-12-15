@@ -34,7 +34,7 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
             layout.prop(ob, "decal_opacity")
             layout.prop(ob, "decal_sort_order")
             col = layout.column(heading="Write")
-            for channel in ("color", "roughness", "metallic", "normal"):
+            for channel in ("color", "roughness", "metallic", "normal", "specular"):
                 col.prop(ob, "decal_write_" + channel)
             layout.prop(ob, "decal_edge_fade")
             layout.prop(ob, "decal_angle_fade")

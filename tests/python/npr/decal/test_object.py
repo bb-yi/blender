@@ -16,6 +16,8 @@ assert decal.type == 'EMPTY' and decal.empty_display_type == 'DECAL'
 assert not decal.material_slots and decal.data is None
 assert bpy.ops.material.new.poll() and not bpy.ops.object.material_slot_add.poll()
 assert decal.name == 'Decal' and tuple(decal.decal_size) == (1, 1, 0.25)
+assert decal.decal_write_color and not decal.decal_write_specular
+decal.decal_write_specular = True
 outliner = next(area.spaces.active for area in bpy.context.screen.areas if area.type == 'OUTLINER')
 assert outliner.use_filter_object_decal
 outliner.use_filter_object_decal = False
@@ -46,6 +48,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert tuple(decal.decal_size) == (3, 2, 1)
     assert decal.decal_opacity == 0.5 and decal.decal_sort_order == -2
     assert decal.decal_write_metallic and decal.decal_write_color
+    assert decal.decal_write_specular
     material = bpy.data.materials['Paint']
     assert decal.decal_material == material and material.users == 1
     graph = bpy.context.evaluated_depsgraph_get()

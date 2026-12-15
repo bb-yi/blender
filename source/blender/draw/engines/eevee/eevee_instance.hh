@@ -33,6 +33,7 @@
 #include "eevee_camera.hh"
 #include "eevee_cryptomatte.hh"
 #include "eevee_debug_shared.hh"
+#include "eevee_decal.hh"
 #include "eevee_depth_of_field.hh"
 #include "eevee_dlss5.hh"
 #include "eevee_dlss_sr.hh"
@@ -145,6 +146,7 @@ namespace blender::eevee
     MaterialModule materials;
     SubsurfaceModule subsurface;
     PipelineModule pipelines;
+    DecalModule decals;
     ShadowModule shadows;
     LightModule lights;
     AmbientOcclusion ambient_occlusion;
@@ -246,6 +248,7 @@ namespace blender::eevee
       materials(*this),
       subsurface(*this),
       pipelines(*this, uniform_data.pipeline),
+      decals(*this),
       shadows(*this, uniform_data.data.shadow),
       lights(*this),
       ambient_occlusion(*this, uniform_data.data.ao),

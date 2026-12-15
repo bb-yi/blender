@@ -550,6 +550,7 @@ void Instance::begin_sync()
 
   {
     ScopedTelemetrySample phase(telemetry, TelemetryStageId::SyncBeginSceneModules);
+    decals.begin_sync();
     materials.begin_sync();
     velocity.begin_sync(); /* NOTE: Also syncs camera. */
     lights.begin_sync();
@@ -620,6 +621,10 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
                                        OB_LAMP,
                                        OB_LIGHTPROBE);
   const int ob_visibility = DRW_object_visibility_in_active_context(ob);
+  if (ob->is_decal() && use_surfaces && !is_light_bake && (ob_visibility & OB_VISIBLE_SELF)) {
+    decals.sync_object(ob_ref);
+    return;
+  }
   const bool partsys_is_visible = (ob_visibility & OB_VISIBLE_PARTICLES) != 0 &&
                                   (ob->type == OB_MESH);
   const bool object_is_visible = DRW_object_is_renderable(ob) &&
@@ -736,6 +741,7 @@ void Instance::end_sync()
     subsurface.end_sync();
     film.end_sync();
     cryptomatte.end_sync();
+    decals.end_sync();
     pipelines.end_sync();
     outline.sync();
   }

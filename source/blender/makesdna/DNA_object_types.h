@@ -212,6 +212,7 @@ enum eDecalChannel : int {
   DECAL_ROUGHNESS = 1 << 1,
   DECAL_METALLIC = 1 << 2,
   DECAL_NORMAL = 1 << 3,
+  DECAL_SPECULAR = 1 << 4,
 };
 
 /**

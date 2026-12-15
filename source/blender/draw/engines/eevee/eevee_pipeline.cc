@@ -926,7 +926,7 @@ void Prepass::end_sync(bool needs_receiver_normals, bool write_hwrt_receiver_id)
 {
   const bool has_raycast = inst_.pipelines.has_raycast;
   const bool needs_camera_prepass_normal = !has_raycast &&
-                                           (inst_.outline.enabled() ||
+                                           (inst_.outline.enabled() || inst_.decals.has_draws() ||
                                             inst_.lights.needs_front_light_shader() ||
                                             inst_.pipelines.deferred.has_world_surface() ||
                                             needs_receiver_normals);
@@ -2025,6 +2025,7 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
   gbuffer_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst.pipelines.utility_tx);
   gbuffer_ps_.bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.object_id_tx);
   gbuffer_ps_.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.prepass_normal_tx);
+  inst.decals.bind_resources(gbuffer_ps_);
 
   gbuffer_ps_.bind_resources(inst.uniform_data);
   gbuffer_ps_.bind_resources(inst.sampling);
@@ -2866,6 +2867,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     /* Keep the stencil values produced by the 5.1-style material stencil prepass. Replaying the
      * pass here would run against the already-filled depth buffer and can prevent behind-surface
      * writers from restoring the mask before readers shade in the GBuffer pass. */
+    inst_.decals.render(render_view, extent, is_first_pass_);
     inst_.gbuffer.bind(inst_.pipelines.forward.gbuffer_framebuffer(gbuffer_fb),
                        false,
                        !has_stencil_,
@@ -3490,6 +3492,9 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
       return nullptr;
     case MAT_PIPE_BAKE_COLOR:
       BLI_assert_msg(0, "Bake shaders are evaluated by the Eevee bake callback.");
+      return nullptr;
+    case MAT_PIPE_DECAL:
+      BLI_assert_msg(0, "Projectors are submitted by the decal module.");
       return nullptr;
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_HARDWARE_SHELL_GEOMETRY:

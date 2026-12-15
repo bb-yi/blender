@@ -35,10 +35,14 @@ void node_normal_map(float4 T,
     out_N = N;
     return;
   }
+#ifndef MAT_DECAL
   T *= (FrontFacing ? 1.0f : -1.0f);
+#endif
   float3 B = T.w * cross(N, T.xyz);
   /* TODO(fclem): EEVEE implementation leaking. */
+#ifndef MAT_DECAL
   B *= (kg.object_infos_get(sd).flag & OBJECT_NEGATIVE_SCALE) != 0 ? -1.0f : 1.0f;
+#endif
 
   /* Apply strength here instead of in node_normal_map_mix for T space. */
   tex_normal.xy *= strength;

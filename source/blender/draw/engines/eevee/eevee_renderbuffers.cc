@@ -97,6 +97,7 @@ int RenderBuffers::acquire(int2 extent)
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
   const bool use_prepass_normal = inst_.pipelines.has_raycast || inst_.outline.enabled() ||
+                                  inst_.decals.has_draws() ||
                                   inst_.lights.needs_front_light_shader() ||
                                   inst_.pipelines.deferred.has_world_surface() ||
                                   inst_.pipelines.deferred.uses_hardware_shadow_prepass();
