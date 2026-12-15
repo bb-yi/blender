@@ -5,6 +5,7 @@
 #ifdef GPU_SHADER
 #  pragma once
 #  include "gpu_shader_compat.hh"
+#  include "eevee_defines.hh"
 #endif
 
 #include "gpu_shader_create_info.hh"
@@ -19,6 +20,10 @@ SAMPLER(3, sampler2DArray, seed_tx)
 SAMPLER(4, usampler2D, owner_tx)
 IMAGE(0, SFLOAT_16_16_16_16, read_write, image2D, combined_img)
 IMAGE(1, SFLOAT_16_16_16_16, write, image2DArray, result_img)
+IMAGE(2, UINT_32, read_write, uimage2D, winner_img)
+IMAGE(3, SFLOAT_16_16_16_16, read_write, image2D, overlay_img)
+PUSH_CONSTANT(int2, overlap_origin)
+PUSH_CONSTANT(int2, overlap_size)
 PUSH_CONSTANT(int2, origin)
 PUSH_CONSTANT(int2, roi_size)
 PUSH_CONSTANT(int, instance_id)

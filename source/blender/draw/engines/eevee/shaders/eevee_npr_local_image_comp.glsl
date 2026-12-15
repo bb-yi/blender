@@ -15,6 +15,32 @@ bool owns_pixel(int2 p)
   return (texelFetch(instance_tx, p, 0).r & 0x7fffffffu) == uint(instance_id);
 }
 
+/* Each dispatch has a single writer per pixel. Job barriers serialize the reduction.
+ * Store a source texel, so depth and full instance identity never get quantized. */
+uint source_key(int2 q)
+{
+  return uint(q.x + q.y * imageSize(combined_img).x) + 1u;
+}
+
+void nominate_source(int2 p, int2 q, int2 overlap_p)
+{
+  uint key = imageLoad(winner_img, overlap_p).r;
+  if (key != 0u) {
+    int width = imageSize(combined_img).x;
+    int2 other = int2(int(key - 1u) % width, int(key - 1u) / width);
+    float z = texelFetch(depth_tx, q, 0).r;
+    float other_z = texelFetch(depth_tx, other, 0).r;
+    float d = dot(float2(q - p), float2(q - p));
+    float other_d = dot(float2(other - p), float2(other - p));
+    uint other_id = texelFetch(instance_tx, other, 0).r & 0x7fffffffu;
+    bool later = uint(instance_id) == other_id ? source_key(q) >= key : uint(instance_id) > other_id;
+    if (z < other_z || (z == other_z && (d > other_d || (d == other_d && later)))) {
+      return;
+    }
+  }
+  imageStore(winner_img, overlap_p, uint4(source_key(q)));
+}
+
 float4 local_sample(int2 p)
 {
   if (any(lessThan(p, int2(0))) || any(greaterThanEqual(p, roi_size))) {
@@ -106,7 +132,18 @@ void main()
     return;
   }
   int2 screen_p = p + origin;
-  if (operation == 0) {
+  int2 overlap_p = screen_p - overlap_origin;
+  bool shared_pixel = all(greaterThanEqual(overlap_p, int2(0))) &&
+                      all(lessThan(overlap_p, overlap_size));
+  if (operation == NPR_LOCAL_COMPOSITE) {
+    if (shared_pixel && imageLoad(winner_img, overlap_p).r != 0u) {
+      float4 layer = imageLoad(overlay_img, overlap_p);
+      float4 background = imageLoad(combined_img, screen_p);
+      imageStore(combined_img, screen_p, float4(layer.rgb, 0.0f) + background * (1.0f - layer.a));
+    }
+    return;
+  }
+  if (operation == NPR_LOCAL_EXTRACT) {
     float4 color = imageLoad(combined_img, screen_p);
     color.a = 1.0f - color.a;
     bool member = owns_pixel(screen_p) &&
@@ -115,19 +152,39 @@ void main()
     return;
   }
   float4 center = local_sample(p);
-  if (operation == 1) {
+  if (operation == NPR_LOCAL_NOMINATE || operation == NPR_LOCAL_SELECT) {
+    int2 delta = source_offset(p);
+    if (shared_pixel && center.a >= 0.0f && any(notEqual(delta, int2(0)))) {
+      int2 q = screen_p - delta;
+      if (operation == NPR_LOCAL_NOMINATE) {
+        nominate_source(screen_p, q, overlap_p);
+      }
+      else if (imageLoad(winner_img, overlap_p).r != source_key(q)) {
+        center = LOCAL_OUTSIDE;
+      }
+    }
+    if (operation == NPR_LOCAL_SELECT) {
+      store_pixel(p, center, delta);
+    }
+    return;
+  }
+  if (operation == NPR_LOCAL_SEED) {
     imageStore(result_img, int3(p, 0), extend_row(p));
   }
-  else if (operation == 2) {
+  else if (operation == NPR_LOCAL_EXTEND) {
     extend_column(p, center);
   }
-  else if (operation == 3 || operation == 4) {
-    store_pixel(p, blur_axis(p, center, operation == 3 ? int2(1, 0) : int2(0, 1)),
+  else if (operation == NPR_LOCAL_BLUR_X || operation == NPR_LOCAL_BLUR_Y) {
+    store_pixel(p, blur_axis(p, center, operation == NPR_LOCAL_BLUR_X ? int2(1, 0) : int2(0, 1)),
                 source_offset(p));
   }
   else if (center.a >= 0.0f) {
     float4 result = float4(center.rgb, 1.0f - center.a);
     if (!owns_pixel(screen_p)) {
+      if (shared_pixel) {
+        imageStore(overlay_img, overlap_p, center);
+        return;
+      }
       float4 background = imageLoad(combined_img, screen_p);
       result = float4(center.rgb, 0.0f) + background * (1.0f - center.a);
     }
