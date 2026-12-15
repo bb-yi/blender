@@ -270,6 +270,7 @@ enum eShaderType {
   VOLUME_OCCUPANCY_CONVERT,
   VOLUME_RESOLVE,
   NPR_LAYER_VOLUME,
+  NPR_LOCAL_IMAGE,
   VOLUME_SCATTER,
   VOLUME_SCATTER_WITH_LIGHTS,
 
@@ -407,7 +408,8 @@ class ShaderModule {
                                    bool use_outline = true,
                                    bool outline_shell = false,
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
-                                   bool stencil_writer_surface = false);
+                                   bool stencil_writer_surface = false,
+                                   uint32_t npr_pass_outputs = 0);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,

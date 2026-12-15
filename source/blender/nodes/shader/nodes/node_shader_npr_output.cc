@@ -56,6 +56,27 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
                                       GPUNodeStack *in,
                                       GPUNodeStack * /*out*/)
 {
+  if (const uint32_t mask = GPU_material_npr_pass_outputs(mat)) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_FILTER_MATERIAL);
+    for (const int i : IndexRange(node->input_sockets().size() / 2)) {
+      if (i >= 32 || !(mask & (1u << i))) {
+        continue;
+      }
+      GPUNodeStack &color = in[i * 2];
+      GPUNodeStack &alpha = in[i * 2 + 1];
+      GPUNodeLink *value = color.link ? color.link : GPU_constant(color);
+      const bNodeLink *link = node->input_socket(i * 2).link;
+      if (link && link->fromsock->type == SOCK_IMAGE) {
+        GPU_link(mat, "npr_output_texture_handle", value, GPU_kernel_globals(), GPU_shading_data(), &value);
+      }
+      GPUNodeLink *result = nullptr;
+      if (!GPU_link(mat, "node_output_filter", value, alpha.link ? alpha.link : GPU_constant(alpha), &result)) {
+        return false;
+      }
+      GPU_material_output_filter_item(mat, i, result);
+    }
+    return true;
+  }
   GPUNodeLink *outlink_npr = nullptr;
   if (!in[0].link) {
     return true;

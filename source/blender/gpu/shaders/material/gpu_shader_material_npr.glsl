@@ -368,6 +368,11 @@ void npr_input(TextureHandle &combined_color,
   emission = TEXTURE_HANDLE_DEFAULT;
   position = TEXTURE_HANDLE_DEFAULT;
   normal = TEXTURE_HANDLE_DEFAULT;
+#  if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  combined_color = TextureHandle_new(TEX_HANDLE_SCENE, 0);
+  normal = TextureHandle_new(TEX_HANDLE_SCENE, 2);
+  position = TextureHandle_new(TEX_HANDLE_SCENE, 4);
+#  endif
 #endif
 }
 
@@ -392,7 +397,7 @@ void npr_output_vec3(float3 color, float4 &out_color)
 [[node]]
 void npr_output_texture_handle(TextureHandle color, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &out_color)
 {
-#if defined(NPR_SHADER) && defined(GPU_FRAGMENT_SHADER)
+#if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   out_color = TextureHandle_eval(kg, sd, color, float2(0.0f), false);
 #else
   out_color = float4(0.0f);
@@ -449,6 +454,36 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 #else
   combined_color = TEXTURE_HANDLE_DEFAULT;
   position = TEXTURE_HANDLE_DEFAULT;
+#endif
+}
+
+[[node]]
+void npr_parameter_value(float index, float &value)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  value = filter_pass_parameter(int(index)).x;
+#else
+  value = float(0.0f);
+#endif
+}
+
+[[node]]
+void npr_parameter_vector(float index, float3 &value)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  value = filter_pass_parameter(int(index)).xyz;
+#else
+  value = float3(0.0f);
+#endif
+}
+
+[[node]]
+void npr_parameter_color(float index, float4 &value)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  value = filter_pass_parameter(int(index));
+#else
+  value = float4(0.0f);
 #endif
 }
 

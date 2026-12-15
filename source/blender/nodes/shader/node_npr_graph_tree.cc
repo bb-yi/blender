@@ -54,6 +54,20 @@ static void declare_pass(NodeDeclarationBuilder &b)
   }
 }
 
+static int gpu_pass_input(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *,
+                          GPUNodeStack *out)
+{
+  for (const int i : node->output_sockets().index_range()) {
+    const float index = float(i);
+    const int type = node->output_socket(i).type;
+    const char *function = type == SOCK_IMAGE ? "node_filter_graph_input" :
+                           type == SOCK_VECTOR ? "npr_parameter_vector" :
+                           type == SOCK_RGBA ? "npr_parameter_color" : "npr_parameter_value";
+    GPU_link(mat, function, GPU_constant(&index), &out[i].link);
+  }
+  return true;
+}
+
 static void draw_pass(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
   template_id(&layout, C, ptr, "node_tree", "node.npr_pass_new", nullptr, nullptr);
@@ -133,6 +147,7 @@ void register_node_types_npr_graph()
   pass_input.nclass = NODE_CLASS_INPUT;
   pass_input.add_ui_poll = npr_shader_nodes_poll;
   pass_input.declare = declare_tree_inputs;
+  pass_input.gpu_fn = npr_graph::gpu_pass_input;
   bke::node_register_type(pass_input);
 }
 

@@ -1,0 +1,386 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+#include "DNA_mesh_types.h"
+#include "draw_cache.hh"
+#include "draw_common.hh"
+#include "eevee_instance.hh"
+
+namespace blender::eevee {
+
+struct DeferredLayer::LocalPlan {
+  struct Image {
+    int producer = -1;
+    int output = 0;
+  };
+  struct Step {
+    const bNode *node = nullptr;
+    GPUMaterial *shader = nullptr;
+    Vector<Image> inputs;
+    Vector<FilterGraphInputHandleData> handles;
+    uint32_t outputs = 0;
+    int consumers = 0;
+  };
+  Vector<Step> steps;
+  Image result;
+
+  /* A group definition can occur more than once in the dependency graph. */
+  struct Scope {
+    const bNode *caller = nullptr;
+    Scope *parent = nullptr;
+    Map<const bNode *, std::unique_ptr<Scope>> children;
+    Map<const bNode *, int> producers;
+    Set<const bNodeSocket *> visiting;
+  };
+  bool valid = true;
+
+  Image resolve(Scope &scope, const bNodeSocket *input)
+  {
+    if (!input || !input->is_directly_linked()) {
+      return {};
+    }
+    if (!scope.visiting.add(input)) {
+      valid = false;
+      return {};
+    }
+    const bNodeLink &link = *input->directly_linked_links().first();
+    Image image;
+    if (link.is_used()) {
+      image = resolve_output(scope, *link.fromnode, *link.fromsock);
+    }
+    scope.visiting.remove(input);
+    return image;
+  }
+
+  Image resolve_output(Scope &scope, const bNode &node, const bNodeSocket &output)
+  {
+    if (node.is_reroute()) {
+      return resolve(scope, node.inputs.first());
+    }
+    if (node.is_muted()) {
+      const bNodeSocket *input = output.internal_link_input();
+      return resolve(scope, input ? input : node.inputs.first());
+    }
+    if (node.is_group_input() && scope.caller) {
+      return resolve(*scope.parent, scope.caller->input_by_identifier(output.identifier_ustr()));
+    }
+    if (node.is_group()) {
+      for (const Scope *s = &scope; s; s = s->parent) {
+        if (s->caller && s->caller->id == node.id) {
+          valid = false;
+          return {};
+        }
+      }
+      const auto *group = reinterpret_cast<const bNodeTree *>(node.id);
+      if (!group) {
+        valid = false;
+        return {};
+      }
+      group->ensure_topology_cache();
+      const bNode *end = group->group_output_node();
+      auto &child = scope.children.lookup_or_add_default(&node);
+      if (!child) {
+        child = std::make_unique<Scope>();
+        child->parent = &scope;
+        child->caller = &node;
+      }
+      return resolve(*child, end ? end->input_by_identifier(output.identifier_ustr()) : nullptr);
+    }
+    if (node.type_legacy == NPR_GRAPH_INPUT) {
+      return {0, 0};
+    }
+    if (node.type_legacy != NPR_GRAPH_PASS || !node.id ||
+        node.input_sockets().size() > FILTER_GRAPH_INPUT_MAX ||
+        output.index() >= FILTER_GRAPH_OUTPUT_MAX)
+    {
+      valid = false;
+      return {};
+    }
+    int index = scope.producers.lookup_default(&node, -1);
+    if (index < 0) {
+      Step step;
+      step.node = &node;
+      for (const bNodeSocket *socket : node.input_sockets()) {
+        FilterGraphInputHandleData handle = {};
+        Image image;
+        switch (socket->type) {
+          case SOCK_IMAGE:
+            image = resolve(scope, socket);
+            if (image.producer >= 0) {
+              steps[image.producer].consumers++;
+              handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
+              handle.source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE;
+            }
+            break;
+          case SOCK_VECTOR:
+            handle.parameter = float4(socket->default_value_typed<bNodeSocketValueVector>()->value);
+            break;
+          case SOCK_RGBA:
+            handle.parameter = float4(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
+            break;
+          case SOCK_FLOAT:
+            handle.parameter.x = socket->default_value_typed<bNodeSocketValueFloat>()->value;
+            break;
+          case SOCK_INT:
+            handle.parameter.x = float(socket->default_value_typed<bNodeSocketValueInt>()->value);
+            break;
+          case SOCK_BOOLEAN:
+            handle.parameter.x = socket->default_value_typed<bNodeSocketValueBoolean>()->value;
+            break;
+          default:
+            valid = false;
+            break;
+        }
+        step.inputs.append(image);
+        step.handles.append(handle);
+      }
+      index = steps.size();
+      scope.producers.add(&node, index);
+      steps.append(std::move(step));
+    }
+    steps[index].outputs |= 1u << output.index();
+    return {index, output.index()};
+  }
+
+  int layer(Image image) const
+  {
+    return std::popcount(steps[image.producer].outputs & ((1u << image.output) - 1));
+  }
+
+  bool compile(Instance &inst, const Material &material)
+  {
+    bNodeTree &graph = *material.local_image_tree;
+    graph.ensure_topology_cache();
+    const bNode *output = nullptr;
+    for (const bNode *node : graph.nodes_by_type("NPRGraphNodeOutput"_ustr)) {
+      if (!node->is_muted() && (!output || (node->flag & NODE_DO_OUTPUT))) {
+        output = node;
+      }
+    }
+    if (!output) {
+      return false;
+    }
+    Scope root;
+    steps.append_as();
+    steps[0].outputs = 1;
+    result = resolve(root, output->inputs.first());
+    if (!valid || result.producer <= 0) {
+      if (!valid) {
+        inst.info_append_i18n("Invalid interface or recursive dependency in NPR Graph");
+      }
+      return false;
+    }
+    for (Step &step : steps.as_mutable_span().drop_front(1)) {
+      auto *tree = reinterpret_cast<bNodeTree *>(step.node->id);
+      tree->ensure_topology_cache();
+      for (const bNode *node : tree->all_nodes()) {
+        if (!node->is_muted() && ELEM(node->type_legacy, SH_NODE_NPR_SCREEN_DISPLACE,
+                                      SH_NODE_OUTPUT_AOV, SH_NODE_OUTLINE_CONTROL))
+        {
+          inst.info_append_i18n("NPR Pass '{}': node '{}' requires geometry execution",
+                                step.node->name, node->name);
+          return false;
+        }
+      }
+      step.shader = inst.filter_materials.sync_local_pass(material.graph_owner, tree, step.outputs);
+      if (!step.shader) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+void DeferredPipeline::sync_local_images(const ObjectHandle &object, const MaterialArray &materials)
+{
+  Set<const bNodeTree *> seen;
+  for (const Material &material : materials.materials) {
+    if (material.local_image_tree && seen.add(material.local_image_tree)) {
+      const uint tree_id = materials.materials.size() > 1 ? material.local_image_id : 0;
+      opaque_layer_.sync_local_tree(object, material, tree_id);
+    }
+  }
+}
+
+void DeferredLayer::sync_local_tree(const ObjectHandle &object, const Material &material,
+                                    const uint tree_id)
+{
+  auto &plan = local_plans_.lookup_or_add_cb(material.local_image_tree, [&]() {
+    auto compiled = std::make_shared<LocalPlan>();
+    return compiled->compile(inst_, material) ? compiled : nullptr;
+  });
+  if (!plan) {
+    return;
+  }
+  const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*object.object);
+  const std::optional<Bounds<float3>> bounds = mesh.bounds_min_max();
+  if (!bounds) {
+    return;
+  }
+  needs_local_owner_ |= tree_id != 0;
+  for (const int i : IndexRange(object.instances_count())) {
+    local_images_.append(
+        {object.res_handle.sub_handle(i).index(), tree_id, object.object_to_world(i), *bounds, plan});
+  }
+}
+
+void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Texture *owner)
+{
+  gpu::Shader *shader = inst_.shaders.static_shader_get(NPR_LOCAL_IMAGE);
+  if (!shader) {
+    return;
+  }
+  RenderBuffers &buffers = inst_.render_buffers;
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  const eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                 GPU_TEXTURE_USAGE_ATTACHMENT;
+  const GPUSamplerState linear = {GPU_SAMPLER_FILTERING_LINEAR};
+  for (const LocalImageJob &job : local_images_) {
+    const float4x4 mvp = view.persmat() * job.model;
+    float2 lo(1.0f), hi(0.0f);
+    for (int corner = 0; corner < 8; corner++) {
+      const float4 clip = mvp * float4((corner & 1) ? job.bounds.max.x : job.bounds.min.x,
+                                       (corner & 2) ? job.bounds.max.y : job.bounds.min.y,
+                                       (corner & 4) ? job.bounds.max.z : job.bounds.min.z,
+                                       1.0f);
+      /* A projection across the eye plane can span the entire view. */
+      if (clip.w <= 1e-6f) {
+        lo = float2(0.0f);
+        hi = float2(1.0f);
+        break;
+      }
+      const float2 uv = float2(clip.x, clip.y) * (0.5f / clip.w) + 0.5f;
+      lo = math::min(lo, uv);
+      hi = math::max(hi, uv);
+    }
+    if (hi.x <= 0 || hi.y <= 0 || lo.x >= 1 || lo.y >= 1) {
+      continue;
+    }
+    const int2 origin = int2(math::floor(math::max(lo, float2(0)) * float2(extent)));
+    const int2 end = int2(math::ceil(math::min(hi, float2(1)) * float2(extent)));
+    const int2 size = end - origin;
+    if (size.x <= 0 || size.y <= 0) {
+      continue;
+    }
+    const LocalPlan &plan = *job.plan;
+    struct Resource {
+      std::unique_ptr<TextureFromPool> texture;
+      int2 resolution;
+      int remaining;
+    };
+    Array<Resource> resources(plan.steps.size());
+    TextureFromPool coverage("NPR.Region.Coverage");
+    coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
+    auto transfer = [&](Texture &image, int layer) {
+      PassSimple pass("NPR.Graph.Transfer");
+      pass.init();
+      pass.shader_set(shader);
+      pass.bind_texture("instance_tx", &buffers.hwrt_receiver_id_tx);
+      pass.bind_texture("owner_tx", owner ? owner : buffers.hwrt_receiver_id_tx.gpu_texture());
+      pass.bind_texture("source_tx", image.gpu_texture(), linear);
+      pass.bind_texture("snapshot_tx", npr_radiance_input_tx_);
+      pass.bind_image("combined_img", buffers.combined_tx);
+      pass.bind_image("result_img", image.gpu_texture());
+      pass.bind_image("coverage_img", coverage);
+      pass.push_constant("origin", origin);
+      pass.push_constant("roi_size", size);
+      pass.push_constant("instance_id", int(job.resource_id));
+      pass.push_constant("tree_id", int(job.tree_id));
+      pass.push_constant("source_layer", layer);
+      pass.dispatch(math::divide_ceil(size, int2(8)));
+      inst_.manager->submit(pass);
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    };
+    int live = 0, peak = 0;
+    for (const int i : plan.steps.index_range()) {
+      const LocalPlan::Step &step = plan.steps[i];
+      Resource &result = resources[i];
+      result.remaining = step.consumers;
+      result.resolution = size;
+      Vector<FilterGraphInputHandleData> handles = step.handles;
+      Vector<LocalPlan::Image> images;
+      for (const int j : step.inputs.index_range()) {
+        const LocalPlan::Image input = step.inputs[j];
+        if (input.producer < 0) {
+          continue;
+        }
+        if (images.is_empty()) {
+          result.resolution = resources[input.producer].resolution;
+        }
+        handles[j].index = plan.layer(input);
+        images.append(input);
+      }
+      if (step.node) {
+        result.resolution = math::max(int2(1), int2(math::round(float2(result.resolution) *
+                                                                 step.node->custom3)));
+      }
+      result.texture = std::make_unique<TextureFromPool>("NPR.Graph.Image");
+      result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs),
+                                       RenderBuffers::color_format, usage);
+      live++;
+      peak = math::max(peak, live);
+      if (i == 0) {
+        transfer(*result.texture, -1);
+        continue;
+      }
+      const int reference = images.is_empty() ? 0 : images.first().producer;
+      Texture *source = resources[reference].texture.get();
+      TextureFromPool packed("NPR.Graph.Inputs");
+      if (std::any_of(images.begin(), images.end(), [&](LocalPlan::Image image) {
+            return image.producer != reference;
+          }))
+      {
+        packed.acquire_2d_array(resources[reference].resolution, images.size(),
+                                RenderBuffers::color_format, usage);
+        Framebuffer copy_fb("NPR.Graph.InputCopy");
+        int layer = 0;
+        for (const int j : step.inputs.index_range()) {
+          const LocalPlan::Image input = step.inputs[j];
+          if (input.producer < 0) {
+            continue;
+          }
+          copy_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(packed, layer));
+          PassSimple copy("NPR.Graph.InputCopy");
+          copy.init();
+          copy.state_set(DRW_STATE_WRITE_COLOR);
+          copy.framebuffer_set(&copy_fb);
+          copy.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_INPUT_COPY));
+          copy.bind_texture("input_tx", resources[input.producer].texture->gpu_texture(), linear);
+          copy.push_constant("input_layer", plan.layer(input));
+          copy.push_constant("target_extent", resources[reference].resolution);
+          copy.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_LINEAR);
+          copy.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+          inst_.manager->submit(copy);
+          handles[j].index = layer++;
+        }
+        GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+        source = std::addressof(packed);
+      }
+      inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
+                                               *source, *result.texture, coverage, origin, size,
+                                               result.resolution, step.node->custom1);
+      for (const LocalPlan::Image input : images) {
+        Resource &resource = resources[input.producer];
+        if (--resource.remaining == 0) {
+          resource.texture.reset();
+          live--;
+        }
+      }
+    }
+    transfer(*resources[plan.result.producer].texture, plan.layer(plan.result));
+    if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
+      fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d\n",
+              job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1, peak);
+    }
+  }
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_UPDATE);
+}
+
+}  // namespace blender::eevee

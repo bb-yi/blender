@@ -1290,6 +1290,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_resolve";
     case NPR_LAYER_VOLUME:
       return "eevee_volume_layer_resolve";
+    case NPR_LOCAL_IMAGE:
+      return "eevee_npr_local_image";
     case VOLUME_SCATTER:
       return "eevee_volume_scatter";
     case VOLUME_SCATTER_WITH_LIGHTS:
@@ -3727,11 +3729,17 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "void nodetree_filter_outputs(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
     frag_gen << "#if defined(MAT_FILTER)\n";
+    if (GPU_material_npr_pass_outputs(gpumat)) {
+      frag_gen << "  if (filter_local_passthrough()) { return; }\n";
+    }
     for (const int i : filter_outputs.index_range()) {
       frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i
                << "(kg, sd);\n";
       frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
                << ".rgb, saturate(filter_result_" << i << ".a));\n";
+      if (GPU_material_npr_pass_outputs(gpumat)) {
+        frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
+      }
       frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
                << "), filter_store_" << i << ");\n";
       if (i == 0) {
@@ -4177,7 +4185,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                bool use_outline,
                                                bool outline_shell,
                                                const MaterialNodeTreeInfo *node_tree_info,
-                                               bool stencil_writer_surface)
+                                               bool stencil_writer_surface,
+                                               uint32_t npr_pass_outputs)
 {
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
@@ -4233,7 +4242,9 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
-  const uint64_t graph_key = outline_shell ?
+  const uint64_t graph_key = npr_pass_outputs ?
+                                 (shader_node_tree_key_get(nodetree) * 0x9e3779b97f4a7c15ULL) ^ npr_pass_outputs :
+                             outline_shell ?
                                  uint64_t(blender_mat->outline_shell_transparency_method) |
                                      (uint64_t(pipeline_type != MAT_PIPE_SHADOW &&
                                                bool(blender_mat->outline_shell_flag &
@@ -4278,7 +4289,9 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       &thunk,
       (is_default_material || stencil_writer_surface) ? nullptr : pass_replacement_cb,
       outline_shell,
-      supports_gbuffer);
+      supports_gbuffer,
+      nullptr,
+      npr_pass_outputs);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

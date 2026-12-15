@@ -191,6 +191,7 @@ struct GPUMaterial {
   bool is_world = false;
   /* The node graph is rooted at an Outline Shell Output node instead of the
    * regular material output. */
+  uint32_t npr_pass_outputs = 0;
   bool is_outline_shell = false;
   bool outline_shell_has_alpha = false;
   /* 1D Texture array containing all color bands. */
@@ -819,7 +820,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb,
     bool outline_shell_root,
     bool enable_gbuffer_output,
-    bNodeTree *world_gbuffer_tree)
+    bNodeTree *world_gbuffer_tree,
+    const uint32_t npr_pass_outputs)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -827,7 +829,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
                                     nullptr;
   const bool has_gbuffer = gbuffer_output && ntreeShaderGBufferOutputHasInputs(*gbuffer_output);
   /* Search if this material is not already compiled. */
-  const bool cache_surface = ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
+  const bool cache_surface = !npr_pass_outputs && ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
                              !compile_light_shader_graph && !outline_shell_root && !has_gbuffer;
   bNodeTree *cached_surface = nullptr;
@@ -885,6 +887,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
    * The same default applies to the virtual surface, which has no mesh UV layer. */
   mat->is_world = compile_surface_graph && !compile_light_shader_graph &&
                   (ma == nullptr || world_gbuffer_tree != nullptr);
+  mat->npr_pass_outputs = npr_pass_outputs;
   mat->is_outline_shell = outline_shell_root;
   mat->uuid = shader_uuid;
   mat->name = name;
@@ -898,7 +901,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   bNodeTree *npr_localtree = nullptr;
   bNodeTree *localtree = nullptr;
   bool owns_localtree = true;
-  const bool track_uniforms = ma != nullptr && mat->animation_state_valid &&
+  const bool track_uniforms = !npr_pass_outputs && ma != nullptr && mat->animation_state_valid &&
                               engine == GPU_MAT_EEVEE && compile_surface_graph &&
                               !compile_light_shader_graph && !compile_npr_graph &&
                               !outline_shell_root && !has_gbuffer &&
@@ -928,6 +931,11 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     localtree = bke::node_tree_add_tree(
         nullptr, (StringRef(ntree->id.name) + " Inlined").c_str(), ntree->idname);
     localtree->flag |= NTREE_IS_GPU_SHADER_INTERNAL;
+    if (npr_pass_outputs) {
+      /* Pass Input and NPR Output rebuild their sockets against the inlined tree. */
+      localtree->tree_interface.free_data();
+      localtree->tree_interface.copy_data(ntree->tree_interface, LIB_ID_CREATE_NO_USER_REFCOUNT);
+    }
     mat->uniform_tracking_tree = track_uniforms ? localtree : nullptr;
     nodes::InlineShaderNodeTreeParams inline_params;
     inline_params.allow_preserving_repeat_zones = true;
@@ -1579,6 +1587,11 @@ Material *GPU_material_get_material(GPUMaterial *material)
 bool GPU_material_is_world(const GPUMaterial *material)
 {
   return material->is_world;
+}
+
+uint32_t GPU_material_npr_pass_outputs(const GPUMaterial *material)
+{
+  return material->npr_pass_outputs;
 }
 
 bool GPU_material_is_outline_shell(const GPUMaterial *material)

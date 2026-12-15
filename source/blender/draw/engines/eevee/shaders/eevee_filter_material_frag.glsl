@@ -140,7 +140,51 @@ bool filter_graph_use_linear_resample(int source_kind)
 
 int2 filter_graph_output_extent()
 {
-  return int2(imageSize(filter_graph_output_img).xy);
+  return filter_local_domain == 0 ? filter_output_extent() : textureSize(scene_color_tx, 0);
+}
+
+float4 filter_pass_parameter(int index)
+{
+  return filter_graph_input_buf[index].parameter;
+}
+
+float2 filter_pixel_position()
+{
+  if (filter_local_domain == 0) {
+    return gl_FragCoord.xy;
+  }
+  return float2(filter_local_origin) + gl_FragCoord.xy * float2(filter_local_extent) /
+                                         float2(filter_output_extent());
+}
+
+float4 filter_local_sample(float2 uv, int layer)
+{
+  float2 local_uv = (uv * float2(filter_graph_output_extent()) - float2(filter_local_origin)) /
+                    float2(filter_local_extent);
+  float4 color = textureLod(filter_graph_input_tx, float3(local_uv, float(layer)), 0.0f);
+  return color.a > 0.0f ? float4(color.rgb / color.a, color.a) : float4(0.0f);
+}
+
+bool filter_local_passthrough()
+{
+  int2 p = int2(filter_pixel_position()) - filter_local_origin;
+  uint coverage = texelFetch(filter_coverage_tx, p, 0).r;
+  if (coverage == 0u || (filter_local_domain == 2 && coverage != 1u) ||
+      (filter_local_domain == 3 && coverage != 2u))
+  {
+    float4 value = float4(0.0f);
+    if (coverage != 0u) {
+      float2 uv = gl_FragCoord.xy / float2(filter_output_extent());
+      value = textureLod(filter_graph_input_tx, float3(uv, 0.0f), 0.0f);
+    }
+    imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), 0), value);
+    for (int i = 1; i < imageSize(filter_graph_output_img).z; i++) {
+      imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), i), float4(0.0f));
+    }
+    out_color = value;
+    return true;
+  }
+  return false;
 }
 
 int2 filter_graph_source_texel(float2 uv, int2 source_extent)
@@ -205,12 +249,15 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
   }
 
   int2 output_extent = filter_graph_output_extent();
-  float2 uv = gl_FragCoord.xy / float2(output_extent);
+  float2 uv = filter_pixel_position() / float2(output_extent);
   if (texel_offset) {
     uv += offset / float2(output_extent);
   }
   else {
     uv += offset;
+  }
+  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
+    return filter_local_sample(uv, tex.index);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
 
@@ -283,6 +330,9 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
     return float4(0.0f);
   }
 
+  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
+    return filter_local_sample(uv, tex.index);
+  }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
   switch (tex.type) {
     case TEX_HANDLE_RP_COLOR: {

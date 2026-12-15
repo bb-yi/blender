@@ -14,6 +14,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
 
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 
 #include "GPU_material.hh"
@@ -66,6 +67,7 @@ class FilterMaterialModule {
   Instance &inst_;
 
   blender::Vector<FilterPassEntry> entries_;
+  Framebuffer local_fb_ = {"NPR.Graph.Pass"};
   Framebuffer framebuffer_ = {"FilterMaterial.Framebuffer"};
   Framebuffer geometry_line_input_fb_ = {"FilterMaterial.GeometryLines"};
   Texture ping_tx_ = {"FilterMaterial.Ping"};
@@ -91,7 +93,20 @@ class FilterMaterialModule {
                                  int2 extent,
                                  int layers);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
-  bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry);
+  bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
+                       bNodeTree *tree = nullptr, uint32_t outputs = 0);
+  void draw_filter(draw::View &view,
+                   const FilterPassEntry &entry,
+                   gpu::Texture *scene_color_tx,
+                   gpu::Texture *aov_color_tx,
+                   gpu::Texture *aov_value_tx,
+                   int2 pass_extent,
+                   Texture &graph_input_tx,
+                   Texture &output_tx,
+                   int2 origin,
+                   int local_domain,
+                   int2 local_extent = int2(0),
+                   gpu::Texture *coverage = nullptr);
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
@@ -99,6 +114,10 @@ class FilterMaterialModule {
   void init();
   void begin_sync();
   void end_sync() {}
+  GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t outputs);
+  void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
+                         Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
+                         gpu::Texture *coverage, int2 origin, int2 size, int2 resolution, int domain);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;
