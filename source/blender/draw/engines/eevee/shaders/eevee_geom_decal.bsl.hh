@@ -30,6 +30,8 @@ struct DecalInterp {
                            [[position]] float4 &out_position)
 {
   draw::ID id = resources.get(instance_index);
+  /* The draw supplies the first resource of a contiguous, already sorted run. */
+  id.raw_id += uint(vertex_id / 6);
   interp.resource_id_raw = id.raw_id;
   ObjectMatrices object = models.get(id.resource_id<1>());
   ViewMatrices view = views.get(0);
@@ -57,8 +59,9 @@ struct DecalInterp {
   interp.screen_size = 0.5f * max(hi.x - lo.x, hi.y - lo.y);
   lo = clamp(lo, float2(-1.0f), float2(1.0f));
   hi = clamp(hi, float2(-1.0f), float2(1.0f));
-  float2 point = float2(vertex_id == 0 || vertex_id == 2 || vertex_id == 3 ? lo.x : hi.x,
-                        vertex_id == 0 || vertex_id == 1 || vertex_id == 4 ? lo.y : hi.y);
+  int vertex = vertex_id % 6;
+  float2 point = float2(vertex == 0 || vertex == 2 || vertex == 3 ? lo.x : hi.x,
+                        vertex == 0 || vertex == 1 || vertex == 4 ? lo.y : hi.y);
   out_position = float4(point, 0.0f, 1.0f);
 }
 

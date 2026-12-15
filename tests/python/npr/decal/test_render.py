@@ -106,6 +106,34 @@ def test_geometry_nodes_instances():
         realized = render(scene, Path(folder), 'realize-removes-projectors')
         check(rgb(realized, 0.29), rgb(passes), 'realized empty')
 
+        # Exercise long draw ranges with unique per-instance color and coverage. Each grid
+        # cell covers four pixels in each direction, leaving a gap around its projector.
+        links.new(instance.outputs['Instances'], group_output.inputs['Geometry'])
+        cols, rows = 60, 50
+        scene.render.resolution_x = scene.render.resolution_y = cols * 4
+        step = scene.camera.data.ortho_scale / cols
+        prototype.decal_size = (step * 0.8, step * 0.8, 0.25)
+        point_mesh.clear_geometry()
+        points = [((x + 0.5 - cols / 2) * step, (y + 0.5 - rows / 2) * step, 0)
+                  for y in range(rows) for x in range(cols)]
+        point_mesh.from_pydata(points, [], [])
+        indices = np.arange(len(points))
+        colors = np.column_stack((indices % 2, (indices // 2) % 2, np.zeros(len(points)), np.ones(len(points))))
+        opacity = (indices % 5 + 1) / 5
+        attr = point_mesh.attributes.new('decal_tint', 'FLOAT_COLOR', 'POINT')
+        attr.data.foreach_set('color', colors.astype('f').ravel())
+        attr = point_mesh.attributes.new('coverage', 'FLOAT', 'POINT')
+        attr.data.foreach_set('value', opacity.astype('f'))
+        point_mesh.update()
+        alpha = decal_material.node_tree.nodes.new('ShaderNodeAttribute')
+        alpha.attribute_type = 'INSTANCER'
+        alpha.attribute_name = 'coverage'
+        decal_material.node_tree.links.new(alpha.outputs['Fac'], decal_shader.inputs['Alpha'])
+        grid = render(scene, Path(folder), 'grid')['Diffuse Color']
+        samples = np.stack([grid[c][22:222:4, 2::4] for c in 'RGB'], axis=-1).reshape(-1, 3)
+        expected = colors[:, :3] * outside[2] * opacity[:, None] + outside * (1 - opacity[:, None])
+        np.testing.assert_allclose(samples, expected, atol=0.025)
+
 
 scene = setup_scene()
 bpy.context.view_layer.use_pass_diffuse_color = True

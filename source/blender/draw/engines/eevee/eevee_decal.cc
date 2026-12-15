@@ -100,7 +100,20 @@ void DecalModule::end_sync()
   pass_.bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.depth_tx);
   pass_.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
   GPUMaterial *last_material = nullptr;
-  for (const Projector &item : projectors_) {
+  /* PassSimple expands resource ranges into separate draws. Keep alpha ordering and use a
+   * single procedural draw for each contiguous run of matching projector state. */
+  for (int64_t first = 0; first < projectors_.size();) {
+    const Projector &item = projectors_[first];
+    int64_t end = first + 1;
+    while (end < projectors_.size()) {
+      const Projector &next = projectors_[end];
+      if (next.resource != item.resource + (end - first) || next.material != item.material ||
+          next.channels != item.channels || next.size != item.size || next.fade != item.fade)
+      {
+        break;
+      }
+      end++;
+    }
     if (item.material != last_material) {
       pass_.material_set(*inst_.manager, item.material, true, inst_.anisotropic_filtering);
       last_material = item.material;
@@ -108,8 +121,8 @@ void DecalModule::end_sync()
     pass_.push_constant("decal_size", item.size);
     pass_.push_constant("decal_fade", item.fade);
     pass_.push_constant("decal_channels", item.channels);
-    pass_.draw_procedural(
-        GPU_PRIM_TRIS, 1, 6, -1, ResourceIDRange(ResourceID(item.resource)));
+    pass_.draw_procedural(GPU_PRIM_TRIS, 1, uint(end - first) * 6, 0, ResourceID(item.resource));
+    first = end;
   }
 }
 
