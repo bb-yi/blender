@@ -4,6 +4,7 @@
 
 #include "node_shader_util.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
@@ -115,8 +116,9 @@ void register_node_type_sh_npr_image_passes()
   pass.nclass = NODE_CLASS_DISTORT;
   pass.add_ui_poll = npr_shader_nodes_poll;
   pass.declare = blur.declare;
-  pass.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
-    layout.prop(ptr, "material", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
+  pass.draw_buttons = [](ui::Layout &layout, bContext *C, PointerRNA *ptr) {
+    ui::Layout &row = layout.row(true);
+    template_id(&row, C, ptr, "material", "node.filter_pass_new_material", nullptr, nullptr);
     layout.prop(ptr, "domain", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
   };
   bke::node_register_type(pass);

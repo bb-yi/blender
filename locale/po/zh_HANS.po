@@ -168523,6 +168523,36 @@ msgstr "NPR 输入"
 msgid "NPR Output"
 msgstr "NPR 输出"
 
+msgid "Image Extend"
+msgstr "图像外扩"
+
+msgid "Image Blur"
+msgstr "图像模糊"
+
+msgid "Image Pass"
+msgstr "图像处理通道"
+
+msgid "NPR Pass Info"
+msgstr "NPR 通道信息"
+
+msgid "Entire Image"
+msgstr "整幅图像"
+
+msgid "Source UV"
+msgstr "来源 UV"
+
+msgid "Target UV"
+msgstr "目标 UV"
+
+msgid "Shade only pixels added by Image Extend"
+msgstr "仅对图像外扩新增的像素着色"
+
+msgid "Shade only the original visible surface"
+msgstr "仅对原有可见表面着色"
+
+msgid "Shade all covered pixels of the previous pass"
+msgstr "对上一个通道覆盖的全部像素着色"
+
 msgid "Screen Displace"
 msgstr "屏幕置换"
 

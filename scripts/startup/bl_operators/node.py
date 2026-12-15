@@ -579,6 +579,9 @@ class NODE_OT_add_node(NodeAddOperator, SingleNodeOperator, Operator):
             return {'CANCELLED'}
 
 
+_FILTER_PASS_TYPES = {'EeveeFilterGraphNodeFilterMaterial', 'ShaderNodeNPR_ImagePass'}
+
+
 def _filter_pass_node_from_identifier(context, node_identifier):
     space = getattr(context, "space_data", None)
     tree = getattr(space, "edit_tree", None) if space is not None else None
@@ -587,7 +590,7 @@ def _filter_pass_node_from_identifier(context, node_identifier):
     for node in tree.nodes:
         if (
                 getattr(node, "identifier", 0) == node_identifier and
-                node.bl_idname == "EeveeFilterGraphNodeFilterMaterial"):
+                node.bl_idname in _FILTER_PASS_TYPES):
             return node
     return None
 
@@ -600,18 +603,20 @@ def _active_filter_pass_node(context, node_identifier=0):
     )
     if node is None:
         node = getattr(context, "node", None) or getattr(context, "active_node", None)
-    if node is None or node.bl_idname != "EeveeFilterGraphNodeFilterMaterial":
+    if node is None or node.bl_idname not in _FILTER_PASS_TYPES:
         return None
     return node
 
 
-def _filter_graph_tree_poll(context):
+def _filter_pass_tree_poll(context):
     space = getattr(context, "space_data", None)
     tree = getattr(space, "edit_tree", None) if space is not None else None
-    return tree is not None and tree.bl_idname == "EeveeFilterGraphNodeTree"
+    return tree is not None and (tree.bl_idname == "EeveeFilterGraphNodeTree" or
+                                 (tree.bl_idname == "ShaderNodeTree" and
+                                  _active_filter_pass_node(context) is not None))
 
 
-def _new_filter_pass_material():
+def _new_filter_pass_material(*, local=False):
     mat = bpy.data.materials.new(name="Filter Material")
     mat.use_fake_user = True
     mat.use_nodes = True
@@ -620,18 +625,20 @@ def _new_filter_pass_material():
     tree = mat.node_tree
     tree.nodes.clear()
 
-    pass_input = tree.nodes.new("ShaderNodeFilterGraphInput")
-    pass_input.location = (-320, 20)
-
-    image_sample = tree.nodes.new("ShaderNodeNPR_ImageSample")
-    image_sample.location = (-120, 20)
+    if local:
+        source = tree.nodes.new("ShaderNodeNPR_PassInfo")
+    else:
+        pass_input = tree.nodes.new("ShaderNodeFilterGraphInput")
+        pass_input.location = (-320, 20)
+        source = tree.nodes.new("ShaderNodeNPR_ImageSample")
+        tree.links.new(pass_input.outputs["Image"], source.inputs["Image"])
+    source.location = (-120, 20)
 
     filter_output = tree.nodes.new("ShaderNodeOutputFilter")
     filter_output.location = (120, 20)
 
-    tree.links.new(pass_input.outputs["Image"], image_sample.inputs["Image"])
-    tree.links.new(image_sample.outputs["Color"], filter_output.inputs["Color"])
-    tree.links.new(image_sample.outputs["Alpha"], filter_output.inputs["Alpha"])
+    tree.links.new(source.outputs["Color"], filter_output.inputs["Color"])
+    tree.links.new(source.outputs["Alpha"], filter_output.inputs["Alpha"])
 
     return mat
 
@@ -673,19 +680,17 @@ class NODE_OT_filter_pass_new_material(Operator):
 
     @classmethod
     def poll(cls, context):
-        return _filter_graph_tree_poll(context)
+        return _filter_pass_tree_poll(context)
 
     def execute(self, context):
         node = _active_filter_pass_node(context, self.node_identifier)
         if node is None:
             return {'CANCELLED'}
 
-        mat = _new_filter_pass_material()
+        local = node.bl_idname == 'ShaderNodeNPR_ImagePass'
+        mat = _new_filter_pass_material(local=local)
+        # The material RNA update synchronizes the scene graph sockets and dependencies.
         node.material = mat
-        try:
-            bpy.ops.node.eevee_filter_graph_material_sync_interface(node_identifier=node.identifier)
-        except Exception:
-            pass
         self.report({'INFO'}, rpt_("Created filter material '{:s}'").format(mat.name))
         return {'FINISHED'}
 
@@ -703,7 +708,7 @@ class NODE_OT_filter_pass_clear_material(Operator):
 
     @classmethod
     def poll(cls, context):
-        return _filter_graph_tree_poll(context)
+        return _filter_pass_tree_poll(context)
 
     def execute(self, context):
         node = _active_filter_pass_node(context, self.node_identifier)
