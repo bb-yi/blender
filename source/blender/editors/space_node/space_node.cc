@@ -197,6 +197,10 @@ void ED_node_tree_pop(ARegion *region, SpaceNode *snode)
   /* update current tree */
   path = snode->treepath.last();
   snode->edittree = path->nodetree;
+  if (snode->edittree->type == NTREE_NPR_GRAPH && snode->shaderfrom == SNODE_SHADER_NPR) {
+    STRNCPY_UTF8(snode->tree_idname, "NPRGraphNodeTree");
+    snode->shaderfrom = SNODE_SHADER_OBJECT;
+  }
 
   /* Set view center and zoom from node tree path. */
   if (region) {

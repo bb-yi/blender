@@ -375,6 +375,11 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "ShaderNodeWireframe", poll=object_material_shader_nodes_poll(context))
         self.node_operator(
             layout,
+            "ShaderNodeNPR_PassInput",
+            poll=npr_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
             "ShaderNodeNPR_Input",
             label="NPR Input",
             poll=npr_shader_nodes_poll(context),

@@ -17,6 +17,7 @@ void register_shader_nodes()
 {
   register_node_tree_type_sh();
   register_node_tree_type_eevee_filter_graph();
+  register_node_tree_type_npr_graph();
   nodes::register_npr_line_nodes();
 
   register_node_type_sh_group();
@@ -93,6 +94,7 @@ void register_shader_nodes()
   register_node_type_sh_npr_image_sample();
   register_node_type_sh_npr_input();
   register_node_type_sh_npr_output();
+  register_node_types_npr_graph();
   register_node_type_sh_npr_screen_displace();
   register_node_type_sh_npr_refraction();
   register_node_type_sh_outline_control();

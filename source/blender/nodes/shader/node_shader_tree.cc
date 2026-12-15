@@ -220,6 +220,7 @@ static bool shader_node_tree_socket_type_valid(bke::bNodeTreeType * /*ntreetype*
                                                                SOCK_BUNDLE,
                                                                SOCK_CLOSURE,
                                                                SOCK_MENU,
+                                                               SOCK_IMAGE,
                                                                SOCK_STRING);
 }
 
@@ -1084,7 +1085,7 @@ static void ntree_shader_pruned_unused(bNodeTree *ntree,
   }
 }
 
-bNodeTree *npr_tree_get(bNodeTree *ntree)
+bNodeTree *npr_binding_get(bNodeTree *ntree)
 {
   if (ntree == nullptr) {
     return nullptr;
@@ -1094,6 +1095,12 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
     return nullptr;
   }
   return reinterpret_cast<bNodeTree *>(output->id);
+}
+
+bNodeTree *npr_tree_get(bNodeTree *ntree)
+{
+  bNodeTree *tree = npr_binding_get(ntree);
+  return tree && tree->type == NTREE_SHADER ? tree : nullptr;
 }
 
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)

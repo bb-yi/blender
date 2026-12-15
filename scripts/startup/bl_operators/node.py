@@ -579,6 +579,63 @@ class NODE_OT_add_node(NodeAddOperator, SingleNodeOperator, Operator):
             return {'CANCELLED'}
 
 
+def _new_npr_pass_tree():
+    tree = bpy.data.node_groups.new('NPR Pass', 'ShaderNodeTree')
+    tree.interface.new_socket(name='Image', in_out='INPUT', socket_type='NodeSocketImage')
+    start = tree.nodes.new('ShaderNodeNPR_PassInput')
+    end = tree.nodes.new('ShaderNodeNPR_Output')
+    start.location.x = -240
+    tree.links.new(start.outputs['Image'], end.inputs['Color'])
+    return tree
+
+
+class NODE_OT_npr_pass_new(Operator):
+    """Create a reusable NPR tree for this pass"""
+    bl_idname = 'node.npr_pass_new'
+    bl_label = 'New NPR Pass Tree'
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        node = getattr(context, 'node', None) or context.active_node
+        if not node or node.bl_idname != 'NPRGraphNodePass':
+            return {'CANCELLED'}
+        node.node_tree = _new_npr_pass_tree()
+        return {'FINISHED'}
+
+
+class NODE_OT_npr_graph_new(Operator):
+    """Create a material graph, keeping the current NPR tree in its first pass"""
+    bl_idname = 'node.npr_graph_new'
+    bl_label = 'New NPR Graph'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object and context.object.active_material and context.object.active_material.is_editable
+
+    def execute(self, context):
+        material = context.object.active_material
+        output = material.node_tree.get_output_node('EEVEE')
+        if output is None:
+            self.report({'ERROR'}, 'The material needs a Material Output')
+            return {'CANCELLED'}
+        tree = output.nprtree
+        graph = bpy.data.node_groups.new('NPR Graph', 'NPRGraphNodeTree')
+        start = graph.nodes.new('NPRGraphNodeInput')
+        node = graph.nodes.new('NPRGraphNodePass')
+        end = graph.nodes.new('NPRGraphNodeOutput')
+        start.location.x = -300
+        end.location.x = 340
+        node.node_tree = tree if tree and tree.bl_idname == 'ShaderNodeTree' else _new_npr_pass_tree()
+        image = next((socket for socket in node.inputs if socket.type == 'IMAGE'), None)
+        if image is not None:
+            graph.links.new(start.outputs[0], image)
+        graph.links.new(node.outputs[0], end.inputs[0])
+        graph.nodes.active = node
+        output.nprtree = graph
+        return {'FINISHED'}
+
+
 def _filter_pass_node_from_identifier(context, node_identifier):
     space = getattr(context, "space_data", None)
     tree = getattr(space, "edit_tree", None) if space is not None else None
@@ -1826,6 +1883,8 @@ classes = (
 
     NODE_OT_add_node,
     NODE_OT_filter_material_new,
+    NODE_OT_npr_pass_new,
+    NODE_OT_npr_graph_new,
     NODE_OT_filter_pass_new_material,
     NODE_OT_filter_pass_clear_material,
     NODE_OT_swap_node,

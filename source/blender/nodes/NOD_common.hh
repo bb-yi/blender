@@ -29,6 +29,7 @@ int node_group_ui_class(const bNode *node);
 namespace nodes {
 
 void node_group_declare(NodeDeclarationBuilder &b);
+void declare_tree_inputs(NodeDeclarationBuilder &b);
 
 }  // namespace nodes
 }  // namespace blender

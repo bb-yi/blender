@@ -4223,12 +4223,15 @@ static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngrou
   }
 
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
-  if (ngroup->type != ntree->type) {
+  const bNode *node = ptr->data_as<bNode>();
+  if (ngroup->type == NTREE_NPR_GRAPH) {
+    return node->type_legacy == SH_NODE_OUTPUT_MATERIAL;
+  }
+  if (ngroup->type != NTREE_SHADER) {
     return false;
   }
-
   const char *disabled_hint = nullptr;
-  if (!bke::node_group_poll(ntree, ngroup, &disabled_hint)) {
+  if (ntree->type == NTREE_SHADER && !bke::node_group_poll(ntree, ngroup, &disabled_hint)) {
     return false;
   }
 
@@ -7249,6 +7252,36 @@ static void def_group(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop, "Node Tree", "");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
+}
+
+static void def_npr_graph_pass(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem regions[] = {
+      {0, "INHERIT", 0, "Inherit", "Process the entire reference region"},
+      {1, "GEOMETRY", 0, "Geometry", "Process only original surface pixels"},
+      {2, "EXTENDED_ONLY", 0, "Extended Only", "Process only added pixels"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "node_tree", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "ShaderNodeTree");
+  RNA_def_property_pointer_funcs(prop, nullptr, "rna_ShaderNodeOutput_nprtree_set", nullptr,
+                                 "rna_ShaderNodeOutput_nprtree_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "NPR Tree", "Shader tree evaluated by this pass");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
+  prop = RNA_def_property(srna, "region", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, regions);
+  RNA_def_property_ui_text(prop, "Region", "Pixels to process");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "custom3");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.01f, 4.0f);
+  RNA_def_property_ui_text(prop, "Scale", "Resolution relative to the reference image");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 static void def_custom_group(BlenderRNA *brna,
@@ -15453,6 +15486,7 @@ static void rna_def_nodetree(BlenderRNA *brna)
        ICON_NODE_COMPOSITING,
        "Filter Graph",
        "Eevee filter graph nodes"},
+      {NTREE_NPR_GRAPH, "NPR_GRAPH", ICON_MATERIAL, "NPR Graph", "Material image processing passes"},
       {NTREE_NPR_LINE, "NPR_LINE", ICON_GREASEPENCIL, "Geometry Lines", "Scene geometry line nodes"},
       {0, nullptr, 0, nullptr, nullptr},
   };
@@ -15944,6 +15978,11 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "NPRLineNodeReduction", def_npr_line_reduction);
   define("NodeInternal", "NPRLineNodeMap", def_npr_line_map);
   define("NodeInternal", "NPRLineNodeGroup", def_group);
+  define("NodeInternal", "NPRGraphNodeGroup", def_group);
+  define("NodeInternal", "NPRGraphNodeInput");
+  define("NodeInternal", "NPRGraphNodeOutput");
+  define("NodeInternal", "NPRGraphNodePass", def_npr_graph_pass);
+  define("ShaderNode", "ShaderNodeNPR_PassInput");
   define("NodeInternal", "EeveeFilterGraphNodeStageOutput", def_eevee_filter_graph_stage_output);
 
   define("ShaderNode", "ShaderNodeAddShader");
@@ -16601,6 +16640,12 @@ void RNA_def_nodetree(BlenderRNA *brna)
 
   rna_def_composite_nodetree(brna);
   rna_def_eevee_filter_graph_nodetree(brna);
+  {
+    StructRNA *srna = RNA_def_struct(brna, "NPRGraphNodeTree", "NodeTree");
+    RNA_def_struct_ui_text(srna, "NPR Graph", "Material image processing passes");
+    RNA_def_struct_sdna(srna, "bNodeTree");
+    RNA_def_struct_ui_icon(srna, ICON_MATERIAL);
+  }
   {
     StructRNA *srna = RNA_def_struct(brna, "NPRLineNodeTree", "NodeTree");
     RNA_def_struct_ui_text(srna, "Geometry Lines", "Scene-wide geometry line node tree");

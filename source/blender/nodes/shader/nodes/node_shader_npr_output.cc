@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "BKE_node_runtime.hh"
+#include "BKE_node_tree_interface.hh"
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
@@ -29,6 +31,16 @@ class NPRColorOrImage : public decl::Color {
 static void node_declare(NodeDeclarationBuilder &b)
 {
   b.add_input<NPRColorOrImage>("Color"_ustr).hide_value();
+  b.add_input<decl::Float>("Alpha"_ustr).default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
+  if (const bNodeTree *tree = b.tree_or_null()) {
+    tree->ensure_interface_cache();
+    for (const bNodeTreeInterfaceSocket *socket : tree->interface_outputs()) {
+      const std::string name = socket->name();
+      b.add_input<NPRColorOrImage>(UString(name), UString(socket->identifier)).hide_value();
+      b.add_input<decl::Float>(UString(name + " Alpha"), UString(std::string(socket->identifier) + "_alpha"))
+          .default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
+    }
+  }
 }
 
 static bool input_link_is_image(const bNode &node)

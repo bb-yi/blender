@@ -285,6 +285,7 @@ enum eNodeTree_Type : int {
   NTREE_GEOMETRY = 3,
   NTREE_EEVEE_FILTER_GRAPH = 4,
   NTREE_NPR_LINE = 5,
+  NTREE_NPR_GRAPH = 6,
 };
 
 /** #NodeTree.flag */

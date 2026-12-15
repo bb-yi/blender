@@ -204,6 +204,12 @@ void snode_set_context(const bContext &C)
   bNodeTree *ntree = snode->nodetree;
   ID *id = snode->id, *from = snode->from;
 
+  if (ntree && ntree->type == NTREE_NPR_GRAPH && snode->shaderfrom == SNODE_SHADER_NPR &&
+      ED_node_is_shader(snode) && snode->edittree && snode->edittree->type == NTREE_SHADER)
+  {
+    /* Keep the owning material and graph path while editing a pass or a nested shader group. */
+    return;
+  }
   /* Check the tree type. */
   if (!treetype || (treetype->poll && !treetype->poll(&C, treetype))) {
     /* Invalid tree type, skip.

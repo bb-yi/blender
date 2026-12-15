@@ -264,6 +264,16 @@ class NODE_HT_header(Header):
                     row.enabled = bool(snode.edit_tree == tree and active and active.bl_idname in {
                         'NPRLineNodeSettings', 'NPRLineNodeCombine'})
                     row.operator("node.npr_line_solo", text="Solo Preview", icon='SOLO_OFF')
+            elif snode.tree_type == 'NPRGraphNodeTree':
+                ob = context.object
+                mat = ob.active_material if ob else None
+                output = mat.node_tree.get_output_node('EEVEE') if mat and mat.node_tree else None
+                if output and output.nprtree and output.nprtree.bl_idname == 'ShaderNodeTree':
+                    layout.operator('node.npr_graph_new', text='Convert to NPR Graph')
+                elif output:
+                    layout.template_ID(output, 'nprtree', new='node.npr_graph_new')
+                else:
+                    layout.label(text='Select an object with a material')
             elif snode.tree_type == 'EeveeFilterGraphNodeTree':
                 layout.template_ID(scene.eevee, "filter_graph", new="scene.eevee_filter_graph_new")
             else:
@@ -383,6 +393,15 @@ class NODE_MT_add(node_add_menu.AddNodeMenu):
             layout.menu('NODE_MT_group_add', text='Node Groups', text_ctxt=i18n_contexts.default)
             layout.menu('NODE_MT_category_layout')
             layout.menu('NODE_MT_node_add_root_catalogs', text='Assets', text_ctxt=i18n_contexts.default)
+        elif snode.tree_type == 'NPRGraphNodeTree':
+            for node_type, label in (('NPRGraphNodeInput', 'NPR Graph Input'),
+                                     ('NPRGraphNodePass', 'NPR Pass'),
+                                     ('NPRGraphNodeOutput', 'NPR Graph Output')):
+                op = layout.operator('node.add_node', text=label)
+                op.type = node_type
+                op.use_transform = True
+            layout.menu('NODE_MT_group_add', text='Node Groups')
+            layout.menu('NODE_MT_category_layout')
         elif snode.tree_type == 'EeveeFilterGraphNodeTree':
             layout.menu_contents("NODE_MT_filter_graph_node_add_all")
         elif nodeitems_utils.has_node_categories(context):
