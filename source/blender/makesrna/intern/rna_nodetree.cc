@@ -10870,6 +10870,30 @@ static void def_cmp_lut(BlenderRNA *, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_sh_npr_image_extend(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "radius", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "custom1");
+  RNA_def_property_range(prop, 0, 32);
+  RNA_def_property_ui_text(prop, "Radius", "Radius in render buffer pixels");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
+static void def_sh_npr_image_blur(BlenderRNA *brna, StructRNA *srna)
+{
+  def_sh_npr_image_extend(brna, srna);
+  static const EnumPropertyItem axes[] = {
+      {0, "X", 0, "X", "Horizontal"},
+      {1, "Y", 0, "Y", "Vertical"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "axis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, axes);
+  RNA_def_property_ui_text(prop, "Axis", "Screen axis to filter");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
 static void def_sh_image_sample(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   static const EnumPropertyItem offset_type_items[] = {
@@ -16005,6 +16029,8 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeNormal");
   define("ShaderNode", "ShaderNodeNormalMap", def_sh_normal_map);
   define("ShaderNode", "ShaderNodeNPR_ImageSample", def_sh_image_sample);
+  define("ShaderNode", "ShaderNodeNPR_ImageExtend", def_sh_npr_image_extend);
+  define("ShaderNode", "ShaderNodeNPR_ImageBlur", def_sh_npr_image_blur);
   define("ShaderNode", "ShaderNodeNPR_ScreenDisplace", def_sh_npr_screen_displace);
   define("ShaderNode", "ShaderNodeForeachLightInput", def_sh_foreach_light_input);
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);

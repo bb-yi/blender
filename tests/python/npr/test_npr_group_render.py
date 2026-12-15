@@ -103,12 +103,12 @@ def sample_center(pixels, width, height):
     return pixels[index:index + 4]
 
 
-clear_scene()
-configure_scene()
-make_camera()
-make_plane(make_material())
-pixels, width, height = render_image()
-center = sample_center(pixels, width, height)
-assert center[1] > 0.4, f"NPR group output should affect render color, got center={center}"
-
-print("PASS")
+if __name__ == '__main__':
+    clear_scene()
+    configure_scene()
+    make_camera()
+    make_plane(make_material())
+    pixels, width, height = render_image()
+    center = sample_center(pixels, width, height)
+    assert center[1] > 0.4, f"NPR group output should affect render color, got center={center}"
+    print("PASS")

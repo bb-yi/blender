@@ -29,6 +29,8 @@ class NPRColorOrImage : public decl::Color {
 static void node_declare(NodeDeclarationBuilder &b)
 {
   b.add_input<NPRColorOrImage>("Color"_ustr).hide_value();
+  b.add_input<decl::Image>("Passes"_ustr).hide_value().description(
+      "Local image passes applied to the visible NPR result of this object");
 }
 
 static bool input_link_is_image(const bNode &node)

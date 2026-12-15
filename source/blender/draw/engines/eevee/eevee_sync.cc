@@ -564,6 +564,7 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     }
   }
   const ObjectHandle ob_handle(ob_ref, surface_range, synced_handle.recalc);
+  inst_.pipelines.deferred.sync_local_images(ob_handle, material_array);
   Span<gpu::Batch *> mat_geom = DRW_cache_object_surface_material_get(
       ob_handle.object, attribute_materials.as_span());
   mesh_attribute_requests_++;

@@ -1,0 +1,116 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "infos/eevee_npr_local_image_infos.hh"
+
+COMPUTE_SHADER_CREATE_INFO(eevee_npr_local_image)
+
+/* Local images store premultiplied color. A negative alpha tags pixels outside the
+ * pass domain. Transparent samples *inside* the domain remain valid. */
+#define LOCAL_OUTSIDE float4(0.0f, 0.0f, 0.0f, -1.0f)
+
+bool owns_pixel(int2 p)
+{
+  return (texelFetch(instance_tx, p, 0).r & 0x7fffffffu) == uint(instance_id);
+}
+
+float4 local_sample(int2 p)
+{
+  if (any(lessThan(p, int2(0))) || any(greaterThanEqual(p, roi_size))) {
+    return LOCAL_OUTSIDE;
+  }
+  return texelFetch(source_tx, p, 0);
+}
+
+float4 extend_row(int2 p)
+{
+  for (int i = 0; i <= radius; i++) {
+    if (local_sample(p - int2(i, 0)).a >= 0.0f) {
+      return float4(float(-i), 0.0f, 0.0f, 1.0f);
+    }
+    if (i != 0 && local_sample(p + int2(i, 0)).a >= 0.0f) {
+      return float4(float(i), 0.0f, 0.0f, 1.0f);
+    }
+  }
+  return LOCAL_OUTSIDE;
+}
+
+float4 extend_column(int2 p, float4 center)
+{
+  if (center.a >= 0.0f || owns_pixel(origin + p)) {
+    return center;
+  }
+  int best = radius * radius + 1;
+  int2 best_p = p;
+  float target_depth = texelFetch(depth_tx, origin + p, 0).r;
+  for (int y = max(-radius, -p.y); y <= min(radius, roi_size.y - p.y - 1); y++) {
+    float4 seed = texelFetch(seed_tx, p + int2(0, y), 0);
+    int dx = int(seed.x);
+    int d2 = dx * dx + y * y;
+    if (seed.a < 0.0f || d2 >= best) {
+      continue;
+    }
+    int2 q = p + int2(dx, y);
+    /* The main depth buffer uses reverse Z. */
+    if (texelFetch(depth_tx, origin + q, 0).r >= target_depth) {
+      best = d2;
+      best_p = q;
+    }
+  }
+  return best <= radius * radius ? local_sample(best_p) * opacity : LOCAL_OUTSIDE;
+}
+
+float4 blur_axis(int2 p, float4 center, int2 axis)
+{
+  if (center.a < 0.0f) {
+    return LOCAL_OUTSIDE;
+  }
+  /* Recurrence for normalized binomial weights, starting at the central coefficient. */
+  float4 sum = center;
+  float weight = 1.0f;
+  float total = 1.0f;
+  for (int i = 1; i <= radius; i++) {
+    weight *= float(radius - i + 1) / float(radius + i);
+    float4 a = local_sample(p - i * axis);
+    float4 b = local_sample(p + i * axis);
+    sum += weight * ((a.a < 0.0f ? float4(0.0f) : a) + (b.a < 0.0f ? float4(0.0f) : b));
+    total += weight * 2.0f;
+  }
+  return sum / total;
+}
+
+void main()
+{
+  int2 p = int2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, roi_size))) {
+    return;
+  }
+  int2 screen_p = p + origin;
+  if (operation == 0) {
+    float4 color = imageLoad(combined_img, screen_p);
+    color.a = 1.0f - color.a;
+    bool member = owns_pixel(screen_p) &&
+                  (tree_id == 0 || texelFetch(owner_tx, screen_p, 0).r == uint(tree_id));
+    imageStore(result_img, p, member ? color : LOCAL_OUTSIDE);
+    return;
+  }
+  float4 center = local_sample(p);
+  if (operation == 1) {
+    imageStore(result_img, p, extend_row(p));
+  }
+  else if (operation == 2) {
+    imageStore(result_img, p, extend_column(p, center));
+  }
+  else if (operation == 3 || operation == 4) {
+    imageStore(result_img, p, blur_axis(p, center, operation == 3 ? int2(1, 0) : int2(0, 1)));
+  }
+  else if (center.a >= 0.0f) {
+    float4 result = float4(center.rgb, 1.0f - center.a);
+    if (!owns_pixel(screen_p)) {
+      float4 background = imageLoad(combined_img, screen_p);
+      result = float4(center.rgb, 0.0f) + background * (1.0f - center.a);
+    }
+    imageStore(combined_img, screen_p, result);
+  }
+}

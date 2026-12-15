@@ -367,6 +367,7 @@ void MaterialModule::begin_sync()
 
   material_map_.clear();
   node_tree_info_.clear();
+  local_image_trees_.clear();
   node_tree_info_hits_ = 0;
   skipped_material_slots_ = 0;
   shader_map_.clear();
@@ -471,6 +472,9 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
         const_cast<blender::Material *>(material), info.tessellation);
     info.has_depth_offset = material_output_has_depth_offset(material->nodetree);
     info.npr_tree = npr_tree_get_from_mat(const_cast<blender::Material *>(material));
+    if (info.npr_tree) {
+      info.local_image_id = int(local_image_trees_.index_of_or_add(info.npr_tree)) + 1;
+    }
     bNode *shell = material_outline_shell_node_get(material);
     info.has_outline_shell = shell != nullptr;
     info.outline_shell_bounds_inflation = material_outline_shell_bounds_inflation(shell);
@@ -765,6 +769,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
       material_surface_stencil_state_set(
           *matpass.sub_pass, blender_mat, pipeline_type, probe_capture, state.is_outline_shell);
       if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
+        matpass.sub_pass->push_constant("npr_tree_id", node_tree_info.local_image_id);
         matpass.sub_pass->bind_resources(inst_.gbuffer);
         matpass.sub_pass->bind_resources(inst_.uniform_data);
         matpass.sub_pass->bind_resources(inst_.sampling);
@@ -993,6 +998,10 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       mat.npr = needs_npr_pass ? material_pass_get(
                                      ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
                                  MaterialPass();
+      if (mat.npr.gpumat && !(blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
+        mat.local_image_tree = node_tree_info.npr_tree;
+        mat.local_image_id = node_tree_info.local_image_id;
+      }
       const bool is_default_surface = blender_mat == BKE_material_default_surface();
       const bool needs_raytrace_transmission_depth =
           (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0;

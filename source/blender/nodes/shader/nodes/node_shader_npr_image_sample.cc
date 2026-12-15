@@ -70,4 +70,42 @@ void register_node_type_sh_npr_image_sample()
   bke::node_register_type(ntype);
 }
 
+void register_node_type_sh_npr_image_passes()
+{
+  static bke::bNodeType extend, blur;
+  sh_node_type_base(&extend, "ShaderNodeNPR_ImageExtend"_ustr, SH_NODE_NPR_IMAGE_EXTEND);
+  extend.enum_name_legacy = "NPR_IMAGE_EXTEND";
+  extend.ui_name = "Image Extend";
+  extend.ui_description = "Extend visible NPR pixels into a transparent band around the object";
+  extend.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr).hide_value().description(
+        "Previous local pass, or the object's NPR color when unconnected");
+    b.add_input<nodes::decl::Float>("Opacity"_ustr).default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+  };
+  sh_node_type_base(&blur, "ShaderNodeNPR_ImageBlur"_ustr, SH_NODE_NPR_IMAGE_BLUR);
+  blur.enum_name_legacy = "NPR_IMAGE_BLUR";
+  blur.ui_name = "Image Blur";
+  blur.ui_description = "Filter the local NPR image along one screen axis";
+  blur.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr).hide_value().description(
+        "Previous local pass, or the object's NPR color when unconnected");
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+  };
+  for (bke::bNodeType *type : {&extend, &blur}) {
+    type->nclass = NODE_CLASS_DISTORT;
+    type->add_ui_poll = npr_shader_nodes_poll;
+    type->initfunc = [](bNodeTree *, bNode *node) {
+      node->custom1 = node->type_legacy == SH_NODE_NPR_IMAGE_EXTEND ? 8 : 1;
+    };
+    type->draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+      if (static_cast<bNode *>(ptr->data)->type_legacy == SH_NODE_NPR_IMAGE_BLUR) {
+        layout.prop(ptr, "axis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
+      }
+      layout.prop(ptr, "radius", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    };
+    bke::node_register_type(*type);
+  }
+}
+
 }  // namespace blender

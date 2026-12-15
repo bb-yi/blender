@@ -465,7 +465,8 @@ class ForwardPipeline {
   void begin_view();
   void begin_deferred_layer(int2 extent);
   void end_deferred_layer(View &view, Framebuffer &fb);
-  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement);
+  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement,
+                               gpu::Texture *local_owner);
   Framebuffer &gbuffer_framebuffer(Framebuffer &fallback);
   void resolve_background_volume(View &view, int2 extent, bool &volume_compute_done);
   void snapshot_background();
@@ -732,6 +733,22 @@ class DeferredLayer : DeferredLayerBase {
   bool has_stencil_ = false;
   bool has_npr_aov_access_ = false;
   bool has_npr_refraction_ = false;
+  struct LocalImageOp {
+    int type;
+    int radius;
+    float opacity;
+  };
+  struct LocalImageJob {
+    uint resource_id;
+    uint tree_id;
+    float4x4 model;
+    Bounds<float3> bounds;
+    Vector<LocalImageOp, 4> ops;
+  };
+  Vector<LocalImageJob> local_images_;
+  void render_local_images(View &view, int2 extent, gpu::Texture *owner);
+  bool needs_local_owner_ = false;
+  void sync_local_tree(const ObjectHandle &object, const bNodeSocket *root, uint tree_id);
   bool has_screen_displace_ = false;
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;
@@ -839,6 +856,11 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
+  void sync_local_images(const ObjectHandle &object, const MaterialArray &materials);
+  bool uses_local_images() const
+  {
+    return !opaque_layer_.local_images_.is_empty();
+  }
   bool uses_screen_displace() const
   {
     return opaque_layer_.has_screen_displace_;
@@ -1370,7 +1392,8 @@ class PipelineModule {
   bool needs_hardware_receiver_data() const;
   bool needs_prepass_instance_id() const
   {
-    return deferred.uses_screen_displace() || needs_hardware_receiver_data();
+    return deferred.uses_local_images() || deferred.uses_screen_displace() ||
+           needs_hardware_receiver_data();
   }
 
   void require_native_shadows(const char *reason, const char *subject = nullptr)

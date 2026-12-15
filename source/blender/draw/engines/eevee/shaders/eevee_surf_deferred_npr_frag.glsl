@@ -668,6 +668,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #  endif
 #endif
   npr_layer_coverage = 1u;
+  npr_local_owner = uint(npr_tree_id);
   npr_displacement = sd.npr_screen_displace;
   nodetree_surface(kg, sd, 0.0f);
 }
