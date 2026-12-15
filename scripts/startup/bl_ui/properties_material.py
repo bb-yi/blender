@@ -101,6 +101,9 @@ class EEVEE_MATERIAL_PT_context_material(MaterialButtonsPanel, Panel):
 
         mat = context.material
         ob = context.object
+        if ob and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL':
+            layout.template_ID(ob, "decal_material", new="material.new")
+            return
         slot = context.material_slot
         space = context.space_data
 
@@ -472,6 +475,9 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
         mat = context.material
 
         draw_material_surface_settings(layout, mat)
+        col = layout.column(heading="Decal Response")
+        for channel in ("color", "roughness", "metallic", "normal"):
+            col.prop(mat, "decal_receive_" + channel)
 
 
 class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):

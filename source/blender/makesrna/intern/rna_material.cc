@@ -13,6 +13,7 @@
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_node_types.h"
+#include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
 #include "BLI_math_rotation_c.hh"
@@ -1440,6 +1441,17 @@ void RNA_def_material(BlenderRNA *brna)
   RNA_def_property_enum_items(prop, prop_eevee_domain_items);
   RNA_def_property_ui_text(prop, "Eevee Domain", "How Eevee should interpret this material");
   RNA_def_property_update(prop, 0, "rna_Material_eevee_domain_update");
+
+  const auto decal_response = [srna](const char *name, const char *label, int bit) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_negative_sdna(p, nullptr, "decal_exclude", bit);
+    RNA_def_property_ui_text(p, label, "Allow projected decals to affect this channel");
+    RNA_def_property_update(p, 0, "rna_Material_update");
+  };
+  decal_response("decal_receive_color", "Base Color", DECAL_COLOR);
+  decal_response("decal_receive_roughness", "Roughness", DECAL_ROUGHNESS);
+  decal_response("decal_receive_metallic", "Metallic", DECAL_METALLIC);
+  decal_response("decal_receive_normal", "Normal", DECAL_NORMAL);
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);

@@ -357,8 +357,8 @@ static bool buttons_context_path_material(ButsContextPath *path)
   if (buttons_context_path_object(path)) {
     Object *ob = static_cast<Object *>(path->ptr[path->len - 1].data);
 
-    if (ob && OB_TYPE_SUPPORT_MATERIAL(ob->type)) {
-      Material *ma = BKE_object_material_get(ob, ob->actcol);
+    if (ob && (ob->is_decal() || OB_TYPE_SUPPORT_MATERIAL(ob->type))) {
+      Material *ma = ob->is_decal() ? ob->decal_material : BKE_object_material_get(ob, ob->actcol);
 
       const int slot = math::max(ob->actcol - 1, 0);
       if (ob->matbits && ob->matbits[slot] == 0) {

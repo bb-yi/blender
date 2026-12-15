@@ -1225,6 +1225,9 @@ void DepsgraphNodeBuilder::build_light_linking_collection(Collection *collection
 
 void DepsgraphNodeBuilder::build_object_shading(Object *object)
 {
+  if (object->decal_material) {
+    build_material(object->decal_material);
+  }
   Object *object_cow = get_cow_datablock(object);
   add_operation_node(&object->id,
                      NodeType::SHADING,

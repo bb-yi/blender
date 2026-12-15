@@ -1448,10 +1448,14 @@ static wmOperatorStatus object_empty_add_exec(bContext *C, wmOperator *op)
   WM_operator_view3d_unit_defaults(C, op);
   add_generic_get_opts(C, op, 'Z', loc, rot, nullptr, nullptr, &local_view_bits, nullptr);
 
-  ob = add_type(C, OB_EMPTY, nullptr, loc, rot, false, local_view_bits);
+  const char *name = type == OB_EMPTY_DECAL ? DATA_("Decal") : nullptr;
+  ob = add_type(C, OB_EMPTY, name, loc, rot, false, local_view_bits);
 
   BKE_object_empty_draw_type_set(ob, type);
   BKE_object_obdata_size_init(ob, RNA_float_get(op->ptr, "radius"));
+  if (ob->is_decal()) {
+    mul_v3_fl(ob->decal_size, ob->empty_drawsize);
+  }
 
   return OPERATOR_FINISHED;
 }

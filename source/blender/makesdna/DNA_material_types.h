@@ -562,7 +562,7 @@ struct Material {
   eMaterial_OutlineShellTransparencyMethod outline_shell_transparency_method =
       MA_OUTLINE_SHELL_DITHERED;
   char stencil_mode = MA_STENCIL_STANDARD;
-  char _pad4[1] = {};
+  char decal_exclude = 0;
   float outline_shell_alpha_threshold = 0.5f;
 };
 

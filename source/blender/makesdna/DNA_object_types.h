@@ -204,6 +204,14 @@ enum eObject_EmptyDrawType : char {
   OB_EMPTY_SPHERE = 6,
   OB_EMPTY_CONE = 7,
   OB_EMPTY_IMAGE = 8,
+  OB_EMPTY_DECAL = 9,
+};
+
+enum eDecalChannel : int {
+  DECAL_COLOR = 1 << 0,
+  DECAL_ROUGHNESS = 1 << 1,
+  DECAL_METALLIC = 1 << 2,
+  DECAL_NORMAL = 1 << 3,
 };
 
 /**
@@ -526,6 +534,16 @@ struct Object {
   /* materials */
   /** Material slots. */
   struct Material **mat = nullptr;
+  /** Projector material is independent of geometry material slots. */
+  struct Material *decal_material = nullptr;
+  float decal_size[3] = {1.0f, 1.0f, 0.25f};
+  float decal_opacity = 1.0f;
+  float decal_edge_fade = 0.0f;
+  float decal_angle_fade = 0.1f;
+  float decal_screen_fade = 0.0f;
+  int decal_sort_order = 0;
+  int decal_channels = DECAL_COLOR;
+  int hide_decals = 0;
   /** A boolean field, with each byte 1 if corresponding material is linked to object. */
   char *matbits = nullptr;
   /** Copy of mesh, curve & meta struct member of same name (keep in sync). */
@@ -683,6 +701,10 @@ struct Object {
 #ifdef __cplusplus
   const float4x4 &object_to_world() const;
   const float4x4 &world_to_object() const;
+  bool is_decal() const
+  {
+    return type == OB_EMPTY && empty_drawtype == OB_EMPTY_DECAL;
+  }
 #endif
 };
 

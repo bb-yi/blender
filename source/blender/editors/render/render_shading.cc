@@ -840,7 +840,7 @@ static wmOperatorStatus new_material_exec(bContext *C, wmOperator * /*op*/)
   }
 
   if (prop) {
-    if (ob != nullptr) {
+    if (ob != nullptr && !ob->is_decal()) {
       /* Add slot follows user-preferences for creating new slots,
        * RNA pointer assignment doesn't, see: #60014. */
       if (BKE_object_material_get_p(ob, ob->actcol) == nullptr) {
@@ -875,7 +875,11 @@ void MATERIAL_OT_new(wmOperatorType *ot)
 
   /* API callbacks. */
   ot->exec = new_material_exec;
-  ot->poll = object_materials_supported_poll;
+  ot->poll = [](bContext *C) {
+    const Object *ob = ed::object::context_object(C);
+    return ob && ob->is_decal() ? ED_operator_object_active_local_editable_ex(C, ob) :
+                                  object_materials_supported_poll_ex(C, ob);
+  };
 
   /* flags */
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_INTERNAL;

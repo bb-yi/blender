@@ -580,6 +580,9 @@ class OUTLINER_PT_options_filter(Panel):
         row = sub.row()
         row.label(icon='EMPTY_DATA')
         row.prop(space, "use_filter_object_empty", text="Empties")
+        row = sub.row()
+        row.label(icon='MOD_UVPROJECT')
+        row.prop(space, "use_filter_object_decal", text="Decals")
 
         if (
                 bpy.data.curves or

@@ -441,6 +441,8 @@ class OBJECT_PT_visibility(ObjectButtonsPanel, Panel):
         col = layout.column(heading="Show In")
         col.prop(ob, "hide_viewport", text="Viewports", toggle=False, invert_checkbox=True)
         col.prop(ob, "hide_render", text="Renders", toggle=False, invert_checkbox=True)
+        if context.engine == 'BLENDER_EEVEE' and ob.type == 'MESH':
+            layout.prop(ob, "receives_decals")
 
         if context.engine == 'BLENDER_EEVEE':
             if ob.type in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD', 'VOLUME'}:

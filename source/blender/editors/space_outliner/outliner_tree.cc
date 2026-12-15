@@ -913,7 +913,7 @@ static bool outliner_element_visible_get(const Main &bmain,
           }
           break;
         case OB_EMPTY:
-          if (exclude_filter & SO_FILTER_NO_OB_EMPTY) {
+          if (exclude_filter & (ob->is_decal() ? SO_FILTER_NO_OB_DECAL : SO_FILTER_NO_OB_EMPTY)) {
             return false;
           }
           break;

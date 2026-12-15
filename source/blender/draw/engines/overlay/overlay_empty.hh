@@ -123,6 +123,17 @@ class Empties : Overlay {
 
     const float4 color = res.object_wire_color(ob_ref, state);
     const select::ID select_id = res.select_id(ob_ref);
+    if (ob_ref.object->is_decal()) {
+      const Object &ob = *ob_ref.object;
+      float4x4 box = ob.object_to_world();
+      for (int axis = 0; axis < 3; axis++) {
+        box[axis] *= 0.5f * ob.decal_size[axis];
+      }
+      call_buffers_.cube_buf.append(ExtraInstanceData(box, color, 1.0f), select_id);
+      box[2] *= -2.0f;
+      call_buffers_.single_arrow_buf.append(ExtraInstanceData(box, color, 1.0f), select_id);
+      return;
+    }
     if (ob_ref.object->empty_drawtype == OB_EMPTY_IMAGE) {
       image_sync(ob_ref, select_id, manager, res, state, call_buffers_.image_buf);
       return;

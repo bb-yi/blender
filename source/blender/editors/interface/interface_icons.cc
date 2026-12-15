@@ -2241,6 +2241,9 @@ int icon_from_object_type(const Object *object)
       if (object->instance_collection && (object->transflag & OB_DUPLICOLLECTION)) {
         return ICON_OUTLINER_OB_GROUP_INSTANCE;
       }
+      else if (object->is_decal()) {
+        return ICON_MOD_UVPROJECT;
+      }
       else if (object->empty_drawtype == OB_EMPTY_IMAGE) {
         return ICON_OUTLINER_OB_IMAGE;
       }

@@ -121,6 +121,7 @@ const EnumPropertyItem rna_enum_object_empty_drawtype_items[] = {
     {OB_EMPTY_SPHERE, "SPHERE", ICON_SPHERE, "Sphere", ""},
     {OB_EMPTY_CONE, "CONE", ICON_CONE, "Cone", ""},
     {OB_EMPTY_IMAGE, "IMAGE", ICON_FILE_IMAGE, "Image", ""},
+    {OB_EMPTY_DECAL, "DECAL", ICON_MOD_UVPROJECT, "Decal", "Project a material along local -Z"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -848,6 +849,9 @@ static void rna_Object_empty_display_type_set(PointerRNA *ptr, int value)
 {
   Object *ob = static_cast<Object *>(ptr->data);
 
+  if (value == OB_EMPTY_DECAL && (ob->data || ob->instance_collection || ob->type != OB_EMPTY)) {
+    return;
+  }
   BKE_object_empty_draw_type_set(ob, value);
 }
 
@@ -1200,7 +1204,8 @@ static PointerRNA rna_Object_active_material_get(PointerRNA *ptr)
   Object *ob = reinterpret_cast<Object *>(ptr->owner_id);
   Material *ma;
 
-  ma = (ob->totcol) ? BKE_object_material_get(ob, ob->actcol) : nullptr;
+  ma = ob->is_decal() ? ob->decal_material :
+                        ((ob->totcol) ? BKE_object_material_get(ob, ob->actcol) : nullptr);
   return RNA_id_pointer_create(reinterpret_cast<ID *>(ma));
 }
 
@@ -1253,6 +1258,14 @@ static void rna_Object_active_material_set(PointerRNA *ptr,
     return;
   }
 
+  if (ob->is_decal()) {
+    if (ob->decal_material != material) {
+      id_us_plus(reinterpret_cast<ID *>(material));
+      id_us_min(reinterpret_cast<ID *>(ob->decal_material));
+      ob->decal_material = material;
+    }
+    return;
+  }
   if (material != nullptr) {
     DEG_id_tag_update(reinterpret_cast<ID *>(material), 0);
   }
@@ -3598,7 +3611,52 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_enum_items(prop, rna_enum_object_empty_drawtype_items);
   RNA_def_property_enum_funcs(prop, nullptr, "rna_Object_empty_display_type_set", nullptr);
   RNA_def_property_ui_text(prop, "Empty Display Type", "Viewport display style for empties");
-  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, nullptr);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_material", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Material");
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_MaterialSlot_material_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Decal Material", "Surface material projected by this empty");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_MaterialSlot_update");
+
+  prop = RNA_def_property(srna, "decal_size", PROP_FLOAT, PROP_XYZ);
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_range(prop, 0.00001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.001f, 100.0f, 1, 3);
+  RNA_def_property_ui_text(prop, "Size", "Local width, height and depth of the projection box");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_sort_order", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "Sort Order", "Higher values project over lower values");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  const auto decal_factor = [srna](const char *name, const char *label, const char *description) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_FLOAT, PROP_FACTOR);
+    RNA_def_property_range(p, 0, 1);
+    RNA_def_property_ui_text(p, label, description);
+    RNA_def_property_update(p, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+  };
+  decal_factor("decal_opacity", "Opacity", "Multiply material alpha by this value");
+  decal_factor("decal_edge_fade", "Edge Fade", "Fade distance as a fraction of each half extent");
+  decal_factor("decal_angle_fade", "Angle Fade", "Fade at grazing angles using the normal cosine");
+  decal_factor("decal_screen_fade", "Screen Fade", "Fade below this fraction of the screen size");
+
+  const auto decal_channel = [srna](const char *name, const char *label, int bit) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(p, nullptr, "decal_channels", bit);
+    RNA_def_property_ui_text(p, label, "Project this channel onto receiving surfaces");
+    RNA_def_property_update(p, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+  };
+  decal_channel("decal_write_color", "Base Color", DECAL_COLOR);
+  decal_channel("decal_write_roughness", "Roughness", DECAL_ROUGHNESS);
+  decal_channel("decal_write_metallic", "Metallic", DECAL_METALLIC);
+  decal_channel("decal_write_normal", "Normal", DECAL_NORMAL);
+
+  prop = RNA_def_property(srna, "receives_decals", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "hide_decals", 1);
+  RNA_def_property_ui_text(prop, "Receives Decals", "Receive projected EEVEE decals");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
 
   prop = RNA_def_property(srna, "empty_display_size", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_float_sdna(prop, nullptr, "empty_drawsize");

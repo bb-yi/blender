@@ -1335,6 +1335,9 @@ void DepsgraphRelationBuilder::build_object_instance_collection(Object *object)
 
 void DepsgraphRelationBuilder::build_object_shading(Object *object)
 {
+  if (object->decal_material) {
+    build_material(object->decal_material, &object->id);
+  }
   const OperationKey shading_done_key(&object->id, NodeType::SHADING, OperationCode::SHADING_DONE);
 
   const OperationKey shading_key(&object->id, NodeType::SHADING, OperationCode::SHADING);

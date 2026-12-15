@@ -28,6 +28,18 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
         ob = context.object
 
         layout.prop(ob, "empty_display_type", text="Display As")
+        if ob.empty_display_type == 'DECAL':
+            layout.template_ID(ob, "decal_material", new="material.new")
+            layout.prop(ob, "decal_size")
+            layout.prop(ob, "decal_opacity")
+            layout.prop(ob, "decal_sort_order")
+            col = layout.column(heading="Write")
+            for channel in ("color", "roughness", "metallic", "normal"):
+                col.prop(ob, "decal_write_" + channel)
+            layout.prop(ob, "decal_edge_fade")
+            layout.prop(ob, "decal_angle_fade")
+            layout.prop(ob, "decal_screen_fade")
+            return
         layout.prop(ob, "empty_display_size", text="Size")
 
         if ob.empty_display_type == 'IMAGE':

@@ -99,7 +99,7 @@ static void shader_get_from_context(const bContext *C,
         *r_ntree = (id_cast<Light *>(ob->data))->nodetree;
       }
       else {
-        Material *ma = BKE_object_material_get(ob, ob->actcol);
+        Material *ma = ob->is_decal() ? ob->decal_material : BKE_object_material_get(ob, ob->actcol);
         if (ma) {
           *r_id = &ma->id;
           *r_ntree = ma->nodetree;

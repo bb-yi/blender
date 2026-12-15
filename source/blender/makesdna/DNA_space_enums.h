@@ -171,6 +171,7 @@ enum eSpaceOutliner_SortMethod : short {
 enum eSpaceOutliner_Filter : int {
   SO_FILTER_SEARCH = (1 << 0), /* Run-time flag. */
   SO_FILTER_CLEARED_1 = (1 << 1),
+  SO_FILTER_NO_OB_DECAL = SO_FILTER_CLEARED_1,
   SO_FILTER_NO_OBJECT = (1 << 2),
   SO_FILTER_NO_OB_CONTENT = (1 << 3), /* Not only mesh, but modifiers, constraints, ... */
   SO_FILTER_NO_CHILDREN = (1 << 4),
@@ -214,7 +215,7 @@ ENUM_OPERATORS(eSpaceOutliner_Filter)
 #define SO_FILTER_OB_TYPE \
   (SO_FILTER_NO_OB_MESH | SO_FILTER_NO_OB_ARMATURE | SO_FILTER_NO_OB_EMPTY | \
    SO_FILTER_NO_OB_LAMP | SO_FILTER_NO_OB_CAMERA | SO_FILTER_NO_OB_GREASE_PENCIL | \
-   SO_FILTER_NO_OB_OTHERS)
+   SO_FILTER_NO_OB_DECAL | SO_FILTER_NO_OB_OTHERS)
 
 #define SO_FILTER_OB_STATE \
   (SO_FILTER_OB_STATE_VISIBLE | SO_FILTER_OB_STATE_SELECTED | SO_FILTER_OB_STATE_ACTIVE | \

@@ -76,18 +76,19 @@ class NODE_HT_header(Header):
                 # disable material slot buttons when pinned, cannot find correct slot within id_from (#36589)
                 # disable also when the selected object does not support materials
                 has_material_slots = not snode.pin and ob_type in types_that_support_material
+                is_decal = ob_type == 'EMPTY' and ob.empty_display_type == 'DECAL'
 
-                if ob_type != 'LIGHT':
+                if ob_type != 'LIGHT' and not is_decal:
                     row = layout.row()
                     row.enabled = has_material_slots
                     row.ui_units_x = 4
                     row.popover(panel="NODE_PT_material_slots")
 
                 row = layout.row()
-                row.enabled = has_material_slots
+                row.enabled = has_material_slots or (is_decal and not snode.pin)
 
                 # Show material.new when no active ID/slot exists
-                if not id_from and ob_type in types_that_support_material:
+                if not id_from and (is_decal or ob_type in types_that_support_material):
                     row.template_ID(ob, "active_material", new="material.new")
                 # Material ID, but not for Lights
                 if id_from and ob_type != 'LIGHT':
