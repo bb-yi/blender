@@ -2568,7 +2568,6 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   /* The graph key starts above the two material options in the UUID's extra key. */
   const bool receive_decals = GPU_material_flag_get(gpumat, GPU_MATFLAG_DECAL_RECEIVER) &&
                               !gbuffer_color && !gbuffer_depth && !gbuffer_normal &&
-                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) &&
                               !GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE) &&
                               !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT);
   const int decal_mask = receive_decals ? int((shader_uuid >> 27u) & 31u) : 0;
@@ -4307,7 +4306,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                       << 2) :
                                  npr_tree_key;
   int decal_mask = 0;
-  if (receive_decals && pipeline_type == MAT_PIPE_DEFERRED && geometry_type == MAT_GEOM_MESH &&
+  if (receive_decals && blender_mat->surface_render_method == MA_SURFACE_METHOD_DEFERRED &&
+      pipeline_type == MAT_PIPE_DEFERRED && geometry_type == MAT_GEOM_MESH &&
       !outline_shell && !stencil_writer_surface && probe_capture == MAT_PROBE_NONE && !npr_tree &&
       nodetree)
   {
