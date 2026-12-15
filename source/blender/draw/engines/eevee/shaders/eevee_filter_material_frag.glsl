@@ -165,6 +165,17 @@ float4 filter_local_sample(float2 uv, int layer)
   return color.a > 0.0f ? float4(color.rgb / color.a, color.a) : float4(0.0f);
 }
 
+float3 filter_region_data()
+{
+  if (filter_local_domain == 0) {
+    return float3(0.0f);
+  }
+  int2 p = int2(filter_pixel_position()) - filter_local_origin;
+  uint coverage = texelFetch(filter_coverage_tx, p, 0).r;
+  int2 offset = coverage == 2u ? texelFetch(filter_origin_tx, p, 0).xy : int2(0);
+  return float3(float2(offset), float(coverage));
+}
+
 bool filter_local_passthrough()
 {
   int2 p = int2(filter_pixel_position()) - filter_local_origin;

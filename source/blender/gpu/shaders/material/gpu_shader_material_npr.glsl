@@ -458,6 +458,29 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 }
 
 [[node]]
+void npr_region_info(bool &surface, bool &extended, float3 &source_uv, float3 &target_uv,
+                     float3 &offset, float &distance_px)
+{
+  float3 data = float3(0.0f, 0.0f, 1.0f);
+  float2 target = float2(0.0f);
+  float2 extent = float2(1.0f);
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  data = filter_region_data();
+  target = filter_pixel_position();
+  extent = float2(filter_graph_output_extent());
+#elif defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  target = gl_FragCoord.xy;
+  extent = float2(npr_image_extent());
+#endif
+  surface = data.z == 1.0f;
+  extended = data.z == 2.0f;
+  offset = float3(data.xy, 0.0f);
+  distance_px = length(offset);
+  source_uv = float3((target - data.xy) / extent, 0.0f);
+  target_uv = float3(target / extent, 0.0f);
+}
+
+[[node]]
 void npr_parameter_value(float index, float &value)
 {
 #if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)

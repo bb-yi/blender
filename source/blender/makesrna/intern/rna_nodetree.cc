@@ -15983,6 +15983,8 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "NPRGraphNodeOutput");
   define("NodeInternal", "NPRGraphNodePass", def_npr_graph_pass);
   define("ShaderNode", "ShaderNodeNPR_PassInput");
+  define("NodeInternal", "NPRGraphNodeImageExtend");
+  define("ShaderNode", "ShaderNodeNPR_RegionInfo");
   define("NodeInternal", "EeveeFilterGraphNodeStageOutput", def_eevee_filter_graph_stage_output);
 
   define("ShaderNode", "ShaderNodeAddShader");

@@ -101,7 +101,7 @@ void register_node_tree_type_npr_graph()
 void register_node_types_npr_graph()
 {
   using namespace nodes;
-  static bke::bNodeType input, output, pass, group, pass_input;
+  static bke::bNodeType input, output, pass, group, pass_input, extend, region;
   bke::node_type_base(input, "NPRGraphNodeInput"_ustr, NPR_GRAPH_INPUT);
   input.enum_name_legacy = "NPR_GRAPH_INPUT";
   input.ui_name = "NPR Graph Input";
@@ -122,7 +122,17 @@ void register_node_types_npr_graph()
   pass.initfunc = [](bNodeTree *, bNode *node) { node->custom3 = 1.0f; node->width = 230.0f; };
   pass.declare = npr_graph::declare_pass;
   pass.draw_buttons = npr_graph::draw_pass;
-  for (bke::bNodeType *type : {&input, &output, &pass}) {
+  bke::node_type_base(extend, "NPRGraphNodeImageExtend"_ustr, NPR_GRAPH_IMAGE_EXTEND);
+  extend.enum_name_legacy = "NPR_GRAPH_IMAGE_EXTEND";
+  extend.ui_name = "Image Extend";
+  extend.ui_description = "Extend the computation region with transparent pixels";
+  extend.nclass = NODE_CLASS_DISTORT;
+  extend.declare = [](NodeDeclarationBuilder &b) {
+    b.add_input<decl::Image>("Image"_ustr).hide_value();
+    b.add_input<decl::Int>("Radius"_ustr).min(0).max(128).default_value(16).subtype(PROP_PIXEL);
+    b.add_output<decl::Image>("Image"_ustr);
+  };
+  for (bke::bNodeType *type : {&input, &output, &pass, &extend}) {
     type->poll = npr_graph::poll;
     type->insert_link = node_insert_link_default;
     type->gather_link_search_ops = search_link_ops_for_basic_node;
@@ -149,6 +159,26 @@ void register_node_types_npr_graph()
   pass_input.declare = declare_tree_inputs;
   pass_input.gpu_fn = npr_graph::gpu_pass_input;
   bke::node_register_type(pass_input);
+
+  sh_node_type_base(&region, "ShaderNodeNPR_RegionInfo"_ustr, SH_NODE_NPR_REGION_INFO);
+  region.enum_name_legacy = "NPR_REGION_INFO";
+  region.ui_name = "Region Info";
+  region.ui_description = "Visible source and target of the current computation pixel";
+  region.nclass = NODE_CLASS_INPUT;
+  region.add_ui_poll = npr_shader_nodes_poll;
+  region.declare = [](NodeDeclarationBuilder &b) {
+    b.add_output<decl::Bool>("Is Surface"_ustr);
+    b.add_output<decl::Bool>("Is Extended"_ustr);
+    b.add_output<decl::Vector>("Source UV"_ustr);
+    b.add_output<decl::Vector>("Target UV"_ustr);
+    b.add_output<decl::Vector>("Offset"_ustr);
+    b.add_output<decl::Float>("Distance"_ustr);
+  };
+  region.gpu_fn = [](GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *in,
+                     GPUNodeStack *out) -> int {
+    return GPU_stack_link(mat, node, "npr_region_info", in, out);
+  };
+  bke::node_register_type(region);
 }
 
 }  // namespace blender

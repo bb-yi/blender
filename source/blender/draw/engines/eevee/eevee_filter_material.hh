@@ -106,7 +106,8 @@ class FilterMaterialModule {
                    int2 origin,
                    int local_domain,
                    int2 local_extent = int2(0),
-                   gpu::Texture *coverage = nullptr);
+                   gpu::Texture *coverage = nullptr,
+                   gpu::Texture *offsets = nullptr);
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
@@ -117,7 +118,8 @@ class FilterMaterialModule {
   GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t outputs);
   void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
                          Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
-                         gpu::Texture *coverage, int2 origin, int2 size, int2 resolution, int domain);
+                         gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
+                         int2 resolution, int domain);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;

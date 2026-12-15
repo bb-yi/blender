@@ -1369,7 +1369,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
                                              gpu::Texture *snapshot,
                                              Span<FilterGraphInputHandleData> inputs,
                                              Texture &source, Texture &target, gpu::Texture *coverage,
-                                             int2 origin, int2 size, int2 resolution, int domain)
+                                             gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, int domain)
 {
   for (const int i : inputs.index_range()) {
     filter_graph_input_buf_[i] = inputs[i];
@@ -1379,7 +1379,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
   entry.gpumat = material;
   RenderBuffers &buffers = inst_.render_buffers;
   draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
-              source, target, origin, domain + 1, size, coverage);
+              source, target, origin, domain + 1, size, coverage, offsets);
 }
 
 void FilterMaterialModule::draw_filter(draw::View &view,
@@ -1393,7 +1393,8 @@ void FilterMaterialModule::draw_filter(draw::View &view,
                                        const int2 origin,
                                        const int local_domain,
                                        const int2 local_extent,
-                                       gpu::Texture *coverage)
+                                       gpu::Texture *coverage,
+                                       gpu::Texture *offsets)
 {
   const GPUSamplerState linear_sampler = {GPU_SAMPLER_FILTERING_LINEAR};
   /* This attachment is never a graph result. It need not stay live with the graph outputs. */
@@ -1419,6 +1420,7 @@ void FilterMaterialModule::draw_filter(draw::View &view,
   pass.push_constant("filter_local_extent", local_extent);
   if (coverage) {
     pass.bind_texture("filter_coverage_tx", coverage);
+    pass.bind_texture("filter_origin_tx", offsets);
   }
   pass.bind_texture("scene_color_tx", &scene_color_tx, linear_sampler);
   pass.bind_texture("rp_color_tx", &aov_color_tx, linear_sampler);

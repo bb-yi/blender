@@ -396,6 +396,7 @@ class NODE_MT_add(node_add_menu.AddNodeMenu):
         elif snode.tree_type == 'NPRGraphNodeTree':
             for node_type, label in (('NPRGraphNodeInput', 'NPR Graph Input'),
                                      ('NPRGraphNodePass', 'NPR Pass'),
+                                         ('NPRGraphNodeImageExtend', 'Image Extend'),
                                      ('NPRGraphNodeOutput', 'NPR Graph Output')):
                 op = layout.operator('node.add_node', text=label)
                 op.type = node_type

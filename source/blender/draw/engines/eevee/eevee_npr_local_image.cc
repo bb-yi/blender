@@ -26,9 +26,12 @@ struct DeferredLayer::LocalPlan {
     Vector<FilterGraphInputHandleData> handles;
     uint32_t outputs = 0;
     int consumers = 0;
+    int radius = 0;
+    int padding = 0;
   };
   Vector<Step> steps;
   Image result;
+  int padding = 0;
 
   /* A group definition can occur more than once in the dependency graph. */
   struct Scope {
@@ -95,7 +98,8 @@ struct DeferredLayer::LocalPlan {
     if (node.type_legacy == NPR_GRAPH_INPUT) {
       return {0, 0};
     }
-    if (node.type_legacy != NPR_GRAPH_PASS || !node.id ||
+    const bool extend = node.type_legacy == NPR_GRAPH_IMAGE_EXTEND;
+    if ((!extend && (node.type_legacy != NPR_GRAPH_PASS || !node.id)) ||
         node.input_sockets().size() > FILTER_GRAPH_INPUT_MAX ||
         output.index() >= FILTER_GRAPH_OUTPUT_MAX)
     {
@@ -106,6 +110,12 @@ struct DeferredLayer::LocalPlan {
     if (index < 0) {
       Step step;
       step.node = &node;
+      if (extend) {
+        step.radius = math::clamp(node.input_socket(1).default_value_typed<bNodeSocketValueInt>()->value, 0, 128);
+        if (step.radius == 0) {
+          return resolve(scope, node.inputs.first());
+        }
+      }
       for (const bNodeSocket *socket : node.input_sockets()) {
         FilterGraphInputHandleData handle = {};
         Image image;
@@ -140,6 +150,17 @@ struct DeferredLayer::LocalPlan {
         step.inputs.append(image);
         step.handles.append(handle);
       }
+      if (extend && step.inputs.first().producer < 0) {
+        valid = false;
+        return {};
+      }
+      for (const Image image : step.inputs) {
+        if (image.producer >= 0) {
+          step.padding = steps[image.producer].padding + step.radius;
+          break;
+        }
+      }
+      padding = math::max(padding, step.padding);
       index = steps.size();
       scope.producers.add(&node, index);
       steps.append(std::move(step));
@@ -177,6 +198,9 @@ struct DeferredLayer::LocalPlan {
       return false;
     }
     for (Step &step : steps.as_mutable_span().drop_front(1)) {
+      if (step.radius) {
+        continue;
+      }
       auto *tree = reinterpret_cast<bNodeTree *>(step.node->id);
       tree->ensure_topology_cache();
       for (const bNode *node : tree->all_nodes()) {
@@ -263,22 +287,30 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     if (hi.x <= 0 || hi.y <= 0 || lo.x >= 1 || lo.y >= 1) {
       continue;
     }
-    const int2 origin = int2(math::floor(math::max(lo, float2(0)) * float2(extent)));
-    const int2 end = int2(math::ceil(math::min(hi, float2(1)) * float2(extent)));
+    const int2 padding(job.plan->padding);
+    const int2 origin = math::max(int2(math::floor(math::max(lo, float2(0)) * float2(extent))) - padding, int2(0));
+    const int2 end = math::min(int2(math::ceil(math::min(hi, float2(1)) * float2(extent))) + padding, extent);
     const int2 size = end - origin;
     if (size.x <= 0 || size.y <= 0) {
       continue;
     }
     const LocalPlan &plan = *job.plan;
+    struct Region {
+      TextureFromPool coverage{"NPR.Region.Coverage"};
+      TextureFromPool offsets{"NPR.Region.Source"};
+    };
     struct Resource {
-      std::unique_ptr<TextureFromPool> texture;
+      std::shared_ptr<TextureFromPool> texture;
+      std::shared_ptr<Region> region;
+      int layer = 0;
       int2 resolution;
       int remaining;
     };
     Array<Resource> resources(plan.steps.size());
-    TextureFromPool coverage("NPR.Region.Coverage");
-    coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
-    auto transfer = [&](Texture &image, int layer) {
+    auto surface = std::make_shared<Region>();
+    surface->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
+    surface->offsets.acquire_2d(int2(1), gpu::TextureFormat::SINT_16_16, usage);
+    auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius) {
       PassSimple pass("NPR.Graph.Transfer");
       pass.init();
       pass.shader_set(shader);
@@ -288,7 +320,12 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("snapshot_tx", npr_radiance_input_tx_);
       pass.bind_image("combined_img", buffers.combined_tx);
       pass.bind_image("result_img", image.gpu_texture());
-      pass.bind_image("coverage_img", coverage);
+      pass.bind_texture("depth_tx", &buffers.depth_tx);
+      pass.bind_texture("coverage_tx", input.coverage.gpu_texture());
+      pass.bind_texture("offset_tx", input.offsets.gpu_texture());
+      pass.bind_image("coverage_img", output.coverage);
+      pass.bind_image("offset_img", output.offsets);
+      pass.push_constant("radius", radius);
       pass.push_constant("origin", origin);
       pass.push_constant("roi_size", size);
       pass.push_constant("instance_id", int(job.resource_id));
@@ -304,6 +341,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       Resource &result = resources[i];
       result.remaining = step.consumers;
       result.resolution = size;
+      result.region = surface;
       Vector<FilterGraphInputHandleData> handles = step.handles;
       Vector<LocalPlan::Image> images;
       for (const int j : step.inputs.index_range()) {
@@ -313,21 +351,37 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         }
         if (images.is_empty()) {
           result.resolution = resources[input.producer].resolution;
+          result.region = resources[input.producer].region;
         }
-        handles[j].index = plan.layer(input);
+        handles[j].index = resources[input.producer].layer + plan.layer(input);
         images.append(input);
+      }
+      if (step.radius > 0) {
+        Resource &input = resources[images.first().producer];
+        /* The transparent area already exists in the padded image. Only the region changes. */
+        result.texture = input.texture;
+        result.layer = handles.first().index;
+        result.region = std::make_shared<Region>();
+        result.region->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
+        result.region->offsets.acquire_2d(size, gpu::TextureFormat::SINT_16_16, usage);
+        transfer(*result.texture, result.layer, *input.region, *result.region, step.radius);
+        if (--input.remaining == 0) {
+          input.texture.reset();
+          input.region.reset();
+        }
+        continue;
       }
       if (step.node) {
         result.resolution = math::max(int2(1), int2(math::round(float2(result.resolution) *
                                                                  step.node->custom3)));
       }
-      result.texture = std::make_unique<TextureFromPool>("NPR.Graph.Image");
+      result.texture = std::make_shared<TextureFromPool>("NPR.Graph.Image");
       result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs),
                                        RenderBuffers::color_format, usage);
       live++;
       peak = math::max(peak, live);
       if (i == 0) {
-        transfer(*result.texture, -1);
+        transfer(*result.texture, -1, *surface, *surface, 0);
         continue;
       }
       const int reference = images.is_empty() ? 0 : images.first().producer;
@@ -353,7 +407,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
           copy.framebuffer_set(&copy_fb);
           copy.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_INPUT_COPY));
           copy.bind_texture("input_tx", resources[input.producer].texture->gpu_texture(), linear);
-          copy.push_constant("input_layer", plan.layer(input));
+          copy.push_constant("input_layer", handles[j].index);
           copy.push_constant("target_extent", resources[reference].resolution);
           copy.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_LINEAR);
           copy.draw_procedural(GPU_PRIM_TRIS, 1, 3);
@@ -364,17 +418,21 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         source = std::addressof(packed);
       }
       inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
-                                               *source, *result.texture, coverage, origin, size,
+                                               *source, *result.texture, result.region->coverage,
+                                               result.region->offsets, origin, size,
                                                result.resolution, step.node->custom1);
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];
         if (--resource.remaining == 0) {
+          live -= resource.texture.use_count() == 1;
           resource.texture.reset();
-          live--;
+          resource.region.reset();
         }
       }
     }
-    transfer(*resources[plan.result.producer].texture, plan.layer(plan.result));
+    Resource &final_image = resources[plan.result.producer];
+    transfer(*final_image.texture, final_image.layer + plan.layer(plan.result),
+             *final_image.region, *final_image.region, 0);
     if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
       fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d\n",
               job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1, peak);
