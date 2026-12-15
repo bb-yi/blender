@@ -10,7 +10,11 @@ float2 scene_color_resolve_uv(KernelGlobals &kg, ShadingData &sd, float3 vector,
     uv = (vector.xy - eevee_uniform_data_get().camera.uv_bias) / eevee_uniform_data_get().camera.uv_scale;
   }
   else {
+#  ifdef MAT_FILTER
+    uv = filter_pixel_position() / float2(textureSize(scene_color_tx, 0));
+#  else
     uv = gl_FragCoord.xy / float2(textureSize(scene_color_tx, 0));
+#  endif
   }
 #else
   if (use_explicit_vector > 0.5f) {

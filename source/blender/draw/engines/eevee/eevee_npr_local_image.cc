@@ -53,12 +53,24 @@ void DeferredLayer::sync_local_tree(const ObjectHandle &object, const bNodeSocke
       root = node.inputs.first();
       continue;
     }
-    if (!ELEM(node.type_legacy, SH_NODE_NPR_IMAGE_EXTEND, SH_NODE_NPR_IMAGE_BLUR)) {
+    if (!ELEM(node.type_legacy, SH_NODE_NPR_IMAGE_EXTEND, SH_NODE_NPR_IMAGE_BLUR,
+              SH_NODE_NPR_IMAGE_PASS)) {
       inst_.info_append_i18n("Connect a local NPR image pass to Passes");
       return;
     }
     root = node.inputs.first();
-    if (node.is_muted() || node.custom1 == 0) {
+    if (node.is_muted()) {
+      continue;
+    }
+    if (node.type_legacy == SH_NODE_NPR_IMAGE_PASS) {
+      auto *material = reinterpret_cast<blender::Material *>(node.id);
+      if (!inst_.filter_materials.sync_local_pass(material)) {
+        return;
+      }
+      ops.append({SH_NODE_NPR_IMAGE_PASS, 0, 1.0f, material, node.custom1});
+      continue;
+    }
+    if (node.custom1 == 0) {
       continue;
     }
     if (node.type_legacy == SH_NODE_NPR_IMAGE_EXTEND) {
@@ -124,8 +136,11 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       continue;
     }
     int padding = 0;
+    bool track_source = false;
     for (const LocalImageOp &op : job.ops) {
+      track_source |= op.material != nullptr;
       if (op.type == 2) {
+        track_source |= padding > 0;
         padding += op.radius;
       }
     }
@@ -144,13 +159,14 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     }
     TextureFromPool ping("NPR.Local.Ping"), pong("NPR.Local.Pong"), seeds("NPR.Local.Seeds");
     const eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
-    ping.acquire_2d(size, RenderBuffers::color_format, usage);
-    pong.acquire_2d(size, RenderBuffers::color_format, usage);
+    const int layers = track_source ? 2 : 1;
+    ping.acquire_2d_array(size, layers, RenderBuffers::color_format, usage);
+    pong.acquire_2d_array(size, layers, RenderBuffers::color_format, usage);
     if (padding > 0) {
-      seeds.acquire_2d(size, RenderBuffers::color_format, usage);
+      seeds.acquire_2d_array(size, 1, RenderBuffers::color_format, usage);
     }
-    gpu::Texture *source = pong;
-    gpu::Texture *target = ping;
+    Texture *source = std::addressof(pong);
+    Texture *target = std::addressof(ping);
     auto dispatch = [&](int type, int radius, float opacity) {
       PassSimple pass("NPR.Local.Image");
       pass.init();
@@ -158,10 +174,10 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("instance_tx", &buffers.hwrt_receiver_id_tx);
       pass.bind_texture("owner_tx", owner ? owner : buffers.hwrt_receiver_id_tx.gpu_texture());
       pass.bind_texture("depth_tx", &buffers.depth_tx);
-      pass.bind_texture("source_tx", source);
-      pass.bind_texture("seed_tx", type == 2 ? seeds.gpu_texture() : source);
+      pass.bind_texture("source_tx", source->gpu_texture());
+      pass.bind_texture("seed_tx", type == 2 ? seeds.gpu_texture() : source->gpu_texture());
       pass.bind_image("combined_img", buffers.combined_tx);
-      pass.bind_image("result_img", type == 1 ? seeds.gpu_texture() : target);
+      pass.bind_image("result_img", type == 1 ? seeds.gpu_texture() : target->gpu_texture());
       pass.push_constant("origin", origin);
       pass.push_constant("roi_size", size);
       pass.push_constant("instance_id", int(job.resource_id));
@@ -178,6 +194,12 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     };
     dispatch(0, 0, 1.0f);
     for (const LocalImageOp &op : job.ops) {
+      if (op.material) {
+        inst_.filter_materials.render_local_pass(
+            view, op.material, *source, *target, origin, size, op.domain);
+        std::swap(source, target);
+        continue;
+      }
       if (op.type == 2) {
         dispatch(1, op.radius, op.opacity);
       }

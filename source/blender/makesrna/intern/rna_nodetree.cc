@@ -10870,6 +10870,30 @@ static void def_cmp_lut(BlenderRNA *, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_sh_npr_image_pass(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem domains[] = {
+      {0, "ALL", 0, "Entire Image", "Shade all covered pixels of the previous pass"},
+      {1, "EXTENSION", 0, "Extension", "Shade only pixels added by Image Extend"},
+      {2, "SURFACE", 0, "Surface", "Shade only the original visible surface"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "domain", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, domains);
+  RNA_def_property_ui_text(prop, "Domain", "Pixels evaluated by this pass");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "material", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Material");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_EeveeFilterGraphNode_material_poll");
+  RNA_def_property_ui_text(prop, "Material", "Filter material with a single Filter Output image");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+}
+
 static void def_sh_npr_image_extend(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop = RNA_def_property(srna, "radius", PROP_INT, PROP_PIXEL);
@@ -16031,6 +16055,8 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeNPR_ImageSample", def_sh_image_sample);
   define("ShaderNode", "ShaderNodeNPR_ImageExtend", def_sh_npr_image_extend);
   define("ShaderNode", "ShaderNodeNPR_ImageBlur", def_sh_npr_image_blur);
+  define("ShaderNode", "ShaderNodeNPR_ImagePass", def_sh_npr_image_pass);
+  define("ShaderNode", "ShaderNodeNPR_PassInfo", nullptr);
   define("ShaderNode", "ShaderNodeNPR_ScreenDisplace", def_sh_npr_screen_displace);
   define("ShaderNode", "ShaderNodeForeachLightInput", def_sh_foreach_light_input);
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);

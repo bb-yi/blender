@@ -3729,11 +3729,15 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "void nodetree_filter_outputs(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
     frag_gen << "#if defined(MAT_FILTER)\n";
+    frag_gen << "  if (filter_local_passthrough()) { return; }\n";
     for (const int i : filter_outputs.index_range()) {
       frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i
                << "(kg, sd);\n";
       frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
                << ".rgb, saturate(filter_result_" << i << ".a));\n";
+      if (i == 0) {
+        frag_gen << "  if (filter_local_domain != 0) { filter_store_0.rgb *= filter_store_0.a; }\n";
+      }
       frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
                << "), filter_store_" << i << ");\n";
       if (i == 0) {

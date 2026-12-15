@@ -14,6 +14,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
 
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 
 #include "GPU_material.hh"
@@ -66,6 +67,7 @@ class FilterMaterialModule {
   Instance &inst_;
 
   blender::Vector<FilterPassEntry> entries_;
+  Map<blender::Material *, FilterPassEntry> local_entries_;
   Framebuffer framebuffer_ = {"FilterMaterial.Framebuffer"};
   Framebuffer geometry_line_input_fb_ = {"FilterMaterial.GeometryLines"};
   Texture ping_tx_ = {"FilterMaterial.Ping"};
@@ -92,6 +94,16 @@ class FilterMaterialModule {
                                  int layers);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
   bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry);
+  void draw_filter(draw::View &view,
+                   const FilterPassEntry &entry,
+                   gpu::Texture *scene_color_tx,
+                   gpu::Texture *aov_color_tx,
+                   gpu::Texture *aov_value_tx,
+                   int2 pass_extent,
+                   Texture &graph_input_tx,
+                   Texture &output_tx,
+                   int2 origin,
+                   int local_domain);
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
@@ -99,6 +111,14 @@ class FilterMaterialModule {
   void init();
   void begin_sync();
   void end_sync() {}
+  bool sync_local_pass(blender::Material *material);
+  void render_local_pass(draw::View &view,
+                         blender::Material *material,
+                         Texture &source,
+                         Texture &target,
+                         int2 origin,
+                         int2 size,
+                         int domain);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;

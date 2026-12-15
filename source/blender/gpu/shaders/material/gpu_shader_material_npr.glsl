@@ -453,6 +453,37 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 }
 
 [[node]]
+void node_npr_pass_info(TextureHandle &image,
+                        float4 &color,
+                        float &alpha,
+                        float3 &source_uv,
+                        float3 &target_uv,
+                        float3 &offset,
+                        float &distance_px,
+                        float3 &normal,
+                        float3 &tangent)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  image = TextureHandle_new(TEX_HANDLE_FILTER_GRAPH_INPUT, 0);
+  color = filter_local_color();
+  float2 extent = float2(filter_graph_output_extent());
+  offset = float3(filter_local_offset(), 0.0f);
+  target_uv = float3(filter_pixel_position() / extent, 0.0f);
+  source_uv = float3((filter_pixel_position() - offset.xy) / extent, 0.0f);
+#else
+  image = TEXTURE_HANDLE_DEFAULT;
+  color = float4(0.0f);
+  source_uv = float3(0.0f);
+  target_uv = float3(0.0f);
+  offset = float3(0.0f);
+#endif
+  alpha = color.a;
+  distance_px = length(offset);
+  normal = distance_px > 0.0f ? offset / distance_px : float3(0.0f);
+  tangent = float3(-normal.y, normal.x, 0.0f);
+}
+
+[[node]]
 void node_filter_graph_input(float index, TextureHandle &image)
 {
 #if defined(MAT_FILTER)

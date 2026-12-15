@@ -106,6 +106,44 @@ void register_node_type_sh_npr_image_passes()
     };
     bke::node_register_type(*type);
   }
+
+  static bke::bNodeType pass;
+  sh_node_type_base(&pass, "ShaderNodeNPR_ImagePass"_ustr, SH_NODE_NPR_IMAGE_PASS);
+  pass.enum_name_legacy = "NPR_IMAGE_PASS";
+  pass.ui_name = "Image Pass";
+  pass.ui_description = "Run a Filter material on this object's local NPR image";
+  pass.nclass = NODE_CLASS_DISTORT;
+  pass.add_ui_poll = npr_shader_nodes_poll;
+  pass.declare = blur.declare;
+  pass.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+    layout.prop(ptr, "material", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
+    layout.prop(ptr, "domain", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
+  };
+  bke::node_register_type(pass);
+
+  static bke::bNodeType info;
+  sh_node_type_base(&info, "ShaderNodeNPR_PassInfo"_ustr, SH_NODE_NPR_PASS_INFO);
+  info.enum_name_legacy = "NPR_PASS_INFO";
+  info.ui_name = "NPR Pass Info";
+  info.ui_description = "Previous local image and screen-space coordinates of the visible contour";
+  info.nclass = NODE_CLASS_INPUT;
+  info.add_ui_poll = filter_eevee_shader_nodes_poll;
+  info.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+    b.add_output<nodes::decl::Color>("Color"_ustr).description("Straight color at this pixel");
+    b.add_output<nodes::decl::Float>("Alpha"_ustr);
+    b.add_output<nodes::decl::Vector>("Source UV"_ustr).description("Original source in screen UVs");
+    b.add_output<nodes::decl::Vector>("Target UV"_ustr).description("Current pixel in screen UVs");
+    b.add_output<nodes::decl::Vector>("Offset"_ustr).description("Target minus source in pixels");
+    b.add_output<nodes::decl::Float>("Distance"_ustr).description("Distance to source in pixels");
+    b.add_output<nodes::decl::Vector>("Normal"_ustr).description("Outward screen-space direction");
+    b.add_output<nodes::decl::Vector>("Tangent"_ustr).description("Normal rotated 90 degrees counterclockwise");
+  };
+  info.gpu_fn = [](GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *in,
+                   GPUNodeStack *out) -> int {
+    return GPU_stack_link(mat, node, "node_npr_pass_info", in, out);
+  };
+  bke::node_register_type(info);
 }
 
 }  // namespace blender

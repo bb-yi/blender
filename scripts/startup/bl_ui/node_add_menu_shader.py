@@ -365,6 +365,7 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
             ["Generated", "Normal", "UV", "Object", "Camera", "Window", "Reflection"],
         )
         self.node_operator(layout, "ShaderNodeSceneColor", poll=filter_eevee_shader_nodes_poll(context))
+        self.node_operator(layout, "ShaderNodeNPR_PassInfo", poll=filter_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeUVAlongStroke", poll=line_style_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeUVMap", poll=object_material_shader_nodes_poll(context))
         self.node_operator_with_outputs(
@@ -993,6 +994,7 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "ShaderNodeNPR_ScreenDisplace", poll=npr_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeNPR_ImageExtend", poll=npr_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeNPR_ImageBlur", poll=npr_shader_nodes_poll(context))
+        self.node_operator(layout, "ShaderNodeNPR_ImagePass", poll=npr_shader_nodes_poll(context))
         self.node_operator(
             layout,
             "ShaderNodeImageToClosure",

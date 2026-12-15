@@ -44,6 +44,9 @@ int2 npr_image_extent();
 
 #ifdef MAT_FILTER
 int2 filter_graph_output_extent();
+float2 filter_pixel_position();
+float4 filter_local_color();
+float2 filter_local_offset();
 bool TextureHandle_stores_transmittance_alpha(TextureHandle tex);
 int2 filter_output_extent();
 #endif

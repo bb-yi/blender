@@ -737,6 +737,8 @@ class DeferredLayer : DeferredLayerBase {
     int type;
     int radius;
     float opacity;
+    blender::Material *material = nullptr;
+    int domain = 0;
   };
   struct LocalImageJob {
     uint resource_id;

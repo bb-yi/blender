@@ -21,7 +21,12 @@ void node_render_info([[resource_table]] KernelGlobals &kg, ShadingData &sd, out
   resolution = float3(width, height, 0.0f);
 #ifdef GPU_FRAGMENT_SHADER
   float2 extent = max(float2(width, height), float2(1.0f));
-  float2 uv = gl_FragCoord.xy / extent;
+#  ifdef MAT_FILTER
+  float2 pixel = filter_pixel_position();
+#  else
+  float2 pixel = gl_FragCoord.xy;
+#  endif
+  float2 uv = pixel / extent;
   frag_coord = float3(uv * eevee_uniform_data_get().camera.uv_scale + eevee_uniform_data_get().camera.uv_bias,
                       gl_FragCoord.z);
 #  if defined(MAT_DEFERRED_NPR)
@@ -34,7 +39,7 @@ void node_render_info([[resource_table]] KernelGlobals &kg, ShadingData &sd, out
   /* World and ordinary surface shading use the main render extent. */
   float2 buffer_extent = max(float2(eevee_uniform_data_get().film.render_extent), float2(1.0f));
 #  endif
-  buffer_uv = float3(gl_FragCoord.xy / buffer_extent, 0.0f);
+  buffer_uv = float3(pixel / buffer_extent, 0.0f);
 #else
   frag_coord = float3(0.0f);
   buffer_uv = float3(0.0f);

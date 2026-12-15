@@ -20,7 +20,24 @@ float4 local_sample(int2 p)
   if (any(lessThan(p, int2(0))) || any(greaterThanEqual(p, roi_size))) {
     return LOCAL_OUTSIDE;
   }
-  return texelFetch(source_tx, p, 0);
+  return texelFetch(source_tx, int3(p, 0), 0);
+}
+
+/* Track the original surface even through successive extensions and filters. */
+int2 source_offset(int2 p)
+{
+  if (textureSize(source_tx, 0).z > 1) {
+    return int2(texelFetch(source_tx, int3(p, 1), 0).xy);
+  }
+  return int2(0);
+}
+
+void store_pixel(int2 p, float4 color, int2 delta)
+{
+  imageStore(result_img, int3(p, 0), color);
+  if (imageSize(result_img).z > 1) {
+    imageStore(result_img, int3(p, 1), float4(float2(delta), 0.0f, 0.0f));
+  }
 }
 
 float4 extend_row(int2 p)
@@ -36,16 +53,17 @@ float4 extend_row(int2 p)
   return LOCAL_OUTSIDE;
 }
 
-float4 extend_column(int2 p, float4 center)
+void extend_column(int2 p, float4 center)
 {
   if (center.a >= 0.0f || owns_pixel(origin + p)) {
-    return center;
+    store_pixel(p, center, source_offset(p));
+    return;
   }
   int best = radius * radius + 1;
   int2 best_p = p;
   float target_depth = texelFetch(depth_tx, origin + p, 0).r;
   for (int y = max(-radius, -p.y); y <= min(radius, roi_size.y - p.y - 1); y++) {
-    float4 seed = texelFetch(seed_tx, p + int2(0, y), 0);
+    float4 seed = texelFetch(seed_tx, int3(p + int2(0, y), 0), 0);
     int dx = int(seed.x);
     int d2 = dx * dx + y * y;
     if (seed.a < 0.0f || d2 >= best) {
@@ -53,12 +71,13 @@ float4 extend_column(int2 p, float4 center)
     }
     int2 q = p + int2(dx, y);
     /* The main depth buffer uses reverse Z. */
-    if (texelFetch(depth_tx, origin + q, 0).r >= target_depth) {
+    if (texelFetch(depth_tx, origin + q - source_offset(q), 0).r >= target_depth) {
       best = d2;
       best_p = q;
     }
   }
-  return best <= radius * radius ? local_sample(best_p) * opacity : LOCAL_OUTSIDE;
+  float4 color = best <= radius * radius ? local_sample(best_p) * opacity : LOCAL_OUTSIDE;
+  store_pixel(p, color, p - best_p + source_offset(best_p));
 }
 
 float4 blur_axis(int2 p, float4 center, int2 axis)
@@ -92,18 +111,19 @@ void main()
     color.a = 1.0f - color.a;
     bool member = owns_pixel(screen_p) &&
                   (tree_id == 0 || texelFetch(owner_tx, screen_p, 0).r == uint(tree_id));
-    imageStore(result_img, p, member ? color : LOCAL_OUTSIDE);
+    store_pixel(p, member ? color : LOCAL_OUTSIDE, int2(0));
     return;
   }
   float4 center = local_sample(p);
   if (operation == 1) {
-    imageStore(result_img, p, extend_row(p));
+    imageStore(result_img, int3(p, 0), extend_row(p));
   }
   else if (operation == 2) {
-    imageStore(result_img, p, extend_column(p, center));
+    extend_column(p, center);
   }
   else if (operation == 3 || operation == 4) {
-    imageStore(result_img, p, blur_axis(p, center, operation == 3 ? int2(1, 0) : int2(0, 1)));
+    store_pixel(p, blur_axis(p, center, operation == 3 ? int2(1, 0) : int2(0, 1)),
+                source_offset(p));
   }
   else if (center.a >= 0.0f) {
     float4 result = float4(center.rgb, 1.0f - center.a);
