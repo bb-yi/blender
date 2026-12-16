@@ -1,0 +1,49 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#pragma once
+
+#include "gpu_shader_material_interface.bsl.hh"
+
+[[node]]
+void node_decal_info([[resource_table]] KernelGlobals &kg,
+                     ShadingData &sd,
+                     float3 &uv,
+                     float3 &generated,
+                     float3 &position,
+                     float3 &surface_normal,
+                     float3 &tangent,
+                     float3 &bitangent,
+                     float3 &direction,
+                     float &facing,
+                     float &edge_distance,
+                     float &depth,
+                     float &screen_size,
+                     float &random)
+{
+  position = sd.P;
+  surface_normal = sd.N;
+  random = kg.object_infos_get(sd).random;
+#ifdef MAT_DECAL
+  generated = sd.decal_uvw;
+  uv = float3(generated.xy, 0.0f);
+  tangent = sd.decal_tangent.xyz;
+  bitangent = cross(surface_normal, tangent) * sd.decal_tangent.w;
+  direction = sd.decal_direction;
+  facing = dot(surface_normal, -direction);
+  edge_distance = 1.0f - 2.0f * max(abs(generated.x - 0.5f), abs(generated.y - 0.5f));
+  depth = 1.0f - generated.z;
+  screen_size = sd.decal_screen_size;
+#else
+  generated = float3(0.0f);
+  uv = float3(0.0f);
+  tangent = float3(0.0f);
+  bitangent = float3(0.0f);
+  direction = float3(0.0f);
+  facing = 0.0f;
+  edge_distance = 0.0f;
+  depth = 0.0f;
+  screen_size = 0.0f;
+#endif
+}

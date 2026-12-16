@@ -93,17 +93,13 @@ struct LightAccumulation {
   int light_accumulation_count;
 };
 
-namespace eevee {
-struct DecalInputs {
-  [[sampler(DECAL_CHANNELS_TEX_SLOT)]] sampler2DArray decal_channels_tx;
-  [[sampler(DECAL_NORMAL_TEX_SLOT)]] sampler2D decal_normal_tx;
-};
-}  // namespace eevee
-
 struct ShadingData {
-  packed_float4 decal_color;
-  packed_float3 decal_normal;
-  packed_float3 decal_parameters;
+#ifdef MAT_DECAL
+  packed_float3 decal_uvw;
+  packed_float4 decal_tangent;
+  packed_float3 decal_direction;
+  float decal_screen_size;
+#endif
   /** Fragment coordinate. */
   float4 frag_co;
   /** World position. */
@@ -299,57 +295,6 @@ struct KernelGlobals {
     return {};
   }
 };
-
-#ifdef MAT_RECEIVE_DECALS
-void receive_decals(KernelGlobals &kg,
-                    const ShadingData &sd,
-                    float4 &base_color,
-                    float &metallic,
-                    float &roughness,
-                    float &specular_ior_level,
-                    float3 &N)
-{
-  [[resource_table]] const eevee::DecalInputs &decals = resource_table_get(eevee::DecalInputs);
-  const int2 texel = int2(sd.frag_co.xy);
-  if ((kg.object_infos_get(sd).flag & OBJECT_HIDE_DECALS) == 0 &&
-      textureSize(decals.decal_channels_tx, 0).x > 1)
-  {
-#ifdef MAT_DECAL_COLOR
-    {
-      float4 color = texelFetch(decals.decal_channels_tx, int3(texel, 0), 0);
-      base_color.rgb = color.rgb + (1.0f - color.a) * base_color.rgb;
-    }
-#endif
-#ifdef MAT_DECAL_ROUGHNESS
-    {
-      float4 value = texelFetch(decals.decal_channels_tx, int3(texel, 1), 0);
-      roughness = value.r + (1.0f - value.a) * roughness;
-    }
-#endif
-#ifdef MAT_DECAL_METALLIC
-    {
-      float4 value = texelFetch(decals.decal_channels_tx, int3(texel, 2), 0);
-      metallic = value.r + (1.0f - value.a) * metallic;
-    }
-#endif
-#ifdef MAT_DECAL_NORMAL
-    {
-      float3 delta = texelFetch(decals.decal_normal_tx, texel, 0).xyz;
-      float3 perturbed = normalize_fallback(N + delta, N);
-      if (dot(perturbed, sd.Ng) > 0.0f) {
-        N = perturbed;
-      }
-    }
-#endif
-#ifdef MAT_DECAL_SPECULAR
-    {
-      float4 value = texelFetch(decals.decal_channels_tx, int3(texel, 3), 0);
-      specular_ior_level = value.r + (1.0f - value.a) * specular_ior_level;
-    }
-#endif
-  }
-}
-#endif
 
 #if defined(NPR_SHADER) || defined(MAT_FILTER)
 float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 offset, bool texel_offset);

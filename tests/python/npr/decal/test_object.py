@@ -16,20 +16,25 @@ assert decal.type == 'EMPTY' and decal.empty_display_type == 'DECAL'
 assert not decal.material_slots and decal.data is None
 assert bpy.ops.material.new.poll() and not bpy.ops.object.material_slot_add.poll()
 assert decal.name == 'Decal' and tuple(decal.decal_size) == (1, 1, 0.25)
-assert decal.decal_write_color and not decal.decal_write_specular
-decal.decal_write_specular = True
+assert not decal.decal_override_normal and decal.decal_settings.write_normal
+decal.decal_override_normal = True
+decal.decal_settings.normal = 0.25
 outliner = next(area.spaces.active for area in bpy.context.screen.areas if area.type == 'OUTLINER')
 assert outliner.use_filter_object_decal
 outliner.use_filter_object_decal = False
 assert outliner.use_filter_object_empty and not outliner.use_filter_object_decal
 material = bpy.data.materials.new('Paint')
-assert material.decal_receive_roughness and material.decal_receive_color
+info = material.node_tree.nodes.new('ShaderNodeDecalInfo')
+assert list(info.outputs.keys()) == ['UV', 'Generated', 'Position', 'Surface Normal', 'Tangent',
+                                     'Bitangent', 'Direction', 'Facing', 'Edge Distance', 'Depth',
+                                     'Screen Size', 'Random']
+assert material.decal_receive_roughness and material.decal_receive_diffuse
 decal.decal_material = material
 assert decal.active_material == material and material.users == 1
 decal.decal_size = (3, 2, 1)
 decal.decal_sort_order = -2
 decal.decal_opacity = 0.5
-decal.decal_write_metallic = True
+material.decal_settings.add_emission = True
 duplicate = decal.copy()
 bpy.context.collection.objects.link(duplicate)
 assert material.users == 2
@@ -47,8 +52,8 @@ with tempfile.TemporaryDirectory() as folder:
     decal = bpy.data.objects[name]
     assert tuple(decal.decal_size) == (3, 2, 1)
     assert decal.decal_opacity == 0.5 and decal.decal_sort_order == -2
-    assert decal.decal_write_metallic and decal.decal_write_color
-    assert decal.decal_write_specular
+    assert decal.decal_override_normal and decal.decal_settings.normal == 0.25
+    assert decal.decal_material.decal_settings.add_emission
     material = bpy.data.materials['Paint']
     assert decal.decal_material == material and material.users == 1
     graph = bpy.context.evaluated_depsgraph_get()

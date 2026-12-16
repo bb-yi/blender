@@ -475,9 +475,20 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
         mat = context.material
 
         draw_material_surface_settings(layout, mat)
-        col = layout.column(heading="Decal Response")
-        for channel in ("color", "roughness", "metallic", "normal", "specular"):
-            col.prop(mat, "decal_receive_" + channel)
+        ob = context.object
+        if ob and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL':
+            from .properties_data_empty import draw_decal_channels
+            settings = mat.decal_settings
+            layout.prop(settings, "use_channels", text="Individual Channels")
+            if settings.use_channels:
+                draw_decal_channels(layout, settings)
+            layout.prop(settings, "combine_normal")
+            layout.prop(settings, "add_emission")
+        elif mat.surface_render_method == 'DITHERED':
+            from .properties_data_empty import DECAL_CHANNELS
+            col = layout.column(heading="Decal Response")
+            for channel in DECAL_CHANNELS:
+                col.prop(mat, "decal_receive_" + channel)
 
 
 class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):

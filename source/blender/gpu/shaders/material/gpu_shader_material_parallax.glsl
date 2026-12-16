@@ -41,12 +41,16 @@ bool parallax_tangent_basis(KernelGlobals &kg, ShadingData &sd, float4 tangent, 
     return false;
   }
 
+#ifndef MAT_DECAL
   tangent *= (FrontFacing ? 1.0f : -1.0f);
+#endif
   N = parallax_safe_normalize(sd.Ni);
   T = parallax_safe_normalize(tangent.xyz);
   T = cross(N, parallax_safe_normalize(cross(T, N)));
   B = tangent.w * parallax_safe_normalize(cross(N, T));
+#ifndef MAT_DECAL
   B *= (kg.object_infos_get(sd).flag & OBJECT_NEGATIVE_SCALE) != 0 ? -1.0f : 1.0f;
+#endif
   return true;
 #else
   T = float3(1.0f, 0.0f, 0.0f);

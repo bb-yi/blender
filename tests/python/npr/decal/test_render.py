@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Blender Authors
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Compare camera-visible decal channels against directly authored Principled inputs."""
+"""Compare projected shading against independently authored surface closures."""
 
 from math import pi
 from pathlib import Path
@@ -100,6 +100,13 @@ def test_geometry_nodes_instances():
         check(rgb(passes), outside, 'hidden prototype between instances')
         check(rgb(passes, 0.29), (outside[2], 0, 0), 'first instance')
         check(rgb(passes, 0.71), (0, outside[2], 0), 'second instance')
+        # A second instance level must preserve the inner instance attributes.
+        outer = nodes.new('GeometryNodeGeometryToInstance')
+        links.new(store.outputs['Geometry'], outer.inputs['Geometry'])
+        links.new(outer.outputs['Instances'], group_output.inputs['Geometry'])
+        nested = render(scene, Path(folder), 'nested')
+        check(rgb(nested, 0.29), rgb(passes, 0.29), 'nested red')
+        check(rgb(nested, 0.71), rgb(passes, 0.71), 'nested green')
         realize = nodes.new('GeometryNodeRealizeInstances')
         links.new(store.outputs['Geometry'], realize.inputs['Geometry'])
         links.new(realize.outputs['Geometry'], group_output.inputs['Geometry'])
@@ -134,6 +141,21 @@ def test_geometry_nodes_instances():
         expected = colors[:, :3] * outside[2] * opacity[:, None] + outside * (1 - opacity[:, None])
         np.testing.assert_allclose(samples, expected, atol=0.025)
 
+        # Read an arbitrary named vector through the shader's Vector output. Permuting
+        # the channels makes a stale color attribute or a constant fallback fail.
+        vector = point_mesh.attributes.new('wheel_tint_xyz', 'FLOAT_VECTOR', 'POINT')
+        vectors = colors[:, [1, 0, 2]].copy()
+        vectors[:, 2] = 0.25
+        vector.data.foreach_set('vector', vectors.astype('f').ravel())
+        point_mesh.update()
+        decal_attribute.attribute_name = vector.name
+        decal_material.node_tree.links.new(
+            decal_attribute.outputs['Vector'], decal_shader.inputs['Base Color'])
+        grid = render(scene, Path(folder), 'vector-grid')['Diffuse Color']
+        samples = np.stack([grid[c][22:222:4, 2::4] for c in 'RGB'], axis=-1).reshape(-1, 3)
+        expected = vectors * outside[2] * opacity[:, None] + outside * (1 - opacity[:, None])
+        np.testing.assert_allclose(samples, expected, atol=0.025)
+
 
 scene = setup_scene()
 bpy.context.view_layer.use_pass_diffuse_color = True
@@ -162,22 +184,22 @@ with tempfile.TemporaryDirectory() as folder:
     ground.receives_decals = False
     check(rgb(render(scene, directory, 'object-mask')), blue, 'object mask')
     ground.receives_decals = True
-    receiver.decal_receive_color = False
+    receiver.decal_receive_diffuse = False
     check(rgb(render(scene, directory, 'material-mask')), blue, 'material mask')
-    receiver.decal_receive_color = True
+    receiver.decal_receive_diffuse = True
     decal.location.z = 1
     check(rgb(render(scene, directory, 'depth')), blue, 'depth clip')
     decal.location.z = 0
     decal.rotation_euler.x = pi
     check(rgb(render(scene, directory, 'backface')), blue, 'backface')
     decal.rotation_euler.x = 0
-    decal.decal_edge_fade = 1
+    info = material.node_tree.nodes.new('ShaderNodeDecalInfo')
+    material.node_tree.links.new(info.outputs['Edge Distance'], shader.inputs['Alpha'])
     result = render(scene, directory, 'edges')
     assert 0.05 < rgb(result, 0.68)[0] < 0.5, rgb(result, 0.68)
-    decal.decal_edge_fade = 0
-    decal.decal_screen_fade = 1
+    material.node_tree.links.new(info.outputs['Screen Size'], shader.inputs['Alpha'])
     check(rgb(render(scene, directory, 'screen')), (red + blue) * 0.5, 'screen fade')
-    decal.decal_screen_fade = 0
+    material.node_tree.nodes.remove(info)
 
     upper = decal.copy()
     scene.collection.objects.link(upper)
@@ -216,15 +238,29 @@ with tempfile.TemporaryDirectory() as folder:
     check(rgb(render(scene, directory, 'object-property')), red * 0.25 + blue * 0.75, 'property')
     material.node_tree.nodes.remove(attribute)
 
+    # A default surface should flatten an existing normal map. Combine must keep its detail.
+    receiver_normal = receiver.node_tree.nodes.new('ShaderNodeNormalMap')
+    receiver_normal.inputs['Color'].default_value = (0.8, 0.5, 0.9, 1)
+    receiver.node_tree.links.new(receiver_normal.outputs[0], base.inputs['Normal'])
+    result = render(scene, directory, 'replace-normal')
+    check(pixel(result, 'Normal', 'XYZ'), (0, 0, 1), 'flatten')
+    check(pixel(result, 'Normal', 'XYZ', u=0.1), (0.6, 0, 0.8), 'outside')
+    material.decal_settings.combine_normal = True
+    result = render(scene, directory, 'combine-normal')
+    check(pixel(result, 'Normal', 'XYZ'), (0.6, 0, 0.8), 'combine')
+    material.decal_settings.combine_normal = False
+    receiver.node_tree.nodes.remove(receiver_normal)
     base.inputs['Metallic'].default_value = 1
-    decal.decal_write_metallic = True
     result = render(scene, directory, 'metal')
     check(rgb(result), red, 'metal to dielectric')
     check(rgb(result, 0.1), (0, 0, 0), 'preserved metal')
     base.inputs['Metallic'].default_value = 0
-    decal.decal_write_metallic = False
-    decal.decal_write_color = False
-    decal.decal_write_normal = True
+    settings = material.decal_settings
+    settings.use_channels = True
+    settings.write_reflection = False
+    settings.write_diffuse = False
+    settings.write_emission = False
+    settings.write_roughness = False
     normal = material.node_tree.nodes.new('ShaderNodeNormalMap')
     normal.inputs['Color'].default_value = (0.8, 0.5, 0.9, 1)
     material.node_tree.links.new(normal.outputs[0], shader.inputs['Normal'])
@@ -238,28 +274,47 @@ with tempfile.TemporaryDirectory() as folder:
     result = render(scene, directory, 'mirrored-normal')
     check(pixel(result, 'Normal', 'XYZ'), (0, -0.6, 0.8), 'mirrored normal')
 
-    # A narrow highlight distinguishes the roughness effect from simple color compositing.
+    # Use an independent GGX lobe. Changing Principled roughness also recomputes its
+    # integrated reflectance, which a roughness-only write must preserve.
     bpy.ops.object.light_add(type='SUN', location=(0, 0, 4))
     bpy.context.object.data.energy = 2
-    decal.decal_write_normal = False
-    base.inputs['Roughness'].default_value = 0.8
-    for channel, socket, target in [('roughness', 'Roughness', 0.4),
-                                    ('specular', 'Specular IOR Level', 0.0)]:
-        write = 'decal_write_' + channel
+    settings.write_normal = False
+    glossy = []
+    for mat in (receiver, material):
+        tree = mat.node_tree
+        bsdf = tree.nodes.new('ShaderNodeBsdfAnisotropic')
+        bsdf.distribution = 'GGX'
+        tree.links.new(bsdf.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+        glossy.append(bsdf)
+    bottom, top = glossy
+    bottom.inputs['Color'].default_value = (0.25, 0.3, 0.6, 1)
+    bottom.inputs['Roughness'].default_value = 0.8
+    top.inputs['Color'].default_value = (0.65, 0.3, 0.1, 1)
+    top.inputs['Roughness'].default_value = 0.4
+    bpy.context.view_layer.use_pass_glossy_color = True
+    bpy.context.view_layer.use_pass_glossy_direct = True
+    for channel, target_pass, preserved_pass in [
+            ('roughness', 'Glossy Direct', 'Glossy Color'),
+            ('reflection', 'Glossy Color', 'Glossy Direct')]:
+        write = 'write_' + channel
         receive = 'decal_receive_' + channel
-        original = base.inputs[socket].default_value
-        shader.inputs[socket].default_value = target
-        setattr(decal, write, True)
-        projected = pixel(render(scene, directory, channel))
+        setattr(settings, write, True)
+        result = render(scene, directory, channel)
         setattr(receiver, receive, False)
-        masked = pixel(render(scene, directory, channel + '-masked'))
-        setattr(decal, write, False)
-        base.inputs[socket].default_value = target
-        reference = pixel(render(scene, directory, channel + '-reference'))
-        assert abs(reference[0] - masked[0]) > 0.01, (channel, reference, masked)
-        assert np.allclose(projected, reference, rtol=0.04, atol=0.003), (channel, projected, reference)
-        base.inputs[socket].default_value = original
+        before = render(scene, directory, channel + '-masked')
+        setattr(settings, write, False)
+        ground.data.materials[0] = material
+        reference = render(scene, directory, channel + '-reference')
+        ground.data.materials[0] = receiver
         setattr(receiver, receive, True)
+        # Compare with the same lobe directly assigned to the mesh. EEVEE applies the
+        # BRDF lookup to Glossy Color, so changing a node input also changes its weight.
+        expected = pixel(reference, target_pass, 'RGB')
+        assert abs(expected[0] - pixel(before, target_pass, 'RGB')[0]) > 0.01
+        np.testing.assert_allclose(pixel(result, target_pass, 'RGB'), expected,
+                                   rtol=0.04, atol=0.003, err_msg=channel)
+        for name, components in [(preserved_pass, 'RGB'), ('Normal', 'XYZ')]:
+            check(pixel(result, name, components), pixel(before, name, components), name)
 print('Decal rendering passed', gpu.platform.backend_type_get())
 test_geometry_nodes_instances()
 print('Decal Geometry Nodes instances passed')

@@ -4,33 +4,159 @@
 
 #pragma once
 
+#include "eevee_gbuffer_read.bsl.hh"
+#include "eevee_gbuffer_write.bsl.hh"
 #include "eevee_geom_decal.bsl.hh"
 #include "eevee_nodetree_frag_lib.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
+#include "eevee_sampling_lib.bsl.hh"
+#include "eevee_surf_common.bsl.hh"
 
 namespace eevee {
 
 struct DecalSurface {
   [[sampler(RAYCAST_DEPTH_TEX_SLOT)]] sampler2D decal_depth_tx;
   [[sampler(PREPASS_NORMAL_TEX_SLOT)]] sampler2D decal_surface_tx;
+  [[image(GBUF_HEADER_SLOT, read_write, UINT_32)]] uimage2DArray header_img;
+  [[image(GBUF_CLOSURE_SLOT, read_write, UNORM_10_10_10_2)]] image2DArray closure_img;
+  [[image(GBUF_NORMAL_SLOT, read_write, UNORM_16_16)]] image2DArray normal_img;
+  [[image(DECAL_RADIANCE_SLOT, read_write, SFLOAT_16_16_16_16)]] image2D radiance_img;
+
+  ClosureUndetermined read_bin(gbuffer::Header header, int2 texel, uchar bin) const
+  {
+    gbuffer::ClosurePacking cl = {};
+    cl.mode = header.bin_type(bin);
+    if (cl.mode == gbuffer::GBUF_NONE || cl.mode == gbuffer::GBUF_UNLIT) {
+      return ClosureUndetermined{};
+    }
+    int layer = int(header.bin_to_layer(bin));
+    int normal_id = int(header.tangent_space_id(uint(layer)));
+    cl.N = gbuffer::normal_unpack(imageLoad(normal_img, int3(texel, normal_id)).xy);
+    cl.data0 = imageLoad(closure_img, int3(texel, layer));
+    if (cl.use_data1()) {
+      cl.data1 = imageLoad(closure_img, int3(texel, layer + int(header.closure_len())));
+    }
+    return gbuffer::detail::unpack_closure(cl);
+  }
+
+  void store(int2 texel, gbuffer::Packed data)
+  {
+    imageStore(header_img, int3(texel, 0), uint4(data.header));
+    imageStore(normal_img, int3(texel, 0), data.normal[0].xyyy);
+    imageStore(closure_img, int3(texel, 0), data.closure[0]);
+    imageStore(closure_img, int3(texel, 1), data.closure[1]);
+    for (int i = 2; i < 6; i++) [[unroll]] {
+      if ((uint(data.used_layers) & (1u << uint(i - 2))) != 0u) {
+        imageStore(closure_img, int3(texel, i), data.closure[i]);
+      }
+    }
+    if (flag_test(data.used_layers, NORMAL_DATA_1)) {
+      imageStore(normal_img, int3(texel, 1), data.normal[1].xyyy);
+    }
+    if (flag_test(data.used_layers, NORMAL_DATA_2)) {
+      imageStore(normal_img, int3(texel, 2), data.normal[2].xyyy);
+    }
+  }
 };
 
-struct DecalOut {
-  [[frag_color(0)]] float4 color;
-  [[frag_color(1)]] float4 roughness;
-  [[frag_color(2)]] float4 metallic;
-  [[frag_color(3)]] float4 specular;
-  [[frag_color(4)]] float4 normal;
+/* A glossy-only material starts in bin zero. Match lobes by type before blending. */
+struct DecalLobes {
+  ClosureUndetermined diffuse;
+  ClosureUndetermined glossy;
+  ClosureUndetermined coat;
+
+  void insert(ClosureUndetermined cl)
+  {
+    if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
+      diffuse = cl;
+    }
+    if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
+      if (glossy.type == CLOSURE_NONE_ID) {
+        glossy = cl;
+      }
+      else {
+        coat = cl;
+      }
+    }
+  }
 };
+
+ClosureUndetermined decal_mix(ClosureUndetermined base,
+                              ClosureUndetermined paint,
+                              float weight,
+                              float random)
+{
+  if (base.type == CLOSURE_NONE_ID) {
+    paint.color *= weight;
+    return paint;
+  }
+  if (paint.type == CLOSURE_NONE_ID) {
+    base.color *= 1.0f - weight;
+    return base;
+  }
+  if (dot(base.N, paint.N) > 0.999999f &&
+      (base.type == CLOSURE_BSDF_DIFFUSE_ID ||
+       (abs(base.data.x - paint.data.x) < 0.001f && !closure_is_anisotropic(base) &&
+        !closure_is_anisotropic(paint))))
+  {
+    base.color = mix(base.color, paint.color, weight);
+    return base;
+  }
+  /* Only sample competing lobes, never the projected mask or receiver coverage. */
+  Reservoir<ClosureUndetermined> reservoir;
+  reservoir.reset(random);
+  base.color *= 1.0f - weight;
+  paint.color *= weight;
+  reservoir.add(base, base.weight());
+  reservoir.add(paint, paint.weight());
+  ClosureUndetermined result = reservoir.data;
+  result.color *= reservoir.get_final_weight();
+  return result;
+}
+
+ClosureUndetermined decal_channels_mix(ClosureUndetermined base,
+                                       ClosureUndetermined paint,
+                                       float3 weights,
+                                       float3 N,
+                                       float3 fallback_N,
+                                       bool combine)
+{
+  if (base.type == CLOSURE_NONE_ID) {
+    return base;
+  }
+  float3 normal = fallback_N;
+  if (paint.type != CLOSURE_NONE_ID) {
+    base.color = mix(base.color, paint.color, weights.x);
+    base.data.x = mix(base.data.x, paint.data.x, weights.y);
+    normal = paint.N;
+  }
+  if (weights.z > 0.0f) {
+    if (combine) {
+      normal = safe_normalize(base.N + (normal - N));
+    }
+    base.N = safe_normalize(mix(base.N, normal, weights.z));
+  }
+  return base;
+}
 
 [[fragment]] void surf_decal([[resource_table]] KernelGlobals &kg,
                              [[resource_table]] const DecalProjection &decal,
-                             [[resource_table]] const DecalSurface &surface,
+                             [[resource_table]] DecalSurface &surface,
+                             [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                             [[resource_table]] RenderPassOutput &render_passes,
+                             [[resource_table]] const Uniform &uni,
+                             [[resource_table]] const Sampling &sampling,
+                             [[resource_table]] const UtilityTexture &util_tx,
                              [[in]] const DecalInterp &interp,
-                             [[frag_coord]] const float4 frag_co,
-                             [[out]] DecalOut &frag_out)
+                             [[frag_coord]] const float4 frag_co)
 {
   int2 texel = int2(frag_co.xy);
+  gbuffer::Header header = gbuffer::Header::from_data(imageLoad(surface.header_img, int3(texel, 0)).r);
+  int channels = int(header.decal_response()) & decal.decal_channels;
+  if (channels == 0) {
+    return;
+  }
+
   float depth = reverse_z::read(texelFetch(surface.decal_depth_tx, texel, 0).r);
   float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
   float3 P = kg.view.get(0).point_screen_to_world(float3(uv, depth));
@@ -54,26 +180,80 @@ struct DecalOut {
   sd.N = N;
   sd.Ni = N;
   sd.Ng = N;
-  attrib_load(DecalPoint{q + 0.5f, float4(T, hand)});
-  nodetree_surface(kg, sd, 0.0f);
-  float4 fade = decal.decal_fade;
-  float a = sd.decal_color.a * fade.x;
-  if (fade.y > 0.0f) {
-    float edge = max(abs(q.x), max(abs(q.y), abs(q.z)));
-    a *= smoothstep(0.0f, fade.y, 1.0f - 2.0f * edge);
+  sd.npr_diffusion_weight = 1.0f;
+  sd.decal_uvw = q + 0.5f;
+  sd.decal_tangent = float4(T, hand);
+  sd.decal_direction = -normalize(object.model[2].xyz);
+  sd.decal_screen_size = interp.screen_size;
+  attrib_load(DecalPoint{sd.decal_uvw, sd.decal_tangent});
+  float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+  float random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+  nodetree_surface(kg, sd, random);
+  float alpha = saturate(1.0f - average(sd.transmittance));
+  float weight = alpha * decal.decal_opacity.x;
+  if (weight <= 0.0f) {
+    return;
   }
-  if (fade.z > 0.0f) {
-    a *= smoothstep(0.0f, fade.z, facing);
+  float alpha_rcp = safe_rcp(alpha);
+  if ((channels & 16) != 0) {
+    float4 radiance = imageLoad(surface.radiance_img, texel);
+    float a = weight * decal.decal_opacity.y;
+    float3 emission = sd.emission * alpha_rcp;
+    radiance.rgb = (decal.decal_modes & 4) != 0 ? radiance.rgb + emission * a :
+                                                  mix(radiance.rgb, emission, a);
+    imageStore(surface.radiance_img, texel, radiance);
+    render_passes.store_color(texel, uni.uniform_buf.render_pass.emission_id, float4(radiance.rgb, 1.0f));
   }
-  if (fade.w > 0.0f) {
-    a *= smoothstep(0.0f, fade.w, interp.screen_size);
+  if ((channels & 15) == 0) {
+    return;
   }
-  int channels = decal.decal_channels;
-  frag_out.color = float4(sd.decal_color.rgb, 1.0f) * ((channels & 1) != 0 ? a : 0.0f);
-  frag_out.roughness = float4(sd.decal_parameters.x, 0, 0, 1) * ((channels & 2) != 0 ? a : 0.0f);
-  frag_out.metallic = float4(sd.decal_parameters.y, 0, 0, 1) * ((channels & 4) != 0 ? a : 0.0f);
-  frag_out.specular = float4(sd.decal_parameters.z, 0, 0, 1) * ((channels & 16) != 0 ? a : 0.0f);
-  frag_out.normal = float4(sd.decal_normal - N, 1.0f) * ((channels & 8) != 0 ? a : 0.0f);
+  gbuffer::InputClosures result = {};
+  for (int i = 0; i < 3; i++) [[unroll]] {
+    if (kg.pipe.closure_bin_count > i) [[static_branch]] {
+      result.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
+    }
+  }
+  bool complete = (channels & 15) == 15 && (decal.decal_modes & 3) == 0;
+  float3 old_N = gbuffer::normal_unpack(imageLoad(surface.normal_img, int3(texel, 0)).xy);
+  float3 Ng = header.geometry_normal(old_N);
+  if (!complete || weight < 1.0f) {
+    DecalLobes base = {};
+    DecalLobes paint = {};
+    for (int i = 0; i < 3; i++) [[unroll]] {
+      base.insert(surface.read_bin(header, texel, uchar(i)));
+      paint.insert(result.closure[i]);
+    }
+    if (complete) {
+      float rng = fract(random + kg.object_infos_get(sd).random + 0.381966f);
+      result.closure[0] = decal_mix(base.diffuse, paint.diffuse, weight, rng);
+      result.closure[1] = decal_mix(base.glossy, paint.glossy, weight, rng);
+      result.closure[2] = decal_mix(base.coat, paint.coat, weight, rng);
+    }
+    else {
+      float4 w = decal.decal_influence * weight;
+      w *= float4((channels & 1) != 0 ? 1.0f : 0.0f,
+                  (channels & 2) != 0 ? 1.0f : 0.0f,
+                  (channels & 4) != 0 ? 1.0f : 0.0f,
+                  (channels & 8) != 0 ? 1.0f : 0.0f);
+      bool combine = (decal.decal_modes & 2) != 0;
+      float3 fallback_N = paint.diffuse.type != CLOSURE_NONE_ID ? paint.diffuse.N :
+                          paint.glossy.type != CLOSURE_NONE_ID ? paint.glossy.N : N;
+      result.closure[0] = decal_channels_mix(base.diffuse, paint.diffuse, float3(w.x, 0.0f, w.w), N, fallback_N, combine);
+      result.closure[1] = decal_channels_mix(base.glossy, paint.glossy, w.zyw, N, fallback_N, combine);
+      result.closure[2] = decal_channels_mix(base.coat, paint.coat, w.zyw, N, fallback_N, combine);
+    }
+    if (result.closure[0].type == CLOSURE_NONE_ID) {
+      result.closure[0] = result.closure[1];
+      result.closure[1] = result.closure[2];
+      result.closure[2] = ClosureUndetermined{};
+    }
+  }
+  gbuffer::Packed data = gbuffer::pack(gbuf_params, result, Ng, N, Thickness::zero(),
+                                       header.use_object_id(), header.use_surface_depth(), 0.0f);
+  gbuffer::Header output_header = gbuffer::Header::from_data(data.header);
+  output_header.decal_response_set(header.decal_response());
+  data.header = output_header.raw();
+  surface.store(texel, data);
 }
 
 }  // namespace eevee

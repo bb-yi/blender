@@ -404,9 +404,24 @@ struct Header {
   {
     return flag_test(this->header_, 1u << 19u);
   }
+
+  /* Ordinary surfaces share bits 16..18 with NPR direct flags and bit 27 with NPR
+   * diffusion. Bit 19 distinguishes the two layouts. Bit 28 holds emission response. */
+  uint decal_response() const
+  {
+    if (this->has_npr_payload()) {
+      return 0u;
+    }
+    return ((this->header_ >> 16u) & 7u) | ((this->header_ >> 24u) & 24u);
+  }
+  void decal_response_set(uint mask)
+  {
+    this->header_ |= ((mask & 7u) << 16u) | ((mask & 24u) << 24u);
+  }
+
   bool has_surface_diffusion() const
   {
-    return flag_test(this->header_, 1u << 27u);
+    return this->has_npr_payload() && flag_test(this->header_, 1u << 27u);
   }
   void surface_diffusion_set(bool value)
   {
@@ -418,7 +433,7 @@ struct Header {
   }
   bool npr_direct_enabled(uint bin) const
   {
-    return flag_test(this->header_, 1u << (16u + bin));
+    return this->has_npr_payload() && flag_test(this->header_, 1u << (16u + bin));
   }
   void npr_direct_set(uint bin, bool value)
   {

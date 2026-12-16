@@ -114,6 +114,7 @@ set(SRC
   nodes/node_shader_shader_info.cc
   nodes/node_shader_screenspace_info.cc
   nodes/node_shader_scene_color.cc
+  nodes/node_shader_decal_info.cc
   nodes/node_shader_object_info.cc
   nodes/node_shader_object_transform.cc
   nodes/node_shader_output_outline_shell.cc

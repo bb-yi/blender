@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DNA_ID.h"
+#include "DNA_decal_types.h"
 #include "DNA_defs.h"
 #include "DNA_listBase.h"
 
@@ -564,6 +565,7 @@ struct Material {
   char stencil_mode = MA_STENCIL_STANDARD;
   char decal_exclude = 0;
   float outline_shell_alpha_threshold = 0.5f;
+  DecalSettings decal_settings;
 };
 
 #ifdef __cplusplus

@@ -386,8 +386,7 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
   }
 #endif
 
-  bool use_diffuse = GPU_material_flag_get(mat, GPU_MATFLAG_DECAL_RECEIVER) ||
-                     in[SOCK_SHEEN_WEIGHT_ID].socket_not_zero() ||
+  bool use_diffuse = in[SOCK_SHEEN_WEIGHT_ID].socket_not_zero() ||
                      (in[SOCK_METALLIC_ID].socket_not_one() &&
                       in[SOCK_TRANSMISSION_WEIGHT_ID].socket_not_one());
   bool use_subsurf = in[SOCK_SUBSURFACE_WEIGHT_ID].socket_not_zero() && use_diffuse;
@@ -433,8 +432,7 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
                                           (in[SOCK_BASE_COLOR_ID].might_be_tinted() ||
                                            coat_might_be_tinted);
 
-  bool specular_might_be_tinted = GPU_material_flag_get(mat, GPU_MATFLAG_DECAL_RECEIVER) ||
-                                  might_have_tinted_specular(
+  bool specular_might_be_tinted = might_have_tinted_specular(
       in[SOCK_BASE_COLOR_ID], in[SOCK_METALLIC_ID], in[SOCK_SPECULAR_TINT_ID]);
   specular_might_be_tinted |= coat_might_be_tinted;
   /* Multiscatter GGX can tint the reflection lobe. See `bsdf_lut`. */

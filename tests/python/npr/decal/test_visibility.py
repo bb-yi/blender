@@ -87,10 +87,40 @@ with tempfile.TemporaryDirectory() as folder:
     front_alpha.default_value = 0.0
     compare('empty', 1.0, 1.0)
     rear.hide_render = False
+    cutout = front_mat.node_tree.nodes.new('ShaderNodeTexChecker')
+    cutout.inputs['Scale'].default_value = 8
+    front_mat.node_tree.links.new(cutout.outputs['Fac'], front_alpha)
+    compare('cutout', 0.5, 1.0)
+    z, _, _ = capture('cutout-depth')
+    assert 0.3 < (z < 6.5).mean() < 0.7
+    front_mat.node_tree.nodes.remove(cutout)
     front_mat.surface_render_method = 'BLENDED'
     front_alpha.default_value = 0.5
     compare('forward', 1.0, 1.0)
     front_alpha.default_value = 1.0
     compare('forward-solid', 1.0, 1.0)
+
+    front_mat.surface_render_method = 'DITHERED'
+    rear.hide_render = True
+    tree = front_mat.node_tree
+    mask = tree.nodes.new('ShaderNodeMixShader')
+    mask.inputs[0].default_value = 0.5
+    tree.links.new(tree.nodes.new('ShaderNodeBsdfTransparent').outputs[0], mask.inputs[1])
+    tree.links.new(tree.nodes['Principled BSDF'].outputs[0], mask.inputs[2])
+    tree.links.new(mask.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    compare('transparent-closure', 0.5, 0.5)
+    scene.eevee.taa_render_samples = 8
+    for frame in (1, 7):
+        scene.frame_set(frame)
+        front.location.x = frame * 0.08
+        decal.hide_render = True
+        z0, rgb0, a0 = capture(f'multi-{frame}-off')
+        decal.hide_render = False
+        z, rgb, a = capture(f'multi-{frame}-on')
+        np.testing.assert_array_equal(z, z0)
+        np.testing.assert_array_equal(a, a0)
+        assert 0.35 < a.mean() < 0.65
+        np.testing.assert_allclose(rgb[..., 0], rgb0[..., 1] * 0.25, atol=0.008)
+        np.testing.assert_allclose(rgb[..., 1], rgb0[..., 1] * 0.75, atol=0.008)
 
 print('Decal visibility passed', gpu.platform.backend_type_get())

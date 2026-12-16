@@ -152,7 +152,7 @@ enum eGPUMaterialFlag : uint64_t {
   /** This Forward variant can render all its outputs without receiving direct-light shadows. */
   GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT = (1ull << 42),
   GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT = (1ull << 43),
-  /** Preserve Principled inputs that receiver decals can change at run time. */
+  /** Write the per-material decal response into visible GBuffer samples. */
   GPU_MATFLAG_DECAL_RECEIVER = (1ull << 44),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),

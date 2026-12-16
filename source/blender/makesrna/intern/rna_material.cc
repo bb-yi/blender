@@ -124,6 +124,23 @@ const EnumPropertyItem rna_enum_material_shader_compile_status_items[] = {
 
 namespace blender {
 
+static void rna_DecalSettings_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
+{
+  if (ptr->owner_id->id_type() == ID_OB) {
+    DEG_id_tag_update(ptr->owner_id, ID_RECALC_TRANSFORM);
+    WM_main_add_notifier(NC_OBJECT | ND_DRAW, ptr->owner_id);
+  }
+  else {
+    DEG_id_tag_update(ptr->owner_id, ID_RECALC_SHADING);
+    WM_main_add_notifier(NC_MATERIAL | ND_SHADING, ptr->owner_id);
+  }
+}
+
+static std::optional<std::string> rna_DecalSettings_path(const PointerRNA * /*ptr*/)
+{
+  return "decal_settings";
+}
+
 static void rna_Material_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
 {
   Material *ma = id_cast<Material *>(ptr->owner_id);
@@ -1167,8 +1184,40 @@ static void rna_def_material_lineart(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_GPENCIL | ND_SHADING, "rna_MaterialLineArt_update");
 }
 
+static void rna_def_decal_settings(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "DecalSettings", nullptr);
+  RNA_def_struct_ui_text(srna, "Decal Settings", "Projected surface contribution");
+  RNA_def_struct_path_func(srna, "rna_DecalSettings_path");
+  const auto channel = [srna](const char *name, const char *toggle, const char *label, int bit) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_FLOAT, PROP_FACTOR);
+    RNA_def_property_range(p, 0.0f, 1.0f);
+    RNA_def_property_ui_text(p, label, "Contribution of this channel to the receiving surface");
+    RNA_def_property_update(p, 0, "rna_DecalSettings_update");
+    p = RNA_def_property(srna, toggle, PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(p, nullptr, "channels", bit);
+    RNA_def_property_ui_text(p, label, "Write this channel to the receiving surface");
+    RNA_def_property_update(p, 0, "rna_DecalSettings_update");
+  };
+  channel("diffuse", "write_diffuse", "Diffuse Color", DECAL_COLOR);
+  channel("roughness", "write_roughness", "Roughness", DECAL_ROUGHNESS);
+  channel("reflection", "write_reflection", "Reflection Color", DECAL_REFLECTION);
+  channel("normal", "write_normal", "Normal", DECAL_NORMAL);
+  channel("emission", "write_emission", "Emission", DECAL_EMISSION);
+  const auto toggle = [srna](const char *name, const char *label, const char *description) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(p, nullptr, name, 1);
+    RNA_def_property_ui_text(p, label, description);
+    RNA_def_property_update(p, 0, "rna_DecalSettings_update");
+  };
+  toggle("use_channels", "Individual Channels", "Adjust individual contributions instead of mixing the complete surface");
+  toggle("combine_normal", "Combine Normal", "Layer projected normal detail over the receiver normal");
+  toggle("add_emission", "Add Emission", "Add light to the existing emission");
+}
+
 void RNA_def_material(BlenderRNA *brna)
 {
+  rna_def_decal_settings(brna);
   StructRNA *srna;
   PropertyRNA *prop;
 
@@ -1442,17 +1491,21 @@ void RNA_def_material(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Eevee Domain", "How Eevee should interpret this material");
   RNA_def_property_update(prop, 0, "rna_Material_eevee_domain_update");
 
+  prop = RNA_def_property(srna, "decal_settings", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "DecalSettings");
+  RNA_def_property_ui_text(prop, "Decal Write", "Surface data written by this projector");
+
   const auto decal_response = [srna](const char *name, const char *label, int bit) {
     PropertyRNA *p = RNA_def_property(srna, name, PROP_BOOLEAN, PROP_NONE);
     RNA_def_property_boolean_negative_sdna(p, nullptr, "decal_exclude", bit);
     RNA_def_property_ui_text(p, label, "Allow projected decals to affect this channel");
     RNA_def_property_update(p, 0, "rna_Material_update");
   };
-  decal_response("decal_receive_color", "Base Color", DECAL_COLOR);
+  decal_response("decal_receive_diffuse", "Diffuse Color", DECAL_COLOR);
   decal_response("decal_receive_roughness", "Roughness", DECAL_ROUGHNESS);
-  decal_response("decal_receive_metallic", "Metallic", DECAL_METALLIC);
+  decal_response("decal_receive_reflection", "Reflection Color", DECAL_REFLECTION);
   decal_response("decal_receive_normal", "Normal", DECAL_NORMAL);
-  decal_response("decal_receive_specular", "Specular IOR Level", DECAL_SPECULAR);
+  decal_response("decal_receive_emission", "Emission", DECAL_EMISSION);
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);

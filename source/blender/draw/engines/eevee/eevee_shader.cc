@@ -2580,10 +2580,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   info.compilation_constant(
       gpu::shader::Type::int_t, "closure_bin_len", max(1, closure_bin_count));
 
-  if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) {
-    if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
-      /* NPR reads the already-written material GBuffer, so it cannot be specialized to the
-       * NPR tree's own closures. */
+  if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_DECAL)) {
+    if (pipeline_type != MAT_PIPE_DEFERRED) {
+      /* Readers must handle the receiver's layout independently of their own closures. */
       info.compilation_constant(gpu::shader::Type::bool_t, "gbuffer_has_reflection", true);
       info.compilation_constant(gpu::shader::Type::bool_t, "gbuffer_has_refraction", true);
       info.compilation_constant(gpu::shader::Type::bool_t, "gbuffer_has_subsurface", true);
@@ -2618,7 +2617,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
 
     bool use_simple_layout = false;
-    if (closure_bin_count == 2 && pipeline_type != MAT_PIPE_DEFERRED_NPR) {
+    if (closure_bin_count == 2 && pipeline_type == MAT_PIPE_DEFERRED) {
       /* In a lot of cases, we can predict that we do not need the extra GBuffer layers. This
        * simplifies the shader code and improves compilation time (see #145347). */
       const bool colorless_reflection = !GPU_material_flag_get(
@@ -2719,24 +2718,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                                  use_ao_node,
                                                  use_raycast,
                                                  use_additional_data);
-  if (decal_mask) {
-    info.define("MAT_RECEIVE_DECALS");
-    if (decal_mask & DECAL_COLOR) {
-      info.define("MAT_DECAL_COLOR");
-    }
-    if (decal_mask & DECAL_ROUGHNESS) {
-      info.define("MAT_DECAL_ROUGHNESS");
-    }
-    if (decal_mask & DECAL_METALLIC) {
-      info.define("MAT_DECAL_METALLIC");
-    }
-    if (decal_mask & DECAL_NORMAL) {
-      info.define("MAT_DECAL_NORMAL");
-    }
-    if (decal_mask & DECAL_SPECULAR) {
-      info.define("MAT_DECAL_SPECULAR");
-    }
-    add_create_info_and_reserve(info, slots, "eevee_DecalInputs");
+  if (pipeline_type == MAT_PIPE_DEFERRED) {
+    const bool unsupported = GPU_material_principled_npr_v2_has(gpumat) ||
+                             GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT);
+    info.compilation_constant(gpuType::int_t, "decal_response_mask", unsupported ? 0 : decal_mask);
   }
   if (shell_self_occlusion) {
     add_create_info_and_reserve(info, slots, "eevee_OutlineShellOcclusionData");
@@ -3368,8 +3353,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       else if (attr.is_hair_length || attr.is_hair_intercept) {
         attr_load << "0.0";
       }
-      else {
+      else if (attr.type == CD_AUTO_FROM_NAME && attr.name[0] == '\0' && !attr.is_default_color) {
         attr_load << "float4(domain.uvw.xy, 0.0, 1.0)";
+      }
+      else {
+        attr_load << "float4(0.0)";
       }
       attr_load << ";\n";
     }
@@ -4311,13 +4299,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       !outline_shell && !stencil_writer_surface && probe_capture == MAT_PROBE_NONE && !npr_tree &&
       nodetree)
   {
-    nodetree->ensure_topology_cache();
-    const bNode *output = ntreeShaderOutputNode(nodetree, SHD_OUTPUT_EEVEE);
-    const bNodeSocket *surface = output ? output->input_by_identifier("Surface"_ustr) : nullptr;
-    if (surface && surface->link && surface->link->fromnode->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
-      decal_mask = 31 & ~blender_mat->decal_exclude;
-      graph_key = uint64_t(decal_mask);
-    }
+    decal_mask = DECAL_ALL & ~blender_mat->decal_exclude;
+    graph_key = uint64_t(decal_mask);
   }
   const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
                                            blender_mat->blend_flag;
@@ -4730,25 +4713,18 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
       break;
     }
 
-    case MAT_PIPE_DECAL: {
-      r_info.pipeline_state()
-          .primitive(GPU_PRIM_TRIS)
-          .state(GPU_WRITE_COLOR, GPU_BLEND_ALPHA_PREMULT, GPU_CULL_NONE, GPU_DEPTH_NONE,
-                 GPU_STENCIL_NONE, GPU_STENCIL_OP_NONE, GPU_VERTEX_LAST)
-          .viewports(1)
-          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
-          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
-          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
-          .color_format(gpu::TextureTargetFormat::UNORM_8_8_8_8)
-          .color_format(gpu::TextureTargetFormat::SFLOAT_16_16_16_16);
-      break;
-    }
+    case MAT_PIPE_DECAL:
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()
           .primitive(GPU_PRIM_TRIS)
-          .state(GPU_WRITE_NONE, GPU_BLEND_NONE, GPU_CULL_NONE, GPU_DEPTH_NONE,
-                 GPU_STENCIL_NONE, GPU_STENCIL_OP_NONE, GPU_VERTEX_LAST)
+          .state(pipeline_type == MAT_PIPE_DECAL ? GPU_WRITE_COLOR : GPU_WRITE_NONE,
+                 GPU_BLEND_NONE,
+                 GPU_CULL_NONE,
+                 GPU_DEPTH_NONE,
+                 GPU_STENCIL_NONE,
+                 GPU_STENCIL_OP_NONE,
+                 GPU_VERTEX_LAST)
           .viewports(1);
       break;
     }

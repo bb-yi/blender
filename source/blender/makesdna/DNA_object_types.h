@@ -17,6 +17,7 @@
 
 #include "DNA_ID.h"
 #include "DNA_action_types.h" /* bAnimVizSettings */
+#include "DNA_decal_types.h"
 #include "DNA_defs.h"
 #include "DNA_listBase.h"
 #include "DNA_vec_defaults.h"
@@ -205,14 +206,6 @@ enum eObject_EmptyDrawType : char {
   OB_EMPTY_CONE = 7,
   OB_EMPTY_IMAGE = 8,
   OB_EMPTY_DECAL = 9,
-};
-
-enum eDecalChannel : int {
-  DECAL_COLOR = 1 << 0,
-  DECAL_ROUGHNESS = 1 << 1,
-  DECAL_METALLIC = 1 << 2,
-  DECAL_NORMAL = 1 << 3,
-  DECAL_SPECULAR = 1 << 4,
 };
 
 /**
@@ -539,12 +532,11 @@ struct Object {
   struct Material *decal_material = nullptr;
   float decal_size[3] = {1.0f, 1.0f, 0.25f};
   float decal_opacity = 1.0f;
-  float decal_edge_fade = 0.0f;
-  float decal_angle_fade = 0.1f;
-  float decal_screen_fade = 0.0f;
   int decal_sort_order = 0;
-  int decal_channels = DECAL_COLOR;
+  int decal_override = 0;
+  DecalSettings decal_settings;
   int hide_decals = 0;
+  char _pad_decal[4] = {};
   /** A boolean field, with each byte 1 if corresponding material is linked to object. */
   char *matbits = nullptr;
   /** Copy of mesh, curve & meta struct member of same name (keep in sync). */

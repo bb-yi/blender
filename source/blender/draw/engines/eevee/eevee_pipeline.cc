@@ -2025,7 +2025,6 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
   gbuffer_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst.pipelines.utility_tx);
   gbuffer_ps_.bind_texture(OBJECT_ID_TEX_SLOT, &inst.render_buffers.object_id_tx);
   gbuffer_ps_.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst.render_buffers.prepass_normal_tx);
-  inst.decals.bind_resources(gbuffer_ps_);
 
   gbuffer_ps_.bind_resources(inst.uniform_data);
   gbuffer_ps_.bind_resources(inst.sampling);
@@ -2302,6 +2301,13 @@ void DeferredLayer::end_sync(bool is_first_pass,
                              bool next_layer_has_transmission)
 {
   is_first_pass_ = is_first_pass;
+  composite_decals_ = this == &inst_.pipelines.deferred.opaque_layer_ && closure_count_ > 0 &&
+                      inst_.decals.has_draws();
+  if (composite_decals_) {
+    classify_ps_.init();
+    closure_bits_ |= inst_.decals.closure_bits();
+    closure_count_ = max_ii(closure_count_, to_gbuffer_bin_count(closure_bits_));
+  }
   prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
                     inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_);
 
@@ -2348,7 +2354,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
     {
       gpu::Shader *sh = inst_.shaders.static_shader_get(
           GPU_stencil_export_support() ? DEFERRED_TILE_CLASSIFY : DEFERRED_TILE_CLASSIFY_FALLBACK);
-      PassMain::Sub &sub = gbuffer_ps_.sub("StencilClassify");
+      /* Decals can change the number of closures after the final material replay. */
+      PassMain &classification = composite_decals_ ? classify_ps_ : gbuffer_ps_;
+      PassMain::Sub &sub = classification.sub("StencilClassify");
       sub.subpass_transition(GPU_ATTACHMENT_WRITE, /* Needed for depth test. */
                              {GPU_ATTACHMENT_IGNORE,
                               GPU_ATTACHMENT_READ, /* Header. */
@@ -2867,12 +2875,11 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     /* Keep the stencil values produced by the 5.1-style material stencil prepass. Replaying the
      * pass here would run against the already-filled depth buffer and can prevent behind-surface
      * writers from restoring the mask before readers shade in the GBuffer pass. */
-    inst_.decals.render(render_view, extent, is_first_pass_);
     inst_.gbuffer.bind(inst_.pipelines.forward.gbuffer_framebuffer(gbuffer_fb),
                        false,
                        !has_stencil_,
                        inst_.pipelines.forward.coverage_enabled());
-    inst_.raytracing.submit_material_pass(gbuffer_ps_, render_view);
+    submit_gbuffer(render_view);
     if (shader_info_hardware_shadow_layers_ > 0) {
       inst_.shadows.log_consumer(render_view, "material", "ray_visibility");
     }
@@ -3633,6 +3640,15 @@ void DeferredLayer::render_prepass_only(View &render_view, Framebuffer &prepass_
   }
 }
 
+void DeferredLayer::submit_gbuffer(View &view)
+{
+  inst_.raytracing.submit_material_pass(gbuffer_ps_, view);
+  if (composite_decals_) {
+    inst_.decals.render(view, inst_.render_buffers.extent_get());
+    inst_.manager->submit(classify_ps_, view);
+  }
+}
+
 void DeferredLayer::render_gbuffer_only(View &render_view,
                                         Framebuffer &prepass_fb,
                                         Framebuffer &gbuffer_fb)
@@ -3653,7 +3669,7 @@ void DeferredLayer::render_gbuffer_only(View &render_view,
   inst_.hiz_buffer.swap_layer();
   inst_.hiz_buffer.update();
   inst_.gbuffer.bind(gbuffer_fb, false, !has_stencil_);
-  inst_.raytracing.submit_material_pass(gbuffer_ps_, render_view);
+  submit_gbuffer(render_view);
 }
 
 void DeferredPipeline::render_dlss_guides(View &view, Framebuffer &framebuffer)

@@ -68,7 +68,9 @@ def run():
     decal = bpy.context.object
     decal.decal_size = (2, 2, 0.25)
     decal.decal_material = bpy.data.materials.new('Paint')
-    color = decal.active_material.node_tree.nodes['Principled BSDF'].inputs['Base Color']
+    paint = decal.active_material.node_tree.nodes['Principled BSDF']
+    paint.inputs['Specular IOR Level'].default_value = 0
+    color = paint.inputs['Base Color']
     color.default_value = (1, 0, 0, 1)
     yield from expect('add', 0)
     decal.location.x = 2
@@ -77,9 +79,10 @@ def run():
     yield from expect('restore', 0)
     color.default_value = (0, 1, 0, 1)
     yield from expect('edit', 1)
-    decal.decal_write_color = False
+    decal.decal_override_diffuse = True
+    decal.decal_settings.write_diffuse = False
     yield from expect('disable', 2)
-    decal.decal_write_color = True
+    decal.decal_settings.write_diffuse = True
     yield from expect('enable', 1)
     bpy.data.objects.remove(decal, do_unlink=True)
     yield from expect('remove', 2)

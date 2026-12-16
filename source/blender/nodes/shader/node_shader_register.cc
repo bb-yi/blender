@@ -115,6 +115,7 @@ void register_shader_nodes()
   register_node_type_sh_shader_info();
   register_node_type_sh_screenspace_info();
   register_node_type_sh_scene_color();
+  register_node_type_sh_decal_info();
   register_node_type_sh_object_info();
   register_node_type_sh_object_transform();
   register_node_type_sh_output_outline_shell();

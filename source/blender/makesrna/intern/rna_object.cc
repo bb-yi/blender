@@ -121,7 +121,7 @@ const EnumPropertyItem rna_enum_object_empty_drawtype_items[] = {
     {OB_EMPTY_SPHERE, "SPHERE", ICON_SPHERE, "Sphere", ""},
     {OB_EMPTY_CONE, "CONE", ICON_CONE, "Cone", ""},
     {OB_EMPTY_IMAGE, "IMAGE", ICON_FILE_IMAGE, "Image", ""},
-    {OB_EMPTY_DECAL, "DECAL", ICON_MOD_UVPROJECT, "Decal", "Project a material along local -Z"},
+    {OB_EMPTY_DECAL, "DECAL", ICON_DECAL, "Decal", "Project a material along local -Z"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -3631,28 +3631,26 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Sort Order", "Higher values project over lower values");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
 
-  const auto decal_factor = [srna](const char *name, const char *label, const char *description) {
-    PropertyRNA *p = RNA_def_property(srna, name, PROP_FLOAT, PROP_FACTOR);
-    RNA_def_property_range(p, 0, 1);
-    RNA_def_property_ui_text(p, label, description);
-    RNA_def_property_update(p, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
-  };
-  decal_factor("decal_opacity", "Opacity", "Multiply material alpha by this value");
-  decal_factor("decal_edge_fade", "Edge Fade", "Fade distance as a fraction of each half extent");
-  decal_factor("decal_angle_fade", "Angle Fade", "Fade at grazing angles using the normal cosine");
-  decal_factor("decal_screen_fade", "Screen Fade", "Fade below this fraction of the screen size");
+  prop = RNA_def_property(srna, "decal_opacity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0, 1);
+  RNA_def_property_ui_text(prop, "Blend Factor", "Multiply the projected material's alpha by this factor");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
 
-  const auto decal_channel = [srna](const char *name, const char *label, int bit) {
+  prop = RNA_def_property(srna, "decal_settings", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "DecalSettings");
+  RNA_def_property_ui_text(prop, "Decal Write", "Surface data written by this projector");
+
+  const auto override_channel = [srna](const char *name, const char *label, int bit) {
     PropertyRNA *p = RNA_def_property(srna, name, PROP_BOOLEAN, PROP_NONE);
-    RNA_def_property_boolean_sdna(p, nullptr, "decal_channels", bit);
-    RNA_def_property_ui_text(p, label, "Project this channel onto receiving surfaces");
+    RNA_def_property_boolean_sdna(p, nullptr, "decal_override", bit);
+    RNA_def_property_ui_text(p, label, "Override this part of the material's decal settings");
     RNA_def_property_update(p, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
   };
-  decal_channel("decal_write_color", "Base Color", DECAL_COLOR);
-  decal_channel("decal_write_roughness", "Roughness", DECAL_ROUGHNESS);
-  decal_channel("decal_write_metallic", "Metallic", DECAL_METALLIC);
-  decal_channel("decal_write_normal", "Normal", DECAL_NORMAL);
-  decal_channel("decal_write_specular", "Specular IOR Level", DECAL_SPECULAR);
+  override_channel("decal_override_diffuse", "Diffuse Color", DECAL_COLOR);
+  override_channel("decal_override_roughness", "Roughness", DECAL_ROUGHNESS);
+  override_channel("decal_override_reflection", "Reflection Color", DECAL_REFLECTION);
+  override_channel("decal_override_normal", "Normal", DECAL_NORMAL);
+  override_channel("decal_override_emission", "Emission", DECAL_EMISSION);
 
   prop = RNA_def_property(srna, "receives_decals", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "hide_decals", 1);

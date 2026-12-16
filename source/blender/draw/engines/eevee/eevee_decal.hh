@@ -9,7 +9,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "draw_handle.hh"
 #include "draw_pass.hh"
-#include "eevee_defines.hh"
+#include "eevee_material.hh"
 
 struct GPUMaterial;
 
@@ -25,17 +25,21 @@ class DecalModule {
     int order;
     int channels;
     float3 size;
-    float4 fade;
+    float4 influence;
+    float2 opacity;
+    int modes;
+    float3 center;
+    float3 radius;
   };
 
   Instance &inst_;
   Map<blender::Material *, GPUMaterial *> materials_;
   Vector<Projector> projectors_;
   draw::PassSimple pass_ = {"Decals"};
-  draw::Texture channels_tx_ = {"Decal.Channels"};
-  draw::Texture normal_tx_ = {"Decal.Normal"};
+  eClosureBits closure_bits_ = CLOSURE_NONE;
   draw::Framebuffer fb_ = {"Decals"};
   bool enabled_ = false;
+  int draw_count_ = 0;
 
  public:
   explicit DecalModule(Instance &inst) : inst_(inst) {}
@@ -43,7 +47,7 @@ class DecalModule {
   void begin_sync();
   void sync_object(const draw::ObjectRef &ref);
   void end_sync();
-  void render(draw::View &view, int2 extent, bool opaque);
+  void render(draw::View &view, int2 extent);
 
   bool enabled() const
   {
@@ -55,12 +59,9 @@ class DecalModule {
     return !projectors_.is_empty();
   }
 
-  void bind_resources(draw::PassMain &pass)
+  eClosureBits closure_bits() const
   {
-    if (enabled_) {
-      pass.bind_texture(DECAL_CHANNELS_TEX_SLOT, &channels_tx_);
-      pass.bind_texture(DECAL_NORMAL_TEX_SLOT, &normal_tx_);
-    }
+    return closure_bits_;
   }
 };
 

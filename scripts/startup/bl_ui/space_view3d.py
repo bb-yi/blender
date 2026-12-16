@@ -2821,7 +2821,7 @@ class VIEW3D_MT_empty_add(Menu):
         layout.operator("object.empty_add", text="Cube", icon='CUBE').type = 'CUBE'
         layout.operator("object.empty_add", text="Sphere", icon='SPHERE').type = 'SPHERE'
         layout.operator("object.empty_add", text="Cone", icon='CONE').type = 'CONE'
-        layout.operator("object.empty_add", text="Decal", icon='MOD_UVPROJECT').type = 'DECAL'
+        layout.operator("object.empty_add", text="Decal", icon='DECAL').type = 'DECAL'
 
 
 class VIEW3D_MT_add(Menu):

@@ -40,6 +40,7 @@ float4 closure_to_rgba(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
 namespace eevee {
 
 struct SurfaceDeferred {
+  [[compilation_constant]] int decal_response_mask;
   /* Everything is stored inside a two layered target, one for each format. This is to fit the
    * limitation of the number of images we can bind on a single shader. */
   [[image(GBUF_CLOSURE_SLOT, write, UNORM_10_10_10_2)]] image2DArray gbuf_closure_img;
@@ -271,6 +272,14 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
   srt.write_header_data(out_texel, GBUF_NPR_DIRECT_GAIN_LAYER, rgb9e5_encode(npr_direct_gains));
   gbuf.header = npr_header.raw();
 #endif
+
+  if (srt.decal_response_mask != 0) [[static_branch]] {
+    if (!flag_test(ob_flag, OBJECT_HIDE_DECALS) && sd.holdout == 0.0f) {
+      gbuffer::Header receiver = gbuffer::Header::from_data(gbuf.header);
+      receiver.decal_response_set(uint(srt.decal_response_mask));
+      gbuf.header = receiver.raw();
+    }
+  }
 
   /* Output header and first closure using frame-buffer attachment. */
   frag_out.gbuf_header = gbuf.header;

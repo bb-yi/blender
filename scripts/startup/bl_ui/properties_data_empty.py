@@ -6,6 +6,27 @@ from bpy.types import Panel
 from bpy.app.translations import contexts as i18n_contexts
 
 
+DECAL_CHANNELS = ("diffuse", "reflection", "roughness", "normal", "emission")
+
+
+def draw_decal_channels(layout, settings, ob=None):
+    layout.use_property_split = False
+    for channel in DECAL_CHANNELS:
+        row = layout.row(align=True)
+        if ob:
+            override = "decal_override_" + channel
+            row.prop(ob, override, text="")
+            row = row.row(align=True)
+            row.active = getattr(ob, override)
+        toggle = "write_" + channel
+        row.prop(settings, toggle, text="")
+        value = row.row(align=True)
+        value.active = getattr(settings, toggle)
+        value.prop(settings, channel, slider=True)
+        if ob and getattr(ob, override) and channel in {'normal', 'emission'}:
+            layout.prop(settings, "combine_normal" if channel == 'normal' else "add_emission")
+
+
 class DataButtonsPanel:
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
@@ -33,12 +54,17 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
             layout.prop(ob, "decal_size")
             layout.prop(ob, "decal_opacity")
             layout.prop(ob, "decal_sort_order")
-            col = layout.column(heading="Write")
-            for channel in ("color", "roughness", "metallic", "normal", "specular"):
-                col.prop(ob, "decal_write_" + channel)
-            layout.prop(ob, "decal_edge_fade")
-            layout.prop(ob, "decal_angle_fade")
-            layout.prop(ob, "decal_screen_fade")
+            if ob.decal_material:
+                settings = ob.decal_material.decal_settings
+                layout.prop(settings, "use_channels", text="Individual Channels")
+                if settings.use_channels:
+                    draw_decal_channels(layout, settings)
+                layout.prop(settings, "combine_normal")
+                layout.prop(settings, "add_emission")
+                header, body = layout.panel("decal_object_override", default_closed=True)
+                header.label(text="Object Overrides")
+                if body:
+                    draw_decal_channels(body, ob.decal_settings, ob)
             return
         layout.prop(ob, "empty_display_size", text="Size")
 

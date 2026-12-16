@@ -36,7 +36,11 @@ void node_bump(float strength,
 {
   N = normalize(N);
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+#ifdef MAT_DECAL
+  dist *= invert;
+#else
   dist *= FrontFacing ? invert : -invert;
+#endif
 
   float3 dPdx = gpu_dfdx(sd.P) * derivative_scale_get(kg);
   float3 dPdy = gpu_dfdy(sd.P) * derivative_scale_get(kg);

@@ -735,6 +735,9 @@ class DeferredLayer : DeferredLayerBase {
   bool has_screen_displace_ = false;
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;
+  bool composite_decals_ = false;
+  PassMain classify_ps_{"Decal Classification"};
+  void submit_gbuffer(View &view);
 
  public:
   DeferredLayer(Instance &inst) : DeferredLayerBase(inst), inst_(inst)

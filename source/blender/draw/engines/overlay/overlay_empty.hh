@@ -130,7 +130,8 @@ class Empties : Overlay {
         box[axis] *= 0.5f * ob.decal_size[axis];
       }
       call_buffers_.cube_buf.append(ExtraInstanceData(box, color, 1.0f), select_id);
-      box[2] *= -2.0f;
+      box[3] += box[2] * 0.8f;
+      box[2] *= -1.6f;
       call_buffers_.single_arrow_buf.append(ExtraInstanceData(box, color, 1.0f), select_id);
       return;
     }

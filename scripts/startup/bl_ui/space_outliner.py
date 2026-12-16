@@ -581,7 +581,7 @@ class OUTLINER_PT_options_filter(Panel):
         row.label(icon='EMPTY_DATA')
         row.prop(space, "use_filter_object_empty", text="Empties")
         row = sub.row()
-        row.label(icon='MOD_UVPROJECT')
+        row.label(icon='DECAL')
         row.prop(space, "use_filter_object_decal", text="Decals")
 
         if (
