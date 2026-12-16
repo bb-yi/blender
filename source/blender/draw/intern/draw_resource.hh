@@ -103,7 +103,7 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
   if (ref.object->is_decal()) {
     const deg::decal_linking::Rule rule = deg::decal_linking::rule(graph, *ref.object);
     if (rule.row >= 0) {
-      decal_link = uint2(DECAL_LINK_TABLE, uint(rule.row));
+      decal_link = uint2(rule.mixed ? DECAL_LINK_MIXED : DECAL_LINK_TABLE, uint(rule.row));
     }
     else if (rule.single_receiver != 0) {
       decal_link = uint2(rule.exclude ? DECAL_LINK_EXCLUDE : DECAL_LINK_INCLUDE,
@@ -114,7 +114,7 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
     }
   }
   else {
-    decal_link = uint2(deg::decal_linking::receiver_id(graph, *ref.object, ref.dupli_parent()), 0u);
+    decal_link = deg::decal_linking::receiver_ids(graph, *ref.object, ref.dupli_parent());
   }
   const LightLinking *light_linking = ref.light_linking();
   if (light_linking && light_linking->runtime.world_environment_disabled != 0) {

@@ -24,6 +24,41 @@ struct DecalSurface {
   [[image(GBUF_NORMAL_SLOT, read_write, UNORM_16_16)]] image2DArray normal_img;
   [[image(DECAL_RADIANCE_SLOT, read_write, SFLOAT_16_16_16_16)]] image2D radiance_img;
 
+  bool link_bit(uint offset, uint id) const
+  {
+    return (decal_link_words[offset + (id >> 5u)] & (1u << (id & 31u))) != 0u;
+  }
+
+  bool accepts(uint2 link, uint2 receiver, uint stride) const
+  {
+    if (link.x == DECAL_LINK_ALL) {
+      return true;
+    }
+    if (link.x == DECAL_LINK_INCLUDE || link.x == DECAL_LINK_EXCLUDE) {
+      bool matches = receiver.x == link.y || receiver.y == link.y;
+      return matches == (link.x == DECAL_LINK_INCLUDE);
+    }
+    if (stride == 0u) {
+      return false;
+    }
+    uint offset = link.y * stride;
+    bool accepted = this->link_bit(offset, receiver.x);
+    if (receiver.y == 0u) {
+      return accepted;
+    }
+    /* An instancer listed by another decal has an ID too. Only an explicit entry
+     * in this rule can override the prototype. Bit zero stores the rule default. */
+    if (link.x == DECAL_LINK_MIXED) {
+      if (accepted || this->link_bit(offset + stride, receiver.x)) {
+        return accepted;
+      }
+    }
+    else if (accepted != this->link_bit(offset, 0u)) {
+      return accepted;
+    }
+    return this->link_bit(offset, receiver.y);
+  }
+
   ClosureUndetermined read_bin(gbuffer::Header header, int2 texel, uchar bin) const
   {
     gbuffer::ClosurePacking cl = {};
@@ -161,24 +196,13 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   /* Unlisted receivers have id zero, including pixels without an object ID layer. */
   if ((decal.decal_modes & 8) != 0) {
     uint2 link = kg.object_infos_get(sd).decal_link;
-    uint receiver = 0u;
+    uint2 receiver = uint2(0u);
     if (header.use_object_id()) {
       uint resource_id = imageLoad(surface.header_img, int3(texel, 1)).r;
-      receiver = kg.infos.get(resource_id).decal_link.x;
+      receiver = kg.infos.get(resource_id).decal_link;
     }
-    if ((link.x == DECAL_LINK_INCLUDE && receiver != link.y) ||
-        (link.x == DECAL_LINK_EXCLUDE && receiver == link.y))
-    {
+    if (!surface.accepts(link, receiver, uint(decal.decal_link_stride))) {
       return;
-    }
-    if (link.x == DECAL_LINK_TABLE) {
-      if (decal.decal_link_stride == 0) {
-        return;
-      }
-      uint index = link.y * uint(decal.decal_link_stride) + (receiver >> 5u);
-      if ((surface.decal_link_words[index] & (1u << (receiver & 31u))) == 0u) {
-        return;
-      }
     }
   }
 #ifndef MAT_MESH_DECAL

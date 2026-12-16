@@ -10,6 +10,7 @@
 
 #include <cstdint>
 
+#include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 
 namespace blender {
@@ -29,6 +30,7 @@ namespace deg::decal_linking {
 struct Rule {
   uint32_t single_receiver = 0;
   bool exclude = false;
+  bool mixed = false;
   int64_t row = -1;
 };
 
@@ -39,7 +41,8 @@ struct Table {
 };
 
 Rule rule(const ::blender::Depsgraph *graph, const Object &decal);
-uint32_t receiver_id(const ::blender::Depsgraph *graph, const Object &object, const Object *instancer);
+/** Primary receiver and optional prototype, resolved per decal in the shader. */
+uint2 receiver_ids(const ::blender::Depsgraph *graph, const Object &object, const Object *instancer);
 Table table(const ::blender::Depsgraph *graph);
 void fill_table(const ::blender::Depsgraph *graph, MutableSpan<uint32_t> words);
 

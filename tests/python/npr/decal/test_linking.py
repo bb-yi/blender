@@ -150,6 +150,56 @@ with tempfile.TemporaryDirectory() as folder:
             np.testing.assert_allclose(pixel(result, components='RGB', u=0.5 + x / 4),
                                        expected, atol=0.003)
 
+    # Linking a second decal to a collection instance must not change the first
+    # decal's links to its prototype. An explicit host rule wins within one list.
+    scene = setup_scene()
+    bpy.context.view_layer.use_pass_emit = True
+    base = emission_material('Base', (*blue, 1))
+    prototype = make_plane('Receiver', base, 0, 5)
+    collection = bpy.data.collections.new('Instanced')
+    collection.objects.link(prototype)
+    scene.collection.objects.unlink(prototype)
+    host = bpy.data.objects.new('Host', None)
+    host.instance_type = 'COLLECTION'
+    host.instance_collection = collection
+    scene.collection.objects.link(host)
+    extra = make_plane('Offscreen', base, 0, 5)
+    extra.location.x = 10
+    decal = bpy.data.objects.new('First', None)
+    scene.collection.objects.link(decal)
+    decal.empty_display_type = 'DECAL'
+    decal.decal_material = emission_material('Ink', (*red, 1))
+    decal.decal_size = (5, 5, 1)
+    decal.decal_source = extra
+    links = bpy.data.collections.new('Prototype rule')
+    links.objects.link(prototype)
+    decal.light_linking.receiver_collection = links
+    other = decal.copy()
+    scene.collection.objects.link(other)
+    other.decal_opacity = 0
+    other.light_linking.receiver_collection = bpy.data.collections.new('Independent host rule')
+    other.light_linking.receiver_collection.objects.link(host)
+    for mode in ('PROJECT', 'MESH'):
+        decal.decal_mode = mode
+        check(mode + '_prototype_include', red, red)
+        links.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+        check(mode + '_prototype_exclude', blue, blue)
+        links.objects.link(extra)
+        links.collection_objects[1].light_linking.link_state = 'EXCLUDE'
+        check(mode + '_prototype_exclude_table', blue, blue)
+        links.collection_objects[0].light_linking.link_state = 'INCLUDE'
+        links.collection_objects[1].light_linking.link_state = 'INCLUDE'
+        check(mode + '_prototype_include_table', red, red)
+        links.objects.link(host)
+        links.collection_objects[2].light_linking.link_state = 'EXCLUDE'
+        check(mode + '_host_exclude', blue, blue)
+        links.collection_objects[2].light_linking.link_state = 'INCLUDE'
+        links.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+        check(mode + '_host_include', red, red)
+        links.objects.unlink(host)
+        links.objects.unlink(extra)
+        links.collection_objects[0].light_linking.link_state = 'INCLUDE'
+
     # Three independent decal lists and four light lists produce 128 combinations
     # when counted together, but only 16 belong to real lights.
     scene = setup_scene()

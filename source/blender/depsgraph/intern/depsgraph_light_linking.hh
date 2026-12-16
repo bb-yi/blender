@@ -37,7 +37,8 @@ struct Cache {
   Map<const Collection *, Rule> rules;
   VectorSet<const Object *> receivers;
   /* Identical lists share a row even if authored as separate collections. */
-  VectorSet<std::pair<bool, Vector<uint32_t>>> rows;
+  VectorSet<std::pair<Vector<uint32_t>, Vector<uint32_t>>> rows;
+  Vector<int64_t> offsets;
   Table table;
 
   void add(const Collection &collection);

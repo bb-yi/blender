@@ -472,6 +472,7 @@ enum [[host_shared]] DecalLinkMode : uint32_t {
   DECAL_LINK_INCLUDE = 1u,
   DECAL_LINK_EXCLUDE = 2u,
   DECAL_LINK_TABLE = 3u,
+  DECAL_LINK_MIXED = 4u,
 };
 
 struct [[host_shared]] ObjectInfos {
@@ -489,7 +490,7 @@ struct [[host_shared]] ObjectInfos {
   enum eObjectInfoFlag flag;
   float shadow_terminator_normal_offset;
   float shadow_terminator_geometry_offset;
-  /** Receiver: (id, 0). Decal: (DecalLinkMode, target id or table row). */
+  /** Receiver: (primary ID, fallback prototype ID). Decal: (mode, target ID or row). */
   uint2 decal_link;
 
 #ifndef GPU_SHADER

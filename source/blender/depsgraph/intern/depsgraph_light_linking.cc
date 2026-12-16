@@ -531,30 +531,25 @@ void Cache::add(const Collection &collection)
   if (state.is_empty()) {
     return;
   }
-  bool exclude = true;
-  for (const bool included : state.values()) {
-    if (included) {
-      exclude = false;
-      break;
-    }
-  }
-  /* Assign an ID even to explicit exclusions in a mixed list. This preserves the
-   * instancer's precedence over a prototype that is included separately. */
-  Vector<uint32_t> ids;
+  Vector<uint32_t> included, excluded;
   for (const auto item : state.items()) {
     const uint32_t id = uint32_t(receivers.index_of_or_add(item.key) + 1);
-    if (item.value != exclude) {
-      ids.append(id);
-    }
+    (item.value ? included : excluded).append(id);
   }
-  if (ids.size() == 1) {
-    rule.single_receiver = ids.first();
-    rule.exclude = exclude;
+  if (state.size() == 1) {
+    rule.exclude = included.is_empty();
+    rule.single_receiver = rule.exclude ? excluded.first() : included.first();
+    return;
   }
-  else {
-    std::sort(ids.begin(), ids.end());
-    rule.row = rows.index_of_or_add({exclude, std::move(ids)});
+  std::sort(included.begin(), included.end());
+  std::sort(excluded.begin(), excluded.end());
+  rule.mixed = !included.is_empty() && !excluded.is_empty();
+  const int64_t index = rows.index_of_or_add({std::move(included), std::move(excluded)});
+  if (index == offsets.size()) {
+    offsets.append(table.rows);
+    table.rows += rule.mixed ? 2 : 1;
   }
+  rule.row = offsets[index];
 }
 
 void Cache::end_build()
@@ -565,7 +560,6 @@ void Cache::end_build()
   /* The GPU buffer can outlive the graph that supplied it. */
   static std::atomic<uint64_t> revision{0};
   table.revision = ++revision;
-  table.rows = rows.size();
   table.stride = receivers.size() / 32 + 1;
 }
 
@@ -578,24 +572,25 @@ Rule rule(const ::blender::Depsgraph *graph, const Object &decal)
   return cache_get(graph).rules.lookup_default(collection, Rule{});
 }
 
-uint32_t receiver_id(const ::blender::Depsgraph *graph,
-                     const Object &object,
-                     const Object *instancer)
+uint2 receiver_ids(const ::blender::Depsgraph *graph,
+                   const Object &object,
+                   const Object *instancer)
 {
   if (!graph) {
-    return 0;
+    return uint2(0);
   }
   const auto &receivers = cache_get(graph).receivers;
   if (receivers.is_empty()) {
-    return 0;
+    return uint2(0);
   }
+  const uint32_t prototype = uint32_t(receivers.index_of_try(DEG_get_original(&object)) + 1);
   if (instancer) {
     const int64_t index = receivers.index_of_try(DEG_get_original(instancer));
     if (index >= 0) {
-      return uint32_t(index + 1);
+      return uint2(uint32_t(index + 1), prototype);
     }
   }
-  return uint32_t(receivers.index_of_try(DEG_get_original(&object)) + 1);
+  return uint2(prototype, 0u);
 }
 
 Table table(const ::blender::Depsgraph *graph)
@@ -607,14 +602,28 @@ void fill_table(const ::blender::Depsgraph *graph, MutableSpan<uint32_t> words)
 {
   const Cache &cache = cache_get(graph);
   BLI_assert(words.size() >= cache.table.rows * cache.table.stride);
-  for (const int64_t i : cache.rows.index_range()) {
-    const auto &[exclude, members] = cache.rows[i];
-    MutableSpan<uint32_t> row = words.slice(i * cache.table.stride, cache.table.stride);
+  int64_t offset = 0;
+  const auto write_row = [&](const Span<uint32_t> members, const bool exclude) {
+    MutableSpan<uint32_t> row = words.slice(offset, cache.table.stride);
+    offset += cache.table.stride;
     row.fill(exclude ? ~0u : 0u);
     for (const uint32_t id : members) {
       row[id >> 5u] ^= 1u << (id & 31u);
     }
+  };
+  for (const auto &[included, excluded] : cache.rows) {
+    if (included.is_empty()) {
+      write_row(excluded, true);
+      continue;
+    }
+    write_row(included, false);
+    /* Only mixed rules need a second row to distinguish explicit exclusion from
+     * absence when the prototype is included but the instancer might override it. */
+    if (!excluded.is_empty()) {
+      write_row(excluded, false);
+    }
   }
+  BLI_assert(offset == cache.table.rows * cache.table.stride);
 }
 
 }  // namespace deg::decal_linking
