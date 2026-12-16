@@ -1645,7 +1645,8 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
                                               const bool use_lighting_nodes,
                                               const bool use_ao_node,
                                               const bool use_raycast,
-                                              const bool use_additional_data)
+                                              const bool use_additional_data,
+                                              const bool npr_tiles)
 {
   using namespace blender::gpu::shader;
   using gpu::shader::Type;
@@ -1956,12 +1957,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   switch (geometry_type) {
     case MAT_GEOM_WORLD:
     case MAT_GEOM_WORLD_SURFACE:
-      geometry_info_name = "eevee_geom_world_infos_";
+      geometry_info_name = npr_tiles ? "eevee_geom_npr_tiles_infos_" : "eevee_geom_world_infos_";
       info.name_ += "_world";
       /* Until every vertex shader are ported, we need to bridge the gap here by defining the
        * pipeline. */
       info.vertex_source("eevee_geom_world.bsl.hh");
-      info.vertex_function("eevee_geom_world");
+      info.vertex_function(npr_tiles ? "eevee_geom_npr_tiles" : "eevee_geom_world");
       break;
     case MAT_GEOM_CURVES:
       geometry_info_name = "eevee_geom_curves_infos_";
@@ -2128,11 +2129,6 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const GPUGraphOutput &color_graph = codegen.gbuffer[evaluate_external ? external_channel :
                                                                          GPU_GBUFFER_COLOR];
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
-  if (GPU_material_npr_pass_outputs(gpumat)) {
-    info.define("MAT_NPR_TILES");
-    info.storage_buf(6, Qualifier::read, "uint", "npr_tiles[]");
-    info.push_constant(gpu::shader::Type::int2_t, "npr_target_size");
-  }
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
   const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
@@ -2704,7 +2700,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                                  use_lighting_nodes,
                                                  use_ao_node,
                                                  use_raycast,
-                                                 use_additional_data);
+                                                 use_additional_data,
+                                                 GPU_material_npr_pass_outputs(gpumat) != 0);
   if (shell_self_occlusion) {
     add_create_info_and_reserve(info, slots, "eevee_OutlineShellOcclusionData");
   }
@@ -3373,10 +3370,6 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   std::stringstream vert_gen, frag_gen;
-  if (GPU_material_npr_pass_outputs(gpumat)) {
-    vert_gen << "uint npr_tile_index(int index) { return npr_tiles[index]; }\n"
-                "int2 npr_tile_extent() { return npr_target_size; }\n";
-  }
 
   if (do_vertex_attrib_load) {
     vert_gen << global_vars.str() << "void attrib_load(" << domain_type_vert << " domain)"
