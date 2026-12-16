@@ -47,8 +47,12 @@ struct DeferredLayer::LocalPlan {
   };
   bool valid = true;
 
-  Image resolve(Scope &scope, const bNodeSocket *input)
+  /* Both image links and parameter defaults follow the same group instance path. */
+  Image resolve(Scope &scope, const bNodeSocket *input, const bNodeSocket **parameter = nullptr)
   {
+    if (parameter && input && input->type == (*parameter)->type) {
+      *parameter = input;
+    }
     if (!input || !input->is_directly_linked()) {
       return {};
     }
@@ -59,23 +63,28 @@ struct DeferredLayer::LocalPlan {
     const bNodeLink &link = *input->directly_linked_links().first();
     Image image;
     if (link.is_used()) {
-      image = resolve_output(scope, *link.fromnode, *link.fromsock);
+      image = resolve_output(scope, *link.fromnode, *link.fromsock, parameter);
     }
     scope.visiting.remove(input);
     return image;
   }
 
-  Image resolve_output(Scope &scope, const bNode &node, const bNodeSocket &output)
+  Image resolve_output(Scope &scope,
+                       const bNode &node,
+                       const bNodeSocket &output,
+                       const bNodeSocket **parameter)
   {
     if (node.is_reroute()) {
-      return resolve(scope, node.inputs.first());
+      return resolve(scope, node.inputs.first(), parameter);
     }
     if (node.is_muted()) {
       const bNodeSocket *input = output.internal_link_input();
-      return resolve(scope, input ? input : node.inputs.first());
+      return resolve(scope, input ? input : node.inputs.first(), parameter);
     }
     if (node.is_group_input() && scope.caller) {
-      return resolve(*scope.parent, scope.caller->input_by_identifier(output.identifier_ustr()));
+      return resolve(*scope.parent,
+                     scope.caller->input_by_identifier(output.identifier_ustr()),
+                     parameter);
     }
     if (node.is_group()) {
       for (const Scope *s = &scope; s; s = s->parent) {
@@ -97,7 +106,13 @@ struct DeferredLayer::LocalPlan {
         child->parent = &scope;
         child->caller = &node;
       }
-      return resolve(*child, end ? end->input_by_identifier(output.identifier_ustr()) : nullptr);
+      return resolve(*child,
+                     end ? end->input_by_identifier(output.identifier_ustr()) : nullptr,
+                     parameter);
+    }
+    if (parameter) {
+      valid = false;
+      return {};
     }
     if (node.type_legacy == NPR_GRAPH_INPUT) {
       return {0, 0};
@@ -115,7 +130,9 @@ struct DeferredLayer::LocalPlan {
       Step step;
       step.node = &node;
       if (extend) {
-        step.radius = math::clamp(node.input_socket(1).default_value_typed<bNodeSocketValueInt>()->value, 0, 128);
+        const bNodeSocket *radius = &node.input_socket(1);
+        resolve(scope, radius, &radius);
+        step.radius = math::clamp(radius->default_value_typed<bNodeSocketValueInt>()->value, 0, 128);
         if (step.radius == 0) {
           return resolve(scope, node.inputs.first());
         }
@@ -126,6 +143,12 @@ struct DeferredLayer::LocalPlan {
       for (const bNodeSocket *socket : node.input_sockets()) {
         FilterGraphInputHandleData handle = {};
         Image image;
+        if (socket->type != SOCK_IMAGE) {
+          if (extend) {
+            continue;
+          }
+          resolve(scope, socket, &socket);
+        }
         switch (socket->type) {
           case SOCK_IMAGE:
             image = resolve(scope, socket);
@@ -140,7 +163,7 @@ struct DeferredLayer::LocalPlan {
             }
             break;
           case SOCK_VECTOR:
-            handle.parameter = float4(socket->default_value_typed<bNodeSocketValueVector>()->value);
+            handle.parameter = float4(float3(socket->default_value_typed<bNodeSocketValueVector>()->value), 0.0f);
             break;
           case SOCK_RGBA:
             handle.parameter = float4(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
