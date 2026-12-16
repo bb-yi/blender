@@ -57,6 +57,7 @@ class FilterMaterialModule {
     int2 extent = int2(0);
     int layers = 0;
     bool used = false;
+    bool live = false;
   };
   struct GraphTexturePool {
     std::vector<GraphTexturePoolEntry> entries;

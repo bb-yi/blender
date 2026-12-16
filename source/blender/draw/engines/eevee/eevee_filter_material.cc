@@ -1067,6 +1067,7 @@ void FilterMaterialModule::reset_graph_texture_pool(const int2 stage_extent,
   std::erase_if(pool.entries, [](const GraphTexturePoolEntry &entry) { return !entry.used; });
   for (GraphTexturePoolEntry &entry : pool.entries) {
     entry.used = false;
+    entry.live = false;
   }
 }
 
@@ -1079,10 +1080,10 @@ Texture *FilterMaterialModule::acquire_graph_texture(const char *name,
   std::vector<GraphTexturePoolEntry> &entries =
       graph_texture_pools_[active_graph_texture_pool_].entries;
   for (GraphTexturePoolEntry &entry : entries) {
-    if (!entry.used && entry.format == format && filter_graph_extent_matches(entry.extent, extent) &&
+    if (!entry.live && entry.format == format && filter_graph_extent_matches(entry.extent, extent) &&
         entry.layers == layer_count)
     {
-      entry.used = true;
+      entry.used = entry.live = true;
       entry.texture->ensure_2d_array(format, extent, layer_count, GPU_TEXTURE_USAGE_GENERAL);
       return entry.texture.get();
     }
@@ -1096,7 +1097,7 @@ Texture *FilterMaterialModule::acquire_graph_texture(const char *name,
       entry.format = format;
       entry.extent = extent;
       entry.layers = layer_count;
-      entry.used = true;
+      entry.used = entry.live = true;
       entry.texture->ensure_2d_array(format, extent, layer_count, GPU_TEXTURE_USAGE_GENERAL);
       CLOG_DEBUG(&LOG,
                  "Texture allocation: stage=%d size=%dx%d layers=%d",
@@ -1113,7 +1114,7 @@ Texture *FilterMaterialModule::acquire_graph_texture(const char *name,
   entry.format = format;
   entry.extent = extent;
   entry.layers = layer_count;
-  entry.used = true;
+  entry.used = entry.live = true;
   entry.texture->ensure_2d_array(format, extent, layer_count, GPU_TEXTURE_USAGE_GENERAL);
   CLOG_DEBUG(&LOG,
              "Texture allocation: stage=%d size=%dx%d layers=%d",
@@ -1409,6 +1410,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
   };
 
   Vector<FilterGraphInputCacheEntry> graph_input_cache;
+  Texture *empty_inputs = nullptr;
 
   auto graph_input_cache_match = [](const FilterGraphInputCacheEntry &entry,
                                     const Vector<FilterGraphTextureInput> &texture_inputs,
@@ -1489,7 +1491,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     }
 
     const int layer_count = math::max(1, int(texture_inputs.size()));
-    Texture *graph_input_tx = nullptr;
+    Texture *graph_input_tx = texture_inputs.is_empty() ? empty_inputs : nullptr;
     bool graph_input_cached = false;
     if (!texture_inputs.is_empty()) {
       for (const FilterGraphInputCacheEntry &entry : graph_input_cache) {
@@ -1506,7 +1508,10 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
                                              texture_inputs.is_empty() ? int2(1) : target_extent,
                                              layer_count);
     }
-    if (!texture_inputs.is_empty() && !graph_input_cached) {
+    if (texture_inputs.is_empty()) {
+      empty_inputs = graph_input_tx;
+    }
+    else if (!graph_input_cached) {
       graph_input_tx->ensure_layer_views();
       while (graph_input_fbs_.size() < texture_inputs.size()) {
         graph_input_fbs_.append(std::make_unique<Framebuffer>("FilterMaterial.GraphInputCopy"));
@@ -1835,7 +1840,58 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
                     FilterGraphImageHandle::null();
     };
 
-    for (const bNode *node : order) {
+    Map<const bNodeSocket *, int64_t> last_use;
+    for (const int64_t index : order.index_range()) {
+      for (const bNodeSocket *input : order[index]->input_sockets()) {
+        if (input->type == SOCK_IMAGE && input->is_available()) {
+          if (const bNodeLink *link = filter_graph_socket_used_link(*input)) {
+            last_use.add_overwrite(link->fromsock, index);
+          }
+        }
+      }
+    }
+    if (stage_link) {
+      last_use.add_overwrite(stage_link->fromsock, order.size());
+    }
+
+    for (const int64_t index : order.index_range()) {
+      const bNode *node = order[index];
+      /* Keep aliases and all layers of a texture alive until the last socket expires. */
+      Set<gpu::Texture *> live;
+      result_by_socket.remove_if([&](const auto &item) {
+        if (last_use.lookup_default(item.key, -1) < index) {
+          return true;
+        }
+        if (item.value.is_texture()) {
+          live.add(item.value.texture);
+        }
+        return false;
+      });
+      if (empty_inputs) {
+        live.add(empty_inputs->gpu_texture());
+      }
+      imported_images.remove_if([&](const auto &item) { return !live.contains(item.value.texture); });
+      /* A pool address may identify a different image after reuse. Remove stale cache keys
+       * before allowing a new allocation. */
+      graph_resample_cache.remove_if([&](const FilterGraphResampleCacheEntry &entry) {
+        if (entry.source.is_texture() && !live.contains(entry.source.texture)) {
+          return true;
+        }
+        live.add(entry.texture->gpu_texture());
+        return false;
+      });
+      graph_input_cache.remove_if([&](const FilterGraphInputCacheEntry &entry) {
+        for (const FilterGraphTextureInput &source : entry.texture_inputs) {
+          if (!live.contains(source.texture)) {
+            return true;
+          }
+        }
+        live.add(entry.texture->gpu_texture());
+        return false;
+      });
+      for (GraphTexturePoolEntry &entry : graph_texture_pools_[active_graph_texture_pool_].entries) {
+        entry.live = live.contains(entry.texture->gpu_texture());
+      }
       if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeImageTexture")) {
         blender::Image *image = reinterpret_cast<blender::Image *>(node->id);
         if (!image || !ELEM(image->source, IMA_SRC_FILE, IMA_SRC_GENERATED)) {
