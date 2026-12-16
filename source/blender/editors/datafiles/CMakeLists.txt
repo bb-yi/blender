@@ -722,6 +722,7 @@ if(WITH_BLENDER)
       outliner_ob_camera
       outliner_ob_curve
       outliner_ob_curves
+      outliner_ob_decal
       outliner_ob_empty
       outliner_ob_font
       outliner_ob_force_field

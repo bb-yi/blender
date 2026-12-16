@@ -2242,7 +2242,7 @@ int icon_from_object_type(const Object *object)
         return ICON_OUTLINER_OB_GROUP_INSTANCE;
       }
       else if (object->is_decal()) {
-        return ICON_DECAL;
+        return ICON_OUTLINER_OB_DECAL;
       }
       else if (object->empty_drawtype == OB_EMPTY_IMAGE) {
         return ICON_OUTLINER_OB_IMAGE;
