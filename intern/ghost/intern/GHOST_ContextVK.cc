@@ -760,6 +760,17 @@ struct GHOST_InstanceVK {
       device.use_vk_ext_swapchain_maintenance_1 = true;
     }
 
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    if (device.extensions.is_enabled(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
+      VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      features.pNext = &interlock;
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &features);
+      interlock.fragmentShaderSampleInterlock = VK_FALSE;
+      interlock.fragmentShaderShadingRateInterlock = VK_FALSE;
+      feature_struct_ptr.push_back(&interlock);
+    }
+
     /* Query and enable Fragment Shader Barycentrics. */
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric = {};
     fragment_shader_barycentric.sType =
@@ -1981,6 +1992,7 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    optional_device_extensions.append(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
     optional_device_extensions.append(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     optional_device_extensions.append(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);

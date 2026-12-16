@@ -354,7 +354,7 @@ static std::ostream &print_qualifier(std::ostream &os, const Qualifier &qualifie
 static void print_resource(std::ostream &os,
                            const VKDescriptorSet::Location location,
                            const ShaderCreateInfo::Resource &res,
-                           const ShaderCreateInfo & /*info*/)
+                           const ShaderCreateInfo &info)
 {
   os << "layout(binding = " << uint32_t(location);
   if (res.bind_type == ShaderCreateInfo::Resource::BindType::IMAGE) {
@@ -376,6 +376,9 @@ static void print_resource(std::ostream &os,
       break;
     case ShaderCreateInfo::Resource::BindType::IMAGE:
       os << "uniform ";
+      if (!info.fragment_interlock_fn_.is_empty()) {
+        os << "coherent ";
+      }
       print_qualifier(os, res.image.qualifiers);
       print_image_type(os, res.image.type, res.bind_type);
       os << res.image.name << ";";
@@ -1119,8 +1122,13 @@ std::string VKShader::fragment_interface_declare(const shader::ShaderCreateInfo 
   }
   ss << "\n";
 
-  if (pre_main.empty() == false) {
-    std::string post_main;
+  std::string post_main;
+  if (!info.fragment_interlock_fn_.is_empty()) {
+    ss << "void " << info.fragment_interlock_fn_ << "();\n";
+    post_main = "beginInvocationInterlockARB();\n" + info.fragment_interlock_fn_ +
+                "();\nendInvocationInterlockARB();\n";
+  }
+  if (!pre_main.empty() || !post_main.empty()) {
     ss << main_function_wrapper(pre_main, post_main);
   }
   return ss.str();

@@ -449,6 +449,7 @@ static void detect_workarounds()
     GLContext::framebuffer_fetch_support = false;
     GLContext::texture_barrier_support = false;
     GCaps.stencil_export_support = false;
+    GCaps.fragment_shader_interlock_support = false;
 
 #if 0
     /* Do not alter OpenGL 4.3 features.
@@ -695,6 +696,8 @@ void GLBackend::capabilities_init()
   glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &ssbo_alignment);
   GCaps.storage_buffer_alignment = size_t(ssbo_alignment);
 
+  GCaps.fragment_shader_interlock_support = epoxy_has_gl_extension(
+      "GL_ARB_fragment_shader_interlock");
   GCaps.stencil_export_support = epoxy_has_gl_extension("GL_ARB_shader_stencil_export");
 
   /* GL specific capabilities. */

@@ -206,6 +206,10 @@ void ShaderCreateInfo::finalize(const bool recursive)
     }
 #endif
 
+    if (!info.fragment_interlock_fn_.is_empty()) {
+      assert_no_overlap(info, fragment_interlock_fn_.is_empty(), "Interlock already defined");
+      fragment_interlock_fn_ = info.fragment_interlock_fn_;
+    }
     if (info.early_fragment_test_) {
       early_fragment_test_ = true;
       depth_write_ = DepthWrite::UNCHANGED;

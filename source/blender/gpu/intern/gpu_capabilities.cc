@@ -175,6 +175,11 @@ bool GPU_multi_viewport_support()
   return GCaps.multi_viewport_support;
 }
 
+bool GPU_fragment_shader_interlock_support()
+{
+  return GCaps.fragment_shader_interlock_support;
+}
+
 bool GPU_stencil_export_support()
 {
   return GCaps.stencil_export_support;

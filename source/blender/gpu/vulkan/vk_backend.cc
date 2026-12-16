@@ -523,6 +523,7 @@ void VKBackend::detect_workarounds(VKDevice &device)
     extensions.spirv_1_4 = false;
     GCaps.ray_query_support = false;
     GCaps.stencil_export_support = false;
+    GCaps.fragment_shader_interlock_support = false;
     GCaps.texture_pool_workaround = true;
     GCaps.vertex_pipeline_stores_and_atomics_support = false;
     GCaps.multi_viewport_support = false;
@@ -906,6 +907,14 @@ void VKBackend::capabilities_init(VKDevice &device)
   /* Reset all capabilities from previous context. */
   GCaps = {};
   GCaps.geometry_shader_support = true;
+  if (device.supports_extension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features.pNext = &interlock;
+    vkGetPhysicalDeviceFeatures2(device.physical_device_get(), &features);
+    GCaps.fragment_shader_interlock_support = interlock.fragmentShaderPixelInterlock;
+  }
   GCaps.stencil_export_support = device.supports_extension(
       VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
   GCaps.vertex_pipeline_stores_and_atomics_support =

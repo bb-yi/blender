@@ -844,6 +844,8 @@ struct ShaderCreateInfo {
   bool finalized_ = false;
   /** If true, force depth and stencil tests to always happen before fragment shader invocation. */
   bool early_fragment_test_ = false;
+  /** Optional second fragment entry, serialized per pixel after the regular fragment entry. */
+  StringRefNull fragment_interlock_fn_;
   /** Allow optimization when fragment shader writes to `gl_FragDepth`. */
   DepthWrite depth_write_ = DepthWrite::UNCHANGED;
   /**

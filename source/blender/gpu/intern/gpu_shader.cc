@@ -962,6 +962,10 @@ Shader *ShaderCompiler::compile(const shader::ShaderCreateInfo &orig_info, bool 
 
     Vector<StringRefNull> sources;
     standard_defines(sources);
+    if (!info.fragment_interlock_fn_.is_empty()) {
+      sources.append("#extension GL_ARB_fragment_shader_interlock : require\n"
+                     "layout(pixel_interlock_ordered) in;\n");
+    }
     if (!info.geometry_source_.is_empty()) {
       sources.append("#define USE_GEOMETRY_SHADER\n");
     }
