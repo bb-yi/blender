@@ -29,7 +29,7 @@ void main()
   float value = LIMIT;
   for (int y = start.y; y < end.y; y++) {
     int yy = y * y;
-    for (int x = start.x; x < end.y; x++) {
+    for (int x = start.x; x < end.x; x++) {
       if (x * x + yy > radius_squared) {
         continue;
       }
