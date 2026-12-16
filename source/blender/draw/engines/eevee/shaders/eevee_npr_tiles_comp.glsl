@@ -24,7 +24,6 @@ void main()
   barrier();
   if (gl_LocalInvocationIndex == 0u && occupied != 0u) {
     uint slot = atomicAdd(draw_args[0], 6u) / 6u;
-    atomicOr(draw_args[1], 1u);
     npr_tiles[slot] = gl_WorkGroupID.x | (gl_WorkGroupID.y << 16u);
   }
 }

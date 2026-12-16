@@ -355,6 +355,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     surface->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
     surface->offsets.acquire_2d(int2(1), gpu::TextureFormat::SINT_16_16, usage);
     auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius) {
+      const char *operation = radius > 0 ? "Extend" : (layer < 0 ? "Extract" : "Composite");
+      ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, operation);
       PassSimple pass("NPR.Graph.Transfer");
       pass.init();
       pass.shader_set(shader);
@@ -423,9 +425,12 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         result.resolution = math::max(int2(1), int2(math::round(float2(result.resolution) *
                                                                  step.node->custom3)));
       }
-      result.texture = std::make_shared<TextureFromPool>("NPR.Graph.Image");
-      result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs),
-                                       RenderBuffers::color_format, usage);
+      {
+        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Acquire");
+        result.texture = std::make_shared<TextureFromPool>("NPR.Graph.Image");
+        result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs),
+                                         RenderBuffers::color_format, usage);
+      }
       live++;
       peak = math::max(peak, live);
       if (i == 0) {
@@ -467,31 +472,48 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       }
       /* Validity is independent of opacity and shader parameters. The same region can serve
        * all passes at a given resolution, including consumers on different branches. */
-      auto &tiles = result.region->tile_sets.lookup_or_add_cb(result.resolution, [&]() {
-        auto set = std::make_unique<NPRRegionTiles>();
-        const int2 grid = math::divide_ceil(result.resolution, int2(16));
-        set->active.resize(ceil_to_multiple_u(grid.x * grid.y, 4));
-        set->command.clear_to_zero();
+      auto &tiles = result.region->tile_sets.lookup_or_add_default(result.resolution);
+      const int2 grid = math::divide_ceil(result.resolution, int2(16));
+      const bool classify_region = !tiles;
+      if (classify_region) {
+        tiles = std::make_unique<NPRRegionTiles>();
+        tiles->active.resize(ceil_to_multiple_u(grid.x * grid.y, 4));
+      }
+      /* Keep the image in shader storage throughout the chain. Switching a sampled image to
+       * a framebuffer clear can force an expensive layout transition on OpenGL. */
+      {
+        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Prepare");
+        PassSimple prepare("NPR.Region.Prepare");
+        prepare.init();
+        prepare.shader_set(inst_.shaders.static_shader_get(NPR_PREPARE));
+        prepare.bind_texture("region_tx", result.region->coverage.gpu_texture());
+        prepare.bind_image("target_img", result.texture->gpu_texture());
+        prepare.bind_ssbo("draw_args", &tiles->command);
+        prepare.push_constant("reset_command", classify_region);
+        prepare.dispatch(grid);
+        prepare.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_SHADER_STORAGE);
+        inst_.manager->submit(prepare);
+      }
+      if (classify_region) {
+        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Tiles");
         PassSimple classify("NPR.Region.Classify");
         classify.init();
-        classify.barrier(GPU_BARRIER_BUFFER_UPDATE | GPU_BARRIER_SHADER_STORAGE);
         classify.shader_set(inst_.shaders.static_shader_get(NPR_TILES));
         classify.bind_texture("region_tx", result.region->coverage.gpu_texture());
         classify.push_constant("target_size", result.resolution);
-        classify.bind_ssbo("npr_tiles", &set->active);
-        classify.bind_ssbo("draw_args", &set->command);
+        classify.bind_ssbo("npr_tiles", &tiles->active);
+        classify.bind_ssbo("draw_args", &tiles->command);
         classify.dispatch(grid);
         classify.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
         inst_.manager->submit(classify);
-        return set;
-      });
-      /* Empty tiles are never rasterized. Filtered reads outside the region see transparent black. */
-      result.texture->clear(float4(0.0f));
-      GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-      inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
-                                               *source, *result.texture, result.region->coverage,
-                                               result.region->offsets, origin, size,
-                                               result.resolution, step.node->custom1, *tiles);
+      }
+      {
+        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, step.node->name);
+        inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
+                                                 *source, *result.texture, result.region->coverage,
+                                                 result.region->offsets, origin, size,
+                                                 result.resolution, step.node->custom1, *tiles);
+      }
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];
         if (--resource.remaining == 0) {

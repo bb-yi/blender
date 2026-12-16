@@ -470,6 +470,7 @@ static constexpr std::array<TelemetryStageInfo, stage_count> telemetry_stage_inf
     {TelemetryStageId::PassReadback, "Pass.Readback", "Read Result/Pass Readback"},
     {TelemetryStageId::ScreenDisplace, "Deferred.ScreenDisplace", "Main View/Deferred/Screen Displace"},
     {TelemetryStageId::NPRGraph, "Deferred.NPRGraph", "Main View/Deferred/NPR Graph"},
+    {TelemetryStageId::NPRGraphWork, "NPR.Graph", "Main View/Deferred/NPR Graph/Work"},
 }};
 
 bool TelemetryModule::enabled() const
@@ -1241,7 +1242,7 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
     gpu_end(0, gpu_frame_begin_);
     gpu_frame_begin_ = -1;
   }
-  if (gpu_queries_ && ELEM(stage, TelemetryStageId::PlanarCapture, TelemetryStageId::ShadowSurface,
+  if (gpu_queries_ && ELEM(stage, TelemetryStageId::NPRGraphWork, TelemetryStageId::PlanarCapture, TelemetryStageId::ShadowSurface,
                            TelemetryStageId::MainDeferred, TelemetryStageId::MainForward,
                            TelemetryStageId::MainVolumePrepass, TelemetryStageId::MainVolumeCompute,
                            TelemetryStageId::MainVolumeComputeSetup, TelemetryStageId::MainVolumeScatter,
