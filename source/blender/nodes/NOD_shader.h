@@ -88,6 +88,7 @@ void node_shader_tessellation_settings_pack(const ShaderTessellationSettings &se
 
 struct bNodeTree *npr_tree_get(struct bNodeTree *ntree);
 struct bNodeTree *npr_binding_get(struct bNodeTree *ntree);
+const bNode *npr_graph_geometry_pass(bNodeTree &graph, bool &has_local_steps);
 struct bNodeTree *npr_tree_get_from_mat(struct Material *material);
 struct bNodeTree *ntreeGPUNPRNodes(struct bNodeTree *material_tree,
                                    struct GPUMaterial *mat,

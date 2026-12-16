@@ -10,6 +10,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_mesh_types.h"
+#include "NOD_shader.h"
 #include "draw_cache.hh"
 #include "draw_common.hh"
 #include "eevee_instance.hh"
@@ -35,6 +36,7 @@ struct DeferredLayer::LocalPlan {
   Vector<Step> steps;
   Vector<const GPUMaterialAttribute *> attributes;
   Image result;
+  const bNode *geometry_pass = nullptr;
   int padding = 0;
 
   /* A group definition can occur more than once in the dependency graph. */
@@ -114,7 +116,7 @@ struct DeferredLayer::LocalPlan {
       valid = false;
       return {};
     }
-    if (node.type_legacy == NPR_GRAPH_INPUT) {
+    if (node.type_legacy == NPR_GRAPH_INPUT || &node == geometry_pass) {
       return {0, 0};
     }
     const bool extend = node.type_legacy == NPR_GRAPH_IMAGE_EXTEND;
@@ -222,6 +224,8 @@ struct DeferredLayer::LocalPlan {
       return false;
     }
     Scope root;
+    bool has_local_steps;
+    geometry_pass = npr_graph_geometry_pass(graph, has_local_steps);
     steps.append_as();
     steps[0].outputs = 1;
     result = resolve(root, output->inputs.first());
@@ -448,7 +452,10 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("instance_tx", &buffers.hwrt_receiver_id_tx);
       pass.bind_texture("owner_tx", owner ? owner : buffers.hwrt_receiver_id_tx.gpu_texture());
       pass.bind_texture("source_tx", image.gpu_texture(), linear);
-      pass.bind_texture("snapshot_tx", npr_radiance_input_tx_);
+      /* Only extraction sees the geometry result. NPR Input keeps the pre-NPR snapshot. */
+      const bool extract_geometry = plan.geometry_pass && layer < 0 && radius == 0;
+      pass.bind_texture("snapshot_tx", extract_geometry ? buffers.combined_tx.gpu_texture() :
+                                                         npr_radiance_input_tx_);
       pass.bind_image("combined_img", buffers.combined_tx);
       pass.bind_image("result_img", image.gpu_texture());
       pass.bind_texture("depth_tx", &buffers.depth_tx);

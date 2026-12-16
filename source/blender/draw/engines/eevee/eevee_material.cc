@@ -471,11 +471,18 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
     info.has_tessellation = material_tessellation_settings_get(
         const_cast<blender::Material *>(material), info.tessellation);
     info.has_depth_offset = material_output_has_depth_offset(material->nodetree);
-    info.npr_tree = npr_tree_get_from_mat(const_cast<blender::Material *>(material));
     bNodeTree *binding = npr_binding_get(material->nodetree);
-    if (binding && binding->type == NTREE_NPR_GRAPH && !info.npr_tree) {
-      info.local_graph = binding;
-      info.local_image_id = int(local_image_trees_.index_of_or_add(binding)) + 1;
+    if (binding && binding->type == NTREE_NPR_GRAPH) {
+      bool has_local_steps;
+      const bNode *geometry = npr_graph_geometry_pass(*binding, has_local_steps);
+      info.npr_tree = geometry ? reinterpret_cast<bNodeTree *>(geometry->id) : nullptr;
+      if (has_local_steps) {
+        info.local_graph = binding;
+        info.local_image_id = int(local_image_trees_.index_of_or_add(binding)) + 1;
+      }
+    }
+    else {
+      info.npr_tree = binding;
     }
     bNode *shell = material_outline_shell_node_get(material);
     info.has_outline_shell = shell != nullptr;
@@ -776,6 +783,8 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
           *matpass.sub_pass, blender_mat, pipeline_type, probe_capture, state.is_outline_shell);
       if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
         matpass.sub_pass->push_constant("npr_tree_id", node_tree_info.local_image_id);
+        matpass.sub_pass->push_constant("npr_capture_only", node_tree_info.local_graph != nullptr &&
+                                                               node_tree_info.npr_tree == nullptr);
         matpass.sub_pass->bind_resources(inst_.gbuffer);
         matpass.sub_pass->bind_resources(inst_.uniform_data);
         matpass.sub_pass->bind_resources(inst_.sampling);

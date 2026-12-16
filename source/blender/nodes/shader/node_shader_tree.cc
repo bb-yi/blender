@@ -1106,7 +1106,15 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
   if (tree->type != NTREE_NPR_GRAPH) {
     return nullptr;
   }
-  /* A wrapped geometry shader needs no local images. Resolve the active output only. */
+  bool has_local_steps;
+  const bNode *pass = npr_graph_geometry_pass(*tree, has_local_steps);
+  return pass ? reinterpret_cast<bNodeTree *>(pass->id) : nullptr;
+}
+
+const bNode *npr_graph_geometry_pass(bNodeTree &graph, bool &has_local_steps)
+{
+  has_local_steps = true;
+  bNodeTree *tree = &graph;
   tree->ensure_topology_cache();
   const bNode *end = nullptr;
   for (const bNode *node : tree->nodes_by_type("NPRGraphNodeOutput"_ustr)) {
@@ -1117,9 +1125,34 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
   if (!end || !end->input_socket(0).is_logically_linked()) {
     return nullptr;
   }
-  const bNodeSocket &output = *end->input_socket(0).logically_linked_sockets().first();
-  const bNode &pass = output.owner_node();
-  if (pass.type_legacy != NPR_GRAPH_PASS || !pass.id || output.index() != 0 ||
+  const bNodeSocket *final = end->input_socket(0).logically_linked_sockets().first();
+  const bNodeSocket *output = final;
+  /* A chain rooted in a geometry shader can use the geometry result as its initial image.
+   * A separate Graph Input branch must still read the unmodified snapshot. */
+  Set<const bNode *> visited;
+  while (true) {
+    const bNode &node = output->owner_node();
+    if (!visited.add(&node) || !ELEM(node.type_legacy, NPR_GRAPH_PASS, NPR_GRAPH_IMAGE_EXTEND)) {
+      return nullptr;
+    }
+    const bNodeSocket *previous = nullptr;
+    for (const bNodeSocket *input : node.input_sockets()) {
+      if (input->type != SOCK_IMAGE || !input->is_logically_linked()) {
+        continue;
+      }
+      const bNodeSocket *source = input->logically_linked_sockets().first();
+      if (previous && source != previous) {
+        return nullptr;
+      }
+      previous = source;
+    }
+    if (!previous || previous->owner_node().type_legacy == NPR_GRAPH_INPUT) {
+      break;
+    }
+    output = previous;
+  }
+  const bNode &pass = output->owner_node();
+  if (pass.type_legacy != NPR_GRAPH_PASS || !pass.id || output->index() != 0 ||
       pass.custom1 != 0 || pass.custom3 != 1.0f)
   {
     return nullptr;
@@ -1131,14 +1164,8 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
   {
     return nullptr;
   }
-  for (const bNodeSocket *input : pass.input_sockets()) {
-    for (const bNodeSocket *source : input->logically_linked_sockets()) {
-      if (source->owner_node().type_legacy != NPR_GRAPH_INPUT) {
-        return nullptr;
-      }
-    }
-  }
-  return shader;
+  has_local_steps = final != output;
+  return &pass;
 }
 
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)

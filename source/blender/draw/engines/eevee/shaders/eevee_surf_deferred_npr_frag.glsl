@@ -658,7 +658,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
   g_specular_indirect = float4(dc.specular_indirect, 1.0f);
 
   float4 shaded = nodetree_npr(kg, sd);
-  out_radiance = npr_tree_id != 0 ? texelFetch(radiance_tx, texel, 0) : swap_alpha(shaded);
+  out_radiance = npr_capture_only ? texelFetch(radiance_tx, texel, 0) : swap_alpha(shaded);
 #endif
 #ifdef MAT_GBUFFER_EXTERNAL
   float4 external_color = nodetree_gbuffer_color(kg, sd);
