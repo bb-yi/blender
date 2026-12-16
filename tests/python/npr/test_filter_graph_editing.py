@@ -133,4 +133,22 @@ assert bpy.ops.ed.redo() == {'FINISHED'}
 assert current().inputs['Factor'].default_value == .125
 assert any(n.bl_idname == 'EeveeFilterGraphNodeCreateImage' for n in current().id_data.nodes)
 near(center(render('redo')), [.125, 7, 1])
+
+# Python link creation uses the same extend sockets as dragging in the editor.
+node = current()
+graph = node.id_data
+tree = node.material.node_tree
+params = next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeFilterGraphInput')
+math = tree.nodes.new('ShaderNodeMath')
+tree.links.new(params.outputs[-1], math.inputs[0], handle_dynamic_sockets=True)
+refresh_tree(tree)
+assert params.interface_items[-1].socket_type == 'FLOAT'
+assert node.inputs[-2].type == 'VALUE'
+integer = graph.nodes.new('FunctionNodeInputInt')
+graph.links.new(integer.outputs[0], node.inputs[-1], handle_dynamic_sockets=True)
+refresh_tree(graph)
+assert params.interface_items[-1].socket_type == 'INT'
+assert node.inputs[-2].type == 'INT' and node.inputs[-2].is_linked
+assert node.inputs[-2].identifier == params.outputs[-2].identifier
+near(center(render('extended')), [.125, 7, 1])
 print('FILTER_GRAPH_EDITING_OK', flush=True)
