@@ -209,25 +209,39 @@ def outlines(graph, source, stage, sun):
     projection = run_pass(graph, mat, -270, -170, Image=field.outputs['Color'],
                           Nearest=sdf.outputs['Nearest UV'])
     mat, params, out = material('Contour', [('SDF', 'IMAGE'), ('Field', 'IMAGE'),
-                                            ('Inner', 'FLOAT'), ('Outer', 'FLOAT')])
+                                            ('Inner', 'FLOAT'), ('Outer', 'FLOAT'),
+                                            ('Offset', 'FLOAT'), ('Strokes', 'FLOAT')])
     t = mat.node_tree
     inp = params.outputs
-    probe = node(t, 'ShaderNodeFilterSDFSample', -525, 55)
+    probe = node(t, 'ShaderNodeFilterSDFSample', -851, 30)
     t.links.new(inp['SDF'], probe.inputs['SDF'])
+    shift = node(t, 'ShaderNodeVectorMath', -609, 22, 'Normal offset')
+    shift.operation = 'SCALE'
+    t.links.new(probe.outputs['Normal'], shift.inputs[0])
+    t.links.new(inp['Offset'], shift.inputs['Scale'])
+    shifted = sample(t, inp['Image'], -355, 22, shift.outputs[0])
     color = shader(t, 'contour', """
-vec4 contour(vec4 base, float dist, vec3 tangent, vec4 field, float insideWidth, float outsideWidth) {
+vec4 contour(vec4 base, vec4 shifted, float dist, vec3 tangent, vec4 field,
+             float insideWidth, float outsideWidth, float offsetPixels, float strokes) {
   float width = 0.68 + 0.32 * abs(tangent.x);
+  float influence = 1.0 - smoothstep(abs(offsetPixels) + 1.0, abs(offsetPixels) + 3.0, abs(dist));
+  base = mix(base, shifted, influence);
+  dist += offsetPixels;
   float edge = smoothstep(-insideWidth * width - 1.0, -insideWidth * width, dist);
   edge *= 1.0 - smoothstep(outsideWidth * width, outsideWidth * width + 1.0, dist);
   vec3 ink = mix(vec3(0.17,0.042,0.021), vec3(0.98,0.64,0.22), field.r);
+  float along = dot(tangent.xy, field.xy);
+  float bristles = smoothstep(0.25, 0.85, abs(sin(1.8 * dist + 2.0 * along)));
+  edge *= mix(1.0, bristles, clamp(strokes, 0.0, 1.0));
   return vec4(mix(base.rgb, ink, edge), 1.0);
 }
-""", 115, 130, base=sample(t, inp['Image'], -520, 298), dist=probe.outputs['Distance'],
-                   tangent=probe.outputs['Tangent'], field=sample(t, inp['Field'], -510, -222),
-                   insideWidth=inp['Inner'], outsideWidth=inp['Outer'])
+""", 115, 130, base=sample(t, inp['Image'], -355, 298), shifted=shifted, dist=probe.outputs['Distance'],
+                   tangent=probe.outputs['Tangent'], field=sample(t, inp['Field'], -355, -222),
+                   insideWidth=inp['Inner'], outsideWidth=inp['Outer'],
+                   offsetPixels=inp['Offset'], strokes=inp['Strokes'])
     t.links.new(color, out.inputs['Color'])
     outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], SDF=sdf.outputs['SDF'],
-                       Field=projection.outputs[0], Inner=2.0, Outer=6.0)
+                       Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
     stage.location.x = 630
     graph.links.new(outline.outputs[0], stage.inputs[0])
 
@@ -400,6 +414,15 @@ for case in [gaussian, outlines, textures, watercolor]:
         bpy.context.scene.frame_set(40)
         changed = render('gaussian_animated')
         assert np.max(abs(changed - pixels)) > .05
+    if case is outlines:
+        contour = next(n for n in tree.nodes if getattr(n, 'material', None) == bpy.data.materials['Contour'])
+        contour.inputs['Strokes'].default_value = 0
+        contour.inputs['Offset'].default_value = 9
+        inner = render('eroded')
+        contour.inputs['Offset'].default_value = -9
+        outer = render('dilated')
+        assert np.max(abs(outer - inner)) > .1
+        assert np.count_nonzero(outer[:, :, 0] > .8) > np.count_nonzero(inner[:, :, 0] > .8)
     if case is watercolor:
         repeat = next(n for n in tree.nodes if n.bl_idname == 'GeometryNodeRepeatInput')
         repeat.inputs['Iterations'].default_value = 0

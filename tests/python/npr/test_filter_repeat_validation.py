@@ -16,6 +16,8 @@ if '--invalid-child' not in sys.argv:
                            ['--log', 'eevee.filter_graph', '--log-level', 'debug'])
     (OUT / 'validation.log').write_text(log, encoding='utf-8')
     assert 'feedback' in log, log
+    assert 'cannot be nested' in log, log
+    assert 'outside the Repeat Zone' in log, log
     assert 'Texture allocation:' not in log, log
     print('FILTER_REPEAT_VALIDATION_OK', flush=True)
 else:
@@ -43,3 +45,15 @@ else:
     body.resolution_scale = 1
     body.format = 'R16F'
     near(center(render('wrong_format')), [0, 0, 0])
+    body.format = 'RGBA16F'
+    graph.links.new(body.outputs[0], stage.inputs[0])
+    near(center(render('escape')), [0, 0, 0])
+    graph.links.new(end.outputs[0], stage.inputs[0])
+    nested_input = graph.nodes.new('GeometryNodeRepeatInput')
+    nested_output = graph.nodes.new('GeometryNodeRepeatOutput')
+    nested_input.pair_with_output(nested_output)
+    graph.links.new(begin.outputs[1], nested_input.inputs[1])
+    graph.links.new(nested_input.outputs[1], body.inputs[0])
+    graph.links.new(body.outputs[0], nested_output.inputs[0])
+    graph.links.new(nested_output.outputs[0], end.inputs[0])
+    near(center(render('nested')), [0, 0, 0])
