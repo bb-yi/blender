@@ -20,11 +20,11 @@ def scene_setup():
     scene.eevee.taa_render_samples = 1
     scene.world.use_nodes = False
     scene.world.color = (0, 0, 0)
-    bpy.ops.object.camera_add(location=(0, 0, 5))
+    bpy.ops.object.camera_add(location=(0, 0, 5), rotation=(0, 0, 0))
     scene.camera = bpy.context.object
     scene.camera.data.type = 'ORTHO'
     scene.camera.data.ortho_scale = 2
-    bpy.ops.mesh.primitive_plane_add(size=2)
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, 0), rotation=(0, 0, 0))
     material = bpy.data.materials.new('Impulse')
     bpy.context.object.data.materials.append(material)
     tree = material.node_tree
