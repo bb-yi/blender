@@ -2,7 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "BKE_idprop.hh"
 #include "BKE_node.hh"
+#include "BLI_hash.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BLI_math_matrix.hh"
@@ -26,6 +28,7 @@ struct DeferredLayer::LocalPlan {
     Vector<FilterGraphInputHandleData> handles;
     uint32_t outputs = 0;
     int consumers = 0;
+    int reference = -1;
     int radius = 0;
     int padding = 0;
   };
@@ -116,6 +119,9 @@ struct DeferredLayer::LocalPlan {
           return resolve(scope, node.inputs.first());
         }
       }
+      const int reference_id = node.system_properties ?
+                                   IDP_group_lookup_int(*node.system_properties, "reference").value_or(0) :
+                                   0;
       for (const bNodeSocket *socket : node.input_sockets()) {
         FilterGraphInputHandleData handle = {};
         Image image;
@@ -123,6 +129,10 @@ struct DeferredLayer::LocalPlan {
           case SOCK_IMAGE:
             image = resolve(scope, socket);
             if (image.producer >= 0) {
+              if (step.reference < 0 || (reference_id != 0 &&
+                  (hash_string(socket->identifier) & 0x7fffffff) == uint(reference_id))) {
+                step.reference = step.inputs.size();
+              }
               steps[image.producer].consumers++;
               handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
               handle.source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE;
@@ -154,11 +164,12 @@ struct DeferredLayer::LocalPlan {
         valid = false;
         return {};
       }
-      for (const Image image : step.inputs) {
-        if (image.producer >= 0) {
-          step.padding = steps[image.producer].padding + step.radius;
-          break;
-        }
+      if (step.reference >= 0) {
+        step.padding = steps[step.inputs[step.reference].producer].padding + step.radius;
+      }
+      else {
+        /* A procedural pass still needs surface coverage and a valid reference binding. */
+        steps[0].consumers++;
       }
       padding = math::max(padding, step.padding);
       index = steps.size();
@@ -394,14 +405,20 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       result.region = surface;
       Vector<FilterGraphInputHandleData> handles = step.handles;
       Vector<LocalPlan::Image> images;
+      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference].producer;
+      if (i != 0) {
+        result.region = resources[reference].region;
+        if (step.node->custom2 == 0) {
+          result.resolution = resources[reference].resolution;
+        }
+        if (step.reference < 0) {
+          images.append({0, 0});
+        }
+      }
       for (const int j : step.inputs.index_range()) {
         const LocalPlan::Image input = step.inputs[j];
         if (input.producer < 0) {
           continue;
-        }
-        if (images.is_empty()) {
-          result.resolution = resources[input.producer].resolution;
-          result.region = resources[input.producer].region;
         }
         handles[j].index = resources[input.producer].layer + plan.layer(input);
         images.append(input);
@@ -437,7 +454,6 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         transfer(*result.texture, -1, *surface, *surface, 0);
         continue;
       }
-      const int reference = images.is_empty() ? 0 : images.first().producer;
       Texture *source = resources[reference].texture.get();
       TextureFromPool packed("NPR.Graph.Inputs");
       if (std::any_of(images.begin(), images.end(), [&](LocalPlan::Image image) {
@@ -512,7 +528,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
                                                  *source, *result.texture, result.region->coverage,
                                                  result.region->offsets, origin, size,
-                                                 result.resolution, step.node->custom1, *tiles);
+                                                 result.resolution, step.node->custom1, *tiles,
+                                                 !(step.outputs & 1u) ? -1 :
+                                                 step.reference < 0 ? 0 : handles[step.reference].index);
       }
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];

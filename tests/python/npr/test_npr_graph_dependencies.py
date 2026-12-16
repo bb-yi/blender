@@ -60,6 +60,11 @@ def main():
     graph.links.new(y.outputs[0], merge.inputs['Other'])
     graph.links.new(merge.outputs[0], end.inputs[0])
     check('Merge', render(), [[0, .09375, 0], [.0625, .3125, .0625], [0, .09375, 0]])
+    merge.region = 'EXTENDED_ONLY'
+    merge.reference = merge.inputs['Other'].identifier
+    check('Reference layer', render(), [[0, .125, 0], [0, .25, 0], [0, .125, 0]])
+    merge.reference = 'AUTO'
+    check('First layer', render(), [[0, 0, 0], [.25, .5, .25], [0, 0, 0]])
     graph.links.new(split.outputs[0], end.inputs[0])
     split.scale = .5
     response = render()

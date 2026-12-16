@@ -73,6 +73,7 @@ const EnumPropertyItem rna_enum_node_socket_type_items[] = {
 #  include "BKE_main_invariants.hh"
 #  include "BKE_node.hh"
 #  include "BKE_node_enum.hh"
+#  include "BKE_node_legacy_types.hh"
 #  include "BKE_node_runtime.hh"
 #  include "BKE_node_tree_update.hh"
 
@@ -335,6 +336,12 @@ static std::optional<std::string> rna_NodeSocket_path(const PointerRNA *ptr)
   char name_esc[sizeof(node.name) * 2];
   BLI_str_escape(name_esc, node.name, sizeof(name_esc));
 
+  if (node.type_legacy == NPR_GRAPH_PASS && sock->in_out == SOCK_IN) {
+    /* The same asset can be edited while its callers already have animation and drivers. */
+    char identifier[sizeof(sock->identifier) * 2];
+    BLI_str_escape(identifier, sock->identifier, sizeof(identifier));
+    return fmt::format("nodes[\"{}\"].inputs[\"{}\"]", name_esc, identifier);
+  }
   if (sock->in_out == SOCK_IN) {
     return fmt::format("nodes[\"{}\"].inputs[{}]", name_esc, socketindex);
   }

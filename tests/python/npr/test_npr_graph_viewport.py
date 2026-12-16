@@ -77,6 +77,22 @@ def verify(report):
         bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=2)
         assert editor.edit_tree == expected, (editor.tree_type, editor.edit_tree, expected)
     report['navigation'] = True
+    for item in graph.nodes:
+        item.select = item == node
+    graph.nodes.active = node
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0],
+                                   area=area, region=region):
+        assert bpy.ops.node.group_make() == {'FINISHED'}
+        assert editor.edit_tree != graph
+        assert editor.edit_tree.bl_idname == graph.bl_idname
+        assert bpy.ops.node.group_edit(exit=True) == {'FINISHED'}
+        assert editor.edit_tree == graph
+        group = next(n for n in graph.nodes if n.bl_idname == 'NPRGraphNodeGroup')
+        assert group.inputs[0].is_linked and group.outputs[0].is_linked
+        assert bpy.ops.node.group_ungroup() == {'FINISHED'}
+        assert any(n.bl_idname == 'NPRGraphNodePass' for n in graph.nodes)
+    report['grouping'] = True
 
 
 def run():

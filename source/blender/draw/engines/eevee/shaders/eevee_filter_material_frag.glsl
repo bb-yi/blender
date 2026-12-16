@@ -184,9 +184,9 @@ bool filter_local_passthrough()
       (filter_local_domain == 3 && coverage != 2u))
   {
     float4 value = float4(0.0f);
-    if (coverage != 0u) {
+    if (coverage != 0u && filter_reference_layer >= 0) {
       float2 uv = gl_FragCoord.xy / float2(filter_output_extent());
-      value = textureLod(filter_graph_input_tx, float3(uv, 0.0f), 0.0f);
+      value = textureLod(filter_graph_input_tx, float3(uv, float(filter_reference_layer)), 0.0f);
     }
     imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), 0), value);
     for (int i = 1; i < imageSize(filter_graph_output_img).z; i++) {

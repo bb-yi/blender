@@ -39,9 +39,24 @@ def test_interface():
         graph.links.new(previous.outputs['Image'], node.inputs['Image'])
         previous = node
     graph.links.new(previous.outputs[0], end.inputs[0])
+    x, y = graph.nodes['X'], graph.nodes['Y']
+    offset = x.inputs['Offset']
+    ref = tree.interface.new_socket(name='Other', in_out='INPUT', socket_type='NodeSocketImage')
+    assert x.reference == 'AUTO' and x.resolution == 'INPUT'
+    y.reference = ref.identifier
+    y.resolution = 'SCREEN'
+    path = offset.path_from_id('default_value')
+    assert offset.keyframe_insert('default_value', index=0, frame=1)
+    offset.default_value[0] = 3
+    assert offset.keyframe_insert('default_value', index=0, frame=3)
+    offset.default_value[0] = 1
+    y.inputs['Offset'].driver_add('default_value', 1).driver.expression = 'frame'
+    ref.name = 'Guide'
     tree.interface.items_tree['Offset'].name = 'Direction'
     tree.interface.move(tree.interface.items_tree['Direction'], 0)
     tree.interface.new_socket(name='Mask', in_out='OUTPUT', socket_type='NodeSocketImage')
+    assert x.inputs['Direction'].path_from_id('default_value') == path, path
+    assert graph.path_resolve(path)[0] == 1
     assert graph.nodes['Y'].outputs['Mask']
     assert tree.nodes['NPR Output'].inputs['Mask']
     assert graph.nodes['Y'].inputs['Image'].links[0].from_node == graph.nodes['X']
@@ -57,6 +72,10 @@ def test_interface():
         assert tuple(x.inputs['Direction'].default_value) == (1, 0, 0)
         assert tuple(y.inputs['Direction'].default_value) == (0, 1, 0)
         assert y.inputs['Image'].links[0].from_node == x
+        assert y.reference == y.inputs['Guide'].identifier and y.resolution == 'SCREEN'
+        bpy.context.scene.frame_set(3)
+        assert x.inputs['Direction'].default_value[0] == 3
+        assert y.inputs['Direction'].default_value[1] == 3
     print('NPR_GRAPH_INTERFACE_OK')
 
 

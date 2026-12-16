@@ -51,6 +51,13 @@ static void declare_pass(NodeDeclarationBuilder &b)
   b.add_output<decl::Image>("Image"_ustr);
   if (tree) {
     node_group_declare(b);
+    auto &execution = b.add_panel("Execution"_ustr, -2).default_closed(true);
+    execution.add_layout([](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+      layout.prop(ptr, "region", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "reference", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "resolution", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "scale", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    });
   }
 }
 
@@ -71,8 +78,6 @@ static int gpu_pass_input(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNod
 static void draw_pass(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
   template_id(&layout, C, ptr, "node_tree", "node.npr_pass_new", nullptr, nullptr);
-  layout.prop(ptr, "region", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
-  layout.prop(ptr, "scale", UI_ITEM_NONE, std::nullopt, ICON_NONE);
 }
 
 }  // namespace nodes::npr_graph

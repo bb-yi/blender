@@ -1370,7 +1370,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
                                              Span<FilterGraphInputHandleData> inputs,
                                              Texture &source, Texture &target, gpu::Texture *coverage,
                                              gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, int domain,
-                                             NPRRegionTiles &tiles)
+                                             NPRRegionTiles &tiles, int reference_layer)
 {
   for (const int i : inputs.index_range()) {
     filter_graph_input_buf_[i] = inputs[i];
@@ -1378,6 +1378,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
   filter_graph_input_buf_.push_update();
   FilterPassEntry entry;
   entry.gpumat = material;
+  entry.reference_layer = reference_layer;
   RenderBuffers &buffers = inst_.render_buffers;
   draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
               source, target, origin, domain + 1, size, coverage, offsets, &tiles);
@@ -1419,6 +1420,7 @@ void FilterMaterialModule::draw_filter(draw::View &view,
   pass.material_set(*inst_.manager, entry.gpumat);
   pass.push_constant("filter_local_origin", origin);
   pass.push_constant("filter_local_domain", local_domain);
+  pass.push_constant("filter_reference_layer", entry.reference_layer);
   pass.push_constant("filter_local_extent", local_extent);
   if (coverage) {
     pass.bind_texture("filter_coverage_tx", coverage);

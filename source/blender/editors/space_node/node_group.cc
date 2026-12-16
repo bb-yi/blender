@@ -254,7 +254,7 @@ UString node_group_idname(const bContext *C)
   if (ED_node_is_geometry(snode)) {
     return ntreeType_Geometry->group_idname;
   }
-  if (snode->edittree && snode->edittree->type == NTREE_NPR_LINE) {
+  if (snode->edittree && ELEM(snode->edittree->type, NTREE_NPR_LINE, NTREE_NPR_GRAPH)) {
     return snode->edittree->typeinfo->group_idname;
   }
 

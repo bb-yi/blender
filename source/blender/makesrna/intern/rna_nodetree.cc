@@ -1365,6 +1365,7 @@ static const EnumPropertyItem node_cryptomatte_layer_name_items[] = {
 
 #  include <fmt/format.h>
 
+#  include "BLI_hash.hh"
 #  include "BLI_map.hh"
 #  include "BLI_string.hh"
 #  include "BLI_string_utf8.hh"
@@ -4214,6 +4215,26 @@ static bool rna_NodeGroup_node_tree_poll(PointerRNA *ptr, const PointerRNA value
 
   const char *disabled_hint = nullptr;
   return bke::node_group_poll(ntree, ngroup, &disabled_hint);
+}
+
+static const EnumPropertyItem *rna_NPRGraphPass_reference_items(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
+{
+  const bNode &node = *ptr->data_as<bNode>();
+  EnumPropertyItem *items = nullptr;
+  int count = 0;
+  const EnumPropertyItem automatic = {0, "AUTO", 0, "First Image", "First connected image"};
+  RNA_enum_item_add(&items, &count, &automatic);
+  for (const bNodeSocket &socket : node.inputs) {
+    if (socket.type == SOCK_IMAGE) {
+      const EnumPropertyItem item = {int(hash_string(socket.identifier) & 0x7fffffff),
+                                     socket.identifier, 0, socket.name, "Use this image's region"};
+      RNA_enum_item_add(&items, &count, &item);
+    }
+  }
+  RNA_enum_item_end(&items, &count);
+  *r_free = true;
+  return items;
 }
 
 static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngroup)
@@ -7275,6 +7296,27 @@ static void def_npr_graph_pass(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_enum_sdna(prop, nullptr, "custom1");
   RNA_def_property_enum_items(prop, regions);
   RNA_def_property_ui_text(prop, "Region", "Pixels to process");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  static const EnumPropertyItem references[] = {
+      {0, "AUTO", 0, "First Image", "First connected image"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "reference", PROP_ENUM, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_IDPROPERTY);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_enum_items(prop, references);
+  RNA_def_property_enum_funcs(prop, nullptr, nullptr, "rna_NPRGraphPass_reference_items");
+  RNA_def_property_ui_text(prop, "Reference", "Image supplying the region and input resolution");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  static const EnumPropertyItem resolutions[] = {
+      {0, "INPUT", 0, "Input", "Use the reference image resolution"},
+      {1, "SCREEN", 0, "Screen", "Use one texel per screen pixel in the local region"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, resolutions);
+  RNA_def_property_ui_text(prop, "Resolution", "Base resolution before applying scale");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
   prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "custom3");
