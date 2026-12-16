@@ -36,6 +36,9 @@ static int node_shader_gpu_geometry(GPUMaterial *mat,
   if (out[5].hasoutput) {
     GPU_material_flag_set(mat, GPU_MATFLAG_BARYCENTRIC);
   }
+  if (out[1].hasoutput || out[2].hasoutput || out[3].hasoutput) {
+    GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
+  }
   /* Optimization: don't request orco if not needed. */
   const float val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   GPUNodeLink *orco_link = out[2].hasoutput ? GPU_attribute(mat, CD_ORCO, "") : GPU_constant(val);

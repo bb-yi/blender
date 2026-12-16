@@ -51,7 +51,11 @@ static int node_shader_gpu_tex_coord(GPUMaterial *mat,
   /* Optimization: don't request orco if not needed. */
   float4 zero(0.0f);
   GPUNodeLink *orco = out[0].hasoutput ? GPU_attribute(mat, CD_ORCO, "") : GPU_constant(zero);
-  GPUNodeLink *mtface = GPU_attribute(mat, CD_AUTO_FROM_NAME, "");
+  GPUNodeLink *mtface = out[2].hasoutput ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "") :
+                                          GPU_constant(zero);
+  if (out[1].hasoutput || out[6].hasoutput) {
+    GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
+  }
 
   GPU_stack_link(mat,
                  node,

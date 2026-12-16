@@ -61,6 +61,7 @@ namespace eevee {
 struct NPRGraphVertexResources {
   [[storage(6, read)]] const uint (&npr_tiles)[];
   [[push_constant]] int2 npr_target_size;
+  [[push_constant]] int npr_resource_id;
 };
 
 /* A separate entry keeps the indirect triangle count and its rasterization domain together. */
@@ -70,7 +71,7 @@ struct NPRGraphVertexResources {
                                                 [[out]] VertOutCommon &interp,
                                                 [[position]] float4 &out_position)
 {
-  init_interface(interp, 0u);
+  init_interface(interp, uint(srt.npr_resource_id));
   uint tile = srt.npr_tiles[vert_id / 6];
   int2 origin = int2(int(tile & 65535u), int(tile >> 16u)) * 16;
   int corner_id = vert_id % 6;

@@ -3754,6 +3754,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "#if defined(MAT_FILTER)\n";
     if (GPU_material_npr_pass_outputs(gpumat)) {
       frag_gen << "  if (filter_local_passthrough()) { return; }\n";
+      frag_gen << "  filter_surface_init(sd);\n";
     }
     for (const int i : filter_outputs.index_range()) {
       frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i

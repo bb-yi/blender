@@ -46,6 +46,18 @@ def main():
                 expected = (sx + sy - 47) / 16
                 value = pixels[y * 64 + x + x_offset]
                 assert abs(value - expected) < .005, (x, y, x_offset, value, expected)
+    geometry = tree.nodes.new('ShaderNodeNewGeometry')
+    coordinates = tree.nodes.new('ShaderNodeTexCoord')
+    separate = tree.nodes.new('ShaderNodeSeparateXYZ')
+    for source, axis, expected in [(geometry.outputs['Position'], 0, 12.5 / 32),
+                                    (coordinates.outputs['Object'], 0, 7.5 / 8),
+                                    (geometry.outputs['Normal'], 2, 1)]:
+        tree.links.new(source, separate.inputs[0])
+        tree.links.new(separate.outputs[axis], tree.nodes['NPR Output'].inputs[0])
+        pixels = render()
+        for x in (44, 45, 46, 47):
+            value = pixels[32 * 64 + x]
+            assert abs(value - expected) < .005, (source.name, x, value, expected)
     print('NPR_GRAPH_SURFACE_OK')
 
 

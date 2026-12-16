@@ -227,6 +227,9 @@ struct DeferredLayer::LocalPlan {
       if (!step.shader) {
         return false;
       }
+      inst.pipelines.needs_npr_emission |= GPU_material_flag_get(step.shader, GPU_MATFLAG_NPR_EMISSION);
+      inst.pipelines.needs_npr_normal |= bool(GPU_material_npr_features_get(step.shader) &
+                                               GPU_MAT_NPR_SURFACE_NORMAL);
       int index = 0;
       for (const GPUMaterialAttribute &attr : GPU_material_attributes(step.shader)) {
         int layer = 0;
@@ -527,6 +530,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       const bool classify_region = !tiles;
       if (classify_region) {
         tiles = std::make_unique<NPRRegionTiles>();
+        tiles->resource_id = job.resource_id;
         tiles->active.resize(ceil_to_multiple_u(grid.x * grid.y, 4));
       }
       /* Keep the image in shader storage throughout the chain. Switching a sampled image to

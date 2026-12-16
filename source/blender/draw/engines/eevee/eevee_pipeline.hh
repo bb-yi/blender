@@ -1348,6 +1348,7 @@ class PipelineModule {
 
   bool has_raycast = false;
   bool needs_npr_emission = false;
+  bool needs_npr_normal = false;
   bool has_hardware_shadow_classification = false;
   bool has_hardware_receiver_depth = false;
   bool has_hardware_cast_shadow_overlap = false;
@@ -1386,6 +1387,7 @@ class PipelineModule {
 
     has_raycast = false;
     needs_npr_emission = false;
+    needs_npr_normal = false;
     has_hardware_shadow_classification = false;
     has_hardware_receiver_depth = false;
     has_hardware_cast_shadow_overlap = false;

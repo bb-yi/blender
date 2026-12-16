@@ -370,6 +370,7 @@ void npr_input(TextureHandle &combined_color,
   normal = TEXTURE_HANDLE_DEFAULT;
 #  if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
   combined_color = TextureHandle_new(TEX_HANDLE_SCENE, 0);
+  emission = TextureHandle_new(TEX_HANDLE_SCENE, 5);
   normal = TextureHandle_new(TEX_HANDLE_SCENE, 2);
   position = TextureHandle_new(TEX_HANDLE_SCENE, 4);
 #  endif

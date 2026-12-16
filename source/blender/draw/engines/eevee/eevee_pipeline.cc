@@ -2307,7 +2307,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
                              bool next_layer_has_transmission)
 {
   is_first_pass_ = is_first_pass;
-  prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
+  prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass() ||
+                        inst_.pipelines.needs_npr_normal,
                     inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_ ||
                         !local_images_.is_empty());
 

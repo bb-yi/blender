@@ -1426,6 +1426,7 @@ void FilterMaterialModule::draw_filter(draw::View &view,
     pass.bind_texture("filter_coverage_tx", coverage);
     pass.bind_texture("filter_origin_tx", offsets);
   }
+  pass.bind_texture("filter_normal_tx", &inst_.render_buffers.prepass_normal_tx);
   pass.bind_texture("scene_color_tx", &scene_color_tx, linear_sampler);
   pass.bind_texture("rp_color_tx", &aov_color_tx, linear_sampler);
   pass.bind_texture("rp_value_tx", &aov_value_tx);
@@ -1449,6 +1450,7 @@ void FilterMaterialModule::draw_filter(draw::View &view,
   if (tiles) {
     pass.bind_ssbo("npr_tiles", &tiles->active);
     pass.push_constant("npr_target_size", pass_extent);
+    pass.push_constant("npr_resource_id", int(tiles->resource_id));
     pass.draw_procedural_indirect(GPU_PRIM_TRIS, tiles->command);
   }
   else {

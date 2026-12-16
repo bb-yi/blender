@@ -42,6 +42,7 @@ using FilterGraphInputHandleBuf =
 class Instance;
 
 struct NPRRegionTiles {
+  uint resource_id = 0;
   draw::StorageArrayBuffer<uint, 4, true> active{"NPR.Region.ActiveTiles"};
   DrawIndirectBuf command{"NPR.Region.Draw"};
 };

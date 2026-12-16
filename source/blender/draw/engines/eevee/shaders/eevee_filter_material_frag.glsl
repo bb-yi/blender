@@ -228,6 +228,11 @@ float4 filter_scene_depth_color(float2 uv)
 
 float4 filter_scene_normal_color(int2 texel, float2 uv)
 {
+  if (filter_local_domain != 0) {
+    int2 p = filter_graph_source_texel(uv, textureSize(filter_normal_tx, 0));
+    float3 packed_normal = texelFetch(filter_normal_tx, p, 0).rgb;
+    return float4(normalize(packed_normal * 2.0f - 1.0f), 1.0f);
+  }
   if (uniform_buf.render_pass.normal_id >= 0) {
     return float4(texelFetch(rp_color_tx, int3(texel, uniform_buf.render_pass.normal_id), 0).rgb,
                   1.0f);
@@ -258,6 +263,16 @@ float4 filter_scene_position_color(int2 texel, float2 uv)
   return float4(drw_point_screen_to_world(float3(uv, depth)), 1.0f);
 }
 
+void filter_surface_init(ShadingData &sd)
+{
+  int2 p = int2(filter_pixel_position()) - int2(filter_region_data().xy);
+  float2 uv = (float2(p) + 0.5f) / float2(filter_graph_output_extent());
+  sd.P = filter_scene_position_color(p, uv).xyz;
+  sd.N = filter_scene_normal_color(p, uv).xyz;
+  sd.Ni = sd.Ng = sd.N;
+  sd.ray_length = distance(sd.P, drw_view_position());
+}
+
 float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 offset, bool texel_offset)
 {
   int source_kind = TextureHandle_source_kind(tex);
@@ -267,7 +282,11 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
   }
 
   int2 output_extent = filter_graph_output_extent();
-  float2 uv = filter_pixel_position() / float2(output_extent);
+  float2 pixel = filter_pixel_position();
+  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_SCENE && tex.index != 0) {
+    pixel -= filter_region_data().xy;
+  }
+  float2 uv = pixel / float2(output_extent);
   if (texel_offset) {
     uv += offset / float2(output_extent);
   }
@@ -321,6 +340,10 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
       if (tex.index == 2) {
         int2 texel = filter_graph_source_texel(uv, int2(textureSize(rp_color_tx, 0).xy));
         return filter_scene_normal_color(texel, uv);
+      }
+      if (tex.index == 5 && uniform_buf.render_pass.emission_id >= 0) {
+        int2 p = filter_graph_source_texel(uv, textureSize(rp_color_tx, 0).xy);
+        return texelFetch(rp_color_tx, int3(p, uniform_buf.render_pass.emission_id), 0);
       }
       if (tex.index == 4) {
         int2 texel = filter_graph_source_texel(uv, int2(textureSize(rp_color_tx, 0).xy));
@@ -392,6 +415,10 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
       if (tex.index == 2) {
         int2 texel = filter_graph_source_texel(uv, int2(textureSize(rp_color_tx, 0).xy));
         return filter_scene_normal_color(texel, uv);
+      }
+      if (tex.index == 5 && uniform_buf.render_pass.emission_id >= 0) {
+        int2 p = filter_graph_source_texel(uv, textureSize(rp_color_tx, 0).xy);
+        return texelFetch(rp_color_tx, int3(p, uniform_buf.render_pass.emission_id), 0);
       }
       if (tex.index == 4) {
         int2 texel = filter_graph_source_texel(uv, int2(textureSize(rp_color_tx, 0).xy));
