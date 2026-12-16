@@ -183,8 +183,21 @@ static void node_layout(ui::Layout &layout, bContext *C, PointerRNA *ptr)
     layout.prop(&item_ptr, "socket_type", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     layout.prop(&item_ptr, "description", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     if (item.socket_type() != SOCK_IMAGE) {
-      layout.prop(&item_ptr, "default_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      if (item.socket_type() == SOCK_BOOLEAN) {
+        layout.prop(&item_ptr, "default_boolean", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+      else if (item.socket_type() == SOCK_INT) {
+        layout.prop(&item_ptr, "default_int", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+      else {
+        PropertyRNA *prop = RNA_struct_find_property(&item_ptr, "default_value");
+        const int count = item.socket_type() == SOCK_VECTOR ? 3 : item.socket_type() == SOCK_RGBA ? 4 : 1;
+        for (const int i : IndexRange(count)) {
+          layout.prop(&item_ptr, prop, i, 0, UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        }
+      }
       if (ELEM(item.socket_type(), SOCK_FLOAT, SOCK_VECTOR, SOCK_INT)) {
+        layout.prop(&item_ptr, "subtype", UI_ITEM_NONE, std::nullopt, ICON_NONE);
         layout.prop(&item_ptr, "min_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
         layout.prop(&item_ptr, "max_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
       }
@@ -196,9 +209,9 @@ static bool node_insert_link(bke::NodeInsertLinkParams &params)
 {
   NodeEeveeFilterGraphSocketItem *new_item = nullptr;
   const bool keep_link =
-      socket_items::try_add_item_via_any_extend_socket<ShaderFilterGraphInputItemsAccessor>(
+      socket_items::try_add_item_via_any_extend_socket<FilterGraphExtendItemsAccessor>(
           params.ntree, params.node, params.node, params.link, std::nullopt, &new_item);
-  Main *bmain = params.C ? CTX_data_main(params.C) : nullptr;
+  Main *bmain = params.C ? CTX_data_main(params.C) : params.bmain;
   if (keep_link && new_item != nullptr && bmain != nullptr) {
     ShaderFilterGraphInputItemsAccessor::post_item_change(*bmain, params.ntree, params.node);
   }

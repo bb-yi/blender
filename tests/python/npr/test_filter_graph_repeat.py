@@ -94,7 +94,13 @@ else:
         print(f'REPEAT_{n}_END', flush=True)
     graph.links.new(end.outputs['B'], stage.inputs[0])
     results[63] = render('previous')
+    begin.inputs['Iterations'].default_value = 0
+    begin.inputs['Iterations'].keyframe_insert('default_value', frame=1)
     begin.inputs['Iterations'].default_value = 3
+    begin.inputs['Iterations'].keyframe_insert('default_value', frame=4)
+    bpy.context.scene.frame_set(1)
+    near(center(render('repeat_zero')), expected(0))
+    bpy.context.scene.frame_set(4)
     path = str(OUT / 'repeat.blend')
     bpy.ops.wm.save_as_mainfile(filepath=path)
     bpy.ops.wm.open_mainfile(filepath=path)

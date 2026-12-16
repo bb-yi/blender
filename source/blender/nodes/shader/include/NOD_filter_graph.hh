@@ -43,6 +43,23 @@ struct FilterGraphSocketItemsAccessorBase : public socket_items::SocketItemsAcce
   static void blend_read_data_item(BlendDataReader *reader, ItemT &item);
 };
 
+/** Infer the socket type when dragging a link onto either end of a Pass Input interface. */
+struct FilterGraphExtendItemsAccessor : public FilterGraphSocketItemsAccessorBase {
+  static constexpr bool has_type = true;
+  static bool supports_socket_type(const eNodeSocketDatatype type, const int /*tree_type*/)
+  {
+    return ELEM(type, SOCK_IMAGE, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA);
+  }
+  static void init_with_socket_type_and_name(bNode &node,
+                                             ItemT &item,
+                                             const eNodeSocketDatatype type,
+                                             const char *name)
+  {
+    item.input_kind = type == SOCK_IMAGE ? 0 : int(type) + 1;
+    init_with_name(node, item, name);
+  }
+};
+
 struct ShaderFilterGraphInputItemsAccessor : public FilterGraphSocketItemsAccessorBase {
   static StructRNA **item_srna;
   static constexpr bool has_post_item_change = true;

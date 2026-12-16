@@ -1209,6 +1209,55 @@ static bNode *rna_EeveeFilterGraphSocketItem_find_node(bNodeTree &ntree,
   return nullptr;
 }
 
+static void rna_FilterGraphSocketItem_type_set(PointerRNA *ptr, const int value)
+{
+  auto &item = *static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data);
+  auto &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  const bNode *node = rna_EeveeFilterGraphSocketItem_find_node(tree, item);
+  if (node && node->type_legacy != SH_NODE_OUTPUT_FILTER && item.input_kind != value) {
+    item.input_kind = value;
+    item.subtype = PROP_NONE;
+  }
+}
+
+static const EnumPropertyItem *rna_FilterGraphSocketItem_subtypes(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
+{
+  const auto &item = *static_cast<const NodeEeveeFilterGraphSocketItem *>(ptr->data);
+  EnumPropertyItem *items = nullptr;
+  int count = 0;
+  for (const EnumPropertyItem *it = rna_enum_property_subtype_items; it->identifier; it++) {
+    const auto *type = bke::node_socket_type_find_static(item.socket_type(), it->value);
+    if (it->value == PROP_NONE || (type && type->subtype == it->value)) {
+      RNA_enum_item_add(&items, &count, it);
+    }
+  }
+  RNA_enum_item_end(&items, &count);
+  *r_free = true;
+  return items;
+}
+
+static bool rna_FilterGraphSocketItem_bool_get(PointerRNA *ptr)
+{
+  return static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data)->initial_value[0] != 0;
+}
+
+static void rna_FilterGraphSocketItem_bool_set(PointerRNA *ptr, bool value)
+{
+  static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data)->initial_value[0] = value ? 1.0f : 0.0f;
+}
+
+static int rna_FilterGraphSocketItem_int_get(PointerRNA *ptr)
+{
+  const float value = static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data)->initial_value[0];
+  return int(std::clamp(double(value), double(INT_MIN), double(INT_MAX)));
+}
+
+static void rna_FilterGraphSocketItem_int_set(PointerRNA *ptr, int value)
+{
+  static_cast<NodeEeveeFilterGraphSocketItem *>(ptr->data)->initial_value[0] = float(value);
+}
+
 static void rna_EeveeFilterGraphSocketItem_name_set(PointerRNA *ptr, const char *value)
 {
   bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
@@ -9529,10 +9578,27 @@ static void rna_def_eevee_filter_graph_socket_item(BlenderRNA *brna)
   };
   PropertyRNA *kind = RNA_def_property(srna, "socket_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(kind, nullptr, "input_kind");
+  RNA_def_property_enum_funcs(kind, nullptr, "rna_FilterGraphSocketItem_type_set", nullptr);
   RNA_def_property_enum_items(kind, input_types);
   RNA_def_property_ui_text(kind, "Type", "Type of the pass input");
   RNA_def_property_clear_flag(kind, PROP_ANIMATABLE);
   RNA_def_property_update(kind, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  PropertyRNA *subtype = RNA_def_property(srna, "subtype", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(subtype, rna_enum_property_subtype_items);
+  RNA_def_property_enum_funcs(subtype, nullptr, nullptr, "rna_FilterGraphSocketItem_subtypes");
+  RNA_def_property_ui_text(subtype, "Subtype", "How the input value is presented in each pass");
+  RNA_def_property_clear_flag(subtype, PROP_ANIMATABLE);
+  RNA_def_property_update(subtype, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  PropertyRNA *boolean = RNA_def_property(srna, "default_boolean", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(boolean, "rna_FilterGraphSocketItem_bool_get", "rna_FilterGraphSocketItem_bool_set");
+  RNA_def_property_ui_text(boolean, "Default", "Initial value for new pass instances");
+  RNA_def_property_clear_flag(boolean, PROP_ANIMATABLE);
+  RNA_def_property_update(boolean, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  PropertyRNA *integer = RNA_def_property(srna, "default_int", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(integer, "rna_FilterGraphSocketItem_int_get", "rna_FilterGraphSocketItem_int_set", nullptr);
+  RNA_def_property_ui_text(integer, "Default", "Initial value for new pass instances");
+  RNA_def_property_clear_flag(integer, PROP_ANIMATABLE);
+  RNA_def_property_update(integer, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
   PropertyRNA *initial = RNA_def_property(srna, "default_value", PROP_FLOAT, PROP_NONE);
   RNA_def_property_float_sdna(initial, nullptr, "initial_value");
   RNA_def_property_array(initial, 4);
@@ -9674,14 +9740,8 @@ static void def_eevee_filter_graph_aov_output(BlenderRNA * /*brna*/, StructRNA *
   RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
-static void def_filter_graph_create_image(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_filter_graph_format(StructRNA *srna)
 {
-  static const EnumPropertyItem sizes[] = {
-      {0, "STAGE", 0, "Stage", "Use the current render stage dimensions"},
-      {1, "INPUT", 0, "Input", "Use the reference image dimensions"},
-      {2, "FIXED", 0, "Fixed Pixels", "Specify width and height in pixels"},
-      {0, nullptr, 0, nullptr, nullptr},
-  };
   static const EnumPropertyItem formats[] = {
       {0, "RGBA16F", 0, "RGBA16F", "Four half-precision channels"},
       {1, "R16F", 0, "R16F", "One half-precision channel"},
@@ -9691,16 +9751,27 @@ static void def_filter_graph_create_image(BlenderRNA * /*brna*/, StructRNA *srna
       {5, "RGBA32F", 0, "RGBA32F", "Four single-precision channels"},
       {0, nullptr, 0, nullptr, nullptr},
   };
+  PropertyRNA *prop = RNA_def_property(srna, "format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, formats);
+  RNA_def_property_ui_text(prop, "Format", "Number and precision of stored channels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_filter_graph_create_image(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem sizes[] = {
+      {0, "STAGE", 0, "Stage", "Use the current render stage dimensions"},
+      {1, "INPUT", 0, "Input", "Use the reference image dimensions"},
+      {2, "FIXED", 0, "Fixed Pixels", "Specify width and height in pixels"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
   PropertyRNA *prop = RNA_def_property(srna, "size_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "custom1");
   RNA_def_property_enum_items(prop, sizes);
   RNA_def_property_ui_text(prop, "Size", "Source of image dimensions");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  prop = RNA_def_property(srna, "format", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, formats);
-  RNA_def_property_ui_text(prop, "Format", "Number and precision of stored channels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  def_filter_graph_format(srna);
 }
 
 static void def_filter_graph_image_texture(BlenderRNA * /*brna*/, StructRNA *srna)
@@ -9727,6 +9798,7 @@ static void def_eevee_filter_graph_filter_material(BlenderRNA *brna, StructRNA *
   PropertyRNA *prop;
 
   rna_def_eevee_filter_graph_material_items(brna);
+  def_filter_graph_format(srna);
 
   static const EnumPropertyItem sampling_modes[] = {
       {0, "AUTO", 0, "Auto", "Keep generated and imported images at their original size"},

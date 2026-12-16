@@ -103,6 +103,8 @@ class FilterMaterialModule {
                            int2 pass_extent,
                            Texture &graph_input_tx,
                            Texture &output_tx,
+                           int layer,
+                           int output_index,
                            const std::array<gpu::Texture *, 4> &direct_inputs,
                            draw::View &view);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);

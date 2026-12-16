@@ -29,7 +29,7 @@ void nodetree_filter_outputs(KernelGlobals kg, ShadingData &sd);
 
 int2 filter_output_extent()
 {
-  return int2(imageSize(filter_graph_output_img).xy);
+  return filter_pass_size;
 }
 
 void input_aov_impl(uint hash, out TextureHandle color, out TextureHandle value)
@@ -140,7 +140,7 @@ bool filter_graph_use_linear_resample(int source_kind)
 
 int2 filter_graph_output_extent()
 {
-  return int2(imageSize(filter_graph_output_img).xy);
+  return filter_output_extent();
 }
 
 int2 filter_graph_source_texel(float2 uv, int2 source_extent)

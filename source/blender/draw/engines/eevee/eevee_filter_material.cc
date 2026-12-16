@@ -921,6 +921,8 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
                                                  int2 pass_extent,
                                                  Texture &graph_input_tx,
                                                  Texture &output_tx,
+                                                 int layer,
+                                                 int output_index,
                                                  const std::array<gpu::Texture *, 4> &direct_inputs,
                                                  draw::View &view)
 {
@@ -965,14 +967,8 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
   }
 
   output_tx.ensure_layer_views();
-  const float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  GPU_texture_clear(output_tx, GPU_DATA_FLOAT, clear_color);
-  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  /* This attachment is never a graph result. It need not stay live with the graph outputs. */
-  TextureFromPool pass_tx("FilterMaterial.Pass");
-  pass_tx.acquire_2d(
-      pass_extent, gpu::TextureFormat::SFLOAT_16_16_16_16, GPU_TEXTURE_USAGE_GENERAL);
-  framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(pass_tx));
+  framebuffer_.ensure(GPU_ATTACHMENT_NONE,
+                      GPU_ATTACHMENT_TEXTURE_LAYER(output_tx.layer_view(layer), 0));
 
   PassSimple pass = {"FilterMaterial.Pass"};
   /* The 5.3 world vertex entry uses zero-to-one clip coordinates. */
@@ -992,7 +988,8 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
     gpu::Texture *texture = direct_inputs[i] ? direct_inputs[i] : graph_input_tx.gpu_texture();
     pass.bind_texture(20 + i, texture, linear_sampler);
   }
-  pass.bind_image(FILTER_GRAPH_OUTPUT_IMG_SLOT, &output_tx);
+  pass.push_constant("filter_pass_size", pass_extent);
+  pass.push_constant("filter_output_index", output_index);
   pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
   pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);

@@ -166,7 +166,7 @@ static bool filter_graph_socket_items_match(
   for (const int i : IndexRange(*src_ref.items_num)) {
     const NodeEeveeFilterGraphSocketItem &src = (*src_ref.items)[i];
     const NodeEeveeFilterGraphSocketItem &dst = (*dst_ref.items)[i];
-    if (src.identifier != dst.identifier || src.input_kind != dst.input_kind ||
+    if (src.identifier != dst.identifier || src.input_kind != dst.input_kind || src.subtype != dst.subtype ||
         src.min_value != dst.min_value || src.max_value != dst.max_value ||
         !STREQ(src.description, dst.description) ||
         !std::equal(src.initial_value, src.initial_value + 4, dst.initial_value)) {
@@ -605,11 +605,11 @@ static void node_declare(NodeDeclarationBuilder &b)
       const float *value = item.initial_value;
       switch (item.socket_type()) {
         case SOCK_FLOAT:
-          b.add_input<decl::Float>(label, id).default_value(value[0]).min(item.min_value)
+          b.add_input<decl::Float>(label, id).subtype(PropertySubType(item.subtype)).default_value(value[0]).min(item.min_value)
               .max(item.max_value).description(item.description);
           break;
         case SOCK_VECTOR:
-          b.add_input<decl::Vector>(label, id).default_value(float3(value)).min(item.min_value)
+          b.add_input<decl::Vector>(label, id).subtype(PropertySubType(item.subtype)).default_value(float3(value)).min(item.min_value)
               .max(item.max_value).description(item.description);
           break;
         case SOCK_RGBA:
@@ -619,6 +619,7 @@ static void node_declare(NodeDeclarationBuilder &b)
           break;
         case SOCK_INT:
           b.add_input<decl::Int>(label, id)
+              .subtype(PropertySubType(item.subtype))
               .default_value(int(std::clamp(double(value[0]), double(INT_MIN), double(INT_MAX))))
               .min(int(std::clamp(double(item.min_value), double(INT_MIN), double(INT_MAX))))
               .max(int(std::clamp(double(item.max_value), double(INT_MIN), double(INT_MAX))))
@@ -700,6 +701,7 @@ static void node_update(bNodeTree * /*tree*/, bNode *node)
 static void draw_resolution(ui::Layout &layout, PointerRNA *ptr)
 {
   layout.prop(ptr, "sampling_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   ui::Layout &mode_row = layout.row(true);
   mode_row.prop(ptr, "resolution_basis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
   const int basis = RNA_enum_get(ptr, "resolution_basis");
@@ -772,9 +774,9 @@ static bool node_insert_link(bke::NodeInsertLinkParams &params)
     }
   }
   const bool keep_link =
-      socket_items::try_add_item_via_any_extend_socket<EeveeFilterGraphMaterialItemsAccessor>(
+      socket_items::try_add_item_via_any_extend_socket<FilterGraphExtendItemsAccessor>(
           params.ntree, params.node, params.node, params.link, std::nullopt, &new_item);
-  Main *bmain = params.C ? CTX_data_main(params.C) : nullptr;
+  Main *bmain = params.C ? CTX_data_main(params.C) : params.bmain;
   if (keep_link && new_item != nullptr && bmain != nullptr) {
     EeveeFilterGraphMaterialItemsAccessor::post_item_change(*bmain, params.ntree, params.node);
   }

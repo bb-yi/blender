@@ -172082,3 +172082,216 @@ msgstr "相位混合"
 
 msgid "Blend between Anisotropy (0) and Secondary Anisotropy (1)"
 msgstr "设为 0 时仅使用原各向异性，设为 1 时仅使用第二各向异性，中间值按比例混合"
+
+msgid "Object Mask"
+msgstr "物体遮罩"
+
+msgid "Mask to SDF"
+msgstr "遮罩转 SDF"
+
+msgid "SDF Sample"
+msgstr "SDF 采样"
+
+msgid "Nearest UV"
+msgstr "最近点 UV"
+
+msgid "Pass Info"
+msgstr "Pass 信息"
+
+msgid "Create Image"
+msgstr "创建图像"
+
+msgid "Native"
+msgstr "原始尺寸"
+
+msgid "Match Pass"
+msgstr "匹配 Pass"
+
+msgid "Texel Fetch"
+msgstr "读取纹素"
+
+msgid "Read an absolute zero-based pixel coordinate"
+msgstr "使用从零开始的绝对像素坐标读取纹素"
+
+msgid "Coordinates and pixel dimensions of the current Filter Pass"
+msgstr "当前滤镜 Pass 的坐标和像素尺寸"
+
+msgid "Zero-based pixel coordinates"
+msgstr "从零开始的像素坐标"
+
+msgid "Full-resolution object coverage from the current Cryptomatte buffer"
+msgstr "从当前 Cryptomatte 缓冲区读取全分辨率物体覆盖范围"
+
+msgid "Compute signed pixel distance and nearest boundary coordinates"
+msgstr "计算带符号的像素距离和最近边界坐标"
+
+msgid "Distance in source pixels, negative inside, zero on the inner boundary"
+msgstr "以源图像像素为单位的距离，内部为负，内侧边界为零"
+
+msgid "Nearest boundary pixel center, or (-1, -1) for a uniform mask"
+msgstr "最近边界像素的中心坐标，均匀遮罩返回 (-1, -1)"
+
+msgid "Zero-based integer coordinates, or (-1, -1) for a uniform mask"
+msgstr "从零开始的整数坐标，均匀遮罩返回 (-1, -1)"
+
+msgid "Read signed distance and contour directions on the source pixel grid"
+msgstr "在源图像的像素网格上读取带符号距离和轮廓方向"
+
+msgid "Initialize a temporary GPU image for this graph execution"
+msgstr "为本次节点图执行初始化一张临时 GPU 图像"
+
+msgid "Resample an image to the specified pixel dimensions"
+msgstr "将图像重采样到指定的像素尺寸"
+
+msgid "Use a two-dimensional Blender image at its source resolution"
+msgstr "按原始分辨率使用 Blender 二维图像"
+
+msgid "Dimensions of the current render stage in pixels"
+msgstr "当前渲染阶段的像素尺寸"
+
+msgid "Read image dimensions before resampling for a pass"
+msgstr "读取为 Pass 重采样之前的图像尺寸"
+
+msgid "Normalized width and height of one source pixel"
+msgstr "源图像中一个像素的归一化宽度和高度"
+
+msgid "Keep generated and imported images at their original size"
+msgstr "让创建和导入的图像保持原始尺寸"
+
+msgid "Resample inputs to the pass resolution"
+msgstr "按 Pass 分辨率重采样输入"
+
+msgid "Read inputs on their original pixel grids"
+msgstr "按原始像素网格读取输入"
+
+msgid "Input image resolution policy"
+msgstr "输入图像分辨率的处理方式"
+
+msgid "Image handle"
+msgstr "图像句柄"
+
+msgid "Floating point value"
+msgstr "浮点数值"
+
+msgid "Whole number"
+msgstr "整数值"
+
+msgid "Three components"
+msgstr "三个分量"
+
+msgid "RGBA color"
+msgstr "RGBA 颜色"
+
+msgid "Type of the pass input"
+msgstr "Pass 输入类型"
+
+msgid "How the input value is presented in each pass"
+msgstr "输入值在每个 Pass 中的显示方式"
+
+msgid "Initial value for new pass instances"
+msgstr "新建 Pass 实例的初始值"
+
+msgid "Tooltip for the pass input"
+msgstr "Pass 输入的工具提示"
+
+msgid "Pass input range"
+msgstr "Pass 输入范围"
+
+msgid "Use the current render stage dimensions"
+msgstr "使用当前渲染阶段的尺寸"
+
+msgid "Use the reference image dimensions"
+msgstr "使用参照图像的尺寸"
+
+msgid "Specify width and height in pixels"
+msgstr "以像素为单位指定宽度和高度"
+
+msgid "Source of image dimensions"
+msgstr "图像尺寸来源"
+
+msgid "Source image for the filter graph"
+msgstr "滤镜图的源图像"
+
+msgid "Number and precision of stored channels"
+msgstr "存储通道的数量和精度"
+
+msgid "One half-precision channel"
+msgstr "单个半精度通道"
+
+msgid "Two half-precision channels"
+msgstr "两个半精度通道"
+
+msgid "Four half-precision channels"
+msgstr "四个半精度通道"
+
+msgid "One single-precision channel"
+msgstr "单个单精度通道"
+
+msgid "Two single-precision channels"
+msgstr "两个单精度通道"
+
+msgid "Four single-precision channels"
+msgstr "四个单精度通道"
+
+msgid "Error: Invalid Filter Graph cycle or Repeat Zone connection"
+msgstr "错误：滤镜图中存在非法循环或重复区连线"
+
+msgid "Error: Filter Repeat Zones must be paired and cannot be nested"
+msgstr "错误：滤镜重复区必须配对，且不能嵌套"
+
+msgid "Error: Stage and AOV outputs must be outside the Repeat Zone"
+msgstr "错误：阶段输出和 AOV 输出必须位于重复区外部"
+
+msgid "Error: A Filter Pass in a Repeat Zone cannot write an AOV"
+msgstr "错误：重复区内的滤镜 Pass 无法写入 AOV"
+
+msgid "Error: Invalid link leaving Filter Repeat Zone"
+msgstr "错误：滤镜重复区存在非法的跨区输出连线"
+
+msgid "Error: Filter Repeat iterations must be between 0 and 1024"
+msgstr "错误：滤镜重复次数必须在 0 到 1024 之间"
+
+msgid "Error: Missing initial state in Filter Repeat Zone"
+msgstr "错误：滤镜重复区缺少初始状态"
+
+msgid "Error: Repeat feedback must match the initial image size and format"
+msgstr "错误：重复区反馈的图像尺寸和格式必须与初始图像一致"
+
+msgid "Error: Object Mask exceeds 512 objects"
+msgstr "错误：物体遮罩超出 512 个物体的上限"
+
+msgid "Error: Mask to SDF requires a mask up to 32768 pixels per side"
+msgstr "错误：遮罩转 SDF 需要每边不超过 32768 像素的遮罩"
+
+msgid "Error: Image Texture requires a two-dimensional image"
+msgstr "错误：图像纹理需要二维图像"
+
+msgid "Error: Could not load Filter Graph image"
+msgstr "错误：无法加载滤镜图图像"
+
+msgid "Error: Invalid Filter Graph image dimensions"
+msgstr "错误：滤镜图的图像尺寸无效"
+
+msgid "Error: Invalid Create Image value or format"
+msgstr "错误：创建图像的初始值或格式无效"
+
+msgid "Error: Missing Filter Graph switch condition"
+msgstr "错误：滤镜图缺少切换条件"
+
+msgid "Error: Missing Filter Graph switch value"
+msgstr "错误：滤镜图缺少切换输入值"
+
+msgid "Error: Could not evaluate Filter Graph value"
+msgstr "错误：无法计算滤镜图中的数值"
+
+msgid "Error: Missing Filter Pass parameter"
+msgstr "错误：缺少滤镜 Pass 参数"
+
+msgid "Error: Invalid Filter Pass output format"
+msgstr "错误：滤镜 Pass 输出格式无效"
+
+msgid "Error: Invalid Filter Pass output socket"
+msgstr "错误：滤镜 Pass 输出插槽无效"
+
+msgid "Error: Filter Pass exceeds four independent native texture bindings"
+msgstr "错误：滤镜 Pass 超出了四张独立原始尺寸纹理的绑定上限"

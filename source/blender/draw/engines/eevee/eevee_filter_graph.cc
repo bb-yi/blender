@@ -51,6 +51,14 @@
 namespace blender::eevee {
 
 static constexpr uint32_t FILTER_TEX_HANDLE_NULL = TEX_HANDLE_NULL;
+static constexpr gpu::TextureFormat formats[] = {
+    gpu::TextureFormat::SFLOAT_16_16_16_16,
+    gpu::TextureFormat::SFLOAT_16,
+    gpu::TextureFormat::SFLOAT_32,
+    gpu::TextureFormat::SFLOAT_16_16,
+    gpu::TextureFormat::SFLOAT_32_32,
+    gpu::TextureFormat::SFLOAT_32_32_32_32,
+};
 static constexpr uint32_t FILTER_TEX_HANDLE_RP_COLOR = TEX_HANDLE_RP_COLOR;
 static constexpr uint32_t FILTER_TEX_HANDLE_RP_VALUE = TEX_HANDLE_RP_VALUE;
 static constexpr uint32_t FILTER_TEX_HANDLE_SCENE = TEX_HANDLE_SCENE;
@@ -1163,13 +1171,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
                                          resample_filter_graph_handle(image_input(node->input_socket(0)), size));
           continue;
         }
-        using Format = gpu::TextureFormat;
-        static constexpr Format formats[] = {Format::SFLOAT_16_16_16_16,
-                                             Format::SFLOAT_16,
-                                             Format::SFLOAT_32,
-                                             Format::SFLOAT_16_16,
-                                             Format::SFLOAT_32_32,
-                                             Format::SFLOAT_32_32_32_32};
         float4 color;
         if (!values.parameter(node->input_socket(3), color) || node->custom2 < 0 ||
             node->custom2 >= int(ARRAY_SIZE(formats)))
@@ -1476,25 +1477,32 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           return black_graph_output();
         }
 
-        Texture *target_tx = acquire_graph_texture("FilterMaterial.GraphIntermediate",
-                                                   gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                                   pass_extent,
-                                                   output_count);
-        render_filter_entry(*entry, input_tx, extent, pass_extent, *graph_input_tx,
-                            *target_tx, direct_inputs, view);
-
-        target_tx->ensure_layer_views();
-        for (const bNodeSocket *output_socket : node->output_sockets()) {
-          const int output_index = filter_material_output_index_from_socket(material, *output_socket);
-          if (output_index < 0 || output_index >= output_count) {
-            continue;
+        if (node->custom2 < 0 || node->custom2 >= int(ARRAY_SIZE(formats))) {
+          inst_.info_append_i18n("Error: Invalid Filter Pass output format");
+          return black_graph_output();
+        }
+        Vector<const bNodeSocket *> outputs;
+        for (const bNodeSocket *socket : node->output_sockets()) {
+          if (last_use.contains(socket)) {
+            outputs.append(socket);
           }
-          result_by_socket.add_overwrite(
-              output_socket,
-              FilterGraphImageHandle::graph_texture(target_tx->gpu_texture(),
-                                                    output_index,
-                                                    FILTER_GRAPH_SOURCE_INTERMEDIATE,
-                                                    FILTER_GRAPH_ALPHA_MODE_OPACITY));
+        }
+        if (outputs.is_empty()) {
+          continue;
+        }
+        Texture *target = acquire_graph_texture(
+            "FilterMaterial.GraphIntermediate", formats[node->custom2], pass_extent, outputs.size());
+        /* Attach only live layers. The same compiled material can draw into any float format. */
+        for (const int layer : outputs.index_range()) {
+          const int output_index = filter_material_output_index_from_socket(material, *outputs[layer]);
+          if (output_index < 0 || output_index >= output_count) {
+            inst_.info_append_i18n("Error: Invalid Filter Pass output socket");
+            return black_graph_output();
+          }
+          render_filter_entry(*entry, input_tx, extent, pass_extent, *graph_input_tx,
+                              *target, layer, output_index, direct_inputs, view);
+          const auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), layer);
+          result_by_socket.add_overwrite(outputs[layer], handle);
         }
       }
     }

@@ -3610,6 +3610,8 @@ struct NodeEeveeFilterGraphSocketItem {
   int identifier = 0;
   /** Zero is the legacy image interface, including items allocated by socket_items. */
   int input_kind = 0;
+  int subtype = 0;
+  int _pad = 0;
   float initial_value[4] = {};
   float min_value = -10000.0f;
   float max_value = 10000.0f;
