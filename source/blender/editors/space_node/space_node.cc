@@ -197,6 +197,14 @@ void ED_node_tree_pop(ARegion *region, SpaceNode *snode)
   /* update current tree */
   path = snode->treepath.last();
   snode->edittree = path->nodetree;
+  /* Tab, the parent button and breadcrumbs all leave a Filter Pass through this path. */
+  if (snode->shaderfrom == SNODE_SHADER_FILTER && snode->edittree->type == NTREE_EEVEE_FILTER_GRAPH)
+  {
+    STRNCPY_UTF8(snode->tree_idname, snode->edittree->idname);
+    snode->shaderfrom = SNODE_SHADER_OBJECT;
+    snode->id = snode->from;
+    snode->from = nullptr;
+  }
 
   /* Set view center and zoom from node tree path. */
   if (region) {

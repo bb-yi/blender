@@ -15,6 +15,7 @@
 #include <cstring>
 #include <optional>
 
+#include "BLI_array.hh"
 #include "BLI_hash_c.hh"
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
@@ -252,108 +253,203 @@ bool filter_graph_input_counts_valid(const NodeEeveeFilterGraphFilterMaterial &s
   return images <= FILTER_GRAPH_INPUT_MAX && storage.items_num - images <= FILTER_GRAPH_INPUT_MAX;
 }
 
-static bool filter_graph_collect_dependencies(const bNode &node,
-                                              Set<const bNode *> &visiting,
-                                              Set<const bNode *> &visited,
-                                              Vector<const bNode *> &r_order)
-{
-  if (visited.contains(&node)) {
-    return true;
-  }
-  if (visiting.contains(&node)) {
-    return false;
-  }
-  visiting.add(&node);
+/* Each invocation owns a distinct socket namespace. A boundary step forwards one live
+ * socket, never a whole group, so an unused output cannot schedule its upstream branch. */
+struct FilterGraphPlan {
+  struct Scope {
+    int index = 0;
+    Scope *parent = nullptr;
+    const bNode *caller = nullptr;
+    Map<const bNode *, std::unique_ptr<Scope>> children;
+    Set<const bNode *> visiting;
+    Set<const bNode *> visited;
+    Set<const bNodeSocket *> forwarded;
+  } root;
 
-  auto collect_input_socket = [&](const bNodeSocket *socket) -> bool {
-    if (socket == nullptr) {
+  struct Step {
+    const bNode *node;
+    int scope;
+    const bNodeSocket *output = nullptr;
+    const bNodeSocket *input = nullptr;
+    int input_scope = 0;
+  };
+  Vector<Step> order;
+  int scope_count = 1;
+
+  bool collect_input(Scope &scope, const bNodeSocket *input)
+  {
+    const bNodeLink *link = input ? filter_graph_socket_used_link(*input) : nullptr;
+    if (!link) {
       return true;
     }
-    const bNodeLink *link = filter_graph_socket_used_link(*socket);
-    return link == nullptr ||
-           filter_graph_collect_dependencies(*link->fromnode, visiting, visited, r_order);
-  };
+    const bNode &node = *link->fromnode;
+    if (!node.is_group_input() && !node.is_group()) {
+      return collect_node(scope, node);
+    }
 
-  if (node.is_muted()) {
-    for (const bNodeInternalLink &internal_link : node.internal_links()) {
-      if (!collect_input_socket(internal_link.in)) {
-        return false;
-      }
+    const bNodeSocket &output = *link->fromsock;
+    if (scope.forwarded.contains(&output)) {
+      return true;
     }
-  }
-  else if (node.is_reroute()) {
-    if (!collect_input_socket(node.inputs.first())) {
+    if (!scope.visiting.add(&node)) {
       return false;
     }
-  }
-  else if (node.type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
-    const NodeEeveeFilterGraphFilterMaterial *storage =
-        static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node.storage);
-    if (storage == nullptr) {
+    Scope *source = &scope;
+    const bNodeSocket *socket = nullptr;
+    if (node.is_group_input()) {
+      if (!scope.caller) {
+        return false;
+      }
+      source = scope.parent;
+      socket = scope.caller->input_by_identifier(output.identifier_ustr());
+    }
+    else if (node.is_muted()) {
+      socket = output.internal_link_input();
+    }
+    else {
+      const auto *tree = reinterpret_cast<const bNodeTree *>(node.id);
+      if (!tree || tree->type != NTREE_EEVEE_FILTER_GRAPH || ID_MISSING(&tree->id)) {
+        return false;
+      }
+      auto &child = scope.children.lookup_or_add_default(&node);
+      if (!child) {
+        for (const Scope *s = &scope; s; s = s->parent) {
+          if (s->caller && s->caller->id == node.id) {
+            return false;
+          }
+        }
+        tree->ensure_topology_cache();
+        if (!tree->group_output_node() || !tree->zones()) {
+          return false;
+        }
+        child = std::make_unique<Scope>();
+        child->index = scope_count++;
+        child->parent = &scope;
+        child->caller = &node;
+      }
+      source = child.get();
+      socket = tree->group_output_node()->input_by_identifier(output.identifier_ustr());
+    }
+    if (!socket || !collect_input(*source, socket)) {
       return false;
     }
-    for (const int i : IndexRange(storage->items_num)) {
-      const std::string identifier = "Image_" + std::to_string(storage->items[i].identifier);
-      if (!collect_input_socket(node.input_by_identifier(UString(identifier)))) {
-        return false;
-      }
-    }
-  }
-  else if (node.type_legacy == GEO_NODE_REPEAT_OUTPUT) {
-    const bke::bNodeTreeZones *zones = node.owner_tree().zones();
-    const auto *zone = zones ? zones->get_zone_by_node(node.identifier) : nullptr;
-    if (!zone || !zone->input_node() || zone->parent_zone) {
-      return false;
-    }
-    /* Hoist read-only border inputs so each repeat body is a contiguous range. */
-    for (const bNodeLink *link : zone->border_links) {
-      if (!collect_input_socket(link->tosock)) {
-        return false;
-      }
-    }
-    if (!filter_graph_collect_dependencies(*zone->input_node(), visiting, visited, r_order)) {
-      return false;
-    }
-    for (const bNodeSocket *input : node.input_sockets()) {
-      if (!collect_input_socket(input)) {
-        return false;
-      }
-    }
-  }
-  else if (node.type_legacy == GEO_NODE_REPEAT_INPUT || node.typeinfo->build_multi_function ||
-           nodes::filter_graph_operation(node) != nodes::FilterGraphOperation::None ||
-           ELEM(node.type_legacy,
-                SH_NODE_RGB,
-                GEO_NODE_INPUT_SCENE_TIME,
-                GEO_NODE_SWITCH,
-                SH_NODE_FILTER_OBJECT_MASK) ||
-           STR_ELEM(node.idname,
-                    "EeveeFilterGraphNodeMaskToSDF",
-                    "EeveeFilterGraphNodeImageInfo",
-                    "EeveeFilterGraphNodeRenderResolution",
-                    "EeveeFilterGraphNodeCreateImage",
-                    "EeveeFilterGraphNodeResize",
-                    "EeveeFilterGraphNodeImageTexture"))
-  {
-    for (const bNodeSocket *input : node.input_sockets()) {
-      if (input->is_available() && !collect_input_socket(input)) {
-        return false;
-      }
-    }
-  }
-  else if (!ELEM(node.type_legacy,
-                 EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR,
-                 EEVEE_FILTER_GRAPH_NODE_AOV_INPUT,
-                 EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT))
-  {
-    return false;
+    scope.visiting.remove(&node);
+    scope.forwarded.add(&output);
+    order.append({&node, scope.index, &output, socket, source->index});
+    return true;
   }
 
-  visiting.remove(&node);
-  visited.add(&node);
-  r_order.append(&node);
-  return true;
-}
+  bool collect_node(Scope &scope, const bNode &node)
+  {
+    if (scope.visited.contains(&node)) {
+      return true;
+    }
+    if (!scope.visiting.add(&node)) {
+      return false;
+    }
+    if (node.is_muted()) {
+      for (const bNodeInternalLink &internal_link : node.internal_links()) {
+        if (!collect_input(scope, internal_link.in)) {
+          return false;
+        }
+      }
+    }
+    else if (node.is_reroute()) {
+      if (!collect_input(scope, node.inputs.first())) {
+        return false;
+      }
+    }
+    else if (node.type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
+      const NodeEeveeFilterGraphFilterMaterial *storage =
+          static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node.storage);
+      if (storage == nullptr) {
+        return false;
+      }
+      for (const int i : IndexRange(storage->items_num)) {
+        const std::string identifier = "Image_" + std::to_string(storage->items[i].identifier);
+        if (!collect_input(scope, node.input_by_identifier(UString(identifier)))) {
+          return false;
+        }
+      }
+    }
+    else if (node.type_legacy == GEO_NODE_REPEAT_OUTPUT) {
+      const bke::bNodeTreeZones *zones = node.owner_tree().zones();
+      const auto *zone = zones ? zones->get_zone_by_node(node.identifier) : nullptr;
+      if (!zone || !zone->input_node() || zone->parent_zone) {
+        return false;
+      }
+      /* Hoist read-only border inputs so each repeat body is a contiguous range. */
+      for (const bNodeLink *link : zone->border_links) {
+        if (!collect_input(scope, link->tosock)) {
+          return false;
+        }
+      }
+      if (!collect_node(scope, *zone->input_node())) {
+        return false;
+      }
+      for (const bNodeSocket *input : node.input_sockets()) {
+        if (!collect_input(scope, input)) {
+          return false;
+        }
+      }
+    }
+    else if (node.type_legacy == GEO_NODE_REPEAT_INPUT || node.typeinfo->build_multi_function ||
+             nodes::filter_graph_operation(node) != nodes::FilterGraphOperation::None ||
+             ELEM(node.type_legacy,
+                  SH_NODE_RGB,
+                  GEO_NODE_INPUT_SCENE_TIME,
+                  GEO_NODE_SWITCH,
+                  SH_NODE_FILTER_OBJECT_MASK) ||
+             STR_ELEM(node.idname,
+                      "EeveeFilterGraphNodeMaskToSDF",
+                      "EeveeFilterGraphNodeImageInfo",
+                      "EeveeFilterGraphNodeRenderResolution",
+                      "EeveeFilterGraphNodeCreateImage",
+                      "EeveeFilterGraphNodeResize",
+                      "EeveeFilterGraphNodeImageTexture"))
+    {
+      for (const bNodeSocket *input : node.input_sockets()) {
+        if (input->is_available() && !collect_input(scope, input)) {
+          return false;
+        }
+      }
+    }
+    else if (!ELEM(node.type_legacy,
+                   EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR,
+                   EEVEE_FILTER_GRAPH_NODE_AOV_INPUT,
+                   EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT))
+    {
+      return false;
+    }
+    scope.visiting.remove(&node);
+    scope.visited.add(&node);
+    order.append({&node, scope.index});
+    return true;
+  }
+
+  bool build(const bNodeTree &tree, const SceneEEVEEFilterExecutionStage stage)
+  {
+    const bNode *output = filter_graph_stage_output_node_get(tree, stage);
+    if (output && !collect_input(root, output->input_by_identifier("Image"_ustr))) {
+      return false;
+    }
+    /* AOV outputs are independent sinks in the same stage. */
+    for (const bNode *node : tree.all_nodes()) {
+      if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT || node->is_muted() ||
+          node->custom1 != stage)
+      {
+        continue;
+      }
+      for (const bNodeSocket *socket : node->input_sockets()) {
+        if (!collect_input(root, socket)) {
+          return false;
+        }
+      }
+      order.append({node, 0});
+    }
+    return true;
+  }
+};
 
 static bool filter_graph_has_aov_output(const bNodeTree &ntree,
                                         const SceneEEVEEFilterExecutionStage stage)
@@ -368,56 +464,20 @@ static bool filter_graph_has_aov_output(const bNodeTree &ntree,
   return false;
 }
 
-/* AOV Output nodes are terminal sinks that never feed the stage output. Collect their upstream
- * dependency chains separately so their materials are synced and evaluated. */
-static bool filter_graph_collect_aov_outputs(const bNodeTree &ntree,
-                                             const SceneEEVEEFilterExecutionStage stage,
-                                             Set<const bNode *> &visiting,
-                                             Set<const bNode *> &visited,
-                                             Vector<const bNode *> &r_order)
-{
-  for (const bNode *node : ntree.all_nodes()) {
-    if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT || node->is_muted() ||
-        node->custom1 != stage)
-    {
-      continue;
-    }
-    for (const bNodeSocket *socket : node->input_sockets()) {
-      const bNodeLink *link = filter_graph_socket_used_link(*socket);
-      if (link == nullptr) {
-        continue;
-      }
-      if (!filter_graph_collect_dependencies(*link->fromnode, visiting, visited, r_order)) {
-        return false;
-      }
-    }
-    if (!visited.contains(node)) {
-      visited.add(node);
-      r_order.append(node);
-    }
-  }
-  return true;
-}
-
 bool filter_graph_stage_dependency_order_get(const bNodeTree &filter_graph,
                                              const SceneEEVEEFilterExecutionStage stage,
                                              Vector<const bNode *> &r_order)
 {
-  Set<const bNode *> visiting;
-  Set<const bNode *> visited;
-
-  if (const bNode *stage_output = filter_graph_stage_output_node_get(filter_graph, stage)) {
-    const bNodeSocket *stage_input = stage_output->input_by_identifier("Image"_ustr);
-    const bNodeLink *stage_link = (stage_input != nullptr) ?
-                                      filter_graph_socket_used_link(*stage_input) :
-                                      nullptr;
-    if (stage_link != nullptr &&
-        !filter_graph_collect_dependencies(*stage_link->fromnode, visiting, visited, r_order))
-    {
-      return false;
+  FilterGraphPlan plan;
+  if (!plan.build(filter_graph, stage)) {
+    return false;
+  }
+  for (const FilterGraphPlan::Step &step : plan.order) {
+    if (!step.output) {
+      r_order.append(step.node);
     }
   }
-  return filter_graph_collect_aov_outputs(filter_graph, stage, visiting, visited, r_order);
+  return true;
 }
 
 /** The two boundary nodes share identifiers but their state sockets have different offsets.
@@ -984,16 +1044,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           inst_.info_append_i18n("Error: Stage and AOV outputs must be outside the Repeat Zone");
           return black_graph_output();
         }
-        for (const auto &entry : entries_) {
-          if (entry.graph_node == child && entry.uses_aov_output) {
-            inst_.info_append_i18n("Error: A Filter Pass in a Repeat Zone cannot write an AOV");
-            return black_graph_output();
-          }
-        }
       }
     }
-
-    Vector<const bNode *> order;
 
     const bNode *stage_output = filter_graph_stage_output_node_get(filter_graph, stage);
     const bNodeSocket *stage_input = (stage_output != nullptr) ?
@@ -1005,55 +1057,90 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     if (stage_output != nullptr && stage_link == nullptr) {
       return black_graph_output();
     }
-    if (!filter_graph_stage_dependency_order_get(filter_graph, stage, order)) {
+    FilterGraphPlan plan;
+    if (!plan.build(filter_graph, stage)) {
       inst_.info_append_i18n("Error: Invalid Filter Graph dependency or unsupported node");
       return black_graph_output();
     }
+    const auto &order = plan.order;
+    struct InstanceData {
+      Map<const bNodeSocket *, FilterGraphImageHandle> images;
+      FilterValues values;
+      Map<const bNodeSocket *, int64_t> last_use;
+      Map<const bNode *, int64_t> repeat_ends;
 
-    Map<const bNodeSocket *, FilterGraphImageHandle> result_by_socket;
-    FilterValues values;
-    Map<blender::Image *, FilterGraphImageHandle> imported_images;
-    auto image_input = [&](const bNodeSocket &input) {
-      const bNodeLink *link = filter_graph_socket_used_link(input);
-      return link ?
-                 result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
-                 FilterGraphImageHandle::null();
-    };
-
-    Map<const bNodeSocket *, int64_t> last_use;
-    Map<const bNode *, int64_t> repeat_ends;
-    for (const int64_t index : order.index_range()) {
-      if (order[index]->type_legacy == GEO_NODE_REPEAT_OUTPUT) {
-        const auto *zone = zones->get_zone_by_node(order[index]->identifier);
-        repeat_ends.add_new(zone->input_node(), index);
-        for (const bNodeLink *link : zone->border_links) {
-          last_use.add_overwrite(link->fromsock, index);
-        }
+      FilterGraphImageHandle image_input(const bNodeSocket &input) const
+      {
+        const bNodeLink *link = filter_graph_socket_used_link(input);
+        return link ? images.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
+                      FilterGraphImageHandle::null();
       }
-      for (const bNodeSocket *input : order[index]->input_sockets()) {
-        if (input->type == SOCK_IMAGE && input->is_available()) {
-          if (const bNodeLink *link = filter_graph_socket_used_link(*input)) {
+
+      void mark_use(const bNodeSocket &input, const int64_t index)
+      {
+        if (input.type == SOCK_IMAGE && input.is_available()) {
+          if (const bNodeLink *link = filter_graph_socket_used_link(input)) {
             last_use.add_overwrite(link->fromsock, index);
           }
         }
       }
+    };
+    Array<InstanceData> instances(plan.scope_count);
+    Map<blender::Image *, FilterGraphImageHandle> imported_images;
+    bool in_repeat = false;
+    for (const int64_t index : order.index_range()) {
+      const auto &step = order[index];
+      if (step.input) {
+        instances[step.input_scope].mark_use(*step.input, index);
+        continue;
+      }
+      InstanceData &instance = instances[step.scope];
+      const bNode &node = *step.node;
+      if (node.type_legacy == GEO_NODE_REPEAT_INPUT) {
+        if (in_repeat) {
+          inst_.info_append_i18n("Error: Filter Repeat Zones must be paired and cannot be nested");
+          return black_graph_output();
+        }
+        in_repeat = true;
+      }
+      if (node.type_legacy == GEO_NODE_REPEAT_OUTPUT) {
+        in_repeat = false;
+        const auto *zone = node.owner_tree().zones()->get_zone_by_node(node.identifier);
+        instance.repeat_ends.add_new(zone->input_node(), index);
+        for (const bNodeLink *link : zone->border_links) {
+          instance.last_use.add_overwrite(link->fromsock, index);
+        }
+      }
+      if (in_repeat && node.type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
+        for (const auto &entry : entries_) {
+          if (entry.graph_node == &node && entry.uses_aov_output) {
+            inst_.info_append_i18n("Error: A Filter Pass in a Repeat Zone cannot write an AOV");
+            return black_graph_output();
+          }
+        }
+      }
+      for (const bNodeSocket *input : node.input_sockets()) {
+        instance.mark_use(*input, index);
+      }
     }
     if (stage_link) {
-      last_use.add_overwrite(stage_link->fromsock, order.size());
+      instances[0].last_use.add_overwrite(stage_link->fromsock, order.size());
     }
 
     auto release_consumed = [&](const int64_t index) {
-      /* Keep aliases and all layers of a texture alive until the last socket expires. */
+      /* A group boundary aliases the same texture until the last consumer in any caller. */
       Set<gpu::Texture *> live;
-      result_by_socket.remove_if([&](const auto &item) {
-        if (last_use.lookup_default(item.key, -1) < index) {
-          return true;
-        }
-        if (item.value.is_texture()) {
-          live.add(item.value.texture);
-        }
-        return false;
-      });
+      for (InstanceData &instance : instances) {
+        instance.images.remove_if([&](const auto &item) {
+          if (instance.last_use.lookup_default(item.key, -1) < index) {
+            return true;
+          }
+          if (item.value.is_texture()) {
+            live.add(item.value.texture);
+          }
+          return false;
+        });
+      }
       if (empty_inputs) {
         live.add(empty_inputs->gpu_texture());
       }
@@ -1085,14 +1172,33 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
 
     FilterRepeatState repeat;
     for (int64_t index = 0; index < order.size(); index++) {
-      const bNode *node = order[index];
+      const auto &step = order[index];
+      const bNode *node = step.node;
+      InstanceData &instance = instances[step.scope];
+      auto &result_by_socket = instance.images;
+      auto &last_use = instance.last_use;
+      FilterValues &values = instance.values;
       /* Check the whole body with descriptors first. The check also evaluates numeric
        * nodes once per iteration. The draw traversal consumes the resulting values. */
       if (!repeat.checking()) {
         release_consumed(index);
       }
+      if (step.input) {
+        InstanceData &source = instances[step.input_scope];
+        if (step.output->type == SOCK_IMAGE) {
+          result_by_socket.add_overwrite(step.output, source.image_input(*step.input));
+        }
+        else if (const void *value = source.values.read(*step.input)) {
+          values.set(*step.output, value);
+        }
+        else {
+          inst_.info_append_i18n("Error: Missing Filter Graph group value");
+          return black_graph_output();
+        }
+        continue;
+      }
       if (node->type_legacy == GEO_NODE_REPEAT_INPUT) {
-        const int64_t end = repeat_ends.lookup_default(node, -1);
+        const int64_t end = instance.repeat_ends.lookup_default(node, -1);
         if (end <= index || repeat.active()) {
           inst_.info_append_i18n("Error: Invalid link leaving Filter Repeat Zone");
           return black_graph_output();
@@ -1102,7 +1208,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           inst_.info_append_i18n("Error: Filter Repeat iterations must be between 0 and 1024");
           return black_graph_output();
         }
-        repeat.begin(*node, *order[end], index, *count);
+        repeat.begin(*node, *order[end].node, index, *count);
         if (!repeat.transfer(true, result_by_socket, values)) {
           inst_.info_append_i18n("Error: Missing initial state in Filter Repeat Zone");
           return black_graph_output();
@@ -1173,10 +1279,10 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       const auto operation = nodes::filter_graph_operation(*node);
       if (!node->is_muted() && operation != nodes::FilterGraphOperation::None) {
         using Op = nodes::FilterGraphOperation;
-        const auto input = image_input(node->input_socket(0));
+        const auto input = instance.image_input(node->input_socket(0));
         const bool has_guide = node->input_sockets().size() > 1 &&
                                node->input_socket(1).type == SOCK_IMAGE;
-        const auto guide = has_guide ? image_input(node->input_socket(1)) :
+        const auto guide = has_guide ? instance.image_input(node->input_socket(1)) :
                                        FilterGraphImageHandle::null();
         if (input.type == FILTER_TEX_HANDLE_NULL ||
             (ELEM(operation, Op::Extend, Op::Warp) && guide.type == FILTER_TEX_HANDLE_NULL))
@@ -1243,7 +1349,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         continue;
       }
       if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeMaskToSDF")) {
-        const auto input = image_input(node->input_socket(0));
+        const auto input = instance.image_input(node->input_socket(0));
         const float *threshold = static_cast<const float *>(values.read(node->input_socket(1)));
         if (!threshold || input.type == FILTER_TEX_HANDLE_NULL ||
             math::reduce_max(input.extent) > 32768)
@@ -1330,7 +1436,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           size = width && height ? int2(*width, *height) : int2(0);
         }
         else if (node->custom1 == 1) {
-          size = image_input(node->input_socket(0)).extent;
+          size = instance.image_input(node->input_socket(0)).extent;
         }
         if (math::reduce_min(size) < 1 || math::reduce_max(size) > GPU_max_texture_size()) {
           inst_.info_append_i18n("Error: Invalid Filter Graph image dimensions");
@@ -1338,14 +1444,14 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         }
         if (resize) {
           if (repeat.checking()) {
-            const auto input = image_input(node->input_socket(0));
+            const auto input = instance.image_input(node->input_socket(0));
             result_by_socket.add_overwrite(&node->output_socket(0),
                                            FilterGraphImageHandle::descriptor(size, input.format));
             continue;
           }
           result_by_socket.add_overwrite(
               &node->output_socket(0),
-              resample_filter_graph_handle(image_input(node->input_socket(0)), size));
+              resample_filter_graph_handle(instance.image_input(node->input_socket(0)), size));
           continue;
         }
         float4 color;
@@ -1379,7 +1485,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         const bNodeSocket &input = node->input_socket(*condition ? 2 : 1);
         const bNodeSocket &output = node->output_socket(0);
         if (output.type == SOCK_IMAGE) {
-          result_by_socket.add_overwrite(&output, image_input(input));
+          result_by_socket.add_overwrite(&output, instance.image_input(input));
         }
         else if (!values.forward(output, input)) {
           inst_.info_append_i18n("Error: Missing Filter Graph switch value");
@@ -1405,7 +1511,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           values.dimensions(*node, extent);
         }
         else if (STREQ(node->idname, "EeveeFilterGraphNodeImageInfo")) {
-          values.dimensions(*node, image_input(node->input_socket(0)).extent);
+          values.dimensions(*node, instance.image_input(node->input_socket(0)).extent);
         }
         else if (!values.evaluate(*node, *inst_.scene)) {
           inst_.info_append_i18n("Error: Could not evaluate Filter Graph value");
@@ -1671,7 +1777,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
             }
             continue;
           }
-          material_inputs.append(socket ? image_input(*socket) : FilterGraphImageHandle::null());
+          material_inputs.append(socket ? instance.image_input(*socket) :
+                                          FilterGraphImageHandle::null());
         }
         Texture *graph_input_tx = prepare_filter_graph_inputs(material_inputs, pass_extent, true);
         if (graph_input_tx == nullptr) {
@@ -1721,7 +1828,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
     }
 
-    gpu::Texture *result = stage_link ? resolve_filter_graph_handle(image_input(*stage_input)) :
+    gpu::Texture *result = stage_link ? resolve_filter_graph_handle(
+                                            instances[0].image_input(*stage_input)) :
                                         input_tx;
     if (pool.profiling) {
       double elapsed_ms = -1.0;

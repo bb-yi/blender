@@ -271,17 +271,13 @@ static bool filter_graph_sync_material_to_all_filter_passes(Main &bmain,
   bNode *pass_input_node = filter_graph_find_pass_input_node(material);
   const bool has_pass_input = pass_input_node != nullptr;
 
-  for (Scene &scene : bmain.scenes) {
-    bNodeTree *filter_graph = scene.eevee.filter_graph;
-    if (filter_graph == nullptr ||
-        !STREQ(filter_graph->idname, eevee_filter_graph_tree_idname.c_str()))
-    {
+  /* Shared groups and scene graphs are both standalone node-tree IDs. */
+  for (bNodeTree &graph : bmain.nodetrees) {
+    if (graph.type != NTREE_EEVEE_FILTER_GRAPH) {
       continue;
     }
-    for (bNode *node = static_cast<bNode *>(filter_graph->nodes.first()); node != nullptr;
-         node = node->next)
-    {
-      if (filter_graph == skip_tree && node == skip_node) {
+    for (bNode *node : graph.all_nodes()) {
+      if (&graph == skip_tree && node == skip_node) {
         continue;
       }
       if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL ||
@@ -295,10 +291,10 @@ static bool filter_graph_sync_material_to_all_filter_passes(Main &bmain,
       else {
         filter_graph_clear_filter_pass_interface(*node);
       }
-      BKE_ntree_update_tag_node_property(filter_graph, node);
-      BKE_main_ensure_invariants(bmain, filter_graph->id);
-      update_node_declaration_and_sockets(*filter_graph, *node);
-      filter_graph_tag_node_changed(bmain, *filter_graph, *node);
+      BKE_ntree_update_tag_node_property(&graph, node);
+      BKE_main_ensure_invariants(bmain, graph.id);
+      update_node_declaration_and_sockets(graph, *node);
+      filter_graph_tag_node_changed(bmain, graph, *node);
     }
   }
 

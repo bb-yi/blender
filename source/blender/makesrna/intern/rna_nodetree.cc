@@ -16157,6 +16157,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "NPRLineNodeReduction", def_npr_line_reduction);
   define("NodeInternal", "NPRLineNodeMap", def_npr_line_map);
   define("NodeInternal", "NPRLineNodeGroup", def_group);
+  define("NodeInternal", "EeveeFilterGraphNodeGroup", def_group);
   define("NodeInternal", "EeveeFilterGraphNodeStageOutput", def_eevee_filter_graph_stage_output);
 
   define("ShaderNode", "ShaderNodeAddShader");

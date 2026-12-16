@@ -539,6 +539,9 @@ class NODE_MT_filter_graph_node_add_all(Menu):
         layout.menu("NODE_MT_filter_graph_node_pass")
         layout.menu("NODE_MT_filter_graph_node_processing")
         layout.menu("NODE_MT_filter_graph_node_output")
+        layout.separator()
+        layout.menu("NODE_MT_group_add", text="Node Groups", text_ctxt=i18n_contexts.default)
+        layout.menu("NODE_MT_category_layout")
 
 
 class NODE_MT_swap(node_add_menu.SwapNodeMenu):

@@ -230,6 +230,19 @@ void snode_set_context(const bContext &C)
     }
   }
 
+  /* A Filter Pass switches the editor type in the middle of a path. Redrawing its
+   * material must not replace the calling Filter Graph and its nested groups. */
+  if (ntree && snode->shaderfrom == SNODE_SHADER_FILTER && snode->id == id &&
+      snode->nodetree && snode->nodetree->type == NTREE_EEVEE_FILTER_GRAPH &&
+      ntree->type == NTREE_SHADER)
+  {
+    for (const bNodeTreePath &path : snode->treepath) {
+      if (path.nodetree == ntree) {
+        return;
+      }
+    }
+  }
+
   if (snode->nodetree != ntree || snode->id != id || snode->from != from ||
       (snode->treepath.last() == nullptr && ntree))
   {

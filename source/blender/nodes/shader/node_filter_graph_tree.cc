@@ -25,8 +25,10 @@
 
 #include "DEG_depsgraph.hh"
 
+#include "NOD_common.hh"
 #include "NOD_filter_graph.hh"
 
+#include "RNA_access.hh"
 #include "RNA_prototypes.hh"
 
 #include "UI_resources.hh"
@@ -35,6 +37,7 @@
 #include "WM_types.hh"
 
 #include "node_common.h"
+#include "node_util.hh"
 
 namespace blender::nodes {
 
@@ -175,6 +178,21 @@ void register_node_tree_type_eevee_filter_graph()
   tt->rna_ext.srna = RNA_EeveeFilterGraphNodeTree;
 
   bke::node_tree_type_add(*tt);
+
+  static bke::bNodeType group;
+  bke::node_type_base_custom(group, tt->group_idname.c_str(), "Group", "GROUP", NODE_CLASS_GROUP);
+  group.type_legacy = NODE_GROUP;
+  group.poll = [](const bke::bNodeType *, const bNodeTree *tree, const char **) {
+    return is_eevee_filter_graph_tree(tree);
+  };
+  group.poll_instance = node_group_poll_instance;
+  group.insert_link = node_insert_link_default;
+  group.ui_description_fn = node_group_ui_description;
+  group.rna_ext.srna = RNA_struct_find(tt->group_idname.c_str());
+  RNA_struct_blender_type_set(group.rna_ext.srna, &group);
+  group.labelfunc = node_group_label;
+  group.declare = node_group_declare;
+  bke::node_register_type(group);
 }
 
 }  // namespace blender::nodes
