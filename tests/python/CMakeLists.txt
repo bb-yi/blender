@@ -974,6 +974,8 @@ if(WITH_GPU_RENDER_TESTS)
     eevee_probe_shader_compilation
     eevee_deferred_refraction_light_passes
     npr_input_emission
+    image_sample_linear
+    screen_margin
     gbuffer_output
     glsl_matrix_columns
     shader_numeric_sockets
@@ -997,7 +999,7 @@ if(WITH_GPU_RENDER_TESTS)
     vulkan_failure_recovery
   )
   if(WITH_GPU_RENDER_TESTS_HEADED)
-    list(APPEND npr_material_tests instance_viewport_cache render_info_buffer_uv_viewport)
+    list(APPEND npr_material_tests instance_viewport_cache render_info_buffer_uv_viewport screen_margin_viewport)
   endif()
   foreach(backend IN ITEMS opengl vulkan)
     string(TOUPPER "${backend}" backend_upper)
@@ -1027,11 +1029,11 @@ if(WITH_GPU_RENDER_TESTS)
           list(APPEND test_environment "NPR_FAILURE_TEST_OUT=${test_output}")
         endif()
         set(test_blender_args ${TEST_BLENDER_EXE_PARAMS})
-        if(test STREQUAL "instance_viewport_cache" OR test STREQUAL "render_info_buffer_uv_viewport")
+        if(test STREQUAL "instance_viewport_cache" OR test MATCHES "^(render_info_buffer_uv|screen_margin)_viewport$")
           list(REMOVE_ITEM test_blender_args --background)
           list(APPEND test_blender_args --no-window-focus --no-window-frame --window-geometry 0 0 700 550)
         endif()
-        if(test MATCHES "^render_info_buffer_uv")
+        if(test MATCHES "^(render_info_buffer_uv|screen_margin|image_sample_linear)")
           file(MAKE_DIRECTORY "${test_output}/tmp")
           list(APPEND test_environment "TEMP=${test_output}/tmp" "TMP=${test_output}/tmp"
                "TMPDIR=${test_output}/tmp")
@@ -1050,7 +1052,7 @@ if(WITH_GPU_RENDER_TESTS)
           --gpu-backend ${backend}
           --python ${CMAKE_CURRENT_LIST_DIR}/npr/test_${test}.py
         )
-        if(test STREQUAL "instance_viewport_cache" OR test STREQUAL "render_info_buffer_uv_viewport")
+        if(test STREQUAL "instance_viewport_cache" OR test MATCHES "^(render_info_buffer_uv|screen_margin)_viewport$")
           set_tests_properties(${test_name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
         endif()
         if(test MATCHES "^hwrt_(shadow_visibility|material_receivers|shadow_filters|shadow_consistency)$")

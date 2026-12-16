@@ -25,7 +25,7 @@ void npr_input_impl(out TextureHandle combined, out TextureHandle diffuse,
                     out TextureHandle specular_indirect, out TextureHandle emission,
                     out TextureHandle position, out TextureHandle normal)
 {
-  combined = TextureHandle_new(10u, 0);
+  combined = TextureHandle_new(TEX_HANDLE_COMBINED_COLOR, 0);
   diffuse = diffuse_direct = diffuse_indirect = TEXTURE_HANDLE_DEFAULT;
   specular = specular_direct = specular_indirect = TEXTURE_HANDLE_DEFAULT;
   emission = position = normal = TEXTURE_HANDLE_DEFAULT;
@@ -46,15 +46,17 @@ float4 margin_rgba(float4 raw)
 
 bool npr_sample_linear(TextureHandle image, float2 uv, out float4 color)
 {
-  color = image.type == 10u ? margin_rgba(textureLod(radiance_tx, uv, 0.0f)) : float4(0.0f);
+  color = image.type == TEX_HANDLE_COMBINED_COLOR ? margin_rgba(textureLod(radiance_tx, uv, 0.0f)) :
+                                                  float4(0.0f);
   return true;
 }
 
 float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex,
                           float2 offset, bool texel_offset)
 {
-  int2 p = clamp(int2(gl_FragCoord.xy) + int2(offset), int2(0), npr_image_extent() - 1);
-  return tex.type == 10u ? margin_rgba(texelFetch(radiance_tx, p, 0)) : float4(0.0f);
+  int2 p = clamp(int2(sd.frag_co.xy) + int2(offset), int2(0), npr_image_extent() - 1);
+  return tex.type == TEX_HANDLE_COMBINED_COLOR ? margin_rgba(texelFetch(radiance_tx, p, 0)) :
+                                               float4(0.0f);
 }
 
 float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex)
@@ -66,12 +68,13 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
 {
   int2 extent = npr_image_extent();
   int2 p = clamp(int2(saturate(uv) * float2(extent)), int2(0), extent - 1);
-  return tex.type == 10u ? margin_rgba(texelFetch(radiance_tx, p, 0)) : float4(0.0f);
+  return tex.type == TEX_HANDLE_COMBINED_COLOR ? margin_rgba(texelFetch(radiance_tx, p, 0)) :
+                                               float4(0.0f);
 }
 
 float4 margin_evaluate(KernelGlobals kg, ShadingData &sd)
 {
-  int2 p = int2(gl_FragCoord.xy);
+  int2 p = int2(sd.frag_co.xy);
   uint winner = texelFetch(margin_winner_tx, p, 0).x;
   if (winner == 0u) {
     gpu_discard_fragment();

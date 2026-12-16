@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from material_compat_test_utils import OUT, near, render, scene
 
 
-def fixture():
-    s, mat, emission = scene()
+def fixture(*, reset=True):
+    s, mat, emission = scene(reset=reset)
     s.render.resolution_x, s.render.resolution_y = 160, 96
     s.render.image_settings.color_mode = 'RGBA'
     s.render.film_transparent = True

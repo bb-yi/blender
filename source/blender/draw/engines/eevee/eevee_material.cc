@@ -771,9 +771,16 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
         if (radius > 0 && geometry_type_is_mesh(geometry_type) && probe_capture == MAT_PROBE_NONE &&
             !(blender_mat->blend_flag & MA_BL_SS_REFRACTION))
         {
-          GPUMaterial *exterior = inst_.shaders.material_shader_get(blender_mat, ntree,
-              MAT_PIPE_NPR_MARGIN, MAT_GEOM_WORLD, MAT_PROBE_NONE, use_deferred_compilation,
-              nullptr, false, false, &node_tree_info);
+          GPUMaterial *exterior = inst_.shaders.material_shader_get(blender_mat,
+                                                                   ntree,
+                                                                   MAT_PIPE_NPR_MARGIN,
+                                                                   MAT_GEOM_WORLD,
+                                                                   MAT_PROBE_NONE,
+                                                                   use_deferred_compilation,
+                                                                   nullptr,
+                                                                   false,
+                                                                   false,
+                                                                   &node_tree_info);
           if (GPU_material_status(exterior) == GPU_MAT_SUCCESS) {
             source = (inst_.pipelines.deferred.register_margin(exterior) << 6) | radius;
           }
@@ -781,7 +788,9 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
             queued_shaders_count++;
           }
           else {
-            inst_.info_append_i18n("Screen Margin failed for material '{}'", blender_mat->id.name + 2);
+            inst_.info_append("Screen Margin failed for material '{}': {}",
+                              blender_mat->id.name + 2,
+                              GPU_material_error_message(exterior));
           }
         }
         matpass.sub_pass->push_constant("npr_margin_source", source);

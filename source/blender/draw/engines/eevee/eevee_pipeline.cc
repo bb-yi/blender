@@ -2305,8 +2305,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
 {
   is_first_pass_ = is_first_pass;
   prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
-                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_ ||
-                        !margin_materials_.is_empty());
+                    inst_.pipelines.needs_hardware_receiver_data() || needs_silhouette_ids());
 
   const bool has_any_closure = closure_bits_ != 0;
   /* We need the feedback output in case of refraction in the next pass (see #126455). */

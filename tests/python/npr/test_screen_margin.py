@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_screen_displace import fixture, translated
-from material_compat_test_utils import OUT, near, render
+from material_compat_test_utils import OUT, glsl, near, render
 from test_image_sample_linear import warp
 
 
@@ -135,9 +135,86 @@ def test_instances():
         translated(render(f'camera_{frame}'), original, 8 - frame, 0)
 
 
+def test_distant_sample():
+    scene, plane, tree, source, target = fixture()
+    plane.location.x = 22
+    plane.scale.x = 12
+    remote = plane.copy()
+    remote.data = plane.data.copy()
+    remote.location.x = -54
+    remote.active_material = plane.active_material.copy()
+    remote.active_material.node_tree.nodes['Material Output'].nprtree = None
+    scene.collection.objects.link(remote)
+    sample, offset = warp(tree, source, target)
+    target.node.screen_margin = 8
+    offset.inputs['X'].default_value = -100
+    near(render('distant')[48, 130], (.8, .1, .05, 1))
+    sample.offset_type = 'UV'
+    sample.interpolation = 'LINEAR'
+    offset.inputs['X'].default_value = 50 / 160
+    offset.inputs['Y'].default_value = .5
+    near(render('absolute_uv')[48, 130], (.4, .05, .025, .5))
+
+
+def test_material_boundary():
+    scene, plane, tree, source, target = fixture()
+    other = plane.active_material.copy()
+    plane.data.materials.append(other)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.subdivide(number_cuts=1)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    for face in plane.data.polygons:
+        face.material_index = int(face.center.x > 0)
+    second = bpy.data.node_groups.new('Second material', 'ShaderNodeTree')
+    second.nodes.new('ShaderNodeNPR_Output')
+    solid(second, (0, 0, 1, 1), 4)
+    other.node_tree.nodes['Material Output'].nprtree = second
+    solid(tree, (1, 0, 0, 1), 16)
+    pixels = render('material_boundary')
+    near(pixels[48, 32:80], (1, 0, 0, 1))
+    near(pixels[48, 80:116], (0, 0, 1, 1))
+    near(pixels[48, 116], (0, 0, 0, 0))
+    near(pixels[73, 80], (0, 0, 1, 1))
+
+
+def test_mask_dependencies():
+    scene, plane, tree, source, target = fixture()
+    output = solid(tree, (1, 0, 0, 1), 8)
+    group = bpy.data.node_groups.new('Falloff', 'ShaderNodeTree')
+    group.interface.new_socket(name='Distance', in_out='INPUT', socket_type='NodeSocketFloat')
+    group.interface.new_socket(name='Mask', in_out='OUTPUT', socket_type='NodeSocketFloat')
+    start = group.nodes.new('NodeGroupInput')
+    end = group.nodes.new('NodeGroupOutput')
+    loop = group.nodes.new('GeometryNodeRepeatOutput')
+    loop.repeat_items.clear()
+    loop.repeat_items.new('FLOAT', 'Weight')
+    entry = group.nodes.new('GeometryNodeRepeatInput')
+    entry.pair_with_output(loop)
+    entry.inputs['Iterations'].default_value = 2
+    group.links.new(start.outputs[0], entry.inputs['Weight'])
+    half = glsl(group, 'float halve(float x) { return x * 0.5; }', 'halve')
+    group.links.new(entry.outputs['Weight'], half.inputs['x'])
+    group.links.new(half.outputs[0], loop.inputs['Weight'])
+    group.links.new(loop.outputs['Weight'], end.inputs[0])
+    wrapper = tree.nodes.new('ShaderNodeGroup')
+    wrapper.node_tree = group
+    reroute = tree.nodes.new('NodeReroute')
+    tree.links.new(source.node.outputs['Exterior Distance'], wrapper.inputs[0])
+    tree.links.new(wrapper.outputs[0], reroute.inputs[0])
+    tree.links.new(reroute.outputs[0], output.inputs['Exterior Mask'])
+    pixels = render('group_repeat_mask')
+    near(pixels[48, 111], (1, 0, 0, 1))
+    for x in range(112, 116):
+        weight = (x - 111) / 4
+        near(pixels[48, x], (weight, 0, 0, weight))
+
+
 if __name__ == '__main__':
     test_translation()
     test_ownership()
     test_distance()
     test_instances()
+    test_distant_sample()
+    test_material_boundary()
+    test_mask_dependencies()
     print('NPR_SCREEN_MARGIN_OK', flush=True)

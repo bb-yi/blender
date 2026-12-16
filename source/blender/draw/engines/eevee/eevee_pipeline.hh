@@ -735,6 +735,10 @@ class DeferredLayer : DeferredLayerBase {
   bool has_npr_refraction_ = false;
   bool has_screen_displace_ = false;
   VectorSet<GPUMaterial *> margin_materials_;
+  bool needs_silhouette_ids() const
+  {
+    return has_screen_displace_ || !margin_materials_.is_empty();
+  }
   void resolve_screen_margin(View &view, int2 extent, gpu::Texture *sources);
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;
@@ -845,7 +849,7 @@ class DeferredPipeline {
   int register_margin(GPUMaterial *material);
   bool needs_silhouette_ids() const
   {
-    return opaque_layer_.has_screen_displace_ || !opaque_layer_.margin_materials_.is_empty();
+    return opaque_layer_.needs_silhouette_ids();
   }
   bool has_world_surface() const
   {
