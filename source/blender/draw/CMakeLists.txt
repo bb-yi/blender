@@ -108,6 +108,7 @@ set(SRC
   engines/eevee/eevee_filter_graph.cc
   engines/eevee/eevee_filter_textures.cc
   engines/eevee/eevee_filter_material.cc
+  engines/eevee/eevee_filter_operations.cc
   engines/eevee/eevee_filter_sdf.cc
   engines/eevee/eevee_film.cc
   engines/eevee/eevee_hizbuffer.cc
@@ -475,6 +476,10 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_fast_gi.bsl.hh
   engines/eevee/shaders/eevee_film.bsl.hh
   engines/eevee/shaders/eevee_filter.bsl.hh
+  engines/eevee/shaders/eevee_filter_extend_comp.glsl
+  engines/eevee/shaders/eevee_filter_field_comp.glsl
+  engines/eevee/shaders/eevee_filter_vector_blur_comp.glsl
+  engines/eevee/shaders/eevee_filter_warp_field_comp.glsl
   engines/eevee/shaders/eevee_filter_object_mask_comp.glsl
   engines/eevee/shaders/eevee_filter_sdf_seed_comp.glsl
   engines/eevee/shaders/eevee_filter_sdf_resolve_comp.glsl

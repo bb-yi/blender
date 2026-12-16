@@ -877,6 +877,7 @@ void FilterMaterialModule::begin_sync()
         CLOG_DEBUG(&LOG, "Release inactive stage: stage=%d", stage);
       }
       graph_texture_pools_[stage].entries.clear();
+      graph_texture_pools_[stage].blur_weights.clear();
     }
     else {
       has_active_stage = true;

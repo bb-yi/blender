@@ -9740,6 +9740,56 @@ static void def_eevee_filter_graph_aov_output(BlenderRNA * /*brna*/, StructRNA *
   RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
+static void def_filter_graph_operation_mode(StructRNA *srna, const EnumPropertyItem *items)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, items);
+  RNA_def_property_ui_text(prop, "Mode", "Image processing method");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_filter_graph_blur(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem items[] = {
+      {0, "GAUSSIAN", 0, "Gaussian", ""},
+      {1, "BOX", 0, "Box", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  def_filter_graph_operation_mode(srna, items);
+}
+
+static void def_filter_graph_warp(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem items[] = {
+      {0, "DISPLACE", 0, "Displacement", ""},
+      {1, "UV", 0, "UV", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  def_filter_graph_operation_mode(srna, items);
+}
+
+static void def_filter_graph_gradient(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem items[] = {
+      {0, "SOBEL", 0, "Sobel", ""},
+      {1, "CENTRAL", 0, "Central Difference", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  def_filter_graph_operation_mode(srna, items);
+}
+
+static void def_filter_graph_kuwahara(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem items[] = {
+      {0, "CLASSIC", 0, "Classic", ""},
+      {1, "ANISOTROPIC", 0, "Anisotropic", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  def_filter_graph_operation_mode(srna, items);
+}
+
 static void def_filter_graph_format(StructRNA *srna)
 {
   static const EnumPropertyItem formats[] = {
@@ -16074,6 +16124,15 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "EeveeFilterGraphNodeFilterMaterial", def_eevee_filter_graph_filter_material);
   define("NodeInternal", "EeveeFilterGraphNodeCreateImage", def_filter_graph_create_image);
   define("NodeInternal", "EeveeFilterGraphNodeImageTexture", def_filter_graph_image_texture);
+  define("NodeInternal", "EeveeFilterGraphNodeBlur", def_filter_graph_blur);
+  define("NodeInternal", "EeveeFilterGraphNodeDilateErode");
+  define("NodeInternal", "EeveeFilterGraphNodeExtend");
+  define("NodeInternal", "EeveeFilterGraphNodeWarp", def_filter_graph_warp);
+  define("NodeInternal", "EeveeFilterGraphNodeGradient", def_filter_graph_gradient);
+  define("NodeInternal", "EeveeFilterGraphNodeBilateralBlur");
+  define("NodeInternal", "EeveeFilterGraphNodeStructureTensor");
+  define("NodeInternal", "EeveeFilterGraphNodeKuwahara", def_filter_graph_kuwahara);
+  define("NodeInternal", "EeveeFilterGraphNodeDirectionalBlur");
   define("NodeInternal", "EeveeFilterGraphNodeMaskToSDF");
   define("NodeInternal", "EeveeFilterGraphNodeResize");
   define("NodeInternal", "EeveeFilterGraphNodeRenderResolution");

@@ -10,14 +10,13 @@
 
 namespace blender::eevee {
 
-void FilterMaterialModule::compute_sdf(gpu::Texture *mask,
-                                       const int layer,
-                                       const float threshold,
-                                       const int2 size,
-                                       const std::array<Texture *, 2> &outputs)
+void FilterMaterialModule::flood_boundary(gpu::Texture *mask,
+                                          const int layer,
+                                          const float threshold,
+                                          const int2 size,
+                                          TextureFromPool &a)
 {
   const int3 groups((size.x + 15) / 16, (size.y + 15) / 16, 1);
-  TextureFromPool a("FilterGraph.SDF.Seeds");
   TextureFromPool b("FilterGraph.SDF.Flood");
   a.acquire_2d(size, gpu::TextureFormat::SINT_16_16);
   b.acquire_2d(size, gpu::TextureFormat::SINT_16_16);
@@ -55,23 +54,37 @@ void FilterMaterialModule::compute_sdf(gpu::Texture *mask,
   }
   /* Revisit immediate neighbors to correct small missed Voronoi cells on curved contours. */
   flood(1);
+  if (read != a.gpu_texture()) {
+    TextureFromPool::swap(a, b);
+  }
+}
 
+void FilterMaterialModule::compute_sdf(gpu::Texture *mask,
+                                       const int layer,
+                                       const float threshold,
+                                       const int2 size,
+                                       const std::array<Texture *, 2> &outputs)
+{
+  TextureFromPool nearest("FilterGraph.SDF.Seeds");
+  flood_boundary(mask, layer, threshold, size, nearest);
   for (int i = 0; i < int(outputs.size()); i++) {
     if (!outputs[i]) {
       continue;
     }
     PassSimple pass("FilterGraph.SDF.Resolve");
-    pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_SDF_RESOLVE));
+    pass.shader_set(inst_.shaders.static_shader_get(i == 0 ? FILTER_GRAPH_SDF_DISTANCE :
+                                                             FILTER_GRAPH_SDF_RESOLVE));
     pass.bind_texture("mask_tx", mask);
-    pass.bind_texture("nearest_tx", read);
+    pass.bind_texture("nearest_tx", nearest.gpu_texture());
     pass.push_constant("mask_layer", layer);
     pass.push_constant("threshold", threshold);
     pass.push_constant("output_kind", i);
     pass.bind_image("result_img", outputs[i]->gpu_texture());
-    dispatch(pass);
+    pass.dispatch(int3((size.x + 15) / 16, (size.y + 15) / 16, 1));
+    pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    inst_.manager->submit(pass);
+    graph_texture_pools_[active_graph_texture_pool_].dispatches++;
   }
-  a.release();
-  b.release();
 }
 
 }  // namespace blender::eevee

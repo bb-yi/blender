@@ -18,6 +18,8 @@ assert [socket.name for socket in node.outputs] == [
     "Current Sample",
     "Total Samples",
     "Buffer UV",
+    "Pixel",
+    "Pixel Size",
 ]
 assert [socket.identifier for socket in node.outputs] == [socket.name for socket in node.outputs]
 assert node.outputs["Frag Coord"].type == "VECTOR"
@@ -25,3 +27,5 @@ assert node.outputs["Resolution"].type == "VECTOR"
 assert node.outputs["Current Sample"].type == "VALUE"
 assert node.outputs["Total Samples"].type == "VALUE"
 assert node.outputs["Buffer UV"].type == "VECTOR"
+assert node.outputs["Pixel"].type == "VECTOR"
+assert node.outputs["Pixel Size"].type == "VECTOR"

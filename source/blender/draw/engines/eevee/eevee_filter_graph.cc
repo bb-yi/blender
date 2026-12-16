@@ -321,6 +321,7 @@ static bool filter_graph_collect_dependencies(const bNode &node,
     }
   }
   else if (node.type_legacy == GEO_NODE_REPEAT_INPUT || node.typeinfo->build_multi_function ||
+           nodes::filter_graph_operation(node) != nodes::FilterGraphOperation::None ||
            ELEM(node.type_legacy,
                 SH_NODE_RGB,
                 GEO_NODE_INPUT_SCENE_TIME,
@@ -1169,6 +1170,78 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         result_by_socket.add_overwrite(&node->output_socket(0), handle);
         continue;
       }
+      const auto operation = nodes::filter_graph_operation(*node);
+      if (!node->is_muted() && operation != nodes::FilterGraphOperation::None) {
+        using Op = nodes::FilterGraphOperation;
+        const auto input = image_input(node->input_socket(0));
+        const bool has_guide = node->input_sockets().size() > 1 &&
+                               node->input_socket(1).type == SOCK_IMAGE;
+        const auto guide = has_guide ? image_input(node->input_socket(1)) :
+                                       FilterGraphImageHandle::null();
+        if (input.type == FILTER_TEX_HANDLE_NULL ||
+            (ELEM(operation, Op::Extend, Op::Warp) && guide.type == FILTER_TEX_HANDLE_NULL))
+        {
+          inst_.info_append_i18n("Error: Missing input image on '{}'", node->name);
+          return black_graph_output();
+        }
+        const bool field = ELEM(operation, Op::Gradient, Op::StructureTensor);
+        gpu::TextureFormat format = gpu::TextureFormat::SFLOAT_16_16_16_16;
+        if (field) {
+          format = gpu::TextureFormat::SFLOAT_32_32;
+        }
+        else if (operation == Op::DilateErode) {
+          format = gpu::TextureFormat::SFLOAT_16;
+        }
+        else if (operation == Op::Extend) {
+          format = gpu::TextureFormat::SFLOAT_32_32_32_32;
+        }
+        if (repeat.checking()) {
+          for (const bNodeSocket *output : node->output_sockets()) {
+            result_by_socket.add_overwrite(
+                output, FilterGraphImageHandle::descriptor(input.extent, format));
+          }
+          continue;
+        }
+        const auto source = resample_filter_graph_handle(input, input.extent, true);
+        const auto auxiliary = resample_filter_graph_handle(guide, input.extent, true);
+        if (!source.is_texture() ||
+            (guide.type != FILTER_TEX_HANDLE_NULL && !auxiliary.is_texture()))
+        {
+          inst_.info_append_i18n("Error: Could not prepare inputs for '{}'", node->name);
+          return black_graph_output();
+        }
+        std::array<Texture *, 2> outputs{};
+        const bool data = field || operation == Op::DilateErode;
+        for (const int i : node->output_sockets().index_range()) {
+          const bNodeSocket *socket = &node->output_socket(i);
+          if (!last_use.contains(socket)) {
+            continue;
+          }
+          outputs[i] = acquire_graph_texture("FilterGraph.Operation", format, input.extent, 1);
+          const auto result = FilterGraphImageHandle::graph_texture(
+              outputs[i]->gpu_texture(),
+              0,
+              data ? FILTER_GRAPH_SOURCE_DATA : input.source_kind,
+              data ? FILTER_GRAPH_ALPHA_MODE_OPACITY : input.alpha_mode);
+          result_by_socket.add_overwrite(socket, result);
+        }
+        const bool luminance = input.source_kind != FILTER_GRAPH_SOURCE_DATA &&
+                               GPU_texture_component_len(source.format) >= 3;
+        if (!run_image_operation(*node,
+                                 values,
+                                 source.texture,
+                                 source.layer,
+                                 auxiliary.texture,
+                                 auxiliary.layer,
+                                 input.extent,
+                                 luminance,
+                                 outputs))
+        {
+          inst_.info_append_i18n("Error: Invalid image processing parameters on '{}'", node->name);
+          return black_graph_output();
+        }
+        continue;
+      }
       if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeMaskToSDF")) {
         const auto input = image_input(node->input_socket(0));
         const float *threshold = static_cast<const float *>(values.read(node->input_socket(1)));
@@ -1178,11 +1251,13 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           inst_.info_append_i18n("Error: Mask to SDF requires a mask up to 32768 pixels per side");
           return black_graph_output();
         }
+        const gpu::TextureFormat sdf_formats[] = {gpu::TextureFormat::SFLOAT_32,
+                                                  gpu::TextureFormat::SFLOAT_32_32};
         if (repeat.checking()) {
-          for (const bNodeSocket *output : node->output_sockets()) {
-            result_by_socket.add_overwrite(output,
-                                           FilterGraphImageHandle::descriptor(
-                                               input.extent, gpu::TextureFormat::SFLOAT_32_32));
+          for (const int i : node->output_sockets().index_range()) {
+            result_by_socket.add_overwrite(
+                &node->output_socket(i),
+                FilterGraphImageHandle::descriptor(input.extent, sdf_formats[i]));
           }
           continue;
         }
@@ -1196,8 +1271,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           if (!last_use.contains(socket)) {
             continue;
           }
-          outputs[i] = acquire_graph_texture(
-              "FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32_32, input.extent, 1);
+          outputs[i] = acquire_graph_texture("FilterGraph.SDF", sdf_formats[i], input.extent, 1);
           auto handle = FilterGraphImageHandle::graph_texture(
               outputs[i]->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
           result_by_socket.add_overwrite(socket, handle);

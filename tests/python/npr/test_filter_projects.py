@@ -201,31 +201,28 @@ def outlines(graph, source, stage, sun):
     sdf = distance(graph, sun)
     field = node(graph, 'EeveeFilterGraphNodeAOVInput', -610, -480)
     field.aov_name = 'Brush Direction'
-    mat, params, out = material('Extend Field', [('Nearest', 'IMAGE')])
-    t = mat.node_tree
-    uv = sample(t, params.outputs['Nearest'], -661, -40)
-    extended = sample(t, params.outputs['Image'], -185, 145, uv, 'UV')
-    t.links.new(extended, out.inputs['Color'])
-    projection = run_pass(graph, mat, -270, -170, Image=field.outputs['Color'],
-                          Nearest=sdf.outputs['Nearest UV'])
-    mat, params, out = material('Contour', [('SDF', 'IMAGE'), ('Field', 'IMAGE'),
+    projection = node(graph, 'EeveeFilterGraphNodeWarp', -280, -295, 'Boundary color')
+    projection.mode = 'UV'
+    graph.links.new(field.outputs['Color'], projection.inputs['Image'])
+    graph.links.new(sdf.outputs['Nearest UV'], projection.inputs['Field'])
+    gradient = node(graph, 'EeveeFilterGraphNodeGradient', -280, -30)
+    graph.links.new(sdf.outputs['Distance'], gradient.inputs['Image'])
+    mat, params, out = material('Contour', [('SDF', 'IMAGE'), ('Field', 'IMAGE'), ('Gradient', 'IMAGE'),
                                             ('Inner', 'FLOAT'), ('Outer', 'FLOAT'),
                                             ('Offset', 'FLOAT'), ('Strokes', 'FLOAT')])
     t = mat.node_tree
     inp = params.outputs
     probe = node(t, 'ShaderNodeSeparateXYZ', -520, 510)
     t.links.new(sample(t, inp['SDF'], -820, 510), probe.inputs[0])
-    direction = shader(t, 'normal_from_distance', """
-vec3 normal_from_distance(float dist) {
-  vec2 grad = vec2(dFdx(dist), dFdy(dist));
-  return vec3(grad / max(length(grad), 1e-6), 0.0);
-}
-""", -250, 510, dist=probe.outputs[0])
-    shift = node(t, 'ShaderNodeVectorMath', -609, 22, 'Normal offset')
+    unit = node(t, 'ShaderNodeVectorMath', -670, 10, 'Contour normal')
+    unit.operation = 'NORMALIZE'
+    t.links.new(sample(t, inp['Gradient'], -900, 10), unit.inputs[0])
+    direction = unit.outputs[0]
+    shift = node(t, 'ShaderNodeVectorMath', -455, 22, 'Normal offset')
     shift.operation = 'SCALE'
     t.links.new(direction, shift.inputs[0])
     t.links.new(inp['Offset'], shift.inputs['Scale'])
-    shifted = sample(t, inp['Image'], -355, 22, shift.outputs[0])
+    shifted = sample(t, inp['Image'], -231, 22, shift.outputs[0])
     color = shader(t, 'contour', """
 vec4 contour(vec4 base, vec4 shifted, float dist, vec3 normal, vec4 field,
              float insideWidth, float outsideWidth, float offsetPixels, float strokes) {
@@ -248,7 +245,7 @@ vec4 contour(vec4 base, vec4 shifted, float dist, vec3 normal, vec4 field,
                    offsetPixels=inp['Offset'], strokes=inp['Strokes'])
     t.links.new(color, out.inputs['Color'])
     outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], SDF=sdf.outputs['Distance'],
-                       Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
+                       Gradient=gradient.outputs['Gradient'], Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
     stage.location.x = 630
     graph.links.new(outline.outputs[0], stage.inputs[0])
 
@@ -379,7 +376,45 @@ vec4 pigment(vec4 col, float dist, vec4 grain) {
     graph.links.new(finish.outputs[0], stage.inputs['Image'])
 
 
-for case in [gaussian, outlines, textures, watercolor]:
+def ink(graph, source, stage, sun):
+    """One connected example of all ten image operations without a custom Filter material."""
+    def operation(name, x, y, image):
+        op = node(graph, 'EeveeFilterGraphNode' + name, x, y)
+        op.width = 170
+        graph.links.new(image, op.inputs[0])
+        return op
+
+    source.location = (-1070, 260)
+    mask = node(graph, 'ShaderNodeFilterObjectMask', -1070, -180, 'Sun')
+    mask.object = sun
+    grow = operation('DilateErode', -825, -180, mask.outputs[0])
+    grow.inputs['Distance'].default_value = 2
+    sdf = operation('MaskToSDF', -598, -180, grow.outputs[0])
+    gradient = operation('Gradient', -374, -180, sdf.outputs['Distance'])
+    extend = operation('Extend', -816, 260, source.outputs[0])
+    extend.inputs['Distance'].default_value = 5
+    graph.links.new(mask.outputs[0], extend.inputs['Mask'])
+    warp = operation('Warp', -98, 260, extend.outputs[0])
+    graph.links.new(gradient.outputs['Gradient'], warp.inputs['Field'])
+    warp.inputs['Scale'].default_value = 2.5
+    smooth = operation('BilateralBlur', 126, 260, warp.outputs[0])
+    smooth.inputs['Radius'].default_value = 2
+    smooth.inputs['Threshold'].default_value = .025
+    graph.links.new(source.outputs['Depth Image'], smooth.inputs['Guide'])
+    kuwahara = operation('Kuwahara', 362, 260, smooth.outputs[0])
+    kuwahara.mode = 'ANISOTROPIC'
+    kuwahara.inputs['Radius'].default_value = 3
+    tensor = operation('StructureTensor', 362, -120, smooth.outputs[0])
+    strokes = operation('DirectionalBlur', 615, 260, kuwahara.outputs[0])
+    graph.links.new(tensor.outputs['Direction'], strokes.inputs['Field'])
+    strokes.inputs['Distance'].default_value = 12
+    finish = operation('Blur', 848, 260, strokes.outputs[0])
+    finish.inputs['Radius'].default_value = 2
+    stage.location = (1100, 260)
+    graph.links.new(finish.outputs[0], stage.inputs[0])
+
+
+for case in [gaussian, outlines, textures, watercolor, ink]:
     graph, source, stage, sun = source_scene()
     case(graph, source, stage, sun)
     refresh_tree(graph)

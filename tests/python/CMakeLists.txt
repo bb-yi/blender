@@ -973,6 +973,7 @@ if(WITH_GPU_RENDER_TESTS)
     filter_projects
     filter_repeat_validation
     filter_scene_inputs
+    filter_algorithms
     filter_simplified
     glsl_relative_image_cold_load
     glsl_group_callback_capture

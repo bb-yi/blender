@@ -652,6 +652,21 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     const eShaderType shader_list[] = {
         FILTER_GRAPH_INPUT_COPY, FILTER_GRAPH_IMAGE_IMPORT, FILTER_GRAPH_RESOLVE,
         FILTER_GRAPH_OBJECT_MASK, FILTER_GRAPH_SDF_SEED, FILTER_GRAPH_SDF_FLOOD,
+        FILTER_GRAPH_BLUR,
+        FILTER_GRAPH_DILATE,
+        FILTER_GRAPH_ERODE,
+        FILTER_GRAPH_BILATERAL,
+        FILTER_GRAPH_DIRECTIONAL,
+        FILTER_GRAPH_KUWAHARA,
+        FILTER_GRAPH_ANISOTROPIC,
+        FILTER_GRAPH_TENSOR,
+        FILTER_GRAPH_DISPLACE,
+        FILTER_GRAPH_MAP_UV,
+        FILTER_GRAPH_FIELD,
+        FILTER_GRAPH_EXTEND,
+        FILTER_GRAPH_VECTOR_BLUR,
+        FILTER_GRAPH_WARP_FIELD,
+        FILTER_GRAPH_SDF_DISTANCE,
         FILTER_GRAPH_SDF_RESOLVE};
     request(FILTER_GRAPH_SHADERS, AS_SPAN(shader_list));
   }
@@ -929,6 +944,36 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_filter_sdf_seed";
     case FILTER_GRAPH_SDF_FLOOD:
       return "compositor_jump_flooding";
+    case FILTER_GRAPH_BLUR:
+      return "compositor_symmetric_separable_blur_float4";
+    case FILTER_GRAPH_DILATE:
+      return "compositor_morphological_distance_dilate";
+    case FILTER_GRAPH_ERODE:
+      return "compositor_morphological_distance_erode";
+    case FILTER_GRAPH_BILATERAL:
+      return "compositor_bilateral_blur";
+    case FILTER_GRAPH_DIRECTIONAL:
+      return "compositor_directional_blur";
+    case FILTER_GRAPH_KUWAHARA:
+      return "compositor_kuwahara_classic_convolution_constant_size";
+    case FILTER_GRAPH_ANISOTROPIC:
+      return "compositor_kuwahara_anisotropic_constant_size";
+    case FILTER_GRAPH_TENSOR:
+      return "compositor_kuwahara_anisotropic_compute_structure_tensor";
+    case FILTER_GRAPH_DISPLACE:
+      return "compositor_displace";
+    case FILTER_GRAPH_MAP_UV:
+      return "compositor_map_uv";
+    case FILTER_GRAPH_FIELD:
+      return "eevee_filter_field";
+    case FILTER_GRAPH_EXTEND:
+      return "eevee_filter_extend";
+    case FILTER_GRAPH_VECTOR_BLUR:
+      return "eevee_filter_vector_blur";
+    case FILTER_GRAPH_WARP_FIELD:
+      return "eevee_filter_warp_field";
+    case FILTER_GRAPH_SDF_DISTANCE:
+      return "eevee_filter_sdf_distance";
     case FILTER_GRAPH_SDF_RESOLVE:
       return "eevee_filter_sdf_resolve";
     case FILTER_GRAPH_IMAGE_IMPORT:

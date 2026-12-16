@@ -20,9 +20,78 @@ namespace blender {
 struct bContext;
 struct Main;
 struct PointerRNA;
-}
+}  // namespace blender
 
 namespace blender::nodes {
+
+enum class FilterGraphOperation {
+  None,
+  Blur,
+  DilateErode,
+  Extend,
+  Warp,
+  Gradient,
+  BilateralBlur,
+  StructureTensor,
+  Kuwahara,
+  DirectionalBlur,
+};
+
+struct FilterGraphOperationInfo {
+  FilterGraphOperation operation;
+  const char *idname;
+  const char *name;
+  const char *description;
+};
+
+inline constexpr FilterGraphOperationInfo filter_graph_operations[] = {
+    {FilterGraphOperation::Blur,
+     "EeveeFilterGraphNodeBlur",
+     "Blur",
+     "Blur with a separable Gaussian or box kernel"},
+    {FilterGraphOperation::DilateErode,
+     "EeveeFilterGraphNodeDilateErode",
+     "Dilate / Erode",
+     "Expand positive distances or shrink negative distances using a circular mask kernel"},
+    {FilterGraphOperation::Extend,
+     "EeveeFilterGraphNodeExtend",
+     "Extend",
+     "Carry colors or data from the closest masked boundary up to the specified distance"},
+    {FilterGraphOperation::Warp,
+     "EeveeFilterGraphNodeWarp",
+     "Warp",
+     "Sample the image using a displacement field or absolute UV coordinates"},
+    {FilterGraphOperation::Gradient,
+     "EeveeFilterGraphNodeGradient",
+     "Gradient",
+     "Measure horizontal and vertical changes and their magnitude in source pixels"},
+    {FilterGraphOperation::BilateralBlur,
+     "EeveeFilterGraphNodeBilateralBlur",
+     "Bilateral Blur",
+     "Smooth pixels while preserving edges in the image or a separate guide"},
+    {FilterGraphOperation::StructureTensor,
+     "EeveeFilterGraphNodeStructureTensor",
+     "Structure Tensor",
+     "Estimate local stroke direction and coherence from color variation"},
+    {FilterGraphOperation::Kuwahara,
+     "EeveeFilterGraphNodeKuwahara",
+     "Kuwahara",
+     "Smooth color regions with a classic or anisotropic Kuwahara filter"},
+    {FilterGraphOperation::DirectionalBlur,
+     "EeveeFilterGraphNodeDirectionalBlur",
+     "Directional Blur",
+     "Blur along a constant direction or a per-pixel vector field"},
+};
+
+inline FilterGraphOperation filter_graph_operation(const bNode &node)
+{
+  for (const auto &info : filter_graph_operations) {
+    if (StringRef(node.idname) == info.idname) {
+      return info.operation;
+    }
+  }
+  return FilterGraphOperation::None;
+}
 
 constexpr int eevee_filter_graph_input_cap = 32;
 constexpr int eevee_filter_graph_output_cap = 32;

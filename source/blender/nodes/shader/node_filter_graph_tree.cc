@@ -129,6 +129,7 @@ static void foreach_nodeclass(void *calldata, bke::bNodeClassCallback func)
   func(calldata, NODE_CLASS_INPUT, N_("Input"));
   func(calldata, NODE_CLASS_OUTPUT, N_("Output"));
   func(calldata, NODE_CLASS_SHADER, N_("Filter"));
+  func(calldata, NODE_CLASS_OP_FILTER, N_("Image Processing"));
   func(calldata, NODE_CLASS_GROUP, N_("Group"));
   func(calldata, NODE_CLASS_LAYOUT, N_("Layout"));
 }

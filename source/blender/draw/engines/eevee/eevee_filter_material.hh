@@ -14,6 +14,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
 
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 
 #include "GPU_material.hh"
@@ -38,6 +39,7 @@ using FilterObjectInfoBuf = draw::UniformArrayBuffer<FilterObjectInfoData, FILTE
 using FilterGraphInputHandleBuf =
     draw::UniformArrayBuffer<FilterGraphInputHandleData, FILTER_GRAPH_INPUT_MAX>;
 class Instance;
+class FilterValues;
 
 class FilterMaterialModule {
  private:
@@ -61,6 +63,11 @@ class FilterMaterialModule {
   };
   struct GraphTexturePool {
     std::vector<GraphTexturePoolEntry> entries;
+    struct BlurWeights {
+      std::unique_ptr<Texture> texture;
+      bool used = false;
+    };
+    Map<int2, BlurWeights> blur_weights;
     int2 stage_extent = int2(0);
     int allocations = 0;
     int copies = 0;
@@ -102,6 +109,17 @@ class FilterMaterialModule {
                                  gpu::TextureFormat format,
                                  int2 extent,
                                  int layers);
+  void flood_boundary(
+      gpu::Texture *mask, int layer, float threshold, int2 size, TextureFromPool &nearest);
+  bool run_image_operation(const bNode &node,
+                           FilterValues &values,
+                           gpu::Texture *image,
+                           int layer,
+                           gpu::Texture *guide,
+                           int guide_layer,
+                           int2 size,
+                           bool use_luminance,
+                           const std::array<Texture *, 2> &outputs);
   void compute_sdf(gpu::Texture *mask,
                    int layer,
                    float threshold,

@@ -172089,32 +172089,11 @@ msgstr "物体遮罩"
 msgid "Mask to SDF"
 msgstr "遮罩转 SDF"
 
-msgid "SDF Sample"
-msgstr "SDF 采样"
-
 msgid "Nearest UV"
 msgstr "最近点 UV"
 
-msgid "Pass Info"
-msgstr "Pass 信息"
-
 msgid "Create Image"
 msgstr "创建图像"
-
-msgid "Native"
-msgstr "原始尺寸"
-
-msgid "Match Pass"
-msgstr "匹配 Pass"
-
-msgid "Texel Fetch"
-msgstr "读取纹素"
-
-msgid "Read an absolute zero-based pixel coordinate"
-msgstr "使用从零开始的绝对像素坐标读取纹素"
-
-msgid "Coordinates and pixel dimensions of the current Filter Pass"
-msgstr "当前滤镜 Pass 的坐标和像素尺寸"
 
 msgid "Zero-based pixel coordinates"
 msgstr "从零开始的像素坐标"
@@ -172130,12 +172109,6 @@ msgstr "以源图像像素为单位的距离，内部为负，内侧边界为零
 
 msgid "Nearest boundary pixel center, or (-1, -1) for a uniform mask"
 msgstr "最近边界像素的中心坐标，均匀遮罩返回 (-1, -1)"
-
-msgid "Zero-based integer coordinates, or (-1, -1) for a uniform mask"
-msgstr "从零开始的整数坐标，均匀遮罩返回 (-1, -1)"
-
-msgid "Read signed distance and contour directions on the source pixel grid"
-msgstr "在源图像的像素网格上读取带符号距离和轮廓方向"
 
 msgid "Initialize a temporary GPU image for this graph execution"
 msgstr "为本次节点图执行初始化一张临时 GPU 图像"
@@ -172154,18 +172127,6 @@ msgstr "读取为 Pass 重采样之前的图像尺寸"
 
 msgid "Normalized width and height of one source pixel"
 msgstr "源图像中一个像素的归一化宽度和高度"
-
-msgid "Keep generated and imported images at their original size"
-msgstr "让创建和导入的图像保持原始尺寸"
-
-msgid "Resample inputs to the pass resolution"
-msgstr "按 Pass 分辨率重采样输入"
-
-msgid "Read inputs on their original pixel grids"
-msgstr "按原始像素网格读取输入"
-
-msgid "Input image resolution policy"
-msgstr "输入图像分辨率的处理方式"
 
 msgid "Image handle"
 msgstr "图像句柄"
@@ -172313,3 +172274,81 @@ msgstr "错误：滤镜图依赖关系无效或存在不支持的节点"
 
 msgid "Use nearest sampling and preserve the fourth channel as numeric data"
 msgstr "使用最近邻采样，并将第四通道作为数值数据保留"
+
+msgid "Blur with a separable Gaussian or box kernel"
+msgstr "使用可分离的高斯核或方框核进行模糊"
+
+msgid "Expand positive distances or shrink negative distances using a circular mask kernel"
+msgstr "以圆形核处理遮罩，正值膨胀，负值腐蚀"
+
+msgid "Carry colors or data from the closest masked boundary up to the specified distance"
+msgstr "在指定距离内延伸最近遮罩边界处的颜色或数据"
+
+msgid "Sample the image using a displacement field or absolute UV coordinates"
+msgstr "按位移场或绝对 UV 坐标采样图像"
+
+msgid "Measure horizontal and vertical changes and their magnitude in source pixels"
+msgstr "按源图像像素计算水平和垂直变化及梯度幅值"
+
+msgid "Smooth pixels while preserving edges in the image or a separate guide"
+msgstr "根据颜色变化估算局部笔触方向和一致性"
+
+msgid "Estimate local stroke direction and coherence from color variation"
+msgstr "平滑图像，并保留输入图像或引导图中的边缘"
+
+msgid "Smooth color regions with a classic or anisotropic Kuwahara filter"
+msgstr "使用经典或各向异性桑原滤镜平滑颜色区域"
+
+msgid "Blur along a constant direction or a per-pixel vector field"
+msgstr "沿固定方向或逐像素矢量场模糊图像"
+
+msgid "Dilate / Erode"
+msgstr "膨胀 / 腐蚀"
+
+msgid "Image Processing"
+msgstr "图像处理"
+
+msgid "Structure Tensor"
+msgstr "结构张量"
+
+msgid "Coherence"
+msgstr "一致性"
+
+msgid "Central Difference"
+msgstr "中心差分"
+
+msgid "Image processing method"
+msgstr "图像处理方法"
+
+msgid "Positive pixels expand the mask, negative pixels contract it"
+msgstr "正值向外扩展遮罩，负值向内收缩，单位为像素"
+
+msgid "XY displacement in pixels or absolute UV coordinates"
+msgstr "以像素为单位的 XY 位移或绝对 UV 坐标"
+
+msgid "Signed XY derivative in the red and green channels"
+msgstr "红色和绿色通道中带符号的 XY 导数"
+
+msgid "Length of the gradient in the red channel"
+msgstr "红色通道中的梯度长度"
+
+msgid "Optional edge guide, defaults to the input image"
+msgstr "可选的边缘引导图，默认使用输入图像"
+
+msgid "Unit tangent along the direction of least change"
+msgstr "沿变化最小方向的单位切向量"
+
+msgid "Directional confidence from zero to one"
+msgstr "从零到一的方向置信度"
+
+msgid "Optional per-pixel direction in the red and green channels"
+msgstr "可选的逐像素方向，由红色和绿色通道提供"
+
+msgid "Error: Missing input image on '{}'"
+msgstr "错误：“{}”缺少输入图像"
+
+msgid "Error: Could not prepare inputs for '{}'"
+msgstr "错误：无法准备“{}”的输入图像"
+
+msgid "Error: Invalid image processing parameters on '{}'"
+msgstr "错误：“{}”的图像处理参数无效"

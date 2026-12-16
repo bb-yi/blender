@@ -127,7 +127,7 @@ else:
     # alternates between positive and negative diagonal distances at threshold .5.
     graph.nodes.clear()
     canvas = graph.nodes.new('EeveeFilterGraphNodeCreateImage')
-    canvas.format = 'RG32F'
+    canvas.format = 'R32F'
     begin = graph.nodes.new('GeometryNodeRepeatInput')
     end = graph.nodes.new('GeometryNodeRepeatOutput')
     begin.pair_with_output(end)

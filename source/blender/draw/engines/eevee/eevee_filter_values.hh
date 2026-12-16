@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_scene.hh"
 #include "BKE_type_conversions.hh"
