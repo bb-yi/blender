@@ -3608,8 +3608,22 @@ struct NodeShaderOutputAOV {
 struct NodeEeveeFilterGraphSocketItem {
   char *name = nullptr;
   int identifier = 0;
-  int _pad = 0;
+  /** Zero is the legacy image interface, including items allocated by socket_items. */
+  int input_kind = 0;
+  float initial_value[4] = {};
+  float min_value = -10000.0f;
+  float max_value = 10000.0f;
+  char description[256] = {};
+
+#ifdef __cplusplus
+  eNodeSocketDatatype socket_type() const;
+#endif
 };
+
+inline eNodeSocketDatatype NodeEeveeFilterGraphSocketItem::socket_type() const
+{
+  return input_kind == 0 ? SOCK_IMAGE : eNodeSocketDatatype(input_kind - 1);
+}
 
 struct NodeShaderFilterGraphInput {
   DNA_DEFINE_CXX_METHODS(NodeShaderFilterGraphInput)

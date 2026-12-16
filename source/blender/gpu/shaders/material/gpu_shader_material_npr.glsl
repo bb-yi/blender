@@ -452,6 +452,45 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 #endif
 }
 
+float4 filter_parameter_value(float index)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  return filter_graph_input_buf[int(index)].parameter;
+#else
+  return float4(0.0f);
+#endif
+}
+
+[[node]]
+void node_filter_parameter_float(float index, out float value)
+{
+  value = filter_parameter_value(index).x;
+}
+
+[[node]]
+void node_filter_parameter_vector(float index, out float3 value)
+{
+  value = filter_parameter_value(index).xyz;
+}
+
+[[node]]
+void node_filter_parameter_color(float index, out float4 value)
+{
+  value = filter_parameter_value(index);
+}
+
+[[node]]
+void node_filter_parameter_bool(float index, out bool value)
+{
+  value = filter_parameter_value(index).x != 0.0f;
+}
+
+[[node]]
+void node_filter_parameter_int(float index, out int value)
+{
+  value = floatBitsToInt(filter_parameter_value(index).x);
+}
+
 [[node]]
 void node_filter_graph_input(float index, TextureHandle &image)
 {

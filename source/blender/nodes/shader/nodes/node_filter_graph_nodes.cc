@@ -166,7 +166,10 @@ static bool filter_graph_socket_items_match(
   for (const int i : IndexRange(*src_ref.items_num)) {
     const NodeEeveeFilterGraphSocketItem &src = (*src_ref.items)[i];
     const NodeEeveeFilterGraphSocketItem &dst = (*dst_ref.items)[i];
-    if (src.identifier != dst.identifier) {
+    if (src.identifier != dst.identifier || src.input_kind != dst.input_kind ||
+        src.min_value != dst.min_value || src.max_value != dst.max_value ||
+        !STREQ(src.description, dst.description) ||
+        !std::equal(src.initial_value, src.initial_value + 4, dst.initial_value)) {
       return false;
     }
     if (!STREQ(src.name ? src.name : "", dst.name ? dst.name : "")) {
@@ -551,11 +554,37 @@ static void node_declare(NodeDeclarationBuilder &b)
       const StringRefNull name = item.name ? item.name : "";
       const std::string identifier =
           EeveeFilterGraphMaterialItemsAccessor::socket_identifier_for_item(item);
-      b.add_input<decl::Image>(UString(name), UString(identifier))
-          .hide_value()
-          .socket_name_ptr(
-              &tree->id, *EeveeFilterGraphMaterialItemsAccessor::item_srna, &item, "name")
-          .structure_type(StructureType::Dynamic);
+      const UString label(name), id(identifier);
+      const float *value = item.initial_value;
+      switch (item.socket_type()) {
+        case SOCK_FLOAT:
+          b.add_input<decl::Float>(label, id).default_value(value[0]).min(item.min_value)
+              .max(item.max_value).description(item.description);
+          break;
+        case SOCK_VECTOR:
+          b.add_input<decl::Vector>(label, id).default_value(float3(value)).min(item.min_value)
+              .max(item.max_value).description(item.description);
+          break;
+        case SOCK_RGBA:
+          b.add_input<decl::Color>(label, id)
+              .default_value(ColorGeometry4f(value[0], value[1], value[2], value[3]))
+              .description(item.description);
+          break;
+        case SOCK_INT:
+          b.add_input<decl::Int>(label, id)
+              .default_value(int(std::clamp(double(value[0]), double(INT_MIN), double(INT_MAX))))
+              .min(int(std::clamp(double(item.min_value), double(INT_MIN), double(INT_MAX))))
+              .max(int(std::clamp(double(item.max_value), double(INT_MIN), double(INT_MAX))))
+              .description(item.description);
+          break;
+        case SOCK_BOOLEAN:
+          b.add_input<decl::Bool>(label, id).default_value(value[0] != 0).description(item.description);
+          break;
+        default:
+          b.add_input<decl::Image>(label, id).hide_value()
+              .socket_name_ptr(&tree->id, *EeveeFilterGraphMaterialItemsAccessor::item_srna, &item, "name")
+              .structure_type(StructureType::Dynamic);
+      }
     }
     b.add_input<decl::Extend>(""_ustr, "__extend__"_ustr).structure_type(StructureType::Dynamic);
   }

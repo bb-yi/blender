@@ -24,6 +24,8 @@
 
 #include "WM_api.hh"
 
+#include "RNA_access.hh"
+
 #include "node_shader_util.hh"
 
 namespace blender {
@@ -132,7 +134,8 @@ static void node_declare(NodeDeclarationBuilder &b)
       const StringRefNull name = item.name ? item.name : "";
       const std::string identifier =
           ShaderFilterGraphInputItemsAccessor::socket_identifier_for_item(item);
-      b.add_output<decl::Image>(UString(name), UString(identifier))
+      b.add_output(item.socket_type(), UString(name), UString(identifier))
+          .description(item.description)
           .socket_name_ptr(
               &tree->id, *ShaderFilterGraphInputItemsAccessor::item_srna, &item, "name")
           .structure_type(StructureType::Dynamic);
@@ -172,6 +175,21 @@ static void node_layout(ui::Layout &layout, bContext *C, PointerRNA *ptr)
   bNode &node = *ptr->data_as<bNode>();
   socket_items::ui::draw_items_list_with_operators<ShaderFilterGraphInputItemsAccessor>(
       C, &layout, ntree, node);
+  auto &storage = node_storage(node);
+  if (storage.active_index >= 0 && storage.active_index < storage.items_num) {
+    auto &item = storage.items[storage.active_index];
+    PointerRNA item_ptr = RNA_pointer_create_discrete(
+        &ntree.id, *ShaderFilterGraphInputItemsAccessor::item_srna, &item);
+    layout.prop(&item_ptr, "socket_type", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(&item_ptr, "description", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    if (item.socket_type() != SOCK_IMAGE) {
+      layout.prop(&item_ptr, "default_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      if (ELEM(item.socket_type(), SOCK_FLOAT, SOCK_VECTOR, SOCK_INT)) {
+        layout.prop(&item_ptr, "min_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        layout.prop(&item_ptr, "max_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+    }
+  }
 }
 
 static bool node_insert_link(bke::NodeInsertLinkParams &params)
@@ -198,13 +216,26 @@ static int node_shader_gpu(GPUMaterial *mat,
   }
 
   const NodeShaderFilterGraphInput &storage = node_storage(*node);
+  int image_index = 0;
+  int parameter_index = 0;
   for (const int i : IndexRange(storage.items_num)) {
-    if (i >= eevee_filter_graph_input_cap) {
-      break;
+    const auto type = storage.items[i].socket_type();
+    const bool is_image = type == SOCK_IMAGE;
+    float index = float(is_image ? image_index++ : parameter_index++);
+    if (index >= eevee_filter_graph_input_cap) {
+      return false;
     }
-    float index = float(i);
+    const char *function = "node_filter_graph_input";
+    switch (type) {
+      case SOCK_FLOAT: function = "node_filter_parameter_float"; break;
+      case SOCK_RGBA: function = "node_filter_parameter_color"; break;
+      case SOCK_VECTOR: function = "node_filter_parameter_vector"; break;
+      case SOCK_BOOLEAN: function = "node_filter_parameter_bool"; break;
+      case SOCK_INT: function = "node_filter_parameter_int"; break;
+      default: break;
+    }
     GPUNodeLink *outlink = nullptr;
-    GPU_link(mat, "node_filter_graph_input", GPU_constant(&index), &outlink);
+    GPU_link(mat, function, GPU_constant(&index), &outlink);
     out[i].link = outlink;
   }
   return true;

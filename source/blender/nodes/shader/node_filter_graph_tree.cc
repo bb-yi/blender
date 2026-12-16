@@ -142,13 +142,14 @@ static void update(bNodeTree *ntree)
 
 static bool filter_graph_validate_link(eNodeSocketDatatype from, eNodeSocketDatatype to)
 {
-  return from == SOCK_IMAGE && to == SOCK_IMAGE;
+  return from == to;
 }
 
 static bool filter_graph_socket_type_valid(bke::bNodeTreeType * /*ntreetype*/,
                                            bke::bNodeSocketType *socket_type)
 {
-  return bke::node_is_static_socket_type(*socket_type) && socket_type->type == SOCK_IMAGE;
+  return bke::node_is_static_socket_type(*socket_type) &&
+         ELEM(socket_type->type, SOCK_IMAGE, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA);
 }
 
 bke::bNodeTreeType *ntreeType_EeveeFilterGraph;

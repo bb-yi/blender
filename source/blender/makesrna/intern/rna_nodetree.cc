@@ -981,6 +981,9 @@ static const EnumPropertyItem *rna_EeveeFilterGraphNode_resolution_input_items(
   if (storage && storage->items_num > 0) {
     for (int i = 0; i < storage->items_num; i++) {
       const auto &input = storage->items[i];
+      if (input.socket_type() != SOCK_IMAGE) {
+        continue;
+      }
       const std::string identifier = "Image_" + std::to_string(input.identifier);
       const bNodeSocket *socket = bke::node_find_socket(
           const_cast<bNode &>(node), SOCK_IN, UString(identifier));
@@ -9515,6 +9518,36 @@ static void rna_def_eevee_filter_graph_socket_item(BlenderRNA *brna)
   StructRNA *srna = RNA_def_struct(brna, "EeveeFilterGraphSocketItem", nullptr);
   RNA_def_struct_ui_text(srna, "Filter Graph Socket Item", "");
   RNA_def_struct_sdna(srna, "NodeEeveeFilterGraphSocketItem");
+  static const EnumPropertyItem input_types[] = {
+      {0, "IMAGE", 0, "Image", "Image handle"},
+      {SOCK_FLOAT + 1, "FLOAT", 0, "Float", "Floating point value"},
+      {SOCK_INT + 1, "INT", 0, "Integer", "Whole number"},
+      {SOCK_BOOLEAN + 1, "BOOLEAN", 0, "Boolean", "True or false"},
+      {SOCK_VECTOR + 1, "VECTOR", 0, "Vector", "Three components"},
+      {SOCK_RGBA + 1, "RGBA", 0, "Color", "RGBA color"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *kind = RNA_def_property(srna, "socket_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(kind, nullptr, "input_kind");
+  RNA_def_property_enum_items(kind, input_types);
+  RNA_def_property_ui_text(kind, "Type", "Type of the pass input");
+  RNA_def_property_clear_flag(kind, PROP_ANIMATABLE);
+  RNA_def_property_update(kind, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  PropertyRNA *initial = RNA_def_property(srna, "default_value", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(initial, nullptr, "initial_value");
+  RNA_def_property_array(initial, 4);
+  RNA_def_property_ui_text(initial, "Default", "Initial value for new pass instances");
+  RNA_def_property_clear_flag(initial, PROP_ANIMATABLE);
+  RNA_def_property_update(initial, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  PropertyRNA *description = RNA_def_property(srna, "description", PROP_STRING, PROP_NONE);
+  RNA_def_property_ui_text(description, "Description", "Tooltip for the pass input");
+  RNA_def_property_update(description, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  for (const char *key : {"min_value", "max_value"}) {
+    PropertyRNA *range = RNA_def_property(srna, key, PROP_FLOAT, PROP_NONE);
+    RNA_def_property_ui_text(range, key[1] == 'i' ? "Minimum" : "Maximum", "Pass input range");
+    RNA_def_property_clear_flag(range, PROP_ANIMATABLE);
+    RNA_def_property_update(range, NC_NODE | NA_EDITED, "rna_EeveeFilterGraphSocketItem_update");
+  }
 
   PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_EeveeFilterGraphSocketItem_name_set");

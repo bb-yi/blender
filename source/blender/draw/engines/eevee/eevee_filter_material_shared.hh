@@ -53,6 +53,8 @@ struct [[host_shared]] FilterGraphInputHandleData {
   int index;
   int alpha_mode;
   int source_kind;
+  /** Parameters and images use independent indices in the same pass binding. */
+  float4 parameter;
 };
 
 #ifndef GPU_SHADER
