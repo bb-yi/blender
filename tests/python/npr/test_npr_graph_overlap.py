@@ -27,8 +27,11 @@ def band(material, intensity):
     node.node_tree = tree
     node.region = 'EXTENDED_ONLY'
     graph.links.new(previous.outputs[0], node.inputs[0])
-    graph.links.new(node.outputs[0], end.inputs[0])
-    return output.inputs['Alpha']
+    transfer = graph.nodes.new('NPRGraphNodePass')
+    transfer.node_tree = make_pass_tree('Transfer RGBA')
+    graph.links.new(node.outputs[0], transfer.inputs[0])
+    graph.links.new(transfer.outputs[0], end.inputs[0])
+    return output.inputs['Alpha'], transfer.node_tree
 
 
 def main():
@@ -42,7 +45,7 @@ def main():
     bpy.context.scene.collection.objects.link(right)
     right.data.materials[0] = material.copy()
     baseline = render()
-    alpha = band(material, .75)
+    alpha, transfer = band(material, .75)
     band(right.data.materials[0], .25)
     for z, opacity, expected in [(.5, .5, .75), (-.5, .5, .25), (.5, 0, .25)]:
         left.location.z = z
@@ -52,6 +55,21 @@ def main():
             index = 32 * 64 + x
             target = .5 * (expected + baseline[index])
             assert abs(pixels[index] - target) < .002, (z, opacity, x, pixels[index], target)
+    # Inspect a pixel in the left band outside the competing right region.
+    index = 32 * 64 + 9
+    alpha.default_value = .5
+    socket = transfer.nodes['NPR Output'].inputs['Alpha']
+    for factor in (0, .5, 1):
+        socket.default_value = factor
+        value = render()[index]
+        expected = .75 * .5 * factor + baseline[index] * (1 - .5 * factor)
+        assert abs(value - expected) < .002, (factor, value, expected)
+    override = transfer.nodes.new('ShaderNodeValue')
+    override.outputs[0].default_value = .75
+    transfer.links.new(override.outputs[0], socket)
+    value = render()[index]
+    expected = .75 * .75 + baseline[index] * .25
+    assert abs(value - expected) < .002, (value, expected)
     print('NPR_GRAPH_OVERLAP_OK')
 
 

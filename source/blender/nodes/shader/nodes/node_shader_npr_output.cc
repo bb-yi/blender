@@ -67,7 +67,21 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
       GPUNodeLink *value = color.link ? color.link : GPU_constant(color);
       const bNodeLink *link = node->input_socket(i * 2).link;
       if (link && link->fromsock->type == SOCK_IMAGE) {
-        GPU_link(mat, "npr_output_texture_handle", value, GPU_kernel_globals(), GPU_shading_data(), &value);
+        GPUNodeLink *sample_alpha = nullptr;
+        const float zero[3] = {};
+        if (!GPU_link(mat, "npr_image_sample_view", value, GPU_constant(zero),
+                      GPU_kernel_globals(), GPU_shading_data(), &value, &sample_alpha)) {
+          return false;
+        }
+        /* Inlining may fold a connected Value into a default. The authored link still
+         * replaces image opacity, while an unconnected factor modulates it. */
+        const bNode &original = node->runtime->original ? *node->runtime->original : *node;
+        if (!original.input_socket(i * 2 + 1).is_logically_linked()) {
+          GPUNodeLink *opacity = alpha.link ? alpha.link : GPU_constant(alpha);
+          if (!GPU_link(mat, "math_multiply", sample_alpha, opacity, GPU_constant(zero), &alpha.link)) {
+            return false;
+          }
+        }
       }
       GPUNodeLink *result = nullptr;
       if (!GPU_link(mat, "node_output_filter", value, alpha.link ? alpha.link : GPU_constant(alpha), &result)) {

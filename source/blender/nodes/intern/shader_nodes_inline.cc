@@ -670,7 +670,7 @@ class ShaderNodesInliner {
                                                          this->get_next_node_identifier(),
                                                          socket_map);
         copied_node->parent = nullptr;
-        if (src_node.node == params_.gbuffer_output) {
+        if (src_node.node == params_.gbuffer_output || src_node->is_type("ShaderNodeNPR_Output"_ustr)) {
           copied_node->runtime->original = src_node->runtime->original ?
                                                src_node->runtime->original :
                                                const_cast<bNode *>(src_node.node);
