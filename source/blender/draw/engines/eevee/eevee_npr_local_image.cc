@@ -33,6 +33,7 @@ struct DeferredLayer::LocalPlan {
     int padding = 0;
   };
   Vector<Step> steps;
+  Vector<const GPUMaterialAttribute *> attributes;
   Image result;
   int padding = 0;
 
@@ -185,9 +186,8 @@ struct DeferredLayer::LocalPlan {
     return std::popcount(steps[image.producer].outputs & ((1u << image.output) - 1));
   }
 
-  bool compile(Instance &inst, const Material &material)
+  bool compile(Instance &inst, blender::Material &material, bNodeTree &graph)
   {
-    bNodeTree &graph = *material.local_image_tree;
     graph.ensure_topology_cache();
     const bNode *output = nullptr;
     for (const bNode *node : graph.nodes_by_type("NPRGraphNodeOutput"_ustr)) {
@@ -223,14 +223,51 @@ struct DeferredLayer::LocalPlan {
           return false;
         }
       }
-      step.shader = inst.filter_materials.sync_local_pass(material.graph_owner, tree, step.outputs);
+      step.shader = inst.filter_materials.sync_local_pass(&material, tree, step.outputs);
       if (!step.shader) {
         return false;
+      }
+      int index = 0;
+      for (const GPUMaterialAttribute &attr : GPU_material_attributes(step.shader)) {
+        int layer = 0;
+        for (const GPUMaterialAttribute *known : attributes) {
+          if (known->type == attr.type && known->is_default_color == attr.is_default_color &&
+              STREQ(known->name, attr.name)) {
+            break;
+          }
+          layer++;
+        }
+        if (layer == attributes.size()) {
+          if (layer >= GPU_MAX_ATTR) {
+            inst.info_append_i18n("NPR Pass '{}': too many mesh attributes", step.node->name);
+            return false;
+          }
+          attributes.append(&attr);
+        }
+        if (index == step.handles.size()) {
+          step.handles.append_as(FilterGraphInputHandleData{});
+        }
+        step.handles[index++].surface_layer = layer + 1;
       }
     }
     return true;
   }
 };
+
+Span<const GPUMaterialAttribute *> DeferredPipeline::prepare_local_graph(
+    blender::Material &material, bNodeTree &graph)
+{
+  auto &plan = opaque_layer_.local_plans_.lookup_or_add_cb(&graph, [&]() {
+    auto compiled = std::make_shared<DeferredLayer::LocalPlan>();
+    return compiled->compile(inst_, material, graph) ? compiled : nullptr;
+  });
+  if (!plan) {
+    return {};
+  }
+  opaque_layer_.surface_layer_count_ = math::max(opaque_layer_.surface_layer_count_,
+                                                int(plan->attributes.size()));
+  return plan->attributes.as_span();
+}
 
 void DeferredPipeline::sync_local_images(const ObjectHandle &object, const MaterialArray &materials)
 {
@@ -246,10 +283,7 @@ void DeferredPipeline::sync_local_images(const ObjectHandle &object, const Mater
 void DeferredLayer::sync_local_tree(const ObjectHandle &object, const Material &material,
                                     const uint tree_id)
 {
-  auto &plan = local_plans_.lookup_or_add_cb(material.local_image_tree, [&]() {
-    auto compiled = std::make_shared<LocalPlan>();
-    return compiled->compile(inst_, material) ? compiled : nullptr;
-  });
+  const auto &plan = local_plans_.lookup(material.local_image_tree);
   if (!plan) {
     return;
   }

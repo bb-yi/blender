@@ -54,6 +54,8 @@ struct [[host_shared]] FilterGraphInputHandleData {
   int alpha_mode;
   int source_kind;
   float4 parameter;
+  int surface_layer;
+  int _pad0, _pad1, _pad2;
 };
 
 #ifndef GPU_SHADER

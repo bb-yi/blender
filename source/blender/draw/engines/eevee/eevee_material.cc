@@ -532,7 +532,11 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
 
   MaterialPass matpass = MaterialPass();
   /* Keep a value copy: fallback material registration can grow the metadata map. */
-  const MaterialNodeTreeInfo node_tree_info = node_tree_info_get(blender_mat);
+  MaterialNodeTreeInfo node_tree_info = node_tree_info_get(blender_mat);
+  if (pipeline_type == MAT_PIPE_DEFERRED_NPR && node_tree_info.local_graph) {
+    node_tree_info.local_attributes = inst_.pipelines.deferred.prepare_local_graph(
+        *blender_mat, *node_tree_info.local_graph);
+  }
   matpass.gpumat = inst_.shaders.material_shader_get(blender_mat,
                                                      ntree,
                                                      pipeline_type,
@@ -996,15 +1000,18 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                          (node_tree_info.npr_tree != nullptr);
       const bool local_graph = node_tree_info.local_graph && geometry_type_is_mesh(geometry_type) &&
                                !(blender_mat->blend_flag & MA_BL_SS_REFRACTION);
+      const bool local_visible = local_graph && !hide_on_camera && color_write &&
+                                 surface_pipe == MAT_PIPE_DEFERRED;
+      const bool capture_attributes = local_visible &&
+          !inst_.pipelines.deferred.prepare_local_graph(*blender_mat, *node_tree_info.local_graph).is_empty();
       const bool needs_npr_pass = !hide_on_camera && color_write && surface_pipe == MAT_PIPE_DEFERRED &&
-                                  ((local_graph && ob->totcol > 1) ||
+                                  ((local_visible && (ob->totcol > 1 || capture_attributes)) ||
                                    (node_tree_info.npr_tree && material_has_flag(mat.shading, GPU_MATFLAG_NPR)) ||
                                    GPU_material_has_external_radiance(mat.shading.gpumat));
       mat.npr = needs_npr_pass ? material_pass_get(
                                      ob, blender_mat, MAT_PIPE_DEFERRED_NPR, geometry_type) :
                                  MaterialPass();
-      if (local_graph && !hide_on_camera && color_write && surface_pipe == MAT_PIPE_DEFERRED) {
-        mat.graph_owner = blender_mat;
+      if (local_visible && (!capture_attributes || mat.npr.gpumat)) {
         mat.local_image_tree = node_tree_info.local_graph;
         mat.local_image_id = node_tree_info.local_image_id;
       }

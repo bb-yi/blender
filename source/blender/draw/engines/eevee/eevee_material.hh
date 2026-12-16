@@ -67,6 +67,7 @@ struct MaterialNodeTreeInfo {
   bNodeTree *npr_tree = nullptr;
   int local_image_id = 0;
   bNodeTree *local_graph = nullptr;
+  Span<const GPUMaterialAttribute *> local_attributes;
   bool has_tessellation = false;
   bool uses_outline_control = false;
   bool has_depth_offset = false;
@@ -483,7 +484,6 @@ struct MaterialPass {
 
 struct Material {
   bNodeTree *local_image_tree = nullptr;
-  blender::Material *graph_owner = nullptr;
   int local_image_id = 0;
   bool is_alpha_blend_transparent;
   bool is_outline_shell_blended;

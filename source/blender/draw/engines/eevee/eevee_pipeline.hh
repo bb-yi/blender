@@ -745,6 +745,7 @@ class DeferredLayer : DeferredLayerBase {
   Vector<LocalImageJob> local_images_;
   void render_local_images(View &view, int2 extent, gpu::Texture *owner);
   bool needs_local_owner_ = false;
+  int surface_layer_count_ = 0;
   void sync_local_tree(const ObjectHandle &object, const Material &material, uint tree_id);
   bool has_screen_displace_ = false;
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
@@ -853,6 +854,11 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
+  Span<const GPUMaterialAttribute *> prepare_local_graph(blender::Material &material, bNodeTree &graph);
+  int local_surface_layers() const
+  {
+    return opaque_layer_.surface_layer_count_;
+  }
   void sync_local_images(const ObjectHandle &object, const MaterialArray &materials);
   bool uses_local_images() const
   {

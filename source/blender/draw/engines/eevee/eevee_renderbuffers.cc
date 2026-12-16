@@ -152,6 +152,8 @@ int RenderBuffers::acquire(int2 extent)
     data.emission_id = color_len++;
   }
 
+  /* Surface capture layers are addressed from the end, independently of AOV ordering. */
+  color_len += inst_.pipelines.deferred.local_surface_layers();
   created += rp_color_tx.ensure_2d_array(color_format,
                                          (color_len > 0) ? extent : int2(1),
                                          math::max(1, color_len),

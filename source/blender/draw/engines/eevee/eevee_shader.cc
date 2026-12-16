@@ -3337,6 +3337,13 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                 << *slot << ", gpu_attr_" << *slot << "_meta, " << attr.id << ");\n";
     }
   }
+  else if (GPU_material_npr_pass_outputs(gpumat)) {
+    int index = 0;
+    for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
+      attr_load << "  var_attrs.v" << attr.id << " = filter_surface_attribute(" << index++ << ")"
+                << (attr.type == CD_ORCO ? ".xyz" : "") << ";\n";
+    }
+  }
   else {
     attr_load << (!codegen.attr_load.empty() ? codegen.attr_load : "");
   }
@@ -3706,6 +3713,16 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "float4 " << (material_shadow_query ? "material_query_npr" : "nodetree_npr")
              << "(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
+    if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
+      for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
+        if (attr.surface_layer != 0) {
+          frag_gen << "  imageStore(rp_color_img, int3(int2(gl_FragCoord.xy), "
+                   << "imageSize(rp_color_img).z - " << attr.surface_layer << "), "
+                   << (attr.type == CD_ORCO ? "float4(" : "") << "var_attrs.v" << attr.id
+                   << (attr.type == CD_ORCO ? ", 1.0f)" : "") << ");\n";
+        }
+      }
+    }
     frag_gen << codegen.npr.serialized_or_default("return float4(0.0f);\n");
     frag_gen << "}\n\n";
     if (material_shadow_query) {
@@ -4212,9 +4229,17 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                             (node_tree_info ? node_tree_info->npr_tree : npr_tree_get(nodetree));
   const bool compile_npr_graph = pipeline_type == MAT_PIPE_DEFERRED_NPR ||
                                  (pipeline_type == MAT_PIPE_BAKE_COLOR && npr_tree != nullptr);
-  const uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
+  const Span<const GPUMaterialAttribute *> capture = pipeline_type == MAT_PIPE_DEFERRED_NPR &&
+                                                       node_tree_info ?
+                                                   node_tree_info->local_attributes :
+                                                   Span<const GPUMaterialAttribute *>{};
+  uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
                                     shader_node_tree_key_get(npr_tree) :
                                     0;
+  for (const GPUMaterialAttribute *attr : capture) {
+    npr_tree_key = get_default_hash(npr_tree_key, attr->type, StringRef(attr->name),
+                                    attr->is_default_color);
+  }
   const bool needs_npr_vertex_displacement = compile_npr_graph &&
                                              (displacement_type != MAT_DISPLACEMENT_BUMP);
   const bool needs_npr_depth_offset = compile_npr_graph && has_depth_offset_output;
@@ -4297,7 +4322,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       outline_shell,
       supports_gbuffer,
       nullptr,
-      npr_pass_outputs);
+      npr_pass_outputs,
+      capture);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

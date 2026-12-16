@@ -2143,6 +2143,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_npr_refraction_ = false;
   local_images_.clear();
   local_plans_.clear();
+  surface_layer_count_ = 0;
   needs_local_owner_ = false;
   has_screen_displace_ = false;
   is_first_pass_ = true;

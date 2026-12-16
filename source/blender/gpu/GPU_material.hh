@@ -36,6 +36,7 @@ namespace blender {
 
 struct GHash;
 struct GPUMaterial;
+struct GPUMaterialAttribute;
 struct GPUInput;
 struct GPUNodeLink;
 struct GPUNodeStack;
@@ -279,7 +280,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool outline_shell_root = false,
     bool enable_gbuffer_output = false,
     bNodeTree *world_gbuffer_tree = nullptr,
-    uint32_t npr_pass_outputs = 0);
+    uint32_t npr_pass_outputs = 0,
+    Span<const GPUMaterialAttribute *> surface_attributes = {});
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -600,6 +602,8 @@ struct GPUMaterialAttribute {
   GPUDefaultValue default_value; /* Only for volumes attributes. */
   int id;
   int users;
+  /** One-based layer from the end of the render pass array, zero for ordinary attributes. */
+  int surface_layer;
   /**
    * If true, the corresponding attribute is the specified default color attribute on the mesh,
    * if it exists. In that case the type and name data can vary per geometry, so it will not be

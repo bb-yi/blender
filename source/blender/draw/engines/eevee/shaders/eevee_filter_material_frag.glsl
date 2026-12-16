@@ -176,6 +176,13 @@ float3 filter_region_data()
   return float3(float2(offset), float(coverage));
 }
 
+float4 filter_surface_attribute(int index)
+{
+  int layer = textureSize(rp_color_tx, 0).z - filter_graph_input_buf[index].surface_layer;
+  int2 source = int2(filter_pixel_position()) - int2(filter_region_data().xy);
+  return texelFetch(rp_color_tx, int3(source, layer), 0);
+}
+
 bool filter_local_passthrough()
 {
   int2 p = int2(filter_pixel_position()) - filter_local_origin;

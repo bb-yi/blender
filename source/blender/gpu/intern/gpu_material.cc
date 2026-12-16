@@ -821,7 +821,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool outline_shell_root,
     bool enable_gbuffer_output,
     bNodeTree *world_gbuffer_tree,
-    const uint32_t npr_pass_outputs)
+    const uint32_t npr_pass_outputs,
+    Span<const GPUMaterialAttribute *> surface_attributes)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -1050,6 +1051,12 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     }
   }
 
+  if (!surface_attributes.is_empty()) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_NPR);
+    if (!gpu_node_graph_capture_attributes(mat->graph, surface_attributes)) {
+      mat->inline_node_error = "NPR Graph exceeds the mesh vertex attribute limit";
+    }
+  }
   mat->expression_root = nullptr;
   {
     GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Textures);
