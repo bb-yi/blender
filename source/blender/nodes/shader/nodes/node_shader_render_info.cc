@@ -47,6 +47,27 @@ NODE_SHADER_MATERIALX_END
 
 }  // namespace nodes::node_shader_render_info_cc
 
+void register_node_type_sh_filter_pass_info()
+{
+  static bke::bNodeType ntype;
+  sh_node_type_base(&ntype, "ShaderNodeFilterPassInfo"_ustr);
+  ntype.ui_name = "Pass Info";
+  ntype.ui_description = "Coordinates and pixel dimensions of the current Filter Pass";
+  ntype.nclass = NODE_CLASS_INPUT;
+  ntype.add_ui_poll = filter_eevee_shader_nodes_poll;
+  ntype.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_output<nodes::decl::Vector>("Resolution"_ustr);
+    b.add_output<nodes::decl::Vector>("UV"_ustr);
+    b.add_output<nodes::decl::Vector>("Pixel"_ustr).description("Zero-based pixel coordinates");
+    b.add_output<nodes::decl::Vector>("Pixel Size"_ustr);
+  };
+  ntype.gpu_fn = [](GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *in,
+                    GPUNodeStack *out) -> int {
+    return GPU_stack_link(mat, node, "node_filter_pass_info", in, out);
+  };
+  bke::node_register_type(ntype);
+}
+
 void register_node_type_sh_render_info()
 {
   namespace file_ns = nodes::node_shader_render_info_cc;

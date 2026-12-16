@@ -467,12 +467,26 @@ static bool graph_node_poll(const bke::bNodeType * /*ntype*/,
 
 static void graph_node_type_base(bke::bNodeType &ntype,
                                  StringRefNull idname,
-                                 const int16_t legacy_type)
+                                 const std::optional<int16_t> legacy_type = std::nullopt)
 {
   bke::node_type_base(ntype, UString(idname), legacy_type);
   ntype.poll = graph_node_poll;
   ntype.insert_link = node_insert_link_default;
   ntype.gather_link_search_ops = nodes::search_link_ops_for_basic_node;
+}
+
+static void declare_dimensions(NodeDeclarationBuilder &b)
+{
+  b.add_output<decl::Int>("Width"_ustr);
+  b.add_output<decl::Int>("Height"_ustr);
+  b.add_output<decl::Vector>("Pixel Size"_ustr)
+      .description("Normalized width and height of one source pixel");
+}
+
+static void declare_image_info(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Image"_ustr);
+  declare_dimensions(b);
 }
 
 namespace scene_color {
@@ -816,6 +830,26 @@ namespace nodes {
 StructRNA **EeveeFilterGraphMaterialItemsAccessor::item_srna =
     &RNA_EeveeFilterGraphSocketItem;
 }  // namespace nodes
+
+void register_node_type_eevee_filter_graph_dimensions()
+{
+  namespace file_ns = nodes::node_filter_graph_nodes_cc;
+  static bke::bNodeType resolution;
+  file_ns::graph_node_type_base(resolution, "EeveeFilterGraphNodeRenderResolution");
+  resolution.ui_name = "Render Resolution";
+  resolution.ui_description = "Dimensions of the current render stage in pixels";
+  resolution.nclass = NODE_CLASS_INPUT;
+  resolution.declare = file_ns::declare_dimensions;
+  bke::node_register_type(resolution);
+
+  static bke::bNodeType info;
+  file_ns::graph_node_type_base(info, "EeveeFilterGraphNodeImageInfo");
+  info.ui_name = "Image Info";
+  info.ui_description = "Read image dimensions before resampling for a pass";
+  info.nclass = NODE_CLASS_CONVERTER;
+  info.declare = file_ns::declare_image_info;
+  bke::node_register_type(info);
+}
 
 void register_node_type_eevee_filter_graph_scene_color()
 {

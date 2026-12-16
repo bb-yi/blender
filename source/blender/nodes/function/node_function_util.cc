@@ -5,6 +5,7 @@
 #include <optional>
 
 #include "BLI_string.hh"
+#include "BKE_node_legacy_types.hh"
 
 #include "node_function_util.hh"
 #include "node_util.hh"
@@ -35,10 +36,13 @@ void fn_node_type_base(bke::bNodeType *ntype,
   ntype->gather_link_search_ops = nodes::search_link_ops_for_basic_node;
 }
 
-static bool fn_cmp_node_poll_default(const bke::bNodeType * /*ntype*/,
+static bool fn_cmp_node_poll_default(const bke::bNodeType *ntype,
                                      const bNodeTree *ntree,
                                      const char **r_disabled_hint)
 {
+  if (ntree->type == NTREE_EEVEE_FILTER_GRAPH && ntype->type_legacy == FN_NODE_COMPARE) {
+    return true;
+  }
   if (!STR_ELEM(ntree->idname, "GeometryNodeTree", "CompositorNodeTree")) {
     *r_disabled_hint = RPT_("Not a geometry or compositor node tree");
     return false;

@@ -15957,6 +15957,9 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "EeveeFilterGraphNodeAOVInput", def_eevee_filter_graph_aov_input);
   define("NodeInternal", "EeveeFilterGraphNodeAOVOutput", def_eevee_filter_graph_aov_output);
   define("NodeInternal", "EeveeFilterGraphNodeFilterMaterial", def_eevee_filter_graph_filter_material);
+  define("NodeInternal", "EeveeFilterGraphNodeRenderResolution");
+  define("NodeInternal", "EeveeFilterGraphNodeImageInfo");
+  define("ShaderNode", "ShaderNodeFilterPassInfo");
   define("NodeInternal", "EeveeFilterGraphNodeSceneColor");
   define("NodeInternal", "NPRLineNodeObjects", def_npr_line_objects);
   define("NodeInternal", "NPRLineNodeBrush", def_npr_line_brush);

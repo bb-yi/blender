@@ -142,7 +142,8 @@ static void update(bNodeTree *ntree)
 
 static bool filter_graph_validate_link(eNodeSocketDatatype from, eNodeSocketDatatype to)
 {
-  return from == to;
+  return from == to || (ELEM(from, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) &&
+                        ELEM(to, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA));
 }
 
 static bool filter_graph_socket_type_valid(bke::bNodeTreeType * /*ntreetype*/,

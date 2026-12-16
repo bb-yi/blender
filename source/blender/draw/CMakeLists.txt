@@ -222,6 +222,7 @@ set(SRC
   engines/eevee/dlss5_d3d12.hh
   engines/eevee/eevee_engine.h
   engines/eevee/eevee_filter_material.hh
+  engines/eevee/eevee_filter_values.hh
   engines/eevee/eevee_film.hh
   engines/eevee/eevee_gbuffer.hh
   engines/eevee/eevee_hizbuffer.hh

@@ -177,6 +177,8 @@ void register_shader_nodes()
   register_node_type_sh_wavelength();
   register_node_type_sh_wireframe();
 
+  register_node_type_eevee_filter_graph_dimensions();
+  register_node_type_sh_filter_pass_info();
   register_node_type_eevee_filter_graph_scene_color();
   register_node_type_eevee_filter_graph_aov_input();
   register_node_type_eevee_filter_graph_filter_material();

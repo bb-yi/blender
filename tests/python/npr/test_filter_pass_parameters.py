@@ -57,4 +57,17 @@ bpy.ops.wm.save_as_mainfile(filepath=path)
 bpy.ops.wm.open_mainfile(filepath=path)
 bpy.context.scene.frame_set(3)
 near(center(render('reloaded')), [.25] * 3)
+graph = bpy.context.scene.eevee.filter_graph
+gain = graph.nodes.new('ShaderNodeValue')
+gain.outputs[0].default_value = .125
+scale = graph.nodes.new('ShaderNodeMath')
+scale.operation = 'MULTIPLY'
+scale.inputs[1].default_value = 2
+graph.links.new(gain.outputs[0], scale.inputs[0])
+for node in graph.nodes:
+    if node.bl_idname == 'EeveeFilterGraphNodeFilterMaterial':
+        graph.links.new(scale.outputs[0], node.inputs['Amplitude'])
+near(center(render('linked')), [.0625] * 3)
+gain.outputs[0].default_value = .25
+near(center(render('edited')), [.25] * 3)
 print('FILTER_PASS_PARAMETERS_OK')

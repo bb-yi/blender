@@ -453,6 +453,15 @@ class NODE_MT_filter_graph_node_input(node_add_menu.AddNodeMenu):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeSceneColor")
         self.node_operator(layout, "EeveeFilterGraphNodeAOVInput")
+        self.node_operator(layout, "EeveeFilterGraphNodeRenderResolution")
+        self.node_operator(layout, "EeveeFilterGraphNodeImageInfo")
+        self.node_operator(layout, "GeometryNodeInputSceneTime")
+        layout.separator()
+        self.node_operator(layout, "ShaderNodeValue")
+        self.node_operator(layout, "FunctionNodeInputInt")
+        self.node_operator(layout, "FunctionNodeInputBool")
+        self.node_operator(layout, "FunctionNodeInputVector")
+        self.node_operator(layout, "ShaderNodeRGB")
 
 
 class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
@@ -463,6 +472,16 @@ class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
+        self.node_operator(layout, "GeometryNodeSwitch")
+        layout.separator()
+        self.node_operator(layout, "ShaderNodeMath")
+        self.node_operator(layout, "FunctionNodeIntegerMath")
+        self.node_operator(layout, "ShaderNodeVectorMath")
+        self.node_operator(layout, "FunctionNodeBooleanMath")
+        self.node_operator(layout, "FunctionNodeCompare")
+        self.node_operator(layout, "ShaderNodeCombineXYZ")
+        self.node_operator(layout, "ShaderNodeSeparateXYZ")
+        self.node_operator(layout, "ShaderNodeMapRange")
 
 
 class NODE_MT_filter_graph_node_output(node_add_menu.AddNodeMenu):

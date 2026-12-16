@@ -3,6 +3,18 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 [[node]]
+void node_filter_pass_info(out float3 resolution, out float3 uv, out float3 pixel, out float3 pixel_size)
+{
+  resolution = uv = pixel = pixel_size = float3(0.0f);
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  resolution.xy = float2(filter_graph_output_extent());
+  pixel_size.xy = 1.0f / max(resolution.xy, float2(1.0f));
+  uv.xy = gl_FragCoord.xy * pixel_size.xy;
+  pixel.xy = floor(gl_FragCoord.xy);
+#endif
+}
+
+[[node]]
 void node_render_info([[resource_table]] KernelGlobals &kg, ShadingData &sd, out float3 frag_coord,
                       out float width,
                       out float height,

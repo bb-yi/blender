@@ -278,6 +278,7 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         )
         if eevee_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeDrawInfo")
+            self.node_operator(layout, "ShaderNodeFilterPassInfo", poll=filter_eevee_shader_nodes_poll(context))
             self.node_operator(
                 layout, "ShaderNodeStencilValue",
                 poll=object_or_npr_eevee_shader_nodes_poll(context),

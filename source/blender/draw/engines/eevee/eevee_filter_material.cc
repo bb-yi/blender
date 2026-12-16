@@ -10,7 +10,6 @@
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
 
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -36,6 +35,7 @@
 #include "GPU_texture.hh"
 
 #include "eevee_filter_material.hh"
+#include "eevee_filter_values.hh"
 #include "eevee_instance.hh"
 #include "eevee_shader.hh"
 
@@ -280,6 +280,16 @@ static bool filter_graph_collect_dependencies(const bNode &node,
     for (const int i : IndexRange(storage->items_num)) {
       const std::string identifier = "Image_" + std::to_string(storage->items[i].identifier);
       if (!collect_input_socket(node.input_by_identifier(UString(identifier)))) {
+        return false;
+      }
+    }
+  }
+  else if (node.typeinfo->build_multi_function ||
+           ELEM(node.type_legacy, SH_NODE_RGB, GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH) ||
+           STR_ELEM(node.idname, "EeveeFilterGraphNodeImageInfo", "EeveeFilterGraphNodeRenderResolution"))
+  {
+    for (const bNodeSocket *input : node.input_sockets()) {
+      if (input->is_available() && !collect_input_socket(input)) {
         return false;
       }
     }
@@ -1268,6 +1278,7 @@ void FilterMaterialModule::begin_sync()
     }
     Set<const bNode *> synced_nodes;
     for (const bNode *node : dependencies) {
+      uses_scene_time_ |= node->type_legacy == GEO_NODE_INPUT_SCENE_TIME;
       if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL || node->is_muted()) {
         continue;
       }
@@ -1771,8 +1782,53 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     }
 
     Map<const bNodeSocket *, FilterGraphImageHandle> result_by_socket;
+    FilterValues values;
+    auto image_input = [&](const bNodeSocket &input) {
+      const bNodeLink *link = filter_graph_socket_used_link(input);
+      return link ? result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
+                    FilterGraphImageHandle::null();
+    };
 
     for (const bNode *node : order) {
+      if (node->type_legacy == GEO_NODE_SWITCH && !node->is_muted()) {
+        const bool *condition = static_cast<const bool *>(values.read(node->input_socket(0)));
+        if (!condition) {
+          inst_.info_append_i18n("Error: Missing Filter Graph switch condition");
+          return black_graph_output();
+        }
+        const bNodeSocket &input = node->input_socket(*condition ? 2 : 1);
+        const bNodeSocket &output = node->output_socket(0);
+        if (output.type == SOCK_IMAGE) {
+          result_by_socket.add_overwrite(&output, image_input(input));
+        }
+        else if (!values.forward(output, input)) {
+          inst_.info_append_i18n("Error: Missing Filter Graph switch value");
+          return black_graph_output();
+        }
+        continue;
+      }
+      if (!node->output_sockets().is_empty() && node->output_socket(0).type != SOCK_IMAGE) {
+        if (node->is_muted() || node->is_reroute()) {
+          for (const bNodeSocket *output : node->output_sockets()) {
+            const bNodeSocket *input = node->is_reroute() ? node->inputs.first() :
+                                          filter_graph_internal_input_for_output(*node, *output);
+            if (input && input->type == output->type) {
+              values.forward(*output, *input);
+            }
+          }
+        }
+        else if (STREQ(node->idname, "EeveeFilterGraphNodeRenderResolution")) {
+          values.dimensions(*node, extent);
+        }
+        else if (STREQ(node->idname, "EeveeFilterGraphNodeImageInfo")) {
+          values.dimensions(*node, image_input(node->input_socket(0)).extent);
+        }
+        else if (!values.evaluate(*node, *inst_.scene)) {
+          inst_.info_append_i18n("Error: Could not evaluate Filter Graph value");
+          return black_graph_output();
+        }
+        continue;
+      }
       if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR) {
         for (const bNodeSocket *socket : node->output_sockets()) {
           if (STREQ(socket->identifier, "Geometry Line Image")) {
@@ -2004,27 +2060,9 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           const std::string identifier = "Image_" + std::to_string(storage->items[i].identifier);
           const bNodeSocket *socket = node->input_by_identifier(UString(identifier));
           if (storage->items[i].socket_type() != SOCK_IMAGE) {
-            if (!socket || !socket->default_value) {
+            if (!socket || !values.parameter(*socket, filter_graph_input_buf_[parameter_index++].parameter)) {
               inst_.info_append_i18n("Error: Missing Filter Pass parameter");
               return black_graph_output();
-            }
-            float4 &value = filter_graph_input_buf_[parameter_index++].parameter;
-            switch (socket->type) {
-              case SOCK_FLOAT:
-                value = float4(socket->default_value_typed<bNodeSocketValueFloat>()->value);
-                break;
-              case SOCK_INT:
-                value = float4(std::bit_cast<float>(socket->default_value_typed<bNodeSocketValueInt>()->value));
-                break;
-              case SOCK_BOOLEAN:
-                value = float4(socket->default_value_typed<bNodeSocketValueBoolean>()->value ? 1 : 0);
-                break;
-              case SOCK_VECTOR:
-                value = float4(float3(socket->default_value_typed<bNodeSocketValueVector>()->value), 0);
-                break;
-              case SOCK_RGBA:
-                value = float4(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
-                break;
             }
             continue;
           }
