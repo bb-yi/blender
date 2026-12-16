@@ -24,17 +24,19 @@ output = tree.nodes.new('ShaderNodeOutputFilter')
 output.inputs['Alpha'].default_value = 1
 graph, node, stage = attach_filter_material(material)
 sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
-sample = tree.nodes.new('ShaderNodeFilterSDFSample')
-tree.links.new(params.outputs['Image'], sample.inputs['SDF'])
+sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
+tree.links.new(params.outputs['Image'], sample.inputs['Image'])
 # Encode signed values into positive output to avoid clamping by the film.
 encode = tree.nodes.new('ShaderNodeMath')
 encode.operation = 'ADD'
 encode.inputs[1].default_value = 96
-tree.links.new(sample.outputs['Distance'], encode.inputs[0])
+red = tree.nodes.new('ShaderNodeSeparateXYZ')
+tree.links.new(sample.outputs[0], red.inputs[0])
+tree.links.new(red.outputs[0], encode.inputs[0])
 tree.links.new(encode.outputs[0], output.inputs['Color'])
 texture = graph.nodes.new('EeveeFilterGraphNodeImageTexture')
 graph.links.new(texture.outputs[0], sdf.inputs['Mask'])
-graph.links.new(sdf.outputs['SDF'], node.inputs['Image'])
+graph.links.new(sdf.outputs['Distance'], node.inputs['Image'])
 w, h = 64, 48
 y, x = np.mgrid[:h, :w]
 r = (x - 32)**2 + (y - 24)**2
@@ -74,14 +76,9 @@ for name, mask in [('rect', rect), ('circle', r < 180), ('ring', (r < 200) & (r 
         compositor = render('compositor_sdf')[:, :, 0]
         np.testing.assert_allclose(result, compositor, atol=.08, rtol=0)
         s.compositing_node_group = None
-        for key, ref in [('Nearest Pixel', (42, 24, 0)), ('Nearest UV', (42.5 / w, 24.5 / h, 0))]:
-            graph.links.new(sdf.outputs[key], stage.inputs[0])
-            near(render(key.replace(' ', '_'))[24, 55, :3], ref)
+        graph.links.new(sdf.outputs['Nearest UV'], stage.inputs[0])
+        near(render('Nearest_UV')[24, 55, :3], (42.5 / w, 24.5 / h, 0))
         graph.links.new(node.outputs[0], stage.inputs[0])
-        for key, ref in [('Normal', (1, 0, 0)), ('Tangent', (0, 1, 0))]:
-            tree.links.new(sample.outputs[key], output.inputs['Color'])
-            near(render(key)[24, 55, :3], ref)
-        tree.links.new(encode.outputs[0], output.inputs['Color'])
 mask = graph.nodes.new('ShaderNodeFilterObjectMask')
 mask.object = target
 graph.links.new(mask.outputs['Mask'], stage.inputs[0])
@@ -113,7 +110,7 @@ finally:
     area.type = 'VIEW_3D'
 near(center(render('object_list')), [1, 0, 0])
 graph.links.new(mask.outputs['Mask'], sdf.inputs['Mask'])
-graph.links.new(sdf.outputs['SDF'], node.inputs['Image'])
+graph.links.new(sdf.outputs['Distance'], node.inputs['Image'])
 graph.links.new(node.outputs[0], stage.inputs[0])
 assert center(render('object_distance'))[0] < 96
 
@@ -126,16 +123,16 @@ wide.pixels.foreach_set(pixels.ravel())
 wide.update()
 texture.image = wide
 graph.links.new(texture.outputs[0], sdf.inputs['Mask'])
-graph.links.new(sdf.outputs['Nearest Pixel'], node.inputs['Image'])
-fetch = tree.nodes.new('ShaderNodeNPR_ImageSample')
-fetch.offset_type = 'FETCH'
-tree.links.new(params.outputs[0], fetch.inputs[0])
-separate = tree.nodes.new('ShaderNodeSeparateXYZ')
-tree.links.new(fetch.outputs[0], separate.inputs[0])
-tree.links.new(separate.outputs[0], encode.inputs[0])
-encode.inputs[1].default_value = -3072
+graph.links.new(sdf.outputs['Nearest UV'], node.inputs['Image'])
+pixel = tree.nodes.new('ShaderNodeMath')
+pixel.operation = 'MULTIPLY'
+pixel.inputs[1].default_value = 4096
+tree.links.new(red.outputs[0], pixel.inputs[0])
+tree.links.new(pixel.outputs[0], encode.inputs[0])
+encode.inputs[1].default_value = -3072.5
 near(center(render('exact_pixel')), [1] * 3)
 sdf.inputs['Threshold'].default_value = .75
+tree.links.new(red.outputs[0], encode.inputs[0])
 encode.inputs[1].default_value = 2
 near(center(render('invalid_pixel')), [1] * 3)
 assert max(errors.values()) < .25, errors

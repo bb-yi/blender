@@ -106,7 +106,7 @@ class FilterMaterialModule {
                    int layer,
                    float threshold,
                    int2 size,
-                   const std::array<Texture *, 3> &outputs);
+                   const std::array<Texture *, 2> &outputs);
   void render_filter_entry(const FilterPassEntry &entry,
                            gpu::Texture *scene_color_tx,
                            int2 extent,

@@ -38,7 +38,6 @@ out.inputs['Alpha'].default_value = 1
 tree.links.new(subtract.outputs[0], out.inputs[0])
 decode = graph.nodes.new(source.bl_idname)
 decode.material = read
-decode.sampling_mode = 'NATIVE'
 refresh_tree(graph)
 graph.links.new(source.outputs[0], decode.inputs[0])
 graph.links.new(decode.outputs[0], stage.inputs[0])

@@ -90,7 +90,6 @@ struct FilterGraphImageHandle {
   int source_kind = FILTER_GRAPH_SOURCE_COLOR;
   int2 extent = int2(0);
   gpu::TextureFormat format = gpu::TextureFormat::SFLOAT_16_16_16_16;
-  bool prefer_native = false;
 
   static FilterGraphImageHandle null()
   {
@@ -1167,7 +1166,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         inst_.manager->submit(pass);
         auto handle = FilterGraphImageHandle::graph_texture(
             target->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
-        handle.prefer_native = true;
         result_by_socket.add_overwrite(&node->output_socket(0), handle);
         continue;
       }
@@ -1192,7 +1190,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         if (!mask.is_texture()) {
           return black_graph_output();
         }
-        std::array<Texture *, 3> outputs{};
+        std::array<Texture *, 2> outputs{};
         for (const int i : node->output_sockets().index_range()) {
           const bNodeSocket *socket = &node->output_socket(i);
           if (!last_use.contains(socket)) {
@@ -1202,7 +1200,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
               "FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32_32, input.extent, 1);
           auto handle = FilterGraphImageHandle::graph_texture(
               outputs[i]->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
-          handle.prefer_native = true;
           result_by_socket.add_overwrite(socket, handle);
         }
         compute_sdf(mask.texture, mask.layer, *threshold, mask.extent, outputs);
@@ -1243,7 +1240,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           if (IMB_colormanagement_space_name_is_data(image->colorspace_settings.name)) {
             handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
           }
-          handle.prefer_native = true;
           imported_images.add_new(image, handle);
         }
         result_by_socket.add_overwrite(&node->output_socket(0), imported_images.lookup(image));
@@ -1297,7 +1293,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         if (node->custom2 & nodes::filter_graph_data) {
           handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
         }
-        handle.prefer_native = true;
         result_by_socket.add_overwrite(&node->output_socket(0), handle);
         continue;
       }
@@ -1602,17 +1597,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
             }
             continue;
           }
-          const bNodeLink *link = (socket != nullptr) ? filter_graph_socket_used_link(*socket) :
-                                                        nullptr;
-          const FilterGraphImageHandle input_handle = (link != nullptr) ?
-                                                          result_by_socket.lookup_default(
-                                                              link->fromsock,
-                                                              FilterGraphImageHandle::null()) :
-                                                          FilterGraphImageHandle::null();
-          const bool native = node->custom1 == 2 ||
-                              (node->custom1 == 0 && input_handle.prefer_native);
-          material_inputs.append(native ? input_handle :
-                                          resample_filter_graph_handle(input_handle, pass_extent));
+          material_inputs.append(socket ? image_input(*socket) : FilterGraphImageHandle::null());
         }
         Texture *graph_input_tx = prepare_filter_graph_inputs(material_inputs, pass_extent, true);
         if (graph_input_tx == nullptr) {
@@ -1656,7 +1641,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), layer);
           if (node->custom2 & nodes::filter_graph_data) {
             handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
-            handle.prefer_native = true;
           }
           result_by_socket.add_overwrite(outputs[layer], handle);
         }

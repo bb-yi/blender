@@ -37,7 +37,6 @@ graph, node, stage = attach_filter_material(mat, scene_socket='Color Image')
 source = node.inputs[0].links[0].from_node
 for i in range(1, 4):
     graph.links.new(source.outputs[i], node.inputs[i])
-node.sampling_mode = 'NATIVE'
 near(center(render('color_depth_normal')), [.125, 3, 1], .015)
 t.links.new(readers[3].inputs[0].links[0].from_socket, out.inputs['Color'])
 pixel = center(render('position'))

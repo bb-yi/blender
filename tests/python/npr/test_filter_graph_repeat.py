@@ -134,7 +134,7 @@ else:
     graph.links.new(canvas.outputs[0], begin.inputs[1])
     sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
     graph.links.new(begin.outputs[1], sdf.inputs['Mask'])
-    graph.links.new(sdf.outputs['SDF'], end.inputs[0])
+    graph.links.new(sdf.outputs['Distance'], end.inputs[0])
     stage = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
     stage.execution_stage = 'BEFORE_COMPOSITE'
     stage.is_active_output = True

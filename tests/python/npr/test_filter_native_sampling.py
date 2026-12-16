@@ -25,7 +25,6 @@ add = tree.nodes.new('ShaderNodeVectorMath')
 add.operation = 'ADD'
 tree.links.new(add.outputs[0], output.inputs['Color'])
 graph, node, stage = attach_filter_material(material)
-node.sampling_mode = 'NATIVE'
 for i, (w, h, x, y) in enumerate([(31, 19, 20, 9), (99, 67, 71, 43)]):
     image = bpy.data.images.new(f'Grid {i}', width=w, height=h, float_buffer=True)
     pixels = [0.0] * (4 * w * h)
@@ -36,10 +35,10 @@ for i, (w, h, x, y) in enumerate([(31, 19, 20, 9), (99, 67, 71, 43)]):
     texture.image = image
     graph.links.new(texture.outputs[0], node.inputs[i])
     sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
-    sample.offset_type = 'FETCH'
+    sample.offset_type = 'UV'
     coord = tree.nodes.new('ShaderNodeCombineXYZ')
-    coord.inputs[0].default_value = x
-    coord.inputs[1].default_value = y
+    coord.inputs[0].default_value = (x + .5) / w
+    coord.inputs[1].default_value = (y + .5) / h
     tree.links.new(coord.outputs[0], sample.inputs[1])
     tree.links.new(params.outputs[i], sample.inputs[0])
     tree.links.new(sample.outputs[0], add.inputs[i])
@@ -64,10 +63,10 @@ for i in range(2, 6):
     texture.image = image
     graph.links.new(texture.outputs[0], node.inputs[i])
     sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
-    sample.offset_type = 'FETCH'
+    sample.offset_type = 'UV'
     coord = tree.nodes.new('ShaderNodeCombineXYZ')
-    coord.inputs[0].default_value = x
-    coord.inputs[1].default_value = y
+    coord.inputs[0].default_value = (x + .5) / w
+    coord.inputs[1].default_value = (y + .5) / h
     tree.links.new(coord.outputs[0], sample.inputs[1])
     tree.links.new(params.outputs[i], sample.inputs[0])
     more = tree.nodes.new('ShaderNodeVectorMath')

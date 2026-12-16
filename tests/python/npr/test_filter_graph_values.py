@@ -93,7 +93,7 @@ near(center(render('vector_xy')), [.75, 1, .125])
 vector.vector_dimensions = 4
 vector.vector = (.25, .375, .125, .5)
 near(center(render('vector_xyzw')), [.75, 1, .25])
-pass_info = tree.nodes.new('ShaderNodeFilterPassInfo')
+pass_info = tree.nodes.new('ShaderNodeRenderInfo')
 tree.links.new(pass_info.outputs['Pixel Size'], output.inputs['Color'])
 graph.links.new(first.outputs[0], stage.inputs[0])
 near(center(render('pass_pixels')), [1 / 31, 1 / 19, 0], .0002)

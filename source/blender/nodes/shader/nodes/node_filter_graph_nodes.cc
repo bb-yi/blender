@@ -700,7 +700,6 @@ static void node_update(bNodeTree * /*tree*/, bNode *node)
 
 static void draw_resolution(ui::Layout &layout, PointerRNA *ptr)
 {
-  layout.prop(ptr, "sampling_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   layout.prop(ptr, "is_data", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   ui::Layout &mode_row = layout.row(true);
@@ -879,12 +878,10 @@ void register_node_type_eevee_filter_graph_images()
   sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
     b.add_input<nodes::decl::Image>("Mask"_ustr);
     b.add_input<nodes::decl::Float>("Threshold"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
-    b.add_output<nodes::decl::Image>("SDF"_ustr)
+    b.add_output<nodes::decl::Image>("Distance"_ustr, "SDF"_ustr)
         .description("Distance in source pixels, negative inside, zero on the inner boundary");
     b.add_output<nodes::decl::Image>("Nearest UV"_ustr)
         .description("Nearest boundary pixel center, or (-1, -1) for a uniform mask");
-    b.add_output<nodes::decl::Image>("Nearest Pixel"_ustr)
-        .description("Zero-based integer coordinates, or (-1, -1) for a uniform mask");
   };
   bke::node_register_type(sdf);
 

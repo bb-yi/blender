@@ -14,7 +14,7 @@ void FilterMaterialModule::compute_sdf(gpu::Texture *mask,
                                        const int layer,
                                        const float threshold,
                                        const int2 size,
-                                       const std::array<Texture *, 3> &outputs)
+                                       const std::array<Texture *, 2> &outputs)
 {
   const int3 groups((size.x + 15) / 16, (size.y + 15) / 16, 1);
   TextureFromPool a("FilterGraph.SDF.Seeds");

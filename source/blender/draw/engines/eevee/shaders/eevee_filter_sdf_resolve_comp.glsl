@@ -21,7 +21,7 @@ void main()
     float dist = valid ? length(float2(p - closest)) : length(float2(size));
     value = float2(inside ? -dist : dist, 0.0f);
   }
-  else if (output_kind == 1 && valid) {
+  else if (valid) {
     value = (value + 0.5f) / float2(size);
   }
   imageStore(result_img, int3(p, 0), float4(value, 0.0f, 1.0f));

@@ -20,7 +20,7 @@ source = bpy.data.materials.new('Pixel columns')
 source.eevee_domain = 'FILTER'
 tree = source.node_tree
 tree.nodes.clear()
-info = tree.nodes.new('ShaderNodeFilterPassInfo')
+info = tree.nodes.new('ShaderNodeRenderInfo')
 columns = glsl(tree, """
 vec4 columns(vec3 p) {
   return vec4(p.x == 3073.0 ? 1.0 : 0.0, p.x == 3073.0 ? 0.625 : 0.0, 0.0, 1.0);
@@ -44,10 +44,9 @@ for name in ['Nearest', 'Noise', 'Paper', 'Scene']:
 refresh_tree(tree)
 decode = graph.nodes.new(producer.bl_idname)
 decode.material = mat
-decode.sampling_mode = 'NATIVE'
 refresh_tree(graph)
 graph.links.new(producer.outputs[0], decode.inputs[0])
-graph.links.new(sdf.outputs['Nearest Pixel'], decode.inputs['Nearest'])
+graph.links.new(sdf.outputs['Nearest UV'], decode.inputs['Nearest'])
 scene_input = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
 graph.links.new(scene_input.outputs[0], decode.inputs['Scene'])
 graph.links.new(decode.outputs[0], stage.inputs[0])
@@ -55,7 +54,7 @@ graph.links.new(decode.outputs[0], stage.inputs[0])
 
 def sample(name, coord=None):
     node = tree.nodes.new('ShaderNodeNPR_ImageSample')
-    node.offset_type = 'FETCH' if coord else 'PIXEL'
+    node.offset_type = 'UV' if coord else 'PIXEL'
     tree.links.new(params.outputs[name], node.inputs[0])
     if coord:
         tree.links.new(coord, node.inputs[1])
@@ -83,7 +82,7 @@ for label, size in [('Noise', 256), ('Paper', 1024)]:
     graph.links.new(texture.outputs[0], decode.inputs[label])
     coord = tree.nodes.new('ShaderNodeCombineXYZ')
     x, y = size - 7, size - 21
-    coord.inputs[0].default_value, coord.inputs[1].default_value = x, y
+    coord.inputs[0].default_value, coord.inputs[1].default_value = (x + .5) / size, (y + .5) / size
     colors[label.lower() + 'Value'] = sample(label, coord.outputs[0])
     expected.append(values[y, x])
 expected[2] *= .75

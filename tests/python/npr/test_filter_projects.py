@@ -213,16 +213,23 @@ def outlines(graph, source, stage, sun):
                                             ('Offset', 'FLOAT'), ('Strokes', 'FLOAT')])
     t = mat.node_tree
     inp = params.outputs
-    probe = node(t, 'ShaderNodeFilterSDFSample', -851, 30)
-    t.links.new(inp['SDF'], probe.inputs['SDF'])
+    probe = node(t, 'ShaderNodeSeparateXYZ', -520, 510)
+    t.links.new(sample(t, inp['SDF'], -820, 510), probe.inputs[0])
+    direction = shader(t, 'normal_from_distance', """
+vec3 normal_from_distance(float dist) {
+  vec2 grad = vec2(dFdx(dist), dFdy(dist));
+  return vec3(grad / max(length(grad), 1e-6), 0.0);
+}
+""", -250, 510, dist=probe.outputs[0])
     shift = node(t, 'ShaderNodeVectorMath', -609, 22, 'Normal offset')
     shift.operation = 'SCALE'
-    t.links.new(probe.outputs['Normal'], shift.inputs[0])
+    t.links.new(direction, shift.inputs[0])
     t.links.new(inp['Offset'], shift.inputs['Scale'])
     shifted = sample(t, inp['Image'], -355, 22, shift.outputs[0])
     color = shader(t, 'contour', """
-vec4 contour(vec4 base, vec4 shifted, float dist, vec3 tangent, vec4 field,
+vec4 contour(vec4 base, vec4 shifted, float dist, vec3 normal, vec4 field,
              float insideWidth, float outsideWidth, float offsetPixels, float strokes) {
+  vec2 tangent = vec2(-normal.y, normal.x);
   float width = 0.68 + 0.32 * abs(tangent.x);
   float influence = 1.0 - smoothstep(abs(offsetPixels) + 1.0, abs(offsetPixels) + 3.0, abs(dist));
   base = mix(base, shifted, influence);
@@ -235,12 +242,12 @@ vec4 contour(vec4 base, vec4 shifted, float dist, vec3 tangent, vec4 field,
   edge *= mix(1.0, bristles, clamp(strokes, 0.0, 1.0));
   return vec4(mix(base.rgb, ink, edge), 1.0);
 }
-""", 115, 130, base=sample(t, inp['Image'], -355, 298), shifted=shifted, dist=probe.outputs['Distance'],
-                   tangent=probe.outputs['Tangent'], field=sample(t, inp['Field'], -355, -222),
+""", 115, 130, base=sample(t, inp['Image'], -355, 298), shifted=shifted, dist=probe.outputs[0],
+                   normal=direction, field=sample(t, inp['Field'], -355, -222),
                    insideWidth=inp['Inner'], outsideWidth=inp['Outer'],
                    offsetPixels=inp['Offset'], strokes=inp['Strokes'])
     t.links.new(color, out.inputs['Color'])
-    outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], SDF=sdf.outputs['SDF'],
+    outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], SDF=sdf.outputs['Distance'],
                        Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
     stage.location.x = 630
     graph.links.new(outline.outputs[0], stage.inputs[0])
@@ -248,7 +255,7 @@ vec4 contour(vec4 base, vec4 shifted, float dist, vec3 tangent, vec4 field,
 def paper(graph, x, y):
     mat, _, out = material('Paper Grain', image=False)
     t = mat.node_tree
-    coords = node(t, 'ShaderNodeFilterPassInfo', -645, 115)
+    coords = node(t, 'ShaderNodeRenderInfo', -645, 115)
     result = shader(t, 'paper', """
 vec4 paper(vec3 xy) {
   // Integer mixing keeps the grain stable across GPU floating-point contraction modes.
@@ -289,11 +296,12 @@ def textures(graph, source, stage, sun):
                                                    ('Weights', 'IMAGE')])
     t = mat.node_tree
     inp = params.outputs
-    coords = node(t, 'ShaderNodeFilterPassInfo', -952, -205)
-    wrap = node(t, 'ShaderNodeVectorMath', -692, -210)
-    wrap.operation = 'MODULO'
-    wrap.inputs[1].default_value = (256, 256, 1)
-    t.links.new(coords.outputs['Pixel'], wrap.inputs[0])
+    coords = node(t, 'ShaderNodeRenderInfo', -952, -205)
+    uv = shader(t, 'tile_noise', """
+vec3 tile_noise(vec3 pixel) {
+  return vec3(fract((pixel.xy + 0.5) / 256.0), 0.0);
+}
+""", -692, -210, pixel=coords.outputs['Pixel'])
     color = shader(t, 'combine_grain', """
 vec4 combine_grain(vec4 col, vec4 paperValue, vec4 noiseValue, vec4 weights) {
   float grain = (paperValue.r - 0.5) * weights.x + (noiseValue.r - 0.5) * weights.y;
@@ -301,12 +309,11 @@ vec4 combine_grain(vec4 col, vec4 paperValue, vec4 noiseValue, vec4 weights) {
 }
 """, 115, 230, col=sample(t, inp['Image'], -317, 428),
                    paperValue=sample(t, inp['Grain'], -317, 210),
-                   noiseValue=sample(t, inp['Noise'], -317, -25, wrap.outputs[0], 'FETCH'),
+                   noiseValue=sample(t, inp['Noise'], -317, -25, uv, 'UV'),
                    weights=sample(t, inp['Weights'], -317, -254))
     t.links.new(color, out.inputs['Color'])
     n = run_pass(graph, mat, -108, 230, Image=source.outputs[0], Grain=grain,
                  Noise=noise.outputs[0], Weights=canvas.outputs[0])
-    n.sampling_mode = 'NATIVE'
     stage.location.x = 360
     graph.links.new(n.outputs[0], stage.inputs[0])
 
@@ -353,12 +360,11 @@ vec4 diffuse_paint(vec4 base, vec4 depth, vec4 paperValue, float water, float bl
     body = run_pass(graph, mat, -173, 333, Image=begin.outputs[1], Paper=paper_texture,
                     Depth=source.outputs['Depth Image'], Water=.88, Spread=1.65, Bleed=.81,
                     **{'Depth Guard': .26})
-    body.sampling_mode = 'NATIVE'
     graph.links.new(body.outputs[0], end.inputs[0])
     mat, params, out = material('Pigment Composite', [('SDF', 'IMAGE'), ('Grain', 'IMAGE')])
     t = mat.node_tree
-    probe = node(t, 'ShaderNodeFilterSDFSample', -560, 45)
-    t.links.new(params.outputs['SDF'], probe.inputs['SDF'])
+    probe = node(t, 'ShaderNodeSeparateXYZ', -560, 45)
+    t.links.new(sample(t, params.outputs['SDF'], -820, 45), probe.inputs[0])
     pigment = shader(t, 'pigment', """
 vec4 pigment(vec4 col, float dist, vec4 grain) {
   float rim = exp(-abs(dist) * 0.36) * 0.53;
@@ -369,8 +375,7 @@ vec4 pigment(vec4 col, float dist, vec4 grain) {
                      grain=sample(t, params.outputs['Grain'], -560, -208))
     t.links.new(pigment, out.inputs['Color'])
     finish = run_pass(graph, mat, 525, 312, Image=end.outputs[0],
-                      SDF=sdf.outputs['SDF'], Grain=paper_texture)
-    finish.sampling_mode = 'NATIVE'
+                      SDF=sdf.outputs['Distance'], Grain=paper_texture)
     graph.links.new(finish.outputs[0], stage.inputs['Image'])
 
 
