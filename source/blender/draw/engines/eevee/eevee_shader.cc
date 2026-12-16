@@ -650,7 +650,9 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {
-        FILTER_GRAPH_INPUT_COPY, FILTER_GRAPH_IMAGE_IMPORT, FILTER_GRAPH_RESOLVE};
+        FILTER_GRAPH_INPUT_COPY, FILTER_GRAPH_IMAGE_IMPORT, FILTER_GRAPH_RESOLVE,
+        FILTER_GRAPH_OBJECT_MASK, FILTER_GRAPH_SDF_SEED, FILTER_GRAPH_SDF_FLOOD,
+        FILTER_GRAPH_SDF_RESOLVE};
     request(FILTER_GRAPH_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -921,6 +923,14 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_dlss5_depth_convert";
     case DLSS5_VELOCITY_CONVERT:
       return "eevee_dlss5_velocity_convert";
+    case FILTER_GRAPH_OBJECT_MASK:
+      return "eevee_filter_object_mask";
+    case FILTER_GRAPH_SDF_SEED:
+      return "eevee_filter_sdf_seed";
+    case FILTER_GRAPH_SDF_FLOOD:
+      return "compositor_jump_flooding";
+    case FILTER_GRAPH_SDF_RESOLVE:
+      return "eevee_filter_sdf_resolve";
     case FILTER_GRAPH_IMAGE_IMPORT:
       return "eevee_filter_graph_image_import";
     case FILTER_GRAPH_INPUT_COPY:

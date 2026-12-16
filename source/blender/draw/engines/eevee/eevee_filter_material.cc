@@ -289,8 +289,10 @@ static bool filter_graph_collect_dependencies(const bNode &node,
     }
   }
   else if (node.typeinfo->build_multi_function ||
-           ELEM(node.type_legacy, SH_NODE_RGB, GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH) ||
+           ELEM(node.type_legacy, SH_NODE_RGB, GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH,
+                SH_NODE_FILTER_OBJECT_MASK) ||
            STR_ELEM(node.idname,
+                    "EeveeFilterGraphNodeMaskToSDF",
                     "EeveeFilterGraphNodeImageInfo",
                     "EeveeFilterGraphNodeRenderResolution",
                     "EeveeFilterGraphNodeCreateImage",
@@ -955,6 +957,7 @@ void FilterMaterialModule::init()
   uses_scene_normal_ = false;
   uses_scene_position_ = false;
   uses_cryptomatte_object_ = false;
+  needs_object_mask_ = false;
   uses_aov_ = false;
   used_aov_names_.clear();
 
@@ -977,6 +980,9 @@ void FilterMaterialModule::init()
     filter_graph_collect_scene_sources(
         dependencies, uses_scene_depth_, uses_scene_normal_, uses_scene_position_);
     for (const bNode *node : dependencies) {
+      if (node->type_legacy == SH_NODE_FILTER_OBJECT_MASK && !node->is_muted()) {
+        needs_object_mask_ = true;
+      }
       if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_AOV_INPUT && !node->is_muted()) {
         const NodeEeveeFilterGraphAOVInput *storage =
             static_cast<const NodeEeveeFilterGraphAOVInput *>(node->storage);
@@ -1016,7 +1022,7 @@ void FilterMaterialModule::init()
       }
       uses_aov_ |= !aov_usage.input_names.is_empty() || !aov_usage.output_names.is_empty();
       if (uses_scene_depth_ && uses_scene_normal_ && uses_scene_position_ &&
-          uses_cryptomatte_object_ && uses_aov_)
+          uses_cryptomatte_object_ && uses_aov_ && needs_object_mask_)
       {
         break;
       }
@@ -1655,11 +1661,13 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
   };
 
   auto resample_filter_graph_handle = [&](const FilterGraphImageHandle &source,
-                                          const int2 target_extent) -> FilterGraphImageHandle {
+                                          const int2 target_extent,
+                                          const bool require_texture = false) -> FilterGraphImageHandle {
     if (source.type == FILTER_TEX_HANDLE_NULL) {
       return source;
     }
-    if (filter_graph_extent_matches(source.extent, target_extent)) {
+    if (filter_graph_extent_matches(source.extent, target_extent) &&
+        (!require_texture || source.is_texture())) {
       return source;
     }
 
@@ -1891,6 +1899,75 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       });
       for (GraphTexturePoolEntry &entry : graph_texture_pools_[active_graph_texture_pool_].entries) {
         entry.live = live.contains(entry.texture->gpu_texture());
+      }
+      if (!node->is_muted() && node->type_legacy == SH_NODE_FILTER_OBJECT_MASK) {
+        Vector<Object *> objects;
+        if (node->custom1 == SHD_FILTER_MASK_COLLECTION) {
+          objects = filter_mask_collection_objects(reinterpret_cast<Collection *>(node->id));
+        }
+        else if (node->custom1 == SHD_FILTER_MASK_OBJECT_LIST) {
+          const auto &storage = *static_cast<const NodeFilterMask *>(node->storage);
+          Set<Object *> unique;
+          for (const int i : IndexRange(storage.items_num)) {
+            Object *object = storage.items[i].object;
+            if (filter_mask_object_supported(object) && unique.add(object)) {
+              objects.append(object);
+            }
+          }
+        }
+        else if (node->id && GS(node->id->name) == ID_OB) {
+          objects.append(reinterpret_cast<Object *>(node->id));
+        }
+        if (objects.size() > FILTER_OBJECT_INFO_MAX) {
+          inst_.info_append_i18n("Error: Object Mask exceeds 512 objects");
+          return black_graph_output();
+        }
+        for (const int i : objects.index_range()) {
+          const char *name = objects[i]->id.name + 2;
+          const uint32_t hash = BKE_cryptomatte_hash(name, int(std::strlen(name)));
+          filter_object_info_buf_[i].metadata.x = BKE_cryptomatte_hash_to_float(hash);
+        }
+        filter_object_info_buf_.push_update();
+        Texture *target = acquire_graph_texture("FilterGraph.Mask", gpu::TextureFormat::SFLOAT_16, extent, 1);
+        PassSimple pass("FilterGraph.ObjectMask");
+        pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_OBJECT_MASK));
+        pass.bind_texture("cryptomatte_tx", &inst_.render_buffers.cryptomatte_tx);
+        pass.bind_ubo(FILTER_OBJECT_INFO_BUF_SLOT, &filter_object_info_buf_);
+        pass.bind_ubo(FILTER_GRAPH_INPUT_BUF_SLOT, &filter_graph_input_buf_);
+        pass.push_constant("object_count", int(objects.size()));
+        pass.bind_image("mask_img", target->gpu_texture());
+        pass.dispatch(int3((extent.x + 15) / 16, (extent.y + 15) / 16, 1));
+        pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+        inst_.manager->submit(pass);
+        auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
+        handle.prefer_native = true;
+        result_by_socket.add_overwrite(&node->output_socket(0), handle);
+        continue;
+      }
+      if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeMaskToSDF")) {
+        const auto input = image_input(node->input_socket(0));
+        const float *threshold = static_cast<const float *>(values.read(node->input_socket(1)));
+        if (!threshold || input.type == FILTER_TEX_HANDLE_NULL || math::reduce_max(input.extent) > 32768) {
+          inst_.info_append_i18n("Error: Mask to SDF requires a mask up to 32768 pixels per side");
+          return black_graph_output();
+        }
+        const auto mask = resample_filter_graph_handle(input, input.extent, true);
+        if (!mask.is_texture()) {
+          return black_graph_output();
+        }
+        std::array<Texture *, 3> outputs{};
+        for (const int i : node->output_sockets().index_range()) {
+          const bNodeSocket *socket = &node->output_socket(i);
+          if (!last_use.contains(socket)) {
+            continue;
+          }
+          outputs[i] = acquire_graph_texture("FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32_32, input.extent, 1);
+          auto handle = FilterGraphImageHandle::graph_texture(outputs[i]->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
+          handle.prefer_native = true;
+          result_by_socket.add_overwrite(socket, handle);
+        }
+        compute_sdf(mask.texture, mask.layer, *threshold, mask.extent, outputs);
+        continue;
       }
       if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeImageTexture")) {
         blender::Image *image = reinterpret_cast<blender::Image *>(node->id);

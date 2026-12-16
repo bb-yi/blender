@@ -868,6 +868,23 @@ StructRNA **EeveeFilterGraphMaterialItemsAccessor::item_srna =
 void register_node_type_eevee_filter_graph_images()
 {
   namespace file_ns = nodes::node_filter_graph_nodes_cc;
+  static bke::bNodeType sdf;
+  file_ns::graph_node_type_base(sdf, "EeveeFilterGraphNodeMaskToSDF");
+  sdf.ui_name = "Mask to SDF";
+  sdf.ui_description = "Compute signed pixel distance and nearest boundary coordinates";
+  sdf.nclass = NODE_CLASS_CONVERTER;
+  sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Mask"_ustr);
+    b.add_input<nodes::decl::Float>("Threshold"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
+    b.add_output<nodes::decl::Image>("SDF"_ustr)
+        .description("Distance in source pixels, negative inside, zero on the inner boundary");
+    b.add_output<nodes::decl::Image>("Nearest UV"_ustr)
+        .description("Nearest boundary pixel center, or (-1, -1) for a uniform mask");
+    b.add_output<nodes::decl::Image>("Nearest Pixel"_ustr)
+        .description("Zero-based integer coordinates, or (-1, -1) for a uniform mask");
+  };
+  bke::node_register_type(sdf);
+
   static bke::bNodeType create;
   file_ns::graph_node_type_base(create, "EeveeFilterGraphNodeCreateImage");
   create.ui_name = "Create Image";

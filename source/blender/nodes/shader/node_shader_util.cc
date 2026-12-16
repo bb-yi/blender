@@ -58,7 +58,7 @@ static bool filter_value_node(const bke::bNodeType *type, const bNodeTree *tree)
          ELEM(type->type_legacy, SH_NODE_VALUE, SH_NODE_RGB, SH_NODE_MATH, SH_NODE_VECTOR_MATH,
               SH_NODE_COMBXYZ, SH_NODE_SEPXYZ, SH_NODE_MAP_RANGE, FN_NODE_INPUT_INT,
               FN_NODE_INPUT_BOOL, FN_NODE_INPUT_VECTOR, FN_NODE_INTEGER_MATH, FN_NODE_BOOLEAN_MATH,
-              GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH);
+              GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH, SH_NODE_FILTER_OBJECT_MASK);
 }
 
 bool sh_node_poll_default(const bke::bNodeType *ntype,

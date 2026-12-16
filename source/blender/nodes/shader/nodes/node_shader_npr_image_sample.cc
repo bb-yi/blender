@@ -58,6 +58,28 @@ void register_node_type_sh_npr_image_sample()
 {
   namespace file_ns = nodes::node_shader_npr_image_sample_cc;
 
+  static bke::bNodeType sdf;
+  sh_node_type_base(&sdf, "ShaderNodeFilterSDFSample"_ustr);
+  sdf.ui_name = "SDF Sample";
+  sdf.ui_description = "Read signed distance and contour directions on the source pixel grid";
+  sdf.nclass = NODE_CLASS_INPUT;
+  sdf.add_ui_poll = filter_eevee_shader_nodes_poll;
+  sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("SDF"_ustr).hide_value();
+    b.add_input<nodes::decl::Vector>("UV"_ustr).hide_value();
+    b.add_output<nodes::decl::Float>("Distance"_ustr);
+    b.add_output<nodes::decl::Vector>("Normal"_ustr);
+    b.add_output<nodes::decl::Vector>("Tangent"_ustr);
+    b.add_output<nodes::decl::Bool>("Inside"_ustr);
+  };
+  sdf.gpu_fn = [](GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *in,
+                  GPUNodeStack *out) -> int {
+    const float has_uv = in[1].link ? 1.0f : 0.0f;
+    return GPU_stack_link(mat, node, "filter_sdf_sample", in, out, GPU_kernel_globals(),
+                          GPU_shading_data(), GPU_constant(&has_uv));
+  };
+  bke::node_register_type(sdf);
+
   static bke::bNodeType ntype;
 
   sh_node_type_base(&ntype, "ShaderNodeNPR_ImageSample"_ustr, SH_NODE_NPR_IMAGE_SAMPLE);

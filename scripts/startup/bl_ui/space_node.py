@@ -453,6 +453,7 @@ class NODE_MT_filter_graph_node_input(node_add_menu.AddNodeMenu):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeSceneColor")
         self.node_operator(layout, "EeveeFilterGraphNodeAOVInput")
+        self.node_operator(layout, "ShaderNodeFilterObjectMask", label="Object Mask")
         self.node_operator(layout, "EeveeFilterGraphNodeCreateImage")
         self.node_operator(layout, "EeveeFilterGraphNodeImageTexture")
         self.node_operator(layout, "EeveeFilterGraphNodeRenderResolution")
@@ -474,6 +475,7 @@ class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
+        self.node_operator(layout, "EeveeFilterGraphNodeMaskToSDF")
         self.node_operator(layout, "EeveeFilterGraphNodeResize")
         self.node_operator(layout, "GeometryNodeSwitch")
         layout.separator()

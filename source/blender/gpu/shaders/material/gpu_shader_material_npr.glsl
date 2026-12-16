@@ -357,6 +357,33 @@ void npr_image_sample_fetch(TextureHandle image, float3 pixel, [[resource_table]
 }
 
 [[node]]
+void filter_sdf_sample(TextureHandle image, float3 coord, [[resource_table]] KernelGlobals &kg,
+                       ShadingData &sd, float has_uv, out float dist, out float3 normal,
+                       out float3 tangent, out bool inside)
+{
+  dist = 0.0f;
+  normal = float3(0.0f);
+  tangent = float3(0.0f);
+  inside = false;
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  float2 uv = has_uv != 0.0f ? coord.xy : gl_FragCoord.xy / float2(filter_graph_output_extent());
+  float2 step_uv = 1.0f / float2(filter_source_extent(image));
+  float2 dx = float2(step_uv.x, 0.0f);
+  float2 dy = float2(0.0f, step_uv.y);
+  dist = TextureHandle_eval_uv(kg, sd, image, uv).r;
+  inside = dist <= 0.0f;
+  float2 gradient = float2(
+      TextureHandle_eval_uv(kg, sd, image, uv + dx).r - TextureHandle_eval_uv(kg, sd, image, uv - dx).r,
+      TextureHandle_eval_uv(kg, sd, image, uv + dy).r - TextureHandle_eval_uv(kg, sd, image, uv - dy).r);
+  float magnitude = length(gradient);
+  if (magnitude > 1e-8f) {
+    normal = float3(gradient / magnitude, 0.0f);
+    tangent = float3(-normal.y, normal.x, 0.0f);
+  }
+#endif
+}
+
+[[node]]
 void npr_input(TextureHandle &combined_color,
                TextureHandle &diffuse_color,
                TextureHandle &diffuse_direct,

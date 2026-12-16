@@ -82,6 +82,7 @@ class FilterMaterialModule {
   bool uses_scene_normal_ = false;
   bool uses_scene_position_ = false;
   bool uses_cryptomatte_object_ = false;
+  bool needs_object_mask_ = false;
   bool uses_aov_ = false;
   blender::Vector<std::string> used_aov_names_;
   bool uses_scene_time_ = false;
@@ -91,6 +92,11 @@ class FilterMaterialModule {
                                  gpu::TextureFormat format,
                                  int2 extent,
                                  int layers);
+  void compute_sdf(gpu::Texture *mask,
+                   int layer,
+                   float threshold,
+                   int2 size,
+                   const std::array<Texture *, 3> &outputs);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
   bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry);
 
@@ -118,6 +124,10 @@ class FilterMaterialModule {
   bool uses_scene_time() const
   {
     return uses_scene_time_;
+  }
+  bool needs_object_mask() const
+  {
+    return needs_object_mask_;
   }
   bool uses_cryptomatte_object() const
   {
