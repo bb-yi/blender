@@ -92,4 +92,31 @@ with tempfile.TemporaryDirectory() as folder:
     replaced = render(scene, directory, 'replace')
     np.testing.assert_allclose(pixel(replaced, 'Emission', 'RGB'), (2, 0.5, 3), atol=0.01)
 
+# Emission overrides must not change the sampling of competing reflection lobes.
+scene = setup_scene()
+scene.eevee.taa_render_samples = 8
+bpy.context.view_layer.use_pass_glossy_direct = True
+bpy.ops.object.light_add(type='SUN', rotation=(0.12, 0.17, 0.2))
+bpy.context.object.data.energy = 3
+ground = bpy.data.materials.new('Ground')
+projected = bpy.data.materials.new('Projected')
+for material, roughness in ((ground, 0.12), (projected, 0.86)):
+    shader = material.node_tree.nodes['Principled BSDF']
+    shader.inputs['Roughness'].default_value = roughness
+    shader.inputs['Metallic'].default_value = 0.85
+make_plane('Surface', ground, 0, 6)
+bpy.ops.object.empty_add(type='DECAL')
+decal = bpy.context.object
+decal.decal_size = (6, 6, 1)
+decal.decal_material = projected
+decal.decal_opacity = 0.5
+with tempfile.TemporaryDirectory() as folder:
+    directory = Path(folder)
+    reference = render(scene, directory, 'reference')['Glossy Direct']['R']
+    assert np.max(reference) > 0.01
+    decal.decal_override_emission = True
+    decal.decal_settings.write_emission = False
+    changed = render(scene, directory, 'emission-only')['Glossy Direct']['R']
+    np.testing.assert_allclose(changed, reference, atol=0.001)
+
 print('Decal surface passed', gpu.platform.backend_type_get())

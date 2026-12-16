@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "BLI_math_vector.hh"
+#include "BLT_translation.hh"
 #include "DEG_depsgraph_query.hh"
 #include "eevee_decal.hh"
 #include "eevee_instance.hh"
@@ -49,14 +50,14 @@ void DecalModule::sync_object(const ObjectRef &ref)
                                                         inst_.materials.default_surface,
                                                         false);
     if (!mat || GPU_material_status(mat) != GPU_MAT_SUCCESS) {
-      inst_.info_append("Decal material failed to compile");
+      inst_.info_append(RPT_("Decal material failed to compile"));
       return nullptr;
     }
     const eClosureBits bits = shader_closure_bits_from_flag(mat);
     if ((bits & (CLOSURE_TRANSMISSION | CLOSURE_SHADER_TO_RGBA)) ||
         GPU_material_principled_npr_v2_has(mat))
     {
-      inst_.info_append("Decal material uses unsupported transmission, SSS, Shader to RGB or NPR");
+      inst_.info_append(RPT_("Decal material uses unsupported transmission, SSS, Shader to RGB or NPR"));
       return nullptr;
     }
     closure_bits_ |= bits & (CLOSURE_DIFFUSE | CLOSURE_REFLECTION | CLOSURE_CLEARCOAT |
@@ -91,7 +92,8 @@ void DecalModule::sync_object(const ObjectRef &ref)
   if (!channels) {
     return;
   }
-  const int modes = int(defaults.use_channels || object.decal_override) |
+  /* Emission is composited separately. Only effective surface overrides need per-lobe mixing. */
+  const int modes = int(defaults.use_channels || influence != float4(1.0f)) |
                     (int(settings(DECAL_NORMAL).combine_normal) << 1) |
                     (int(settings(DECAL_EMISSION).add_emission) << 2);
   ResourceHandleRange handles = inst_.manager->unique_handle(ref);
