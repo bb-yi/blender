@@ -633,20 +633,44 @@ static void declare_image_info(NodeDeclarationBuilder &b)
   declare_dimensions(b);
 }
 
-namespace scene_color {
-
-static void node_declare(NodeDeclarationBuilder &b)
+static void declare_channels(NodeDeclarationBuilder &b, const bool output)
 {
-  b.is_function_node();
-  b.add_output<decl::Image>("Color Image"_ustr);
-  b.add_output<decl::Image>("Depth Image"_ustr);
-  b.add_output<decl::Image>("Normal Image"_ustr);
-  b.add_output<decl::Image>("Position Image"_ustr);
-  b.add_output<decl::Image>("Geometry Line Image"_ustr)
-      .description("Independent premultiplied scene Geometry Lines, before automatic compositing");
+  b.use_custom_socket_order();
+  if (output) {
+    b.add_default_layout();
+  }
+  PanelDeclarationBuilder *panel = nullptr;
+  StringRef previous;
+  for (const FilterChannel &channel : filter_channels) {
+    if (output && channel.source <= filter_split_first) {
+      continue; /* Export individual components with AOV Output. */
+    }
+    if (previous != channel.panel) {
+      const bool expanded = STREQ(channel.panel, "Common");
+      panel = &b.add_panel(UString(channel.panel)).default_closed(!expanded);
+      if (expanded) {
+        panel->translation_context("Filter Channels");
+      }
+      previous = channel.panel;
+    }
+    if (channel.source == filter_combined) {
+      if (output) {
+        panel->add_input<decl::Image>("Image"_ustr)
+            .hide_value()
+            .translation_context("Filter Channels");
+      }
+      else {
+        panel->add_output<decl::Image>("Color Image"_ustr).translation_context("Filter Channels");
+      }
+    }
+    else if (output) {
+      panel->add_input<decl::Image>(UString(channel.name)).hide_value();
+    }
+    else {
+      panel->add_output<decl::Image>(UString(channel.name));
+    }
+  }
 }
-
-}  // namespace scene_color
 
 namespace aov_input {
 
@@ -950,7 +974,7 @@ namespace stage_output {
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
-  b.add_input<decl::Image>("Image"_ustr).hide_value();
+  declare_channels(b, true);
 }
 
 static void node_init(bNodeTree *tree, bNode *node)
@@ -1058,11 +1082,11 @@ void register_node_type_eevee_filter_graph_scene_color()
   static bke::bNodeType ntype;
   file_ns::graph_node_type_base(
       ntype, "EeveeFilterGraphNodeSceneColor", EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR);
-  ntype.ui_name = "Scene Color";
+  ntype.ui_name = "Scene Input";
   ntype.ui_description = "Current stage input image handles";
   ntype.enum_name_legacy = "SCENE_COLOR";
   ntype.nclass = NODE_CLASS_INPUT;
-  ntype.declare = file_ns::scene_color::node_declare;
+  ntype.declare = [](nodes::NodeDeclarationBuilder &b) { file_ns::declare_channels(b, false); };
   bke::node_register_type(ntype);
 }
 

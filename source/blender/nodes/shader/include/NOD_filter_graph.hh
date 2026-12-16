@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "DNA_layer_types.h"
 #include "DNA_node_types.h"
 
 #include "BKE_node.hh"
@@ -23,6 +24,39 @@ struct PointerRNA;
 }  // namespace blender
 
 namespace blender::nodes {
+
+/* Non-native sources have no View Layer pass bit. Keep existing Image socket identifiers. */
+constexpr int filter_geometry_line = -1;
+constexpr int filter_combined = -2;
+constexpr int filter_split_first = -3;
+struct FilterChannel {
+  const char *panel;
+  const char *name;
+  int source;
+};
+inline constexpr FilterChannel filter_channels[] = {
+    {"Common", "Color Image", filter_combined},
+    {"Common", "Outline", VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE},
+    {"Common", "Geometry Line Image", filter_geometry_line},
+    {"Lighting", "Diffuse Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR},
+    {"Lighting", "Diffuse Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT},
+    {"Lighting", "Specular Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR},
+    {"Lighting", "Specular Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT},
+    {"Lighting", "Emission", VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION},
+    {"Lighting", "Shadow", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW},
+    {"Lighting", "AO", VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO},
+    {"Split Lighting", "Diffuse Direct", filter_split_first},
+    {"Split Lighting", "Diffuse Indirect", filter_split_first - 1},
+    {"Split Lighting", "Specular Direct", filter_split_first - 2},
+    {"Split Lighting", "Specular Indirect", filter_split_first - 3},
+    {"Geometry", "Depth Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH},
+    {"Geometry", "Normal Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL},
+    {"Geometry", "Position Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION},
+    {"Geometry", "Vector", VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR},
+    {"Other", "Environment", VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT},
+    {"Other", "Volume Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT},
+    {"Other", "Transparent", VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT},
+};
 
 enum class FilterGraphOperation {
   None,

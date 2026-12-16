@@ -484,6 +484,7 @@ struct GeometryLineModule::Impl {
   uint64_t last_accumulated_sample = 0;
   uint64_t last_accumulated_paint_signature = 0;
   bool raw_accumulation_static = true;
+  bool filtered = false;
   double4x4 previous_projection = double4x4::identity();
   bool has_previous_projection = false;
   std::atomic<bool> cancelled{false};
@@ -1774,9 +1775,20 @@ void GeometryLineModule::sync_object(const draw::ObjectRef &object)
 void GeometryLineModule::end_sync() { impl_->end_sync(); }
 void GeometryLineModule::render(draw::View &view)
 {
+  /* The filter writes the current sample, not the cached input of the next one. */
+  if (impl_->filtered) {
+    impl_->paint_signature = 0;
+    impl_->filtered = false;
+  }
   auto *framebuffer = GPU_framebuffer_active_get();
   impl_->render(view);
   if (framebuffer) { GPU_framebuffer_bind(framebuffer); }
+}
+void GeometryLineModule::filter_updated(draw::View &view)
+{
+  impl_->filtered = true;
+  impl_->raw_accumulation_static = false;
+  impl_->process_effects(view);
 }
 void GeometryLineModule::reset_accumulation() { impl_->reset_accumulation(); }
 void GeometryLineModule::capture_reference_geometry() { impl_->capture_reference_geometry(); }
@@ -1813,7 +1825,7 @@ std::string GeometryLineModule::timing_info() const
 gpu::Texture *GeometryLineModule::texture() const { return impl_->color_tx.is_valid() ? impl_->color_tx.gpu_texture() : nullptr; }
 gpu::Texture *GeometryLineModule::pass_texture() const
 {
-  if (impl_->raw_reference && impl_->raw_reference->color_tx.is_valid()) {
+  if (!impl_->filtered && impl_->raw_reference && impl_->raw_reference->color_tx.is_valid()) {
     return impl_->raw_reference->color_tx.gpu_texture();
   }
   return !impl_->inst.is_viewport() && impl_->accumulated_samples && impl_->raw_accum_tx.is_valid() ?
@@ -1830,7 +1842,7 @@ void GeometryLineModule::present(draw::View &view)
 {
   const auto timing_start = std::chrono::steady_clock::now();
   bool repainted = false;
-  if (impl_->enabled && impl_->current_job) {
+  if (!impl_->filtered && impl_->enabled && impl_->current_job) {
     /* Image.update and texture painting can change pixels without a depsgraph rebuild.
      * Track the same partial-update register as Blender's GPU textures, without readback. */
     if (impl_->refresh_images()) {

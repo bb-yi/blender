@@ -980,6 +980,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_filter_graph_image_import";
     case FILTER_GRAPH_INPUT_COPY:
       return "eevee_filter_graph_input_copy";
+    case FILTER_GRAPH_VECTOR:
+      return "eevee_filter_graph_vector";
     case FILTER_GRAPH_RESOLVE:
       return "eevee_filter_graph_resolve";
     case GEOMETRY_LINES_ACCUMULATE:

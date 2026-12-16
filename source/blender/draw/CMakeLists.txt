@@ -106,6 +106,7 @@ set(SRC
   engines/eevee/dlss5_d3d12.cc
   engines/eevee/eevee_engine.cc
   engines/eevee/eevee_filter_graph.cc
+  engines/eevee/eevee_filter_channels.cc
   engines/eevee/eevee_filter_textures.cc
   engines/eevee/eevee_filter_material.cc
   engines/eevee/eevee_filter_operations.cc

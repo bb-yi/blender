@@ -1094,7 +1094,8 @@ eViewLayerEEVEEPassType Film::enabled_passes_get() const
 
 eViewLayerEEVEEPassType Film::render_buffer_passes_get() const
 {
-  return enabled_passes_get() | inst_.native_postfx_outputs.required_passes_get();
+  return enabled_passes_get() | inst_.native_postfx_outputs.required_passes_get() |
+         eViewLayerEEVEEPassType(inst_.filter_materials.channels.read);
 }
 
 int Film::cryptomatte_layer_len_get() const

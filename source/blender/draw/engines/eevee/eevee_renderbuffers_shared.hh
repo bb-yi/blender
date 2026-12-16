@@ -60,6 +60,8 @@ struct [[host_shared]] RenderBuffersInfoData {
   int ambient_occlusion_id;
   int denoising_depth_id;
   int denoising_roughness_id;
+  int4 filter_light; /* Optional diffuse direct/indirect, specular direct/indirect. */
+  int4 filter_data; /* Film overrides, independent of the depth and velocity attachments. */
   int4 line_aov_marker_info; /* Optional marker base in x; vector keeps std140 alignment. */
   int4 line_aov_marker_layers[AOV_MAX / 4];
 };

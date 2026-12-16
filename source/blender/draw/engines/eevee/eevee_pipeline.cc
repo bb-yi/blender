@@ -2223,7 +2223,8 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
 
 bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 {
-  return do_merge_direct_indirect_eval(inst) && do_modify_radiance(inst);
+  return do_merge_direct_indirect_eval(inst) &&
+         (do_modify_radiance(inst) || inst.filter_materials.channels.split != 0);
 }
 
 void DeferredLayer::world_surface_sync(blender::Material *material,

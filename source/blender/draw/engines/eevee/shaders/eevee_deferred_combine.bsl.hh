@@ -278,6 +278,11 @@ void combine_frag([[resource_table]] Combine &srt,
   specular_indirect *= uni.uniform_buf.clamp.indirect_scale;
 
   /* Light passes. */
+  int4 split = uni.uniform_buf.render_pass.filter_light;
+  render_passes.store_color(texel, split.x, float4(diffuse_direct, 1.0f));
+  render_passes.store_color(texel, split.y, float4(diffuse_indirect, 1.0f));
+  render_passes.store_color(texel, split.z, float4(specular_direct, 1.0f));
+  render_passes.store_color(texel, split.w, float4(specular_indirect, 1.0f));
   if (srt.render_pass_diffuse_light_enabled) {
     float3 diffuse_light = diffuse_direct + diffuse_indirect;
     render_passes.store_color(

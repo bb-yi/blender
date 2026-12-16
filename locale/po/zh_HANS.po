@@ -168788,10 +168788,10 @@ msgid "Sort by Time"
 msgstr "按时间排序"
 
 msgid "Specular Direct"
-msgstr "Specular Direct"
+msgstr "高光直接光"
 
 msgid "Specular Indirect"
-msgstr "Specular Indirect"
+msgstr "高光间接光"
 
 msgid "Spot Size"
 msgstr "聚光角度"
@@ -172352,3 +172352,24 @@ msgstr "错误：无法准备“{}”的输入图像"
 
 msgid "Error: Invalid image processing parameters on '{}'"
 msgstr "错误：“{}”的图像处理参数无效"
+
+msgid "Scene Input"
+msgstr "场景输入"
+
+msgid "Split Lighting"
+msgstr "直接光与间接光"
+
+msgid "Geometry Line Image"
+msgstr "几何线条图像"
+
+msgctxt "Filter Channels"
+msgid "Common"
+msgstr "常用"
+
+msgctxt "Filter Channels"
+msgid "Image"
+msgstr "合并结果"
+
+msgctxt "Filter Channels"
+msgid "Color Image"
+msgstr "合并结果"

@@ -40,6 +40,14 @@ using FilterGraphInputHandleBuf =
     draw::UniformArrayBuffer<FilterGraphInputHandleData, FILTER_GRAPH_INPUT_MAX>;
 class Instance;
 class FilterValues;
+struct FilterGraphImageHandle;
+
+struct FilterChannelUsage {
+  int read = 0;
+  int write = 0;
+  int split = 0;
+  bool writes_outline = false;
+};
 
 class FilterMaterialModule {
  private:
@@ -83,7 +91,9 @@ class FilterMaterialModule {
 
   blender::Vector<FilterPassEntry> entries_;
   Framebuffer framebuffer_ = {"FilterMaterial.Framebuffer"};
-  Framebuffer geometry_line_input_fb_ = {"FilterMaterial.GeometryLines"};
+  Framebuffer channel_fb_ = {"FilterMaterial.Channel"};
+  FilterGraphImageHandle read_channel(int source, int2 extent, draw::View &view);
+  void write_channel(int source, const FilterGraphImageHandle &image, draw::View &view);
   Texture ping_tx_ = {"FilterMaterial.Ping"};
   Texture pong_tx_ = {"FilterMaterial.Pong"};
   Texture graph_black_tx_ = {"FilterMaterial.GraphBlack"};
@@ -140,6 +150,11 @@ class FilterMaterialModule {
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
+
+  FilterChannelUsage channels;
+  /* Current outline, including camera effects already applied at the selected stage. */
+  gpu::Texture *outline_input = nullptr;
+  int written_data = 0;
 
   void init();
   void begin_sync();

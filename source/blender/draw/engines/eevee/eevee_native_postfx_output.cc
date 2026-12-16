@@ -206,42 +206,6 @@ bool NativePostFXOutputModule::resolve_source(RuntimeOutput &output)
     case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH:
     case VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR:
       return true;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL:
-      set_color(rbuf_data.normal_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION:
-      set_color(rbuf_data.position_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT:
-      set_color(rbuf_data.diffuse_light_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR:
-      set_color(rbuf_data.diffuse_color_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT:
-      set_color(rbuf_data.specular_light_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR:
-      set_color(rbuf_data.specular_color_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT:
-      set_color(rbuf_data.volume_light_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION:
-      set_color(rbuf_data.emission_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT:
-      set_color(rbuf_data.environment_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW:
-      set_value(rbuf_data.shadow_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO:
-      set_value(rbuf_data.ambient_occlusion_id);
-      break;
-    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT:
-      set_color(rbuf_data.transparent_id);
-      break;
     case VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE:
       return inst_.outline.resolved_texture() != nullptr;
     case VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV: {
@@ -270,7 +234,9 @@ bool NativePostFXOutputModule::resolve_source(RuntimeOutput &output)
       break;
     }
     default:
-      return false;
+      output.source_index = inst_.render_buffers.source_layer(output.data->source);
+      output.source_is_value = RenderBuffers::pass_storage_type(source_pass_bit(output.data->source)) == PASS_STORAGE_VALUE;
+      break;
   }
 
   return output.source_index != -1;
@@ -485,10 +451,10 @@ gpu::Texture *NativePostFXOutputModule::render_outline_for_combined(View &view,
 
   const int2 extent = inst_.film.render_extent_get();
   constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
-  default_outline_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, usage);
+  default_outline_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, usage | GPU_TEXTURE_USAGE_ATTACHMENT);
   GPU_texture_copy(default_outline_tx_.gpu_texture(), outline_tx);
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
-  default_outline_effect_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, usage);
+  default_outline_effect_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, usage | GPU_TEXTURE_USAGE_ATTACHMENT);
 
   gpu::Texture *velocity_tx = nullptr;
   gpu::Texture *depth_tx = inst_.outline.resolved_depth_texture();

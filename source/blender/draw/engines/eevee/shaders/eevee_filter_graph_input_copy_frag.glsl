@@ -19,4 +19,7 @@ void main()
 
   int2 texel = clamp(int2(uv * float2(source_extent)), int2(0), source_extent - int2(1));
   out_color = texelFetch(input_tx, int3(texel, input_layer), 0);
+  if (invert_alpha) {
+    out_color.a = 1.0f - out_color.a;
+  }
 }

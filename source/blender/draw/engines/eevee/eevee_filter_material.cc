@@ -595,41 +595,9 @@ static void filter_material_collect_scene_sources(const bNodeTree &ntree,
   }
 }
 
-static void filter_graph_collect_scene_sources(const Span<const bNode *> dependencies,
-                                               bool &r_uses_scene_depth,
-                                               bool &r_uses_scene_normal,
-                                               bool &r_uses_scene_position)
-{
-  for (const bNode *node : dependencies) {
-    if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR || node->is_muted()) {
-      continue;
-    }
-    for (const bNodeSocket *socket : node->output_sockets()) {
-      bool has_used_link = false;
-      for (const bNodeLink *link : socket->directly_linked_links()) {
-        if (link->is_used()) {
-          has_used_link = true;
-          break;
-        }
-      }
-      if (!has_used_link) {
-        continue;
-      }
-      if (STREQ(socket->identifier, "Depth Image")) {
-        r_uses_scene_depth = true;
-      }
-      else if (STREQ(socket->identifier, "Normal Image")) {
-        r_uses_scene_normal = true;
-      }
-      else if (STREQ(socket->identifier, "Position Image")) {
-        r_uses_scene_position = true;
-      }
-    }
-  }
-}
-
 void FilterMaterialModule::init()
 {
+  channels = {};
   uses_scene_depth_ = false;
   uses_scene_normal_ = false;
   uses_scene_position_ = false;
@@ -648,14 +616,13 @@ void FilterMaterialModule::init()
                             SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE})
     {
       if (!filter_graph_stage_dependency_order_get(
-              *filter_graph, SceneEEVEEFilterExecutionStage(stage), dependencies))
+              *filter_graph, SceneEEVEEFilterExecutionStage(stage), dependencies, &channels))
       {
         dependencies.clear();
         break;
       }
     }
-    filter_graph_collect_scene_sources(
-        dependencies, uses_scene_depth_, uses_scene_normal_, uses_scene_position_);
+    /* Scene Input only needs per-sample buffers, not additional Film accumulation layers. */
     /* Painting and Image.pixels changes can bypass the depsgraph. Revisions are global
      * monotonic counters, so a changed input always advances the maximum. */
     uint64_t revision = 0;

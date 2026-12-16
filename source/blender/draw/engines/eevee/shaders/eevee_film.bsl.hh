@@ -1266,6 +1266,13 @@ struct Film {
           vector *= float4(vector_extent, vector_extent);
 
           store_depth(texel_film, film_sample.texel, depth, out_depth);
+          if (uni.render_pass.filter_data.x >= 0 && uni.film.depth_id != -1) {
+            float z = texelFetch(rp_value_tx, int3(film_sample.texel, uni.render_pass.filter_data.x), 0).r;
+            imageStoreFast(depth_img, texel_film, float4(z));
+          }
+          if (uni.render_pass.filter_data.y >= 0 && uni.film.vector_id != -1) {
+            vector = texelFetch(rp_color_tx, int3(film_sample.texel, uni.render_pass.filter_data.y), 0);
+          }
           if (normal_id != -1) {
             float4 normal = texelFetch(
                 rp_color_tx, int3(film_sample.texel, uni.render_pass.normal_id), 0);
@@ -1686,6 +1693,31 @@ void accumulate_comp([[resource_table]] Film &film,
   film.process_render_sample(texel_film, out_color, out_depth);
 }
 
+struct FilterVector {
+  [[sampler(0)]] sampler2DDepth depth_tx;
+  [[sampler(1)]] sampler2D vector_tx;
+  [[resource_table]] CameraVelocity camera;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2DArray output_img;
+  [[push_constant]] bool panoramic;
+};
+
+[[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
+void filter_vector([[resource_table]] FilterVector &srt,
+                   [[resource_table]] const draw::View &views,
+                   [[global_invocation_id]] const uint3 global_id)
+{
+  int2 p = int2(global_id.xy);
+  int2 size = imageSize(srt.output_img).xy;
+  if (any(greaterThanEqual(p, size))) {
+    return;
+  }
+  float depth = reverse_z::read(texelFetch(srt.depth_tx, p, 0).x);
+  [[resource_table]] const CameraVelocity &camera = srt.camera;
+  float4 motion = srt.panoramic ? camera.resolve_panoramic(views, srt.vector_tx, p, depth) :
+                                  camera.resolve_local(views, srt.vector_tx, p, depth);
+  imageStoreFast(srt.output_img, int3(p, 0), motion * float4(float2(size), float2(size)));
+}
+
 struct CapturePreFX {
   [[sampler(0)]] sampler2D input_tx;
   [[sampler(1)]] sampler2D outline_tx;
@@ -1803,6 +1835,7 @@ PipelineCompute eevee_film_comp_panoramic(eevee::film::accumulate_comp,
                                               .use_panoramic = true,
                                           });
 PipelineCompute eevee_film_pre_fx_capture(eevee::film::capture_pre_fx);
+PipelineCompute eevee_filter_graph_vector(eevee::film::filter_vector);
 PipelineGraphic eevee_film_frag(eevee::film::fullscreen_vert,
                                 eevee::film::accumulate_or_display_frag,
                                 eevee::film::FilmConstants{

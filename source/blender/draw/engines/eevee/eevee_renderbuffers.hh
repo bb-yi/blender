@@ -86,6 +86,7 @@ class RenderBuffers {
   }
 
   void init();
+  int source_layer(int source) const;
 
   /* Acquire render buffers and return the number of persistent textures recreated. */
   int acquire(int2 extent);
