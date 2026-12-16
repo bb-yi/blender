@@ -161,6 +161,7 @@ enum class TelemetryStageId : uint8_t {
   ShaderWait, SampleWork, ShadowReadback, PlanarCapture, GeometryLines, ScreenOutline, ShadowRender,
   SampleQueueWait, SampleSubmit, PassReadback,
   ScreenDisplace,
+  NPRGraph,
   Count,
 };
 

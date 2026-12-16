@@ -3055,7 +3055,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
     }
     if (!local_images_.is_empty()) {
-      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
+      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::NPRGraph);
       render_local_images(render_view, extent, local_owner);
       combined_fb.bind();
     }

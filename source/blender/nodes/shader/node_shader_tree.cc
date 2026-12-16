@@ -1100,7 +1100,45 @@ bNodeTree *npr_binding_get(bNodeTree *ntree)
 bNodeTree *npr_tree_get(bNodeTree *ntree)
 {
   bNodeTree *tree = npr_binding_get(ntree);
-  return tree && tree->type == NTREE_SHADER ? tree : nullptr;
+  if (!tree || tree->type == NTREE_SHADER) {
+    return tree;
+  }
+  if (tree->type != NTREE_NPR_GRAPH) {
+    return nullptr;
+  }
+  /* A wrapped geometry shader needs no local images. Resolve the active output only. */
+  tree->ensure_topology_cache();
+  const bNode *end = nullptr;
+  for (const bNode *node : tree->nodes_by_type("NPRGraphNodeOutput"_ustr)) {
+    if (!node->is_muted() && (!end || (node->flag & NODE_DO_OUTPUT))) {
+      end = node;
+    }
+  }
+  if (!end || !end->input_socket(0).is_logically_linked()) {
+    return nullptr;
+  }
+  const bNodeSocket &output = *end->input_socket(0).logically_linked_sockets().first();
+  const bNode &pass = output.owner_node();
+  if (pass.type_legacy != NPR_GRAPH_PASS || !pass.id || output.index() != 0 ||
+      pass.custom1 != 0 || pass.custom3 != 1.0f)
+  {
+    return nullptr;
+  }
+  auto *shader = reinterpret_cast<bNodeTree *>(pass.id);
+  shader->ensure_topology_cache();
+  if (!shader->nodes_by_type("ShaderNodeNPR_PassInput"_ustr).is_empty() ||
+      !shader->nodes_by_type("ShaderNodeNPR_RegionInfo"_ustr).is_empty())
+  {
+    return nullptr;
+  }
+  for (const bNodeSocket *input : pass.input_sockets()) {
+    for (const bNodeSocket *source : input->logically_linked_sockets()) {
+      if (source->owner_node().type_legacy != NPR_GRAPH_INPUT) {
+        return nullptr;
+      }
+    }
+  }
+  return shader;
 }
 
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)
