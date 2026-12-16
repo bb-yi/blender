@@ -4,9 +4,9 @@
 
 1. 在 EEVEE 场景用 Shift+A → Empty → Decal 添加投射盒。为它选择普通 Surface 材质，将盒子放到网格表面。局部 -Z 沿箭头方向投射，XY 对应 0 到 1 的 UV。用 Size 限制投射范围，用 Sort Order 控制叠放次序。数值大的后绘制。Outliner 的 Decals 筛选项可单独控制列表显示。
 2. 默认使用完整材质。将图像颜色连接到 Principled 的 Base Color，遮罩连接到 Alpha。也可通过 Transparent BSDF 与 Mix Shader 制作遮罩。Blend Factor 乘以材质有效 Alpha，控制贴花与可见表面的混合比例。
-3. 在贴花数据面板或贴花材质的 Settings → Surface 中编辑共享设置。需要湿迹时开启 Individual Channels，只勾选 Roughness 并调整影响系数。展开 Object Overrides，第一列决定该项是否由对象覆盖，第二列控制写入，滑块调整影响系数。接收网格的 Object Properties → Visibility → Receives Decals 控制整个对象，接收材质的 Settings → Surface → Decal Response 按材质槽限制通道。
-4. 需要覆盖已有凹凸时使用默认贴花法向，贴花 Normal 留空，遮罩内部取 1。Combine Normal 保留底层凹凸并叠加贴花细节。用单张灰度图时，将其接入 Bump 的 Height，再将 Bump 输出接到 BSDF 的 Normal。Invert 反转凹凸。需要视差时用 Image to Closure 提供高度，Parallax 的 UV 输出同时驱动底色、遮罩和法线贴图。
-5. 在 Decal Info 中取 Edge Distance 和 Facing，经 Map Range 或 Color Ramp 处理后乘进材质 Alpha。Edge Distance 从盒子 XY 边缘的 0 变化到中心的 1，Depth 从入射侧的 0 变化到远侧的 1。Screen Size 表示投影包围框较长边相对于视图的比例。[节点实现](../../source/blender/gpu/shaders/material/gpu_shader_material_decal_info.bsl.hh)
+3. 在材质属性 → 贴花写入中编辑共享设置。制作湿迹时选择「按通道」，点击糙度旁的「仅此」，调低贴花材质的糙度。需要单独调整一个贴花时，在数据属性展开「当前物体覆盖」。选择「继承」跟随共享材质，「关闭」阻止写入，「写入」单独调整影响系数。接收网格的物体属性 → 可见性 → 接收贴花控制整个物体，接收材质的设置 → 表面 → 贴花接收通道控制各材质槽。
+4. 需要覆盖已有凹凸时使用默认的「替换」，贴花 Normal 留空，遮罩内部取 1。法向选「合并」可以保留底层凹凸并叠加贴花细节。用单张灰度图时，将其接入 Bump 的 Height，再将 Bump 输出接到 BSDF 的 Normal。Invert 反转凹凸。需要视差时用 Image to Closure 提供高度，Parallax 的 UV 输出同时驱动底色、遮罩和法线贴图。
+5. 「贴花信息」的「UV 边距」从投射平面 XY 边缘的 0 变化到中心的 1。「表面边距」沿接收面切平面测量到投射盒最近截边的世界空间距离，包括斜切时的前后盖。曲面按局部切平面近似。默认单位下将表面边距从 0～0.05 映射到 0～1，启用钳制，乘进材质 Alpha，即可制作 5 cm 的羽化。「投射深度」从入射侧的 0 变化到远侧的 1。「屏幕占比」取投影包围框宽高占视图比例的较大值。[边距测试](../../tests/python/npr/decal/test_edge_distance.py)
 6. 散布时将 Object Info 的 As Instance 打开，连接 Instance on Points。用 Store Named Attribute 在实例域写入任意名称，在材质 Attribute 节点选择 Instancer 并填写同名属性。Object 类型用于原型对象属性。保持实例引用，Realize Instances 会消除 Empty 投射器。[实例及通道测试](../../tests/python/npr/decal/test_render.py)
 
 ## 为什么在可见性之后合成

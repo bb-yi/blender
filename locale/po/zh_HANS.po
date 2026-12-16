@@ -172082,3 +172082,227 @@ msgstr "相位混合"
 
 msgid "Blend between Anisotropy (0) and Secondary Anisotropy (1)"
 msgstr "设为 0 时仅使用原各向异性，设为 1 时仅使用第二各向异性，中间值按比例混合"
+
+msgid "Decal Material"
+msgstr "贴花材质"
+
+msgid "Surface material projected by this empty"
+msgstr "由此空物体投射的表面材质"
+
+msgid "Local width, height and depth of the projection box"
+msgstr "投射盒的局部宽度、高度和深度"
+
+msgid "Higher values project over lower values"
+msgstr "数值越大，贴花越靠上层"
+
+msgid "Multiply the projected material's alpha by this factor"
+msgstr "将该系数与贴花材质的有效 Alpha 相乘，控制混合强度"
+
+msgid "Decal Write"
+msgstr "贴花写入"
+
+msgid "Surface data written by this projector"
+msgstr "选择贴花可以修改的表面属性"
+
+msgid "Override this part of the material's decal settings"
+msgstr "仅在此物体上覆盖材质的对应设置"
+
+msgid "Reflection Color"
+msgstr "反射颜色"
+
+msgid "Receives Decals"
+msgstr "接收贴花"
+
+msgid "Receive projected EEVEE decals"
+msgstr "允许此物体接收 EEVEE 投射贴花"
+
+msgid "Allow projected decals to affect this channel"
+msgstr "允许贴花修改此材质的该通道"
+
+msgid "Contribution of this channel to the receiving surface"
+msgstr "控制此通道对接收表面的影响程度"
+
+msgid "Write this channel to the receiving surface"
+msgstr "将此通道写入接收表面"
+
+msgid "Individual Channels"
+msgstr "按通道"
+
+msgid "Adjust individual contributions instead of mixing the complete surface"
+msgstr "分别设置各通道的写入开关和影响系数"
+
+msgid "Combine Normal"
+msgstr "叠加法向"
+
+msgid "Layer projected normal detail over the receiver normal"
+msgstr "保留接收面的凹凸并叠加贴花的法向细节"
+
+msgid "Add Emission"
+msgstr "叠加自发光"
+
+msgid "Add light to the existing emission"
+msgstr "将贴花的自发光加到接收面的自发光上"
+
+msgid "Show Decals"
+msgstr "显示贴花"
+
+msgid "Show decal projectors"
+msgstr "在大纲视图中显示贴花物体"
+
+msgid "Decal"
+msgstr "贴花"
+
+msgid "Decals"
+msgstr "贴花"
+
+msgid "Decal Info"
+msgstr "贴花信息"
+
+msgid "Decal Response"
+msgstr "贴花接收通道"
+
+msgid "Object Overrides"
+msgstr "当前物体覆盖"
+
+msgid "Project a material along local -Z"
+msgstr "沿局部 −Z 轴投射材质"
+
+msgid "Decal material failed to compile"
+msgstr "贴花材质编译失败"
+
+msgid "Decal material uses unsupported transmission, SSS, Shader to RGB or NPR"
+msgstr "贴花材质使用了暂不支持的透射、次表面散射、着色器转 RGB 或 NPR 功能"
+
+msgid "Projection coordinates, surface orientation and distances for EEVEE decals"
+msgstr "提供 EEVEE 贴花的投射坐标、表面朝向和距离信息"
+
+msgid "Edge Distance"
+msgstr "UV 边距"
+
+msgid "Screen Size"
+msgstr "屏幕占比"
+
+msgid "Decal Settings"
+msgstr "贴花设置"
+
+msgid "Projected surface contribution"
+msgstr "贴花对接收表面的影响"
+
+msgid "UV Edge Distance"
+msgstr "UV 边距"
+
+msgid "Surface Edge Distance"
+msgstr "表面边距"
+
+msgid "Projection Direction"
+msgstr "投射方向"
+
+msgid "Projection Depth"
+msgstr "投射深度"
+
+msgid "Projected XY coordinates from 0 to 1"
+msgstr "投射平面的 XY 坐标，范围为 0 到 1"
+
+msgid "Normalized position in the projection box"
+msgstr "在投射盒内的归一化位置"
+
+msgid "World position of the receiving surface"
+msgstr "接收表面在世界空间中的位置"
+
+msgid "Receiver normal before bump mapping"
+msgstr "应用凹凸贴图前的接收表面法线"
+
+msgid "Projected U direction on the surface"
+msgstr "投射到表面上的 U 方向"
+
+msgid "Projected V direction on the surface"
+msgstr "投射到表面上的 V 方向"
+
+msgid "World direction of the local negative Z axis"
+msgstr "局部负 Z 轴在世界空间中的方向"
+
+msgid "Cosine of the projection incidence angle"
+msgstr "投射方向与接收表面反向法线夹角的余弦值"
+
+msgid "Normalized distance from the UV border (0) to the center (1)"
+msgstr "从 UV 边缘到中心的归一化距离，边缘为 0，中心为 1"
+
+msgid "Depth from the near (0) to the far (1) face of the projection box"
+msgstr "投射盒内的深度，入射面为 0，远端面为 1"
+
+msgid "Relative extent of the box on screen"
+msgstr "投射盒在屏幕上宽度和高度占比的较大值"
+
+msgid "Random value per projector instance"
+msgstr "每个贴花实例的随机值"
+
+msgid "Distance in world units to the nearest box edge along the receiver tangent plane"
+msgstr "沿接收表面切平面到投射盒最近截边的距离，使用世界空间单位"
+
+msgid "Use the shared material settings"
+msgstr "使用共享材质设置"
+
+msgid "Prevent this object from writing this channel"
+msgstr "禁止当前物体写入此通道"
+
+msgid "Set the contribution for this object"
+msgstr "单独调整当前物体对此通道的影响"
+
+msgid "Decal Channel Override"
+msgstr "贴花通道覆盖"
+
+msgid "Choose how this object overrides a decal channel"
+msgstr "选择当前物体如何覆盖贴花通道"
+
+msgid "Projection Size"
+msgstr "投射尺寸"
+
+msgid "Width X"
+msgstr "宽度 X"
+
+msgid "Height Y"
+msgstr "高度 Y"
+
+msgid "Depth Z"
+msgstr "深度 Z"
+
+msgid "Only This Channel"
+msgstr "仅此通道"
+
+msgid "Write only the selected channel on all decals using this material"
+msgstr "使用该材质的所有贴花仅写入所选通道"
+
+msgid "Shared Material"
+msgstr "共享材质"
+
+msgid "Blended surfaces skip decals"
+msgstr "混合模式的表面不接收贴花"
+
+msgid "Decals disabled on this object"
+msgstr "此物体已关闭贴花接收"
+
+msgid "Full Material"
+msgstr "完整材质"
+
+msgid "Mix the complete surface"
+msgstr "混合完整的表面材质"
+
+msgid "Adjust each channel separately"
+msgstr "单独调整每个通道的影响系数"
+
+msgid "Replace the receiver normal"
+msgstr "替换接收表面的法向"
+
+msgid "Replace the receiver emission"
+msgstr "替换接收表面的自发光"
+
+msgid "Only"
+msgstr "仅此"
+
+msgctxt "Operator"
+msgid "Decal Channel Override"
+msgstr "贴花通道覆盖"
+
+msgctxt "Operator"
+msgid "Only This Channel"
+msgstr "仅此通道"

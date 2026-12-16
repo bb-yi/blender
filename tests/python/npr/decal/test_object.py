@@ -38,6 +38,27 @@ material.decal_settings.add_emission = True
 duplicate = decal.copy()
 bpy.context.collection.objects.link(duplicate)
 assert material.users == 2
+settings = material.decal_settings
+assert settings.write_mode == 'FULL' and settings.emission_mode == 'ADD'
+settings.roughness = 0.375
+with bpy.context.temp_override(material=material):
+    assert bpy.ops.material.decal_solo(channel='roughness') == {'FINISHED'}
+assert settings.write_mode == 'CHANNELS' and settings.write_roughness
+assert not any((settings.write_diffuse, settings.write_reflection, settings.write_normal, settings.write_emission))
+assert bpy.ops.object.decal_override(channel='roughness', mode='WRITE') == {'FINISHED'}
+assert decal.decal_settings.roughness == 0.375 and decal.decal_override_roughness
+decal.decal_settings.roughness = 0.0
+assert not duplicate.decal_override_roughness and duplicate.decal_material.decal_settings.roughness == 0.375
+assert bpy.ops.object.decal_override(channel='roughness', mode='OFF') == {'FINISHED'}
+assert decal.decal_override_roughness and not decal.decal_settings.write_roughness
+assert bpy.ops.object.decal_override(channel='roughness', mode='WRITE') == {'FINISHED'}
+assert decal.decal_settings.write_roughness and decal.decal_settings.roughness == 0.0
+assert bpy.ops.object.decal_override(channel='roughness', mode='INHERIT') == {'FINISHED'}
+assert not decal.decal_override_roughness
+settings.write_mode = 'FULL'
+assert not settings.use_channels
+decal.decal_settings.normal_mode = 'COMBINE'
+assert decal.decal_settings.combine_normal
 duplicate.empty_display_type = 'CUBE'
 assert duplicate.active_material is None
 duplicate.empty_display_type = 'DECAL'
@@ -53,6 +74,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert tuple(decal.decal_size) == (3, 2, 1)
     assert decal.decal_opacity == 0.5 and decal.decal_sort_order == -2
     assert decal.decal_override_normal and decal.decal_settings.normal == 0.25
+    assert decal.decal_settings.normal_mode == 'COMBINE'
+    assert decal.decal_material.decal_settings.write_mode == 'FULL'
     assert decal.decal_material.decal_settings.add_emission
     material = bpy.data.materials['Paint']
     assert decal.decal_material == material and material.users == 1

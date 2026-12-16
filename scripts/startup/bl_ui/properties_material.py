@@ -9,6 +9,7 @@ from rna_prop_ui import PropertyPanel
 from bpy_extras.node_utils import find_node_input
 
 from bl_ui.space_properties import PropertiesAnimationMixin
+from .properties_data_empty import CHANNEL_ITEMS, DECAL_CHANNELS, draw_decal_modes
 
 
 class MATERIAL_MT_context_menu(Menu):
@@ -179,6 +180,59 @@ def draw_stencil_mask_bits(layout, mat, label, mask_property):
     row = layout.row(heading=label, align=True)
     for bit in reversed(range(4)):
         row.prop(mat, mask_property, index=bit, text=str(bit), toggle=True)
+
+
+class MATERIAL_OT_decal_solo(bpy.types.Operator):
+    """Write only the selected channel on all decals using this material"""
+    bl_idname = "material.decal_solo"
+    bl_label = "Only This Channel"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    channel: bpy.props.EnumProperty(items=CHANNEL_ITEMS)
+
+    @classmethod
+    def poll(cls, context):
+        mat = getattr(context, "material", None)
+        return mat and mat.is_editable
+
+    def execute(self, context):
+        settings = context.material.decal_settings
+        settings.use_channels = True
+        for channel in DECAL_CHANNELS:
+            setattr(settings, "write_" + channel, self.channel == channel)
+        return {'FINISHED'}
+
+
+class EEVEE_MATERIAL_PT_decal(MaterialButtonsPanel, Panel):
+    bl_label = "Decal Write"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return (super().poll(context) and ob and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_decorate = False
+        settings = context.material.decal_settings
+        if context.material.users > 1:
+            layout.label(text="Shared Material", icon='LINKED')
+        layout.prop(settings, "write_mode", expand=True)
+        for channel in DECAL_CHANNELS:
+            if settings.use_channels:
+                row = layout.row(align=True)
+                toggle = "write_" + channel
+                row.prop(settings, toggle, text="")
+                value = row.row(align=True)
+                value.active = getattr(settings, toggle)
+                value.prop(settings, channel, slider=True)
+                button = row.row(align=True)
+                button.ui_units_x = 2.6
+                button.operator("material.decal_solo", text="Only", text_ctxt=i18n_contexts.default).channel = channel
+                if not value.active:
+                    continue
+            draw_decal_modes(layout, settings, channel)
 
 
 class EEVEE_MATERIAL_PT_surface(MaterialButtonsPanel, Panel):
@@ -476,19 +530,18 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
 
         draw_material_surface_settings(layout, mat)
         ob = context.object
-        if ob and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL':
-            from .properties_data_empty import draw_decal_channels
-            settings = mat.decal_settings
-            layout.prop(settings, "use_channels", text="Individual Channels")
-            if settings.use_channels:
-                draw_decal_channels(layout, settings)
-            layout.prop(settings, "combine_normal")
-            layout.prop(settings, "add_emission")
-        elif mat.surface_render_method == 'DITHERED':
-            from .properties_data_empty import DECAL_CHANNELS
-            col = layout.column(heading="Decal Response")
-            for channel in DECAL_CHANNELS:
-                col.prop(mat, "decal_receive_" + channel)
+        if ob and ob.type == 'MESH':
+            header, body = layout.panel("decal_response", default_closed=True)
+            header.label(text="Decal Response")
+            if body:
+                if mat.surface_render_method != 'DITHERED':
+                    body.label(text="Blended surfaces skip decals", icon='INFO')
+                    return
+                if not ob.receives_decals:
+                    body.label(text="Decals disabled on this object", icon='INFO')
+                body.use_property_split = False
+                for channel in DECAL_CHANNELS:
+                    body.prop(mat, "decal_receive_" + channel)
 
 
 class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):
@@ -667,10 +720,12 @@ class MATERIAL_PT_animation(MaterialButtonsPanel, Panel, PropertiesAnimationMixi
 
 
 classes = (
+    MATERIAL_OT_decal_solo,
     MATERIAL_MT_context_menu,
     MATERIAL_UL_matslots,
     MATERIAL_PT_preview,
     EEVEE_MATERIAL_PT_context_material,
+    EEVEE_MATERIAL_PT_decal,
     EEVEE_MATERIAL_PT_surface,
     EEVEE_MATERIAL_PT_volume,
     EEVEE_MATERIAL_PT_displacement,

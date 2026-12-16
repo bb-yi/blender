@@ -1213,6 +1213,36 @@ static void rna_def_decal_settings(BlenderRNA *brna)
   toggle("use_channels", "Individual Channels", "Adjust individual contributions instead of mixing the complete surface");
   toggle("combine_normal", "Combine Normal", "Layer projected normal detail over the receiver normal");
   toggle("add_emission", "Add Emission", "Add light to the existing emission");
+
+  /* Enum views of the same saved flags, keeping existing animation paths valid. */
+  static const EnumPropertyItem write_modes[] = {
+      {0, "FULL", 0, "Full Material", "Mix the complete surface"},
+      {1, "CHANNELS", 0, "Individual Channels", "Adjust each channel separately"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem normal_modes[] = {
+      {0, "REPLACE", 0, "Replace", "Replace the receiver normal"},
+      {1, "COMBINE", 0, "Combine", "Layer projected normal detail over the receiver normal"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem emission_modes[] = {
+      {0, "REPLACE", 0, "Replace", "Replace the receiver emission"},
+      {1, "ADD", 0, "Add", "Add light to the existing emission"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  const auto mode = [srna](const char *name,
+                           const char *field,
+                           const char *label,
+                           const EnumPropertyItem *items) {
+    PropertyRNA *p = RNA_def_property(srna, name, PROP_ENUM, PROP_NONE);
+    RNA_def_property_enum_sdna(p, nullptr, field);
+    RNA_def_property_enum_items(p, items);
+    RNA_def_property_ui_text(p, label, "");
+    RNA_def_property_update(p, 0, "rna_DecalSettings_update");
+  };
+  mode("write_mode", "use_channels", "Decal Write", write_modes);
+  mode("normal_mode", "combine_normal", "Normal", normal_modes);
+  mode("emission_mode", "add_emission", "Emission", emission_modes);
 }
 
 void RNA_def_material(BlenderRNA *brna)
