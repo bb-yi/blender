@@ -341,6 +341,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     struct Region {
       TextureFromPool coverage{"NPR.Region.Coverage"};
       TextureFromPool offsets{"NPR.Region.Source"};
+      Map<int2, std::unique_ptr<NPRRegionTiles>> tile_sets;
     };
     struct Resource {
       std::shared_ptr<TextureFromPool> texture;
@@ -464,10 +465,33 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
         source = std::addressof(packed);
       }
+      /* Validity is independent of opacity and shader parameters. The same region can serve
+       * all passes at a given resolution, including consumers on different branches. */
+      auto &tiles = result.region->tile_sets.lookup_or_add_cb(result.resolution, [&]() {
+        auto set = std::make_unique<NPRRegionTiles>();
+        const int2 grid = math::divide_ceil(result.resolution, int2(16));
+        set->active.resize(ceil_to_multiple_u(grid.x * grid.y, 4));
+        set->command.clear_to_zero();
+        PassSimple classify("NPR.Region.Classify");
+        classify.init();
+        classify.barrier(GPU_BARRIER_BUFFER_UPDATE | GPU_BARRIER_SHADER_STORAGE);
+        classify.shader_set(inst_.shaders.static_shader_get(NPR_TILES));
+        classify.bind_texture("region_tx", result.region->coverage.gpu_texture());
+        classify.push_constant("target_size", result.resolution);
+        classify.bind_ssbo("npr_tiles", &set->active);
+        classify.bind_ssbo("draw_args", &set->command);
+        classify.dispatch(grid);
+        classify.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
+        inst_.manager->submit(classify);
+        return set;
+      });
+      /* Empty tiles are never rasterized. Filtered reads outside the region see transparent black. */
+      result.texture->clear(float4(0.0f));
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
       inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
                                                *source, *result.texture, result.region->coverage,
                                                result.region->offsets, origin, size,
-                                               result.resolution, step.node->custom1);
+                                               result.resolution, step.node->custom1, *tiles);
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];
         if (--resource.remaining == 0) {

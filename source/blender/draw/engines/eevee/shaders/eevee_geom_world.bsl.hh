@@ -10,6 +10,9 @@
 
 #include "draw_model.bsl.hh"
 #include "draw_view.bsl.hh"
+#ifdef MAT_NPR_TILES
+#  include "eevee_nodetree_vert_lib.bsl.hh"
+#endif
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 #include "eevee_uniform.bsl.hh"
@@ -33,11 +36,21 @@ namespace eevee {
     motion.next = float3(0.0f);
   }
 
+#ifdef MAT_NPR_TILES
+  uint tile = npr_tile_index(vert_id / 6);
+  int2 origin = int2(int(tile & 65535u), int(tile >> 16u)) * 16;
+  int corner_id = vert_id % 6;
+  int2 corner = int2(int(corner_id == 1 || corner_id == 2 || corner_id == 4),
+                     int(corner_id == 2 || corner_id == 4 || corner_id == 5));
+  float2 ndc = 2.0f * float2(origin + corner * 16) / float2(npr_tile_extent()) - 1.0f;
+  out_position = float4(ndc, 1.0f, 1.0f);
+#else
   /* Full-screen triangle. */
   int v = vert_id % 3;
   float x = float((v & 1) << 2) - 1.0f;
   float y = float((v & 2) << 1) - 1.0f;
   out_position = float4(x, y, 1.0f, 1.0f);
+#endif
 
   const ViewMatrices view = views.get(0);
 #if defined(MAT_GBUFFER_WORLD_SURFACE) || defined(MAT_GBUFFER_WORLD_SKY)

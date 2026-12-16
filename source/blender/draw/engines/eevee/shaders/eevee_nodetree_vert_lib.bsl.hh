@@ -10,6 +10,9 @@
 /* Note: Only included if there is a nodetree eval in the vertex shader. */
 #include "eevee_nodetree_lib.bsl.hh"
 
+uint npr_tile_index(int /*index*/) { return 0u; }
+int2 npr_tile_extent() { return int2(1); }
+
 /* Loading of the attributes into GlobalData. */
 void attrib_load(MeshVertex /*domain*/) {}
 void attrib_load(PointCloudPoint /*domain*/) {}

@@ -10,6 +10,16 @@
 
 #include "gpu_shader_create_info.hh"
 
+GPU_SHADER_CREATE_INFO(eevee_npr_tiles)
+DO_STATIC_COMPILATION()
+LOCAL_GROUP_SIZE(16, 16, 1)
+SAMPLER(0, usampler2D, region_tx)
+STORAGE_BUF(0, write, uint, npr_tiles[])
+STORAGE_BUF(1, read_write, uint, draw_args[])
+PUSH_CONSTANT(int2, target_size)
+COMPUTE_SOURCE("eevee_npr_tiles_comp.glsl")
+GPU_SHADER_CREATE_END()
+
 GPU_SHADER_CREATE_INFO(eevee_npr_local_image)
 DO_STATIC_COMPILATION()
 LOCAL_GROUP_SIZE(8, 8, 1)

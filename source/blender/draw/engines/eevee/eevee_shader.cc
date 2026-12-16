@@ -1290,6 +1290,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_resolve";
     case NPR_LAYER_VOLUME:
       return "eevee_volume_layer_resolve";
+    case NPR_TILES:
+      return "eevee_npr_tiles";
     case NPR_LOCAL_IMAGE:
       return "eevee_npr_local_image";
     case VOLUME_SCATTER:
@@ -2126,6 +2128,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const GPUGraphOutput &color_graph = codegen.gbuffer[evaluate_external ? external_channel :
                                                                          GPU_GBUFFER_COLOR];
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
+  if (GPU_material_npr_pass_outputs(gpumat)) {
+    info.define("MAT_NPR_TILES");
+    info.storage_buf(6, Qualifier::read, "uint", "npr_tiles[]");
+    info.push_constant(gpu::shader::Type::int2_t, "npr_target_size");
+  }
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
   const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
@@ -3366,6 +3373,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   std::stringstream vert_gen, frag_gen;
+  if (GPU_material_npr_pass_outputs(gpumat)) {
+    vert_gen << "uint npr_tile_index(int index) { return npr_tiles[index]; }\n"
+                "int2 npr_tile_extent() { return npr_target_size; }\n";
+  }
 
   if (do_vertex_attrib_load) {
     vert_gen << global_vars.str() << "void attrib_load(" << domain_type_vert << " domain)"

@@ -13,6 +13,7 @@
 
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
+#include "draw_pass.hh"
 
 #include "BLI_map.hh"
 #include "BLI_vector.hh"
@@ -39,6 +40,11 @@ using FilterObjectInfoBuf = draw::UniformArrayBuffer<FilterObjectInfoData, FILTE
 using FilterGraphInputHandleBuf =
     draw::UniformArrayBuffer<FilterGraphInputHandleData, FILTER_GRAPH_INPUT_MAX>;
 class Instance;
+
+struct NPRRegionTiles {
+  draw::StorageArrayBuffer<uint, 4, true> active{"NPR.Region.ActiveTiles"};
+  DrawIndirectBuf command{"NPR.Region.Draw"};
+};
 
 class FilterMaterialModule {
  private:
@@ -107,7 +113,8 @@ class FilterMaterialModule {
                    int local_domain,
                    int2 local_extent = int2(0),
                    gpu::Texture *coverage = nullptr,
-                   gpu::Texture *offsets = nullptr);
+                   gpu::Texture *offsets = nullptr,
+                   NPRRegionTiles *tiles = nullptr);
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
@@ -119,7 +126,7 @@ class FilterMaterialModule {
   void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
                          Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
                          gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
-                         int2 resolution, int domain);
+                         int2 resolution, int domain, NPRRegionTiles &tiles);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;
