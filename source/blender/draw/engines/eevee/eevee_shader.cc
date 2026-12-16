@@ -2961,6 +2961,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   const eGPUMaterialNPRFeature npr_features = GPU_material_npr_features_get(gpumat);
+  if (GPU_material_npr_pass_outputs(gpumat) && (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT)) {
+    add_create_info_and_reserve(info, slots, "eevee_filter_npr_lighting");
+  }
   if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR) &&
       ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && geometry_type == MAT_GEOM_MESH &&
       GPU_viewport_hardware_raytracing_support() &&
@@ -3551,6 +3554,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       dependencies_set.add("eevee_surf_bake_color_frag.glsl");
     }
     if (pipeline_type == MAT_PIPE_FILTER) {
+      if (GPU_material_npr_pass_outputs(gpumat) && (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT)) {
+        dependencies_set.add("eevee_deferred_combine_lib.glsl");
+      }
       dependencies_set.add("eevee_filter_material_frag.glsl");
     }
     if (world_surface) {

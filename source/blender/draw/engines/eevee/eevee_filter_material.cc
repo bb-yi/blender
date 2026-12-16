@@ -1420,6 +1420,9 @@ void FilterMaterialModule::draw_filter(draw::View &view,
     update_filter_object_mask_buffer(entry.gpumat);
   }
   pass.material_set(*inst_.manager, entry.gpumat);
+  if (local_domain && (GPU_material_npr_features_get(entry.gpumat) & GPU_MAT_NPR_DEFERRED_LIGHT)) {
+    inst_.pipelines.deferred.bind_local_lighting(pass);
+  }
   pass.push_constant("filter_local_origin", origin);
   pass.push_constant("filter_local_domain", local_domain);
   pass.push_constant("filter_reference_layer", entry.reference_layer);

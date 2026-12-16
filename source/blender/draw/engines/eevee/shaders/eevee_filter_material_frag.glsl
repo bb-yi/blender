@@ -277,6 +277,24 @@ void filter_surface_init(ShadingData &sd)
   sd.ray_length = distance(sd.P, drw_view_position());
 }
 
+#ifdef MAT_FILTER_NPR_LIGHTING
+bool filter_is_deferred_light(TextureHandle tex)
+{
+  return tex.type >= TEX_HANDLE_DIFFUSE_COLOR && tex.type <= TEX_HANDLE_SPECULAR_INDIRECT;
+}
+
+float4 filter_deferred_light(float2 uv, uint type)
+{
+  int2 p = filter_graph_source_texel(uv, textureSize(depth_tx, 0));
+  if (reverse_z::read(texelFetch(depth_tx, p, 0).r) >= 1.0f) {
+    return float4(0.0f);
+  }
+  DeferredCombine dc = deferred_combine(p);
+  deferred_combine_clamp(dc);
+  return float4(deferred_light_component(dc, type), 1.0f);
+}
+#endif
+
 float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 offset, bool texel_offset)
 {
   int source_kind = TextureHandle_source_kind(tex);
@@ -290,6 +308,11 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
   if (filter_local_domain != 0 && tex.type == TEX_HANDLE_SCENE && tex.index != 0) {
     pixel -= filter_region_data().xy;
   }
+#ifdef MAT_FILTER_NPR_LIGHTING
+  if (filter_is_deferred_light(tex)) {
+    pixel -= filter_region_data().xy;
+  }
+#endif
   float2 uv = pixel / float2(output_extent);
   if (texel_offset) {
     uv += offset / float2(output_extent);
@@ -301,7 +324,11 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
     return filter_local_sample(uv, tex.index);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
-
+#ifdef MAT_FILTER_NPR_LIGHTING
+  if (filter_is_deferred_light(tex)) {
+    return filter_deferred_light(uv, tex.type);
+  }
+#endif
   switch (tex.type) {
     case TEX_HANDLE_RP_COLOR: {
       int2 extent = int2(textureSize(rp_color_tx, 0).xy);
@@ -379,6 +406,11 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
     return filter_local_sample(uv, tex.index);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
+#ifdef MAT_FILTER_NPR_LIGHTING
+  if (filter_is_deferred_light(tex)) {
+    return filter_deferred_light(uv, tex.type);
+  }
+#endif
   switch (tex.type) {
     case TEX_HANDLE_RP_COLOR: {
       int2 extent = int2(textureSize(rp_color_tx, 0).xy);

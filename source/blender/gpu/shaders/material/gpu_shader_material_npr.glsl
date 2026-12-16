@@ -373,6 +373,14 @@ void npr_input(TextureHandle &combined_color,
   emission = TextureHandle_new(TEX_HANDLE_SCENE, 5);
   normal = TextureHandle_new(TEX_HANDLE_SCENE, 2);
   position = TextureHandle_new(TEX_HANDLE_SCENE, 4);
+#    ifdef MAT_FILTER_NPR_LIGHTING
+  diffuse_color = TextureHandle_new(TEX_HANDLE_DIFFUSE_COLOR, 0);
+  diffuse_direct = TextureHandle_new(TEX_HANDLE_DIFFUSE_DIRECT, 0);
+  diffuse_indirect = TextureHandle_new(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
+  specular_color = TextureHandle_new(TEX_HANDLE_SPECULAR_COLOR, 0);
+  specular_direct = TextureHandle_new(TEX_HANDLE_SPECULAR_DIRECT, 0);
+  specular_indirect = TextureHandle_new(TEX_HANDLE_SPECULAR_INDIRECT, 0);
+#    endif
 #  endif
 #endif
 }

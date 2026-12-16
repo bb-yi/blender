@@ -860,6 +860,7 @@ class DeferredPipeline {
     return opaque_layer_.surface_layer_count_;
   }
   void sync_local_images(const ObjectHandle &object, const MaterialArray &materials);
+  void bind_local_lighting(PassSimple &pass);
   bool uses_local_images() const
   {
     return !opaque_layer_.local_images_.is_empty();

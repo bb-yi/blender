@@ -28,12 +28,6 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_npr)
 #define TEX_HANDLE_RP_VALUE 2u
 #define TEX_HANDLE_SCENE 30u
 #define TEX_HANDLE_COMBINED_COLOR 10u
-#define TEX_HANDLE_DIFFUSE_COLOR 11u
-#define TEX_HANDLE_DIFFUSE_DIRECT 12u
-#define TEX_HANDLE_DIFFUSE_INDIRECT 13u
-#define TEX_HANDLE_SPECULAR_COLOR 14u
-#define TEX_HANDLE_SPECULAR_DIRECT 15u
-#define TEX_HANDLE_SPECULAR_INDIRECT 16u
 #define TEX_HANDLE_POSITION 17u
 #define TEX_HANDLE_NORMAL 18u
 #define TEX_HANDLE_BACK_COMBINED_COLOR 19u
@@ -467,22 +461,10 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
       switch (tex.type) {
         case TEX_HANDLE_COMBINED_COLOR:
           return texelFetch(radiance_tx, texel, 0);
-        case TEX_HANDLE_DIFFUSE_COLOR:
-          return float4(dc.diffuse_color, 0.0f);
-        case TEX_HANDLE_DIFFUSE_DIRECT:
-          return float4(dc.diffuse_direct, 0.0f);
-        case TEX_HANDLE_DIFFUSE_INDIRECT:
-          return float4(dc.diffuse_indirect, 0.0f);
-        case TEX_HANDLE_SPECULAR_COLOR:
-          return float4(dc.specular_color, 0.0f);
-        case TEX_HANDLE_SPECULAR_DIRECT:
-          return float4(dc.specular_direct, 0.0f);
-        case TEX_HANDLE_SPECULAR_INDIRECT:
-          return float4(dc.specular_indirect, 0.0f);
         case TEX_HANDLE_NORMAL:
           return float4(dc.average_normal, 0.0f);
         default:
-          return float4(0.0f);
+          return float4(deferred_light_component(dc, tex.type), 0.0f);
       }
     }
   }
@@ -564,22 +546,10 @@ float4 TextureHandle_eval_uv_impl(KernelGlobals &kg, ShadingData &sd, TextureHan
   switch (tex.type) {
     case TEX_HANDLE_COMBINED_COLOR:
       return texelFetch(radiance_tx, texel, 0);
-    case TEX_HANDLE_DIFFUSE_COLOR:
-      return float4(dc.diffuse_color, 0.0f);
-    case TEX_HANDLE_DIFFUSE_DIRECT:
-      return float4(dc.diffuse_direct, 0.0f);
-    case TEX_HANDLE_DIFFUSE_INDIRECT:
-      return float4(dc.diffuse_indirect, 0.0f);
-    case TEX_HANDLE_SPECULAR_COLOR:
-      return float4(dc.specular_color, 0.0f);
-    case TEX_HANDLE_SPECULAR_DIRECT:
-      return float4(dc.specular_direct, 0.0f);
-    case TEX_HANDLE_SPECULAR_INDIRECT:
-      return float4(dc.specular_indirect, 0.0f);
     case TEX_HANDLE_NORMAL:
       return float4(dc.average_normal, 0.0f);
     default:
-      return float4(0.0f);
+      return float4(deferred_light_component(dc, tex.type), 0.0f);
   }
 }
 

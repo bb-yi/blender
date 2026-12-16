@@ -3251,6 +3251,16 @@ void DeferredPipeline::render_early_stencil(View &view, Framebuffer &prepass_fb)
   prepass_fb.bind();
 }
 
+void DeferredPipeline::bind_local_lighting(PassSimple &pass)
+{
+  pass.bind_resources(inst_.gbuffer);
+  pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.direct_radiance_txs_);
+  for (const int i : IndexRange(3)) {
+    pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.indirect_result_.closures[i]);
+  }
+  pass.push_constant("use_split_radiance", opaque_layer_.use_split_radiance_);
+}
+
 void DeferredPipeline::begin_sync()
 {
   has_stencil_surface_writers_ = false;

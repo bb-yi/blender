@@ -21,6 +21,16 @@ UNIFORM_BUF(FILTER_OBJECT_INFO_BUF_SLOT, FilterObjectInfoData, filter_object_buf
 UNIFORM_BUF(FILTER_GRAPH_INPUT_BUF_SLOT, FilterGraphInputHandleData, filter_graph_input_buf[FILTER_GRAPH_INPUT_MAX])
 GPU_SHADER_CREATE_END()
 
+GPU_SHADER_CREATE_INFO(eevee_filter_npr_lighting)
+DEFINE("MAT_FILTER_NPR_LIGHTING")
+ADDITIONAL_INFO(eevee_gbuffer_data)
+ADDITIONAL_INFO(eevee_surf_npr_direct_radiance)
+SAMPLER(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 0, sampler2D, indirect_radiance_1_tx)
+SAMPLER(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 1, sampler2D, indirect_radiance_2_tx)
+SAMPLER(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 2, sampler2D, indirect_radiance_3_tx)
+PUSH_CONSTANT(bool, use_split_radiance)
+GPU_SHADER_CREATE_END()
+
 GPU_SHADER_CREATE_INFO(eevee_filter_material)
 DEFINE("MAT_FILTER")
 PUSH_CONSTANT(int2, filter_local_origin)

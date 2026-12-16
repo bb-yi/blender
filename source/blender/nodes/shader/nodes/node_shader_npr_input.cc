@@ -31,6 +31,12 @@ static int node_shader_gpu_npr_input(GPUMaterial *mat,
                                      GPUNodeStack *in,
                                      GPUNodeStack *out)
 {
+  for (int i = 1; i < emission_socket_index; i++) {
+    if (out[i].hasoutput) {
+      GPU_material_npr_features_add(mat, GPU_MAT_NPR_DEFERRED_LIGHT);
+      break;
+    }
+  }
   if (out[9].hasoutput) {
     GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
   }
