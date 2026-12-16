@@ -97,6 +97,14 @@ class FilterMaterialModule {
                    float threshold,
                    int2 size,
                    const std::array<Texture *, 3> &outputs);
+  void render_filter_entry(const FilterPassEntry &entry,
+                           gpu::Texture *scene_color_tx,
+                           int2 extent,
+                           int2 pass_extent,
+                           Texture &graph_input_tx,
+                           Texture &output_tx,
+                           const std::array<gpu::Texture *, 4> &direct_inputs,
+                           draw::View &view);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
   bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry);
 

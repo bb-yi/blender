@@ -105,6 +105,8 @@ set(SRC
   engines/eevee/eevee_dlss_sr.cc
   engines/eevee/dlss5_d3d12.cc
   engines/eevee/eevee_engine.cc
+  engines/eevee/eevee_filter_graph.cc
+  engines/eevee/eevee_filter_textures.cc
   engines/eevee/eevee_filter_material.cc
   engines/eevee/eevee_filter_sdf.cc
   engines/eevee/eevee_film.cc
@@ -223,6 +225,7 @@ set(SRC
   engines/eevee/dlss5_d3d12.hh
   engines/eevee/eevee_engine.h
   engines/eevee/eevee_filter_material.hh
+  engines/eevee/eevee_filter_graph.hh
   engines/eevee/eevee_filter_values.hh
   engines/eevee/eevee_film.hh
   engines/eevee/eevee_gbuffer.hh

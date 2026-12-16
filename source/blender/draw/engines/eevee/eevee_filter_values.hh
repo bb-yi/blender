@@ -19,6 +19,16 @@ class FilterValues {
   Map<const bNodeSocket *, const void *> results_;
 
  public:
+  void set(const bNodeSocket &output, const void *value)
+  {
+    results_.add_overwrite(&output, value);
+  }
+
+  void set_iteration(const bNodeSocket &output, const int iteration)
+  {
+    set(output, &scope_.construct<int>(iteration));
+  }
+
   const void *read(const bNodeSocket &socket)
   {
     for (const bNodeLink *link : socket.directly_linked_links()) {

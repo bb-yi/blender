@@ -475,6 +475,7 @@ class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
+        self.repeat_zone(layout, label="Repeat Zone")
         self.node_operator(layout, "EeveeFilterGraphNodeMaskToSDF")
         self.node_operator(layout, "EeveeFilterGraphNodeResize")
         self.node_operator(layout, "GeometryNodeSwitch")
