@@ -72,7 +72,7 @@ def main():
     error = max(abs(.25 * a + .75 * b - c) for a, b, c in zip(horizontal, vertical, mixed, strict=True))
     assert error < .002, error
     y.scale = 1
-    # Exercise the packed input path with three different producers, including a nonzero layer.
+    # Three independent allocations, including a nonzero layer in the split image.
     tree = merge.node_tree
     tree.interface.new_socket(name='Third', in_out='INPUT', socket_type='NodeSocketImage')
     inputs = next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeNPR_PassInput')
@@ -86,6 +86,23 @@ def main():
     tree.links.new(add_color.outputs[0], color)
     graph.links.new(split.outputs['Secondary'], merge.inputs['Third'])
     check('Three producers', render(), [[0, .09375, 0], [.0625, .8125, .0625], [0, .09375, 0]])
+    # The reference is half size, but both other branches and the final pass are full size.
+    # Packing those branches onto the reference grid would blur the one-pixel impulse.
+    x.scale = .5
+    merge.scale = 2
+    graph.links.new(x.outputs[0], end.inputs[0])
+    horizontal = render()
+    graph.links.new(y.outputs[0], end.inputs[0])
+    vertical = render()
+    graph.links.new(split.outputs['Secondary'], end.inputs[0])
+    third = render()
+    graph.links.new(merge.outputs[0], end.inputs[0])
+    mixed = render()
+    error = max(abs(.25 * a + .75 * b + c - v)
+                for a, b, c, v in zip(horizontal, vertical, third, mixed, strict=True))
+    print('Three grids', error, flush=True)
+    assert error < .002, error
+    x.scale = merge.scale = 1
     merge.region = 'EXTENDED_ONLY'
     merge.reference = merge.inputs['Other'].identifier
     check('Reference layer', render(), [[0, .125, 0], [0, .25, 0], [0, .125, 0]])

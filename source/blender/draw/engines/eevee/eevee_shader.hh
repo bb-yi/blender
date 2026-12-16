@@ -414,7 +414,8 @@ class ShaderModule {
                                    bool outline_shell = false,
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
                                    bool stencil_writer_surface = false,
-                                   uint32_t npr_pass_outputs = 0);
+                                   uint32_t npr_pass_outputs = 0,
+                                   int extra_inputs = 0);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
@@ -432,7 +433,8 @@ class ShaderModule {
   static gpu::TextureFormat npr_image_format(const bNodeTree &tree);
   void material_create_info_amend(GPUMaterial *mat,
                                   GPUCodegenOutput *codegen,
-                                  gpu::TextureFormat output_format);
+                                  gpu::TextureFormat output_format,
+                                  int extra_inputs);
 
   /** Only to be used by Instance constructor. */
   static ShaderModule *module_get();

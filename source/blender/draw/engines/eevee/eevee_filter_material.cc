@@ -1124,7 +1124,7 @@ void FilterMaterialModule::update_filter_object_mask_buffer(GPUMaterial *gpumat)
 }
 
 bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
-                                           bNodeTree *tree, uint32_t outputs)
+                                           bNodeTree *tree, uint32_t outputs, int extra_inputs)
 {
   if (!tree && !filter_material_is_valid(material)) {
     return false;
@@ -1145,7 +1145,8 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
                                                           MAT_PROBE_NONE,
                                                           false,
                                                           nullptr,
-                                                          false, false, nullptr, false, outputs);
+                                                          false, false, nullptr, false, outputs,
+                                                          extra_inputs);
 
   bool shader_queued = false;
   bool optimize_queued = false;
@@ -1216,10 +1217,10 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
 }
 
 GPUMaterial *FilterMaterialModule::sync_local_pass(blender::Material *material, bNodeTree *tree,
-                                                    uint32_t outputs)
+                                                    uint32_t outputs, int extra_inputs)
 {
   FilterPassEntry entry;
-  if (!sync_pass_entry(material, entry, tree, outputs)) {
+  if (!sync_pass_entry(material, entry, tree, outputs, extra_inputs)) {
     return nullptr;
   }
   if (entry.uses_aov_output) {
@@ -1371,7 +1372,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
                                              Texture &source, Texture &target, gpu::Texture *coverage,
                                              gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, int domain,
                                              NPRRegionTiles &tiles, int reference_layer,
-                                             gpu::Texture *secondary_input)
+                                             Span<gpu::Texture *> additional_inputs)
 {
   for (const int i : inputs.index_range()) {
     filter_graph_input_buf_[i] = inputs[i];
@@ -1380,7 +1381,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
   FilterPassEntry entry;
   entry.gpumat = material;
   entry.reference_layer = reference_layer;
-  entry.secondary_input = secondary_input;
+  entry.additional_inputs = additional_inputs;
   RenderBuffers &buffers = inst_.render_buffers;
   draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
               source, target, origin, domain + 1, size, coverage, offsets, &tiles);
@@ -1442,9 +1443,11 @@ void FilterMaterialModule::draw_filter(draw::View &view,
                                                GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER};
   pass.bind_texture("filter_graph_input_tx", graph_input_tx.gpu_texture(),
                     local_domain ? transparent_border : linear_sampler);
-  pass.bind_texture("filter_secondary_tx",
-                    entry.secondary_input ? entry.secondary_input : graph_input_tx.gpu_texture(),
-                    transparent_border);
+  for (const int i : entry.additional_inputs.index_range()) {
+    char name[32];
+    SNPRINTF(name, "npr_input_%d_tx", i);
+    pass.bind_texture(name, entry.additional_inputs[i], transparent_border);
+  }
   pass.bind_image(FILTER_GRAPH_OUTPUT_IMG_SLOT, &output_tx);
   pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);

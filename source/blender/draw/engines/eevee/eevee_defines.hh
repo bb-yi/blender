@@ -295,7 +295,6 @@
 #define FILTER_CRYPTOMATTE_TEX_SLOT 41
 #define SCENE_SHADOW_TEX_SLOT 42
 #define FILTER_GRAPH_INPUT_TEX_SLOT 43
-#define FILTER_SECONDARY_TEX_SLOT 42
 #define FILTER_COVERAGE_TEX_SLOT 44
 #define FILTER_ORIGIN_TEX_SLOT 45
 /* NPR material passes already use their radiance input slot. Reuse a filter-only slot

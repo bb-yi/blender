@@ -54,7 +54,7 @@ class FilterMaterialModule {
     blender::Material *material = nullptr;
     GPUMaterial *gpumat = nullptr;
     int reference_layer = 0;
-    gpu::Texture *secondary_input = nullptr;
+    Span<gpu::Texture *> additional_inputs;
     bool uses_aov_input = false;
     bool uses_aov_output = false;
     bool uses_filter_object_mask = false;
@@ -103,7 +103,7 @@ class FilterMaterialModule {
                                  int layers);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
   bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
-                       bNodeTree *tree = nullptr, uint32_t outputs = 0);
+                       bNodeTree *tree = nullptr, uint32_t outputs = 0, int extra_inputs = 0);
   void draw_filter(draw::View &view,
                    const FilterPassEntry &entry,
                    gpu::Texture *scene_color_tx,
@@ -125,12 +125,13 @@ class FilterMaterialModule {
   void init();
   void begin_sync();
   void end_sync() {}
-  GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t outputs);
+  GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t outputs,
+                               int extra_inputs);
   void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
                          Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
                          gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
                          int2 resolution, int domain, NPRRegionTiles &tiles, int reference_layer,
-                         gpu::Texture *secondary_input);
+                         Span<gpu::Texture *> additional_inputs);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;

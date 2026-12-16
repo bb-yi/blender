@@ -23,6 +23,7 @@ float4 closure_to_rgba(KernelGlobals /*kg*/, ShadingData & /*sd*/, Closure cl)
 #ifndef GPU_METAL
 float4 nodetree_filter(KernelGlobals kg, ShadingData &sd);
 void nodetree_filter_outputs(KernelGlobals kg, ShadingData &sd);
+float4 filter_local_fetch(float2 uv, int index);
 #endif
 
 #define TEXTURE_HANDLE_EVAL_DEFINED
@@ -161,11 +162,7 @@ float4 filter_local_sample(float2 uv, int layer, int source_kind)
 {
   float2 local_uv = (uv * float2(filter_graph_output_extent()) - float2(filter_local_origin)) /
                     float2(filter_local_extent);
-  /* The second producer uses the next range of layer indices. Both share screen UVs. */
-  float4 color = layer < FILTER_GRAPH_OUTPUT_MAX ?
-                     textureLod(filter_graph_input_tx, float3(local_uv, float(layer)), 0.0f) :
-                     textureLod(filter_secondary_tx,
-                                float3(local_uv, float(layer - FILTER_GRAPH_OUTPUT_MAX)), 0.0f);
+  float4 color = filter_local_fetch(local_uv, layer);
   if (source_kind == FILTER_GRAPH_SOURCE_DATA) {
     return color;
   }

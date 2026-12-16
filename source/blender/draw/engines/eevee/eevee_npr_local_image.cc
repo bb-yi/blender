@@ -24,6 +24,8 @@ struct DeferredLayer::LocalPlan {
     GPUMaterial *shader = nullptr;
     gpu::TextureFormat format = RenderBuffers::color_format;
     Vector<FilterGraphInputHandleData> handles;
+    Vector<int> additional_inputs;
+    int storage = 0;
     int consumers = 0;
     int reference = -1;
     int padding = 0;
@@ -55,6 +57,7 @@ struct DeferredLayer::LocalPlan {
     steps[0].outputs = 1;
     for (const int i : steps.index_range().drop_front(1)) {
       Step &step = steps[i];
+      step.storage = i;
       static_cast<Dependencies::Step &>(step) = std::move(dependencies.steps[i]);
       if (i == geometry) {
         step.inputs.clear();
@@ -117,7 +120,28 @@ struct DeferredLayer::LocalPlan {
       padding = math::max(padding, step.padding);
       if (step.radius) {
         step.format = steps[step.inputs.first().producer].format;
+        step.storage = steps[step.inputs.first().producer].storage;
         continue;
+      }
+      /* Layers of the same allocation share one binding, even through Image Extend.
+       * Keep the live producer index because its storage owner may already be released. */
+      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference].producer;
+      for (const int j : step.inputs.index_range()) {
+        const int producer = step.inputs[j].producer;
+        if (producer < 0 || steps[producer].storage == steps[reference].storage) {
+          continue;
+        }
+        int binding = 0;
+        for (const int other : step.additional_inputs) {
+          if (steps[producer].storage == steps[other].storage) {
+            break;
+          }
+          binding++;
+        }
+        if (binding == step.additional_inputs.size()) {
+          step.additional_inputs.append(producer);
+        }
+        step.handles[j].index = (binding + 1) * FILTER_GRAPH_OUTPUT_MAX;
       }
       auto *tree = reinterpret_cast<bNodeTree *>(step.node->id);
       step.format = ShaderModule::npr_image_format(*tree);
@@ -131,7 +155,8 @@ struct DeferredLayer::LocalPlan {
           return false;
         }
       }
-      step.shader = inst.filter_materials.sync_local_pass(&material, tree, step.outputs);
+      step.shader = inst.filter_materials.sync_local_pass(
+          &material, tree, step.outputs, step.additional_inputs.size());
       if (!step.shader) {
         return false;
       }
@@ -360,7 +385,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       inst_.manager->submit(pass);
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     };
-    int live = 0, peak = 0, copies = 0;
+    int live = 0, peak = 0, max_inputs = 0;
     size_t live_bytes = 0, peak_bytes = 0;
     const auto color_bytes = [](int2 resolution, int layers, gpu::TextureFormat format) {
       return size_t(resolution.x) * resolution.y * layers * GPU_texture_component_len(format) *
@@ -393,7 +418,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         if (input.producer < 0) {
           continue;
         }
-        handles[j].index = resources[input.producer].layer + plan.layer(input);
+        handles[j].index += resources[input.producer].layer + plan.layer(input);
         images.append(input);
       }
       if (step.radius > 0) {
@@ -431,59 +456,11 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         continue;
       }
       Texture *source = resources[reference].texture.get();
-      Texture *secondary = nullptr;
-      TextureFromPool packed("NPR.Graph.Inputs");
-      /* Extend preserves the underlying image. Only pack when the non-reference inputs
-       * themselves span multiple allocations. */
-      bool pack = false;
-      int other_layers = 0;
-      for (const LocalPlan::Image input : images) {
-        Texture *texture = resources[input.producer].texture.get();
-        if (texture != source) {
-          pack |= secondary && secondary != texture;
-          secondary = texture;
-          other_layers++;
-        }
+      Vector<gpu::Texture *> additional_inputs;
+      for (const int producer : step.additional_inputs) {
+        additional_inputs.append(resources[producer].texture->gpu_texture());
       }
-      if (secondary) {
-        if (pack) {
-          const int2 resolution = resources[reference].resolution;
-          packed.acquire_2d_array(resolution, other_layers, RenderBuffers::color_format, usage);
-          secondary = std::addressof(packed);
-          peak = math::max(peak, live + 1);
-          peak_bytes = math::max(peak_bytes, live_bytes + color_bytes(resolution, other_layers,
-                                                                      RenderBuffers::color_format));
-        }
-        Framebuffer copy_fb("NPR.Graph.InputCopy");
-        int layer = 0;
-        for (const int j : step.inputs.index_range()) {
-          const LocalPlan::Image input = step.inputs[j];
-          if (input.producer < 0 || resources[input.producer].texture.get() == source) {
-            continue;
-          }
-          if (!pack) {
-            handles[j].index += FILTER_GRAPH_OUTPUT_MAX;
-            continue;
-          }
-          copy_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(packed, layer));
-          PassSimple copy("NPR.Graph.InputCopy");
-          copy.init();
-          copy.state_set(DRW_STATE_WRITE_COLOR);
-          copy.framebuffer_set(&copy_fb);
-          copy.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_INPUT_COPY));
-          copy.bind_texture("input_tx", resources[input.producer].texture->gpu_texture(), linear);
-          copy.push_constant("input_layer", handles[j].index);
-          copy.push_constant("target_extent", resources[reference].resolution);
-          copy.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_LINEAR);
-          copy.draw_procedural(GPU_PRIM_TRIS, 1, 3);
-          inst_.manager->submit(copy);
-          handles[j].index = FILTER_GRAPH_OUTPUT_MAX + layer++;
-          copies++;
-        }
-        if (pack) {
-          GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
-        }
-      }
+      max_inputs = math::max(max_inputs, 1 + int(additional_inputs.size()));
       /* Validity is independent of opacity and shader parameters. The same region can serve
        * all passes at a given resolution, including consumers on different branches. */
       auto &tiles = result.region->tile_sets.lookup_or_add_default(result.resolution);
@@ -534,7 +511,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
                                                  result.resolution, step.node->custom1, *tiles,
                                                  !(step.outputs & 1u) ? -1 :
                                                  step.reference < 0 ? 0 : handles[step.reference].index,
-                                                 secondary ? secondary->gpu_texture() : nullptr);
+                                                 additional_inputs);
       }
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];
@@ -556,9 +533,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     }
     if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
       fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d "
-                      "color_bytes=%zu copies=%d\n",
+                      "color_bytes=%zu max_input_textures=%d\n",
               job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1,
-              peak, peak_bytes, copies);
+              peak, peak_bytes, max_inputs);
     }
   }
   GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_UPDATE);
