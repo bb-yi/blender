@@ -9,10 +9,12 @@ from pathlib import Path
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 import bpy
 import gpu
 import numpy as np
+from bl_ui import node_add_menu, node_add_menu_shader
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_npr_graph_render import scene_setup, kernel, make_graph
@@ -92,7 +94,40 @@ def verify(report):
         assert group.inputs[0].is_linked and group.outputs[0].is_linked
         assert bpy.ops.node.group_ungroup() == {'FINISHED'}
         assert any(n.bl_idname == 'NPRGraphNodePass' for n in graph.nodes)
-    report['grouping'] = True
+        report['grouping'] = True
+        assert bpy.ops.node.add_empty_group() == {'FINISHED'}
+        group = graph.nodes.active
+        assert group.bl_idname == 'NPRGraphNodeGroup' and group.node_tree.bl_idname == graph.bl_idname
+        graph.nodes.active = next(n for n in graph.nodes if n.bl_idname == 'NPRGraphNodePass')
+        assert bpy.ops.node.group_edit(exit=False) == {'FINISHED'}
+        entries = []
+
+        def operator(*args, **kwargs):
+            props = SimpleNamespace()
+            entries.append(props)
+            return props
+
+        menu = SimpleNamespace(bl_label='Input', layout=SimpleNamespace(operator=operator, separator=lambda: None),
+                               node_operator=node_add_menu.AddNodeMenu.node_operator,
+                               node_operator_with_outputs=node_add_menu.AddNodeMenu.node_operator_with_outputs,
+                               draw_menu=lambda *args: None, draw_assets_for_catalog=lambda *args: None)
+        node_add_menu_shader.NODE_MT_shader_node_input_base.draw(menu, bpy.context)
+        types = [entry.type for entry in entries]
+        for kind in ('ShaderNodeNPR_PassInput', 'ShaderNodeNPR_RegionInfo', 'ShaderNodeUVMap'):
+            assert types.count(kind) == 1, (kind, types)
+            assert bpy.ops.node.add_node(type=kind) == {'FINISHED'}
+            assert editor.edit_tree.nodes.active.bl_idname == kind
+        assert bpy.ops.node.group_edit(exit=True) == {'FINISHED'}
+    report['add_menu'] = True
+    assert bpy.ops.ed.undo_push(message='Before graph conversion') == {'FINISHED'}
+    graph_name = graph.name
+    assert bpy.ops.node.npr_graph_new() == {'FINISHED'}
+    assert material.node_tree.nodes['Material Output'].nprtree != graph
+    assert bpy.ops.ed.undo_push(message='New graph') == {'FINISHED'}
+    assert bpy.ops.ed.undo() == {'FINISHED'}
+    restored = bpy.context.object.active_material.node_tree.nodes['Material Output'].nprtree
+    assert restored.name == graph_name and any(n.bl_idname == 'NPRGraphNodeGroup' for n in restored.nodes)
+    report['undo'] = True
 
 
 def run():

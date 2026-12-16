@@ -366,19 +366,18 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         )
         self.node_operator(layout, "ShaderNodeSceneColor", poll=filter_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeUVAlongStroke", poll=line_style_shader_nodes_poll(context))
-        self.node_operator(layout, "ShaderNodeUVMap", poll=object_material_shader_nodes_poll(context))
+        is_npr_pass = (npr_shader_nodes_poll(context) and context.space_data.node_tree is not None and
+                       context.space_data.node_tree.bl_idname == 'NPRGraphNodeTree')
+        self.node_operator(layout, "ShaderNodeUVMap", poll=object_material_shader_nodes_poll(context) or is_npr_pass)
         self.node_operator_with_outputs(
             context, layout, "ShaderNodeVolumeInfo",
             ["Color", "Density", "Flame", "Temperature"],
             poll=object_material_shader_nodes_poll(context)
         )
         self.node_operator(layout, "ShaderNodeWireframe", poll=object_material_shader_nodes_poll(context))
-        self.node_operator(
-            layout,
-            "ShaderNodeNPR_PassInput",
-            "ShaderNodeNPR_RegionInfo",
-            poll=npr_shader_nodes_poll(context),
-        )
+        if is_npr_pass:
+            self.node_operator(layout, "ShaderNodeNPR_PassInput")
+            self.node_operator(layout, "ShaderNodeNPR_RegionInfo")
         self.node_operator(
             layout,
             "ShaderNodeNPR_Input",
