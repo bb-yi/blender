@@ -172301,6 +172301,12 @@ msgstr "使用贴花物体的位置、旋转和缩放放置源网格"
 msgid "Follow the source object's world transform"
 msgstr "直接跟随源物体在世界空间中的位置、旋转和缩放"
 
+msgid "Maximum Receiver Distance"
+msgstr "最大接收距离"
+
+msgid "Maximum gap along the view ray between the mesh decal and the visible surface"
+msgstr "沿视线测量网格贴花与可见表面之间的最大间距，超过此距离的表面不接收该贴花"
+
 
 msgid "Write only the selected channel on all decals using this material"
 msgstr "使用该材质的所有贴花仅写入所选通道"

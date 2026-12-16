@@ -11,6 +11,7 @@ namespace eevee {
 
 struct DecalProjection {
   [[push_constant]] float3 decal_size;
+  [[push_constant]] float decal_max_distance;
   [[push_constant]] float4 decal_influence;
   [[push_constant]] float2 decal_opacity;
   [[push_constant]] int decal_modes;

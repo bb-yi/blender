@@ -92,6 +92,15 @@ with tempfile.TemporaryDirectory() as folder:
     decal.decal_space = 'OBJECT'
     decal.location.z = -0.1
     check('occluded', (0, 0, 1))
+    # A decal floating over a silhouette must not paint the background through the gap.
+    decal.location.z = 0.5
+    check('distant_receiver', (0, 0, 1))
+    decal.decal_max_distance = 0.6
+    check('extended_reach', (0.75, 0, 0.25))
+    decal.decal_max_distance = 0.03
+    check('short_reach', (0, 0, 1))
+    decal.location.z = 0.02
+    check('near_receiver', (0.75, 0, 0.25))
     decal.location.z = 0
     box = bpy.data.objects.new('Box', None)
     scene.collection.objects.link(box)
@@ -161,6 +170,7 @@ with tempfile.TemporaryDirectory() as folder:
     decal = scene.objects['Decal']
     assert decal.decal_mode == 'MESH' and decal.decal_source == scene.objects['Source']
     assert decal.decal_space == 'WORLD'
+    np.testing.assert_allclose(decal.decal_max_distance, 0.03)
     check('reopened', (0.25, 0.5, 0.25))
     bpy.data.objects.remove(decal.decal_source, do_unlink=True)
     assert decal.decal_source is None

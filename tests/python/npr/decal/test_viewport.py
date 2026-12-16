@@ -99,6 +99,11 @@ def run():
     yield from expect('follow source', 2)
     source.location.x = 0
     yield from expect('source transform changed', 1)
+    source.location.z = 0.5
+    yield from expect('reject distant surface', 2)
+    decal.decal_max_distance = 0.6
+    yield from expect('increase receiver distance', 1)
+    source.location.z = 0
     decal.location.x = 2
     yield from expect('ignore empty transform', 1)
     decal.decal_space = 'OBJECT'

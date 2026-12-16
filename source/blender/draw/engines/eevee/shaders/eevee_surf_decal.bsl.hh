@@ -335,14 +335,21 @@ void composite_mesh_decal()
   if (scene_z <= 0.0f || frag_co.z + 1e-6f < scene_z) {
     return;
   }
-  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
   const ViewMatrices view = kg.view.get(0);
+  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
+  float3 receiver_P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  /* A decal extending past a silhouette can still pass the depth test against a
+   * distant object. Limit the actual ray segment before running the material. */
+  float3 gap = receiver_P - interp.P;
+  if (dot(gap, gap) > square(decal.decal_max_distance)) {
+    return;
+  }
+  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
   draw::ID id{interp.resource_id_raw};
   bool mirrored = (kg.infos.get(id.resource_id<1>()).flag & OBJECT_NEGATIVE_SCALE) != 0;
   ShadingData sd = init_globals(pipe, uni, interp, view, front_face != mirrored, frag_co);
   init_globals_mesh(interp, sd, float3(0.0f));
-  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
-  sd.decal_receiver_P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  sd.decal_receiver_P = receiver_P;
   /* The prepass can store the original mesh normal. Match the visible side used by
    * two-sided deferred shading before packing the receiver or evaluating Decal Info. */
   if (dot(N, view.world_incident_vector(sd.decal_receiver_P)) < 0.0f) {

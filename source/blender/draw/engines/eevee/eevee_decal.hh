@@ -25,6 +25,7 @@ class DecalModule {
     int order;
     int channels;
     float3 size;
+    float max_distance;
     float4 influence;
     float2 opacity;
     int modes;

@@ -135,7 +135,8 @@ void DecalModule::sync_object(const ObjectRef &ref)
                            math::abs(matrix.y_axis()) * size.y +
                            math::abs(matrix.z_axis()) * size.z) * 0.5f;
     projectors_.append({ObjectKey(ref, i), gpu_material, uint(handles.sub_handle(i).raw()),
-                        object.decal_sort_order, channels, size, influence, opacity, modes,
+                        object.decal_sort_order, channels, size,
+                        use_mesh ? object.decal_max_distance : 0.0f, influence, opacity, modes,
                         matrix.location(), radius, mesh_batches});
   }
 }
@@ -172,7 +173,8 @@ void DecalModule::end_sync()
       const Projector &next = projectors_[end];
       if (next.resource != item.resource + (end - first) || next.material != item.material ||
           next.channels != item.channels || next.size != item.size || next.influence != item.influence ||
-          next.opacity != item.opacity || next.modes != item.modes || end - first >= 128)
+          next.opacity != item.opacity || next.modes != item.modes ||
+          next.max_distance != item.max_distance || end - first >= 128)
       {
         break;
       }
@@ -218,6 +220,7 @@ void DecalModule::end_sync()
     }
     else {
       pass_.push_constant("decal_first_resource", int(ResourceID(item.resource).index()));
+      pass_.push_constant("decal_max_distance", item.max_distance);
       for (gpu::Batch *batch : item.mesh_batches) {
         if (!batch) {
           continue;

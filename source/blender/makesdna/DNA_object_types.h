@@ -639,7 +639,9 @@ struct Object {
   /** Flag for pinning. */
   eObject_ShapeFlag shapeflag = {};
 
-  char _pad3[7] = {};
+  char _pad3[3] = {};
+  /** Maximum world-space gap along the viewing ray for a mesh decal. */
+  float decal_max_distance = 0.15f;
 
   /** Object constraints. */
   ListBaseT<bConstraint> constraints = {nullptr, nullptr};

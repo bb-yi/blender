@@ -3640,6 +3640,14 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Coordinate Space", "Transform used to place the mesh decal");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
 
+  prop = RNA_def_property(srna, "decal_max_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.00001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.001f, 1.0f, 1, 4);
+  RNA_def_property_ui_text(prop,
+                           "Maximum Receiver Distance",
+                           "Maximum gap along the view ray between the mesh decal and the visible surface");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
   prop = RNA_def_property(srna, "decal_source", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "Object");
   RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Decal_source_poll");

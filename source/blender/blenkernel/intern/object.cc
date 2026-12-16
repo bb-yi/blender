@@ -880,6 +880,12 @@ static void object_blend_read_data(BlendDataReader *reader, ID *id)
 {
   Object *ob = id_cast<Object *>(id);
 
+  /* Files written before mesh decals had a distance limit load this member as zero.
+   * Zero is outside the RNA range, including for objects converted to decals later. */
+  if (ob->decal_max_distance <= 0.0f) {
+    ob->decal_max_distance = Object{}.decal_max_distance;
+  }
+
   ob->runtime = MEM_new<bke::ObjectRuntime>(__func__);
 
   PartEff *paf;
