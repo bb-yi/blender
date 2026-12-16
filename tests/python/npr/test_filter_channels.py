@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Only Combined defaults to black. Other channels keep their source until explicitly written."""
+"""Missing overrides preserve channels, empty overrides clear them, links replace them."""
 from pathlib import Path
 import sys
 
@@ -18,17 +18,26 @@ dst = g.nodes.new('EeveeFilterGraphNodeStageOutput')
 dst.execution_stage = 'BEFORE_COMPOSITE'
 dst.is_active_output = True
 near(center(render('unconnected')), [0, 0, 0])
-for sockets in (src.outputs, dst.inputs):
-    assert sockets.keys()[-3:] == ['Transparent', 'Outline', 'Geometry Line Image']
-for name in ('Outline', 'Geometry Line Image', 'Diffuse Color', 'Diffuse Light', 'Specular Color',
+assert src.outputs.keys()[-3:] == ['Transparent', 'Outline', 'Geometry Line Image']
+assert len(dst.inputs) == 2 and dst.inputs[-1].bl_idname == 'NodeSocketVirtual'
+overrides = ('Outline', 'Geometry Line Image', 'Diffuse Color', 'Diffuse Light', 'Specular Color',
              'Specular Light', 'Emission', 'Shadow', 'AO', 'Environment', 'Volume Light',
-             'Normal Image', 'Position Image', 'Depth Image', 'Vector'):
-    assert name in src.outputs and name in dst.inputs, name
+             'Normal Image', 'Position Image', 'Depth Image', 'Vector', 'Transparent')
+for name in overrides:
+    assert name in src.outputs and name not in dst.inputs, name
+    dst.set_channel(name, True)
+    assert name in dst.inputs, name
+assert len(dst.inputs) == 17 and all(i.type == 'IMAGE' for i in dst.inputs)
+for name in overrides:
+    dst.set_channel(name, False)
+    assert name not in dst.inputs, name
+assert dst.inputs[-1].bl_idname == 'NodeSocketVirtual'
 g.links.new(src.outputs['Emission'], dst.inputs['Image'])
 near(center(render('read_emission')), [.8, .4, .2])
 g.links.remove(dst.inputs['Image'].links[0])
 constant = g.nodes.new('EeveeFilterGraphNodeCreateImage')
 constant.inputs['Value'].default_value = (.25, .5, .75, 1)
+dst.set_channel('Emission', True)
 g.links.new(constant.outputs[0], dst.inputs['Emission'])
 bpy.context.view_layer.use_pass_emit = True
 s.compositing_node_group = comp = bpy.data.node_groups.new('Channels', 'CompositorNodeTree')
@@ -56,6 +65,20 @@ path = str(OUT / 'channels.blend')
 bpy.ops.wm.save_as_mainfile(filepath=path)
 bpy.ops.wm.open_mainfile(filepath=path)
 near(center(render('channels_reopen')), [.25, .5, .75])
+g = bpy.context.scene.eevee.filter_graph
+dst = next(n for n in g.nodes if n.bl_idname == 'EeveeFilterGraphNodeStageOutput'
+           and n.execution_stage == 'BEFORE_POSTFX')
+g.links.remove(dst.inputs['Emission'].links[0])
+path = str(OUT / 'empty.blend')
+bpy.ops.wm.save_as_mainfile(filepath=path)
+bpy.ops.wm.open_mainfile(filepath=path)
+g = bpy.context.scene.eevee.filter_graph
+dst = next(n for n in g.nodes if n.bl_idname == 'EeveeFilterGraphNodeStageOutput'
+           and n.execution_stage == 'BEFORE_POSTFX')
+assert 'Emission' in dst.inputs and not dst.inputs['Emission'].is_linked
+near(center(render('empty_override')), [0, 0, 0])
+dst.set_channel('Emission', False)
+near(center(render('removed_override')), [.8, .4, .2])
 
 # A color-to-scalar write must select the correct array layer on both GPU backends.
 s, mat, emission = scene()
@@ -73,6 +96,7 @@ dst.is_active_output = True
 constant = g.nodes.new('EeveeFilterGraphNodeCreateImage')
 constant.inputs['Value'].default_value = (.125, .375, .5, .75)
 for channel in ('Depth Image', 'Normal Image', 'Position Image', 'Vector', 'Shadow', 'AO'):
+    dst.set_channel(channel, True)
     g.links.new(constant.outputs[0], dst.inputs[channel])
 s.render.image_settings.media_type = 'MULTI_LAYER_IMAGE'
 s.render.image_settings.file_format = 'OPEN_EXR_MULTILAYER'
@@ -106,6 +130,7 @@ assert raw[:, :, 0].max() > .5 and center(raw).max() < .01
 g.links.remove(dst.inputs['Image'].links[0])
 constant = g.nodes.new('EeveeFilterGraphNodeCreateImage')
 constant.inputs['Value'].default_value = (.1, .8, .2, 1)
+dst.set_channel('Outline', True)
 g.links.new(constant.outputs[0], dst.inputs['Outline'])
 near(center(render('separate_outline')), [0, 0, 0])
 bpy.context.view_layer.eevee.use_pass_outline = False

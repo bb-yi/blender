@@ -172373,3 +172373,15 @@ msgstr "合并结果"
 msgctxt "Filter Channels"
 msgid "Color Image"
 msgstr "合并结果"
+
+msgid "Add Channel"
+msgstr "添加通道"
+
+msgid "Channel Override"
+msgstr "通道覆盖"
+
+msgid "Specular Light"
+msgstr "高光光线"
+
+msgid "Add or remove a stage override. Unconnected overrides clear the channel"
+msgstr "添加或移除阶段通道覆盖。已添加但未连接的通道会被清空"

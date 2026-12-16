@@ -33,6 +33,16 @@ struct FilterChannel {
   const char *panel;
   const char *name;
   int source;
+
+  /* Stage Output stores its explicit overrides in custom2, independent of display order.
+   * Named AOVs have a separate output node, leaving their bit for Geometry Lines. */
+  constexpr uint16_t override_bit() const
+  {
+    if (source == filter_geometry_line) {
+      return 1u << VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV;
+    }
+    return source >= 0 ? 1u << source : 0;
+  }
 };
 inline constexpr FilterChannel filter_channels[] = {
     {"Common", "Color Image", filter_combined},
@@ -57,6 +67,22 @@ inline constexpr FilterChannel filter_channels[] = {
     {"Other", "Outline", VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE},
     {"Other", "Geometry Line Image", filter_geometry_line},
 };
+
+inline uint16_t filter_channel_bit(const StringRef name)
+{
+  for (const FilterChannel &channel : filter_channels) {
+    if (name == channel.name) {
+      return channel.override_bit();
+    }
+  }
+  return 0;
+}
+
+bool filter_stage_set_channel(Main &bmain, bNodeTree &tree, bNode &node, StringRef name, bool enabled);
+void filter_stage_channel_menu(bContext *C,
+                               const bNode &node,
+                               const bNodeLink *link,
+                               const bNodeSocket *previous_input);
 
 enum class FilterGraphOperation {
   None,

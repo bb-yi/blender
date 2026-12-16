@@ -1170,6 +1170,16 @@ static void rna_NPRLineOutput_is_active_output_set(PointerRNA *ptr, bool value)
   BKE_ntree_update_tag_active_output_changed(&tree);
 }
 
+static void rna_FilterStage_set_channel(
+    ID *id, bNode *node, Main *bmain, ReportList *reports, const char *name, bool enabled)
+{
+  if (!nodes::filter_stage_set_channel(
+          *bmain, *reinterpret_cast<bNodeTree *>(id), *node, name, enabled))
+  {
+    BKE_reportf(reports, RPT_ERROR, "Unknown Filter channel: %s", name);
+  }
+}
+
 static void rna_EeveeFilterGraphStageOutput_update(Main *bmain,
                                                    Scene * /*scene*/,
                                                    PointerRNA *ptr)
@@ -10183,6 +10193,15 @@ static void def_npr_line_map(BlenderRNA *brna, StructRNA *srna)
 
 static void def_eevee_filter_graph_stage_output(BlenderRNA * /*brna*/, StructRNA *srna)
 {
+  FunctionRNA *func = RNA_def_function(srna, "set_channel", "rna_FilterStage_set_channel");
+  RNA_def_function_ui_description(func, "Add or remove a channel override by socket name");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  PropertyRNA *name = RNA_def_string(func, "name", nullptr, 0, "Channel", "");
+  RNA_def_parameter_flags(name, PropertyFlag(0), PARM_REQUIRED);
+  PropertyRNA *enabled = RNA_def_boolean(
+      func, "enabled", true, "Enabled", "Keep this override even when unconnected");
+  RNA_def_parameter_flags(enabled, PropertyFlag(0), PARM_REQUIRED);
+
   static const EnumPropertyItem filter_execution_stage_items[] = {
       {SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG,
        "BEFORE_VOLUME_FOG",

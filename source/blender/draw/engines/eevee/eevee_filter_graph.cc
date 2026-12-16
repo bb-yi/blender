@@ -349,7 +349,7 @@ struct FilterGraphPlan {
     const bNode *output = filter_graph_stage_output_node_get(tree, stage);
     if (output) {
       for (const bNodeSocket *socket : output->input_sockets()) {
-        if (filter_graph_socket_used_link(*socket) && !filter_channel_passthrough(*socket)) {
+        if (socket->type == SOCK_IMAGE && !filter_channel_passthrough(*socket)) {
           request(*socket, true);
           if (!collect_input(root, socket)) {
             return false;
@@ -1758,15 +1758,17 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           continue;
         }
         const bNodeSocket *socket = stage_output->input_by_identifier(UString(channel.name));
-        if (!socket || !filter_graph_socket_used_link(*socket) ||
-            filter_channel_passthrough(*socket))
-        {
+        if (!socket || filter_channel_passthrough(*socket)) {
           continue;
         }
         if (channel.source != nodes::filter_geometry_line &&
             channel.source != VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE &&
             inst_.render_buffers.source_layer(channel.source) < 0)
         {
+          continue;
+        }
+        if (!filter_graph_socket_used_link(*socket)) {
+          writes.append({channel.source, FilterGraphImageHandle::null()});
           continue;
         }
         const auto input = instances[0].image_input(*socket);

@@ -98,8 +98,8 @@ void FilterMaterialModule::write_channel(const int source,
   const bool line = source == nodes::filter_geometry_line;
   if (line || source == VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE) {
     gpu::Texture *plane = line ? inst_.geometry_lines.texture() : outline_input;
-    if (!plane || GPU_texture_width(plane) != image.extent.x ||
-        GPU_texture_height(plane) != image.extent.y)
+    if (!plane || (image.is_texture() && (GPU_texture_width(plane) != image.extent.x ||
+                                          GPU_texture_height(plane) != image.extent.y)))
     {
       return;
     }
@@ -117,24 +117,36 @@ void FilterMaterialModule::write_channel(const int source,
     channel_fb_.ensure(GPU_ATTACHMENT_NONE,
                        GPU_ATTACHMENT_TEXTURE_LAYER(array.layer_view(layer), 0));
   }
-  /* A framebuffer blit cannot portably select an array layer or convert RGBA to R. */
-  PassSimple pass("FilterGraph.WriteChannel");
-  pass.init();
-  pass.state_set(DRW_STATE_WRITE_COLOR);
-  pass.framebuffer_set(&channel_fb_);
-  pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_INPUT_COPY));
-  pass.bind_texture("input_tx", image.texture);
-  pass.push_constant("input_layer", image.layer);
-  pass.push_constant("target_extent", image.extent);
-  pass.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_NEAREST);
-  pass.push_constant("invert_alpha",
-                     (bit == EEVEE_RENDER_PASS_TRANSPARENT) !=
-                         (image.alpha_mode == FILTER_GRAPH_ALPHA_MODE_TRANSMITTANCE));
-  pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
-  inst_.manager->submit(pass);
+  if (!image.is_texture()) {
+    /* Clear the selected layer in place, without allocating a full-size black image. */
+    gpu::FrameBuffer *previous = GPU_framebuffer_active_get();
+    GPU_framebuffer_bind(channel_fb_);
+    const double alpha = bit == EEVEE_RENDER_PASS_TRANSPARENT ? 1.0 : 0.0;
+    GPU_framebuffer_clear_color(channel_fb_, double4(0, 0, 0, alpha));
+    if (previous) {
+      GPU_framebuffer_bind(previous);
+    }
+  }
+  else {
+    /* A framebuffer blit cannot portably select an array layer or convert RGBA to R. */
+    PassSimple pass("FilterGraph.WriteChannel");
+    pass.init();
+    pass.state_set(DRW_STATE_WRITE_COLOR);
+    pass.framebuffer_set(&channel_fb_);
+    pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_INPUT_COPY));
+    pass.bind_texture("input_tx", image.texture);
+    pass.push_constant("input_layer", image.layer);
+    pass.push_constant("target_extent", image.extent);
+    pass.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_NEAREST);
+    pass.push_constant("invert_alpha",
+                       (bit == EEVEE_RENDER_PASS_TRANSPARENT) !=
+                           (image.alpha_mode == FILTER_GRAPH_ALPHA_MODE_TRANSMITTANCE));
+    pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    inst_.manager->submit(pass);
+    graph_texture_pools_[active_graph_texture_pool_].dispatches++;
+  }
   GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH |
                      GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  graph_texture_pools_[active_graph_texture_pool_].dispatches++;
   written_data |= bit;
   if (line) {
     inst_.geometry_lines.filter_updated(view);
