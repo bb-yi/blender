@@ -47,4 +47,14 @@ for channels in ['R', 'RG', 'RGBA']:
         source.format = channels + precision
         expected = [1 if precision == '32F' else 0, .5 if 'G' in channels else 0, .25 if 'B' in channels else 0]
         near(center(render(source.format)), expected)
+alpha = mat.node_tree.nodes.new('ShaderNodeValue')
+alpha.outputs[0].default_value = 2.5
+mat.node_tree.links.new(alpha.outputs[0], output.inputs['Alpha'])
+tree.links.new(sample.outputs['Alpha'], out.inputs['Color'])
+source.is_data = True
+source.format = 'RGBA16F'
+assert source.is_data
+near(center(render('raw_alpha')), [2.5] * 3)
+source.is_data = False
+near(center(render('opacity')), [1] * 3)
 print('FILTER_PASS_FORMATS_OK', flush=True)

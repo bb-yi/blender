@@ -172254,8 +172254,8 @@ msgstr "错误：滤镜重复次数必须在 0 到 1024 之间"
 msgid "Error: Missing initial state in Filter Repeat Zone"
 msgstr "错误：滤镜重复区缺少初始状态"
 
-msgid "Error: Repeat feedback must match the initial image size and format"
-msgstr "错误：重复区反馈的图像尺寸和格式必须与初始图像一致"
+msgid "Error: Repeat '{}' feedback must match the initial image size and format"
+msgstr "错误：重复区“{}”反馈的图像尺寸和格式必须与初始图像一致"
 
 msgid "Error: Object Mask exceeds 512 objects"
 msgstr "错误：物体遮罩超出 512 个物体的上限"
@@ -172293,5 +172293,23 @@ msgstr "错误：滤镜 Pass 输出格式无效"
 msgid "Error: Invalid Filter Pass output socket"
 msgstr "错误：滤镜 Pass 输出插槽无效"
 
-msgid "Error: Filter Pass exceeds four independent native texture bindings"
-msgstr "错误：滤镜 Pass 超出了四张独立原始尺寸纹理的绑定上限"
+msgid "Error: Filter Graph exceeds the GPU texture array layer limit"
+msgstr "错误：滤镜图超出了 GPU 纹理数组层数限制"
+
+msgid "Error: Filter Pass '{}' exceeds the output layer limit"
+msgstr "错误：滤镜 Pass “{}” 超出输出层数限制"
+
+msgid "Read images and per-instance parameters from the invoking Filter Pass"
+msgstr "读取调用此材质的滤镜 Pass 提供的图像和实例参数"
+
+msgid "Error: Filter Pass '{}' exceeds 32 images or 32 parameters"
+msgstr "错误：滤镜 Pass “{}”超出 32 张图像或 32 个参数的上限"
+
+msgid "Error: Filter Pass '{}' requires a compiled Filter Material"
+msgstr "错误：滤镜 Pass “{}”需要已编译的滤镜材质"
+
+msgid "Error: Invalid Filter Graph dependency or unsupported node"
+msgstr "错误：滤镜图依赖关系无效或存在不支持的节点"
+
+msgid "Use nearest sampling and preserve the fourth channel as numeric data"
+msgstr "使用最近邻采样，并将第四通道作为数值数据保留"

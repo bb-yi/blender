@@ -48,8 +48,8 @@ char **FilterGraphSocketItemsAccessorBase::get_name(ItemT &item)
   return &item.name;
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-FilterGraphSocketItemsAccessorBase::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> FilterGraphSocketItemsAccessorBase::
+    get_items_from_node(bNode &node)
 {
   if (STREQ(node.idname, ShaderFilterGraphInputItemsAccessor::node_idname.c_str())) {
     auto &storage = *static_cast<NodeShaderFilterGraphInput *>(node.storage);
@@ -99,15 +99,15 @@ void FilterGraphSocketItemsAccessorBase::blend_read_data_item(BlendDataReader *r
   BLO_read_string(reader, &item.name);
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-ShaderFilterGraphInputItemsAccessor::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> ShaderFilterGraphInputItemsAccessor::
+    get_items_from_node(bNode &node)
 {
   auto &storage = *static_cast<NodeShaderFilterGraphInput *>(node.storage);
   return {&storage.items, &storage.items_num, &storage.active_index};
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-ShaderFilterOutputItemsAccessor::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> ShaderFilterOutputItemsAccessor::
+    get_items_from_node(bNode &node)
 {
   auto &storage = *ensure_shader_filter_output_storage(node);
   return {&storage.items, &storage.items_num, &storage.active_index};
@@ -164,7 +164,8 @@ static void node_free_storage(bNode *node)
 static void node_copy_storage(bNodeTree * /*dst_tree*/, bNode *dst_node, const bNode *src_node)
 {
   const NodeShaderFilterGraphInput &src_storage = node_storage(*src_node);
-  auto *dst_storage = MEM_new<NodeShaderFilterGraphInput>(__func__, dna::shallow_copy(src_storage));
+  auto *dst_storage = MEM_new<NodeShaderFilterGraphInput>(__func__,
+                                                          dna::shallow_copy(src_storage));
   dst_node->storage = dst_storage;
   socket_items::copy_array<ShaderFilterGraphInputItemsAccessor>(*src_node, *dst_node);
 }
@@ -191,9 +192,17 @@ static void node_layout(ui::Layout &layout, bContext *C, PointerRNA *ptr)
       }
       else {
         PropertyRNA *prop = RNA_struct_find_property(&item_ptr, "default_value");
-        const int count = item.socket_type() == SOCK_VECTOR ? 3 : item.socket_type() == SOCK_RGBA ? 4 : 1;
-        for (const int i : IndexRange(count)) {
-          layout.prop(&item_ptr, prop, i, 0, UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        if (item.socket_type() == SOCK_FLOAT) {
+          layout.prop(&item_ptr, prop, 0, 0, UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        }
+        else {
+          static const char *vector_labels[] = {"X", "Y", "Z"};
+          static const char *color_labels[] = {"R", "G", "B", "A"};
+          const bool color = item.socket_type() == SOCK_RGBA;
+          for (const int i : IndexRange(color ? 4 : 3)) {
+            const char *label = color ? color_labels[i] : vector_labels[i];
+            layout.prop(&item_ptr, prop, i, 0, UI_ITEM_NONE, label, ICON_NONE);
+          }
         }
       }
       if (ELEM(item.socket_type(), SOCK_FLOAT, SOCK_VECTOR, SOCK_INT)) {
@@ -240,12 +249,23 @@ static int node_shader_gpu(GPUMaterial *mat,
     }
     const char *function = "node_filter_graph_input";
     switch (type) {
-      case SOCK_FLOAT: function = "node_filter_parameter_float"; break;
-      case SOCK_RGBA: function = "node_filter_parameter_color"; break;
-      case SOCK_VECTOR: function = "node_filter_parameter_vector"; break;
-      case SOCK_BOOLEAN: function = "node_filter_parameter_bool"; break;
-      case SOCK_INT: function = "node_filter_parameter_int"; break;
-      default: break;
+      case SOCK_FLOAT:
+        function = "node_filter_parameter_float";
+        break;
+      case SOCK_RGBA:
+        function = "node_filter_parameter_color";
+        break;
+      case SOCK_VECTOR:
+        function = "node_filter_parameter_vector";
+        break;
+      case SOCK_BOOLEAN:
+        function = "node_filter_parameter_bool";
+        break;
+      case SOCK_INT:
+        function = "node_filter_parameter_int";
+        break;
+      default:
+        break;
     }
     GPUNodeLink *outlink = nullptr;
     GPU_link(mat, function, GPU_constant(&index), &outlink);
@@ -284,7 +304,7 @@ void register_node_type_sh_filter_graph_input()
 
   sh_node_type_base(&ntype, "ShaderNodeFilterGraphInput"_ustr, SH_NODE_FILTER_GRAPH_INPUT);
   ntype.ui_name = "Pass Input";
-  ntype.ui_description = "Read image handles provided by the scene filter graph invocation";
+  ntype.ui_description = "Read images and per-instance parameters from the invoking Filter Pass";
   ntype.enum_name_legacy = "FILTER_GRAPH_INPUT";
   ntype.nclass = NODE_CLASS_INPUT;
   ntype.declare = file_ns::node_declare;

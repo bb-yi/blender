@@ -154,7 +154,7 @@ int2 filter_source_extent(TextureHandle tex)
   tex = filter_graph_input_resolve(tex);
   if (tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
     if (tex.index >= 0) {
-      return textureSize(filter_graph_input_tx, 0).xy;
+      return filter_graph_input_buf[tex.index].packed_extent;
     }
     switch ((-1 - tex.index) % 4) {
       case 0: return textureSize(filter_direct_0_tx, 0).xy;
@@ -178,7 +178,14 @@ float4 filter_texture_sample(sampler2DArray image_array, int layer, float2 uv, b
 float4 filter_graph_sample(int index, float2 uv, bool linear_sample)
 {
   if (index >= 0) {
-    return filter_texture_sample(filter_graph_input_tx, index, uv, linear_sample);
+    int2 size = filter_graph_input_buf[index].packed_extent;
+    if (!linear_sample) {
+      int2 pixel = filter_graph_source_texel(uv, size);
+      return texelFetch(filter_graph_input_tx, int3(pixel, index), 0);
+    }
+    float2 center = clamp(uv * float2(size), float2(0.5f), float2(size) - 0.5f);
+    float2 mapped = center / float2(textureSize(filter_graph_input_tx, 0).xy);
+    return texture(filter_graph_input_tx, float3(mapped, float(index)));
   }
   int layer = (-1 - index) / 4;
   switch ((-1 - index) % 4) {

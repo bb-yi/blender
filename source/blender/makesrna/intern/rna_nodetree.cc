@@ -9752,9 +9752,13 @@ static void def_filter_graph_format(StructRNA *srna)
       {0, nullptr, 0, nullptr, nullptr},
   };
   PropertyRNA *prop = RNA_def_property(srna, "format", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "custom2");
   RNA_def_property_enum_items(prop, formats);
   RNA_def_property_ui_text(prop, "Format", "Number and precision of stored channels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "is_data", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", nodes::filter_graph_data);
+  RNA_def_property_ui_text(prop, "Data", "Use nearest sampling and preserve the fourth channel as numeric data");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 

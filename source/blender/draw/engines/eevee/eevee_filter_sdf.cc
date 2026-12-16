@@ -21,7 +21,10 @@ void FilterMaterialModule::compute_sdf(gpu::Texture *mask,
   TextureFromPool b("FilterGraph.SDF.Flood");
   a.acquire_2d(size, gpu::TextureFormat::SINT_16_16);
   b.acquire_2d(size, gpu::TextureFormat::SINT_16_16);
+  auto &pool = graph_texture_pools_[active_graph_texture_pool_];
+  pool.record_peak(uint64_t(size.x) * size.y * 2 * sizeof(int16_t) * 2);
   auto dispatch = [&](PassSimple &pass) {
+    pool.dispatches++;
     pass.dispatch(groups);
     pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
     inst_.manager->submit(pass);

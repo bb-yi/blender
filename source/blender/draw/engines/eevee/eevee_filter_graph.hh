@@ -13,8 +13,7 @@
 
 namespace blender::eevee {
 
-bool filter_material_is_valid(blender::Material *material);
-blender::Material *filter_graph_node_material(const bNode &node);
+bool filter_graph_input_counts_valid(const NodeEeveeFilterGraphFilterMaterial &storage);
 int filter_material_output_count(const blender::Material *material);
 int filter_material_output_index_from_socket(const blender::Material *material,
                                              const bNodeSocket &socket);

@@ -3743,7 +3743,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     for (const int i : filter_outputs.index_range()) {
       frag_gen << "  if (filter_output_index == " << i << ") {\n"
                << "    out_color = nodetree_filter_output_" << i << "(kg, sd);\n"
-               << "    out_color.a = saturate(out_color.a);\n"
+               << "    if (!filter_output_data) { out_color.a = saturate(out_color.a); }\n"
                << "    return;\n"
                << "  }\n";
     }

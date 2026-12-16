@@ -26,6 +26,9 @@ namespace blender::nodes {
 
 constexpr int eevee_filter_graph_input_cap = 32;
 constexpr int eevee_filter_graph_output_cap = 32;
+/** Create Image and Filter Pass share custom2 for the format and sampling semantics. */
+constexpr int filter_graph_format_mask = 0x7;
+constexpr int filter_graph_data = 1 << 3;
 constexpr StringRefNull eevee_filter_graph_tree_idname = "EeveeFilterGraphNodeTree";
 
 struct FilterGraphSocketItemsAccessorBase : public socket_items::SocketItemsAccessorDefaults {

@@ -23,9 +23,10 @@
 
 #include "BKE_collection.hh"
 #include "BKE_cryptomatte.hh"
+#include "BKE_image.hh"
+#include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
-#include "BKE_node.hh"
 
 #include "NOD_filter_graph.hh"
 
@@ -33,21 +34,22 @@
 #include "GPU_material.hh"
 #include "GPU_texture.hh"
 
-#include "eevee_filter_material.hh"
 #include "eevee_filter_graph.hh"
+#include "eevee_filter_material.hh"
 #include "eevee_instance.hh"
 #include "eevee_shader.hh"
 
+#include "CLG_log.h"
 #include <memory>
 #include <utility>
 #include <vector>
-#include "CLG_log.h"
 
 namespace blender::eevee {
 
 static CLG_LogRef LOG = {"eevee.filter_graph"};
 
-static const bNode *filter_material_active_output_node(const bNodeTree &ntree, const int output_type);
+static const bNode *filter_material_active_output_node(const bNodeTree &ntree,
+                                                       const int output_type);
 
 static bool filter_graph_enabled(const Scene &scene)
 {
@@ -65,13 +67,13 @@ static FilterObjectInfoData filter_object_info_default()
   return data;
 }
 
-bool filter_material_is_valid(blender::Material *material)
+static bool filter_material_is_valid(const blender::Material *material)
 {
   return material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER &&
          material->nodetree != nullptr;
 }
 
-blender::Material *filter_graph_node_material(const bNode &node)
+static blender::Material *filter_graph_node_material(const bNode &node)
 {
   if (node.id == nullptr || GS(node.id->name) != ID_MA) {
     return nullptr;
@@ -81,38 +83,38 @@ blender::Material *filter_graph_node_material(const bNode &node)
 
 int filter_material_output_count(const blender::Material *material)
 {
-  if (!filter_material_is_valid(const_cast<blender::Material *>(material))) {
+  if (!filter_material_is_valid(material)) {
     return 0;
   }
   const bNode *output_node = filter_material_active_output_node(*material->nodetree,
-                                                               SH_NODE_OUTPUT_FILTER);
+                                                                SH_NODE_OUTPUT_FILTER);
   if (output_node == nullptr) {
     return 0;
   }
   if (output_node->storage == nullptr) {
     return 1;
   }
-  const NodeShaderFilterOutput &storage =
-      *static_cast<const NodeShaderFilterOutput *>(output_node->storage);
+  const NodeShaderFilterOutput &storage = *static_cast<const NodeShaderFilterOutput *>(
+      output_node->storage);
   return storage.items_num > 0 ? storage.items_num : 1;
 }
 
 int filter_material_output_index_from_socket(const blender::Material *material,
-                                                    const bNodeSocket &socket)
+                                             const bNodeSocket &socket)
 {
-  if (!filter_material_is_valid(const_cast<blender::Material *>(material))) {
+  if (!filter_material_is_valid(material)) {
     return -1;
   }
   const bNode *output_node = filter_material_active_output_node(*material->nodetree,
-                                                               SH_NODE_OUTPUT_FILTER);
+                                                                SH_NODE_OUTPUT_FILTER);
   if (output_node == nullptr) {
     return -1;
   }
   if (output_node->storage == nullptr) {
     return STREQ(socket.identifier, "Image") ? 0 : -1;
   }
-  const NodeShaderFilterOutput &storage =
-      *static_cast<const NodeShaderFilterOutput *>(output_node->storage);
+  const NodeShaderFilterOutput &storage = *static_cast<const NodeShaderFilterOutput *>(
+      output_node->storage);
   if (storage.items_num <= 0) {
     return STREQ(socket.identifier, "Image") ? 0 : -1;
   }
@@ -129,8 +131,8 @@ int filter_material_output_index_from_socket(const blender::Material *material,
 }
 
 int filter_graph_aov_index_get(const RenderBuffersInfoData &render_pass,
-                                      const StringRef name,
-                                      const bool is_value)
+                               const StringRef name,
+                               const bool is_value)
 {
   if (name.is_empty()) {
     return -1;
@@ -190,7 +192,8 @@ static bool filter_mask_update_collection_signatures(bNodeTree &ntree,
   visited.add(&ntree);
 
   bool changed = false;
-  for (bNode *node = static_cast<bNode *>(ntree.nodes.first()); node != nullptr; node = node->next) {
+  for (bNode *node = static_cast<bNode *>(ntree.nodes.first()); node != nullptr; node = node->next)
+  {
     if (node->type_legacy == SH_NODE_FILTER_OBJECT_MASK &&
         NodeFilterMaskMode(node->custom1) == SHD_FILTER_MASK_COLLECTION)
     {
@@ -206,8 +209,8 @@ static bool filter_mask_update_collection_signatures(bNodeTree &ntree,
     }
 
     if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
-      changed |= filter_mask_update_collection_signatures(
-          *reinterpret_cast<bNodeTree *>(node->id), visited);
+      changed |= filter_mask_update_collection_signatures(*reinterpret_cast<bNodeTree *>(node->id),
+                                                          visited);
     }
   }
 
@@ -551,7 +554,8 @@ static void filter_material_collect_scene_sources(const bNodeTree &ntree,
   Set<const bNodeTree *> active_trees;
   Map<const bNodeTree *, const bNode *> group_node_by_tree;
 
-  if (const bNode *output_node = filter_material_active_output_node(ntree, SH_NODE_OUTPUT_FILTER)) {
+  if (const bNode *output_node = filter_material_active_output_node(ntree, SH_NODE_OUTPUT_FILTER))
+  {
     filter_material_collect_scene_sources_from_output(ntree,
                                                       *output_node,
                                                       active_trees,
@@ -652,7 +656,19 @@ void FilterMaterialModule::init()
     }
     filter_graph_collect_scene_sources(
         dependencies, uses_scene_depth_, uses_scene_normal_, uses_scene_position_);
+    /* Painting and Image.pixels changes can bypass the depsgraph. Revisions are global
+     * monotonic counters, so a changed input always advances the maximum. */
+    uint64_t revision = 0;
+    Set<blender::Image *> images;
     for (const bNode *node : dependencies) {
+      if (inst_.is_viewport() && !node->is_muted() && node->id &&
+          STREQ(node->idname, "EeveeFilterGraphNodeImageTexture"))
+      {
+        auto *image = reinterpret_cast<blender::Image *>(node->id);
+        if (images.add(image)) {
+          revision = std::max(revision, BKE_image_partial_update_revision(image));
+        }
+      }
       if (node->type_legacy == SH_NODE_FILTER_OBJECT_MASK && !node->is_muted()) {
         needs_object_mask_ = true;
       }
@@ -694,11 +710,10 @@ void FilterMaterialModule::init()
         filter_material_add_aov_name(used_aov_names_, aov_name);
       }
       uses_aov_ |= !aov_usage.input_names.is_empty() || !aov_usage.output_names.is_empty();
-      if (uses_scene_depth_ && uses_scene_normal_ && uses_scene_position_ &&
-          uses_cryptomatte_object_ && uses_aov_ && needs_object_mask_)
-      {
-        break;
-      }
+    }
+    if (revision != image_revision_) {
+      image_revision_ = revision;
+      inst_.sampling.reset();
     }
     return;
   }
@@ -743,7 +758,8 @@ void FilterMaterialModule::update_filter_object_mask_buffer(GPUMaterial *gpumat)
   for (int index = 0; index < object_count; index++) {
     Object *object = (index < material_object_count) ?
                          GPU_material_filter_object_info_get(gpumat, index) :
-                         GPU_material_filter_mask_object_get(gpumat, index - material_object_count);
+                         GPU_material_filter_mask_object_get(gpumat,
+                                                             index - material_object_count);
     if (object == nullptr) {
       continue;
     }
@@ -896,10 +912,10 @@ void FilterMaterialModule::begin_sync()
       if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL || node->is_muted()) {
         continue;
       }
-      if (synced_nodes.contains(node)) {
+      const auto *storage = static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node->storage);
+      if (!synced_nodes.add(node) || !filter_graph_input_counts_valid(*storage)) {
         continue;
       }
-      synced_nodes.add(node);
 
       FilterPassEntry entry;
       entry.graph_node = node;
@@ -916,15 +932,15 @@ void FilterMaterialModule::begin_sync()
 }
 
 void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
-                                                 gpu::Texture *scene_color_tx,
-                                                 int2 extent,
-                                                 int2 pass_extent,
-                                                 Texture &graph_input_tx,
-                                                 Texture &output_tx,
-                                                 int layer,
-                                                 int output_index,
-                                                 const std::array<gpu::Texture *, 4> &direct_inputs,
-                                                 draw::View &view)
+                                               gpu::Texture *scene_color_tx,
+                                               int2 extent,
+                                               int2 pass_extent,
+                                               Texture &graph_input_tx,
+                                               Texture &output_tx,
+                                               int layer,
+                                               int output_index,
+                                               const std::array<gpu::Texture *, 4> &direct_inputs,
+                                               draw::View &view)
 {
   const GPUSamplerState linear_sampler = {GPU_SAMPLER_FILTERING_LINEAR};
   gpu::Texture *aov_color_tx = inst_.render_buffers.rp_color_tx;
@@ -939,8 +955,7 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
     for (const std::string &aov_name : entry.conflicting_aov_names) {
       snapshot_color |= filter_graph_aov_index_get(inst_.render_buffers.data, aov_name, false) >=
                         0;
-      snapshot_value |= filter_graph_aov_index_get(inst_.render_buffers.data, aov_name, true) >=
-                        0;
+      snapshot_value |= filter_graph_aov_index_get(inst_.render_buffers.data, aov_name, true) >= 0;
     }
     if (snapshot_color) {
       aov_color_snapshot_tx.acquire_2d_array(
@@ -949,6 +964,7 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
           GPU_texture_format(inst_.render_buffers.rp_color_tx),
           GPU_TEXTURE_USAGE_GENERAL);
       GPU_texture_copy(aov_color_snapshot_tx, inst_.render_buffers.rp_color_tx);
+      graph_texture_pools_[active_graph_texture_pool_].copies++;
       aov_color_tx = aov_color_snapshot_tx;
     }
     if (snapshot_value) {
@@ -958,6 +974,7 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
           GPU_texture_format(inst_.render_buffers.rp_value_tx),
           GPU_TEXTURE_USAGE_GENERAL);
       GPU_texture_copy(aov_value_snapshot_tx, inst_.render_buffers.rp_value_tx);
+      graph_texture_pools_[active_graph_texture_pool_].copies++;
       aov_value_tx = aov_value_snapshot_tx;
     }
     if (snapshot_color || snapshot_value) {
@@ -990,6 +1007,8 @@ void FilterMaterialModule::render_filter_entry(const FilterPassEntry &entry,
   }
   pass.push_constant("filter_pass_size", pass_extent);
   pass.push_constant("filter_output_index", output_index);
+  pass.push_constant("filter_output_data",
+                     (entry.graph_node->custom2 & nodes::filter_graph_data) != 0);
   pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
   pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);

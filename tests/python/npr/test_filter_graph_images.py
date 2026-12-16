@@ -6,10 +6,12 @@
 
 import sys
 from pathlib import Path
+import gpu
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filter_graph_test_utils import new_filter_graph
-from material_compat_test_utils import bpy, center, near, render, scene
+from material_compat_test_utils import OUT, bpy, center, near, render, scene
 
 s, _, _ = scene()
 graph = new_filter_graph(s)
@@ -40,4 +42,42 @@ for i, color in enumerate([(.25, .5, .75), (.5, .125, .25)]):
     expected = image.pixels[:3]
     near(expected, [((c + .055) / 1.055) ** 2.4 for c in color])
     near(center(render(f'external_{i}')), expected)
+
+s.eevee.taa_samples = 1
+s.eevee.use_taa_reprojection = False
+gpu.init()
+area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+region = next(r for r in area.regions if r.type == 'WINDOW')
+space = area.spaces.active
+space.shading.type = 'RENDERED'
+space.overlay.show_overlays = False
+viewport = gpu.types.GPUOffScreen(128, 96, format='RGBA16F')
+try:
+    for color in [(.125, .25, .75, 1), (.5, .75, .25, 1)]:
+        image.pixels[:] = list(color) * 77
+        image.update()
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        projection = s.camera.calc_matrix_camera(depsgraph, x=128, y=96)
+        viewport.draw_view3d(s, bpy.context.view_layer, space, region,
+                             s.camera.matrix_world.inverted(), projection,
+                             do_color_management=False, draw_background=True)
+        pixels = np.array(viewport.texture_color.read()).reshape(96, 128, 4)
+        near(center(pixels), color[:3])
+finally:
+    viewport.free()
+path = OUT / 'source.exr'
+image.save_render(str(path), scene=s)
+external = bpy.data.images.load(str(path))
+texture.image = external
+near(center(render('file')), color[:3])
+image.pixels[:] = [.75, .125, .25, 1] * 77
+image.update()
+image.save_render(str(path), scene=s)
+external.reload()
+near(center(render('reload')), [.75, .125, .25])
+external.pack()
+bpy.ops.wm.save_as_mainfile(filepath=str(OUT / 'packed.blend'))
+bpy.ops.wm.open_mainfile(filepath=str(OUT / 'packed.blend'))
+near(center(render('packed')), [.75, .125, .25])
 print('FILTER_GRAPH_IMAGES_OK', flush=True)

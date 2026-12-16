@@ -57,6 +57,42 @@ graph.links.new(combine.outputs[0], second.inputs['Data'])
 for frame, expected in [(1, .125), (3, .75)]:
     s.frame_set(frame)
     near(center(render(f'dimensions_{frame}')), [31 / 64, 19 / 48, expected])
+
+integer = graph.nodes.new('FunctionNodeInputInt')
+integer.integer = 3
+product = graph.nodes.new('FunctionNodeIntegerMath')
+product.operation = 'MULTIPLY'
+graph.links.new(integer.outputs[0], product.inputs[0])
+product.inputs[1].default_value = 2
+mapped = graph.nodes.new('ShaderNodeMapRange')
+mapped.inputs['From Max'].default_value = 8
+graph.links.new(product.outputs[0], mapped.inputs['Value'])
+graph.links.new(mapped.outputs[0], combine.inputs[0])
+flag = graph.nodes.new('FunctionNodeInputBool')
+flag.boolean = False
+invert = graph.nodes.new('FunctionNodeBooleanMath')
+invert.operation = 'NOT'
+graph.links.new(flag.outputs[0], invert.inputs[0])
+graph.links.new(invert.outputs[0], combine.inputs[1])
+vector = graph.nodes.new('FunctionNodeInputVector')
+vector.vector_dimensions = 3
+vector.vector = (.125, .25, .5)
+rgb = graph.nodes.new('ShaderNodeRGB')
+rgb.outputs[0].default_value = (.75, .25, .125, 1)
+add = graph.nodes.new('ShaderNodeVectorMath')
+add.operation = 'ADD'
+graph.links.new(vector.outputs[0], add.inputs[0])
+graph.links.new(rgb.outputs[0], add.inputs[1])
+split = graph.nodes.new('ShaderNodeSeparateXYZ')
+graph.links.new(add.outputs[0], split.inputs[0])
+graph.links.new(split.outputs[2], combine.inputs[2])
+near(center(render('numeric_nodes')), [.75, 1, .625])
+vector.vector_dimensions = 2
+vector.vector = (.25, .375)
+near(center(render('vector_xy')), [.75, 1, .125])
+vector.vector_dimensions = 4
+vector.vector = (.25, .375, .125, .5)
+near(center(render('vector_xyzw')), [.75, 1, .25])
 pass_info = tree.nodes.new('ShaderNodeFilterPassInfo')
 tree.links.new(pass_info.outputs['Pixel Size'], output.inputs['Color'])
 graph.links.new(first.outputs[0], stage.inputs[0])

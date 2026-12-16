@@ -3,13 +3,13 @@
 
 #pragma once
 
-#include <bit>
-#include "BLI_color_types.hh"
-#include "BLI_resource_scope.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_scene.hh"
 #include "BKE_type_conversions.hh"
+#include "BLI_color_types.hh"
+#include "BLI_resource_scope.hh"
 #include "NOD_multi_function.hh"
+#include <bit>
 
 namespace blender::eevee {
 
@@ -77,6 +77,15 @@ class FilterValues {
 
   bool evaluate(const bNode &node, const Scene &scene)
   {
+    if (node.type_legacy == FN_NODE_INPUT_VECTOR) {
+      /* The generic input function writes float2/3/4. Filter Graph vector sockets
+       * store XYZ, so normalize dimensions before passing a value to other functions. */
+      const auto &input = *static_cast<const NodeInputVector *>(node.storage);
+      const float3 xyz(
+          input.vector[0], input.vector[1], input.dimensions > 2 ? input.vector[2] : 0.0f);
+      set(node.output_socket(0), &scope_.construct<float3>(xyz));
+      return true;
+    }
     if (node.type_legacy == SH_NODE_RGB) {
       return forward(node.output_socket(0), node.output_socket(0));
     }
@@ -89,7 +98,8 @@ class FilterValues {
       const float range = float(scene.r.efra - scene.r.sfra);
       const float values[] = {frame,
                               frame * scene.r.frs_sec_base / std::max(1, int(scene.r.frs_sec)),
-                              range == 0 ? 0 : std::clamp((frame - scene.r.sfra) / range, 0.0f, 1.0f),
+                              range == 0 ? 0 :
+                                           std::clamp((frame - scene.r.sfra) / range, 0.0f, 1.0f),
                               std::abs(*scale) > 1e-8f ? frame / *scale : frame};
       for (const int i : node.output_sockets().index_range()) {
         results_.add_overwrite(&node.output_socket(i), &scope_.construct<float>(values[i]));

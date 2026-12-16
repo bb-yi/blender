@@ -26,27 +26,32 @@
 #include "BKE_cryptomatte.hh"
 #include "BKE_image.hh"
 #include "BKE_image_gpu.hh"
+#include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
-#include "BKE_node.hh"
 
+#include "IMB_colormanagement.hh"
 #include "NOD_filter_graph.hh"
 
 #include "GPU_capabilities.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_material.hh"
+#include "GPU_pass.hh"
+#include "GPU_state.hh"
 #include "GPU_texture.hh"
+#include "GPU_timestamps.hh"
 
 #include "eevee_filter_graph.hh"
 #include "eevee_filter_values.hh"
 #include "eevee_instance.hh"
 #include "eevee_shader.hh"
 
+#include "CLG_log.h"
+#include <cstdio>
 #include <memory>
 #include <utility>
 #include <vector>
-#include "CLG_log.h"
 
 namespace blender::eevee {
 
@@ -137,10 +142,11 @@ struct FilterGraphImageHandle {
             format};
   }
 
-  static FilterGraphImageHandle graph_texture(gpu::Texture *texture,
-                                              const int layer = 0,
-                                              const int source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE,
-                                              const int alpha_mode = FILTER_GRAPH_ALPHA_MODE_OPACITY)
+  static FilterGraphImageHandle graph_texture(
+      gpu::Texture *texture,
+      const int layer = 0,
+      const int source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE,
+      const int alpha_mode = FILTER_GRAPH_ALPHA_MODE_OPACITY)
   {
     const int2 texture_extent = texture != nullptr ?
                                     int2(GPU_texture_width(texture), GPU_texture_height(texture)) :
@@ -162,12 +168,22 @@ struct FilterGraphImageHandle {
   {
     return type == FILTER_TEX_HANDLE_FILTER_GRAPH_TEXTURE && texture != nullptr;
   }
+
+  /* Used only while checking repeat feedback, before the first GPU allocation. */
+  static FilterGraphImageHandle descriptor(const int2 size, const gpu::TextureFormat format)
+  {
+    FilterGraphImageHandle result;
+    result.type = FILTER_TEX_HANDLE_FILTER_GRAPH_TEXTURE;
+    result.extent = size;
+    result.format = format;
+    return result;
+  }
 };
 
 struct FilterGraphTextureInput {
   gpu::Texture *texture = nullptr;
   int layer = 0;
-  int source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE;
+  int2 extent = int2(0);
 };
 
 static std::optional<int2> filter_graph_scaled_extent(const int2 base, const float scale)
@@ -228,7 +244,7 @@ static const bNode *filter_graph_stage_output_node_get(const bNodeTree &ntree,
   return nullptr;
 }
 
-static bool filter_graph_input_counts_valid(const NodeEeveeFilterGraphFilterMaterial &storage)
+bool filter_graph_input_counts_valid(const NodeEeveeFilterGraphFilterMaterial &storage)
 {
   int images = 0;
   for (const int i : IndexRange(storage.items_num)) {
@@ -255,8 +271,8 @@ static bool filter_graph_collect_dependencies(const bNode &node,
       return true;
     }
     const bNodeLink *link = filter_graph_socket_used_link(*socket);
-    return link == nullptr || filter_graph_collect_dependencies(
-                                  *link->fromnode, visiting, visited, r_order);
+    return link == nullptr ||
+           filter_graph_collect_dependencies(*link->fromnode, visiting, visited, r_order);
   };
 
   if (node.is_muted()) {
@@ -274,9 +290,7 @@ static bool filter_graph_collect_dependencies(const bNode &node,
   else if (node.type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
     const NodeEeveeFilterGraphFilterMaterial *storage =
         static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node.storage);
-    if (storage == nullptr || !filter_graph_input_counts_valid(*storage) ||
-        !filter_material_is_valid(filter_graph_node_material(node)))
-    {
+    if (storage == nullptr) {
       return false;
     }
     for (const int i : IndexRange(storage->items_num)) {
@@ -308,7 +322,10 @@ static bool filter_graph_collect_dependencies(const bNode &node,
     }
   }
   else if (node.type_legacy == GEO_NODE_REPEAT_INPUT || node.typeinfo->build_multi_function ||
-           ELEM(node.type_legacy, SH_NODE_RGB, GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH,
+           ELEM(node.type_legacy,
+                SH_NODE_RGB,
+                GEO_NODE_INPUT_SCENE_TIME,
+                GEO_NODE_SWITCH,
                 SH_NODE_FILTER_OBJECT_MASK) ||
            STR_ELEM(node.idname,
                     "EeveeFilterGraphNodeMaskToSDF",
@@ -325,9 +342,9 @@ static bool filter_graph_collect_dependencies(const bNode &node,
     }
   }
   else if (!ELEM(node.type_legacy,
-                EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR,
-                EEVEE_FILTER_GRAPH_NODE_AOV_INPUT,
-                EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT))
+                 EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR,
+                 EEVEE_FILTER_GRAPH_NODE_AOV_INPUT,
+                 EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT))
   {
     return false;
   }
@@ -354,12 +371,15 @@ static bool filter_graph_has_aov_output(const bNodeTree &ntree,
 /* AOV Output nodes are terminal sinks that never feed the stage output. Collect their upstream
  * dependency chains separately so their materials are synced and evaluated. */
 static bool filter_graph_collect_aov_outputs(const bNodeTree &ntree,
+                                             const SceneEEVEEFilterExecutionStage stage,
                                              Set<const bNode *> &visiting,
                                              Set<const bNode *> &visited,
                                              Vector<const bNode *> &r_order)
 {
   for (const bNode *node : ntree.all_nodes()) {
-    if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT || node->is_muted()) {
+    if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT || node->is_muted() ||
+        node->custom1 != stage)
+    {
       continue;
     }
     for (const bNodeSocket *socket : node->input_sockets()) {
@@ -380,8 +400,8 @@ static bool filter_graph_collect_aov_outputs(const bNodeTree &ntree,
 }
 
 bool filter_graph_stage_dependency_order_get(const bNodeTree &filter_graph,
-                                                    const SceneEEVEEFilterExecutionStage stage,
-                                                    Vector<const bNode *> &r_order)
+                                             const SceneEEVEEFilterExecutionStage stage,
+                                             Vector<const bNode *> &r_order)
 {
   Set<const bNode *> visiting;
   Set<const bNode *> visited;
@@ -397,7 +417,7 @@ bool filter_graph_stage_dependency_order_get(const bNodeTree &filter_graph,
       return false;
     }
   }
-  return filter_graph_collect_aov_outputs(filter_graph, visiting, visited, r_order);
+  return filter_graph_collect_aov_outputs(filter_graph, stage, visiting, visited, r_order);
 }
 
 /** The two boundary nodes share identifiers but their state sockets have different offsets.
@@ -408,6 +428,7 @@ class FilterRepeatState {
   int64_t start_ = 0;
   int iteration_ = 0;
   int count_ = 0;
+  bool checking_ = false;
 
   struct Item {
     FilterGraphImageHandle image;
@@ -419,6 +440,11 @@ class FilterRepeatState {
   bool active() const
   {
     return iteration_ < count_;
+  }
+
+  bool checking() const
+  {
+    return checking_;
   }
 
   int64_t start_index() const
@@ -433,6 +459,7 @@ class FilterRepeatState {
     start_ = start;
     count_ = count;
     iteration_ = 0;
+    checking_ = count > 0;
     const auto &storage = *static_cast<const NodeGeometryRepeatOutput *>(output.storage);
     state_.clear();
     state_.resize(storage.items_num);
@@ -442,7 +469,7 @@ class FilterRepeatState {
                 Map<const bNodeSocket *, FilterGraphImageHandle> &images,
                 FilterValues &values)
   {
-    if (!initial) {
+    if (!initial && !checking_) {
       iteration_++;
     }
     for (const int i : state_.index_range()) {
@@ -455,18 +482,26 @@ class FilterRepeatState {
           return false;
         }
         if (!initial && (!filter_graph_extent_matches(item.image.extent, image->extent) ||
-                         image->format != item.image.format)) {
+                         image->format != item.image.format))
+        {
           return false;
         }
-        item.image = *image;
+        if (initial || !checking_) {
+          item.image = *image;
+        }
       }
-      else {
+      else if (initial || !checking_) {
         item.value = values.read(socket);
         if (!item.value) {
           return false;
         }
       }
     }
+    if (!initial && checking_) {
+      checking_ = false;
+      return true;
+    }
+    checking_ = active();
     if (active()) {
       values.set_iteration(begin_->output_socket(0), iteration_);
     }
@@ -495,8 +530,7 @@ bool FilterMaterialModule::has_stage_entries(SceneEEVEEFilterExecutionStage stag
       }
     }
     /* AOV outputs produce compositor data instead of a stage image. */
-    if (filter_graph_has_aov_output(*filter_graph, stage))
-    {
+    if (filter_graph_has_aov_output(*filter_graph, stage)) {
       return true;
     }
     return false;
@@ -504,9 +538,8 @@ bool FilterMaterialModule::has_stage_entries(SceneEEVEEFilterExecutionStage stag
   return false;
 }
 
-static FilterGraphImageHandle filter_graph_scene_output_handle(const bNodeSocket &socket,
-                                                               const int2 extent,
-                                                               const gpu::TextureFormat stage_format)
+static FilterGraphImageHandle filter_graph_scene_output_handle(
+    const bNodeSocket &socket, const int2 extent, const gpu::TextureFormat stage_format)
 {
   if (STREQ(socket.identifier, "Color Image")) {
     return FilterGraphImageHandle::scene(0, extent, stage_format);
@@ -530,24 +563,22 @@ static FilterGraphImageHandle filter_graph_aov_output_handle(const bNode &node,
                                                              const gpu::TextureFormat color_format,
                                                              const gpu::TextureFormat value_format)
 {
-  const NodeEeveeFilterGraphAOVInput *storage =
-      static_cast<const NodeEeveeFilterGraphAOVInput *>(node.storage);
+  const NodeEeveeFilterGraphAOVInput *storage = static_cast<const NodeEeveeFilterGraphAOVInput *>(
+      node.storage);
   if (storage == nullptr) {
     return FilterGraphImageHandle::null();
   }
   if (STREQ(socket.identifier, "Color")) {
     const int aov_index = filter_graph_aov_index_get(data, storage->name, false);
-    return (aov_index >= 0) ?
-               FilterGraphImageHandle::render_pass_color(
-                   data.color_len + aov_index, extent, color_format) :
-               FilterGraphImageHandle::null();
+    return (aov_index >= 0) ? FilterGraphImageHandle::render_pass_color(
+                                  data.color_len + aov_index, extent, color_format) :
+                              FilterGraphImageHandle::null();
   }
   if (STREQ(socket.identifier, "Value")) {
     const int aov_index = filter_graph_aov_index_get(data, storage->name, true);
-    return (aov_index >= 0) ?
-               FilterGraphImageHandle::render_pass_value(
-                   data.value_len + aov_index, extent, value_format) :
-               FilterGraphImageHandle::null();
+    return (aov_index >= 0) ? FilterGraphImageHandle::render_pass_value(
+                                  data.value_len + aov_index, extent, value_format) :
+                              FilterGraphImageHandle::null();
   }
   return FilterGraphImageHandle::null();
 }
@@ -566,6 +597,19 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
   const GPUSamplerState nearest_sampler = GPUSamplerState::default_sampler();
   const GPUSamplerState linear_sampler = {GPU_SAMPLER_FILTERING_LINEAR};
   reset_graph_texture_pool(extent, stage);
+  GraphTexturePool &pool = graph_texture_pools_[active_graph_texture_pool_];
+  std::unique_ptr<gpu::TimestampPool> queries;
+  struct Interval {
+    int node_id;
+    int start;
+    int end;
+  };
+  Vector<Interval> intervals;
+  int start = -1;
+  if (pool.profiling) {
+    queries = gpu::TimestampPool::create();
+    start = queries ? queries->timestamp_write() : -1;
+  }
 
   auto black_graph_output = [&]() -> gpu::Texture * {
     graph_black_tx_.ensure_2d(stage_format, extent, GPU_TEXTURE_USAGE_GENERAL);
@@ -595,7 +639,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     for (const int i : texture_inputs.index_range()) {
       const FilterGraphTextureInput &a = entry.texture_inputs[i];
       const FilterGraphTextureInput &b = texture_inputs[i];
-      if (a.texture != b.texture || a.layer != b.layer || a.source_kind != b.source_kind) {
+      if (a.texture != b.texture || a.layer != b.layer || a.extent != b.extent) {
         return false;
       }
     }
@@ -607,11 +651,29 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
                                          const int2 target_extent,
                                          const bool direct = false) -> Texture * {
     direct_inputs.fill(nullptr);
+    /* Resolve shaders accept a single array and its layer. Bind that array directly. */
+    if (!direct && inputs.size() == 1 && inputs[0].is_texture()) {
+      const FilterGraphImageHandle &input = inputs[0];
+      for (const GraphTexturePoolEntry &entry : pool.entries) {
+        if (entry.texture->gpu_texture() == input.texture) {
+          auto &handle = filter_graph_input_buf_[0];
+          handle.type = input.type;
+          handle.index = input.layer;
+          handle.source_kind = input.source_kind;
+          handle.alpha_mode = input.alpha_mode;
+          filter_graph_input_buf_.push_update();
+          return entry.texture.get();
+        }
+      }
+    }
     if (direct) {
-      /* Reserve direct bindings for native grids before packing same-size images. */
+      /* Prefer binding native grids. Extra inputs share a padded array, preserving source texels.
+       */
       for (const bool native : {true, false}) {
         for (const FilterGraphImageHandle &input : inputs) {
-          if (!input.is_texture() || native == filter_graph_extent_matches(input.extent, target_extent)) {
+          if (!input.is_texture() ||
+              native == filter_graph_extent_matches(input.extent, target_extent))
+          {
             continue;
           }
           if (std::ranges::find(direct_inputs, input.texture) != direct_inputs.end()) {
@@ -621,14 +683,12 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           if (slot != direct_inputs.end()) {
             *slot = input.texture;
           }
-          else if (native) {
-            inst_.info_append_i18n("Error: Filter Pass exceeds four independent native texture bindings");
-            return nullptr;
-          }
         }
       }
     }
     Vector<FilterGraphTextureInput> texture_inputs;
+    int2 packed_extent(1);
+    bool full_precision = false;
     for (FilterGraphInputHandleData &handle : filter_graph_input_buf_) {
       handle.type = FILTER_TEX_HANDLE_NULL;
       handle.index = 0;
@@ -648,10 +708,17 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         const auto slot = std::ranges::find(direct_inputs, input.texture);
         if (slot != direct_inputs.end()) {
           const int binding = int(slot - direct_inputs.begin());
-          filter_graph_input_buf_[i].index = -1 - binding - int(direct_inputs.size()) * input.layer;
+          filter_graph_input_buf_[i].index = -1 - binding -
+                                             int(direct_inputs.size()) * input.layer;
         }
         else {
-          texture_inputs.append({input.texture, input.layer, input.source_kind});
+          filter_graph_input_buf_[texture_inputs.size()].packed_extent = input.extent;
+          packed_extent = math::max(packed_extent, input.extent);
+          full_precision |= ELEM(input.format,
+                                 gpu::TextureFormat::SFLOAT_32,
+                                 gpu::TextureFormat::SFLOAT_32_32,
+                                 gpu::TextureFormat::SFLOAT_32_32_32_32);
+          texture_inputs.append({input.texture, input.layer, input.extent});
         }
       }
       else if (input.type != FILTER_TEX_HANDLE_FILTER_GRAPH_INPUT) {
@@ -663,11 +730,15 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     }
 
     const int layer_count = math::max(1, int(texture_inputs.size()));
+    if (layer_count > GPU_max_texture_layers()) {
+      inst_.info_append_i18n("Error: Filter Graph exceeds the GPU texture array layer limit");
+      return nullptr;
+    }
     Texture *graph_input_tx = texture_inputs.is_empty() ? empty_inputs : nullptr;
     bool graph_input_cached = false;
     if (!texture_inputs.is_empty()) {
       for (const FilterGraphInputCacheEntry &entry : graph_input_cache) {
-        if (graph_input_cache_match(entry, texture_inputs, target_extent)) {
+        if (graph_input_cache_match(entry, texture_inputs, packed_extent)) {
           graph_input_tx = entry.texture;
           graph_input_cached = true;
           break;
@@ -676,8 +747,10 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     }
     if (graph_input_tx == nullptr) {
       graph_input_tx = acquire_graph_texture("FilterMaterial.GraphInput",
-                                             gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                             texture_inputs.is_empty() ? int2(1) : target_extent,
+                                             full_precision ?
+                                                 gpu::TextureFormat::SFLOAT_32_32_32_32 :
+                                                 gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                             packed_extent,
                                              layer_count);
     }
     if (texture_inputs.is_empty()) {
@@ -695,27 +768,25 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
       for (const int layer : texture_inputs.index_range()) {
         graph_input_fbs_[layer]->ensure(
-            GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(graph_input_tx->layer_view(layer), 0));
+            GPU_ATTACHMENT_NONE,
+            GPU_ATTACHMENT_TEXTURE_LAYER(graph_input_tx->layer_view(layer), 0));
 
         PassSimple pass("FilterMaterial.GraphInputCopy");
         pass.init();
         pass.state_set(DRW_STATE_WRITE_COLOR);
         pass.framebuffer_set(&*graph_input_fbs_[layer]);
         pass.shader_set(copy_shader);
-        const int resample_mode = filter_graph_resample_mode_for_source(
-            texture_inputs[layer].source_kind);
-        const GPUSamplerState sampler = (resample_mode == FILTER_GRAPH_RESAMPLE_LINEAR) ?
-                                           linear_sampler :
-                                           nearest_sampler;
-        pass.bind_texture("input_tx", texture_inputs[layer].texture, sampler);
+        pass.bind_texture("input_tx", texture_inputs[layer].texture, nearest_sampler);
         pass.push_constant("input_layer", texture_inputs[layer].layer);
-        pass.push_constant("target_extent", target_extent);
-        pass.push_constant("resample_mode", resample_mode);
+        pass.push_constant("target_extent", texture_inputs[layer].extent);
+        pass.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_NEAREST);
         pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+        pool.copies++;
+        pool.dispatches++;
         inst_.manager->submit(pass);
       }
       GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
-      graph_input_cache.append({texture_inputs, target_extent, graph_input_tx});
+      graph_input_cache.append({texture_inputs, packed_extent, graph_input_tx});
     }
     filter_graph_input_buf_.push_update();
     return graph_input_tx;
@@ -732,19 +803,21 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
 
   auto same_resample_source = [](const FilterGraphImageHandle &a,
                                  const FilterGraphImageHandle &b) -> bool {
-    return a.type == b.type && a.index == b.index && a.texture == b.texture && a.layer == b.layer &&
-           a.alpha_mode == b.alpha_mode && a.source_kind == b.source_kind &&
+    return a.type == b.type && a.index == b.index && a.texture == b.texture &&
+           a.layer == b.layer && a.alpha_mode == b.alpha_mode && a.source_kind == b.source_kind &&
            filter_graph_extent_matches(a.extent, b.extent);
   };
 
-  auto resample_filter_graph_handle = [&](const FilterGraphImageHandle &source,
-                                          const int2 target_extent,
-                                          const bool require_texture = false) -> FilterGraphImageHandle {
+  auto resample_filter_graph_handle =
+      [&](const FilterGraphImageHandle &source,
+          const int2 target_extent,
+          const bool require_texture = false) -> FilterGraphImageHandle {
     if (source.type == FILTER_TEX_HANDLE_NULL) {
       return source;
     }
     if (filter_graph_extent_matches(source.extent, target_extent) &&
-        (!require_texture || source.is_texture())) {
+        (!require_texture || source.is_texture()))
+    {
       return source;
     }
 
@@ -759,11 +832,13 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
     }
 
-    Texture *target_tx = acquire_graph_texture("FilterMaterial.GraphResample",
-                                               source.is_texture() ? source.format :
-                                                                     gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                               target_extent,
-                                               1);
+    pool.resamples++;
+    pool.dispatches++;
+    Texture *target_tx = acquire_graph_texture(
+        "FilterMaterial.GraphResample",
+        source.is_texture() ? source.format : gpu::TextureFormat::SFLOAT_16_16_16_16,
+        target_extent,
+        1);
     target_tx->ensure_layer_views();
     framebuffer_.ensure(GPU_ATTACHMENT_NONE,
                         GPU_ATTACHMENT_TEXTURE_LAYER(target_tx->layer_view(0), 0));
@@ -775,8 +850,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
 
       const GPUSamplerState sampler = (resample_mode == FILTER_GRAPH_RESAMPLE_LINEAR) ?
-                                         linear_sampler :
-                                         nearest_sampler;
+                                          linear_sampler :
+                                          nearest_sampler;
       PassSimple pass("FilterMaterial.GraphResample.Texture");
       pass.init();
       pass.state_set(DRW_STATE_WRITE_COLOR);
@@ -808,8 +883,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       pass.framebuffer_set(&framebuffer_);
       pass.shader_set(resolve_shader);
       const GPUSamplerState sampler = (resample_mode == FILTER_GRAPH_RESAMPLE_LINEAR) ?
-                                         linear_sampler :
-                                         nearest_sampler;
+                                          linear_sampler :
+                                          nearest_sampler;
       pass.bind_texture("scene_color_tx", &input_tx, sampler);
       pass.bind_texture("rp_color_tx", &inst_.render_buffers.rp_color_tx, sampler);
       pass.bind_texture("rp_value_tx", &inst_.render_buffers.rp_value_tx);
@@ -859,14 +934,15 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(stage_tx));
 
     PassSimple pass("FilterMaterial.GraphResolve");
+    pool.dispatches++;
     pass.init();
     pass.state_set(DRW_STATE_WRITE_COLOR);
     pass.framebuffer_set(&framebuffer_);
     pass.shader_set(resolve_shader);
     const int resample_mode = filter_graph_resample_mode_for_source(resolved_handle.source_kind);
     const GPUSamplerState sampler = (resample_mode == FILTER_GRAPH_RESAMPLE_LINEAR) ?
-                                       linear_sampler :
-                                       nearest_sampler;
+                                        linear_sampler :
+                                        nearest_sampler;
     pass.bind_texture("scene_color_tx", &input_tx, sampler);
     pass.bind_texture("rp_color_tx", &inst_.render_buffers.rp_color_tx, sampler);
     pass.bind_texture("rp_value_tx", &inst_.render_buffers.rp_value_tx);
@@ -917,8 +993,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
     }
 
-    Set<const bNode *> visiting;
-    Set<const bNode *> visited;
     Vector<const bNode *> order;
 
     const bNode *stage_output = filter_graph_stage_output_node_get(filter_graph, stage);
@@ -931,16 +1005,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     if (stage_output != nullptr && stage_link == nullptr) {
       return black_graph_output();
     }
-    if (stage_link != nullptr &&
-        !filter_graph_collect_dependencies(*stage_link->fromnode, visiting, visited, order))
-    {
-      inst_.info_append_i18n(
-          "Error: Filter Graph contains a cycle, invalid material, unsupported node, or too many inputs");
-      return black_graph_output();
-    }
-    if (!filter_graph_collect_aov_outputs(filter_graph, visiting, visited, order)) {
-      inst_.info_append_i18n(
-          "Error: Filter Graph contains a cycle, invalid material, unsupported node, or too many inputs");
+    if (!filter_graph_stage_dependency_order_get(filter_graph, stage, order)) {
+      inst_.info_append_i18n("Error: Invalid Filter Graph dependency or unsupported node");
       return black_graph_output();
     }
 
@@ -949,8 +1015,9 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     Map<blender::Image *, FilterGraphImageHandle> imported_images;
     auto image_input = [&](const bNodeSocket &input) {
       const bNodeLink *link = filter_graph_socket_used_link(input);
-      return link ? result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
-                    FilterGraphImageHandle::null();
+      return link ?
+                 result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
+                 FilterGraphImageHandle::null();
     };
 
     Map<const bNodeSocket *, int64_t> last_use;
@@ -975,9 +1042,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       last_use.add_overwrite(stage_link->fromsock, order.size());
     }
 
-    FilterRepeatState repeat;
-    for (int64_t index = 0; index < order.size(); index++) {
-      const bNode *node = order[index];
+    auto release_consumed = [&](const int64_t index) {
       /* Keep aliases and all layers of a texture alive until the last socket expires. */
       Set<gpu::Texture *> live;
       result_by_socket.remove_if([&](const auto &item) {
@@ -992,7 +1057,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       if (empty_inputs) {
         live.add(empty_inputs->gpu_texture());
       }
-      imported_images.remove_if([&](const auto &item) { return !live.contains(item.value.texture); });
+      imported_images.remove_if(
+          [&](const auto &item) { return !live.contains(item.value.texture); });
       /* A pool address may identify a different image after reuse. Remove stale cache keys
        * before allowing a new allocation. */
       graph_resample_cache.remove_if([&](const FilterGraphResampleCacheEntry &entry) {
@@ -1011,8 +1077,19 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         live.add(entry.texture->gpu_texture());
         return false;
       });
-      for (GraphTexturePoolEntry &entry : graph_texture_pools_[active_graph_texture_pool_].entries) {
+      for (GraphTexturePoolEntry &entry : graph_texture_pools_[active_graph_texture_pool_].entries)
+      {
         entry.live = live.contains(entry.texture->gpu_texture());
+      }
+    };
+
+    FilterRepeatState repeat;
+    for (int64_t index = 0; index < order.size(); index++) {
+      const bNode *node = order[index];
+      /* Check the whole body with descriptors first. The check also evaluates numeric
+       * nodes once per iteration. The draw traversal consumes the resulting values. */
+      if (!repeat.checking()) {
+        release_consumed(index);
       }
       if (node->type_legacy == GEO_NODE_REPEAT_INPUT) {
         const int64_t end = repeat_ends.lookup_default(node, -1);
@@ -1037,7 +1114,9 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
       if (node->type_legacy == GEO_NODE_REPEAT_OUTPUT) {
         if (!repeat.active() || !repeat.transfer(false, result_by_socket, values)) {
-          inst_.info_append_i18n("Error: Repeat feedback must match the initial image size and format");
+          inst_.info_append_i18n(
+              "Error: Repeat '{}' feedback must match the initial image size and format",
+              node->name);
           return black_graph_output();
         }
         if (repeat.active()) {
@@ -1073,8 +1152,10 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           filter_object_info_buf_[i].metadata.x = BKE_cryptomatte_hash_to_float(hash);
         }
         filter_object_info_buf_.push_update();
-        Texture *target = acquire_graph_texture("FilterGraph.Mask", gpu::TextureFormat::SFLOAT_16, extent, 1);
+        Texture *target = acquire_graph_texture(
+            "FilterGraph.Mask", gpu::TextureFormat::SFLOAT_16, extent, 1);
         PassSimple pass("FilterGraph.ObjectMask");
+        pool.dispatches++;
         pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_OBJECT_MASK));
         pass.bind_texture("cryptomatte_tx", &inst_.render_buffers.cryptomatte_tx);
         pass.bind_ubo(FILTER_OBJECT_INFO_BUF_SLOT, &filter_object_info_buf_);
@@ -1084,7 +1165,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         pass.dispatch(int3((extent.x + 15) / 16, (extent.y + 15) / 16, 1));
         pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
         inst_.manager->submit(pass);
-        auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
+        auto handle = FilterGraphImageHandle::graph_texture(
+            target->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
         handle.prefer_native = true;
         result_by_socket.add_overwrite(&node->output_socket(0), handle);
         continue;
@@ -1092,9 +1174,19 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeMaskToSDF")) {
         const auto input = image_input(node->input_socket(0));
         const float *threshold = static_cast<const float *>(values.read(node->input_socket(1)));
-        if (!threshold || input.type == FILTER_TEX_HANDLE_NULL || math::reduce_max(input.extent) > 32768) {
+        if (!threshold || input.type == FILTER_TEX_HANDLE_NULL ||
+            math::reduce_max(input.extent) > 32768)
+        {
           inst_.info_append_i18n("Error: Mask to SDF requires a mask up to 32768 pixels per side");
           return black_graph_output();
+        }
+        if (repeat.checking()) {
+          for (const bNodeSocket *output : node->output_sockets()) {
+            result_by_socket.add_overwrite(output,
+                                           FilterGraphImageHandle::descriptor(
+                                               input.extent, gpu::TextureFormat::SFLOAT_32_32));
+          }
+          continue;
         }
         const auto mask = resample_filter_graph_handle(input, input.extent, true);
         if (!mask.is_texture()) {
@@ -1106,8 +1198,10 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           if (!last_use.contains(socket)) {
             continue;
           }
-          outputs[i] = acquire_graph_texture("FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32_32, input.extent, 1);
-          auto handle = FilterGraphImageHandle::graph_texture(outputs[i]->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
+          outputs[i] = acquire_graph_texture(
+              "FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32_32, input.extent, 1);
+          auto handle = FilterGraphImageHandle::graph_texture(
+              outputs[i]->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
           handle.prefer_native = true;
           result_by_socket.add_overwrite(socket, handle);
         }
@@ -1133,8 +1227,11 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           Texture *target = acquire_graph_texture(
               "FilterGraph.Image", gpu::TextureFormat::SFLOAT_32_32_32_32, size, 1);
           target->ensure_layer_views();
-          framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(target->layer_view(0), 0));
+          framebuffer_.ensure(GPU_ATTACHMENT_NONE,
+                              GPU_ATTACHMENT_TEXTURE_LAYER(target->layer_view(0), 0));
           PassSimple pass("FilterGraph.Image");
+          pool.copies++;
+          pool.dispatches++;
           pass.state_set(DRW_STATE_WRITE_COLOR);
           pass.framebuffer_set(&framebuffer_);
           pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_IMAGE_IMPORT));
@@ -1143,6 +1240,9 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           inst_.manager->submit(pass);
           GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
           auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture());
+          if (IMB_colormanagement_space_name_is_data(image->colorspace_settings.name)) {
+            handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
+          }
           handle.prefer_native = true;
           imported_images.add_new(image, handle);
         }
@@ -1167,21 +1267,36 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           return black_graph_output();
         }
         if (resize) {
-          result_by_socket.add_overwrite(&node->output_socket(0),
-                                         resample_filter_graph_handle(image_input(node->input_socket(0)), size));
+          if (repeat.checking()) {
+            const auto input = image_input(node->input_socket(0));
+            result_by_socket.add_overwrite(&node->output_socket(0),
+                                           FilterGraphImageHandle::descriptor(size, input.format));
+            continue;
+          }
+          result_by_socket.add_overwrite(
+              &node->output_socket(0),
+              resample_filter_graph_handle(image_input(node->input_socket(0)), size));
           continue;
         }
         float4 color;
-        if (!values.parameter(node->input_socket(3), color) || node->custom2 < 0 ||
-            node->custom2 >= int(ARRAY_SIZE(formats)))
+        const int format = node->custom2 & nodes::filter_graph_format_mask;
+        if (!values.parameter(node->input_socket(3), color) || format >= int(ARRAY_SIZE(formats)))
         {
           inst_.info_append_i18n("Error: Invalid Create Image value or format");
           return black_graph_output();
         }
-        Texture *target = acquire_graph_texture("FilterGraph.Create", formats[node->custom2], size, 1);
+        if (repeat.checking()) {
+          result_by_socket.add_overwrite(
+              &node->output_socket(0), FilterGraphImageHandle::descriptor(size, formats[format]));
+          continue;
+        }
+        Texture *target = acquire_graph_texture("FilterGraph.Create", formats[format], size, 1);
         GPU_texture_clear(*target, GPU_DATA_FLOAT, color);
         GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
         auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture());
+        if (node->custom2 & nodes::filter_graph_data) {
+          handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
+        }
         handle.prefer_native = true;
         result_by_socket.add_overwrite(&node->output_socket(0), handle);
         continue;
@@ -1204,10 +1319,14 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         continue;
       }
       if (!node->output_sockets().is_empty() && node->output_socket(0).type != SOCK_IMAGE) {
+        if (repeat.active() && !repeat.checking()) {
+          continue;
+        }
         if (node->is_muted() || node->is_reroute()) {
           for (const bNodeSocket *output : node->output_sockets()) {
-            const bNodeSocket *input = node->is_reroute() ? node->inputs.first() :
-                                          filter_graph_internal_input_for_output(*node, *output);
+            const bNodeSocket *input = node->is_reroute() ?
+                                           node->inputs.first() :
+                                           filter_graph_internal_input_for_output(*node, *output);
             if (input && input->type == output->type) {
               values.forward(*output, *input);
             }
@@ -1229,7 +1348,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         for (const bNodeSocket *socket : node->output_sockets()) {
           if (STREQ(socket->identifier, "Geometry Line Image")) {
             gpu::Texture *line_tx = inst_.geometry_lines.enabled() ?
-                                       inst_.geometry_lines.pass_texture() : nullptr;
+                                        inst_.geometry_lines.pass_texture() :
+                                        nullptr;
             if (!socket->is_directly_linked()) {
               result_by_socket.add_overwrite(socket, FilterGraphImageHandle::null());
               continue;
@@ -1237,19 +1357,20 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
             /* Graph image inputs use array textures. Blit the single 2D line layer without a
              * shader or CPU readback, and let the existing graph resampling/alpha path handle it.
              * GPU_texture_copy requires identical texture types on OpenGL. */
-            const int2 line_extent = line_tx ?
-                                         int2(GPU_texture_width(line_tx), GPU_texture_height(line_tx)) :
-                                         int2(1);
-            Texture *line_input_tx = acquire_graph_texture("FilterMaterial.GeometryLines",
-                                                          line_tx ? GPU_texture_format(line_tx) :
-                                                                    gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                                          line_extent,
-                                                          1);
+            const int2 line_extent = line_tx ? int2(GPU_texture_width(line_tx),
+                                                    GPU_texture_height(line_tx)) :
+                                               int2(1);
+            Texture *line_input_tx = acquire_graph_texture(
+                "FilterMaterial.GeometryLines",
+                line_tx ? GPU_texture_format(line_tx) : gpu::TextureFormat::SFLOAT_16_16_16_16,
+                line_extent,
+                1);
             if (line_tx) {
               line_input_tx->ensure_layer_views();
               geometry_line_input_fb_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(line_tx));
               framebuffer_.ensure(GPU_ATTACHMENT_NONE,
                                   GPU_ATTACHMENT_TEXTURE_LAYER(line_input_tx->layer_view(0), 0));
+              pool.copies++;
               GPU_framebuffer_blit(geometry_line_input_fb_, 0, framebuffer_, 0, GPU_COLOR_BIT);
             }
             else {
@@ -1274,14 +1395,15 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
       else if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_AOV_INPUT) {
         for (const bNodeSocket *socket : node->output_sockets()) {
-          result_by_socket.add_overwrite(socket,
-                                         filter_graph_aov_output_handle(
-                                             *node,
-                                             *socket,
-                                             inst_.render_buffers.data,
-                                             extent,
-                                             GPU_texture_format(inst_.render_buffers.rp_color_tx),
-                                             GPU_texture_format(inst_.render_buffers.rp_value_tx)));
+          result_by_socket.add_overwrite(
+              socket,
+              filter_graph_aov_output_handle(
+                  *node,
+                  *socket,
+                  inst_.render_buffers.data,
+                  extent,
+                  GPU_texture_format(inst_.render_buffers.rp_color_tx),
+                  GPU_texture_format(inst_.render_buffers.rp_value_tx)));
         }
       }
       else if (node->is_muted()) {
@@ -1291,10 +1413,11 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           const bNodeLink *input_link = (input_socket != nullptr) ?
                                             filter_graph_socket_used_link(*input_socket) :
                                             nullptr;
-          const FilterGraphImageHandle input_handle =
-              (input_link != nullptr) ?
-                  result_by_socket.lookup_default(input_link->fromsock, FilterGraphImageHandle::null()) :
-                  FilterGraphImageHandle::null();
+          const FilterGraphImageHandle input_handle = (input_link != nullptr) ?
+                                                          result_by_socket.lookup_default(
+                                                              input_link->fromsock,
+                                                              FilterGraphImageHandle::null()) :
+                                                          FilterGraphImageHandle::null();
           result_by_socket.add_overwrite(output_socket, input_handle);
         }
       }
@@ -1303,10 +1426,11 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         const bNodeLink *input_link = (input_socket != nullptr) ?
                                           filter_graph_socket_used_link(*input_socket) :
                                           nullptr;
-        const FilterGraphImageHandle input_handle =
-            (input_link != nullptr) ?
-                result_by_socket.lookup_default(input_link->fromsock, FilterGraphImageHandle::null()) :
-                FilterGraphImageHandle::null();
+        const FilterGraphImageHandle input_handle = (input_link != nullptr) ?
+                                                        result_by_socket.lookup_default(
+                                                            input_link->fromsock,
+                                                            FilterGraphImageHandle::null()) :
+                                                        FilterGraphImageHandle::null();
         for (const bNodeSocket *socket : node->output_sockets()) {
           result_by_socket.add_overwrite(socket, input_handle);
         }
@@ -1328,23 +1452,21 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
             continue;
           }
           Texture &aov_target_tx = is_value_socket ? inst_.render_buffers.rp_value_tx :
-                                                    inst_.render_buffers.rp_color_tx;
-          const int layer = is_value_socket ?
-                                inst_.render_buffers.data.value_len + aov_index :
-                                inst_.render_buffers.data.color_len + aov_index;
+                                                     inst_.render_buffers.rp_color_tx;
+          const int layer = is_value_socket ? inst_.render_buffers.data.value_len + aov_index :
+                                              inst_.render_buffers.data.color_len + aov_index;
           const bNodeLink *input_link = filter_graph_socket_used_link(*socket);
           if (input_link == nullptr) {
             continue;
           }
-          const FilterGraphImageHandle input_handle =
-              result_by_socket.lookup_default(input_link->fromsock,
-                                              FilterGraphImageHandle::null());
+          const FilterGraphImageHandle input_handle = result_by_socket.lookup_default(
+              input_link->fromsock, FilterGraphImageHandle::null());
           if (input_handle.type == FILTER_TEX_HANDLE_NULL) {
             continue;
           }
 
-          const FilterGraphImageHandle resampled_handle = resample_filter_graph_handle(input_handle,
-                                                                                      extent);
+          const FilterGraphImageHandle resampled_handle = resample_filter_graph_handle(
+              input_handle, extent);
           Texture *graph_input_tx = prepare_filter_graph_inputs({resampled_handle}, extent);
           if (graph_input_tx == nullptr) {
             continue;
@@ -1356,10 +1478,11 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           }
 
           aov_target_tx.ensure_layer_views();
-          framebuffer_.ensure(
-              GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(aov_target_tx.layer_view(layer), 0));
+          framebuffer_.ensure(GPU_ATTACHMENT_NONE,
+                              GPU_ATTACHMENT_TEXTURE_LAYER(aov_target_tx.layer_view(layer), 0));
 
           PassSimple pass("FilterMaterial.AOVOutput");
+          pool.dispatches++;
           pass.init();
           pass.state_set(DRW_STATE_WRITE_COLOR);
           pass.framebuffer_set(&framebuffer_);
@@ -1367,8 +1490,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           const int resample_mode = filter_graph_resample_mode_for_source(
               resampled_handle.source_kind);
           const GPUSamplerState sampler = (resample_mode == FILTER_GRAPH_RESAMPLE_LINEAR) ?
-                                             linear_sampler :
-                                             nearest_sampler;
+                                              linear_sampler :
+                                              nearest_sampler;
           pass.bind_texture("scene_color_tx", &input_tx, sampler);
           pass.bind_texture("rp_color_tx", &inst_.render_buffers.rp_color_tx, sampler);
           pass.bind_texture("rp_value_tx", &inst_.render_buffers.rp_value_tx);
@@ -1386,6 +1509,13 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
         }
       }
       else if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL) {
+        const auto *storage = static_cast<const NodeEeveeFilterGraphFilterMaterial *>(
+            node->storage);
+        if (!filter_graph_input_counts_valid(*storage)) {
+          inst_.info_append_i18n("Error: Filter Pass '{}' exceeds 32 images or 32 parameters",
+                                 node->name);
+          return black_graph_output();
+        }
         const FilterPassEntry *entry = nullptr;
         for (const FilterPassEntry &candidate : entries_) {
           if (candidate.graph_node == node) {
@@ -1394,24 +1524,20 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           }
         }
         if (entry == nullptr) {
-          inst_.info_append_i18n("Error: Filter Graph material node did not compile");
+          inst_.info_append_i18n("Error: Filter Pass '{}' requires a compiled Filter Material",
+                                 node->name);
           return black_graph_output();
         }
 
-        const NodeEeveeFilterGraphFilterMaterial *storage =
-            static_cast<const NodeEeveeFilterGraphFilterMaterial *>(node->storage);
-        if (storage == nullptr || !filter_graph_input_counts_valid(*storage)) {
-          inst_.info_append_i18n("Error: Filter Graph material node has too many inputs");
-          return black_graph_output();
-        }
-        blender::Material *material = filter_graph_node_material(*node);
+        blender::Material *material = entry->material;
         const int output_count = filter_material_output_count(material);
         if (output_count <= 0) {
           inst_.info_append_i18n("Error: Filter Graph material node has no Filter Output");
           return black_graph_output();
         }
-        if (output_count > FILTER_GRAPH_OUTPUT_MAX) {
-          inst_.info_append_i18n("Error: Filter Graph material node has too many outputs");
+        if (output_count > FILTER_GRAPH_OUTPUT_MAX || output_count > GPU_max_texture_layers()) {
+          inst_.info_append_i18n("Error: Filter Pass '{}' exceeds the output layer limit",
+                                 node->name);
           return black_graph_output();
         }
 
@@ -1445,6 +1571,18 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           return black_graph_output();
         }
         const int2 pass_extent = *scaled_extent;
+        const int format = node->custom2 & nodes::filter_graph_format_mask;
+        if (format >= int(ARRAY_SIZE(formats))) {
+          inst_.info_append_i18n("Error: Invalid Filter Pass output format");
+          return black_graph_output();
+        }
+        if (repeat.checking()) {
+          for (const bNodeSocket *output : node->output_sockets()) {
+            result_by_socket.add_overwrite(
+                output, FilterGraphImageHandle::descriptor(pass_extent, formats[format]));
+          }
+          continue;
+        }
         if (entry->uses_aov_output && !filter_graph_extent_matches(pass_extent, extent)) {
           inst_.info_append_i18n(
               "Error: Scaled Filter Passes must write AOVs through a Filter Graph AOV Output "
@@ -1456,19 +1594,23 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           const std::string identifier = "Image_" + std::to_string(storage->items[i].identifier);
           const bNodeSocket *socket = node->input_by_identifier(UString(identifier));
           if (storage->items[i].socket_type() != SOCK_IMAGE) {
-            if (!socket || !values.parameter(*socket, filter_graph_input_buf_[parameter_index++].parameter)) {
+            if (!socket ||
+                !values.parameter(*socket, filter_graph_input_buf_[parameter_index++].parameter))
+            {
               inst_.info_append_i18n("Error: Missing Filter Pass parameter");
               return black_graph_output();
             }
             continue;
           }
           const bNodeLink *link = (socket != nullptr) ? filter_graph_socket_used_link(*socket) :
-                                                       nullptr;
-          const FilterGraphImageHandle input_handle =
-              (link != nullptr) ?
-                  result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
-                  FilterGraphImageHandle::null();
-          const bool native = node->custom1 == 2 || (node->custom1 == 0 && input_handle.prefer_native);
+                                                        nullptr;
+          const FilterGraphImageHandle input_handle = (link != nullptr) ?
+                                                          result_by_socket.lookup_default(
+                                                              link->fromsock,
+                                                              FilterGraphImageHandle::null()) :
+                                                          FilterGraphImageHandle::null();
+          const bool native = node->custom1 == 2 ||
+                              (node->custom1 == 0 && input_handle.prefer_native);
           material_inputs.append(native ? input_handle :
                                           resample_filter_graph_handle(input_handle, pass_extent));
         }
@@ -1477,10 +1619,6 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           return black_graph_output();
         }
 
-        if (node->custom2 < 0 || node->custom2 >= int(ARRAY_SIZE(formats))) {
-          inst_.info_append_i18n("Error: Invalid Filter Pass output format");
-          return black_graph_output();
-        }
         Vector<const bNodeSocket *> outputs;
         for (const bNodeSocket *socket : node->output_sockets()) {
           if (last_use.contains(socket)) {
@@ -1491,30 +1629,83 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           continue;
         }
         Texture *target = acquire_graph_texture(
-            "FilterMaterial.GraphIntermediate", formats[node->custom2], pass_extent, outputs.size());
+            "FilterMaterial.GraphIntermediate", formats[format], pass_extent, outputs.size());
         /* Attach only live layers. The same compiled material can draw into any float format. */
         for (const int layer : outputs.index_range()) {
-          const int output_index = filter_material_output_index_from_socket(material, *outputs[layer]);
+          const int output_index = filter_material_output_index_from_socket(material,
+                                                                            *outputs[layer]);
           if (output_index < 0 || output_index >= output_count) {
             inst_.info_append_i18n("Error: Invalid Filter Pass output socket");
             return black_graph_output();
           }
-          render_filter_entry(*entry, input_tx, extent, pass_extent, *graph_input_tx,
-                              *target, layer, output_index, direct_inputs, view);
-          const auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), layer);
+          const int begin = queries ? queries->timestamp_write() : -1;
+          render_filter_entry(*entry,
+                              input_tx,
+                              extent,
+                              pass_extent,
+                              *graph_input_tx,
+                              *target,
+                              layer,
+                              output_index,
+                              direct_inputs,
+                              view);
+          pool.dispatches++;
+          if (begin >= 0) {
+            intervals.append({node->identifier, begin, queries->timestamp_write()});
+          }
+          auto handle = FilterGraphImageHandle::graph_texture(target->gpu_texture(), layer);
+          if (node->custom2 & nodes::filter_graph_data) {
+            handle.source_kind = FILTER_GRAPH_SOURCE_DATA;
+            handle.prefer_native = true;
+          }
           result_by_socket.add_overwrite(outputs[layer], handle);
         }
       }
     }
 
-    if (stage_link == nullptr) {
-      /* AOV-output-only graph: no stage image to produce. */
-      return input_tx;
+    gpu::Texture *result = stage_link ? resolve_filter_graph_handle(image_input(*stage_input)) :
+                                        input_tx;
+    if (pool.profiling) {
+      double elapsed_ms = -1.0;
+      if (start >= 0) {
+        const int end = queries->timestamp_write();
+        /* Only explicit profiling requests may stall the draw manager. */
+        GPU_finish();
+        queries->timestamp_resolve();
+        if (end >= 0) {
+          queries->timestamp_duration(start, end, elapsed_ms);
+        }
+        for (const Interval &interval : intervals) {
+          double ms;
+          if (interval.end >= 0 && queries->timestamp_duration(interval.start, interval.end, ms)) {
+            printf("FILTER_PASS node=%d gpu_ms=%.6f\n", interval.node_id, ms);
+          }
+        }
+      }
+      Set<uint64_t> compiled;
+      for (const FilterPassEntry &entry : entries_) {
+        const uint64_t stamp = GPU_material_compilation_timestamp(entry.gpumat);
+        if (stamp > previous_shader_timestamp_) {
+          compiled.add(stamp);
+        }
+      }
+      previous_shader_timestamp_ = GPU_pass_global_compilation_count();
+      printf(
+          "FILTER_PROFILE stage=%d size=%dx%d gpu_ms=%.6f peak_live_bytes=%llu "
+          "allocations=%d copies=%d resamples=%d shader_compilations=%d dispatches=%d\n",
+          int(stage),
+          extent.x,
+          extent.y,
+          elapsed_ms,
+          static_cast<unsigned long long>(pool.peak_live_bytes),
+          pool.allocations,
+          pool.copies,
+          pool.resamples,
+          int(compiled.size()),
+          pool.dispatches);
+      fflush(stdout);
     }
-
-    const FilterGraphImageHandle output_handle = result_by_socket.lookup_default(
-        stage_link->fromsock, FilterGraphImageHandle::null());
-    return resolve_filter_graph_handle(output_handle);
+    return result;
   }
 
   return input_tx;

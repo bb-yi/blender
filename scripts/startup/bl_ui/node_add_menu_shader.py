@@ -278,6 +278,10 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         )
         if eevee_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeDrawInfo")
+            if filter_eevee_shader_nodes_poll(context):
+                tree = context.space_data.edit_tree
+                if tree and not any(n.bl_idname == "ShaderNodeFilterGraphInput" for n in tree.nodes):
+                    self.node_operator(layout, "ShaderNodeFilterGraphInput")
             self.node_operator(layout, "ShaderNodeFilterSDFSample", poll=filter_eevee_shader_nodes_poll(context))
             self.node_operator(layout, "ShaderNodeFilterPassInfo", poll=filter_eevee_shader_nodes_poll(context))
             self.node_operator(

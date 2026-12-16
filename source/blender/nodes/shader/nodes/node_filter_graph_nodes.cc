@@ -702,6 +702,7 @@ static void draw_resolution(ui::Layout &layout, PointerRNA *ptr)
 {
   layout.prop(ptr, "sampling_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  layout.prop(ptr, "is_data", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   ui::Layout &mode_row = layout.row(true);
   mode_row.prop(ptr, "resolution_basis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
   const int basis = RNA_enum_get(ptr, "resolution_basis");
@@ -897,6 +898,7 @@ void register_node_type_eevee_filter_graph_images()
   create.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
     layout.prop(ptr, "size_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "is_data", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   };
   bke::node_register_type(create);
 

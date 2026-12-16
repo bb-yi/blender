@@ -87,5 +87,6 @@ void node_scene_color(float3 vector,
 [[node]]
 void node_output_filter(float4 color, float alpha, out float4 filter_result)
 {
-  filter_result = float4(color.rgb, clamp(alpha, 0.0f, 1.0f));
+  /* Filter Graph applies opacity clamping when writing a color target. */
+  filter_result = float4(color.rgb, alpha);
 }

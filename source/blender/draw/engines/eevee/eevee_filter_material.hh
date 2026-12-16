@@ -20,10 +20,10 @@
 
 #include "eevee_filter_material_shared.hh"
 
-#include <string>
-#include <memory>
-#include <vector>
 #include <array>
+#include <memory>
+#include <string>
+#include <vector>
 
 struct bNode;
 
@@ -62,6 +62,14 @@ class FilterMaterialModule {
   struct GraphTexturePool {
     std::vector<GraphTexturePoolEntry> entries;
     int2 stage_extent = int2(0);
+    int allocations = 0;
+    int copies = 0;
+    int resamples = 0;
+    int dispatches = 0;
+    uint64_t peak_live_bytes = 0;
+    bool profiling = false;
+
+    void record_peak(uint64_t scratch_bytes = 0);
   };
 
   Instance &inst_;
@@ -76,6 +84,7 @@ class FilterMaterialModule {
   /* Each execution stage retains only its own current working set. */
   std::array<GraphTexturePool, 4> graph_texture_pools_;
   int active_graph_texture_pool_ = 0;
+  uint64_t previous_shader_timestamp_ = 0;
   FilterObjectInfoBuf filter_object_info_buf_ = {"FilterObjectInfoBuf"};
   FilterGraphInputHandleBuf filter_graph_input_buf_ = {"FilterGraphInputBuf"};
   bool uses_scene_depth_ = false;
@@ -86,6 +95,7 @@ class FilterMaterialModule {
   bool uses_aov_ = false;
   blender::Vector<std::string> used_aov_names_;
   bool uses_scene_time_ = false;
+  uint64_t image_revision_ = 0;
 
   void reset_graph_texture_pool(int2 stage_extent, SceneEEVEEFilterExecutionStage stage);
   Texture *acquire_graph_texture(const char *name,
