@@ -387,6 +387,10 @@ void GPU_material_surface_diffusion_set(GPUMaterial *mat);
 eGPUMaterialNPRFeature GPU_material_npr_features_get(const GPUMaterial *mat);
 bool GPU_material_uses_hiz_data(const GPUMaterial *mat);
 
+/** Unique source Image indices for the distance fields used by a Filter shader. */
+int GPU_material_filter_sdf_ensure(GPUMaterial *material, const GPUNodeLink *image);
+Span<int> GPU_material_filter_sdf_inputs(const GPUMaterial *material);
+
 int GPU_material_filter_object_info_ensure(GPUMaterial *material, Object *object);
 int GPU_material_filter_object_info_count(const GPUMaterial *material);
 Object *GPU_material_filter_object_info_get(const GPUMaterial *material, int index);

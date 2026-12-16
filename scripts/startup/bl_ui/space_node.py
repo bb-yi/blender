@@ -476,11 +476,6 @@ class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
         self.repeat_zone(layout, label="Repeat Zone")
-        layout.separator()
-        self.node_operator(layout, "EeveeFilterGraphNodeBlur")
-        self.node_operator(layout, "EeveeFilterGraphNodeBilateralBlur")
-        self.node_operator(layout, "EeveeFilterGraphNodeDirectionalBlur")
-        self.node_operator(layout, "EeveeFilterGraphNodeKuwahara")
 
 
 class NODE_MT_filter_graph_node_processing(node_add_menu.AddNodeMenu):
@@ -489,14 +484,8 @@ class NODE_MT_filter_graph_node_processing(node_add_menu.AddNodeMenu):
 
     def draw(self, _context):
         layout = self.layout
-        self.node_operator(layout, "EeveeFilterGraphNodeGradient")
-        self.node_operator(layout, "EeveeFilterGraphNodeStructureTensor")
-        self.node_operator(layout, "EeveeFilterGraphNodeDilateErode")
-        self.node_operator(layout, "EeveeFilterGraphNodeMaskToSDF")
         self.node_operator(layout, "EeveeFilterGraphNodeExtend")
-        layout.separator()
         self.node_operator(layout, "EeveeFilterGraphNodeResize")
-        self.node_operator(layout, "EeveeFilterGraphNodeWarp")
 
 
 class NODE_MT_filter_graph_node_math(node_add_menu.AddNodeMenu):

@@ -552,6 +552,10 @@ static void register_operations()
     const FilterGraphOperationInfo &info = filter_graph_operations[i];
     bke::bNodeType &type = types[i];
     graph_node_type_base(type, info.idname);
+    /* Old graphs still need their original sockets and execution semantics. */
+    if (info.operation != FilterGraphOperation::Extend) {
+      type.add_ui_poll = [](const bContext *) { return false; };
+    }
     type.ui_name = info.name;
     type.ui_description = info.description;
     type.nclass = NODE_CLASS_OP_FILTER;
@@ -980,6 +984,7 @@ void register_node_type_eevee_filter_graph_images()
   file_ns::register_operations();
   static bke::bNodeType sdf;
   file_ns::graph_node_type_base(sdf, "EeveeFilterGraphNodeMaskToSDF");
+  sdf.add_ui_poll = [](const bContext *) { return false; };
   sdf.ui_name = "Mask to SDF";
   sdf.ui_description = "Compute signed pixel distance and nearest boundary coordinates";
   sdf.nclass = NODE_CLASS_CONVERTER;

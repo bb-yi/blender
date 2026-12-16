@@ -1780,6 +1780,39 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
           material_inputs.append(socket ? instance.image_input(*socket) :
                                           FilterGraphImageHandle::null());
         }
+        /* Pass images occupy the front of the table. SDF nodes use the tail, so that
+         * ordinary Image Sample links to the same mask still see the original pixels. */
+        const Span<int> sdf_inputs = GPU_material_filter_sdf_inputs(entry->gpumat);
+        if (!sdf_inputs.is_empty()) {
+          const int image_count = material_inputs.size();
+          if (image_count + sdf_inputs.size() > FILTER_GRAPH_INPUT_MAX) {
+            inst_.info_append_i18n(
+                "Error: Filter Pass images and distance fields exceed the input limit");
+            return black_graph_output();
+          }
+          material_inputs.resize(FILTER_GRAPH_INPUT_MAX, FilterGraphImageHandle::null());
+          for (const int i : sdf_inputs.index_range()) {
+            const int source = sdf_inputs[i];
+            if (source >= image_count || material_inputs[source].type == FILTER_TEX_HANDLE_NULL ||
+                math::reduce_max(material_inputs[source].extent) > 32768)
+            {
+              inst_.info_append_i18n(
+                  "Error: Mask to SDF requires a mask up to 32768 pixels per side");
+              return black_graph_output();
+            }
+            const auto mask = resample_filter_graph_handle(
+                material_inputs[source], material_inputs[source].extent, true);
+            if (!mask.is_texture()) {
+              return black_graph_output();
+            }
+            Texture *distance = acquire_graph_texture(
+                "FilterGraph.SDF", gpu::TextureFormat::SFLOAT_32, mask.extent, 1);
+            compute_sdf(mask.texture, mask.layer, 0.5f, mask.extent, {distance, nullptr});
+            material_inputs[FILTER_GRAPH_INPUT_MAX - 1 - i] =
+                FilterGraphImageHandle::graph_texture(
+                    distance->gpu_texture(), 0, FILTER_GRAPH_SOURCE_DATA);
+          }
+        }
         Texture *graph_input_tx = prepare_filter_graph_inputs(material_inputs, pass_extent, true);
         if (graph_input_tx == nullptr) {
           return black_graph_output();

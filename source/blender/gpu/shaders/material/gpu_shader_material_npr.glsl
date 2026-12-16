@@ -492,6 +492,17 @@ void node_filter_parameter_int(float index, out int value)
 }
 
 [[node]]
+void node_filter_sdf(float slot, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float &sdf)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  TextureHandle image = TextureHandle_new(TEX_HANDLE_FILTER_GRAPH_INPUT, int(slot));
+  sdf = TextureHandle_eval(kg, sd, image, float2(0.0f), true).r;
+#else
+  sdf = 0.0f;
+#endif
+}
+
+[[node]]
 void node_filter_graph_input(float index, TextureHandle &image)
 {
 #if defined(MAT_FILTER)

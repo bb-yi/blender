@@ -320,6 +320,40 @@ void register_node_type_sh_filter_graph_input()
       ntype, "NodeShaderFilterGraphInput", file_ns::node_free_storage, file_ns::node_copy_storage);
 
   bke::node_register_type(ntype);
+
+  static bke::bNodeType sdf;
+  sh_node_type_base(&sdf, "ShaderNodeFilterSDF"_ustr);
+  sdf.ui_name = "Mask to SDF";
+  sdf.ui_description = "Signed distance to the mask boundary in source pixels, negative inside";
+  sdf.enum_name_legacy = "FILTER_SDF";
+  sdf.nclass = NODE_CLASS_CONVERTER;
+  sdf.add_ui_poll = filter_eevee_shader_nodes_poll;
+  sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr)
+        .hide_value()
+        .description("Pass Input image, red channel at or above 0.5 is inside");
+    b.add_output<nodes::decl::Float>("SDF"_ustr);
+  };
+  sdf.gpu_fn =
+      [](GPUMaterial *mat, bNode *, bNodeExecData *, GPUNodeStack *in, GPUNodeStack *out) -> int {
+    if (!in[0].link) {
+      static const float zero = 0.0f;
+      out[0].link = GPU_constant(&zero);
+      return true;
+    }
+    const int index = GPU_material_filter_sdf_ensure(mat, in[0].link);
+    if (index < 0 || index >= nodes::eevee_filter_graph_input_cap) {
+      return false;
+    }
+    const float slot = float(nodes::eevee_filter_graph_input_cap - 1 - index);
+    return GPU_link(mat,
+                    "node_filter_sdf",
+                    GPU_constant(&slot),
+                    GPU_kernel_globals(),
+                    GPU_shading_data(),
+                    &out[0].link);
+  };
+  bke::node_register_type(sdf);
 }
 
 }  // namespace blender

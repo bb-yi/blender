@@ -994,6 +994,7 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
             label="Image Sample",
             poll=filter_or_npr_eevee_shader_nodes_poll(context),
         )
+        self.node_operator(layout, "ShaderNodeFilterSDF", poll=filter_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeNPR_ScreenDisplace", poll=npr_shader_nodes_poll(context))
         self.node_operator(
             layout,
