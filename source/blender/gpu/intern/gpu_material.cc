@@ -231,6 +231,7 @@ struct GPUMaterial {
   bool has_principled_npr_v2 = false;
   bool has_surface_diffusion = false;
   eGPUMaterialNPRFeature npr_features = GPU_MAT_NPR_FEATURE_NONE;
+  int npr_margin = 0;
   bool uses_hiz_data = false;
 
   std::string name;
@@ -819,7 +820,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb,
     bool outline_shell_root,
     bool enable_gbuffer_output,
-    bNodeTree *world_gbuffer_tree)
+    bNodeTree *world_gbuffer_tree,
+    bool npr_exterior)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -1030,6 +1032,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (GPU_material_flag_get(mat, GPU_MATFLAG_NPR)) {
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::NPR);
       nodes::InlineShaderNodeTreeParams inline_params;
+      inline_params.npr_exterior = npr_exterior;
+      if (npr_exterior) {
+        GPU_material_npr_features_add(mat, GPU_MAT_NPR_EXTERIOR);
+      }
       npr_localtree = ntreeGPUNPRNodes(ntree, mat, inline_params);
       for (auto &error : inline_params.r_error_messages) {
         if (error.fatal && mat->inline_node_error.empty()) {
@@ -1956,6 +1962,16 @@ bool GPU_material_surface_diffusion_has(const GPUMaterial *mat)
 void GPU_material_surface_diffusion_set(GPUMaterial *mat)
 {
   mat->has_surface_diffusion = true;
+}
+
+int GPU_material_npr_margin(const GPUMaterial *mat)
+{
+  return mat->npr_margin;
+}
+
+void GPU_material_npr_margin_set(GPUMaterial *mat, int margin)
+{
+  mat->npr_margin = margin;
 }
 
 eGPUMaterialNPRFeature GPU_material_npr_features_get(const GPUMaterial *mat)

@@ -50,6 +50,9 @@ int2 filter_output_extent();
 #endif
 
 #ifdef NPR_SHADER
+#  ifdef MAT_NPR_EXTERIOR
+float g_exterior_distance;
+#  endif
 float4 g_combined_color;
 float4 g_diffuse_color;
 float4 g_diffuse_direct;

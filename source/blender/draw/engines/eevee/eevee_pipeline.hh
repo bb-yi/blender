@@ -13,6 +13,7 @@
 #pragma once
 
 #include "BLI_math_bits.hh"
+#include "BLI_vector_set.hh"
 
 #include "DRW_render.hh"
 
@@ -465,7 +466,7 @@ class ForwardPipeline {
   void begin_view();
   void begin_deferred_layer(int2 extent);
   void end_deferred_layer(View &view, Framebuffer &fb);
-  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement);
+  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement, gpu::Texture *margin);
   Framebuffer &gbuffer_framebuffer(Framebuffer &fallback);
   void resolve_background_volume(View &view, int2 extent, bool &volume_compute_done);
   void snapshot_background();
@@ -733,6 +734,8 @@ class DeferredLayer : DeferredLayerBase {
   bool has_npr_aov_access_ = false;
   bool has_npr_refraction_ = false;
   bool has_screen_displace_ = false;
+  VectorSet<GPUMaterial *> margin_materials_;
+  void resolve_screen_margin(View &view, int2 extent, gpu::Texture *sources);
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;
 
@@ -839,9 +842,10 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
-  bool uses_screen_displace() const
+  int register_margin(GPUMaterial *material);
+  bool needs_silhouette_ids() const
   {
-    return opaque_layer_.has_screen_displace_;
+    return opaque_layer_.has_screen_displace_ || !opaque_layer_.margin_materials_.is_empty();
   }
   bool has_world_surface() const
   {
@@ -1370,7 +1374,7 @@ class PipelineModule {
   bool needs_hardware_receiver_data() const;
   bool needs_prepass_instance_id() const
   {
-    return deferred.uses_screen_displace() || needs_hardware_receiver_data();
+    return deferred.needs_silhouette_ids() || needs_hardware_receiver_data();
   }
 
   void require_native_shadows(const char *reason, const char *subject = nullptr)

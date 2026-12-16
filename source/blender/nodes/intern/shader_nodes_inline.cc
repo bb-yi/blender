@@ -745,7 +745,9 @@ class ShaderNodesInliner {
             continue;
           }
           for (const bNodeSocket *socket : node->input_sockets()) {
-            if (output_type == "ShaderNodeNPR_Output"_ustr && !socket->is_available()) {
+            if (output_type == "ShaderNodeNPR_Output"_ustr &&
+                (!socket->is_available() || (!params_.npr_exterior && socket->index() != 0)))
+            {
               continue;
             }
             if (skip_material_surface && output_type == "ShaderNodeOutputMaterial"_ustr &&
@@ -761,6 +763,9 @@ class ShaderNodesInliner {
 
     if (is_npr_tree) {
       add_output_type("ShaderNodeNPR_Output"_ustr);
+      if (params_.npr_exterior) {
+        return output_sockets;
+      }
       add_output_type("ShaderNodeOutputAOV"_ustr);
       add_output_type("ShaderNodeOutlineControl"_ustr);
       return output_sockets;
@@ -1027,6 +1032,27 @@ class ShaderNodesInliner {
         this->store_socket_value_dangling(socket);
       }
       return;
+    }
+    if (params_.npr_exterior) {
+      const bool invalid_image = node->type_legacy == SH_NODE_NPR_INPUT &&
+                                 socket->type == SOCK_IMAGE && socket->index() != 0;
+      const bool view_offset = node->type_legacy == SH_NODE_NPR_IMAGE_SAMPLE &&
+                               node->custom1 == SHD_IMG_SAMPLE_OFFSET_VIEW;
+      if (invalid_image || view_offset ||
+          ELEM(node->type_legacy, SH_NODE_UVMAP, SH_NODE_ATTRIBUTE, SH_NODE_NEW_GEOMETRY,
+               SH_NODE_VERTEX_COLOR, SH_NODE_TEX_COORD, SH_NODE_OBJECT_INFO, SH_NODE_BEVEL,
+               SH_NODE_FOREACH_LIGHT_INPUT, SH_NODE_FOREACH_LIGHT_OUTPUT, SH_NODE_SHADER_INFO,
+               SH_NODE_NPR_LIGHT_INFO, SH_NODE_NPR_REFRACTION, SH_NODE_NPR_SCREEN_DISPLACE))
+      {
+        params_.r_error_messages.append(
+            {node.node,
+             invalid_image ? TIP_("Screen Margin only supports the Combined Color image") :
+             view_offset ? TIP_("Screen Margin requires Pixel or UV sampling") :
+                           TIP_("This node requires surface data unavailable in Screen Margin"),
+             NodeWarningType::Error, true});
+        this->store_socket_value_fallback(socket);
+        return;
+      }
     }
     if (node->type_legacy == SH_NODE_PORTAL_OUT) {
       this->handle_output_socket__portal_out(socket);

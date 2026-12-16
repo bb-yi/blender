@@ -600,6 +600,9 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         SCREEN_DISPLACE_CLASSIFY,
         SCREEN_DISPLACE_COMPACT,
         SCREEN_DISPLACE_RESOLVE,
+        NPR_MARGIN_CLASSIFY,
+        NPR_MARGIN_RESOLVE,
+        NPR_MARGIN_BATCH,
         OUTLINE_JFA_INIT,
         OUTLINE_JFA_INIT_PACKED,
         OUTLINE_FACTOR_BLUR,
@@ -966,6 +969,12 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_screen_displace_compact";
     case SCREEN_DISPLACE_RESOLVE:
       return "eevee_screen_displace_resolve";
+    case NPR_MARGIN_CLASSIFY:
+      return "eevee_npr_margin_classify";
+    case NPR_MARGIN_RESOLVE:
+      return "eevee_npr_margin_resolve";
+    case NPR_MARGIN_BATCH:
+      return "eevee_npr_margin_batch";
     case OUTLINE_JFA_INIT:
       return "eevee_outline_jfa_init";
     case OUTLINE_JFA_INIT_PACKED:
@@ -1586,7 +1595,7 @@ static void reserve_deferred_npr_pass_samplers(SlotAllocator &slots)
 static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_type,
                                                const eMaterialGeometry geometry_type)
 {
-  if (pipeline_type == MAT_PIPE_FILTER) {
+  if (ELEM(pipeline_type, MAT_PIPE_FILTER, MAT_PIPE_NPR_MARGIN)) {
     return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_FILTER;
   }
   if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
@@ -1625,6 +1634,7 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
     case MAT_PIPE_CAPTURE:
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
     case MAT_PIPE_FILTER:
+    case MAT_PIPE_NPR_MARGIN:
     case MAT_PIPE_DEFERRED_NPR:
     case MAT_PIPE_WORLD_SURFACE_SKY:
       break;
@@ -1725,6 +1735,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
            * pipeline. */
           info.fragment_source("eevee_surf_volume.bsl.hh");
           info.fragment_function("eevee_surf_volume");
+          break;
+        case MAT_PIPE_NPR_MARGIN:
+          pipeline_info_name = "eevee_margin_frag_infos_";
+          info.fragment_source("eevee_npr_margin.bsl.hh");
+          info.fragment_function("eevee_margin_frag");
+          info.name_ += "_npr_margin";
           break;
         case MAT_PIPE_FILTER:
           pipeline_info_name = "eevee_filter_material_infos_";
@@ -1952,6 +1968,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   switch (geometry_type) {
     case MAT_GEOM_WORLD:
     case MAT_GEOM_WORLD_SURFACE:
+      if (pipeline_type == MAT_PIPE_NPR_MARGIN) {
+        geometry_info_name = "eevee_margin_vert_infos_";
+        info.vertex_source("eevee_npr_margin.bsl.hh");
+        info.vertex_function("eevee_margin_vert");
+        break;
+      }
       geometry_info_name = "eevee_geom_world_infos_";
       info.name_ += "_world";
       /* Until every vertex shader are ported, we need to bridge the gap here by defining the
@@ -3530,6 +3552,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
       dependencies_set.add("eevee_surf_deferred_npr_frag.glsl");
     }
+    if (pipeline_type == MAT_PIPE_NPR_MARGIN) {
+      dependencies_set.add("eevee_npr_margin_frag.glsl");
+    }
     if (pipeline_type == MAT_PIPE_BAKE_COLOR) {
       dependencies_set.add("eevee_surf_bake_color_frag.glsl");
     }
@@ -4195,7 +4220,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   bNodeTree *npr_tree = outline_shell ?
                             nullptr :
                             (node_tree_info ? node_tree_info->npr_tree : npr_tree_get(nodetree));
-  const bool compile_npr_graph = pipeline_type == MAT_PIPE_DEFERRED_NPR ||
+  const bool exterior = pipeline_type == MAT_PIPE_NPR_MARGIN;
+  const bool compile_npr_graph = exterior || pipeline_type == MAT_PIPE_DEFERRED_NPR ||
                                  (pipeline_type == MAT_PIPE_BAKE_COLOR && npr_tree != nullptr);
   const uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
                                     shader_node_tree_key_get(npr_tree) :
@@ -4269,7 +4295,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       blender_mat->id.name,
       GPU_MAT_EEVEE,
       shader_uuid,
-      compile_surface_graph,
+      compile_surface_graph && !exterior,
       compile_npr_graph,
       false,
       false,
@@ -4278,7 +4304,9 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       &thunk,
       (is_default_material || stencil_writer_surface) ? nullptr : pass_replacement_cb,
       outline_shell,
-      supports_gbuffer);
+      supports_gbuffer,
+      nullptr,
+      exterior);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);
@@ -4428,12 +4456,12 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
 
         break;
       }
+      case MAT_PIPE_NPR_MARGIN:
       case MAT_PIPE_FILTER: {
-        /* Filter fullscreen pipeline. */
         r_info.pipeline_state()
             .primitive(GPU_PRIM_TRIS)
             .state(GPU_WRITE_COLOR,
-                   GPU_BLEND_NONE,
+                   pipeline_type == MAT_PIPE_NPR_MARGIN ? GPU_BLEND_CUSTOM : GPU_BLEND_NONE,
                    GPU_CULL_NONE,
                    GPU_DEPTH_NONE,
                    GPU_STENCIL_NONE,

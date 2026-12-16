@@ -116,7 +116,7 @@ int RenderBuffers::acquire(int2 extent)
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
   }
   raycast_use_prepass();
-  if (inst_.raytracing.use_hardware_shadows() || inst_.pipelines.deferred.uses_screen_displace()) {
+  if (inst_.raytracing.use_hardware_shadows() || inst_.pipelines.deferred.needs_silhouette_ids()) {
     const bool needed = inst_.pipelines.needs_prepass_instance_id();
     hwrt_receiver_id_tx.acquire_2d(needed ? extent : int2(1),
                                     inst_.pipelines.has_hardware_receiver_depth ?

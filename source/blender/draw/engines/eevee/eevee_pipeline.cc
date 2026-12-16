@@ -1224,16 +1224,18 @@ void ForwardPipeline::begin_deferred_layer(int2 extent)
   profile_memory();
 }
 
-Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement)
+Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement,
+                                              gpu::Texture *margin)
 {
   const bool coverage = layered_active_ && coverage_enabled_;
-  if (!coverage && !displacement) {
+  if (!coverage && !displacement && !margin) {
     return fallback;
   }
   npr_fb_.ensure(GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.depth_tx),
                  GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.combined_tx),
                  coverage ? GPU_ATTACHMENT_TEXTURE(coverage_) : GPU_ATTACHMENT_NONE,
-                 displacement ? GPU_ATTACHMENT_TEXTURE(displacement) : GPU_ATTACHMENT_NONE);
+                 displacement ? GPU_ATTACHMENT_TEXTURE(displacement) : GPU_ATTACHMENT_NONE,
+                 margin ? GPU_ATTACHMENT_TEXTURE(margin) : GPU_ATTACHMENT_NONE);
   return npr_fb_;
 }
 
@@ -2140,6 +2142,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_npr_aov_access_ = false;
   has_npr_refraction_ = false;
   has_screen_displace_ = false;
+  margin_materials_.clear();
   is_first_pass_ = true;
   stencil_ps_.init();
   world_surface_prepass_ps_.init();
@@ -2302,7 +2305,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
 {
   is_first_pass_ = is_first_pass;
   prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
-                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_);
+                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_ ||
+                        !margin_materials_.is_empty());
 
   const bool has_any_closure = closure_bits_ != 0;
   /* We need the feedback output in case of refraction in the next pass (see #126455). */
@@ -3030,6 +3034,12 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     npr_radiance_input_tx_ = npr_radiance_input;
     GPU_texture_copy(npr_radiance_input_tx_, rb.combined_tx);
     TextureFromPool field = {"NPR Screen Displace"};
+    TextureFromPool sources = {"NPR Margin Sources"};
+    if (!margin_materials_.is_empty()) {
+      sources.acquire_2d(extent, gpu::TextureFormat::UINT_32,
+                         GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+      sources.clear(uint4(0));
+    }
     if (has_screen_displace_) {
       field.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16,
                        GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
@@ -3037,10 +3047,16 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     }
     {
       ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
-      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field));
+      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field, sources));
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
       inst_.raytracing.submit_material_pass(npr_ps_, render_view);
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    if (sources.is_valid()) {
+      combined_fb.bind();
+      resolve_screen_margin(render_view, extent, sources);
+      combined_fb.bind();
+      sources.release();
     }
     if (has_screen_displace_) {
       combined_fb.bind();
@@ -3483,6 +3499,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
     case MAT_PIPE_CAPTURE:
       return capture.surface_material_add(ob, blender_mat, gpumat);
     case MAT_PIPE_FILTER:
+    case MAT_PIPE_NPR_MARGIN:
       BLI_assert_msg(0, "Filter shaders are evaluated by the filter material module.");
       return nullptr;
     case MAT_PIPE_WORLD_SURFACE_SKY:

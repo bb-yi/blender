@@ -84,6 +84,11 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
   }
 
   if (outlink_npr != nullptr) {
+    GPU_material_npr_margin_set(mat, node->custom1);
+    if (GPU_material_npr_features_get(mat) & GPU_MAT_NPR_EXTERIOR) {
+      GPU_link(mat, "npr_exterior_output", outlink_npr,
+               GPU_node_get_input_link(*node, in, "Exterior Mask"), &outlink_npr);
+    }
     /* The GPU tree is already inlined, including group sockets and reroutes. */
     const bNodeLink *link = node->inputs.first()->link;
     if (link && link->fromnode->type_legacy == SH_NODE_NPR_SCREEN_DISPLACE) {

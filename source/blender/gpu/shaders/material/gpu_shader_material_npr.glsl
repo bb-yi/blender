@@ -375,7 +375,11 @@ void npr_input(TextureHandle &combined_color,
                TextureHandle &normal,
                float &exterior_distance)
 {
+#if defined(MAT_NPR_EXTERIOR) && defined(GPU_FRAGMENT_SHADER)
+  exterior_distance = g_exterior_distance;
+#else
   exterior_distance = 0.0f;
+#endif
 #if defined(NPR_SHADER) && defined(GPU_FRAGMENT_SHADER)
   npr_input_impl(combined_color,
                  diffuse_color,
@@ -399,6 +403,12 @@ void npr_input(TextureHandle &combined_color,
   position = TEXTURE_HANDLE_DEFAULT;
   normal = TEXTURE_HANDLE_DEFAULT;
 #endif
+}
+
+[[node]]
+void npr_exterior_output(float4 color, float mask, float4 &out_color)
+{
+  out_color = float4(color.rgb, saturate(color.a) * saturate(mask));
 }
 
 [[node]]

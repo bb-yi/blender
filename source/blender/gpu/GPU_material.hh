@@ -197,6 +197,7 @@ enum eGPUMaterialNPRFeature : uint32_t {
   GPU_MAT_NPR_MAP_TOTAL = (1 << 10),
   GPU_MAT_NPR_DRIVEN_RAMP = (1 << 11),
   GPU_MAT_NPR_SCREEN_DISPLACE = (1 << 12),
+  GPU_MAT_NPR_EXTERIOR = (1 << 13),
 };
 ENUM_OPERATORS(eGPUMaterialNPRFeature);
 
@@ -278,7 +279,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     GPUMaterialPassReplacementCallbackFn pass_replacement_cb = nullptr,
     bool outline_shell_root = false,
     bool enable_gbuffer_output = false,
-    bNodeTree *world_gbuffer_tree = nullptr);
+    bNodeTree *world_gbuffer_tree = nullptr,
+    bool npr_exterior = false);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -385,6 +387,8 @@ bool GPU_material_principled_npr_v2_has(const GPUMaterial *mat);
 bool GPU_material_surface_diffusion_has(const GPUMaterial *mat);
 void GPU_material_surface_diffusion_set(GPUMaterial *mat);
 eGPUMaterialNPRFeature GPU_material_npr_features_get(const GPUMaterial *mat);
+int GPU_material_npr_margin(const GPUMaterial *mat);
+void GPU_material_npr_margin_set(GPUMaterial *mat, int margin);
 bool GPU_material_uses_hiz_data(const GPUMaterial *mat);
 
 int GPU_material_filter_object_info_ensure(GPUMaterial *material, Object *object);

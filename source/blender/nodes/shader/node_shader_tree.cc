@@ -1291,8 +1291,10 @@ bNodeTree *ntreeGPUNPRNodes(bNodeTree *material_tree, GPUMaterial *mat,
   if (bNode *npr_output = ntreeShaderNPROutputNode(localtree)) {
     ntreeExecGPUNodes(exec, mat, npr_output);
   }
-  ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTPUT_AOV);
-  ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);
+  if (!inline_params.npr_exterior) {
+    ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTPUT_AOV);
+    ntree_exec_gpu_nodes_of_type(exec, mat, localtree, SH_NODE_OUTLINE_CONTROL);
+  }
 
   ntreeShaderEndExecTree(exec);
   return localtree;

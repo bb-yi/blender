@@ -62,6 +62,7 @@ enum eMaterialPipeline {
   MAT_PIPE_HARDWARE_SHELL_GEOMETRY,
   /* The zero-depth portion of a World G-buffer output. */
   MAT_PIPE_WORLD_SURFACE_SKY,
+  MAT_PIPE_NPR_MARGIN,
 };
 
 /**
