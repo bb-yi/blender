@@ -122,3 +122,46 @@ else:
             graph.links.new(previous, stage.inputs[0])
             reference = render(f'unrolled_{i + 1}')
             np.testing.assert_array_equal(results[i + 1], reference)
+
+    # A native algorithm is also a valid body. Start with an empty field, which
+    # alternates between positive and negative diagonal distances at threshold .5.
+    graph.nodes.clear()
+    canvas = graph.nodes.new('EeveeFilterGraphNodeCreateImage')
+    canvas.format = 'RG32F'
+    begin = graph.nodes.new('GeometryNodeRepeatInput')
+    end = graph.nodes.new('GeometryNodeRepeatOutput')
+    begin.pair_with_output(end)
+    graph.links.new(canvas.outputs[0], begin.inputs[1])
+    sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
+    graph.links.new(begin.outputs[1], sdf.inputs['Mask'])
+    graph.links.new(sdf.outputs['SDF'], end.inputs[0])
+    stage = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
+    stage.execution_stage = 'BEFORE_COMPOSITE'
+    stage.is_active_output = True
+    graph.links.new(end.outputs[0], stage.inputs[0])
+    for n, expected_red in [(0, 0), (1, 80), (3, 80)]:
+        begin.inputs['Iterations'].default_value = n
+        near(center(render(f'native_body_{n}')), [expected_red, 0, 0])
+
+    # Swap two numeric states, one of each type, with no GPU work in the loop.
+    end.repeat_items.clear()
+    for kind, label in [('INT', 'Count'), ('FLOAT', 'Gain'), ('BOOLEAN', 'Flag'),
+                        ('VECTOR', 'Vector'), ('RGBA', 'Color')]:
+        end.repeat_items.new(kind, label)
+    refresh_tree(graph)
+    begin.inputs['Iterations'].default_value = 1024
+    begin.inputs['Count'].default_value = 1
+    begin.inputs['Gain'].default_value = .25
+    begin.inputs['Flag'].default_value = True
+    begin.inputs['Vector'].default_value = (.125, .25, .375)
+    begin.inputs['Color'].default_value = (.25, .5, .75, 1)
+    for label in ('Count', 'Gain', 'Flag'):
+        graph.links.new(begin.outputs[label], end.inputs[label])
+    graph.links.new(begin.outputs['Vector'], end.inputs['Color'])
+    graph.links.new(begin.outputs['Color'], end.inputs['Vector'])
+    graph.links.new(end.outputs['Color'], canvas.inputs['Value'])
+    canvas.format = 'RGBA16F'
+    graph.links.new(canvas.outputs[0], stage.inputs[0])
+    near(center(render('numeric_1024')), [.25, .5, .75])
+    begin.inputs['Iterations'].default_value = 3
+    near(center(render('numeric_3')), [.125, .25, .375])

@@ -59,6 +59,21 @@ for name, mask in [('rect', rect), ('circle', r < 180), ('ring', (r < 200) & (r 
     print('SDF_ERROR', name, error, flush=True)
     errors[name] = error
     if name == 'rect':
+        reference = bpy.data.node_groups.new('Compositor SDF', 'CompositorNodeTree')
+        s.compositing_node_group = reference
+        s.render.compositor_device = 'GPU'
+        reference.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+        src = reference.nodes.new('CompositorNodeImage')
+        src.image = bpy.data.images.new('Reference Mask', width=w, height=h, float_buffer=True)
+        src.image.pixels.foreach_set(np.repeat(mask.astype(np.float32).ravel(), 4))
+        src.image.update()
+        distance_node = reference.nodes.new('CompositorNodeMaskToSDF')
+        reference.links.new(src.outputs['Alpha'], distance_node.inputs['Mask'])
+        final = reference.nodes.new('NodeGroupOutput')
+        reference.links.new(distance_node.outputs['SDF'], final.inputs['Image'])
+        compositor = render('compositor_sdf')[:, :, 0]
+        np.testing.assert_allclose(result, compositor, atol=.08, rtol=0)
+        s.compositing_node_group = None
         for key, ref in [('Nearest Pixel', (42, 24, 0)), ('Nearest UV', (42.5 / w, 24.5 / h, 0))]:
             graph.links.new(sdf.outputs[key], stage.inputs[0])
             near(render(key.replace(' ', '_'))[24, 55, :3], ref)
@@ -80,6 +95,23 @@ target.location.x = 0
 mask.mode = 'COLLECTION'
 mask.collection = target.users_collection[0]
 near(center(render('collection')), [1, 0, 0])
+mask.mode = 'OBJECT_LIST'
+area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+area.type = 'NODE_EDITOR'
+try:
+    space = area.spaces.active
+    space.tree_type = graph.bl_idname
+    space.pin = True
+    space.node_tree = graph
+    graph.nodes.active = mask
+    mask.select = True
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(area=area, region=region):
+        assert bpy.ops.node.filter_mask_item_add() == {'FINISHED'}
+        mask.object_items[0].object = target
+finally:
+    area.type = 'VIEW_3D'
+near(center(render('object_list')), [1, 0, 0])
 graph.links.new(mask.outputs['Mask'], sdf.inputs['Mask'])
 graph.links.new(sdf.outputs['SDF'], node.inputs['Image'])
 graph.links.new(node.outputs[0], stage.inputs[0])
