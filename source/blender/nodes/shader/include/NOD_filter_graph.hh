@@ -36,8 +36,6 @@ struct FilterChannel {
 };
 inline constexpr FilterChannel filter_channels[] = {
     {"Common", "Color Image", filter_combined},
-    {"Common", "Outline", VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE},
-    {"Common", "Geometry Line Image", filter_geometry_line},
     {"Lighting", "Diffuse Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR},
     {"Lighting", "Diffuse Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT},
     {"Lighting", "Specular Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR},
@@ -56,6 +54,8 @@ inline constexpr FilterChannel filter_channels[] = {
     {"Other", "Environment", VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT},
     {"Other", "Volume Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT},
     {"Other", "Transparent", VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT},
+    {"Other", "Outline", VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE},
+    {"Other", "Geometry Line Image", filter_geometry_line},
 };
 
 enum class FilterGraphOperation {

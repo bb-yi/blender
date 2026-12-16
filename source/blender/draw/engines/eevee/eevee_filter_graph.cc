@@ -1741,9 +1741,12 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       }
     }
 
-    gpu::Texture *result = stage_link ? resolve_filter_graph_handle(
-                                            instances[0].image_input(*stage_input)) :
-                                        input_tx;
+    /* An AOV-only graph has no Stage Output and does not own Combined. */
+    gpu::Texture *result = input_tx;
+    if (stage_output) {
+      result = stage_link ? resolve_filter_graph_handle(instances[0].image_input(*stage_input)) :
+                            black_graph_output();
+    }
     /* Materialize native sources before any destination is changed. This also makes
      * swaps and fan-out independent of socket order. Graph textures are already isolated. */
     if (stage_output) {

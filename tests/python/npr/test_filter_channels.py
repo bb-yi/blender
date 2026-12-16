@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""A live channel must reach the compositor without implicitly replacing Combined."""
+"""Only Combined defaults to black. Other channels keep their source until explicitly written."""
 from pathlib import Path
 import sys
 
@@ -17,8 +17,9 @@ src = g.nodes.new('EeveeFilterGraphNodeSceneColor')
 dst = g.nodes.new('EeveeFilterGraphNodeStageOutput')
 dst.execution_stage = 'BEFORE_COMPOSITE'
 dst.is_active_output = True
-assert src.outputs.keys()[:3] == ['Color Image', 'Outline', 'Geometry Line Image']
-assert dst.inputs.keys()[:3] == ['Image', 'Outline', 'Geometry Line Image']
+near(center(render('unconnected')), [0, 0, 0])
+for sockets in (src.outputs, dst.inputs):
+    assert sockets.keys()[-3:] == ['Transparent', 'Outline', 'Geometry Line Image']
 for name in ('Outline', 'Geometry Line Image', 'Diffuse Color', 'Diffuse Light', 'Specular Color',
              'Specular Light', 'Emission', 'Shadow', 'AO', 'Environment', 'Volume Light',
              'Normal Image', 'Position Image', 'Depth Image', 'Vector'):
@@ -42,7 +43,7 @@ for key in ('Image', 'Emission'):
     comp.links.new(layers.outputs[key], file.inputs[key])
 bpy.ops.render.render()
 passes = read_multilayer_exr(next(OUT.glob('channels*.exr')))
-near(center(passes['Image']), [.8, .4, .2])
+near(center(passes['Image']), [0, 0, 0])
 near(center(passes['Emission']), [.25, .5, .75])
 s.compositing_node_group = None
 dst.execution_stage = 'BEFORE_POSTFX'
@@ -62,8 +63,11 @@ emission.inputs['Color'].default_value = (.625, .25, .125, 1)
 layer = bpy.context.view_layer
 layer.use_pass_z = layer.use_pass_normal = layer.use_pass_position = True
 layer.use_pass_vector = layer.use_pass_shadow = layer.use_pass_ambient_occlusion = True
+layer.use_pass_emit = True
 g = new_filter_graph(s)
+src = g.nodes.new('EeveeFilterGraphNodeSceneColor')
 dst = g.nodes.new('EeveeFilterGraphNodeStageOutput')
+g.links.new(src.outputs['Color Image'], dst.inputs['Image'])
 dst.execution_stage = 'BEFORE_COMPOSITE'
 dst.is_active_output = True
 constant = g.nodes.new('EeveeFilterGraphNodeCreateImage')
@@ -76,6 +80,7 @@ s.render.filepath = str(OUT / 'data.exr')
 bpy.ops.render.render(write_still=True)
 data = read_multilayer_exr(OUT / 'data.exr')
 near(center(data['ViewLayer.Combined']), [.625, .25, .125])
+near(center(data['ViewLayer.Emission']), [.625, .25, .125])
 for channel in ('Depth', 'Normal', 'Position', 'Vector', 'Shadow', 'Ambient Occlusion'):
     np.testing.assert_allclose(data['ViewLayer.' + channel][24, 32, 0], .125, atol=.003)
 
@@ -102,7 +107,7 @@ g.links.remove(dst.inputs['Image'].links[0])
 constant = g.nodes.new('EeveeFilterGraphNodeCreateImage')
 constant.inputs['Value'].default_value = (.1, .8, .2, 1)
 g.links.new(constant.outputs[0], dst.inputs['Outline'])
-near(center(render('separate_outline')), [0, .1, .3])
+near(center(render('separate_outline')), [0, 0, 0])
 bpy.context.view_layer.eevee.use_pass_outline = False
 near(center(render('replace_outline')), [.1, .8, .2])
 print('FILTER_CHANNELS_OK', flush=True)
