@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import traceback
@@ -24,6 +25,8 @@ def verify(report):
     material = scene_setup()
     scene = bpy.context.scene
     scene.eevee.taa_samples = 1
+    scene.eevee.use_performance_profiler = True
+    scene.eevee.use_taa_reprojection = False
     bpy.context.view_layer.update()
     report['camera'] = [list(row) for row in scene.camera.matrix_world]
     report['objects'] = [ob.name for ob in scene.objects]
@@ -42,7 +45,8 @@ def verify(report):
 
     target = gpu.types.GPUOffScreen(64, 64, format='RGBA16F')
     try:
-        for offset in [(1, 0, 0), (0, 1, 0), (0, 0, 0)]:
+        report['pass_misses'] = []
+        for offset in [(1, 0, 0), (0, 1, 0), (0, 0, 0), (2, 0, 0), (0, 3, 0), (1, 0, 0)]:
             node.inputs['Offset'].default_value = offset
             for attempt in range(120):
                 bpy.context.view_layer.update()
@@ -63,6 +67,11 @@ def verify(report):
             else:
                 raise AssertionError((offset, error, pixels.min(), pixels.max(), pixels[31:34, 31:34]))
             report['pixels'].append([offset, error])
+            text = scene.eevee.performance_profiler_viewport_report
+            match = re.search(r'pass_misses=([0-9]+)', text)
+            assert match, text[:200]
+            report['pass_misses'].append(int(match[1]))
+        assert not any(report['pass_misses'][1:]), report['pass_misses']
     finally:
         target.free()
     area = next(a for a in bpy.context.screen.areas if a.type == 'PROPERTIES')
