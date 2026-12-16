@@ -405,6 +405,19 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius) {
       const char *operation = radius > 0 ? "Extend" : (layer < 0 ? "Extract" : "Composite");
       ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, operation);
+      TextureFromPool mask("NPR.Region.RowMask");
+      if (radius > 0) {
+        const int2 grid = math::divide_ceil(size, int2(32, 8));
+        mask.acquire_2d(int2(grid.x, size.y), gpu::TextureFormat::UINT_32, usage);
+        PassSimple classify("NPR.Region.RowMask");
+        classify.init();
+        classify.shader_set(inst_.shaders.static_shader_get(NPR_REGION_MASK));
+        classify.bind_texture("region_tx", input.coverage.gpu_texture());
+        classify.bind_image("row_mask_img", mask);
+        classify.dispatch(grid);
+        classify.barrier(GPU_BARRIER_TEXTURE_FETCH);
+        inst_.manager->submit(classify);
+      }
       PassSimple pass("NPR.Graph.Transfer");
       pass.init();
       pass.shader_set(shader);
@@ -417,6 +430,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("depth_tx", &buffers.depth_tx);
       pass.bind_texture("coverage_tx", input.coverage.gpu_texture());
       pass.bind_texture("offset_tx", input.offsets.gpu_texture());
+      pass.bind_texture("row_mask_tx", radius > 0 ? mask.gpu_texture() : input.coverage.gpu_texture());
       pass.bind_image("coverage_img", output.coverage);
       pass.bind_image("offset_img", output.offsets);
       pass.bind_image("winner_img", winner);

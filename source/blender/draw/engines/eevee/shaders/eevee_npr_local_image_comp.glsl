@@ -13,33 +13,69 @@ void extend_region(int2 p)
   int2 offset = coverage == 2u ? texelFetch(offset_tx, p, 0).xy : int2(0);
   if (coverage == 0u) {
     float target_depth = texelFetch(depth_tx, p + origin, 0).r;
-    int best_distance = radius * radius + 1;
+    int best_distance = radius * radius;
     float best_depth = -1.0f;
-    int2 lo = max(-p, int2(-radius));
-    int2 hi = min(roi_size - p - 1, int2(radius));
-    for (int y = lo.y; y <= hi.y; y++) {
-      for (int x = lo.x; x <= hi.x; x++) {
-        int distance_sq = x * x + y * y;
-        if (distance_sq > radius * radius || distance_sq > best_distance) {
+    int best_index = -1;
+    int first_word = max(0, p.x - radius) >> 5;
+    int last_word = min(roi_size.x - 1, p.x + radius) >> 5;
+    /* Search rows in order of increasing distance. Stop when even an aligned texel would
+     * be farther away. Equal distances use depth, then raster order, regardless of traversal. */
+    for (int row = 0; row <= 2 * radius; row++) {
+      int dy = (row & 1) == 0 ? row / 2 : -(row + 1) / 2;
+      if (dy * dy > best_distance) {
+        break;
+      }
+      int y = p.y + dy;
+      if (y < 0 || y >= roi_size.y) {
+        continue;
+      }
+      for (int word = first_word; word <= last_word; word++) {
+        uint bits = texelFetch(row_mask_tx, int2(word, y), 0).r;
+        if (bits == 0u) {
           continue;
         }
-        int2 q = p + int2(x, y);
-        uint candidate = texelFetch(coverage_tx, q, 0).r;
-        if (candidate == 0u) {
-          continue;
+        int center = p.x - word * 32;
+        uint left = center < 0 ? 0u : bits & (0xffffffffu >> uint(31 - min(center, 31)));
+        uint right = bits ^ left;
+        while ((left | right) != 0u) {
+          /* Only occluded candidates require a second lookup on the same side. */
+          int l = findMSB(left);
+          int r = findLSB(right);
+          bool use_left = right == 0u || (left != 0u && center - l <= r - center);
+          int x = use_left ? l : r;
+          int dx = x - center;
+          int distance_sq = dx * dx + dy * dy;
+          if (distance_sq > best_distance) {
+            break;
+          }
+          int2 q = int2(word * 32 + x, y);
+          int index = q.y * roi_size.x + q.x;
+          if (texelFetch(coverage_tx, q, 0).r == 2u) {
+            q -= texelFetch(offset_tx, q, 0).xy;
+          }
+          /* Reverse Z. Depth and offsets always refer to the original surface. */
+          float z = texelFetch(depth_tx, q + origin, 0).r;
+          if (z < target_depth) {
+            left &= ~(1u << uint(x));
+            right &= ~(1u << uint(x));
+            continue;
+          }
+          if (distance_sq < best_distance || z > best_depth ||
+              (z == best_depth && index < best_index))
+          {
+            best_depth = z;
+            best_distance = distance_sq;
+            best_index = index;
+            offset = p - q;
+            coverage = 2u;
+          }
+          if (use_left) {
+            left = 0u;
+          }
+          else {
+            right = 0u;
+          }
         }
-        if (candidate == 2u) {
-          q -= texelFetch(offset_tx, q, 0).xy;
-        }
-        /* Reverse Z. Read depth at the original surface, including on repeated extensions. */
-        float z = texelFetch(depth_tx, q + origin, 0).r;
-        if (z < target_depth || (distance_sq == best_distance && z <= best_depth)) {
-          continue;
-        }
-        best_depth = z;
-        best_distance = distance_sq;
-        offset = p - q;
-        coverage = 2u;
       }
     }
   }

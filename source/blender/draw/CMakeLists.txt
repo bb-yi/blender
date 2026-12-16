@@ -475,6 +475,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_filter_graph_input_copy_frag.glsl
   engines/eevee/shaders/eevee_npr_local_image_comp.glsl
   engines/eevee/shaders/eevee_npr_prepare_comp.glsl
+  engines/eevee/shaders/eevee_npr_region_mask_comp.glsl
   engines/eevee/shaders/eevee_npr_tiles_comp.glsl
   engines/eevee/shaders/eevee_filter_graph_resolve_frag.glsl
   engines/eevee/shaders/eevee_filter_material_frag.glsl
