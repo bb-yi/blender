@@ -266,6 +266,12 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
   const eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
                                  GPU_TEXTURE_USAGE_ATTACHMENT;
   const GPUSamplerState linear = {GPU_SAMPLER_FILTERING_LINEAR};
+  struct ProjectedJob {
+    const LocalImageJob *job;
+    int2 origin;
+    int2 end;
+  };
+  Vector<ProjectedJob> visible;
   for (const LocalImageJob &job : local_images_) {
     const float4x4 mvp = view.persmat() * job.model;
     float2 lo(1.0f), hi(0.0f);
@@ -294,6 +300,43 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     if (size.x <= 0 || size.y <= 0) {
       continue;
     }
+    visible.append({&job, origin, end});
+  }
+  if (visible.is_empty()) {
+    return;
+  }
+  /* Delay only pixels where an extension may compete with another instance. */
+  std::sort(visible.begin(), visible.end(), [](const ProjectedJob &a, const ProjectedJob &b) {
+    return a.origin.x < b.origin.x;
+  });
+  int2 overlap_origin = extent, overlap_end(0);
+  for (const int i : visible.index_range()) {
+    const ProjectedJob &a = visible[i];
+    for (int j = i + 1; j < visible.size() && visible[j].origin.x < a.end.x; j++) {
+      const ProjectedJob &b = visible[j];
+      if (!a.job->plan->padding && !b.job->plan->padding) {
+        continue;
+      }
+      const int2 lo = math::max(a.origin, b.origin);
+      const int2 hi = math::min(a.end, b.end);
+      if (lo.y < hi.y) {
+        overlap_origin = math::min(overlap_origin, lo);
+        overlap_end = math::max(overlap_end, hi);
+      }
+    }
+  }
+  const int2 overlap_size = math::max(overlap_end - overlap_origin, int2(0));
+  TextureFromPool winner("NPR.Region.Winner"), overlay("NPR.Region.Overlay");
+  winner.acquire_2d(math::max(overlap_size, int2(1)), gpu::TextureFormat::UINT_32, usage);
+  overlay.acquire_2d(math::max(overlap_size, int2(1)), RenderBuffers::color_format, usage);
+  if (overlap_size.x > 0) {
+    winner.clear(uint4(0u));
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
+  for (const ProjectedJob &projected : visible) {
+    const LocalImageJob &job = *projected.job;
+    const int2 origin = projected.origin;
+    const int2 size = projected.end - origin;
     const LocalPlan &plan = *job.plan;
     struct Region {
       TextureFromPool coverage{"NPR.Region.Coverage"};
@@ -325,13 +368,17 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("offset_tx", input.offsets.gpu_texture());
       pass.bind_image("coverage_img", output.coverage);
       pass.bind_image("offset_img", output.offsets);
+      pass.bind_image("winner_img", winner);
+      pass.bind_image("overlay_img", overlay);
+      pass.push_constant("overlap_origin", overlap_origin);
+      pass.push_constant("overlap_size", overlap_size);
       pass.push_constant("radius", radius);
       pass.push_constant("origin", origin);
       pass.push_constant("roi_size", size);
       pass.push_constant("instance_id", int(job.resource_id));
       pass.push_constant("tree_id", int(job.tree_id));
       pass.push_constant("source_layer", layer);
-      pass.dispatch(math::divide_ceil(size, int2(8)));
+      pass.dispatch(math::divide_ceil(radius < 0 ? overlap_size : size, int2(8)));
       inst_.manager->submit(pass);
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     };
@@ -433,6 +480,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     Resource &final_image = resources[plan.result.producer];
     transfer(*final_image.texture, final_image.layer + plan.layer(plan.result),
              *final_image.region, *final_image.region, 0);
+    if (&projected == &visible.last() && overlap_size.x > 0) {
+      transfer(*final_image.texture, 0, *final_image.region, *final_image.region, -1);
+    }
     if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
       fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d\n",
               job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1, peak);

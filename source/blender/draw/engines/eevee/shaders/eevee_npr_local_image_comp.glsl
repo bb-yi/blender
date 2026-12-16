@@ -47,9 +47,44 @@ void extend_region(int2 p)
   imageStore(offset_img, p, int4(offset, 0, 0));
 }
 
+/* Each dispatch has a single writer per pixel. Job barriers serialize the reduction.
+ * Store a source texel, so depth and full instance identity never get quantized. */
+uint source_key(int2 q)
+{
+  return uint(q.x + q.y * imageSize(combined_img).x) + 1u;
+}
+
+void nominate_source(int2 p, int2 q, int2 overlap_p, float4 color)
+{
+  uint key = imageLoad(winner_img, overlap_p).r;
+  if (key != 0u) {
+    int width = imageSize(combined_img).x;
+    int2 other = int2(int(key - 1u) % width, int(key - 1u) / width);
+    float z = texelFetch(depth_tx, q, 0).r;
+    float other_z = texelFetch(depth_tx, other, 0).r;
+    float d = dot(float2(q - p), float2(q - p));
+    float other_d = dot(float2(other - p), float2(other - p));
+    uint other_id = texelFetch(instance_tx, other, 0).r & 0x7fffffffu;
+    bool later = uint(instance_id) == other_id ? source_key(q) >= key : uint(instance_id) > other_id;
+    if (z < other_z || (z == other_z && (d > other_d || (d == other_d && later)))) {
+      return;
+    }
+  }
+  imageStore(winner_img, overlap_p, uint4(source_key(q)));
+  imageStore(overlay_img, overlap_p, color);
+}
+
 void main()
 {
   int2 p = int2(gl_GlobalInvocationID.xy);
+  if (radius < 0) {
+    if (all(lessThan(p, overlap_size)) && imageLoad(winner_img, p).r != 0u) {
+      float4 color = imageLoad(overlay_img, p);
+      float4 background = imageLoad(combined_img, p + overlap_origin);
+      imageStore(combined_img, p + overlap_origin, float4(color.rgb, 0.0f) + background * (1.0f - color.a));
+    }
+    return;
+  }
   if (any(greaterThanEqual(p, roi_size))) {
     return;
   }
@@ -72,6 +107,12 @@ void main()
       imageStore(combined_img, screen_p, float4(color.rgb, 1.0f - color.a));
     }
     else if (color.a > 0.0f) {
+      int2 overlap_p = screen_p - overlap_origin;
+      if (all(greaterThanEqual(overlap_p, int2(0))) && all(lessThan(overlap_p, overlap_size))) {
+        int2 source = screen_p - texelFetch(offset_tx, p, 0).xy;
+        nominate_source(screen_p, source, overlap_p, color);
+        return;
+      }
       float4 background = imageLoad(combined_img, screen_p);
       imageStore(combined_img, screen_p, float4(color.rgb, 0.0f) + background * (1.0f - color.a));
     }
