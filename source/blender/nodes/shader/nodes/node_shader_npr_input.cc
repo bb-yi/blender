@@ -23,6 +23,8 @@ static void node_declare(NodeDeclarationBuilder &b)
       .description("Surface emission before NPR processing");
   b.add_output<decl::Image>("Position"_ustr);
   b.add_output<decl::Image>("Normal"_ustr);
+  b.add_output<decl::Float>("Exterior Distance"_ustr)
+      .description("Pixel distance to the source silhouette, zero on the surface");
 }
 
 static int node_shader_gpu_npr_input(GPUMaterial *mat,

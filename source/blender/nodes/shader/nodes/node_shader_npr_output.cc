@@ -29,6 +29,19 @@ class NPRColorOrImage : public decl::Color {
 static void node_declare(NodeDeclarationBuilder &b)
 {
   b.add_input<NPRColorOrImage>("Color"_ustr).hide_value();
+  b.add_input<decl::Float>("Exterior Mask"_ustr)
+      .default_value(1.0f).min(0.0f).max(1.0f).subtype(PROP_FACTOR)
+      .description("Multiply the output alpha outside the visible silhouette");
+}
+
+static void node_update(bNodeTree *tree, bNode *node)
+{
+  bke::node_set_socket_availability(*tree, *node->inputs.last(), node->custom1 > 0);
+}
+
+static void node_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  layout.prop(ptr, "screen_margin", UI_ITEM_NONE, std::nullopt, ICON_NONE);
 }
 
 static bool input_link_is_image(const bNode &node)
@@ -142,6 +155,8 @@ void register_node_type_sh_npr_output()
   ntype.ui_description = "Output color from the NPR shader tree";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::node_declare;
+  ntype.updatefunc = file_ns::node_update;
+  ntype.draw_buttons = file_ns::node_buttons;
   ntype.add_ui_poll = npr_shader_nodes_poll;
   ntype.gpu_fn = file_ns::node_shader_gpu_npr_output;
 

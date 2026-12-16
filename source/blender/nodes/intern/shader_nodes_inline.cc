@@ -745,6 +745,9 @@ class ShaderNodesInliner {
             continue;
           }
           for (const bNodeSocket *socket : node->input_sockets()) {
+            if (output_type == "ShaderNodeNPR_Output"_ustr && !socket->is_available()) {
+              continue;
+            }
             if (skip_material_surface && output_type == "ShaderNodeOutputMaterial"_ustr &&
                 socket->identifier_ustr() == "Surface"_ustr)
             {

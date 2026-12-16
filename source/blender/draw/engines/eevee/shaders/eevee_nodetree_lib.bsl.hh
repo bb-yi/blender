@@ -40,6 +40,7 @@ bool TextureHandle_is_scene_depth(TextureHandle tex);
 
 #ifdef MAT_DEFERRED_NPR
 int2 npr_image_extent();
+bool npr_sample_linear(TextureHandle image, float2 uv, float4 &color);
 #endif
 
 #ifdef MAT_FILTER

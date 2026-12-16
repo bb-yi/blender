@@ -142,6 +142,15 @@ int2 npr_image_extent()
   return textureSize(radiance_tx, 0);
 }
 
+bool npr_sample_linear(TextureHandle image, float2 uv, out float4 color)
+{
+  if (image.type != TEX_HANDLE_COMBINED_COLOR) {
+    return false;
+  }
+  color = swap_alpha(textureLod(radiance_tx, uv, 0.0f));
+  return true;
+}
+
 int2 npr_texture_texel_from_uv(float2 uv, int2 extent)
 {
   uv = clamp(uv, float2(0.0f), float2(1.0f));

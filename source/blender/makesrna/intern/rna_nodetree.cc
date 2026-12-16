@@ -10886,6 +10886,27 @@ static void def_sh_image_sample(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_enum_items(prop, offset_type_items);
   RNA_def_property_ui_text(prop, "Type", "Type of the sampling offset");
   RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  static const EnumPropertyItem filters[] = {
+      {0, "CLOSEST", 0, "Closest", "Fetch a single texel"},
+      {1, "LINEAR", 0, "Linear", "Interpolate NPR Combined Color in Pixel or UV space"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "interpolation", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, filters);
+  RNA_def_property_ui_text(prop, "Filter", "Interpolation for NPR Combined Color");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
+static void def_sh_npr_output(BlenderRNA *brna, StructRNA *srna)
+{
+  def_group_output(brna, srna);
+  PropertyRNA *prop = RNA_def_property(srna, "screen_margin", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "custom1");
+  RNA_def_property_range(prop, 0, 32);
+  RNA_def_property_ui_text(prop, "Screen Margin", "Shade pixels outside the visible mesh silhouette");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
 }
 
 static void def_sh_npr_screen_displace(BlenderRNA * /*brna*/, StructRNA *srna)
@@ -16010,7 +16031,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
   define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);
   define("ShaderNode", "ShaderNodeNPR_Input");
-  define("ShaderNode", "ShaderNodeNPR_Output", def_group_output);
+  define("ShaderNode", "ShaderNodeNPR_Output", def_sh_npr_output);
   define("ShaderNode", "ShaderNodeNPR_Refraction");
   define("ShaderNode", "ShaderNodeOutlineControl", def_sh_outline_control);
   define("ShaderNode", "ShaderNodeOutputOutlineShell");

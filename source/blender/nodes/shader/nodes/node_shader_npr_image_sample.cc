@@ -26,6 +26,9 @@ static void node_shader_buts(ui::Layout &layout, bContext * /*C*/, PointerRNA *p
               ui::ITEM_R_SPLIT_EMPTY_NAME | ui::ITEM_R_EXPAND,
               std::nullopt,
               ICON_NONE);
+  if (static_cast<const bNode *>(ptr->data)->custom1 != SHD_IMG_SAMPLE_OFFSET_VIEW) {
+    layout.prop(ptr, "interpolation", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  }
 }
 
 static int node_shader_gpu_npr_image_sample(GPUMaterial *mat,
@@ -37,10 +40,10 @@ static int node_shader_gpu_npr_image_sample(GPUMaterial *mat,
   const char *shader_name;
   switch (node->custom1) {
     case SHD_IMG_SAMPLE_OFFSET_PIXEL:
-      shader_name = "npr_image_sample_texel";
+      shader_name = node->custom2 ? "npr_image_sample_texel_linear" : "npr_image_sample_texel";
       break;
     case SHD_IMG_SAMPLE_OFFSET_UV:
-      shader_name = "npr_image_sample_uv";
+      shader_name = node->custom2 ? "npr_image_sample_uv_linear" : "npr_image_sample_uv";
       break;
     default:
       shader_name = "npr_image_sample_view";

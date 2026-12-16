@@ -127,7 +127,8 @@ def run(path):
     npr_tree.links.new(emission_socket, destination)
     emission.inputs["Strength"].default_value = 0.0
     assert_pixel("Zero emission", render_center(scene, path), (0.0, 0.0, 0.0, 1.0))
-    assert [socket.identifier for socket in npr_input.outputs][-3:] == ["Emission", "Position", "Normal"]
+    assert [socket.identifier for socket in npr_input.outputs][7:] == [
+        "Emission", "Position", "Normal", "Exterior Distance"]
 
 
 with tempfile.TemporaryDirectory(dir=os.environ.get("BLENDER_TEST_OUTPUT_DIR")) as directory:

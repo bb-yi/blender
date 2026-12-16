@@ -335,6 +335,34 @@ void npr_image_sample_uv(TextureHandle image, float3 uv, [[resource_table]] Kern
 }
 
 [[node]]
+void npr_image_sample_texel_linear(TextureHandle image, float3 offset,
+                                   [[resource_table]] KernelGlobals &kg, ShadingData &sd,
+                                   float4 &color, float &alpha)
+{
+#if defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  if (npr_sample_linear(image, (gl_FragCoord.xy + offset.xy) / float2(npr_image_extent()), color)) {
+    alpha = color.a;
+    return;
+  }
+#endif
+  npr_image_sample_texel(image, offset, kg, sd, color, alpha);
+}
+
+[[node]]
+void npr_image_sample_uv_linear(TextureHandle image, float3 uv,
+                                [[resource_table]] KernelGlobals &kg, ShadingData &sd,
+                                float4 &color, float &alpha)
+{
+#if defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  if (npr_sample_linear(image, uv.xy, color)) {
+    alpha = color.a;
+    return;
+  }
+#endif
+  npr_image_sample_uv(image, uv, kg, sd, color, alpha);
+}
+
+[[node]]
 void npr_input(TextureHandle &combined_color,
                TextureHandle &diffuse_color,
                TextureHandle &diffuse_direct,
@@ -344,8 +372,10 @@ void npr_input(TextureHandle &combined_color,
                TextureHandle &specular_indirect,
                TextureHandle &emission,
                TextureHandle &position,
-               TextureHandle &normal)
+               TextureHandle &normal,
+               float &exterior_distance)
 {
+  exterior_distance = 0.0f;
 #if defined(NPR_SHADER) && defined(GPU_FRAGMENT_SHADER)
   npr_input_impl(combined_color,
                  diffuse_color,

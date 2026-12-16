@@ -2199,7 +2199,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
 
   this->gbuffer_pass_sync(inst_);
   this->npr_pass_sync(inst_, [&]() {
-    npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_);
+    npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_, {GPU_SAMPLER_FILTERING_LINEAR});
     npr_ps_.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &direct_radiance_txs_);
     npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 0, &indirect_result_.closures[0]);
     npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 1, &indirect_result_.closures[1]);
@@ -4019,7 +4019,7 @@ void DeferredProbePipeline::begin_sync()
   opaque_layer_.gbuffer_pass_sync(inst_);
   opaque_layer_.npr_pass_sync(inst_, [&]() {
     PassMain &npr_ps = opaque_layer_.npr_ps_;
-    npr_ps.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_);
+    npr_ps.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_, {GPU_SAMPLER_FILTERING_LINEAR});
     for (int i : IndexRange(3)) {
       npr_ps.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &direct_radiance_txs_[i]);
       npr_ps.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &indirect_radiance_txs_[i]);
@@ -4232,7 +4232,7 @@ void PlanarProbePipeline::begin_sync()
 
   this->gbuffer_pass_sync(inst_);
   this->npr_pass_sync(inst_, [&]() {
-    npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_);
+    npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_, {GPU_SAMPLER_FILTERING_LINEAR});
     for (int i : IndexRange(3)) {
       npr_ps_.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &direct_radiance_txs_[i]);
       npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &indirect_radiance_txs_[i]);
