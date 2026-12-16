@@ -1381,6 +1381,12 @@ void DepsgraphRelationBuilder::build_object_light_linking(Object *emitter)
   add_relation(hierarchy_key, light_linking_key, "Light Linking From Layer");
   add_relation(light_linking_key, shading_done_key, "Light Linking -> Shading Done");
 
+  if (emitter->is_decal() && emitter->light_linking && emitter->light_linking->receiver_collection) {
+    add_relation(light_linking_key,
+                 OperationKey(&emitter->id, NodeType::INSTANCING, OperationCode::INSTANCE_GEOMETRY),
+                 "Decal linking for collection instances");
+  }
+
   if (emitter->light_linking) {
     LightLinking &light_linking = *emitter->light_linking;
 

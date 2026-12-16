@@ -523,40 +523,38 @@ class OBJECT_MT_light_linking_context_menu(Menu):
         layout.operator("object.light_linking_receivers_select")
 
 
+def draw_receiver_linking(layout, light_linking):
+    col = layout.column()
+    col.template_ID(
+        light_linking,
+        "receiver_collection",
+        new="object.light_linking_receiver_collection_new",
+    )
+
+    if not light_linking.receiver_collection:
+        return
+
+    row = layout.row()
+    col = row.column()
+    col.template_light_linking_collection(row, light_linking, "receiver_collection")
+
+    col = row.column()
+    sub = col.column(align=True)
+    prop = sub.operator("object.light_linking_receivers_link", icon='ADD', text="")
+    prop.link_state = 'INCLUDE'
+    sub.operator("object.light_linking_unlink_from_collection", icon='REMOVE', text="")
+    sub = col.column()
+    sub.menu("OBJECT_MT_light_linking_context_menu", icon='DOWNARROW_HLT', text="")
+
+
 class OBJECT_PT_light_linking(ObjectButtonsPanel, Panel):
     bl_label = "Light Linking"
     bl_parent_id = "OBJECT_PT_shading"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-
-        object = context.object
-        light_linking = object.light_linking
-
-        col = layout.column()
-
-        col.template_ID(
-            light_linking,
-            "receiver_collection",
-            new="object.light_linking_receiver_collection_new",
-        )
-
-        if not light_linking.receiver_collection:
-            return
-
-        row = layout.row()
-        col = row.column()
-        col.template_light_linking_collection(row, light_linking, "receiver_collection")
-
-        col = row.column()
-        sub = col.column(align=True)
-        prop = sub.operator("object.light_linking_receivers_link", icon='ADD', text="")
-        prop.link_state = 'INCLUDE'
-        sub.operator("object.light_linking_unlink_from_collection", icon='REMOVE', text="")
-        sub = col.column()
-        sub.menu("OBJECT_MT_light_linking_context_menu", icon='DOWNARROW_HLT', text="")
+        self.layout.use_property_split = True
+        draw_receiver_linking(self.layout, context.object.light_linking)
 
 
 class OBJECT_MT_shadow_linking_context_menu(Menu):

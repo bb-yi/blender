@@ -263,6 +263,7 @@ bool Manager::CachedInstanceRange::matches(const CachedInstanceRange &previous) 
       info.ob_color != previous.info.ob_color || info.index != previous.info.index ||
       info.flag != previous.info.flag ||
       info.light_and_shadow_set_membership != previous.info.light_and_shadow_set_membership ||
+      info.decal_receiver_mask != previous.info.decal_receiver_mask ||
       info.shadow_terminator_geometry_offset != previous.info.shadow_terminator_geometry_offset ||
       bounds.bounding_sphere.w != previous.bounds.bounding_sphere.w)
   {

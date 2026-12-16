@@ -138,6 +138,12 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
                 header.label(text=f"{count} / {len(DECAL_CHANNELS)}", translate=False)
                 if body:
                     draw_decal_overrides(body, ob)
+            if context.engine == 'BLENDER_EEVEE':
+                header, body = layout.panel("decal_linking", default_closed=True)
+                header.label(text="Decal Linking")
+                if body:
+                    from bl_ui.properties_object import draw_receiver_linking
+                    draw_receiver_linking(body, ob.light_linking)
             return
         layout.prop(ob, "empty_display_size", text="Size")
 

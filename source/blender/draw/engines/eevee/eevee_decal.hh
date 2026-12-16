@@ -24,6 +24,7 @@ class DecalModule {
     uint resource;
     int order;
     int channels;
+    bool linked;
     float3 size;
     float max_distance;
     float4 influence;
@@ -38,6 +39,7 @@ class DecalModule {
   Map<blender::Material *, GPUMaterial *> materials_;
   Map<blender::Material *, GPUMaterial *> mesh_materials_;
   Vector<Projector> projectors_;
+  draw::StorageArrayBuffer<uint, 128> sorted_ids_{"DecalResourceIDs"};
   draw::PassSimple pass_ = {"Decals"};
   eClosureBits closure_bits_ = CLOSURE_NONE;
   draw::Framebuffer fb_ = {"Decals"};

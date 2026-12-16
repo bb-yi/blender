@@ -135,7 +135,8 @@ void DecalModule::sync_object(const ObjectRef &ref)
                            math::abs(matrix.y_axis()) * size.y +
                            math::abs(matrix.z_axis()) * size.z) * 0.5f;
     projectors_.append({ObjectKey(ref, i), gpu_material, uint(handles.sub_handle(i).raw()),
-                        object.decal_sort_order, channels, size,
+                        object.decal_sort_order, channels,
+                        ref.get_light_set_membership() != draw::LIGHT_LINK_MASK_ALL, size,
                         use_mesh ? object.decal_max_distance : 0.0f, influence, opacity, modes,
                         matrix.location(), radius, mesh_batches});
   }
@@ -149,6 +150,14 @@ void DecalModule::end_sync()
   std::sort(projectors_.begin(), projectors_.end(), [](const Projector &a, const Projector &b) {
     return a.order == b.order ? a.key.stable_less_than(b.key) : a.order < b.order;
   });
+  /* GN can interleave several prototypes. Index draw resources in sorted decal order
+   * so those instances can still share a draw without changing their blend order. */
+  sorted_ids_.trim_to_next_power_of_2(projectors_.size());
+  for (const int64_t i : projectors_.index_range()) {
+    sorted_ids_.get_or_resize(i) = ResourceID(projectors_[i].resource).index();
+  }
+  sorted_ids_.push_update();
+  pass_.bind_ssbo(DRW_RESOURCE_ID_SLOT, &sorted_ids_);
   /* The framebuffer is attachmentless. A nonzero write mask keeps rasterization enabled
    * on OpenGL, where GPU_WRITE_NONE translates to GL_RASTERIZER_DISCARD. */
   pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
@@ -164,14 +173,13 @@ void DecalModule::end_sync()
   pass_.bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.depth_tx);
   pass_.bind_texture(PREPASS_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
   GPUMaterial *last_material = nullptr;
-  /* PassSimple expands resource ranges into separate draws. Keep alpha ordering and use a
-   * single procedural draw for each contiguous run of matching projector state. */
+  /* One command per compatible run. The vertex shaders index sorted_ids_ directly. */
   for (int64_t first = 0; first < projectors_.size();) {
     const Projector &item = projectors_[first];
     int64_t end = first + 1;
     while (end < projectors_.size()) {
       const Projector &next = projectors_[end];
-      if (next.resource != item.resource + (end - first) || next.material != item.material ||
+      if (next.material != item.material ||
           next.channels != item.channels || next.size != item.size || next.influence != item.influence ||
           next.opacity != item.opacity || next.modes != item.modes ||
           next.max_distance != item.max_distance || end - first >= 128)
@@ -211,15 +219,21 @@ void DecalModule::end_sync()
     }
     pass_.push_constant("decal_influence", item.influence);
     pass_.push_constant("decal_opacity", item.opacity);
-    pass_.push_constant("decal_modes", item.modes);
+    /* Per-instance masks keep differently linked decals in the same draw. Skip both
+     * object lookups for the common case where the whole batch is unrestricted. */
+    bool linked = false;
+    for (int64_t i = first; i < end; i++) {
+      linked |= projectors_[i].linked;
+    }
+    pass_.push_constant("decal_modes", item.modes | (int(linked) << 3));
     pass_.push_constant("decal_channels", item.channels);
     if (item.mesh_batches.is_empty()) {
       pass_.push_constant("decal_size", item.size);
-      pass_.draw_procedural(GPU_PRIM_TRIS, 1, uint(end - first) * 6, 0, ResourceID(item.resource));
+      pass_.draw_procedural(GPU_PRIM_TRIS, 1, uint(end - first) * 6, uint(first) * 6);
       draw_count_++;
     }
     else {
-      pass_.push_constant("decal_first_resource", int(ResourceID(item.resource).index()));
+      pass_.push_constant("decal_first_resource", int(first));
       pass_.push_constant("decal_max_distance", item.max_distance);
       for (gpu::Batch *batch : item.mesh_batches) {
         if (!batch) {

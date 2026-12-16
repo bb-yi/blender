@@ -27,14 +27,11 @@ struct DecalInterp {
                            [[resource_table]] const draw::View &views,
                            [[resource_table]] const draw::Model &models,
                            [[resource_table]] const draw::Resource &resources,
-                           [[instance_index]] const int instance_index,
                            [[vertex_id]] const int vertex_id,
                            [[out]] DecalInterp &interp,
                            [[position]] float4 &out_position)
 {
-  draw::ID id = resources.get(instance_index);
-  /* The draw supplies the first resource of a contiguous, already sorted run. */
-  id.raw_id += uint(vertex_id / 6);
+  draw::ID id = resources.get(vertex_id / 6);
   interp.resource_id_raw = id.raw_id;
   ObjectMatrices object = models.get(id.resource_id<1>());
   ViewMatrices view = views.get(0);

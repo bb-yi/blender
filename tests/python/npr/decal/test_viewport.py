@@ -74,6 +74,13 @@ def run():
     color = paint.inputs['Base Color']
     color.default_value = (1, 0, 0, 1)
     yield from expect('add', 0)
+    receivers = bpy.data.collections.new('Linked receivers')
+    receivers.objects.link(ground)
+    decal.light_linking.receiver_collection = receivers
+    receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    yield from expect('projected exclude', 2)
+    receivers.collection_objects[0].light_linking.link_state = 'INCLUDE'
+    yield from expect('projected include', 0)
     decal.location.x = 2
     yield from expect('move', 2)
     decal.location.x = 0
@@ -94,6 +101,10 @@ def run():
     source.hide_viewport = True
     decal.decal_source = source
     yield from expect('hidden mesh source', 1)
+    receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    yield from expect('mesh exclude', 2)
+    decal.light_linking.receiver_collection = None
+    yield from expect('mesh unlink', 1)
     source.location.x = 2
     decal.decal_space = 'WORLD'
     yield from expect('follow source', 2)

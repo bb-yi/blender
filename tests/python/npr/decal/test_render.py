@@ -36,7 +36,8 @@ def test_geometry_nodes_instances():
     bpy.context.view_layer.use_pass_diffuse_color = True
     bpy.ops.mesh.primitive_plane_add(size=5)
     receiver, _ = paint('Instance receiver', (0, 0, 1))
-    bpy.context.object.data.materials.append(receiver)
+    ground = bpy.context.object
+    ground.data.materials.append(receiver)
 
     decal_material, decal_shader = paint('Instance decal', (1, 1, 1))
     decal_attribute = decal_material.node_tree.nodes.new('ShaderNodeAttribute')
@@ -100,6 +101,15 @@ def test_geometry_nodes_instances():
         check(rgb(passes), outside, 'hidden prototype between instances')
         check(rgb(passes, 0.29), (outside[2], 0, 0), 'first instance')
         check(rgb(passes, 0.71), (0, outside[2], 0), 'second instance')
+        # Link the hidden prototype rather than its instancer. All instances inherit it.
+        receivers = bpy.data.collections.new('Instance receivers')
+        receivers.objects.link(ground)
+        prototype.light_linking.receiver_collection = receivers
+        receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+        excluded = render(scene, Path(folder), 'excluded-instances')
+        check(rgb(excluded, 0.29), outside, 'excluded red instance')
+        check(rgb(excluded, 0.71), outside, 'excluded green instance')
+        receivers.collection_objects[0].light_linking.link_state = 'INCLUDE'
         # A second instance level must preserve the inner instance attributes.
         outer = nodes.new('GeometryNodeGeometryToInstance')
         links.new(store.outputs['Geometry'], outer.inputs['Geometry'])
@@ -166,6 +176,9 @@ def test_geometry_nodes_instances():
         mesh_grid = render(scene, Path(folder), 'mesh-vector-grid')['Diffuse Color']
         samples = np.stack([mesh_grid[c][22:222:4, 2::4] for c in 'RGB'], axis=-1).reshape(-1, 3)
         np.testing.assert_allclose(samples, expected, atol=0.025)
+        receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+        excluded = render(scene, Path(folder), 'mesh-grid-exclude')['Diffuse Color']
+        np.testing.assert_allclose(excluded['B'][22:222:4, 2::4], outside[2], atol=0.025)
 
 
 scene = setup_scene()

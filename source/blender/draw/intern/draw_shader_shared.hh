@@ -482,8 +482,8 @@ struct [[host_shared]] ObjectInfos {
   enum eObjectInfoFlag flag;
   float shadow_terminator_normal_offset;
   float shadow_terminator_geometry_offset;
-  float _pad1;
-  float _pad2;
+  /** Same low/high bit ordering as LightData::light_set_membership. */
+  uint2 decal_receiver_mask;
 
 #ifndef GPU_SHADER
   void sync();

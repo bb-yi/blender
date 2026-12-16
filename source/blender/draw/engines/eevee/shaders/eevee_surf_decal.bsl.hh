@@ -11,6 +11,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
+#include "gpu_shader_utildefines.bsl.hh"
 
 namespace eevee {
 
@@ -155,6 +156,19 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   int channels = int(header.decal_response()) & decal.decal_channels;
   if (channels == 0) {
     return;
+  }
+  /* Deferred surfaces in the default receiver set may omit the object ID. The second
+   * header layer is meaningful only when the current sample explicitly stored it. */
+  if ((decal.decal_modes & 8) != 0) {
+    uint2 mask = kg.object_infos_get(sd).decal_receiver_mask;
+    uint receiver_set = 0u;
+    if (header.use_object_id()) {
+      uint resource_id = imageLoad(surface.header_img, int3(texel, 1)).r;
+      receiver_set = receiver_light_set_get(kg.infos.get(resource_id));
+    }
+    if (!bitmask64_test(mask, receiver_set)) {
+      return;
+    }
   }
 #ifndef MAT_MESH_DECAL
   nodetree_surface(kg, sd, random);

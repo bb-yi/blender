@@ -122,7 +122,7 @@ static std::string get_default_collection_name(const Object *object,
 
   switch (link_type) {
     case LIGHT_LINKING_RECEIVER:
-      format = DATA_("Light Linking for %s");
+      format = object->is_decal() ? DATA_("Decal Linking for %s") : DATA_("Light Linking for %s");
       break;
     case LIGHT_LINKING_BLOCKER:
       format = DATA_("Shadow Linking for %s");

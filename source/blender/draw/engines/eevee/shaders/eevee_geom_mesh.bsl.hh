@@ -54,7 +54,7 @@ struct HardwareShellGeometry {
 #ifdef MAT_MESH_DECAL
   /* Mesh decals issue a single instanced draw with a zero base instance. */
   [[resource_table]] const MeshDecalInstances &instances = resource_table_get(MeshDecalInstances);
-  id.raw_id = uint(instances.decal_first_resource + inst_index);
+  id = res_id.get(instances.decal_first_resource + inst_index);
 #else
   id = res_id.get(inst_index);
 #endif

@@ -82,6 +82,7 @@ inline void ObjectInfos::sync()
   ob_color = float4(0.0f);
   index = 0;
   light_and_shadow_set_membership = 0;
+  decal_receiver_mask = uint2(~0u);
   random = 0.0f;
   flag = eObjectInfoFlag::OBJECT_NO_INFO;
   shadow_terminator_normal_offset = 0.0f;
@@ -97,6 +98,9 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
   light_and_shadow_set_membership = 0;
   light_and_shadow_set_membership |= ref.get_receiver_light_set();
   light_and_shadow_set_membership |= ref.get_blocker_shadow_set() << 8;
+  const uint64_t mask = ref.object->is_decal() ? ref.get_light_set_membership() :
+                                                 draw::LIGHT_LINK_MASK_ALL;
+  decal_receiver_mask = uint2(uint(mask), uint(mask >> 32));
   const LightLinking *light_linking = ref.light_linking();
   if (light_linking && light_linking->runtime.world_environment_disabled != 0) {
     light_and_shadow_set_membership |= 0x10000u;
