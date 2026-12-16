@@ -699,6 +699,7 @@ static void node_update(bNodeTree * /*tree*/, bNode *node)
 
 static void draw_resolution(ui::Layout &layout, PointerRNA *ptr)
 {
+  layout.prop(ptr, "sampling_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   ui::Layout &mode_row = layout.row(true);
   mode_row.prop(ptr, "resolution_basis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
   const int basis = RNA_enum_get(ptr, "resolution_basis");

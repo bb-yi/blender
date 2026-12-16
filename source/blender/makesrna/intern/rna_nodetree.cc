@@ -9728,6 +9728,18 @@ static void def_eevee_filter_graph_filter_material(BlenderRNA *brna, StructRNA *
 
   rna_def_eevee_filter_graph_material_items(brna);
 
+  static const EnumPropertyItem sampling_modes[] = {
+      {0, "AUTO", 0, "Auto", "Keep generated and imported images at their original size"},
+      {1, "MATCH_PASS", 0, "Match Pass", "Resample inputs to the pass resolution"},
+      {2, "NATIVE", 0, "Native", "Read inputs on their original pixel grids"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "sampling_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, sampling_modes);
+  RNA_def_property_ui_text(prop, "Sampling", "Input image resolution policy");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
   prop = RNA_def_property(srna, "material", PROP_POINTER, PROP_NONE);
   RNA_def_property_pointer_sdna(prop, nullptr, "id");
   RNA_def_property_struct_type(prop, "Material");
@@ -10948,6 +10960,7 @@ static void def_sh_image_sample(BlenderRNA * /*brna*/, StructRNA *srna)
       {SHD_IMG_SAMPLE_OFFSET_VIEW, "VIEW", 0, "View", "Offset in View Space coordinates"},
       {SHD_IMG_SAMPLE_OFFSET_PIXEL, "PIXEL", 0, "Pixel", "Offset in Pixel coordinates"},
       {SHD_IMG_SAMPLE_OFFSET_UV, "UV", 0, "UV", "Use the offset vector as absolute image UVs"},
+      {3, "FETCH", 0, "Texel Fetch", "Read an absolute zero-based pixel coordinate"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 

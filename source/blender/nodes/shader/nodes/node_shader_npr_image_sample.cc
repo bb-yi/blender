@@ -36,6 +36,9 @@ static int node_shader_gpu_npr_image_sample(GPUMaterial *mat,
 {
   const char *shader_name;
   switch (node->custom1) {
+    case 3:
+      shader_name = "npr_image_sample_fetch";
+      break;
     case SHD_IMG_SAMPLE_OFFSET_PIXEL:
       shader_name = "npr_image_sample_texel";
       break;
