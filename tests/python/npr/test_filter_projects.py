@@ -237,10 +237,14 @@ def paper(graph, x, y):
     coords = node(t, 'ShaderNodeFilterPassInfo', -645, 115)
     result = shader(t, 'paper', """
 vec4 paper(vec3 xy) {
-  vec3 p = fract(vec3(xy.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  p += dot(p, p.yzx + 33.33);
-  float speckle = fract((p.x + p.y) * p.z);
-  float fibre = sin(xy.x * .049 + sin(xy.y * .103)) * sin(xy.y * .47);
+  // Integer mixing keeps the grain stable across GPU floating-point contraction modes.
+  uint h = uint(xy.x) + uint(xy.y) * 1024u;
+  h = (h ^ (h >> 16u)) * 2146121005u;
+  h = (h ^ (h >> 15u)) * 2221713035u;
+  h = h ^ (h >> 16u);
+  float speckle = float(h & 65535u) / 65536.0;
+  float fibre = (abs(fract(xy.x / 128.0 + xy.y / 32.0) - 0.5) * 4.0 - 1.0)
+              * (abs(fract(xy.y / 16.0) - 0.5) * 4.0 - 1.0);
   return vec4(vec3(0.51 + (speckle - 0.5) * 0.78 + fibre * 0.09), 1.0);
 }
 """, -160, 160, xy=coords.outputs['Pixel'])
