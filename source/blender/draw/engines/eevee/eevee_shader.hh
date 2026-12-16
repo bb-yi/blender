@@ -30,6 +30,7 @@ struct Light;
 namespace blender::eevee {
 
 struct MaterialNodeTreeInfo;
+struct NPRShaderOptions;
 
 using StaticShader = gpu::StaticShader;
 
@@ -433,8 +434,7 @@ class ShaderModule {
   static gpu::TextureFormat npr_image_format(const bNodeTree &tree);
   void material_create_info_amend(GPUMaterial *mat,
                                   GPUCodegenOutput *codegen,
-                                  gpu::TextureFormat output_format,
-                                  int extra_inputs);
+                                  const NPRShaderOptions &npr);
 
   /** Only to be used by Instance constructor. */
   static ShaderModule *module_get();

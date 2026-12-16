@@ -611,7 +611,11 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 
   int2 texel = int2(gl_FragCoord.xy);
   sd.npr_screen_displace = float4(0.0f);
-#ifdef MAT_GBUFFER_EXTERNAL_ONLY
+#ifdef MAT_NPR_CAPTURE_ONLY
+  /* Capture requested attributes without evaluating deferred lighting a second time. */
+  nodetree_npr(kg, sd);
+  out_radiance = texelFetch(radiance_tx, texel, 0);
+#elif defined(MAT_GBUFFER_EXTERNAL_ONLY)
   out_radiance = texelFetch(radiance_tx, texel, 0);
 #else
   DeferredCombine dc = deferred_combine(texel);
@@ -627,8 +631,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
   g_specular_direct = float4(dc.specular_direct, 1.0f);
   g_specular_indirect = float4(dc.specular_indirect, 1.0f);
 
-  float4 shaded = nodetree_npr(kg, sd);
-  out_radiance = npr_capture_only ? texelFetch(radiance_tx, texel, 0) : swap_alpha(shaded);
+  out_radiance = swap_alpha(nodetree_npr(kg, sd));
 #endif
 #ifdef MAT_GBUFFER_EXTERNAL
   float4 external_color = nodetree_gbuffer_color(kg, sd);
@@ -639,7 +642,9 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #  endif
 #endif
   npr_layer_coverage = 1u;
+#ifdef MAT_NPR_LOCAL_OWNER
   npr_local_owner = uint(npr_tree_id);
+#endif
   npr_displacement = sd.npr_screen_displace;
   nodetree_surface(kg, sd, 0.0f);
 }

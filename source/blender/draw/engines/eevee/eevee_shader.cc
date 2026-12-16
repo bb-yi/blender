@@ -2099,10 +2099,16 @@ gpu::TextureFormat ShaderModule::npr_image_format(const bNodeTree &tree)
   return RenderBuffers::color_format;
 }
 
+struct NPRShaderOptions {
+  enum class Geometry { Surface, SurfaceAndCapture, CaptureOnly };
+  Geometry geometry = Geometry::Surface;
+  gpu::TextureFormat output_format = RenderBuffers::color_format;
+  int extra_inputs = 0;
+};
+
 void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                                               GPUCodegenOutput *codegen_,
-                                              gpu::TextureFormat output_format,
-                                              int extra_inputs)
+                                              const NPRShaderOptions &npr)
 {
   using namespace blender::gpu::shader;
 
@@ -2749,6 +2755,14 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   }
   if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
     reserve_deferred_npr_pass_samplers(slots);
+    if (npr.geometry != NPRShaderOptions::Geometry::Surface) {
+      info.define("MAT_NPR_LOCAL_OWNER");
+      info.fragment_out(3, gpu::shader::Type::uint_t, "npr_local_owner");
+      info.push_constant(gpu::shader::Type::int_t, "npr_tree_id");
+      if (npr.geometry == NPRShaderOptions::Geometry::CaptureOnly) {
+        info.define("MAT_NPR_CAPTURE_ONLY");
+      }
+    }
     const char *direct_radiance_info = probe_capture == MAT_PROBE_NONE ?
                                           "eevee_surf_npr_direct_radiance" :
                                           "eevee_surf_npr_probe_direct_radiance";
@@ -2988,7 +3002,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   if (GPU_material_npr_pass_outputs(gpumat) && (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT)) {
     add_create_info_and_reserve(info, slots, "eevee_filter_npr_lighting");
   }
-  for (const int i : IndexRange(extra_inputs)) {
+  for (const int i : IndexRange(npr.extra_inputs)) {
     char name[32];
     SNPRINTF(name, "npr_input_%d_tx", i);
     info.sampler(slots.get_next_sampler(), ImageType::Float2DArray,
@@ -3790,7 +3804,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
     if (pipeline_type == MAT_PIPE_FILTER) {
       /* Statically named samplers keep each producer's native grid on both GPU backends. */
       frag_gen << "float4 filter_local_fetch(float2 uv, int index) {\n";
-      for (const int i : IndexRange(extra_inputs)) {
+      for (const int i : IndexRange(npr.extra_inputs)) {
         frag_gen << "  if (index / FILTER_GRAPH_OUTPUT_MAX == " << i + 1 << ") {\n"
                  << "    return textureLod(npr_input_" << i
                  << "_tx, float3(uv, float(index % FILTER_GRAPH_OUTPUT_MAX)), 0.0f);\n  }\n";
@@ -3809,7 +3823,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                << "(kg, sd);\n";
       frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
                << ".rgb, saturate(filter_result_" << i << ".a));\n";
-      if (GPU_material_npr_pass_outputs(gpumat) && output_format == RenderBuffers::color_format) {
+      if (GPU_material_npr_pass_outputs(gpumat) && npr.output_format == RenderBuffers::color_format) {
         frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
       }
       frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
@@ -3913,14 +3927,14 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   }
 
   material_create_info_pipelines_amend(geometry_type, pipeline_type, info);
-  if (output_format != RenderBuffers::color_format) {
+  if (npr.output_format != RenderBuffers::color_format) {
     /* The filter image is inherited from the BSL resource table. Specialize only this pass. */
     info.finalize();
     for (auto &resource : info.pass_resources_) {
       if (resource.bind_type == ShaderCreateInfo::Resource::BindType::IMAGE &&
           resource.image.name == "filter_graph_output_img")
       {
-        resource.image.format = output_format;
+        resource.image.format = npr.output_format;
         break;
       }
     }
@@ -4146,8 +4160,7 @@ static void light_create_info_amend(GPUMaterial *gpumat,
 struct CallbackThunk {
   ShaderModule *shader_module;
   blender::Material *default_mat;
-  gpu::TextureFormat output_format = RenderBuffers::color_format;
-  int extra_inputs = 0;
+  NPRShaderOptions npr = {};
 };
 
 /* WATCH: This can be called from another thread! Needs to not touch the shader module in any
@@ -4155,8 +4168,7 @@ struct CallbackThunk {
 static void codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
 {
   CallbackThunk *thunk = static_cast<CallbackThunk *>(void_thunk);
-  thunk->shader_module->material_create_info_amend(mat, codegen, thunk->output_format,
-                                                   thunk->extra_inputs);
+  thunk->shader_module->material_create_info_amend(mat, codegen, thunk->npr);
 }
 
 static void light_codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
@@ -4301,6 +4313,14 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
                                     shader_node_tree_key_get(npr_tree) :
                                     0;
+  NPRShaderOptions npr;
+  if (pipeline_type == MAT_PIPE_DEFERRED_NPR && node_tree_info && node_tree_info->local_graph &&
+      probe_capture == MAT_PROBE_NONE)
+  {
+    npr.geometry = npr_tree ? NPRShaderOptions::Geometry::SurfaceAndCapture :
+                              NPRShaderOptions::Geometry::CaptureOnly;
+    npr_tree_key = get_default_hash(npr_tree_key, int(npr.geometry));
+  }
   for (const GPUMaterialAttribute *attr : capture) {
     npr_tree_key = get_default_hash(npr_tree_key, attr->type, StringRef(attr->name),
                                     attr->is_default_color);
@@ -4338,11 +4358,13 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
-  const gpu::TextureFormat output_format = npr_pass_outputs ? npr_image_format(*nodetree) :
-                                                            RenderBuffers::color_format;
+  if (npr_pass_outputs) {
+    npr.output_format = npr_image_format(*nodetree);
+    npr.extra_inputs = extra_inputs;
+  }
   const uint64_t graph_key = npr_pass_outputs ?
                                  get_default_hash(shader_node_tree_key_get(nodetree), npr_pass_outputs,
-                                                  int(output_format), extra_inputs) :
+                                                  int(npr.output_format), npr.extra_inputs) :
                              outline_shell ?
                                  uint64_t(blender_mat->outline_shell_transparency_method) |
                                      (uint64_t(pipeline_type != MAT_PIPE_SHADOW &&
@@ -4370,7 +4392,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   bool is_default_material = default_mat == nullptr && geometry_type != MAT_GEOM_GSPLAT;
   BLI_assert(blender_mat != default_mat);
 
-  CallbackThunk thunk = {this, default_mat, output_format, extra_inputs};
+  CallbackThunk thunk = {this, default_mat, npr};
 
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
       blender_mat,

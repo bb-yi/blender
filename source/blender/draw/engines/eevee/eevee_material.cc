@@ -782,9 +782,9 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
       material_surface_stencil_state_set(
           *matpass.sub_pass, blender_mat, pipeline_type, probe_capture, state.is_outline_shell);
       if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
-        matpass.sub_pass->push_constant("npr_tree_id", node_tree_info.local_image_id);
-        matpass.sub_pass->push_constant("npr_capture_only", node_tree_info.local_graph != nullptr &&
-                                                               node_tree_info.npr_tree == nullptr);
+        if (node_tree_info.local_graph && probe_capture == MAT_PROBE_NONE) {
+          matpass.sub_pass->push_constant("npr_tree_id", node_tree_info.local_image_id);
+        }
         matpass.sub_pass->bind_resources(inst_.gbuffer);
         matpass.sub_pass->bind_resources(inst_.uniform_data);
         matpass.sub_pass->bind_resources(inst_.sampling);
