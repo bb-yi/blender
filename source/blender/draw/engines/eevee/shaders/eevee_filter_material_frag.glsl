@@ -161,7 +161,11 @@ float4 filter_local_sample(float2 uv, int layer)
 {
   float2 local_uv = (uv * float2(filter_graph_output_extent()) - float2(filter_local_origin)) /
                     float2(filter_local_extent);
-  float4 color = textureLod(filter_graph_input_tx, float3(local_uv, float(layer)), 0.0f);
+  /* The second producer uses the next range of layer indices. Both share screen UVs. */
+  float4 color = layer < FILTER_GRAPH_OUTPUT_MAX ?
+                     textureLod(filter_graph_input_tx, float3(local_uv, float(layer)), 0.0f) :
+                     textureLod(filter_secondary_tx,
+                                float3(local_uv, float(layer - FILTER_GRAPH_OUTPUT_MAX)), 0.0f);
   return color.a > 0.0f ? float4(color.rgb / color.a, color.a) : float4(0.0f);
 }
 

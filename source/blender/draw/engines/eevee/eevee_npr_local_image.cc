@@ -420,6 +420,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       int layer = 0;
       int2 resolution;
       int remaining;
+      size_t bytes = 0;
     };
     Array<Resource> resources(plan.steps.size());
     auto surface = std::make_shared<Region>();
@@ -470,7 +471,11 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       inst_.manager->submit(pass);
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     };
-    int live = 0, peak = 0;
+    int live = 0, peak = 0, copies = 0;
+    size_t live_bytes = 0, peak_bytes = 0;
+    const auto color_bytes = [](int2 resolution, int layers) {
+      return size_t(resolution.x) * resolution.y * layers * 4 * sizeof(uint16_t);
+    };
     for (const int i : plan.steps.index_range()) {
       const LocalPlan::Step &step = plan.steps[i];
       Resource &result = resources[i];
@@ -501,6 +506,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         Resource &input = resources[images.first().producer];
         /* The transparent area already exists in the padded image. Only the region changes. */
         result.texture = input.texture;
+        result.bytes = input.bytes;
         result.layer = handles.first().index;
         result.region = std::make_shared<Region>();
         result.region->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
@@ -524,23 +530,45 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       }
       live++;
       peak = math::max(peak, live);
+      result.bytes = color_bytes(result.resolution, std::popcount(step.outputs));
+      live_bytes += result.bytes;
+      peak_bytes = math::max(peak_bytes, live_bytes);
       if (i == 0) {
         transfer(*result.texture, -1, *surface, *surface, 0);
         continue;
       }
       Texture *source = resources[reference].texture.get();
+      Texture *secondary = nullptr;
       TextureFromPool packed("NPR.Graph.Inputs");
-      if (std::any_of(images.begin(), images.end(), [&](LocalPlan::Image image) {
-            return image.producer != reference;
-          }))
-      {
-        packed.acquire_2d_array(resources[reference].resolution, images.size(),
-                                RenderBuffers::color_format, usage);
+      /* Extend preserves the underlying image. Only pack when the non-reference inputs
+       * themselves span multiple allocations. */
+      bool pack = false;
+      int other_layers = 0;
+      for (const LocalPlan::Image input : images) {
+        Texture *texture = resources[input.producer].texture.get();
+        if (texture != source) {
+          pack |= secondary && secondary != texture;
+          secondary = texture;
+          other_layers++;
+        }
+      }
+      if (secondary) {
+        if (pack) {
+          const int2 resolution = resources[reference].resolution;
+          packed.acquire_2d_array(resolution, other_layers, RenderBuffers::color_format, usage);
+          secondary = std::addressof(packed);
+          peak = math::max(peak, live + 1);
+          peak_bytes = math::max(peak_bytes, live_bytes + color_bytes(resolution, other_layers));
+        }
         Framebuffer copy_fb("NPR.Graph.InputCopy");
         int layer = 0;
         for (const int j : step.inputs.index_range()) {
           const LocalPlan::Image input = step.inputs[j];
-          if (input.producer < 0) {
+          if (input.producer < 0 || resources[input.producer].texture.get() == source) {
+            continue;
+          }
+          if (!pack) {
+            handles[j].index += FILTER_GRAPH_OUTPUT_MAX;
             continue;
           }
           copy_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(packed, layer));
@@ -555,10 +583,12 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
           copy.push_constant("resample_mode", FILTER_GRAPH_RESAMPLE_LINEAR);
           copy.draw_procedural(GPU_PRIM_TRIS, 1, 3);
           inst_.manager->submit(copy);
-          handles[j].index = layer++;
+          handles[j].index = FILTER_GRAPH_OUTPUT_MAX + layer++;
+          copies++;
         }
-        GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
-        source = std::addressof(packed);
+        if (pack) {
+          GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+        }
       }
       /* Validity is independent of opacity and shader parameters. The same region can serve
        * all passes at a given resolution, including consumers on different branches. */
@@ -605,12 +635,16 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
                                                  result.region->offsets, origin, size,
                                                  result.resolution, step.node->custom1, *tiles,
                                                  !(step.outputs & 1u) ? -1 :
-                                                 step.reference < 0 ? 0 : handles[step.reference].index);
+                                                 step.reference < 0 ? 0 : handles[step.reference].index,
+                                                 secondary ? secondary->gpu_texture() : nullptr);
       }
       for (const LocalPlan::Image input : images) {
         Resource &resource = resources[input.producer];
         if (--resource.remaining == 0) {
-          live -= resource.texture.use_count() == 1;
+          if (resource.texture.use_count() == 1) {
+            live--;
+            live_bytes -= resource.bytes;
+          }
           resource.texture.reset();
           resource.region.reset();
         }
@@ -623,8 +657,10 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       transfer(*final_image.texture, 0, *final_image.region, *final_image.region, -1);
     }
     if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
-      fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d\n",
-              job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1, peak);
+      fprintf(stderr, "NPR_GRAPH id=%u origin=%d,%d size=%dx%d passes=%d peak=%d "
+                      "color_bytes=%zu copies=%d\n",
+              job.resource_id, origin.x, origin.y, size.x, size.y, int(plan.steps.size()) - 1,
+              peak, peak_bytes, copies);
     }
   }
   GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_UPDATE);

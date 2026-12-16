@@ -60,6 +60,32 @@ def main():
     graph.links.new(y.outputs[0], merge.inputs['Other'])
     graph.links.new(merge.outputs[0], end.inputs[0])
     check('Merge', render(), [[0, .09375, 0], [.0625, .3125, .0625], [0, .09375, 0]])
+    # A second producer can retain its own sampling grid. Compare against independent
+    # renders of each branch, with no merge or intermediate resampling step.
+    y.scale = .5
+    graph.links.new(x.outputs[0], end.inputs[0])
+    horizontal = render()
+    graph.links.new(y.outputs[0], end.inputs[0])
+    vertical = render()
+    graph.links.new(merge.outputs[0], end.inputs[0])
+    mixed = render()
+    error = max(abs(.25 * a + .75 * b - c) for a, b, c in zip(horizontal, vertical, mixed, strict=True))
+    assert error < .002, error
+    y.scale = 1
+    # Exercise the packed input path with three different producers, including a nonzero layer.
+    tree = merge.node_tree
+    tree.interface.new_socket(name='Third', in_out='INPUT', socket_type='NodeSocketImage')
+    inputs = next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeNPR_PassInput')
+    sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
+    tree.links.new(inputs.outputs['Third'], sample.inputs[0])
+    add_color = tree.nodes.new('ShaderNodeVectorMath')
+    add_color.operation = 'ADD'
+    color = tree.nodes['NPR Output'].inputs['Color']
+    tree.links.new(color.links[0].from_socket, add_color.inputs[0])
+    tree.links.new(sample.outputs[0], add_color.inputs[1])
+    tree.links.new(add_color.outputs[0], color)
+    graph.links.new(split.outputs['Secondary'], merge.inputs['Third'])
+    check('Three producers', render(), [[0, .09375, 0], [.0625, .8125, .0625], [0, .09375, 0]])
     merge.region = 'EXTENDED_ONLY'
     merge.reference = merge.inputs['Other'].identifier
     check('Reference layer', render(), [[0, .125, 0], [0, .25, 0], [0, .125, 0]])

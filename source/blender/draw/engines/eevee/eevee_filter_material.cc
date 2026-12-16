@@ -1370,7 +1370,8 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
                                              Span<FilterGraphInputHandleData> inputs,
                                              Texture &source, Texture &target, gpu::Texture *coverage,
                                              gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, int domain,
-                                             NPRRegionTiles &tiles, int reference_layer)
+                                             NPRRegionTiles &tiles, int reference_layer,
+                                             gpu::Texture *secondary_input)
 {
   for (const int i : inputs.index_range()) {
     filter_graph_input_buf_[i] = inputs[i];
@@ -1379,6 +1380,7 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
   FilterPassEntry entry;
   entry.gpumat = material;
   entry.reference_layer = reference_layer;
+  entry.secondary_input = secondary_input;
   RenderBuffers &buffers = inst_.render_buffers;
   draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
               source, target, origin, domain + 1, size, coverage, offsets, &tiles);
@@ -1437,6 +1439,9 @@ void FilterMaterialModule::draw_filter(draw::View &view,
                                                GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER};
   pass.bind_texture("filter_graph_input_tx", graph_input_tx.gpu_texture(),
                     local_domain ? transparent_border : linear_sampler);
+  pass.bind_texture("filter_secondary_tx",
+                    entry.secondary_input ? entry.secondary_input : graph_input_tx.gpu_texture(),
+                    transparent_border);
   pass.bind_image(FILTER_GRAPH_OUTPUT_IMG_SLOT, &output_tx);
   pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);

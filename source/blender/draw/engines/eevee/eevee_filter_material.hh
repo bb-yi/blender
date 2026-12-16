@@ -54,6 +54,7 @@ class FilterMaterialModule {
     blender::Material *material = nullptr;
     GPUMaterial *gpumat = nullptr;
     int reference_layer = 0;
+    gpu::Texture *secondary_input = nullptr;
     bool uses_aov_input = false;
     bool uses_aov_output = false;
     bool uses_filter_object_mask = false;
@@ -128,7 +129,8 @@ class FilterMaterialModule {
   void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
                          Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
                          gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
-                         int2 resolution, int domain, NPRRegionTiles &tiles, int reference_layer);
+                         int2 resolution, int domain, NPRRegionTiles &tiles, int reference_layer,
+                         gpu::Texture *secondary_input);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;
