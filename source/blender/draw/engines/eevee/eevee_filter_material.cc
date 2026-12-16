@@ -6,6 +6,7 @@
  * \ingroup eevee
  */
 
+#include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
@@ -23,6 +24,8 @@
 
 #include "BKE_collection.hh"
 #include "BKE_cryptomatte.hh"
+#include "BKE_image.hh"
+#include "BKE_image_gpu.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node.hh"
@@ -286,7 +289,12 @@ static bool filter_graph_collect_dependencies(const bNode &node,
   }
   else if (node.typeinfo->build_multi_function ||
            ELEM(node.type_legacy, SH_NODE_RGB, GEO_NODE_INPUT_SCENE_TIME, GEO_NODE_SWITCH) ||
-           STR_ELEM(node.idname, "EeveeFilterGraphNodeImageInfo", "EeveeFilterGraphNodeRenderResolution"))
+           STR_ELEM(node.idname,
+                    "EeveeFilterGraphNodeImageInfo",
+                    "EeveeFilterGraphNodeRenderResolution",
+                    "EeveeFilterGraphNodeCreateImage",
+                    "EeveeFilterGraphNodeResize",
+                    "EeveeFilterGraphNodeImageTexture"))
   {
     for (const bNodeSocket *input : node.input_sockets()) {
       if (input->is_available() && !collect_input_socket(input)) {
@@ -1626,7 +1634,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     }
 
     Texture *target_tx = acquire_graph_texture("FilterMaterial.GraphResample",
-                                               gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                               source.is_texture() ? source.format :
+                                                                     gpu::TextureFormat::SFLOAT_16_16_16_16,
                                                target_extent,
                                                1);
     target_tx->ensure_layer_views();
@@ -1783,6 +1792,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
 
     Map<const bNodeSocket *, FilterGraphImageHandle> result_by_socket;
     FilterValues values;
+    Map<blender::Image *, FilterGraphImageHandle> imported_images;
     auto image_input = [&](const bNodeSocket &input) {
       const bNodeLink *link = filter_graph_socket_used_link(input);
       return link ? result_by_socket.lookup_default(link->fromsock, FilterGraphImageHandle::null()) :
@@ -1790,6 +1800,82 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     };
 
     for (const bNode *node : order) {
+      if (!node->is_muted() && STREQ(node->idname, "EeveeFilterGraphNodeImageTexture")) {
+        blender::Image *image = reinterpret_cast<blender::Image *>(node->id);
+        if (!image || !ELEM(image->source, IMA_SRC_FILE, IMA_SRC_GENERATED)) {
+          inst_.info_append_i18n("Error: Image Texture requires a two-dimensional image");
+          return black_graph_output();
+        }
+        if (!imported_images.contains(image)) {
+          ImageUser user{};
+          BKE_imageuser_default(&user);
+          gpu::Texture *source = BKE_image_acquire_gpu_texture(image, &user);
+          if (!source) {
+            inst_.info_append_i18n("Error: Could not load Filter Graph image");
+            return black_graph_output();
+          }
+          inst_.manager->hold_texture(source);
+          const int2 size(GPU_texture_width(source), GPU_texture_height(source));
+          Texture *target = acquire_graph_texture(
+              "FilterGraph.Image", gpu::TextureFormat::SFLOAT_32_32_32_32, size, 1);
+          target->ensure_layer_views();
+          framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE_LAYER(target->layer_view(0), 0));
+          PassSimple pass("FilterGraph.Image");
+          pass.state_set(DRW_STATE_WRITE_COLOR);
+          pass.framebuffer_set(&framebuffer_);
+          pass.shader_set(inst_.shaders.static_shader_get(FILTER_GRAPH_IMAGE_IMPORT));
+          pass.bind_texture("image_tx", source);
+          pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+          inst_.manager->submit(pass);
+          GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+          imported_images.add_new(image, FilterGraphImageHandle::graph_texture(target->gpu_texture()));
+        }
+        result_by_socket.add_overwrite(&node->output_socket(0), imported_images.lookup(image));
+        continue;
+      }
+      if (!node->is_muted() &&
+          STR_ELEM(node->idname, "EeveeFilterGraphNodeCreateImage", "EeveeFilterGraphNodeResize"))
+      {
+        const bool resize = STREQ(node->idname, "EeveeFilterGraphNodeResize");
+        int2 size = extent;
+        if (resize || node->custom1 == 2) {
+          const int *width = static_cast<const int *>(values.read(node->input_socket(1)));
+          const int *height = static_cast<const int *>(values.read(node->input_socket(2)));
+          size = width && height ? int2(*width, *height) : int2(0);
+        }
+        else if (node->custom1 == 1) {
+          size = image_input(node->input_socket(0)).extent;
+        }
+        if (math::reduce_min(size) < 1 || math::reduce_max(size) > GPU_max_texture_size()) {
+          inst_.info_append_i18n("Error: Invalid Filter Graph image dimensions");
+          return black_graph_output();
+        }
+        if (resize) {
+          result_by_socket.add_overwrite(&node->output_socket(0),
+                                         resample_filter_graph_handle(image_input(node->input_socket(0)), size));
+          continue;
+        }
+        using Format = gpu::TextureFormat;
+        static constexpr Format formats[] = {Format::SFLOAT_16_16_16_16,
+                                             Format::SFLOAT_16,
+                                             Format::SFLOAT_32,
+                                             Format::SFLOAT_16_16,
+                                             Format::SFLOAT_32_32,
+                                             Format::SFLOAT_32_32_32_32};
+        float4 color;
+        if (!values.parameter(node->input_socket(3), color) || node->custom2 < 0 ||
+            node->custom2 >= int(ARRAY_SIZE(formats)))
+        {
+          inst_.info_append_i18n("Error: Invalid Create Image value or format");
+          return black_graph_output();
+        }
+        Texture *target = acquire_graph_texture("FilterGraph.Create", formats[node->custom2], size, 1);
+        GPU_texture_clear(*target, GPU_DATA_FLOAT, color);
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+        result_by_socket.add_overwrite(&node->output_socket(0),
+                                       FilterGraphImageHandle::graph_texture(target->gpu_texture()));
+        continue;
+      }
       if (node->type_legacy == GEO_NODE_SWITCH && !node->is_muted()) {
         const bool *condition = static_cast<const bool *>(values.read(node->input_socket(0)));
         if (!condition) {

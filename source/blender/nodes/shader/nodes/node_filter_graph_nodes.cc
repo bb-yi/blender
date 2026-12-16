@@ -475,6 +475,39 @@ static void graph_node_type_base(bke::bNodeType &ntype,
   ntype.gather_link_search_ops = nodes::search_link_ops_for_basic_node;
 }
 
+static void declare_image_size(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Int>("Width"_ustr).min(1).default_value(1024);
+  b.add_input<decl::Int>("Height"_ustr).min(1).default_value(1024);
+}
+
+static void declare_create_image(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Reference"_ustr);
+  declare_image_size(b);
+  b.add_input<decl::Color>("Value"_ustr).default_value({0, 0, 0, 0});
+  b.add_output<decl::Image>("Image"_ustr);
+}
+
+static void declare_resize(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Image"_ustr);
+  declare_image_size(b);
+  b.add_output<decl::Image>("Image"_ustr);
+}
+
+static void update_create_image(bNodeTree *tree, bNode *node)
+{
+  bke::node_set_socket_availability(*tree, node->input_socket(0), node->custom1 == 1);
+  bke::node_set_socket_availability(*tree, node->input_socket(1), node->custom1 == 2);
+  bke::node_set_socket_availability(*tree, node->input_socket(2), node->custom1 == 2);
+}
+
+static void draw_image_texture(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+{
+  template_id(&layout, C, ptr, "image", "image.new", "image.open", nullptr);
+}
+
 static void declare_dimensions(NodeDeclarationBuilder &b)
 {
   b.add_output<decl::Int>("Width"_ustr);
@@ -830,6 +863,42 @@ namespace nodes {
 StructRNA **EeveeFilterGraphMaterialItemsAccessor::item_srna =
     &RNA_EeveeFilterGraphSocketItem;
 }  // namespace nodes
+
+void register_node_type_eevee_filter_graph_images()
+{
+  namespace file_ns = nodes::node_filter_graph_nodes_cc;
+  static bke::bNodeType create;
+  file_ns::graph_node_type_base(create, "EeveeFilterGraphNodeCreateImage");
+  create.ui_name = "Create Image";
+  create.ui_description = "Initialize a temporary GPU image for this graph execution";
+  create.nclass = NODE_CLASS_INPUT;
+  create.declare = file_ns::declare_create_image;
+  create.updatefunc = file_ns::update_create_image;
+  create.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+    layout.prop(ptr, "size_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  };
+  bke::node_register_type(create);
+
+  static bke::bNodeType resize;
+  file_ns::graph_node_type_base(resize, "EeveeFilterGraphNodeResize");
+  resize.ui_name = "Resize";
+  resize.ui_description = "Resample an image to the specified pixel dimensions";
+  resize.nclass = NODE_CLASS_CONVERTER;
+  resize.declare = file_ns::declare_resize;
+  bke::node_register_type(resize);
+
+  static bke::bNodeType texture;
+  file_ns::graph_node_type_base(texture, "EeveeFilterGraphNodeImageTexture");
+  texture.ui_name = "Image Texture";
+  texture.ui_description = "Use a two-dimensional Blender image at its source resolution";
+  texture.nclass = NODE_CLASS_INPUT;
+  texture.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+  };
+  texture.draw_buttons = file_ns::draw_image_texture;
+  bke::node_register_type(texture);
+}
 
 void register_node_type_eevee_filter_graph_dimensions()
 {

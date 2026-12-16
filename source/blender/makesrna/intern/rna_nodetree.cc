@@ -9674,6 +9674,45 @@ static void def_eevee_filter_graph_aov_output(BlenderRNA * /*brna*/, StructRNA *
   RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
+static void def_filter_graph_create_image(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem sizes[] = {
+      {0, "STAGE", 0, "Stage", "Use the current render stage dimensions"},
+      {1, "INPUT", 0, "Input", "Use the reference image dimensions"},
+      {2, "FIXED", 0, "Fixed Pixels", "Specify width and height in pixels"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem formats[] = {
+      {0, "RGBA16F", 0, "RGBA16F", "Four half-precision channels"},
+      {1, "R16F", 0, "R16F", "One half-precision channel"},
+      {2, "R32F", 0, "R32F", "One single-precision channel"},
+      {3, "RG16F", 0, "RG16F", "Two half-precision channels"},
+      {4, "RG32F", 0, "RG32F", "Two single-precision channels"},
+      {5, "RGBA32F", 0, "RGBA32F", "Four single-precision channels"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "size_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, sizes);
+  RNA_def_property_ui_text(prop, "Size", "Source of image dimensions");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, formats);
+  RNA_def_property_ui_text(prop, "Format", "Number and precision of stored channels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_filter_graph_image_texture(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Image", "Source image for the filter graph");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+}
+
 static void def_eevee_filter_graph_filter_material(BlenderRNA *brna, StructRNA *srna)
 {
   static const EnumPropertyItem filter_graph_execution_resolution_items[] = {
@@ -15957,6 +15996,9 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "EeveeFilterGraphNodeAOVInput", def_eevee_filter_graph_aov_input);
   define("NodeInternal", "EeveeFilterGraphNodeAOVOutput", def_eevee_filter_graph_aov_output);
   define("NodeInternal", "EeveeFilterGraphNodeFilterMaterial", def_eevee_filter_graph_filter_material);
+  define("NodeInternal", "EeveeFilterGraphNodeCreateImage", def_filter_graph_create_image);
+  define("NodeInternal", "EeveeFilterGraphNodeImageTexture", def_filter_graph_image_texture);
+  define("NodeInternal", "EeveeFilterGraphNodeResize");
   define("NodeInternal", "EeveeFilterGraphNodeRenderResolution");
   define("NodeInternal", "EeveeFilterGraphNodeImageInfo");
   define("ShaderNode", "ShaderNodeFilterPassInfo");

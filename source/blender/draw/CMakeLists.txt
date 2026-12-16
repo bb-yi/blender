@@ -471,6 +471,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_fast_gi.bsl.hh
   engines/eevee/shaders/eevee_film.bsl.hh
   engines/eevee/shaders/eevee_filter.bsl.hh
+  engines/eevee/shaders/eevee_filter_graph_image_import_frag.glsl
   engines/eevee/shaders/eevee_filter_graph_input_copy_frag.glsl
   engines/eevee/shaders/eevee_filter_graph_resolve_frag.glsl
   engines/eevee/shaders/eevee_filter_material_frag.glsl
