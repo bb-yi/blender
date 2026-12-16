@@ -185,6 +185,21 @@ ClosureUndetermined decal_channels_mix(ClosureUndetermined base,
   sd.decal_tangent = float4(T, hand);
   sd.decal_direction = -normalize(object.model[2].xyz);
   sd.decal_screen_size = interp.screen_size;
+  /* Each inverse matrix row is the world gradient of one local coordinate. Project it
+   * into the receiver tangent plane to measure the distance to the corresponding cut.
+   * Ignore parallel faces within the precision of the 10-bit prepass normal. */
+  sd.decal_surface_edge_distance = 1e20f;
+  for (int axis = 0; axis < 3; axis++) [[unroll]] {
+    float3 gradient = float3(object.model_inverse[0][axis],
+                             object.model_inverse[1][axis],
+                             object.model_inverse[2][axis]);
+    float3 tangent_grad = gradient - dot(gradient, N) * N;
+    float length_sq = dot(tangent_grad, tangent_grad);
+    if (length_sq > 3e-6f * dot(gradient, gradient)) {
+      float gap = (0.5f - abs(q[axis])) * decal.decal_size[axis];
+      sd.decal_surface_edge_distance = min(sd.decal_surface_edge_distance, gap * inversesqrt(length_sq));
+    }
+  }
   attrib_load(DecalPoint{sd.decal_uvw, sd.decal_tangent});
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));

@@ -27,7 +27,7 @@ material = bpy.data.materials.new('Paint')
 info = material.node_tree.nodes.new('ShaderNodeDecalInfo')
 assert list(info.outputs.keys()) == ['UV', 'Generated', 'Position', 'Surface Normal', 'Tangent',
                                      'Bitangent', 'Direction', 'Facing', 'Edge Distance', 'Depth',
-                                     'Screen Size', 'Random']
+                                     'Screen Size', 'Random', 'Surface Edge Distance']
 assert material.decal_receive_roughness and material.decal_receive_diffuse
 decal.decal_material = material
 assert decal.active_material == material and material.users == 1

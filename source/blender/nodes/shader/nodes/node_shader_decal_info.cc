@@ -9,18 +9,27 @@ namespace nodes::node_shader_decal_info_cc {
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
-  b.add_output<decl::Vector>("UV"_ustr);
-  b.add_output<decl::Vector>("Generated"_ustr);
-  b.add_output<decl::Vector>("Position"_ustr);
-  b.add_output<decl::Vector>("Surface Normal"_ustr);
-  b.add_output<decl::Vector>("Tangent"_ustr);
-  b.add_output<decl::Vector>("Bitangent"_ustr);
-  b.add_output<decl::Vector>("Direction"_ustr);
-  b.add_output<decl::Float>("Facing"_ustr);
-  b.add_output<decl::Float>("Edge Distance"_ustr);
-  b.add_output<decl::Float>("Depth"_ustr);
-  b.add_output<decl::Float>("Screen Size"_ustr);
-  b.add_output<decl::Float>("Random"_ustr);
+  b.add_output<decl::Vector>("UV"_ustr).description("Projected XY coordinates from 0 to 1");
+  b.add_output<decl::Vector>("Generated"_ustr).description("Normalized position in the projection box");
+  b.add_output<decl::Vector>("Position"_ustr).description("World position of the receiving surface");
+  b.add_output<decl::Vector>("Surface Normal"_ustr).description("Receiver normal before bump mapping");
+  b.add_output<decl::Vector>("Tangent"_ustr).description("Projected U direction on the surface");
+  b.add_output<decl::Vector>("Bitangent"_ustr).description("Projected V direction on the surface");
+  b.add_output<decl::Vector>("Direction"_ustr)
+      .short_label("Projection Direction"_ustr)
+      .description("World direction of the local negative Z axis");
+  b.add_output<decl::Float>("Facing"_ustr).description("Cosine of the projection incidence angle");
+  b.add_output<decl::Float>("Edge Distance"_ustr)
+      .short_label("UV Edge Distance"_ustr)
+      .description("Normalized distance from the UV border (0) to the center (1)");
+  b.add_output<decl::Float>("Depth"_ustr)
+      .short_label("Projection Depth"_ustr)
+      .description("Depth from the near (0) to the far (1) face of the projection box");
+  b.add_output<decl::Float>("Screen Size"_ustr).description("Relative extent of the box on screen");
+  b.add_output<decl::Float>("Random"_ustr).description("Random value per projector instance");
+  b.add_output<decl::Float>("Surface Edge Distance"_ustr)
+      .subtype(PROP_DISTANCE)
+      .description("Distance in world units to the nearest box edge along the receiver tangent plane");
 }
 
 static int gpu_fn(GPUMaterial *mat,

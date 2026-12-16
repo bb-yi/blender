@@ -99,6 +99,7 @@ struct ShadingData {
   packed_float4 decal_tangent;
   packed_float3 decal_direction;
   float decal_screen_size;
+  float decal_surface_edge_distance;
 #endif
   /** Fragment coordinate. */
   float4 frag_co;
