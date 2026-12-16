@@ -834,7 +834,9 @@ void buttons_context_compute(const bContext *C, SpaceProperties *sbuts)
           }
         }
         else {
-          sbuts->dataicon = ICON_EMPTY_DATA;
+          const PointerRNA *object_ptr = get_pointer_type(path, RNA_Object);
+          const Object *ob = object_ptr ? static_cast<const Object *>(object_ptr->data) : nullptr;
+          sbuts->dataicon = ob && ob->is_decal() ? ICON_DECAL : ICON_EMPTY_DATA;
         }
       }
     }

@@ -306,6 +306,7 @@ if(WITH_BLENDER)
       curve_ncircle
       curve_ncurve
       curve_path
+      decal
       decorate
       decorate_animate
       decorate_driver
