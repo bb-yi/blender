@@ -16,6 +16,7 @@
 namespace eevee {
 
 struct DecalSurface {
+  [[storage(DECAL_LINK_BUF_SLOT, read)]] const uint (&decal_link_words)[];
   [[sampler(RAYCAST_DEPTH_TEX_SLOT)]] sampler2D decal_depth_tx;
   [[sampler(PREPASS_NORMAL_TEX_SLOT)]] sampler2D decal_surface_tx;
   [[image(GBUF_HEADER_SLOT, read_write, UINT_32)]] uimage2DArray header_img;
@@ -157,17 +158,27 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   if (channels == 0) {
     return;
   }
-  /* Deferred surfaces in the default receiver set may omit the object ID. The second
-   * header layer is meaningful only when the current sample explicitly stored it. */
+  /* Unlisted receivers have id zero, including pixels without an object ID layer. */
   if ((decal.decal_modes & 8) != 0) {
-    uint2 mask = kg.object_infos_get(sd).decal_receiver_mask;
-    uint receiver_set = 0u;
+    uint2 link = kg.object_infos_get(sd).decal_link;
+    uint receiver = 0u;
     if (header.use_object_id()) {
       uint resource_id = imageLoad(surface.header_img, int3(texel, 1)).r;
-      receiver_set = receiver_light_set_get(kg.infos.get(resource_id));
+      receiver = kg.infos.get(resource_id).decal_link.x;
     }
-    if (!bitmask64_test(mask, receiver_set)) {
+    if ((link.x == DECAL_LINK_INCLUDE && receiver != link.y) ||
+        (link.x == DECAL_LINK_EXCLUDE && receiver == link.y))
+    {
       return;
+    }
+    if (link.x == DECAL_LINK_TABLE) {
+      if (decal.decal_link_stride == 0) {
+        return;
+      }
+      uint index = link.y * uint(decal.decal_link_stride) + (receiver >> 5u);
+      if ((surface.decal_link_words[index] & (1u << (receiver & 31u))) == 0u) {
+        return;
+      }
     }
   }
 #ifndef MAT_MESH_DECAL

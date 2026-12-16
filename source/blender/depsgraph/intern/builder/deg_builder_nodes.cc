@@ -554,6 +554,7 @@ void DepsgraphNodeBuilder::tag_previously_tagged_nodes()
 void DepsgraphNodeBuilder::end_build()
 {
   graph_->light_linking_cache.end_build(*graph_->scene);
+  graph_->decal_linking_cache.end_build();
   tag_previously_tagged_nodes();
   update_invalid_cow_pointers();
 }
@@ -1182,7 +1183,14 @@ void DepsgraphNodeBuilder::build_object_light_linking(Object *object)
                        BKE_object_eval_light_linking(depsgraph, object_cow);
                      });
 
-  graph_->light_linking_cache.add_emitter(*graph_->scene, *object);
+  if (object->is_decal()) {
+    if (object->light_linking && object->light_linking->receiver_collection) {
+      graph_->decal_linking_cache.add(*object->light_linking->receiver_collection);
+    }
+  }
+  else {
+    graph_->light_linking_cache.add_emitter(*graph_->scene, *object);
+  }
 
   if (object->light_linking) {
     build_light_linking_collection(object->light_linking->receiver_collection);

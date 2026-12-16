@@ -81,6 +81,29 @@ def run():
     yield from expect('projected exclude', 2)
     receivers.collection_objects[0].light_linking.link_state = 'INCLUDE'
     yield from expect('projected include', 0)
+    # Cross the single-target/table boundary and edit an existing row in place.
+    other = ground.copy()
+    scene.collection.objects.link(other)
+    other.location.x = 10
+    receivers.objects.link(other)
+    receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    yield from expect('projected excluded with another target', 2)
+    receivers.collection_objects[1].light_linking.link_state = 'EXCLUDE'
+    yield from expect('two exclusions', 2)
+    receivers.collection_objects[0].light_linking.link_state = 'INCLUDE'
+    yield from expect('single include after exclusions', 0)
+    receivers.collection_objects[1].light_linking.link_state = 'INCLUDE'
+    yield from expect('two inclusions', 0)
+    third = ground.copy()
+    scene.collection.objects.link(third)
+    third.location.x = 20
+    receivers.objects.link(third)
+    receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    yield from expect('table edit without resize', 2)
+    receivers.collection_objects[0].light_linking.link_state = 'INCLUDE'
+    yield from expect('restore table bit', 0)
+    receivers.objects.unlink(third)
+    receivers.objects.unlink(other)
     decal.location.x = 2
     yield from expect('move', 2)
     decal.location.x = 0

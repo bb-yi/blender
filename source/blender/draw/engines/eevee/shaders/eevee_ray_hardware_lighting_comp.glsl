@@ -502,7 +502,7 @@ ObjectInfos hardware_object_infos_zero()
   object_infos.flag = eObjectInfoFlag(0u);
   object_infos.shadow_terminator_normal_offset = 0.0f;
   object_infos.shadow_terminator_geometry_offset = 0.0f;
-  object_infos.decal_receiver_mask = uint2(~0u);
+  object_infos.decal_link = uint2(0u);
   return object_infos;
 }
 

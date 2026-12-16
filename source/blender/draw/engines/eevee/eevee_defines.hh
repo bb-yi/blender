@@ -382,6 +382,8 @@
 #define IRRADIANCE_BRICK_BUF_SLOT 4
 /* Only during deferred direct-light evaluation. */
 #define LIGHT_SHADER_INDEX_BUF_SLOT 5
+/* Decals run before the deferred lighting pass. */
+#define DECAL_LINK_BUF_SLOT 5
 /* Light material graphs also expose Draw's model/info SSBOs at 8-11. */
 #define LIGHT_SHADER_SURFEL_INDEX_BUF_SLOT 15
 #define LIGHT_SHADER_SURFEL_BUF_SLOT 14

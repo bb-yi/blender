@@ -214,6 +214,9 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
     }
   }
   bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+  if (srt.decal_response_mask != 0) [[static_branch]] {
+    use_object_id = use_object_id || object_infos.decal_link.x != 0u;
+  }
 #ifdef MAT_PRINCIPLED_NPR_V2
   use_object_id = true;
 #endif

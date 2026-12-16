@@ -16,6 +16,7 @@ struct DecalProjection {
   [[push_constant]] float2 decal_opacity;
   [[push_constant]] int decal_modes;
   [[push_constant]] int decal_channels;
+  [[push_constant]] int decal_link_stride;
 };
 
 struct DecalInterp {

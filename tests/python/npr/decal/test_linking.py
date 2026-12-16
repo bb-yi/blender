@@ -76,6 +76,18 @@ with tempfile.TemporaryDirectory() as folder:
     nested.collection_children[0].light_linking.link_state = 'EXCLUDE'
     check('nested_exclude', red, blue)
     nested.collection_children[0].light_linking.link_state = 'INCLUDE'
+    # With two targets the rule uses the dynamic bit table. An explicit object entry
+    # takes precedence over the inherited collection entry.
+    nested.objects.link(left)
+    check('two_targets', red, red)
+    nested.collection_children[0].light_linking.link_state = 'EXCLUDE'
+    nested.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    check('exclude_both', blue, blue)
+    nested.objects.link(right)
+    check('direct_include', blue, red)
+    nested.objects.unlink(right)
+    nested.objects.unlink(left)
+    nested.collection_children[0].light_linking.link_state = 'INCLUDE'
     second = decal.copy()
     scene.collection.objects.link(second)
     second.light_linking.receiver_collection = links
@@ -137,5 +149,75 @@ with tempfile.TemporaryDirectory() as folder:
             expected = red if (x < 0) == (name == first.name) else blue
             np.testing.assert_allclose(pixel(result, components='RGB', u=0.5 + x / 4),
                                        expected, atol=0.003)
+
+    # Three independent decal lists and four light lists produce 128 combinations
+    # when counted together, but only 16 belong to real lights.
+    scene = setup_scene()
+    scene.render.resolution_x = 1024
+    scene.render.resolution_y = 16
+    scene.camera.data.ortho_scale = 128
+    base = emission_material('Base', (*blue, 1))
+    ink = emission_material('Ink', (*red, 1))
+    tiles = [make_plane('Tile', base, 0, 1) for _ in range(128)]
+    for i, tile in enumerate(tiles):
+        tile.location.x = i - 63.5
+    emitters = []
+    for bit in range(7):
+        group = bpy.data.collections.new('Bit')
+        for i, tile in enumerate(tiles):
+            if i & (1 << bit):
+                group.objects.link(tile)
+        light = bpy.data.lights.new('Light', 'POINT') if bit < 4 else None
+        emitter = bpy.data.objects.new('Emitter', light)
+        scene.collection.objects.link(emitter)
+        emitter.light_linking.receiver_collection = group
+        if not light:
+            emitter.empty_display_type = 'DECAL'
+            emitter.decal_material = ink
+            emitter.decal_size = (130, 4, 1)
+            emitters.append(emitter)
+
+    for bit, emitter in enumerate(emitters, 4):
+        for obj in emitters:
+            obj.decal_opacity = float(obj == emitter)
+        image = render(scene, directory, f'combination_{bit}')
+        np.testing.assert_allclose(image['Combined']['R'][8, 4::8],
+                                   (np.arange(128) >> bit) & 1, atol=0.003)
+
+    # Each rule has one common target and a different second target. No paint
+    # may reach an unlisted tile, even after more than 64 rows are allocated.
+    for obj in emitters:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for tile in tiles[1:97]:
+        group = bpy.data.collections.new('Pair')
+        group.objects.link(tiles[0])
+        group.objects.link(tile)
+        obj = bpy.data.objects.new('Stamp', None)
+        scene.collection.objects.link(obj)
+        obj.empty_display_type = 'DECAL'
+        obj.decal_material = ink
+        obj.decal_size = (130, 4, 1)
+        obj.light_linking.receiver_collection = group
+    image = render(scene, directory, 'many_collections')
+    np.testing.assert_allclose(image['Combined']['R'][8, 4::8], np.arange(128) <= 96, atol=0.003)
+
+    # Real light linking must still work with more than 64 decal rules in the graph.
+    for obj in list(scene.objects):
+        if obj.type == 'EMPTY':
+            obj.decal_opacity = 0
+        elif obj.type == 'LIGHT':
+            bpy.data.objects.remove(obj, do_unlink=True)
+    base.node_tree.links.new(base.node_tree.nodes.new('ShaderNodeBsdfDiffuse').outputs[0],
+                             base.node_tree.nodes['Material Output'].inputs['Surface'])
+    bpy.ops.object.light_add(type='SUN')
+    sun = bpy.context.object
+    sun.data.energy = 3
+    sun.data.use_shadow = False
+    sun.light_linking.receiver_collection = bpy.data.collections.new('Lit only')
+    sun.light_linking.receiver_collection.objects.link(tiles[-1])
+    image = render(scene, directory, 'light_isolation')
+    samples = image['Combined']['R'][8, 4::8]
+    assert samples[-1] > 0.1, samples
+    np.testing.assert_allclose(samples[:-1], 0, atol=0.003)
 
 print('Decal linking passed', gpu.platform.backend_type_get())

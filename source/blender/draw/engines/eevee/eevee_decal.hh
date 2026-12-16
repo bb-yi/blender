@@ -40,6 +40,9 @@ class DecalModule {
   Map<blender::Material *, GPUMaterial *> mesh_materials_;
   Vector<Projector> projectors_;
   draw::StorageArrayBuffer<uint, 128> sorted_ids_{"DecalResourceIDs"};
+  draw::StorageArrayBuffer<uint, 4> link_words_{"DecalReceiverLinks"};
+  uint64_t link_revision_ = 0;
+  uint link_stride_ = 0;
   draw::PassSimple pass_ = {"Decals"};
   eClosureBits closure_bits_ = CLOSURE_NONE;
   draw::Framebuffer fb_ = {"Decals"};

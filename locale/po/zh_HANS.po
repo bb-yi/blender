@@ -172307,6 +172307,9 @@ msgstr "最大接收距离"
 msgid "Decal Linking"
 msgstr "贴花链接"
 
+msgid "Decal linking table exceeds GPU storage limit"
+msgstr "贴花链接位表超过显卡存储缓冲区上限"
+
 msgid "Decal Linking for %s"
 msgstr "%s 的贴花链接"
 

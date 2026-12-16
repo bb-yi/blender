@@ -9,8 +9,12 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "BLI_map.hh"
+#include "BLI_vector_set.hh"
+
+#include "DEG_depsgraph_light_linking.hh"
 
 #include "BKE_light_linking.h" /* LightLinkingType */
 
@@ -24,6 +28,23 @@ struct CollectionLightLinking;
 struct Depsgraph;
 struct Object;
 struct Scene;
+
+namespace deg::decal_linking {
+
+/** Built with the relations, independent of the fixed-width light and shadow sets.
+ * Keep membership sparse until a render backend requests the packed rows. */
+struct Cache {
+  Map<const Collection *, Rule> rules;
+  VectorSet<const Object *> receivers;
+  /* Identical lists share a row even if authored as separate collections. */
+  VectorSet<std::pair<bool, Vector<uint32_t>>> rows;
+  Table table;
+
+  void add(const Collection &collection);
+  void end_build();
+};
+
+}  // namespace deg::decal_linking
 
 namespace deg::light_linking {
 

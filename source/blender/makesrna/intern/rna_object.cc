@@ -852,7 +852,11 @@ static void rna_Object_empty_display_type_set(PointerRNA *ptr, int value)
   if (value == OB_EMPTY_DECAL && (ob->data || ob->instance_collection || ob->type != OB_EMPTY)) {
     return;
   }
+  const bool was_decal = ob->is_decal();
   BKE_object_empty_draw_type_set(ob, value);
+  if (was_decal != ob->is_decal() && ob->light_linking) {
+    DEG_relations_tag_update(G_MAIN);
+  }
 }
 
 static void rna_Object_parent_bone_set(PointerRNA *ptr, const char *value)

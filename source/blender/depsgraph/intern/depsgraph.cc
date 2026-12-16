@@ -169,6 +169,7 @@ void Depsgraph::clear_id_nodes()
   clear_physics_relations(this);
 
   light_linking_cache.clear();
+  decal_linking_cache = {};
 }
 
 Relation *Depsgraph::add_new_relation(Node *from, Node *to, const char *description, int flags)

@@ -467,6 +467,13 @@ enum [[host_shared]] eObjectInfoFlag : uint32_t {
 ENUM_OPERATORS(eObjectInfoFlag);
 #endif
 
+enum [[host_shared]] DecalLinkMode : uint32_t {
+  DECAL_LINK_ALL = 0u,
+  DECAL_LINK_INCLUDE = 1u,
+  DECAL_LINK_EXCLUDE = 2u,
+  DECAL_LINK_TABLE = 3u,
+};
+
 struct [[host_shared]] ObjectInfos {
   /** Uploaded as center + size. Converted to mul+bias to local coord. */
   packed_float3 orco_add;
@@ -482,8 +489,8 @@ struct [[host_shared]] ObjectInfos {
   enum eObjectInfoFlag flag;
   float shadow_terminator_normal_offset;
   float shadow_terminator_geometry_offset;
-  /** Same low/high bit ordering as LightData::light_set_membership. */
-  uint2 decal_receiver_mask;
+  /** Receiver: (id, 0). Decal: (DecalLinkMode, target id or table row). */
+  uint2 decal_link;
 
 #ifndef GPU_SHADER
   void sync();

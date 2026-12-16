@@ -25,6 +25,7 @@
 #include "DNA_layer_types.h"
 #include "DNA_meta_types.h"
 #include "DNA_object_types.h"
+#include "DEG_depsgraph_light_linking.hh"
 
 #include "DRW_render.hh"
 #include "draw_handle.hh"
@@ -82,7 +83,7 @@ inline void ObjectInfos::sync()
   ob_color = float4(0.0f);
   index = 0;
   light_and_shadow_set_membership = 0;
-  decal_receiver_mask = uint2(~0u);
+  decal_link = uint2(0);
   random = 0.0f;
   flag = eObjectInfoFlag::OBJECT_NO_INFO;
   shadow_terminator_normal_offset = 0.0f;
@@ -98,9 +99,23 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
   light_and_shadow_set_membership = 0;
   light_and_shadow_set_membership |= ref.get_receiver_light_set();
   light_and_shadow_set_membership |= ref.get_blocker_shadow_set() << 8;
-  const uint64_t mask = ref.object->is_decal() ? ref.get_light_set_membership() :
-                                                 draw::LIGHT_LINK_MASK_ALL;
-  decal_receiver_mask = uint2(uint(mask), uint(mask >> 32));
+  const Depsgraph *graph = DRWContext::is_active() ? DRW_context_get()->depsgraph : nullptr;
+  if (ref.object->is_decal()) {
+    const deg::decal_linking::Rule rule = deg::decal_linking::rule(graph, *ref.object);
+    if (rule.row >= 0) {
+      decal_link = uint2(DECAL_LINK_TABLE, uint(rule.row));
+    }
+    else if (rule.single_receiver != 0) {
+      decal_link = uint2(rule.exclude ? DECAL_LINK_EXCLUDE : DECAL_LINK_INCLUDE,
+                         rule.single_receiver);
+    }
+    else {
+      decal_link = uint2(DECAL_LINK_ALL, 0u);
+    }
+  }
+  else {
+    decal_link = uint2(deg::decal_linking::receiver_id(graph, *ref.object, ref.dupli_parent()), 0u);
+  }
   const LightLinking *light_linking = ref.light_linking();
   if (light_linking && light_linking->runtime.world_environment_disabled != 0) {
     light_and_shadow_set_membership |= 0x10000u;

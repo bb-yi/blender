@@ -7,6 +7,7 @@
 #include "BKE_object.hh"
 #include "BLI_math_vector.hh"
 #include "BLT_translation.hh"
+#include "DEG_depsgraph_light_linking.hh"
 #include "DEG_depsgraph_query.hh"
 #include "DRW_render.hh"
 #include "GPU_capabilities.hh"
@@ -136,7 +137,7 @@ void DecalModule::sync_object(const ObjectRef &ref)
                            math::abs(matrix.z_axis()) * size.z) * 0.5f;
     projectors_.append({ObjectKey(ref, i), gpu_material, uint(handles.sub_handle(i).raw()),
                         object.decal_sort_order, channels,
-                        ref.get_light_set_membership() != draw::LIGHT_LINK_MASK_ALL, size,
+                        object.light_linking && object.light_linking->receiver_collection, size,
                         use_mesh ? object.decal_max_distance : 0.0f, influence, opacity, modes,
                         matrix.location(), radius, mesh_batches});
   }
@@ -158,6 +159,28 @@ void DecalModule::end_sync()
   }
   sorted_ids_.push_update();
   pass_.bind_ssbo(DRW_RESOURCE_ID_SLOT, &sorted_ids_);
+  const deg::decal_linking::Table table = deg::decal_linking::table(inst_.depsgraph);
+  if (table.revision != link_revision_) {
+    link_stride_ = 0;
+    const int64_t words = table.rows * table.stride;
+    /* Storage buffers require 16-byte alignment. Never truncate the index or silently
+     * turn an unrepresentable inclusion list into an unrestricted decal. */
+    const int64_t padded = std::max<int64_t>(4, (words + 3) & ~int64_t(3));
+    if (padded > int64_t(GPU_max_storage_buffer_size() / sizeof(uint)) || padded > INT32_MAX) {
+      inst_.info_append(RPT_("Decal linking table exceeds GPU storage limit"));
+      link_words_.resize(4);
+    }
+    else {
+      link_words_.resize(padded);
+      if (words > 0) {
+        deg::decal_linking::fill_table(inst_.depsgraph, link_words_.as_span());
+        link_words_.push_update();
+        link_stride_ = uint(table.stride);
+      }
+    }
+    link_revision_ = table.revision;
+  }
+  pass_.bind_ssbo(DECAL_LINK_BUF_SLOT, &link_words_);
   /* The framebuffer is attachmentless. A nonzero write mask keeps rasterization enabled
    * on OpenGL, where GPU_WRITE_NONE translates to GL_RASTERIZER_DISCARD. */
   pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
@@ -226,6 +249,7 @@ void DecalModule::end_sync()
       linked |= projectors_[i].linked;
     }
     pass_.push_constant("decal_modes", item.modes | (int(linked) << 3));
+    pass_.push_constant("decal_link_stride", int(link_stride_));
     pass_.push_constant("decal_channels", item.channels);
     if (item.mesh_batches.is_empty()) {
       pass_.push_constant("decal_size", item.size);

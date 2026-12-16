@@ -193,6 +193,7 @@ struct Depsgraph {
       *physics_relations_collision[DEG_PHYSICS_COLLISION_NUM];
 
   light_linking::Cache light_linking_cache;
+  decal_linking::Cache decal_linking_cache;
 
   /* The number of times this graph has been evaluated. */
   uint64_t update_count;

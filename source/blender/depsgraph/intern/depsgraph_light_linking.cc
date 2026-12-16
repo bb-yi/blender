@@ -10,6 +10,9 @@
 
 #include "intern/depsgraph_light_linking.hh"
 
+#include <algorithm>
+#include <atomic>
+
 #include "MEM_guardedalloc.h"
 
 #include "BLI_hash.hh"
@@ -307,8 +310,6 @@ uint64_t LinkingData::get_light_set_for(const Object &object) const
 
 }  // namespace internal
 
-namespace {
-
 /* Iterate over all objects of the collection and invoke the given callback with two arguments:
  * the given collection light linking settings, and the object (passed as reference).
  *
@@ -349,8 +350,6 @@ void foreach_light_collection_object(const Collection &collection, Proc &&callba
     callback(collection_object.light_linking, *collection_object.ob);
   }
 }
-
-}  // namespace
 
 void Cache::clear()
 {
@@ -508,6 +507,117 @@ void Cache::eval_runtime_data(const ::blender::Depsgraph *depsgraph, Object &obj
 }
 
 }  // namespace deg::light_linking
+
+namespace deg::decal_linking {
+
+static const Cache &cache_get(const ::blender::Depsgraph *graph)
+{
+  return reinterpret_cast<const deg::Depsgraph *>(graph)->decal_linking_cache;
+}
+
+void Cache::add(const Collection &collection)
+{
+  if (rules.contains(&collection)) {
+    return;
+  }
+  /* Match native linking precedence: child collections first, direct objects last.
+   * Resolve conflicts before deciding whether the default is include or exclude. */
+  Map<const Object *, bool> state;
+  light_linking::foreach_light_collection_object(
+      collection, [&](const CollectionLightLinking &settings, const Object &object) {
+        state.add_overwrite(&object, settings.link_state == COLLECTION_LIGHT_LINKING_STATE_INCLUDE);
+      });
+  Rule &rule = rules.lookup_or_add_default(&collection);
+  if (state.is_empty()) {
+    return;
+  }
+  bool exclude = true;
+  for (const bool included : state.values()) {
+    if (included) {
+      exclude = false;
+      break;
+    }
+  }
+  /* Assign an ID even to explicit exclusions in a mixed list. This preserves the
+   * instancer's precedence over a prototype that is included separately. */
+  Vector<uint32_t> ids;
+  for (const auto item : state.items()) {
+    const uint32_t id = uint32_t(receivers.index_of_or_add(item.key) + 1);
+    if (item.value != exclude) {
+      ids.append(id);
+    }
+  }
+  if (ids.size() == 1) {
+    rule.single_receiver = ids.first();
+    rule.exclude = exclude;
+  }
+  else {
+    std::sort(ids.begin(), ids.end());
+    rule.row = rows.index_of_or_add({exclude, std::move(ids)});
+  }
+}
+
+void Cache::end_build()
+{
+  if (rows.is_empty()) {
+    return;
+  }
+  /* The GPU buffer can outlive the graph that supplied it. */
+  static std::atomic<uint64_t> revision{0};
+  table.revision = ++revision;
+  table.rows = rows.size();
+  table.stride = receivers.size() / 32 + 1;
+}
+
+Rule rule(const ::blender::Depsgraph *graph, const Object &decal)
+{
+  if (!graph || !decal.light_linking || !decal.light_linking->receiver_collection) {
+    return {};
+  }
+  const Collection *collection = DEG_get_original(decal.light_linking->receiver_collection);
+  return cache_get(graph).rules.lookup_default(collection, Rule{});
+}
+
+uint32_t receiver_id(const ::blender::Depsgraph *graph,
+                     const Object &object,
+                     const Object *instancer)
+{
+  if (!graph) {
+    return 0;
+  }
+  const auto &receivers = cache_get(graph).receivers;
+  if (receivers.is_empty()) {
+    return 0;
+  }
+  if (instancer) {
+    const int64_t index = receivers.index_of_try(DEG_get_original(instancer));
+    if (index >= 0) {
+      return uint32_t(index + 1);
+    }
+  }
+  return uint32_t(receivers.index_of_try(DEG_get_original(&object)) + 1);
+}
+
+Table table(const ::blender::Depsgraph *graph)
+{
+  return cache_get(graph).table;
+}
+
+void fill_table(const ::blender::Depsgraph *graph, MutableSpan<uint32_t> words)
+{
+  const Cache &cache = cache_get(graph);
+  BLI_assert(words.size() >= cache.table.rows * cache.table.stride);
+  for (const int64_t i : cache.rows.index_range()) {
+    const auto &[exclude, members] = cache.rows[i];
+    MutableSpan<uint32_t> row = words.slice(i * cache.table.stride, cache.table.stride);
+    row.fill(exclude ? ~0u : 0u);
+    for (const uint32_t id : members) {
+      row[id >> 5u] ^= 1u << (id & 31u);
+    }
+  }
+}
+
+}  // namespace deg::decal_linking
 
 /** \} */
 
