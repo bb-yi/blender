@@ -54,6 +54,7 @@
 
 #include "../../nodes/shader/include/NOD_filter_graph.hh"
 #include "NOD_common.hh"
+#include "NOD_npr_graph.hh"
 #include "NOD_npr_line.hh"
 #include "NOD_principled_npr.hh"
 #include "NOD_socket.hh"
@@ -7273,6 +7274,24 @@ static void def_group(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop, "Node Tree", "");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
+}
+
+static void def_npr_output(BlenderRNA *brna, StructRNA *srna)
+{
+  using nodes::npr_graph::ImageFormat;
+  def_group_output(brna, srna);
+  static const EnumPropertyItem formats[] = {
+      {int(ImageFormat::Color), "COLOR", 0, "Color", "Premultiplied RGBA (16-bit float)"},
+      {int(ImageFormat::Value), "VALUE", 0, "Value", "Raw X component (R16F), independent of alpha"},
+      {int(ImageFormat::Vector2D), "VECTOR_2D", 0, "2D Vector", "Raw XY components (RG16F), independent of alpha"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "image_format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, formats);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Image Format", "Storage for all output images of this NPR pass");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 static void def_npr_graph_pass(BlenderRNA * /*brna*/, StructRNA *srna)
@@ -16093,7 +16112,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
   define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);
   define("ShaderNode", "ShaderNodeNPR_Input");
-  define("ShaderNode", "ShaderNodeNPR_Output", def_group_output);
+  define("ShaderNode", "ShaderNodeNPR_Output", def_npr_output);
   define("ShaderNode", "ShaderNodeNPR_Refraction");
   define("ShaderNode", "ShaderNodeOutlineControl", def_sh_outline_control);
   define("ShaderNode", "ShaderNodeOutputOutlineShell");

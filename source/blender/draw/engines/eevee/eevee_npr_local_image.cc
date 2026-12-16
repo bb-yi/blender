@@ -22,6 +22,7 @@ struct DeferredLayer::LocalPlan {
   using Image = Dependencies::Image;
   struct Step : Dependencies::Step {
     GPUMaterial *shader = nullptr;
+    gpu::TextureFormat format = RenderBuffers::color_format;
     Vector<FilterGraphInputHandleData> handles;
     int consumers = 0;
     int reference = -1;
@@ -80,7 +81,9 @@ struct DeferredLayer::LocalPlan {
               }
               steps[image.producer].consumers++;
               handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
-              handle.source_kind = FILTER_GRAPH_SOURCE_INTERMEDIATE;
+              handle.source_kind = steps[image.producer].format == RenderBuffers::color_format ?
+                                       FILTER_GRAPH_SOURCE_INTERMEDIATE :
+                                       FILTER_GRAPH_SOURCE_DATA;
             }
             break;
           case SOCK_VECTOR:
@@ -113,9 +116,11 @@ struct DeferredLayer::LocalPlan {
       }
       padding = math::max(padding, step.padding);
       if (step.radius) {
+        step.format = steps[step.inputs.first().producer].format;
         continue;
       }
       auto *tree = reinterpret_cast<bNodeTree *>(step.node->id);
+      step.format = ShaderModule::npr_image_format(*tree);
       tree->ensure_topology_cache();
       for (const bNode *node : tree->all_nodes()) {
         if (!node->is_muted() && ELEM(node->type_legacy, SH_NODE_NPR_SCREEN_DISPLACE,
@@ -333,7 +338,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("snapshot_tx", geometry ? buffers.combined_tx.gpu_texture() :
                                                  npr_radiance_input_tx_);
       pass.bind_image("combined_img", buffers.combined_tx);
-      pass.bind_image("result_img", image.gpu_texture());
+      /* Only extraction writes this RGBA storage image. Numeric inputs are sampled only. */
+      pass.bind_image("result_img", layer < 0 ? image.gpu_texture() : buffers.rp_color_tx.gpu_texture());
       pass.bind_texture("depth_tx", &buffers.depth_tx);
       pass.bind_texture("coverage_tx", input.coverage.gpu_texture());
       pass.bind_texture("offset_tx", input.offsets.gpu_texture());
@@ -356,8 +362,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     };
     int live = 0, peak = 0, copies = 0;
     size_t live_bytes = 0, peak_bytes = 0;
-    const auto color_bytes = [](int2 resolution, int layers) {
-      return size_t(resolution.x) * resolution.y * layers * 4 * sizeof(uint16_t);
+    const auto color_bytes = [](int2 resolution, int layers, gpu::TextureFormat format) {
+      return size_t(resolution.x) * resolution.y * layers * GPU_texture_component_len(format) *
+             sizeof(uint16_t);
     };
     for (const int i : plan.steps.index_range()) {
       const LocalPlan::Step &step = plan.steps[i];
@@ -412,12 +419,11 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       {
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Acquire");
         result.texture = std::make_shared<TextureFromPool>("NPR.Graph.Image");
-        result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs),
-                                         RenderBuffers::color_format, usage);
+        result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs), step.format, usage);
       }
       live++;
       peak = math::max(peak, live);
-      result.bytes = color_bytes(result.resolution, std::popcount(step.outputs));
+      result.bytes = color_bytes(result.resolution, std::popcount(step.outputs), step.format);
       live_bytes += result.bytes;
       peak_bytes = math::max(peak_bytes, live_bytes);
       if (extract) {
@@ -445,7 +451,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
           packed.acquire_2d_array(resolution, other_layers, RenderBuffers::color_format, usage);
           secondary = std::addressof(packed);
           peak = math::max(peak, live + 1);
-          peak_bytes = math::max(peak_bytes, live_bytes + color_bytes(resolution, other_layers));
+          peak_bytes = math::max(peak_bytes, live_bytes + color_bytes(resolution, other_layers,
+                                                                      RenderBuffers::color_format));
         }
         Framebuffer copy_fb("NPR.Graph.InputCopy");
         int layer = 0;
@@ -493,7 +500,11 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Prepare");
         PassSimple prepare("NPR.Region.Prepare");
         prepare.init();
-        prepare.shader_set(inst_.shaders.static_shader_get(NPR_PREPARE));
+        const eShaderType prepare_shader = step.format == gpu::TextureFormat::SFLOAT_16 ?
+                                               NPR_PREPARE_VALUE :
+                                           step.format == gpu::TextureFormat::SFLOAT_16_16 ?
+                                               NPR_PREPARE_VECTOR : NPR_PREPARE;
+        prepare.shader_set(inst_.shaders.static_shader_get(prepare_shader));
         prepare.bind_texture("region_tx", result.region->coverage.gpu_texture());
         prepare.bind_image("target_img", result.texture->gpu_texture());
         prepare.bind_ssbo("draw_args", &tiles->command);

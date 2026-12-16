@@ -13,6 +13,10 @@ struct bNodeTree;
 
 namespace nodes::npr_graph {
 
+/** Storage of the image array produced by an NPR Output node (bNode.custom1). */
+enum class ImageFormat : int16_t { Color = 0, Value = 1, Vector2D = 2 };
+ImageFormat image_format(const bNodeTree &tree);
+
 /** Reachable images in dependency order. Index zero is the original visible surface. */
 struct Dependencies {
   struct Image {

@@ -272,6 +272,8 @@ enum eShaderType {
   NPR_LAYER_VOLUME,
   NPR_LOCAL_IMAGE,
   NPR_PREPARE,
+  NPR_PREPARE_VALUE,
+  NPR_PREPARE_VECTOR,
   NPR_REGION_MASK,
   NPR_TILES,
   VOLUME_SCATTER,
@@ -427,7 +429,10 @@ class ShaderModule {
                                 eLightShaderPipeline pipeline_type,
                                 bool deferred_compilation);
 
-  void material_create_info_amend(GPUMaterial *mat, GPUCodegenOutput *codegen);
+  static gpu::TextureFormat npr_image_format(const bNodeTree &tree);
+  void material_create_info_amend(GPUMaterial *mat,
+                                  GPUCodegenOutput *codegen,
+                                  gpu::TextureFormat output_format);
 
   /** Only to be used by Instance constructor. */
   static ShaderModule *module_get();

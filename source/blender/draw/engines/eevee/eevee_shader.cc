@@ -21,11 +21,13 @@
 #include "gpu_codegen.hh"
 #include "gpu_shader_create_info.hh"
 
+#include "NOD_npr_graph.hh"
 #include "NOD_shader.h"
 
 #include "eevee_shader.hh"
 
 #include "eevee_pipeline.hh"
+#include "eevee_renderbuffers.hh"
 #include "eevee_shadow.hh"
 
 #include "BLI_assert.hh"
@@ -1292,6 +1294,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_layer_resolve";
     case NPR_PREPARE:
       return "eevee_npr_prepare";
+    case NPR_PREPARE_VALUE:
+      return "eevee_npr_prepare_value";
+    case NPR_PREPARE_VECTOR:
+      return "eevee_npr_prepare_vector";
     case NPR_REGION_MASK:
       return "eevee_npr_region_mask";
     case NPR_TILES:
@@ -2078,7 +2084,24 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   return available_slots;
 }
 
-void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOutput *codegen_)
+gpu::TextureFormat ShaderModule::npr_image_format(const bNodeTree &tree)
+{
+  using nodes::npr_graph::ImageFormat;
+  switch (nodes::npr_graph::image_format(tree)) {
+    case ImageFormat::Value:
+      return gpu::TextureFormat::SFLOAT_16;
+    case ImageFormat::Vector2D:
+      return gpu::TextureFormat::SFLOAT_16_16;
+    case ImageFormat::Color:
+      return RenderBuffers::color_format;
+  }
+  BLI_assert_unreachable();
+  return RenderBuffers::color_format;
+}
+
+void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
+                                              GPUCodegenOutput *codegen_,
+                                              gpu::TextureFormat output_format)
 {
   using namespace blender::gpu::shader;
 
@@ -3769,7 +3792,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                << "(kg, sd);\n";
       frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
                << ".rgb, saturate(filter_result_" << i << ".a));\n";
-      if (GPU_material_npr_pass_outputs(gpumat)) {
+      if (GPU_material_npr_pass_outputs(gpumat) && output_format == RenderBuffers::color_format) {
         frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
       }
       frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
@@ -3873,6 +3896,18 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   material_create_info_pipelines_amend(geometry_type, pipeline_type, info);
+  if (output_format != RenderBuffers::color_format) {
+    /* The filter image is inherited from the BSL resource table. Specialize only this pass. */
+    info.finalize();
+    for (auto &resource : info.pass_resources_) {
+      if (resource.bind_type == ShaderCreateInfo::Resource::BindType::IMAGE &&
+          resource.image.name == "filter_graph_output_img")
+      {
+        resource.image.format = output_format;
+        break;
+      }
+    }
+  }
   if (pipeline_type == MAT_PIPE_PREPASS_DEFERRED_VELOCITY && material_shadow_query && query_depth) {
     info.finalize();
     for (auto *resources : {&info.pass_resources_, &info.batch_resources_, &info.geometry_resources_}) {
@@ -4094,6 +4129,7 @@ static void light_create_info_amend(GPUMaterial *gpumat,
 struct CallbackThunk {
   ShaderModule *shader_module;
   blender::Material *default_mat;
+  gpu::TextureFormat output_format = RenderBuffers::color_format;
 };
 
 /* WATCH: This can be called from another thread! Needs to not touch the shader module in any
@@ -4101,7 +4137,7 @@ struct CallbackThunk {
 static void codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
 {
   CallbackThunk *thunk = static_cast<CallbackThunk *>(void_thunk);
-  thunk->shader_module->material_create_info_amend(mat, codegen);
+  thunk->shader_module->material_create_info_amend(mat, codegen, thunk->output_format);
 }
 
 static void light_codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
@@ -4282,8 +4318,11 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
+  const gpu::TextureFormat output_format = npr_pass_outputs ? npr_image_format(*nodetree) :
+                                                            RenderBuffers::color_format;
   const uint64_t graph_key = npr_pass_outputs ?
-                                 (shader_node_tree_key_get(nodetree) * 0x9e3779b97f4a7c15ULL) ^ npr_pass_outputs :
+                                 (shader_node_tree_key_get(nodetree) * 0x9e3779b97f4a7c15ULL) ^
+                                     npr_pass_outputs ^ (uint64_t(output_format) * 0x85ebca6bULL) :
                              outline_shell ?
                                  uint64_t(blender_mat->outline_shell_transparency_method) |
                                      (uint64_t(pipeline_type != MAT_PIPE_SHADOW &&
@@ -4311,7 +4350,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   bool is_default_material = default_mat == nullptr && geometry_type != MAT_GEOM_GSPLAT;
   BLI_assert(blender_mat != default_mat);
 
-  CallbackThunk thunk = {this, default_mat};
+  CallbackThunk thunk = {this, default_mat, output_format};
 
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
       blender_mat,

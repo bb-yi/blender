@@ -28,6 +28,13 @@
 namespace blender {
 namespace nodes::npr_graph {
 
+ImageFormat image_format(const bNodeTree &tree)
+{
+  tree.ensure_topology_cache();
+  const auto outputs = tree.nodes_by_type("ShaderNodeNPR_Output"_ustr);
+  return outputs.is_empty() ? ImageFormat::Color : ImageFormat(outputs.first()->custom1);
+}
+
 struct DependencyResolver {
   using Image = Dependencies::Image;
   using Step = Dependencies::Step;
@@ -190,7 +197,8 @@ Dependencies::Dependencies(bNodeTree &graph)
     }
     const auto *shader = reinterpret_cast<const bNodeTree *>(node.id);
     shader->ensure_topology_cache();
-    if (shader->nodes_by_type("ShaderNodeNPR_PassInput"_ustr).is_empty() &&
+    if (image_format(*shader) == ImageFormat::Color &&
+        shader->nodes_by_type("ShaderNodeNPR_PassInput"_ustr).is_empty() &&
         shader->nodes_by_type("ShaderNodeNPR_RegionInfo"_ustr).is_empty())
     {
       geometry = i;

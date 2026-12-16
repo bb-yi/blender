@@ -189,6 +189,9 @@ void register_node_type_sh_npr_output()
   ntype.ui_description = "Output color from the NPR shader tree";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::node_declare;
+  ntype.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+    layout.prop(ptr, "image_format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  };
   ntype.add_ui_poll = npr_shader_nodes_poll;
   ntype.gpu_fn = file_ns::node_shader_gpu_npr_output;
 

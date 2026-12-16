@@ -157,7 +157,7 @@ float2 filter_pixel_position()
                                          float2(filter_output_extent());
 }
 
-float4 filter_local_sample(float2 uv, int layer)
+float4 filter_local_sample(float2 uv, int layer, int source_kind)
 {
   float2 local_uv = (uv * float2(filter_graph_output_extent()) - float2(filter_local_origin)) /
                     float2(filter_local_extent);
@@ -166,6 +166,9 @@ float4 filter_local_sample(float2 uv, int layer)
                      textureLod(filter_graph_input_tx, float3(local_uv, float(layer)), 0.0f) :
                      textureLod(filter_secondary_tx,
                                 float3(local_uv, float(layer - FILTER_GRAPH_OUTPUT_MAX)), 0.0f);
+  if (source_kind == FILTER_GRAPH_SOURCE_DATA) {
+    return color;
+  }
   return color.a > 0.0f ? float4(color.rgb / color.a, color.a) : float4(0.0f);
 }
 
@@ -321,7 +324,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
     uv += offset;
   }
   if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
-    return filter_local_sample(uv, tex.index);
+    return filter_local_sample(uv, tex.index, source_kind);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
 #ifdef MAT_FILTER_NPR_LIGHTING
@@ -403,7 +406,7 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
   }
 
   if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
-    return filter_local_sample(uv, tex.index);
+    return filter_local_sample(uv, tex.index, source_kind);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
 #ifdef MAT_FILTER_NPR_LIGHTING

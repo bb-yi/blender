@@ -10,14 +10,30 @@
 
 #include "gpu_shader_create_info.hh"
 
-GPU_SHADER_CREATE_INFO(eevee_npr_prepare)
-DO_STATIC_COMPILATION()
+GPU_SHADER_CREATE_INFO(eevee_npr_prepare_common)
 LOCAL_GROUP_SIZE(16, 16, 1)
 SAMPLER(0, usampler2D, region_tx)
-IMAGE(0, SFLOAT_16_16_16_16, write, image2DArray, target_img)
 STORAGE_BUF(0, write, uint, draw_args[])
 PUSH_CONSTANT(bool, reset_command)
 COMPUTE_SOURCE("eevee_npr_prepare_comp.glsl")
+GPU_SHADER_CREATE_END()
+
+GPU_SHADER_CREATE_INFO(eevee_npr_prepare)
+DO_STATIC_COMPILATION()
+ADDITIONAL_INFO(eevee_npr_prepare_common)
+IMAGE(0, SFLOAT_16_16_16_16, write, image2DArray, target_img)
+GPU_SHADER_CREATE_END()
+
+GPU_SHADER_CREATE_INFO(eevee_npr_prepare_value)
+DO_STATIC_COMPILATION()
+ADDITIONAL_INFO(eevee_npr_prepare_common)
+IMAGE(0, SFLOAT_16, write, image2DArray, target_img)
+GPU_SHADER_CREATE_END()
+
+GPU_SHADER_CREATE_INFO(eevee_npr_prepare_vector)
+DO_STATIC_COMPILATION()
+ADDITIONAL_INFO(eevee_npr_prepare_common)
+IMAGE(0, SFLOAT_16_16, write, image2DArray, target_img)
 GPU_SHADER_CREATE_END()
 
 GPU_SHADER_CREATE_INFO(eevee_npr_tiles)
