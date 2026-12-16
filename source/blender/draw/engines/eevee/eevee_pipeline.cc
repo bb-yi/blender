@@ -3501,6 +3501,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
       BLI_assert_msg(0, "Bake shaders are evaluated by the Eevee bake callback.");
       return nullptr;
     case MAT_PIPE_DECAL:
+    case MAT_PIPE_MESH_DECAL:
       BLI_assert_msg(0, "Projectors are submitted by the decal module.");
       return nullptr;
     case MAT_PIPE_HIT_EVAL:

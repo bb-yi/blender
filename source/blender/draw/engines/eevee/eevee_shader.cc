@@ -1610,6 +1610,7 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
     case MAT_PIPE_HIT_EVAL:
       return 9;
     case MAT_PIPE_DECAL:
+    case MAT_PIPE_MESH_DECAL:
       return PREPASS_NORMAL_TEX_SLOT;
     case MAT_PIPE_SHADOW_TINT:
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
@@ -1870,6 +1871,22 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.compilation_constant(Type::bool_t, "use_lighting_nodes", use_lighting_nodes);
           info.fragment_source("eevee_surf_bake_color.bsl.hh");
           info.fragment_function("eevee_surf_bake_color");
+          break;
+        case MAT_PIPE_MESH_DECAL:
+          pipeline_info_name = "eevee_surf_mesh_decal_infos_";
+          info.name_ += "_mesh_decal";
+          info.define("MAT_MESH_DECAL");
+          info.additional_info("eevee_MeshDecalInstances");
+          if (GPU_fragment_shader_interlock_support()) {
+            info.fragment_interlock_fn_ = "eevee_composite_mesh_decal";
+          }
+          else {
+            info.define("MAT_MESH_DECAL_SERIAL");
+          }
+          info.compilation_constant(Type::bool_t, "use_velocity", false);
+          info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+          info.fragment_source("eevee_surf_decal.bsl.hh");
+          info.fragment_function("eevee_surf_mesh_decal");
           break;
         case MAT_PIPE_DECAL:
           pipeline_info_name = "eevee_surf_decal_infos_";
@@ -2580,7 +2597,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   info.compilation_constant(
       gpu::shader::Type::int_t, "closure_bin_len", max(1, closure_bin_count));
 
-  if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_DECAL)) {
+  if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_DECAL, MAT_PIPE_MESH_DECAL)) {
     if (pipeline_type != MAT_PIPE_DEFERRED) {
       /* Readers must handle the receiver's layout independently of their own closures. */
       info.compilation_constant(gpu::shader::Type::bool_t, "gbuffer_has_reflection", true);
@@ -4714,11 +4731,12 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
     }
 
     case MAT_PIPE_DECAL:
+    case MAT_PIPE_MESH_DECAL:
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()
           .primitive(GPU_PRIM_TRIS)
-          .state(pipeline_type == MAT_PIPE_DECAL ? GPU_WRITE_COLOR : GPU_WRITE_NONE,
+          .state(ELEM(pipeline_type, MAT_PIPE_DECAL, MAT_PIPE_MESH_DECAL) ? GPU_WRITE_COLOR : GPU_WRITE_NONE,
                  GPU_BLEND_NONE,
                  GPU_CULL_NONE,
                  GPU_DEPTH_NONE,

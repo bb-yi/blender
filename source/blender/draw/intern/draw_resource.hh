@@ -136,6 +136,14 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
 
   random = ref.random(0);
 
+  /* Mesh decals take generated coordinates from the source's texture space. All other
+   * object data (including instance attributes and the transform) belongs to the empty. */
+  if (ref.object->is_decal() && ref.object->decal_mode == DECAL_MESH && ref.object->decal_source) {
+    if (Mesh *mesh = BKE_object_get_evaluated_mesh_no_subsurf(ref.object->decal_source)) {
+      BKE_mesh_texspace_get(mesh, orco_add, orco_mul);
+      return;
+    }
+  }
   if (ref.object->data == nullptr) {
     orco_add = float3(0.0f);
     orco_mul = float3(1.0f);

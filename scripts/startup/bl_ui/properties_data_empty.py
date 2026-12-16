@@ -112,19 +112,23 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
 
         layout.prop(ob, "empty_display_type", text="Display As")
         if ob.empty_display_type == 'DECAL':
+            layout.prop(ob, "decal_mode", text="Mode", expand=True)
+            if ob.decal_mode == 'MESH':
+                layout.prop(ob, "decal_source")
             row = layout.row(align=True)
             row.template_ID(ob, "decal_material", new="material.new")
             if ob.decal_material and context.engine == 'BLENDER_EEVEE':
                 row.prop_enum(context.space_data, "context", 'MATERIAL', text="", icon='MATERIAL')
             layout.prop(ob, "decal_opacity")
             layout.prop(ob, "decal_sort_order")
-            header, body = layout.panel("decal_size", default_closed=False)
-            header.label(text="Projection Size")
-            if body:
-                col = body.column(align=True)
-                col.prop(ob, "decal_size", index=0, text="Width X")
-                col.prop(ob, "decal_size", index=1, text="Height Y")
-                col.prop(ob, "decal_size", index=2, text="Depth Z")
+            if ob.decal_mode == 'PROJECT':
+                header, body = layout.panel("decal_size", default_closed=False)
+                header.label(text="Projection Size")
+                if body:
+                    col = body.column(align=True)
+                    col.prop(ob, "decal_size", index=0, text="Width X")
+                    col.prop(ob, "decal_size", index=1, text="Height Y")
+                    col.prop(ob, "decal_size", index=2, text="Depth Z")
             if ob.decal_material and context.engine == 'BLENDER_EEVEE':
                 header, body = layout.panel("decal_object_override", default_closed=True)
                 header.label(text="Object Overrides")

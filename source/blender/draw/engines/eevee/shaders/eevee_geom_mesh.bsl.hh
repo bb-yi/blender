@@ -19,6 +19,10 @@ struct GeomMeshVertIn {
   [[attribute(1)]] float3 nor;
 };
 
+struct MeshDecalInstances {
+  [[push_constant]] int decal_first_resource;
+};
+
 struct HardwareShellGeometry {
   [[storage(29, write)]] float (&hardware_shell_positions)[];
 };
@@ -46,7 +50,14 @@ struct HardwareShellGeometry {
     [[position]] float4 &out_position,
     [[viewport_index, condition(is_shadow_pipe &&use_multi_viewport)]] int &out_viewport)
 {
-  draw::ID id = res_id.get(inst_index);
+  draw::ID id;
+#ifdef MAT_MESH_DECAL
+  /* Mesh decals issue a single instanced draw with a zero base instance. */
+  [[resource_table]] const MeshDecalInstances &instances = resource_table_get(MeshDecalInstances);
+  id.raw_id = uint(instances.decal_first_resource + inst_index);
+#else
+  id = res_id.get(inst_index);
+#endif
   uint view_id = 0;
   uint resource_id = id.resource_id<1>();
   if (pipe.is_shadow_pipe) [[static_branch]] {

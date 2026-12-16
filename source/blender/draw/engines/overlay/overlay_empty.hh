@@ -125,6 +125,11 @@ class Empties : Overlay {
     const select::ID select_id = res.select_id(ob_ref);
     if (ob_ref.object->is_decal()) {
       const Object &ob = *ob_ref.object;
+      if (ob.decal_mode == DECAL_MESH) {
+        call_buffers_.plain_axes_buf.append(
+            ExtraInstanceData(ob.object_to_world(), color, ob.empty_drawsize), select_id);
+        return;
+      }
       float4x4 box = ob.object_to_world();
       for (int axis = 0; axis < 3; axis++) {
         box[axis] *= 0.5f * ob.decal_size[axis];

@@ -63,6 +63,7 @@ enum eMaterialPipeline {
   /* The zero-depth portion of a World G-buffer output. */
   MAT_PIPE_WORLD_SURFACE_SKY,
   MAT_PIPE_DECAL,
+  MAT_PIPE_MESH_DECAL,
 };
 
 /**

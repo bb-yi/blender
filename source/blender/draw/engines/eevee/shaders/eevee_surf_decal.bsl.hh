@@ -139,71 +139,26 @@ ClosureUndetermined decal_channels_mix(ClosureUndetermined base,
   return base;
 }
 
-[[fragment]] void surf_decal([[resource_table]] KernelGlobals &kg,
-                             [[resource_table]] const DecalProjection &decal,
-                             [[resource_table]] DecalSurface &surface,
-                             [[resource_table]] gbuffer::PackParameters &gbuf_params,
-                             [[resource_table]] RenderPassOutput &render_passes,
-                             [[resource_table]] const Uniform &uni,
-                             [[resource_table]] const Sampling &sampling,
-                             [[resource_table]] const UtilityTexture &util_tx,
-                             [[in]] const DecalInterp &interp,
-                             [[frag_coord]] const float4 frag_co)
+void apply_decal([[resource_table]] KernelGlobals &kg,
+                 [[resource_table]] const DecalProjection &decal,
+                 [[resource_table]] DecalSurface &surface,
+                 [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                 [[resource_table]] RenderPassOutput &render_passes,
+                 [[resource_table]] const Uniform &uni,
+                 ShadingData &sd,
+                 float3 N,
+                 float random)
 {
+  float4 frag_co = sd.frag_co;
   int2 texel = int2(frag_co.xy);
   gbuffer::Header header = gbuffer::Header::from_data(imageLoad(surface.header_img, int3(texel, 0)).r);
   int channels = int(header.decal_response()) & decal.decal_channels;
   if (channels == 0) {
     return;
   }
-
-  float depth = reverse_z::read(texelFetch(surface.decal_depth_tx, texel, 0).r);
-  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
-  float3 P = kg.view.get(0).point_screen_to_world(float3(uv, depth));
-  draw::ID id{interp.resource_id_raw};
-  ObjectMatrices object = kg.model.get(id.resource_id<1>());
-  float3 q = object.point_world_to_object(P) / decal.decal_size;
-  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
-  float facing = dot(N, normalize(object.model[2].xyz));
-  if (depth >= 1.0f || any(greaterThan(abs(q), float3(0.5f))) || facing <= 0.0f) {
-    gpu_discard_fragment();
-    return;
-  }
-  float3 U = object.model[0].xyz;
-  float3 T = normalize(U - dot(U, N) * N);
-  float hand = dot(cross(N, T), object.model[1].xyz) < 0.0f ? -1.0f : 1.0f;
-  ShadingData sd = {};
-  sd.frag_co = frag_co;
-  sd.resource_id_raw = interp.resource_id_raw;
-  sd.front_facing = true;
-  sd.P = P;
-  sd.N = N;
-  sd.Ni = N;
-  sd.Ng = N;
-  sd.npr_diffusion_weight = 1.0f;
-  sd.decal_uvw = q + 0.5f;
-  sd.decal_tangent = float4(T, hand);
-  sd.decal_direction = -normalize(object.model[2].xyz);
-  sd.decal_screen_size = interp.screen_size;
-  /* Each inverse matrix row is the world gradient of one local coordinate. Project it
-   * into the receiver tangent plane to measure the distance to the corresponding cut.
-   * Ignore parallel faces within the precision of the 10-bit prepass normal. */
-  sd.decal_surface_edge_distance = 1e20f;
-  for (int axis = 0; axis < 3; axis++) [[unroll]] {
-    float3 gradient = float3(object.model_inverse[0][axis],
-                             object.model_inverse[1][axis],
-                             object.model_inverse[2][axis]);
-    float3 tangent_grad = gradient - dot(gradient, N) * N;
-    float length_sq = dot(tangent_grad, tangent_grad);
-    if (length_sq > 3e-6f * dot(gradient, gradient)) {
-      float gap = (0.5f - abs(q[axis])) * decal.decal_size[axis];
-      sd.decal_surface_edge_distance = min(sd.decal_surface_edge_distance, gap * inversesqrt(length_sq));
-    }
-  }
-  attrib_load(DecalPoint{sd.decal_uvw, sd.decal_tangent});
-  float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
-  float random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+#ifndef MAT_MESH_DECAL
   nodetree_surface(kg, sd, random);
+#endif
   float alpha = saturate(1.0f - average(sd.transmittance));
   float weight = alpha * decal.decal_opacity.x;
   if (weight <= 0.0f) {
@@ -269,6 +224,131 @@ ClosureUndetermined decal_channels_mix(ClosureUndetermined base,
   output_header.decal_response_set(header.decal_response());
   data.header = output_header.raw();
   surface.store(texel, data);
+}
+
+[[fragment]] void surf_decal([[resource_table]] KernelGlobals &kg,
+                             [[resource_table]] const DecalProjection &decal,
+                             [[resource_table]] DecalSurface &surface,
+                             [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                             [[resource_table]] RenderPassOutput &render_passes,
+                             [[resource_table]] const Uniform &uni,
+                             [[resource_table]] const Sampling &sampling,
+                             [[resource_table]] const UtilityTexture &util_tx,
+                             [[in]] const DecalInterp &interp,
+                             [[frag_coord]] const float4 frag_co)
+{
+  int2 texel = int2(frag_co.xy);
+  float depth = reverse_z::read(texelFetch(surface.decal_depth_tx, texel, 0).r);
+  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
+  float3 P = kg.view.get(0).point_screen_to_world(float3(uv, depth));
+  draw::ID id{interp.resource_id_raw};
+  ObjectMatrices object = kg.model.get(id.resource_id<1>());
+  float3 q = object.point_world_to_object(P) / decal.decal_size;
+  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
+  float facing = dot(N, normalize(object.model[2].xyz));
+  if (depth >= 1.0f || any(greaterThan(abs(q), float3(0.5f))) || facing <= 0.0f) {
+    gpu_discard_fragment();
+    return;
+  }
+  float3 U = object.model[0].xyz;
+  float3 T = normalize(U - dot(U, N) * N);
+  float hand = dot(cross(N, T), object.model[1].xyz) < 0.0f ? -1.0f : 1.0f;
+  ShadingData sd = {};
+  sd.frag_co = frag_co;
+  sd.resource_id_raw = interp.resource_id_raw;
+  sd.front_facing = true;
+  sd.P = P;
+  sd.N = N;
+  sd.Ni = N;
+  sd.Ng = N;
+  sd.npr_diffusion_weight = 1.0f;
+  sd.decal_uvw = q + 0.5f;
+  sd.decal_tangent = float4(T, hand);
+  sd.decal_direction = -normalize(object.model[2].xyz);
+  sd.decal_screen_size = interp.screen_size;
+  /* Each inverse matrix row is the world gradient of one local coordinate. Project it
+   * into the receiver tangent plane to measure the distance to the corresponding cut.
+   * Ignore parallel faces within the precision of the 10-bit prepass normal. */
+  sd.decal_surface_edge_distance = 1e20f;
+  for (int axis = 0; axis < 3; axis++) [[unroll]] {
+    float3 gradient = float3(object.model_inverse[0][axis],
+                             object.model_inverse[1][axis],
+                             object.model_inverse[2][axis]);
+    float3 tangent_grad = gradient - dot(gradient, N) * N;
+    float length_sq = dot(tangent_grad, tangent_grad);
+    if (length_sq > 3e-6f * dot(gradient, gradient)) {
+      float gap = (0.5f - abs(q[axis])) * decal.decal_size[axis];
+      sd.decal_surface_edge_distance = min(sd.decal_surface_edge_distance, gap * inversesqrt(length_sq));
+    }
+  }
+  attrib_load(DecalPoint{sd.decal_uvw, sd.decal_tangent});
+  float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+  float random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+  apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, sd, N, random);
+}
+
+/* Per-invocation state shared with the ordered entry. Evaluate derivatives, textures and
+ * closures outside the interlock. Only the second entry touches the mutable G-buffer. */
+#ifdef MAT_MESH_DECAL
+ShadingData mesh_decal_sd;
+float mesh_decal_random;
+bool mesh_decal_valid;
+
+void composite_mesh_decal()
+{
+  if (!mesh_decal_valid) {
+    return;
+  }
+  [[resource_table]] KernelGlobals &kg = resource_table_get(KernelGlobals);
+  [[resource_table]] const DecalProjection &decal = resource_table_get(DecalProjection);
+  [[resource_table]] DecalSurface &surface = resource_table_get(DecalSurface);
+  [[resource_table]] gbuffer::PackParameters &gbuf_params = resource_table_get(gbuffer::PackParameters);
+  [[resource_table]] RenderPassOutput &render_passes = resource_table_get(RenderPassOutput);
+  [[resource_table]] const Uniform &uni = resource_table_get(Uniform);
+  apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, mesh_decal_sd,
+              mesh_decal_sd.decal_receiver_N, mesh_decal_random);
+}
+#endif
+
+[[fragment]] void surf_mesh_decal([[resource_table]] KernelGlobals &kg,
+                                  [[resource_table]] const DecalProjection &decal,
+                                  [[resource_table]] DecalSurface &surface,
+                                  [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                                  [[resource_table]] RenderPassOutput &render_passes,
+                                  [[resource_table]] const Uniform &uni,
+                                  [[resource_table]] const Sampling &sampling,
+                                  [[resource_table]] const UtilityTexture &util_tx,
+                                  [[resource_table]] const PipelineConstants &pipe,
+                                  [[in]] const VertOutCommon &interp,
+                                  [[front_facing]] const bool front_face,
+                                  [[frag_coord]] const float4 frag_co)
+{
+#ifdef MAT_MESH_DECAL
+  mesh_decal_valid = false;
+  int2 texel = int2(frag_co.xy);
+  float scene_z = texelFetch(surface.decal_depth_tx, texel, 0).r;
+  /* Reverse-Z. Tolerate depth quantization on faces copied from the receiver. */
+  if (scene_z <= 0.0f || frag_co.z + 1e-6f < scene_z) {
+    return;
+  }
+  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
+  const ViewMatrices view = kg.view.get(0);
+  draw::ID id{interp.resource_id_raw};
+  bool mirrored = (kg.infos.get(id.resource_id<1>()).flag & OBJECT_NEGATIVE_SCALE) != 0;
+  ShadingData sd = init_globals(pipe, uni, interp, view, front_face != mirrored, frag_co);
+  init_globals_mesh(interp, sd, float3(0.0f));
+  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
+  sd.decal_receiver_P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  sd.decal_receiver_N = N;
+  float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+  mesh_decal_random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+  nodetree_surface(kg, sd, mesh_decal_random);
+  mesh_decal_sd = sd;
+  mesh_decal_valid = true;
+#  ifdef MAT_MESH_DECAL_SERIAL
+  composite_mesh_decal();
+#  endif
+#endif
 }
 
 }  // namespace eevee

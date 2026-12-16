@@ -64,6 +64,8 @@ struct ObjectInfos {
 };
 
 struct ShadingData {
+  packed_float3 decal_receiver_P;
+  packed_float3 decal_receiver_N;
   packed_float3 decal_uvw;
   packed_float4 decal_tangent;
   packed_float3 decal_direction;

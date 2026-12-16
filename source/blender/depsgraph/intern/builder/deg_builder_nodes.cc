@@ -1225,6 +1225,9 @@ void DepsgraphNodeBuilder::build_light_linking_collection(Collection *collection
 
 void DepsgraphNodeBuilder::build_object_shading(Object *object)
 {
+  if (object->is_decal() && object->decal_source) {
+    build_object(-1, object->decal_source, DEG_ID_LINKED_INDIRECTLY, false);
+  }
   if (object->decal_material) {
     build_material(object->decal_material);
   }

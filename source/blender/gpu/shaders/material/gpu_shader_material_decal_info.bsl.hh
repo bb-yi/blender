@@ -9,6 +9,9 @@
 [[node]]
 void node_decal_info([[resource_table]] KernelGlobals &kg,
                      ShadingData &sd,
+                     float4 mesh_uv,
+                     float3 mesh_generated,
+                     float4 mesh_tangent,
                      float3 &uv,
                      float3 &generated,
                      float3 &position,
@@ -37,6 +40,20 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   depth = 1.0f - generated.z;
   screen_size = sd.decal_screen_size;
   surface_edge_distance = sd.decal_surface_edge_distance;
+#elif defined(MAT_MESH_DECAL)
+  generated = mesh_generated;
+  uv = mesh_uv.xyz;
+  position = sd.decal_receiver_P;
+  surface_normal = sd.decal_receiver_N;
+  tangent = mesh_tangent.xyz;
+  float sign = (kg.object_infos_get(sd).flag & OBJECT_NEGATIVE_SCALE) != 0 ? -1.0f : 1.0f;
+  bitangent = cross(sd.N, tangent) * mesh_tangent.w * sign;
+  direction = -sd.N;
+  facing = dot(surface_normal, sd.N);
+  edge_distance = 1.0f - 2.0f * max(abs(uv.x - 0.5f), abs(uv.y - 0.5f));
+  depth = 0.0f;
+  screen_size = 0.0f;
+  surface_edge_distance = 0.0f;
 #else
   generated = float3(0.0f);
   uv = float3(0.0f);

@@ -1340,6 +1340,18 @@ void DepsgraphRelationBuilder::build_object_shading(Object *object)
   }
   const OperationKey shading_done_key(&object->id, NodeType::SHADING, OperationCode::SHADING_DONE);
 
+  if (object->is_decal() && object->decal_mode == DECAL_MESH && object->decal_source &&
+      ELEM(object->decal_source->type, OB_MESH, OB_CURVES_LEGACY))
+  {
+    build_object(object->decal_source);
+    add_relation(ComponentKey(&object->decal_source->id, NodeType::GEOMETRY),
+                 shading_done_key,
+                 "Mesh decal source");
+    add_relation(ComponentKey(&object->decal_source->id, NodeType::GEOMETRY),
+                 OperationKey(&object->id, NodeType::INSTANCING, OperationCode::INSTANCE_GEOMETRY),
+                 "Mesh decal collection instance");
+  }
+
   const OperationKey shading_key(&object->id, NodeType::SHADING, OperationCode::SHADING);
   add_relation(shading_key, shading_done_key, "Shading -> Done");
 

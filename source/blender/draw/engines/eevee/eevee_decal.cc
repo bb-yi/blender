@@ -4,9 +4,14 @@
 
 #include <algorithm>
 
+#include "BKE_object.hh"
 #include "BLI_math_vector.hh"
 #include "BLT_translation.hh"
 #include "DEG_depsgraph_query.hh"
+#include "DRW_render.hh"
+#include "GPU_capabilities.hh"
+#include "draw_cache_impl.hh"
+#include "draw_context_private.hh"
 #include "eevee_decal.hh"
 #include "eevee_instance.hh"
 
@@ -15,6 +20,7 @@ namespace blender::eevee {
 void DecalModule::begin_sync()
 {
   materials_.clear();
+  mesh_materials_.clear();
   projectors_.clear();
   pass_.init();
   draw_count_ = 0;
@@ -39,11 +45,23 @@ void DecalModule::sync_object(const ObjectRef &ref)
   {
     return;
   }
-  GPUMaterial *gpu_material = materials_.lookup_or_add_cb(material, [&]() -> GPUMaterial * {
+  const bool use_mesh = object.decal_mode == DECAL_MESH;
+  Mesh *mesh = nullptr;
+  if (use_mesh) {
+    if (!object.decal_source || !ELEM(object.decal_source->type, OB_MESH, OB_CURVES_LEGACY)) {
+      return;
+    }
+    mesh = BKE_object_get_evaluated_mesh_no_subsurf(object.decal_source);
+    if (!mesh) {
+      return;
+    }
+  }
+  auto &materials = use_mesh ? mesh_materials_ : materials_;
+  GPUMaterial *gpu_material = materials.lookup_or_add_cb(material, [&]() -> GPUMaterial * {
     bNodeTree *tree = material->nodetree;
     GPUMaterial *mat = inst_.shaders.material_shader_get(material,
                                                         tree,
-                                                        MAT_PIPE_DECAL,
+                                                        use_mesh ? MAT_PIPE_MESH_DECAL : MAT_PIPE_DECAL,
                                                         MAT_GEOM_MESH,
                                                         MAT_PROBE_NONE,
                                                         false,
@@ -96,6 +114,17 @@ void DecalModule::sync_object(const ObjectRef &ref)
   const int modes = int(defaults.use_channels || influence != float4(1.0f)) |
                     (int(settings(DECAL_NORMAL).combine_normal) << 1) |
                     (int(settings(DECAL_EMISSION).add_emission) << 2);
+  Span<gpu::Batch *> mesh_batches;
+  if (mesh) {
+    Mesh &draw_mesh = DRW_mesh_get_for_drawing(*mesh);
+    draw::DRW_mesh_batch_cache_validate(draw_mesh);
+    mesh_batches = draw::DRW_mesh_batch_cache_get_surface_shaded(
+        *object.decal_source, draw_mesh, {gpu_material});
+    if (mesh_batches.is_empty()) {
+      return;
+    }
+    draw::drw_batch_cache_generate_requested_delayed(object.decal_source);
+  }
   ResourceHandleRange handles = inst_.manager->unique_handle(ref);
   inst_.manager->extract_object_attributes(handles, ref, gpu_material);
   for (const int i : IndexRange(handles.id_range().size())) {
@@ -106,7 +135,7 @@ void DecalModule::sync_object(const ObjectRef &ref)
                            math::abs(matrix.z_axis()) * size.z) * 0.5f;
     projectors_.append({ObjectKey(ref, i), gpu_material, uint(handles.sub_handle(i).raw()),
                         object.decal_sort_order, channels, size, influence, opacity, modes,
-                        matrix.location(), radius});
+                        matrix.location(), radius, mesh_batches});
   }
 }
 
@@ -146,6 +175,17 @@ void DecalModule::end_sync()
       {
         break;
       }
+      if (!item.mesh_batches.is_empty()) {
+        /* Preserve instance order across mesh material slots. A single batch can use
+         * ordered pixel interlock even when the instances overlap. */
+        if (!GPU_fragment_shader_interlock_support() || item.mesh_batches.size() != 1 ||
+            next.mesh_batches.data() != item.mesh_batches.data())
+        {
+          break;
+        }
+        end++;
+        continue;
+      }
       /* Only disjoint volumes can update the same images in a single draw. */
       bool overlaps = false;
       for (int64_t j = first; j < end; j++) {
@@ -166,16 +206,41 @@ void DecalModule::end_sync()
       pass_.material_set(*inst_.manager, item.material, true, inst_.anisotropic_filtering);
       last_material = item.material;
     }
-    pass_.push_constant("decal_size", item.size);
     pass_.push_constant("decal_influence", item.influence);
     pass_.push_constant("decal_opacity", item.opacity);
     pass_.push_constant("decal_modes", item.modes);
     pass_.push_constant("decal_channels", item.channels);
-    pass_.draw_procedural(GPU_PRIM_TRIS, 1, uint(end - first) * 6, 0, ResourceID(item.resource));
+    if (item.mesh_batches.is_empty()) {
+      pass_.push_constant("decal_size", item.size);
+      pass_.draw_procedural(GPU_PRIM_TRIS, 1, uint(end - first) * 6, 0, ResourceID(item.resource));
+      draw_count_++;
+    }
+    else {
+      pass_.push_constant("decal_first_resource", int(ResourceID(item.resource).index()));
+      for (gpu::Batch *batch : item.mesh_batches) {
+        if (!batch) {
+          continue;
+        }
+        if (GPU_fragment_shader_interlock_support()) {
+          pass_.draw(batch, uint(end - first));
+          draw_count_++;
+        }
+        else {
+          /* Without hardware ordering a single indexed draw may race with itself.
+           * Extraction is complete at end_sync, so use the actual index range. */
+          int len, start, base, instances;
+          GPU_batch_draw_parameter_get(batch, &len, &start, &base, &instances);
+          for (int vertex = 0; vertex + 2 < len; vertex += 3) {
+            pass_.draw(batch, 1, 3, vertex);
+            pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+            draw_count_++;
+          }
+        }
+      }
+    }
     if (end < projectors_.size()) {
       pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
     }
-    draw_count_++;
     first = end;
   }
 }

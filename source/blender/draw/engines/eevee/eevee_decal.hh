@@ -30,10 +30,12 @@ class DecalModule {
     int modes;
     float3 center;
     float3 radius;
+    Span<gpu::Batch *> mesh_batches;
   };
 
   Instance &inst_;
   Map<blender::Material *, GPUMaterial *> materials_;
+  Map<blender::Material *, GPUMaterial *> mesh_materials_;
   Vector<Projector> projectors_;
   draw::PassSimple pass_ = {"Decals"};
   eClosureBits closure_bits_ = CLOSURE_NONE;

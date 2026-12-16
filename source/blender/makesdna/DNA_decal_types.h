@@ -6,6 +6,11 @@
 
 namespace blender {
 
+enum eDecalMode : int {
+  DECAL_PROJECT = 0,
+  DECAL_MESH = 1,
+};
+
 enum eDecalChannel : int {
   DECAL_COLOR = 1 << 0,
   DECAL_ROUGHNESS = 1 << 1,

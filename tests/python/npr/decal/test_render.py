@@ -156,6 +156,17 @@ def test_geometry_nodes_instances():
         expected = vectors * outside[2] * opacity[:, None] + outside * (1 - opacity[:, None])
         np.testing.assert_allclose(samples, expected, atol=0.025)
 
+        # The source contributes only geometry. The 3000 colors and masks must still
+        # come from the GN instances of the decal, even with a hidden source.
+        bpy.ops.mesh.primitive_plane_add(size=step * 0.8)
+        source = bpy.context.object
+        source.hide_render = True
+        prototype.decal_source = source
+        prototype.decal_mode = 'MESH'
+        mesh_grid = render(scene, Path(folder), 'mesh-vector-grid')['Diffuse Color']
+        samples = np.stack([mesh_grid[c][22:222:4, 2::4] for c in 'RGB'], axis=-1).reshape(-1, 3)
+        np.testing.assert_allclose(samples, expected, atol=0.025)
+
 
 scene = setup_scene()
 bpy.context.view_layer.use_pass_diffuse_color = True

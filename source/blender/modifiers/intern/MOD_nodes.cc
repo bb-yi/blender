@@ -155,6 +155,11 @@ static void add_object_relation(const ModifierUpdateDepsgraphContext *ctx,
     if (is_just_collection_instance) {
       add_collection_relation(ctx, *object.instance_collection);
     }
+    else if (object.is_decal() && object.decal_source && object.decal_mode == DECAL_MESH) {
+      /* Empty instances have no geometry component. Their shading dependency keeps a hidden
+       * source mesh evaluated even when the original decal is itself hidden. */
+      DEG_add_object_relation(ctx->node, &object, DEG_OB_COMP_SHADING, "Mesh decal instance");
+    }
     else if (DEG_object_has_geometry_component(&object)) {
       DEG_add_object_relation(ctx->node, &object, DEG_OB_COMP_GEOMETRY, "Nodes Modifier");
       DEG_add_customdata_mask(ctx->node, &object, &dependency_data_mask);

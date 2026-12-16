@@ -2223,6 +2223,12 @@ bool rna_Armature_object_poll(PointerRNA * /*ptr*/, PointerRNA value)
   return (reinterpret_cast<Object *>(value.owner_id))->type == OB_ARMATURE;
 }
 
+static bool rna_Decal_source_poll(PointerRNA *ptr, PointerRNA value)
+{
+  const Object *source = id_cast<Object *>(value.owner_id);
+  return ptr->owner_id != value.owner_id && ELEM(source->type, OB_MESH, OB_CURVES_LEGACY);
+}
+
 bool rna_Mesh_object_poll(PointerRNA * /*ptr*/, PointerRNA value)
 {
   return (reinterpret_cast<Object *>(value.owner_id))->type == OB_MESH;
@@ -3612,6 +3618,24 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_enum_funcs(prop, nullptr, "rna_Object_empty_display_type_set", nullptr);
   RNA_def_property_ui_text(prop, "Empty Display Type", "Viewport display style for empties");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  static const EnumPropertyItem decal_modes[] = {
+      {DECAL_PROJECT, "PROJECT", 0, "Projected", "Project the material inside a box"},
+      {DECAL_MESH, "MESH", 0, "Mesh", "Use the evaluated mesh and UVs of a source object"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "decal_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, decal_modes);
+  RNA_def_property_ui_text(prop, "Decal Mode", "Geometry used to draw the decal");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
+
+  prop = RNA_def_property(srna, "decal_source", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Decal_source_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT | PROP_ID_SELF_CHECK);
+  RNA_def_property_ui_text(
+      prop, "Source Object", "Use local geometry after modifiers at the decal transform");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
 
   prop = RNA_def_property(srna, "decal_material", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "Material");

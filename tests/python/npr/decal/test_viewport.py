@@ -42,8 +42,8 @@ def run():
     space.region_3d.view_perspective = 'CAMERA'
     space.shading.type = 'RENDERED'
 
-    def expect(label, channel):
-        deadline = time.monotonic() + 35
+    def expect(label, channel, timeout=35):
+        deadline = time.monotonic() + timeout
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / (label + '.png'))
             while time.monotonic() < deadline:
@@ -63,7 +63,8 @@ def run():
                     return
         raise AssertionError((label, rgb))
 
-    yield from expect('receiver', 2)
+    # A fresh OpenGL shader cache can take longer than subsequent edits.
+    yield from expect('receiver', 2, timeout=180)
     bpy.ops.object.empty_add(type='DECAL')
     decal = bpy.context.object
     decal.decal_size = (2, 2, 0.25)
@@ -84,6 +85,21 @@ def run():
     yield from expect('disable', 2)
     decal.decal_settings.write_diffuse = True
     yield from expect('enable', 1)
+    decal.decal_mode = 'MESH'
+    yield from expect('no mesh source', 2)
+    mesh = bpy.data.meshes.new('Triangle')
+    mesh.from_pydata([(-1, -1, 0), (1, -1, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    source = bpy.data.objects.new('Source', mesh)
+    scene.collection.objects.link(source)
+    source.hide_viewport = True
+    decal.decal_source = source
+    yield from expect('hidden mesh source', 1)
+    for vertex in mesh.vertices:
+        vertex.co.x += 2
+    mesh.update()
+    yield from expect('source geometry changed', 2)
+    decal.decal_mode = 'PROJECT'
+    yield from expect('project again', 1)
     bpy.data.objects.remove(decal, do_unlink=True)
     yield from expect('remove', 2)
 

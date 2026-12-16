@@ -4,12 +4,14 @@
 
 #include "node_shader_util.hh"
 
+#include "DNA_customdata_types.h"
+
 namespace blender {
 namespace nodes::node_shader_decal_info_cc {
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
-  b.add_output<decl::Vector>("UV"_ustr).description("Projected XY coordinates from 0 to 1");
+  b.add_output<decl::Vector>("UV"_ustr).description("Projected XY coordinates or source mesh UVs");
   b.add_output<decl::Vector>("Generated"_ustr).description("Normalized position in the projection box");
   b.add_output<decl::Vector>("Position"_ustr).description("World position of the receiving surface");
   b.add_output<decl::Vector>("Surface Normal"_ustr).description("Receiver normal before bump mapping");
@@ -39,7 +41,16 @@ static int gpu_fn(GPUMaterial *mat,
                   GPUNodeStack *out)
 {
   GPU_material_flag_set(mat, GPU_MATFLAG_OBJECT_INFO);
-  if (!GPU_stack_link(mat, node, "node_decal_info", in, out, GPU_kernel_globals(), GPU_shading_data())) {
+  const float4 zero(0.0f);
+  GPUNodeLink *uv = (out[0].hasoutput || out[8].hasoutput) ?
+                        GPU_attribute(mat, CD_AUTO_FROM_NAME, "") :
+                        GPU_constant(zero);
+  GPUNodeLink *orco = out[1].hasoutput ? GPU_attribute(mat, CD_ORCO, "") : GPU_constant(zero);
+  GPUNodeLink *tangent = (out[4].hasoutput || out[5].hasoutput) ?
+                             GPU_attribute(mat, CD_TANGENT, "") :
+                             GPU_constant(zero);
+  if (!GPU_stack_link(mat, node, "node_decal_info", in, out, GPU_kernel_globals(),
+                      GPU_shading_data(), uv, orco, tangent)) {
     return false;
   }
   /* Bump evaluates its height graph at neighboring texture coordinates. */

@@ -530,13 +530,15 @@ struct Object {
   struct Material **mat = nullptr;
   /** Projector material is independent of geometry material slots. */
   struct Material *decal_material = nullptr;
+  /** Evaluated local-space geometry for mesh decals. */
+  struct Object *decal_source = nullptr;
   float decal_size[3] = {1.0f, 1.0f, 0.25f};
   float decal_opacity = 1.0f;
   int decal_sort_order = 0;
   int decal_override = 0;
   DecalSettings decal_settings;
   int hide_decals = 0;
-  char _pad_decal[4] = {};
+  int decal_mode = DECAL_PROJECT;
   /** A boolean field, with each byte 1 if corresponding material is linked to object. */
   char *matbits = nullptr;
   /** Copy of mesh, curve & meta struct member of same name (keep in sync). */

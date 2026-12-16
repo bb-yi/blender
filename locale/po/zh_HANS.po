@@ -172200,8 +172200,8 @@ msgstr "投射方向"
 msgid "Projection Depth"
 msgstr "投射深度"
 
-msgid "Projected XY coordinates from 0 to 1"
-msgstr "投射平面的 XY 坐标，范围为 0 到 1"
+msgid "Projected XY coordinates or source mesh UVs"
+msgstr "投射平面的 XY 坐标或源网格的 UV 坐标"
 
 msgid "Normalized position in the projection box"
 msgstr "在投射盒内的归一化位置"
@@ -172268,6 +172268,22 @@ msgstr "深度 Z"
 
 msgid "Only This Channel"
 msgstr "仅此通道"
+
+msgid "Decal Mode"
+msgstr "贴花模式"
+
+msgid "Geometry used to draw the decal"
+msgstr "用于绘制贴花的几何形状"
+
+msgid "Project the material inside a box"
+msgstr "在投射盒范围内投射材质"
+
+msgid "Use the evaluated mesh and UVs of a source object"
+msgstr "使用源物体经修改器计算后的网格与 UV 坐标"
+
+msgid "Use local geometry after modifiers at the decal transform"
+msgstr "使用源物体经修改器计算后的局部几何形状，由贴花物体控制位置、旋转和缩放"
+
 
 msgid "Write only the selected channel on all decals using this material"
 msgstr "使用该材质的所有贴花仅写入所选通道"
