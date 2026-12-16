@@ -172281,8 +172281,25 @@ msgstr "在投射盒范围内投射材质"
 msgid "Use the evaluated mesh and UVs of a source object"
 msgstr "使用源物体经修改器计算后的网格与 UV 坐标"
 
-msgid "Use local geometry after modifiers at the decal transform"
-msgstr "使用源物体经修改器计算后的局部几何形状，由贴花物体控制位置、旋转和缩放"
+msgid "Use the source geometry after modifiers"
+msgstr "使用源物体经修改器计算后的几何形状"
+
+msgctxt "View3D"
+msgid "Coordinate Space"
+msgstr "坐标空间"
+
+msgctxt "View3D"
+msgid "Object"
+msgstr "物体"
+
+msgid "Transform used to place the mesh decal"
+msgstr "选择控制网格贴花位置、旋转和缩放的物体"
+
+msgid "Place the source geometry at the decal transform"
+msgstr "使用贴花物体的位置、旋转和缩放放置源网格"
+
+msgid "Follow the source object's world transform"
+msgstr "直接跟随源物体在世界空间中的位置、旋转和缩放"
 
 
 msgid "Write only the selected channel on all decals using this material"

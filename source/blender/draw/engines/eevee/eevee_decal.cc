@@ -125,7 +125,8 @@ void DecalModule::sync_object(const ObjectRef &ref)
     }
     draw::drw_batch_cache_generate_requested_delayed(object.decal_source);
   }
-  ResourceHandleRange handles = inst_.manager->unique_handle(ref);
+  ResourceHandleRange handles = use_mesh ? inst_.manager->mesh_decal_handle(ref) :
+                                           inst_.manager->unique_handle(ref);
   inst_.manager->extract_object_attributes(handles, ref, gpu_material);
   for (const int i : IndexRange(handles.id_range().size())) {
     const float4x4 matrix = ref.object_to_world(i);

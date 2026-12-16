@@ -11,6 +11,11 @@ enum eDecalMode : int {
   DECAL_MESH = 1,
 };
 
+enum eDecalSpace : char {
+  DECAL_SPACE_OBJECT = 0,
+  DECAL_SPACE_WORLD = 1,
+};
+
 enum eDecalChannel : int {
   DECAL_COLOR = 1 << 0,
   DECAL_ROUGHNESS = 1 << 1,

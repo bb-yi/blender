@@ -11,6 +11,8 @@
 #include "BKE_image_gpu.hh"
 
 #include "DRW_render.hh"
+#include "draw_cache_impl.hh"
+#include "draw_context_private.hh"
 #include "overlay_base.hh"
 #include "overlay_image.hh"
 
@@ -39,6 +41,7 @@ class Empties : Overlay {
   PassSortable images_blend_ps_ = {"images_blend_ps_"};
 
   PassSimple ps_ = {"Empties"};
+  PassMain decal_wire_ps_ = {"Mesh Decal Wires"};
 
   struct CallBuffers {
     const SelectionType selection_type_;
@@ -67,6 +70,15 @@ class Empties : Overlay {
     }
 
     offset_data_ = state.offset_data_get();
+
+    decal_wire_ps_.init();
+    decal_wire_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |
+                                 DRW_STATE_DEPTH_LESS_EQUAL,
+                             state.clipping_plane_count);
+    decal_wire_ps_.shader_set(res.shaders->extra_wire_object.get());
+    decal_wire_ps_.bind_ubo(OVERLAY_GLOBALS_SLOT, &res.globals_buf);
+    decal_wire_ps_.bind_ubo(DRW_CLIPPING_UBO_SLOT, &res.clip_planes_buf);
+    res.select_bind(decal_wire_ps_);
 
     auto init_pass = [&](PassMain &pass, DRWState draw_state) {
       pass.init();
@@ -126,6 +138,27 @@ class Empties : Overlay {
     if (ob_ref.object->is_decal()) {
       const Object &ob = *ob_ref.object;
       if (ob.decal_mode == DECAL_MESH) {
+        Object *source = ob.decal_source;
+        Mesh *mesh = source && ELEM(source->type, OB_MESH, OB_CURVES_LEGACY) ?
+                         BKE_object_get_evaluated_mesh_no_subsurf(source) :
+                         nullptr;
+        if (mesh) {
+          Mesh &draw_mesh = DRW_mesh_get_for_drawing(*mesh);
+          DRW_mesh_batch_cache_validate(draw_mesh);
+          gpu::Batch *edges = DRW_mesh_batch_cache_get_all_edges(draw_mesh);
+          drw_batch_cache_generate_requested_delayed(source);
+          /* Same packed wire color as lattice overlays. Pick the decal, not the source. */
+          for (const int i : IndexRange(ob_ref.instances_count())) {
+            float4x4 matrix = ob_ref.mesh_decal_to_world(i);
+            for (const int axis : IndexRange(3)) {
+              matrix[axis][3] = color[axis];
+            }
+            matrix[3][3] = 0.0f;
+            const ResourceHandleRange handle = manager.resource_handle(matrix);
+            decal_wire_ps_.draw(edges, handle, select_id.get());
+          }
+          return;
+        }
         call_buffers_.plain_axes_buf.append(
             ExtraInstanceData(ob.object_to_world(), color, ob.empty_drawsize), select_id);
         return;
@@ -236,6 +269,7 @@ class Empties : Overlay {
     manager.generate_commands(images_ps_, view);
     manager.generate_commands(images_blend_ps_, view);
     manager.generate_commands(images_front_ps_, view);
+    manager.generate_commands(decal_wire_ps_, view);
 
     depth_bias_winmat_ = offset_data_.winmat_polygon_offset(view.winmat(), -1.0f);
   }
@@ -248,6 +282,7 @@ class Empties : Overlay {
 
     GPU_framebuffer_bind(framebuffer);
     manager.submit(ps_, view);
+    manager.submit_only(decal_wire_ps_, view);
   }
 
   void draw_background_images(Framebuffer &framebuffer, Manager &manager, View &view)

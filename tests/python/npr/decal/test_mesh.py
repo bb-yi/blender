@@ -23,6 +23,7 @@ scene.collection.objects.link(decal)
 decal.empty_display_type = 'DECAL'
 assert decal.decal_mode == 'PROJECT'
 decal.decal_mode = 'MESH'
+assert decal.decal_space == 'OBJECT'
 decal.decal_opacity = 0.5
 decal.decal_material = emission_material('Ink', (1, 0, 0, 1))
 mesh = bpy.data.meshes.new('Overlapping faces')
@@ -54,6 +55,41 @@ with tempfile.TemporaryDirectory() as folder:
     decal.decal_source = source
     twice = check('two_layers', (0.75, 0, 0.25))
     np.testing.assert_allclose(pixel(twice, components='RGB', u=0.8), (0, 0, 1), atol=0.003)
+    ground.data.flip_normals()
+    ground.data.update()
+    reverse = check('receiver_back', (0.75, 0, 0.25))
+    np.testing.assert_allclose(pixel(reverse, 'Normal', 'XYZ'),
+                               pixel(twice, 'Normal', 'XYZ'), atol=0.004)
+    ground.data.flip_normals()
+    ground.data.update()
+
+    # Looking at the back of the same surface must not reverse the lighting normal.
+    scene.camera.rotation_euler.x = np.pi
+    scene.camera.location.z = -6
+    for mode in ('PROJECT', 'MESH'):
+        decal.decal_mode = mode
+        rear = render(scene, directory, 'rear_' + mode)
+        red = 0.5 if mode == 'PROJECT' else 0.75
+        np.testing.assert_allclose(pixel(rear, components='RGB'), (red, 0, 1 - red), atol=0.003)
+        assert pixel(rear, 'Normal', 'XYZ')[2] < -0.99
+    scene.camera.rotation_euler.x = 0
+    scene.camera.location.z = 6
+
+    # World placement follows the evaluated source, regardless of the empty's TRS.
+    decal.decal_space = 'WORLD'
+    check('offscreen_source', (0, 0, 1))
+    source.location.x = 0
+    decal.location.x = 10
+    decal.scale = (0.05, 0.05, 0.05)
+    check('at_source', (0.75, 0, 0.25), u=0.57)
+    source.scale.x = -0.25
+    check('scaled_source', (0, 0, 1), u=0.57)
+    check('mirrored_source', (0.75, 0, 0.25))
+    source.scale.x = 1
+    source.location.x = 10
+    decal.location.x = 0
+    decal.scale = (1, 1, 1)
+    decal.decal_space = 'OBJECT'
     decal.location.z = -0.1
     check('occluded', (0, 0, 1))
     decal.location.z = 0
@@ -106,9 +142,17 @@ with tempfile.TemporaryDirectory() as folder:
     decal.location.x = 1.5
     check('moved', (0, 0, 1))
     check('translated', (0, 0.5, 0.5), u=0.85)
+    decal.decal_space = 'WORLD'
+    check('curve_world', (0, 0.5, 0.5))
+    curve.location.y = 1
+    check('curve_moved', (0, 0, 1))
+    decal.decal_space = 'OBJECT'
     decal.location.x = 0
     decal.decal_material = ink
     decal.decal_source = source
+    source.location.x = 0
+    decal.decal_space = 'WORLD'
+    decal.location.x = 10
 
     path = str(directory / 'mesh.blend')
     bpy.ops.wm.save_as_mainfile(filepath=path)
@@ -116,6 +160,7 @@ with tempfile.TemporaryDirectory() as folder:
     scene = bpy.context.scene
     decal = scene.objects['Decal']
     assert decal.decal_mode == 'MESH' and decal.decal_source == scene.objects['Source']
+    assert decal.decal_space == 'WORLD'
     check('reopened', (0.25, 0.5, 0.25))
     bpy.data.objects.remove(decal.decal_source, do_unlink=True)
     assert decal.decal_source is None

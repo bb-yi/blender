@@ -623,7 +623,8 @@ struct Object {
   /** Current face map, NOTE: index starts at 1. */
   /** Opt this object's Forward surfaces into NPR refraction background layers. */
   char use_npr_refraction_background = false;
-  char _pad2[1] = {};
+  /** Mesh decal placement, in the decal object's space or the evaluated source's world space. */
+  char decal_space = DECAL_SPACE_OBJECT;
   /** Object color (in most cases the material color is used for drawing). */
   float color[4] = {1, 1, 1, 1};
 

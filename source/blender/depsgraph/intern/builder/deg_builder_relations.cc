@@ -1344,6 +1344,11 @@ void DepsgraphRelationBuilder::build_object_shading(Object *object)
       ELEM(object->decal_source->type, OB_MESH, OB_CURVES_LEGACY))
   {
     build_object(object->decal_source);
+    if (object->decal_space == DECAL_SPACE_WORLD) {
+      add_relation(ComponentKey(&object->decal_source->id, NodeType::TRANSFORM),
+                   shading_done_key,
+                   "Mesh decal source transform");
+    }
     add_relation(ComponentKey(&object->decal_source->id, NodeType::GEOMETRY),
                  shading_done_key,
                  "Mesh decal source");

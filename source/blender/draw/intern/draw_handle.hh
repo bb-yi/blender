@@ -386,6 +386,24 @@ class ObjectRef {
     return object_to_world(0);
   }
 
+  /** The mesh is evaluated in source-local space. Keep the instance placement when
+   * scattering a world-space decal, but remove the prototype transform in collections. */
+  float4x4 mesh_decal_to_world(int index) const
+  {
+    if (object->decal_space != DECAL_SPACE_WORLD) {
+      return object_to_world(index);
+    }
+    const float4x4 &source = object->decal_source->object_to_world();
+    const DupliObject *dupli = dupli_object(index);
+    if (!dupli) {
+      return source;
+    }
+    if (dupli->type & OB_DUPLICOLLECTION) {
+      return object_to_world(index) * dupli->ob->world_to_object() * source;
+    }
+    return object_to_world(index) * source;
+  }
+
   float random(int instance_index) const
   {
     if (instance_index != 0) {

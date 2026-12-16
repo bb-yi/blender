@@ -250,13 +250,17 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
     gpu_discard_fragment();
     return;
   }
+  /* Projection eligibility depends on the original normal. Shade the visible side
+   * of a two-sided receiver just as the deferred surface shader does. */
+  bool front = dot(N, kg.view.get(0).world_incident_vector(P)) >= 0.0f;
+  N = front ? N : -N;
   float3 U = object.model[0].xyz;
   float3 T = normalize(U - dot(U, N) * N);
   float hand = dot(cross(N, T), object.model[1].xyz) < 0.0f ? -1.0f : 1.0f;
   ShadingData sd = {};
   sd.frag_co = frag_co;
   sd.resource_id_raw = interp.resource_id_raw;
-  sd.front_facing = true;
+  sd.front_facing = front;
   sd.P = P;
   sd.N = N;
   sd.Ni = N;
@@ -339,6 +343,11 @@ void composite_mesh_decal()
   init_globals_mesh(interp, sd, float3(0.0f));
   float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
   sd.decal_receiver_P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  /* The prepass can store the original mesh normal. Match the visible side used by
+   * two-sided deferred shading before packing the receiver or evaluating Decal Info. */
+  if (dot(N, view.world_incident_vector(sd.decal_receiver_P)) < 0.0f) {
+    N = -N;
+  }
   sd.decal_receiver_N = N;
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   mesh_decal_random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));

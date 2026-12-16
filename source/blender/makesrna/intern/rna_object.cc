@@ -3629,12 +3629,22 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Decal Mode", "Geometry used to draw the decal");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
 
+  static const EnumPropertyItem decal_spaces[] = {
+      {DECAL_SPACE_OBJECT, "OBJECT", 0, "Object", "Place the source geometry at the decal transform"},
+      {DECAL_SPACE_WORLD, "WORLD", 0, "World", "Follow the source object's world transform"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "decal_space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, decal_spaces);
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_EDITOR_VIEW3D);
+  RNA_def_property_ui_text(prop, "Coordinate Space", "Transform used to place the mesh decal");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
+
   prop = RNA_def_property(srna, "decal_source", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "Object");
   RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Decal_source_poll");
   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT | PROP_ID_SELF_CHECK);
-  RNA_def_property_ui_text(
-      prop, "Source Object", "Use local geometry after modifiers at the decal transform");
+  RNA_def_property_ui_text(prop, "Source Object", "Use the source geometry after modifiers");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
 
   prop = RNA_def_property(srna, "decal_material", PROP_POINTER, PROP_NONE);

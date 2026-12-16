@@ -35,7 +35,7 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   tangent = sd.decal_tangent.xyz;
   bitangent = cross(surface_normal, tangent) * sd.decal_tangent.w;
   direction = sd.decal_direction;
-  facing = dot(surface_normal, -direction);
+  facing = abs(dot(surface_normal, -direction));
   edge_distance = 1.0f - 2.0f * max(abs(generated.x - 0.5f), abs(generated.y - 0.5f));
   depth = 1.0f - generated.z;
   screen_size = sd.decal_screen_size;

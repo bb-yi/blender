@@ -2821,7 +2821,6 @@ class VIEW3D_MT_empty_add(Menu):
         layout.operator("object.empty_add", text="Cube", icon='CUBE').type = 'CUBE'
         layout.operator("object.empty_add", text="Sphere", icon='SPHERE').type = 'SPHERE'
         layout.operator("object.empty_add", text="Cone", icon='CONE').type = 'CONE'
-        layout.operator("object.empty_add", text="Decal", text_ctxt=i18n_contexts.default, icon='DECAL').type = 'DECAL'
 
 
 class VIEW3D_MT_add(Menu):
@@ -2868,6 +2867,7 @@ class VIEW3D_MT_add(Menu):
         layout.separator()
 
         layout.menu("VIEW3D_MT_empty_add", icon='OUTLINER_OB_EMPTY')
+        layout.operator("object.empty_add", text="Decal", text_ctxt=i18n_contexts.default, icon='DECAL').type = 'DECAL'
         layout.menu("VIEW3D_MT_image_add", text="Image", icon='OUTLINER_OB_IMAGE')
 
         layout.separator()

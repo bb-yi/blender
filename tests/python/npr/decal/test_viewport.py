@@ -94,6 +94,17 @@ def run():
     source.hide_viewport = True
     decal.decal_source = source
     yield from expect('hidden mesh source', 1)
+    source.location.x = 2
+    decal.decal_space = 'WORLD'
+    yield from expect('follow source', 2)
+    source.location.x = 0
+    yield from expect('source transform changed', 1)
+    decal.location.x = 2
+    yield from expect('ignore empty transform', 1)
+    decal.decal_space = 'OBJECT'
+    yield from expect('use empty transform', 2)
+    decal.location.x = 0
+    yield from expect('restore empty transform', 1)
     for vertex in mesh.vertices:
         vertex.co.x += 2
     mesh.update()

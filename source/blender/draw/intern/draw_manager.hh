@@ -212,6 +212,9 @@ class Manager {
 
   ResourceHandleRange unique_handle_for_sculpt(const ObjectRef &ref);
 
+  /** Source-space placement with the decal's own identity and instance attributes. */
+  ResourceHandleRange mesh_decal_handle(const ObjectRef &ref);
+
   /**
    * Create a new resource handle for the given object.
    */
@@ -443,6 +446,26 @@ inline ResourceHandleRange Manager::unique_handle(const ObjectRef &ref)
     const_cast<ObjectRef &>(ref).handle_ = resource_handle(ref);
   }
   return ref.handle_;
+}
+
+inline ResourceHandleRange Manager::mesh_decal_handle(const ObjectRef &ref)
+{
+  if (ref.object->decal_space == DECAL_SPACE_OBJECT) {
+    return unique_handle(ref);
+  }
+  const uint first = resource_len_;
+  ObjectInfos prototype{};
+  prototype.sync(ref, ref.is_active(object_active), false);
+  for (const int i : IndexRange(ref.instances_count())) {
+    const float4x4 model = ref.mesh_decal_to_world(i);
+    matrix_buf.current().get_or_resize(resource_len_).sync(model);
+    bounds_buf.current().get_or_resize(resource_len_).sync();
+    ObjectInfos &info = infos_buf.current().get_or_resize(resource_len_++);
+    info = prototype;
+    info.random = ref.random(i);
+    SET_FLAG_FROM_TEST(info.flag, math::is_negative(model), eObjectInfoFlag::OBJECT_NEGATIVE_SCALE);
+  }
+  return ResourceHandleRange(ResourceHandle(first, false), resource_len_ - first);
 }
 
 inline ResourceHandleRange Manager::resource_handle(const ObjectRef &ref, float inflate_bounds)
