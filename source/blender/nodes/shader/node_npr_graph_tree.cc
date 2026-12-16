@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <algorithm>
+
 #include "BKE_context.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
@@ -10,6 +12,7 @@
 #include "DNA_material_types.h"
 #include "DNA_object_types.h"
 #include "NOD_common.hh"
+#include "NOD_npr_graph.hh"
 #include "NOD_shader.h"
 #include "NOD_socket.hh"
 #include "NOD_socket_search_link.hh"
@@ -24,6 +27,177 @@
 
 namespace blender {
 namespace nodes::npr_graph {
+
+struct DependencyResolver {
+  using Image = Dependencies::Image;
+  using Step = Dependencies::Step;
+  Dependencies &graph;
+
+  /* A group definition can occur more than once in the dependency graph. */
+  struct Scope {
+    const bNode *caller = nullptr;
+    Scope *parent = nullptr;
+    Map<const bNode *, std::unique_ptr<Scope>> children;
+    Map<const bNode *, int> producers;
+    Set<const bNodeSocket *> visiting;
+  };
+
+  /* Both image links and parameter defaults follow the same group instance path. */
+  Image resolve(Scope &scope, const bNodeSocket *input, const bNodeSocket **parameter = nullptr)
+  {
+    if (parameter && input && input->type == (*parameter)->type) {
+      *parameter = input;
+    }
+    if (!input || !input->is_directly_linked()) {
+      return {};
+    }
+    if (!scope.visiting.add(input)) {
+      graph.valid = false;
+      return {};
+    }
+    const bNodeLink &link = *input->directly_linked_links().first();
+    Image image;
+    if (link.is_used()) {
+      image = resolve_output(scope, *link.fromnode, *link.fromsock, parameter);
+    }
+    scope.visiting.remove(input);
+    return image;
+  }
+
+  Image resolve_output(Scope &scope,
+                       const bNode &node,
+                       const bNodeSocket &output,
+                       const bNodeSocket **parameter)
+  {
+    if (node.is_reroute()) {
+      return resolve(scope, node.inputs.first(), parameter);
+    }
+    if (node.is_muted()) {
+      const bNodeSocket *input = output.internal_link_input();
+      return resolve(scope, input ? input : node.inputs.first(), parameter);
+    }
+    if (node.is_group_input() && scope.caller) {
+      return resolve(*scope.parent,
+                     scope.caller->input_by_identifier(output.identifier_ustr()),
+                     parameter);
+    }
+    if (node.is_group()) {
+      for (const Scope *s = &scope; s; s = s->parent) {
+        if (s->caller && s->caller->id == node.id) {
+          graph.valid = false;
+          return {};
+        }
+      }
+      const auto *group = reinterpret_cast<const bNodeTree *>(node.id);
+      if (!group) {
+        graph.valid = false;
+        return {};
+      }
+      group->ensure_topology_cache();
+      const bNode *end = group->group_output_node();
+      auto &child = scope.children.lookup_or_add_default(&node);
+      if (!child) {
+        child = std::make_unique<Scope>();
+        child->parent = &scope;
+        child->caller = &node;
+      }
+      return resolve(*child,
+                     end ? end->input_by_identifier(output.identifier_ustr()) : nullptr,
+                     parameter);
+    }
+    if (parameter) {
+      graph.valid = false;
+      return {};
+    }
+    if (node.type_legacy == NPR_GRAPH_INPUT) {
+      return {0, 0};
+    }
+    const bool extend = node.type_legacy == NPR_GRAPH_IMAGE_EXTEND;
+    if ((!extend && (node.type_legacy != NPR_GRAPH_PASS || !node.id)) || output.index() >= 32) {
+      graph.valid = false;
+      return {};
+    }
+    int index = scope.producers.lookup_default(&node, -1);
+    if (index < 0) {
+      Step step;
+      step.node = &node;
+      if (extend) {
+        const bNodeSocket *radius = &node.input_socket(1);
+        resolve(scope, radius, &radius);
+        step.radius = radius->default_value_typed<bNodeSocketValueInt>()->value;
+        if (step.radius <= 0) {
+          return resolve(scope, node.inputs.first());
+        }
+        step.radius = std::min(step.radius, 128);
+      }
+      for (const bNodeSocket *socket : node.input_sockets()) {
+        Image image;
+        if (socket->type == SOCK_IMAGE) {
+          image = resolve(scope, socket);
+        }
+        else if (!extend) {
+          resolve(scope, socket, &socket);
+        }
+        else {
+          continue;
+        }
+        step.sockets.append(socket);
+        step.inputs.append(image);
+      }
+      if (extend && step.inputs.first().producer < 0) {
+        graph.valid = false;
+        return {};
+      }
+      index = graph.steps.size();
+      scope.producers.add(&node, index);
+      graph.steps.append(std::move(step));
+    }
+    graph.steps[index].outputs |= 1u << output.index();
+    return {index, output.index()};
+  }
+};
+
+Dependencies::Dependencies(bNodeTree &graph)
+{
+  graph.ensure_topology_cache();
+  const bNode *end = nullptr;
+  for (const bNode *node : graph.nodes_by_type("NPRGraphNodeOutput"_ustr)) {
+    if (!node->is_muted() && (!end || (node->flag & NODE_DO_OUTPUT))) {
+      end = node;
+    }
+  }
+  steps.append_as();
+  steps[0].outputs = 1;
+  if (!end) {
+    return;
+  }
+  DependencyResolver resolver{*this};
+  DependencyResolver::Scope root;
+  result = resolver.resolve(root, end->inputs.first());
+  if (!valid) {
+    return;
+  }
+  /* Only a primary, full-resolution surface pass can run in the geometry draw. A shared
+   * upstream pass has one step even when multiple group outputs lead back to it. */
+  for (const int i : steps.index_range().drop_front(1)) {
+    const Step &step = steps[i];
+    const bNode &node = *step.node;
+    if (node.type_legacy != NPR_GRAPH_PASS || step.outputs != 1 || node.custom1 != 0 ||
+        node.custom3 != 1.0f ||
+        std::ranges::any_of(step.inputs, [](Image image) { return image.producer > 0; }))
+    {
+      continue;
+    }
+    const auto *shader = reinterpret_cast<const bNodeTree *>(node.id);
+    shader->ensure_topology_cache();
+    if (shader->nodes_by_type("ShaderNodeNPR_PassInput"_ustr).is_empty() &&
+        shader->nodes_by_type("ShaderNodeNPR_RegionInfo"_ustr).is_empty())
+    {
+      geometry = i;
+      break;
+    }
+  }
+}
 
 static void context_tree(const bContext *C, bke::bNodeTreeType *, bNodeTree **tree,
                          ID **id, ID **from)

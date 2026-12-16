@@ -10,7 +10,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_mesh_types.h"
-#include "NOD_shader.h"
+#include "NOD_npr_graph.hh"
 #include "draw_cache.hh"
 #include "draw_common.hh"
 #include "eevee_instance.hh"
@@ -18,146 +18,65 @@
 namespace blender::eevee {
 
 struct DeferredLayer::LocalPlan {
-  struct Image {
-    int producer = -1;
-    int output = 0;
-  };
-  struct Step {
-    const bNode *node = nullptr;
+  using Dependencies = nodes::npr_graph::Dependencies;
+  using Image = Dependencies::Image;
+  struct Step : Dependencies::Step {
     GPUMaterial *shader = nullptr;
-    Vector<Image> inputs;
     Vector<FilterGraphInputHandleData> handles;
-    uint32_t outputs = 0;
     int consumers = 0;
     int reference = -1;
-    int radius = 0;
     int padding = 0;
   };
   Vector<Step> steps;
   Vector<const GPUMaterialAttribute *> attributes;
   Image result;
-  const bNode *geometry_pass = nullptr;
+  int geometry = -1;
   int padding = 0;
 
-  /* A group definition can occur more than once in the dependency graph. */
-  struct Scope {
-    const bNode *caller = nullptr;
-    Scope *parent = nullptr;
-    Map<const bNode *, std::unique_ptr<Scope>> children;
-    Map<const bNode *, int> producers;
-    Set<const bNodeSocket *> visiting;
-  };
-  bool valid = true;
-
-  /* Both image links and parameter defaults follow the same group instance path. */
-  Image resolve(Scope &scope, const bNodeSocket *input, const bNodeSocket **parameter = nullptr)
+  int layer(Image image) const
   {
-    if (parameter && input && input->type == (*parameter)->type) {
-      *parameter = input;
-    }
-    if (!input || !input->is_directly_linked()) {
-      return {};
-    }
-    if (!scope.visiting.add(input)) {
-      valid = false;
-      return {};
-    }
-    const bNodeLink &link = *input->directly_linked_links().first();
-    Image image;
-    if (link.is_used()) {
-      image = resolve_output(scope, *link.fromnode, *link.fromsock, parameter);
-    }
-    scope.visiting.remove(input);
-    return image;
+    return std::popcount(steps[image.producer].outputs & ((1u << image.output) - 1));
   }
 
-  Image resolve_output(Scope &scope,
-                       const bNode &node,
-                       const bNodeSocket &output,
-                       const bNodeSocket **parameter)
+  bool compile(Instance &inst, blender::Material &material, bNodeTree &graph)
   {
-    if (node.is_reroute()) {
-      return resolve(scope, node.inputs.first(), parameter);
+    Dependencies dependencies(graph);
+    if (!dependencies.valid) {
+      inst.info_append_i18n("Invalid interface or recursive dependency in NPR Graph");
+      return false;
     }
-    if (node.is_muted()) {
-      const bNodeSocket *input = output.internal_link_input();
-      return resolve(scope, input ? input : node.inputs.first(), parameter);
+    result = dependencies.result;
+    geometry = dependencies.geometry;
+    if (result.producer <= 0 || result.producer == geometry) {
+      return false;
     }
-    if (node.is_group_input() && scope.caller) {
-      return resolve(*scope.parent,
-                     scope.caller->input_by_identifier(output.identifier_ustr()),
-                     parameter);
-    }
-    if (node.is_group()) {
-      for (const Scope *s = &scope; s; s = s->parent) {
-        if (s->caller && s->caller->id == node.id) {
-          valid = false;
-          return {};
-        }
+    steps.resize(dependencies.steps.size());
+    steps[0].outputs = 1;
+    for (const int i : steps.index_range().drop_front(1)) {
+      Step &step = steps[i];
+      static_cast<Dependencies::Step &>(step) = std::move(dependencies.steps[i]);
+      if (i == geometry) {
+        step.inputs.clear();
+        continue;
       }
-      const auto *group = reinterpret_cast<const bNodeTree *>(node.id);
-      if (!group) {
-        valid = false;
-        return {};
-      }
-      group->ensure_topology_cache();
-      const bNode *end = group->group_output_node();
-      auto &child = scope.children.lookup_or_add_default(&node);
-      if (!child) {
-        child = std::make_unique<Scope>();
-        child->parent = &scope;
-        child->caller = &node;
-      }
-      return resolve(*child,
-                     end ? end->input_by_identifier(output.identifier_ustr()) : nullptr,
-                     parameter);
-    }
-    if (parameter) {
-      valid = false;
-      return {};
-    }
-    if (node.type_legacy == NPR_GRAPH_INPUT || &node == geometry_pass) {
-      return {0, 0};
-    }
-    const bool extend = node.type_legacy == NPR_GRAPH_IMAGE_EXTEND;
-    if ((!extend && (node.type_legacy != NPR_GRAPH_PASS || !node.id)) ||
-        node.input_sockets().size() > FILTER_GRAPH_INPUT_MAX ||
-        output.index() >= FILTER_GRAPH_OUTPUT_MAX)
-    {
-      valid = false;
-      return {};
-    }
-    int index = scope.producers.lookup_default(&node, -1);
-    if (index < 0) {
-      Step step;
-      step.node = &node;
-      if (extend) {
-        const bNodeSocket *radius = &node.input_socket(1);
-        resolve(scope, radius, &radius);
-        step.radius = math::clamp(radius->default_value_typed<bNodeSocketValueInt>()->value, 0, 128);
-        if (step.radius == 0) {
-          return resolve(scope, node.inputs.first());
-        }
+      const bNode &node = *step.node;
+      if (step.sockets.size() > FILTER_GRAPH_INPUT_MAX) {
+        inst.info_append_i18n("NPR Pass '{}': too many inputs", node.name);
+        return false;
       }
       const int reference_id = node.system_properties ?
                                    IDP_group_lookup_int(*node.system_properties, "reference").value_or(0) :
                                    0;
-      for (const bNodeSocket *socket : node.input_sockets()) {
+      for (const int j : step.sockets.index_range()) {
+        const bNodeSocket *socket = step.sockets[j];
+        const Image image = step.inputs[j];
         FilterGraphInputHandleData handle = {};
-        Image image;
-        if (socket->type != SOCK_IMAGE) {
-          if (extend) {
-            continue;
-          }
-          resolve(scope, socket, &socket);
-        }
         switch (socket->type) {
           case SOCK_IMAGE:
-            image = resolve(scope, socket);
             if (image.producer >= 0) {
               if (step.reference < 0 || (reference_id != 0 &&
                   (hash_string(socket->identifier) & 0x7fffffff) == uint(reference_id))) {
-                step.reference = step.inputs.size();
+                step.reference = j;
               }
               steps[image.producer].consumers++;
               handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
@@ -180,15 +99,10 @@ struct DeferredLayer::LocalPlan {
             handle.parameter.x = socket->default_value_typed<bNodeSocketValueBoolean>()->value;
             break;
           default:
-            valid = false;
-            break;
+            inst.info_append_i18n("NPR Pass '{}': invalid input type", node.name);
+            return false;
         }
-        step.inputs.append(image);
         step.handles.append(handle);
-      }
-      if (extend && step.inputs.first().producer < 0) {
-        valid = false;
-        return {};
       }
       if (step.reference >= 0) {
         step.padding = steps[step.inputs[step.reference].producer].padding + step.radius;
@@ -198,44 +112,6 @@ struct DeferredLayer::LocalPlan {
         steps[0].consumers++;
       }
       padding = math::max(padding, step.padding);
-      index = steps.size();
-      scope.producers.add(&node, index);
-      steps.append(std::move(step));
-    }
-    steps[index].outputs |= 1u << output.index();
-    return {index, output.index()};
-  }
-
-  int layer(Image image) const
-  {
-    return std::popcount(steps[image.producer].outputs & ((1u << image.output) - 1));
-  }
-
-  bool compile(Instance &inst, blender::Material &material, bNodeTree &graph)
-  {
-    graph.ensure_topology_cache();
-    const bNode *output = nullptr;
-    for (const bNode *node : graph.nodes_by_type("NPRGraphNodeOutput"_ustr)) {
-      if (!node->is_muted() && (!output || (node->flag & NODE_DO_OUTPUT))) {
-        output = node;
-      }
-    }
-    if (!output) {
-      return false;
-    }
-    Scope root;
-    bool has_local_steps;
-    geometry_pass = npr_graph_geometry_pass(graph, has_local_steps);
-    steps.append_as();
-    steps[0].outputs = 1;
-    result = resolve(root, output->inputs.first());
-    if (!valid || result.producer <= 0) {
-      if (!valid) {
-        inst.info_append_i18n("Invalid interface or recursive dependency in NPR Graph");
-      }
-      return false;
-    }
-    for (Step &step : steps.as_mutable_span().drop_front(1)) {
       if (step.radius) {
         continue;
       }
@@ -430,7 +306,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     auto surface = std::make_shared<Region>();
     surface->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
     surface->offsets.acquire_2d(int2(1), gpu::TextureFormat::SINT_16_16, usage);
-    auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius) {
+    auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius,
+                        bool geometry = false) {
       const char *operation = radius > 0 ? "Extend" : (layer < 0 ? "Extract" : "Composite");
       ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, operation);
       TextureFromPool mask("NPR.Region.RowMask");
@@ -453,9 +330,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("owner_tx", owner ? owner : buffers.hwrt_receiver_id_tx.gpu_texture());
       pass.bind_texture("source_tx", image.gpu_texture(), linear);
       /* Only extraction sees the geometry result. NPR Input keeps the pre-NPR snapshot. */
-      const bool extract_geometry = plan.geometry_pass && layer < 0 && radius == 0;
-      pass.bind_texture("snapshot_tx", extract_geometry ? buffers.combined_tx.gpu_texture() :
-                                                         npr_radiance_input_tx_);
+      pass.bind_texture("snapshot_tx", geometry ? buffers.combined_tx.gpu_texture() :
+                                                 npr_radiance_input_tx_);
       pass.bind_image("combined_img", buffers.combined_tx);
       pass.bind_image("result_img", image.gpu_texture());
       pass.bind_texture("depth_tx", &buffers.depth_tx);
@@ -485,6 +361,10 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     };
     for (const int i : plan.steps.index_range()) {
       const LocalPlan::Step &step = plan.steps[i];
+      if (i == 0 && step.consumers == 0) {
+        continue;
+      }
+      const bool extract = i == 0 || i == plan.geometry;
       Resource &result = resources[i];
       result.remaining = step.consumers;
       result.resolution = size;
@@ -492,7 +372,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       Vector<FilterGraphInputHandleData> handles = step.handles;
       Vector<LocalPlan::Image> images;
       const int reference = step.reference < 0 ? 0 : step.inputs[step.reference].producer;
-      if (i != 0) {
+      if (!extract) {
         result.region = resources[reference].region;
         if (step.node->custom2 == 0) {
           result.resolution = resources[reference].resolution;
@@ -540,8 +420,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       result.bytes = color_bytes(result.resolution, std::popcount(step.outputs));
       live_bytes += result.bytes;
       peak_bytes = math::max(peak_bytes, live_bytes);
-      if (i == 0) {
-        transfer(*result.texture, -1, *surface, *surface, 0);
+      if (extract) {
+        transfer(*result.texture, -1, *surface, *surface, 0, i == plan.geometry);
         continue;
       }
       Texture *source = resources[reference].texture.get();

@@ -162,6 +162,7 @@ set(SRC
   NOD_node_extra_info.hh
   NOD_node_in_compute_context.hh
   NOD_nodes_srna.hh
+  NOD_npr_graph.hh
   NOD_partial_eval.hh
   NOD_principled_npr.hh
   NOD_register.hh

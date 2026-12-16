@@ -43,6 +43,7 @@
 
 #include "UI_resources.hh"
 
+#include "NOD_npr_graph.hh"
 #include "NOD_shader.h"
 #include "NOD_shader_numeric.hh"
 #include "NOD_shader_nodes_inline.hh"
@@ -1113,59 +1114,10 @@ bNodeTree *npr_tree_get(bNodeTree *ntree)
 
 const bNode *npr_graph_geometry_pass(bNodeTree &graph, bool &has_local_steps)
 {
-  has_local_steps = true;
-  bNodeTree *tree = &graph;
-  tree->ensure_topology_cache();
-  const bNode *end = nullptr;
-  for (const bNode *node : tree->nodes_by_type("NPRGraphNodeOutput"_ustr)) {
-    if (!node->is_muted() && (!end || (node->flag & NODE_DO_OUTPUT))) {
-      end = node;
-    }
-  }
-  if (!end || !end->input_socket(0).is_logically_linked()) {
-    return nullptr;
-  }
-  const bNodeSocket *final = end->input_socket(0).logically_linked_sockets().first();
-  const bNodeSocket *output = final;
-  /* A chain rooted in a geometry shader can use the geometry result as its initial image.
-   * A separate Graph Input branch must still read the unmodified snapshot. */
-  Set<const bNode *> visited;
-  while (true) {
-    const bNode &node = output->owner_node();
-    if (!visited.add(&node) || !ELEM(node.type_legacy, NPR_GRAPH_PASS, NPR_GRAPH_IMAGE_EXTEND)) {
-      return nullptr;
-    }
-    const bNodeSocket *previous = nullptr;
-    for (const bNodeSocket *input : node.input_sockets()) {
-      if (input->type != SOCK_IMAGE || !input->is_logically_linked()) {
-        continue;
-      }
-      const bNodeSocket *source = input->logically_linked_sockets().first();
-      if (previous && source != previous) {
-        return nullptr;
-      }
-      previous = source;
-    }
-    if (!previous || previous->owner_node().type_legacy == NPR_GRAPH_INPUT) {
-      break;
-    }
-    output = previous;
-  }
-  const bNode &pass = output->owner_node();
-  if (pass.type_legacy != NPR_GRAPH_PASS || !pass.id || output->index() != 0 ||
-      pass.custom1 != 0 || pass.custom3 != 1.0f)
-  {
-    return nullptr;
-  }
-  auto *shader = reinterpret_cast<bNodeTree *>(pass.id);
-  shader->ensure_topology_cache();
-  if (!shader->nodes_by_type("ShaderNodeNPR_PassInput"_ustr).is_empty() ||
-      !shader->nodes_by_type("ShaderNodeNPR_RegionInfo"_ustr).is_empty())
-  {
-    return nullptr;
-  }
-  has_local_steps = final != output;
-  return &pass;
+  const nodes::npr_graph::Dependencies dependencies(graph);
+  has_local_steps = !dependencies.valid || (dependencies.result.producer > 0 &&
+                                            dependencies.result.producer != dependencies.geometry);
+  return dependencies.geometry < 0 ? nullptr : dependencies.steps[dependencies.geometry].node;
 }
 
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)

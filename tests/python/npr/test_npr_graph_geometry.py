@@ -9,6 +9,7 @@ import bpy
 sys.path.insert(0, os.path.dirname(__file__))
 from test_npr_graph_render import make_pass_tree, render, scene_setup
 from test_npr_graph_profile import descendants
+from test_npr_graph_dependencies import merge_tree
 
 
 def main():
@@ -57,6 +58,34 @@ def main():
     assert render() == baseline
     frame, = json.loads(scene.eevee.performance_profiler_latest_frame)
     assert not any(n['stage'] == 'Deferred.NPRGraph' for n in descendants(frame['views'][0]['tree']))
+    # Fan out the converted geometry shader into two local producers, then join them.
+    branch = graph.nodes.new('NPRGraphNodePass')
+    branch.node_tree = make_pass_tree('Transfer geometry')
+    graph.links.new(first.outputs[0], branch.inputs['Image'])
+    merge = graph.nodes.new('NPRGraphNodePass')
+    merge.node_tree = merge_tree()
+    graph.links.new(branch.outputs[0], merge.inputs['Image'])
+    graph.links.new(local.outputs[0], merge.inputs['Other'])
+    graph.links.new(merge.outputs[0], end.inputs[0])
+    joined = render()
+    for i, pixel in enumerate(joined):
+        expected = .25 * baseline[i] + .75 * original[i]
+        assert abs(pixel - expected) < .002, ('geometry fan-out', i, pixel, expected)
+    # A direct Graph Input branch must still point at the pre-NPR snapshot.
+    start = graph.nodes['NPR Graph Input']
+    graph.links.new(start.outputs[0], merge.inputs['Other'])
+    assert render() == joined
+    group = bpy.data.node_groups.new('Grouped geometry', 'NPRGraphNodeTree')
+    group.interface.new_socket(name='Image', in_out='OUTPUT', socket_type='NodeSocketImage')
+    inner = group.nodes.new('NPRGraphNodePass')
+    inner.node_tree = tree
+    group.links.new(inner.outputs[0], group.nodes.new('NodeGroupOutput').inputs['Image'])
+    call = graph.nodes.new('NPRGraphNodeGroup')
+    call.node_tree = group
+    graph.links.new(call.outputs[0], branch.inputs['Image'])
+    assert render() == joined
+    graph.links.new(call.outputs[0], end.inputs[0])
+    assert render() == baseline
     print('NPR_GRAPH_GEOMETRY_OK')
 
 
