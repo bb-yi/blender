@@ -189,35 +189,32 @@ vec4 gaussian(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e) {
     graph.links.new(second.outputs[0], stage.inputs[0])
 
 
-def distance(graph, sun):
+def sun_mask(graph, sun):
     mask = node(graph, 'ShaderNodeFilterObjectMask', -900, -210, 'Sun')
     mask.object = sun
-    sdf = node(graph, 'EeveeFilterGraphNodeMaskToSDF', -610, -180)
-    graph.links.new(mask.outputs[0], sdf.inputs['Mask'])
-    return sdf
+    return mask.outputs['Mask']
 
 
 def outlines(graph, source, stage, sun):
-    sdf = distance(graph, sun)
-    field = node(graph, 'EeveeFilterGraphNodeAOVInput', -610, -480)
+    mask = sun_mask(graph, sun)
+    field = node(graph, 'EeveeFilterGraphNodeAOVInput', -900, -480)
     field.aov_name = 'Brush Direction'
-    projection = node(graph, 'EeveeFilterGraphNodeWarp', -280, -295, 'Boundary color')
-    projection.mode = 'UV'
+    projection = node(graph, 'EeveeFilterGraphNodeExtend', -480, -295, 'Boundary color')
     graph.links.new(field.outputs['Color'], projection.inputs['Image'])
-    graph.links.new(sdf.outputs['Nearest UV'], projection.inputs['Field'])
-    gradient = node(graph, 'EeveeFilterGraphNodeGradient', -280, -30)
-    graph.links.new(sdf.outputs['Distance'], gradient.inputs['Image'])
-    mat, params, out = material('Contour', [('SDF', 'IMAGE'), ('Field', 'IMAGE'), ('Gradient', 'IMAGE'),
+    graph.links.new(mask, projection.inputs['Mask'])
+    mat, params, out = material('Contour', [('Mask', 'IMAGE'), ('Field', 'IMAGE'),
                                             ('Inner', 'FLOAT'), ('Outer', 'FLOAT'),
                                             ('Offset', 'FLOAT'), ('Strokes', 'FLOAT')])
     t = mat.node_tree
     inp = params.outputs
-    probe = node(t, 'ShaderNodeSeparateXYZ', -520, 510)
-    t.links.new(sample(t, inp['SDF'], -820, 510), probe.inputs[0])
-    unit = node(t, 'ShaderNodeVectorMath', -670, 10, 'Contour normal')
-    unit.operation = 'NORMALIZE'
-    t.links.new(sample(t, inp['Gradient'], -900, 10), unit.inputs[0])
-    direction = unit.outputs[0]
+    probe = node(t, 'ShaderNodeFilterSDF', -820, 510)
+    t.links.new(inp['Mask'], probe.inputs[0])
+    direction = shader(t, 'contour_normal', """
+vec3 contour_normal(float d) {
+  vec2 slope = vec2(dFdx(d), dFdy(d));
+  return vec3(slope / max(length(slope), 0.00001), 0.0);
+}
+""", -725, 10, d=probe.outputs[0])
     shift = node(t, 'ShaderNodeVectorMath', -455, 22, 'Normal offset')
     shift.operation = 'SCALE'
     t.links.new(direction, shift.inputs[0])
@@ -244,8 +241,8 @@ vec4 contour(vec4 base, vec4 shifted, float dist, vec3 normal, vec4 field,
                    insideWidth=inp['Inner'], outsideWidth=inp['Outer'],
                    offsetPixels=inp['Offset'], strokes=inp['Strokes'])
     t.links.new(color, out.inputs['Color'])
-    outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], SDF=sdf.outputs['Distance'],
-                       Gradient=gradient.outputs['Gradient'], Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
+    outline = run_pass(graph, mat, 205, 310, Image=source.outputs[0], Mask=mask,
+                       Field=projection.outputs[0], Inner=2.0, Outer=6.0, Offset=0, Strokes=.35)
     stage.location.x = 630
     graph.links.new(outline.outputs[0], stage.inputs[0])
 
@@ -316,7 +313,7 @@ vec4 combine_grain(vec4 col, vec4 paperValue, vec4 noiseValue, vec4 weights) {
 
 
 def watercolor(graph, source, stage, sun):
-    sdf = distance(graph, sun)
+    mask = sun_mask(graph, sun)
     paper_texture = paper(graph, -885, -520)
     mat, params, out = material('Watercolor Diffusion', [
         ('Depth', 'IMAGE'), ('Paper', 'IMAGE'), ('Water', 'FLOAT'),
@@ -358,10 +355,10 @@ vec4 diffuse_paint(vec4 base, vec4 depth, vec4 paperValue, float water, float bl
                     Depth=source.outputs['Depth Image'], Water=.88, Spread=1.65, Bleed=.81,
                     **{'Depth Guard': .26})
     graph.links.new(body.outputs[0], end.inputs[0])
-    mat, params, out = material('Pigment Composite', [('SDF', 'IMAGE'), ('Grain', 'IMAGE')])
+    mat, params, out = material('Pigment Composite', [('Mask', 'IMAGE'), ('Grain', 'IMAGE')])
     t = mat.node_tree
-    probe = node(t, 'ShaderNodeSeparateXYZ', -560, 45)
-    t.links.new(sample(t, params.outputs['SDF'], -820, 45), probe.inputs[0])
+    probe = node(t, 'ShaderNodeFilterSDF', -560, 45)
+    t.links.new(params.outputs['Mask'], probe.inputs[0])
     pigment = shader(t, 'pigment', """
 vec4 pigment(vec4 col, float dist, vec4 grain) {
   float rim = exp(-abs(dist) * 0.36) * 0.53;
@@ -372,49 +369,11 @@ vec4 pigment(vec4 col, float dist, vec4 grain) {
                      grain=sample(t, params.outputs['Grain'], -560, -208))
     t.links.new(pigment, out.inputs['Color'])
     finish = run_pass(graph, mat, 525, 312, Image=end.outputs[0],
-                      SDF=sdf.outputs['Distance'], Grain=paper_texture)
+                      Mask=mask, Grain=paper_texture)
     graph.links.new(finish.outputs[0], stage.inputs['Image'])
 
 
-def ink(graph, source, stage, sun):
-    """One connected example of all ten image operations without a custom Filter material."""
-    def operation(name, x, y, image):
-        op = node(graph, 'EeveeFilterGraphNode' + name, x, y)
-        op.width = 170
-        graph.links.new(image, op.inputs[0])
-        return op
-
-    source.location = (-1070, 260)
-    mask = node(graph, 'ShaderNodeFilterObjectMask', -1070, -180, 'Sun')
-    mask.object = sun
-    grow = operation('DilateErode', -825, -180, mask.outputs[0])
-    grow.inputs['Distance'].default_value = 2
-    sdf = operation('MaskToSDF', -598, -180, grow.outputs[0])
-    gradient = operation('Gradient', -374, -180, sdf.outputs['Distance'])
-    extend = operation('Extend', -816, 260, source.outputs[0])
-    extend.inputs['Distance'].default_value = 5
-    graph.links.new(mask.outputs[0], extend.inputs['Mask'])
-    warp = operation('Warp', -98, 260, extend.outputs[0])
-    graph.links.new(gradient.outputs['Gradient'], warp.inputs['Field'])
-    warp.inputs['Scale'].default_value = 2.5
-    smooth = operation('BilateralBlur', 126, 260, warp.outputs[0])
-    smooth.inputs['Radius'].default_value = 2
-    smooth.inputs['Threshold'].default_value = .025
-    graph.links.new(source.outputs['Depth Image'], smooth.inputs['Guide'])
-    kuwahara = operation('Kuwahara', 362, 260, smooth.outputs[0])
-    kuwahara.mode = 'ANISOTROPIC'
-    kuwahara.inputs['Radius'].default_value = 3
-    tensor = operation('StructureTensor', 362, -120, smooth.outputs[0])
-    strokes = operation('DirectionalBlur', 615, 260, kuwahara.outputs[0])
-    graph.links.new(tensor.outputs['Direction'], strokes.inputs['Field'])
-    strokes.inputs['Distance'].default_value = 12
-    finish = operation('Blur', 848, 260, strokes.outputs[0])
-    finish.inputs['Radius'].default_value = 2
-    stage.location = (1100, 260)
-    graph.links.new(finish.outputs[0], stage.inputs[0])
-
-
-for case in [gaussian, outlines, textures, watercolor, ink]:
+for case in [gaussian, outlines, textures, watercolor]:
     graph, source, stage, sun = source_scene()
     case(graph, source, stage, sun)
     refresh_tree(graph)

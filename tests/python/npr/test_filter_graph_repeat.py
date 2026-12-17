@@ -123,25 +123,26 @@ else:
             reference = render(f'unrolled_{i + 1}')
             np.testing.assert_array_equal(results[i + 1], reference)
 
-    # A native algorithm is also a valid body. Start with an empty field, which
-    # alternates between positive and negative diagonal distances at threshold .5.
+    # Extend uses a separate read-only mask and preserves a uniform feedback image.
     graph.nodes.clear()
     canvas = graph.nodes.new('EeveeFilterGraphNodeCreateImage')
-    canvas.format = 'R32F'
+    canvas.format = 'RGBA32F'
+    canvas.inputs['Value'].default_value = (.25, .5, .75, 1)
     begin = graph.nodes.new('GeometryNodeRepeatInput')
     end = graph.nodes.new('GeometryNodeRepeatOutput')
     begin.pair_with_output(end)
     graph.links.new(canvas.outputs[0], begin.inputs[1])
-    sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
-    graph.links.new(begin.outputs[1], sdf.inputs['Mask'])
-    graph.links.new(sdf.outputs['Distance'], end.inputs[0])
+    extend = graph.nodes.new('EeveeFilterGraphNodeExtend')
+    graph.links.new(begin.outputs[1], extend.inputs['Image'])
+    graph.links.new(canvas.outputs[0], extend.inputs['Mask'])
+    graph.links.new(extend.outputs[0], end.inputs[0])
     stage = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
     stage.execution_stage = 'BEFORE_COMPOSITE'
     stage.is_active_output = True
     graph.links.new(end.outputs[0], stage.inputs[0])
-    for n, expected_red in [(0, 0), (1, 80), (3, 80)]:
+    for n in (0, 1, 3):
         begin.inputs['Iterations'].default_value = n
-        near(center(render(f'native_body_{n}')), [expected_red, 0, 0])
+        near(center(render(f'native_body_{n}')), [.25, .5, .75])
 
     # Swap two numeric states, one of each type, with no GPU work in the loop.
     end.repeat_items.clear()

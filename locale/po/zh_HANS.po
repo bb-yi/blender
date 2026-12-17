@@ -168244,6 +168244,234 @@ msgstr "宏定义"
 msgid "Depth Edge Width"
 msgstr "深度边缘宽度"
 
+msgid "Object Mask"
+msgstr "物体遮罩"
+
+msgid "Mask to SDF"
+msgstr "遮罩转 SDF"
+
+msgid "Create Image"
+msgstr "创建图像"
+
+msgid "Zero-based pixel coordinates"
+msgstr "从零开始的像素坐标"
+
+msgid "Full-resolution object coverage from the current Cryptomatte buffer"
+msgstr "从当前 Cryptomatte 缓冲区读取全分辨率物体覆盖范围"
+
+msgid "Initialize a temporary GPU image for this graph execution"
+msgstr "为本次节点图执行初始化一张临时 GPU 图像"
+
+msgid "Resample an image to the specified pixel dimensions"
+msgstr "将图像重采样到指定的像素尺寸"
+
+msgid "Use a two-dimensional Blender image at its source resolution"
+msgstr "按原始分辨率使用 Blender 二维图像"
+
+msgid "Dimensions of the current render stage in pixels"
+msgstr "当前渲染阶段的像素尺寸"
+
+msgid "Read image dimensions before resampling for a pass"
+msgstr "读取为 Pass 重采样之前的图像尺寸"
+
+msgid "Normalized width and height of one source pixel"
+msgstr "源图像中一个像素的归一化宽度和高度"
+
+msgid "Image handle"
+msgstr "图像句柄"
+
+msgid "Floating point value"
+msgstr "浮点数值"
+
+msgid "Whole number"
+msgstr "整数值"
+
+msgid "Three components"
+msgstr "三个分量"
+
+msgid "RGBA color"
+msgstr "RGBA 颜色"
+
+msgid "Type of the pass input"
+msgstr "Pass 输入类型"
+
+msgid "How the input value is presented in each pass"
+msgstr "输入值在每个 Pass 中的显示方式"
+
+msgid "Initial value for new pass instances"
+msgstr "新建 Pass 实例的初始值"
+
+msgid "Tooltip for the pass input"
+msgstr "Pass 输入的工具提示"
+
+msgid "Pass input range"
+msgstr "Pass 输入范围"
+
+msgid "Use the current render stage dimensions"
+msgstr "使用当前渲染阶段的尺寸"
+
+msgid "Use the reference image dimensions"
+msgstr "使用参照图像的尺寸"
+
+msgid "Specify width and height in pixels"
+msgstr "以像素为单位指定宽度和高度"
+
+msgid "Source of image dimensions"
+msgstr "图像尺寸来源"
+
+msgid "Source image for the filter graph"
+msgstr "滤镜图的源图像"
+
+msgid "Number and precision of stored channels"
+msgstr "存储通道的数量和精度"
+
+msgid "One half-precision channel"
+msgstr "单个半精度通道"
+
+msgid "Two half-precision channels"
+msgstr "两个半精度通道"
+
+msgid "Four half-precision channels"
+msgstr "四个半精度通道"
+
+msgid "One single-precision channel"
+msgstr "单个单精度通道"
+
+msgid "Two single-precision channels"
+msgstr "两个单精度通道"
+
+msgid "Four single-precision channels"
+msgstr "四个单精度通道"
+
+msgid "Error: Invalid Filter Graph cycle or Repeat Zone connection"
+msgstr "错误：滤镜图中存在非法循环或重复区连线"
+
+msgid "Error: Filter Repeat Zones must be paired and cannot be nested"
+msgstr "错误：滤镜重复区必须配对，且不能嵌套"
+
+msgid "Error: Stage and AOV outputs must be outside the Repeat Zone"
+msgstr "错误：阶段输出和 AOV 输出必须位于重复区外部"
+
+msgid "Error: A Filter Pass in a Repeat Zone cannot write an AOV"
+msgstr "错误：重复区内的滤镜 Pass 无法写入 AOV"
+
+msgid "Error: Invalid link leaving Filter Repeat Zone"
+msgstr "错误：滤镜重复区存在非法的跨区输出连线"
+
+msgid "Error: Filter Repeat iterations must be between 0 and 1024"
+msgstr "错误：滤镜重复次数必须在 0 到 1024 之间"
+
+msgid "Error: Missing initial state in Filter Repeat Zone"
+msgstr "错误：滤镜重复区缺少初始状态"
+
+msgid "Error: Repeat '{}' feedback must match the initial image size and format"
+msgstr "错误：重复区“{}”反馈的图像尺寸和格式必须与初始图像一致"
+
+msgid "Error: Object Mask exceeds 512 objects"
+msgstr "错误：物体遮罩超出 512 个物体的上限"
+
+msgid "Error: Mask to SDF requires a mask up to 32768 pixels per side"
+msgstr "错误：遮罩转 SDF 需要每边不超过 32768 像素的遮罩"
+
+msgid "Error: Image Texture requires a two-dimensional image"
+msgstr "错误：图像纹理需要二维图像"
+
+msgid "Error: Could not load Filter Graph image"
+msgstr "错误：无法加载滤镜图图像"
+
+msgid "Error: Invalid Filter Graph image dimensions"
+msgstr "错误：滤镜图的图像尺寸无效"
+
+msgid "Error: Invalid Create Image value or format"
+msgstr "错误：创建图像的初始值或格式无效"
+
+msgid "Error: Missing Filter Graph switch condition"
+msgstr "错误：滤镜图缺少切换条件"
+
+msgid "Error: Missing Filter Graph switch value"
+msgstr "错误：滤镜图缺少切换输入值"
+
+msgid "Error: Could not evaluate Filter Graph value"
+msgstr "错误：无法计算滤镜图中的数值"
+
+msgid "Error: Missing Filter Pass parameter"
+msgstr "错误：缺少滤镜 Pass 参数"
+
+msgid "Error: Invalid Filter Pass output format"
+msgstr "错误：滤镜 Pass 输出格式无效"
+
+msgid "Error: Invalid Filter Pass output socket"
+msgstr "错误：滤镜 Pass 输出插槽无效"
+
+msgid "Error: Filter Graph exceeds the GPU texture array layer limit"
+msgstr "错误：滤镜图超出了 GPU 纹理数组层数限制"
+
+msgid "Error: Filter Pass '{}' exceeds the output layer limit"
+msgstr "错误：滤镜 Pass “{}” 超出输出层数限制"
+
+msgid "Read images and per-instance parameters from the invoking Filter Pass"
+msgstr "读取调用此材质的滤镜 Pass 提供的图像和实例参数"
+
+msgid "Error: Filter Pass '{}' exceeds 32 images or 32 parameters"
+msgstr "错误：滤镜 Pass “{}”超出 32 张图像或 32 个参数的上限"
+
+msgid "Error: Filter Pass '{}' requires a compiled Filter Material"
+msgstr "错误：滤镜 Pass “{}”需要已编译的滤镜材质"
+
+msgid "Error: Invalid Filter Graph dependency or unsupported node"
+msgstr "错误：滤镜图依赖关系无效或存在不支持的节点"
+
+msgid "Use nearest sampling and preserve the fourth channel as numeric data"
+msgstr "使用最近邻采样，并将第四通道作为数值数据保留"
+
+msgid "Carry colors or data from the closest masked boundary up to the specified distance"
+msgstr "在指定距离内延伸最近遮罩边界处的颜色或数据"
+
+msgid "Image Processing"
+msgstr "图像处理"
+
+msgid "Error: Missing input image on '{}'"
+msgstr "错误：“{}”缺少输入图像"
+
+msgid "Error: Could not prepare inputs for '{}'"
+msgstr "错误：无法准备“{}”的输入图像"
+
+msgid "Error: Invalid image processing parameters on '{}'"
+msgstr "错误：“{}”的图像处理参数无效"
+
+msgid "Scene Input"
+msgstr "场景输入"
+
+msgid "Split Lighting"
+msgstr "直接光与间接光"
+
+msgid "Geometry Line Image"
+msgstr "几何线条图像"
+
+msgctxt "Filter Channels"
+msgid "Common"
+msgstr "常用"
+
+msgctxt "Filter Channels"
+msgid "Image"
+msgstr "合并结果"
+
+msgctxt "Filter Channels"
+msgid "Color Image"
+msgstr "合并结果"
+
+msgid "Add Channel"
+msgstr "添加通道"
+
+msgid "Channel Override"
+msgstr "通道覆盖"
+
+msgid "Specular Light"
+msgstr "高光光线"
+
+msgid "Add or remove a stage override. Unconnected overrides clear the channel"
+msgstr "添加或移除阶段通道覆盖。已添加但未连接的通道会被清空"
+
 msgid "Depth Image"
 msgstr "深度图像"
 
@@ -172082,306 +172310,3 @@ msgstr "相位混合"
 
 msgid "Blend between Anisotropy (0) and Secondary Anisotropy (1)"
 msgstr "设为 0 时仅使用原各向异性，设为 1 时仅使用第二各向异性，中间值按比例混合"
-
-msgid "Object Mask"
-msgstr "物体遮罩"
-
-msgid "Mask to SDF"
-msgstr "遮罩转 SDF"
-
-msgid "Nearest UV"
-msgstr "最近点 UV"
-
-msgid "Create Image"
-msgstr "创建图像"
-
-msgid "Zero-based pixel coordinates"
-msgstr "从零开始的像素坐标"
-
-msgid "Full-resolution object coverage from the current Cryptomatte buffer"
-msgstr "从当前 Cryptomatte 缓冲区读取全分辨率物体覆盖范围"
-
-msgid "Compute signed pixel distance and nearest boundary coordinates"
-msgstr "计算带符号的像素距离和最近边界坐标"
-
-msgid "Distance in source pixels, negative inside, zero on the inner boundary"
-msgstr "以源图像像素为单位的距离，内部为负，内侧边界为零"
-
-msgid "Nearest boundary pixel center, or (-1, -1) for a uniform mask"
-msgstr "最近边界像素的中心坐标，均匀遮罩返回 (-1, -1)"
-
-msgid "Initialize a temporary GPU image for this graph execution"
-msgstr "为本次节点图执行初始化一张临时 GPU 图像"
-
-msgid "Resample an image to the specified pixel dimensions"
-msgstr "将图像重采样到指定的像素尺寸"
-
-msgid "Use a two-dimensional Blender image at its source resolution"
-msgstr "按原始分辨率使用 Blender 二维图像"
-
-msgid "Dimensions of the current render stage in pixels"
-msgstr "当前渲染阶段的像素尺寸"
-
-msgid "Read image dimensions before resampling for a pass"
-msgstr "读取为 Pass 重采样之前的图像尺寸"
-
-msgid "Normalized width and height of one source pixel"
-msgstr "源图像中一个像素的归一化宽度和高度"
-
-msgid "Image handle"
-msgstr "图像句柄"
-
-msgid "Floating point value"
-msgstr "浮点数值"
-
-msgid "Whole number"
-msgstr "整数值"
-
-msgid "Three components"
-msgstr "三个分量"
-
-msgid "RGBA color"
-msgstr "RGBA 颜色"
-
-msgid "Type of the pass input"
-msgstr "Pass 输入类型"
-
-msgid "How the input value is presented in each pass"
-msgstr "输入值在每个 Pass 中的显示方式"
-
-msgid "Initial value for new pass instances"
-msgstr "新建 Pass 实例的初始值"
-
-msgid "Tooltip for the pass input"
-msgstr "Pass 输入的工具提示"
-
-msgid "Pass input range"
-msgstr "Pass 输入范围"
-
-msgid "Use the current render stage dimensions"
-msgstr "使用当前渲染阶段的尺寸"
-
-msgid "Use the reference image dimensions"
-msgstr "使用参照图像的尺寸"
-
-msgid "Specify width and height in pixels"
-msgstr "以像素为单位指定宽度和高度"
-
-msgid "Source of image dimensions"
-msgstr "图像尺寸来源"
-
-msgid "Source image for the filter graph"
-msgstr "滤镜图的源图像"
-
-msgid "Number and precision of stored channels"
-msgstr "存储通道的数量和精度"
-
-msgid "One half-precision channel"
-msgstr "单个半精度通道"
-
-msgid "Two half-precision channels"
-msgstr "两个半精度通道"
-
-msgid "Four half-precision channels"
-msgstr "四个半精度通道"
-
-msgid "One single-precision channel"
-msgstr "单个单精度通道"
-
-msgid "Two single-precision channels"
-msgstr "两个单精度通道"
-
-msgid "Four single-precision channels"
-msgstr "四个单精度通道"
-
-msgid "Error: Invalid Filter Graph cycle or Repeat Zone connection"
-msgstr "错误：滤镜图中存在非法循环或重复区连线"
-
-msgid "Error: Filter Repeat Zones must be paired and cannot be nested"
-msgstr "错误：滤镜重复区必须配对，且不能嵌套"
-
-msgid "Error: Stage and AOV outputs must be outside the Repeat Zone"
-msgstr "错误：阶段输出和 AOV 输出必须位于重复区外部"
-
-msgid "Error: A Filter Pass in a Repeat Zone cannot write an AOV"
-msgstr "错误：重复区内的滤镜 Pass 无法写入 AOV"
-
-msgid "Error: Invalid link leaving Filter Repeat Zone"
-msgstr "错误：滤镜重复区存在非法的跨区输出连线"
-
-msgid "Error: Filter Repeat iterations must be between 0 and 1024"
-msgstr "错误：滤镜重复次数必须在 0 到 1024 之间"
-
-msgid "Error: Missing initial state in Filter Repeat Zone"
-msgstr "错误：滤镜重复区缺少初始状态"
-
-msgid "Error: Repeat '{}' feedback must match the initial image size and format"
-msgstr "错误：重复区“{}”反馈的图像尺寸和格式必须与初始图像一致"
-
-msgid "Error: Object Mask exceeds 512 objects"
-msgstr "错误：物体遮罩超出 512 个物体的上限"
-
-msgid "Error: Mask to SDF requires a mask up to 32768 pixels per side"
-msgstr "错误：遮罩转 SDF 需要每边不超过 32768 像素的遮罩"
-
-msgid "Error: Image Texture requires a two-dimensional image"
-msgstr "错误：图像纹理需要二维图像"
-
-msgid "Error: Could not load Filter Graph image"
-msgstr "错误：无法加载滤镜图图像"
-
-msgid "Error: Invalid Filter Graph image dimensions"
-msgstr "错误：滤镜图的图像尺寸无效"
-
-msgid "Error: Invalid Create Image value or format"
-msgstr "错误：创建图像的初始值或格式无效"
-
-msgid "Error: Missing Filter Graph switch condition"
-msgstr "错误：滤镜图缺少切换条件"
-
-msgid "Error: Missing Filter Graph switch value"
-msgstr "错误：滤镜图缺少切换输入值"
-
-msgid "Error: Could not evaluate Filter Graph value"
-msgstr "错误：无法计算滤镜图中的数值"
-
-msgid "Error: Missing Filter Pass parameter"
-msgstr "错误：缺少滤镜 Pass 参数"
-
-msgid "Error: Invalid Filter Pass output format"
-msgstr "错误：滤镜 Pass 输出格式无效"
-
-msgid "Error: Invalid Filter Pass output socket"
-msgstr "错误：滤镜 Pass 输出插槽无效"
-
-msgid "Error: Filter Graph exceeds the GPU texture array layer limit"
-msgstr "错误：滤镜图超出了 GPU 纹理数组层数限制"
-
-msgid "Error: Filter Pass '{}' exceeds the output layer limit"
-msgstr "错误：滤镜 Pass “{}” 超出输出层数限制"
-
-msgid "Read images and per-instance parameters from the invoking Filter Pass"
-msgstr "读取调用此材质的滤镜 Pass 提供的图像和实例参数"
-
-msgid "Error: Filter Pass '{}' exceeds 32 images or 32 parameters"
-msgstr "错误：滤镜 Pass “{}”超出 32 张图像或 32 个参数的上限"
-
-msgid "Error: Filter Pass '{}' requires a compiled Filter Material"
-msgstr "错误：滤镜 Pass “{}”需要已编译的滤镜材质"
-
-msgid "Error: Invalid Filter Graph dependency or unsupported node"
-msgstr "错误：滤镜图依赖关系无效或存在不支持的节点"
-
-msgid "Use nearest sampling and preserve the fourth channel as numeric data"
-msgstr "使用最近邻采样，并将第四通道作为数值数据保留"
-
-msgid "Blur with a separable Gaussian or box kernel"
-msgstr "使用可分离的高斯核或方框核进行模糊"
-
-msgid "Expand positive distances or shrink negative distances using a circular mask kernel"
-msgstr "以圆形核处理遮罩，正值膨胀，负值腐蚀"
-
-msgid "Carry colors or data from the closest masked boundary up to the specified distance"
-msgstr "在指定距离内延伸最近遮罩边界处的颜色或数据"
-
-msgid "Sample the image using a displacement field or absolute UV coordinates"
-msgstr "按位移场或绝对 UV 坐标采样图像"
-
-msgid "Measure horizontal and vertical changes and their magnitude in source pixels"
-msgstr "按源图像像素计算水平和垂直变化及梯度幅值"
-
-msgid "Smooth pixels while preserving edges in the image or a separate guide"
-msgstr "根据颜色变化估算局部笔触方向和一致性"
-
-msgid "Estimate local stroke direction and coherence from color variation"
-msgstr "平滑图像，并保留输入图像或引导图中的边缘"
-
-msgid "Smooth color regions with a classic or anisotropic Kuwahara filter"
-msgstr "使用经典或各向异性桑原滤镜平滑颜色区域"
-
-msgid "Blur along a constant direction or a per-pixel vector field"
-msgstr "沿固定方向或逐像素矢量场模糊图像"
-
-msgid "Dilate / Erode"
-msgstr "膨胀 / 腐蚀"
-
-msgid "Image Processing"
-msgstr "图像处理"
-
-msgid "Structure Tensor"
-msgstr "结构张量"
-
-msgid "Coherence"
-msgstr "一致性"
-
-msgid "Central Difference"
-msgstr "中心差分"
-
-msgid "Image processing method"
-msgstr "图像处理方法"
-
-msgid "Positive pixels expand the mask, negative pixels contract it"
-msgstr "正值向外扩展遮罩，负值向内收缩，单位为像素"
-
-msgid "XY displacement in pixels or absolute UV coordinates"
-msgstr "以像素为单位的 XY 位移或绝对 UV 坐标"
-
-msgid "Signed XY derivative in the red and green channels"
-msgstr "红色和绿色通道中带符号的 XY 导数"
-
-msgid "Length of the gradient in the red channel"
-msgstr "红色通道中的梯度长度"
-
-msgid "Optional edge guide, defaults to the input image"
-msgstr "可选的边缘引导图，默认使用输入图像"
-
-msgid "Unit tangent along the direction of least change"
-msgstr "沿变化最小方向的单位切向量"
-
-msgid "Directional confidence from zero to one"
-msgstr "从零到一的方向置信度"
-
-msgid "Optional per-pixel direction in the red and green channels"
-msgstr "可选的逐像素方向，由红色和绿色通道提供"
-
-msgid "Error: Missing input image on '{}'"
-msgstr "错误：“{}”缺少输入图像"
-
-msgid "Error: Could not prepare inputs for '{}'"
-msgstr "错误：无法准备“{}”的输入图像"
-
-msgid "Error: Invalid image processing parameters on '{}'"
-msgstr "错误：“{}”的图像处理参数无效"
-
-msgid "Scene Input"
-msgstr "场景输入"
-
-msgid "Split Lighting"
-msgstr "直接光与间接光"
-
-msgid "Geometry Line Image"
-msgstr "几何线条图像"
-
-msgctxt "Filter Channels"
-msgid "Common"
-msgstr "常用"
-
-msgctxt "Filter Channels"
-msgid "Image"
-msgstr "合并结果"
-
-msgctxt "Filter Channels"
-msgid "Color Image"
-msgstr "合并结果"
-
-msgid "Add Channel"
-msgstr "添加通道"
-
-msgid "Channel Override"
-msgstr "通道覆盖"
-
-msgid "Specular Light"
-msgstr "高光光线"
-
-msgid "Add or remove a stage override. Unconnected overrides clear the channel"
-msgstr "添加或移除阶段通道覆盖。已添加但未连接的通道会被清空"

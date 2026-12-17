@@ -4,7 +4,7 @@
 
 #include "infos/eevee_filter_material_infos.hh"
 
-COMPUTE_SHADER_CREATE_INFO(eevee_filter_sdf_resolve)
+COMPUTE_SHADER_CREATE_INFO(eevee_filter_sdf_distance)
 
 void main()
 {
@@ -15,14 +15,7 @@ void main()
   }
   int2 closest = texelFetch(nearest_tx, p, 0).xy;
   bool valid = closest.x >= 0;
-  float2 value = float2(closest);
-  if (output_kind == 0) {
-    bool inside = texelFetch(mask_tx, int3(p, mask_layer), 0).r >= threshold;
-    float dist = valid ? length(float2(p - closest)) : length(float2(size));
-    value = float2(inside ? -dist : dist, 0.0f);
-  }
-  else if (valid) {
-    value = (value + 0.5f) / float2(size);
-  }
-  imageStore(result_img, int3(p, 0), float4(value, 0.0f, 1.0f));
+  bool inside = texelFetch(mask_tx, int3(p, mask_layer), 0).r >= threshold;
+  float dist = valid ? length(float2(p - closest)) : length(float2(size));
+  imageStore(result_img, int3(p, 0), float4(inside ? -dist : dist));
 }

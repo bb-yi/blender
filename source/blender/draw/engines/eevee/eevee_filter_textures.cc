@@ -21,11 +21,6 @@ void FilterMaterialModule::GraphTexturePool::record_peak(const uint64_t scratch_
     return;
   }
   uint64_t bytes = scratch_bytes;
-  for (const auto &item : blur_weights.items()) {
-    if (item.value.used) {
-      bytes += (item.key.x + 1) * sizeof(float);
-    }
-  }
   for (const auto &entry : entries) {
     if (entry.live) {
       bytes += uint64_t(entry.extent.x) * entry.extent.y * entry.layers *
@@ -46,10 +41,6 @@ void FilterMaterialModule::reset_graph_texture_pool(const int2 stage_extent,
   pool.profiling = profile && profile[0] == '1';
   pool.allocations = pool.copies = pool.resamples = pool.dispatches = 0;
   pool.peak_live_bytes = 0;
-  pool.blur_weights.remove_if([](const auto &item) { return !item.value.used; });
-  for (auto &weights : pool.blur_weights.values()) {
-    weights.used = false;
-  }
   if (pool.stage_extent != stage_extent) {
     pool.entries.clear();
     pool.stage_extent = stage_extent;

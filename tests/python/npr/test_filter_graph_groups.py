@@ -29,10 +29,11 @@ output.inputs['Alpha'].default_value = 1
 
 graph, effect, stage = attach_filter_material(mat, scene_socket='Color Image')
 effect.inputs['Gain'].default_value = .5
-blur = graph.nodes.new('EeveeFilterGraphNodeBlur')
-blur.inputs['Radius'].default_value = 2
-graph.links.new(effect.outputs[0], blur.inputs[0])
-graph.links.new(blur.outputs[0], stage.inputs[0])
+resize = graph.nodes.new('EeveeFilterGraphNodeResize')
+resize.inputs['Width'].default_value = 32
+resize.inputs['Height'].default_value = 24
+graph.links.new(effect.outputs[0], resize.inputs[0])
+graph.links.new(resize.outputs[0], stage.inputs[0])
 near(center(render('flat')), [.5] * 3)
 area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
 area.type = 'NODE_EDITOR'
@@ -43,7 +44,7 @@ space.node_tree = graph
 region = next(r for r in area.regions if r.type == 'WINDOW')
 with bpy.context.temp_override(area=area, region=region):
     bpy.ops.node.select_all(action='DESELECT')
-    effect.select = blur.select = True
+    effect.select = resize.select = True
     graph.nodes.active = effect
     pass_kind = effect.bl_idname
     assert bpy.ops.node.group_make.poll(), 'Ctrl+G is unavailable in the Filter Graph'

@@ -487,121 +487,6 @@ static void graph_node_type_base(bke::bNodeType &ntype,
   ntype.gather_link_search_ops = nodes::search_link_ops_for_basic_node;
 }
 
-static void declare_operation(NodeDeclarationBuilder &b)
-{
-  const bNode *node = b.node_or_null();
-  if (!node) {
-    return;
-  }
-  using Op = FilterGraphOperation;
-  const Op operation = filter_graph_operation(*node);
-  if (operation == Op::DilateErode) {
-    b.add_input<decl::Image>("Mask"_ustr);
-    b.add_input<decl::Int>("Distance"_ustr)
-        .default_value(1)
-        .min(-256)
-        .max(256)
-        .description("Positive pixels expand the mask, negative pixels contract it");
-    b.add_output<decl::Image>("Mask"_ustr);
-    return;
-  }
-
-  b.add_input<decl::Image>("Image"_ustr);
-  switch (operation) {
-    case Op::Blur:
-      b.add_input<decl::Int>("Radius"_ustr).default_value(4).min(0).max(2048);
-      break;
-    case Op::Extend:
-      b.add_input<decl::Image>("Mask"_ustr);
-      b.add_input<decl::Float>("Distance"_ustr).default_value(32.0f).min(0.0f);
-      b.add_input<decl::Float>("Threshold"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
-      break;
-    case Op::Warp:
-      b.add_input<decl::Image>("Field"_ustr)
-          .description("XY displacement in pixels or absolute UV coordinates");
-      b.add_input<decl::Float>("Scale"_ustr).default_value(1.0f);
-      break;
-    case Op::Gradient:
-      b.add_input<decl::Int>("Radius"_ustr).default_value(1).min(1).max(2048);
-      b.add_output<decl::Image>("Gradient"_ustr)
-          .description("Signed XY derivative in the red and green channels");
-      b.add_output<decl::Image>("Magnitude"_ustr)
-          .description("Length of the gradient in the red channel");
-      return;
-    case Op::BilateralBlur:
-      b.add_input<decl::Image>("Guide"_ustr)
-          .description("Optional edge guide, defaults to the input image");
-      b.add_input<decl::Int>("Radius"_ustr).default_value(3).min(0).max(64);
-      b.add_input<decl::Float>("Threshold"_ustr).default_value(0.1f).min(0.0f);
-      break;
-    case Op::StructureTensor:
-      b.add_input<decl::Int>("Smoothing"_ustr).default_value(3).min(0).max(128);
-      b.add_output<decl::Image>("Direction"_ustr)
-          .description("Unit tangent along the direction of least change");
-      b.add_output<decl::Image>("Coherence"_ustr)
-          .description("Directional confidence from zero to one");
-      return;
-    case Op::Kuwahara:
-      b.add_input<decl::Int>("Radius"_ustr).default_value(4).min(0).max(64);
-      b.add_input<decl::Int>("Smoothing"_ustr).default_value(3).min(0).max(128);
-      b.add_input<decl::Float>("Sharpness"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
-      b.add_input<decl::Float>("Eccentricity"_ustr).default_value(1.0f).min(0.0f).max(2.0f);
-      break;
-    case Op::DirectionalBlur:
-      b.add_input<decl::Image>("Field"_ustr)
-          .description("Optional per-pixel direction in the red and green channels");
-      b.add_input<decl::Vector>("Direction"_ustr).default_value({1.0f, 0.0f, 0.0f});
-      b.add_input<decl::Float>("Distance"_ustr).default_value(8.0f).min(0.0f);
-      b.add_input<decl::Int>("Samples"_ustr).default_value(9).min(1).max(256);
-      break;
-    default:
-      BLI_assert_unreachable();
-      break;
-  }
-  b.add_output<decl::Image>("Image"_ustr);
-}
-
-static void register_operations()
-{
-  static bke::bNodeType types[ARRAY_SIZE(filter_graph_operations)];
-  for (const int i : IndexRange(ARRAY_SIZE(filter_graph_operations))) {
-    const FilterGraphOperationInfo &info = filter_graph_operations[i];
-    bke::bNodeType &type = types[i];
-    graph_node_type_base(type, info.idname);
-    /* Old graphs still need their original sockets and execution semantics. */
-    if (info.operation != FilterGraphOperation::Extend) {
-      type.add_ui_poll = [](const bContext *) { return false; };
-    }
-    type.ui_name = info.name;
-    type.ui_description = info.description;
-    type.nclass = NODE_CLASS_OP_FILTER;
-    type.declare = declare_operation;
-    if (info.operation == FilterGraphOperation::Warp) {
-      type.updatefunc = [](bNodeTree *tree, bNode *node) {
-        bke::node_set_socket_availability(*tree, node->input_socket(2), node->custom1 == 0);
-      };
-    }
-    if (info.operation == FilterGraphOperation::Kuwahara) {
-      type.updatefunc = [](bNodeTree *tree, bNode *node) {
-        for (const int i : IndexRange(2, 3)) {
-          bke::node_set_socket_availability(*tree, node->input_socket(i), node->custom1 == 1);
-        }
-      };
-    }
-    if (ELEM(info.operation,
-             FilterGraphOperation::Blur,
-             FilterGraphOperation::Kuwahara,
-             FilterGraphOperation::Warp,
-             FilterGraphOperation::Gradient))
-    {
-      type.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
-        layout.prop(ptr, "mode", UI_ITEM_NONE, "", ICON_NONE);
-      };
-    }
-    bke::node_register_type(type);
-  }
-}
-
 static void declare_image_size(NodeDeclarationBuilder &b)
 {
   b.add_input<decl::Int>("Width"_ustr).min(1).default_value(1024);
@@ -1164,22 +1049,20 @@ StructRNA **EeveeFilterGraphMaterialItemsAccessor::item_srna =
 void register_node_type_eevee_filter_graph_images()
 {
   namespace file_ns = nodes::node_filter_graph_nodes_cc;
-  file_ns::register_operations();
-  static bke::bNodeType sdf;
-  file_ns::graph_node_type_base(sdf, "EeveeFilterGraphNodeMaskToSDF");
-  sdf.add_ui_poll = [](const bContext *) { return false; };
-  sdf.ui_name = "Mask to SDF";
-  sdf.ui_description = "Compute signed pixel distance and nearest boundary coordinates";
-  sdf.nclass = NODE_CLASS_CONVERTER;
-  sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
+  static bke::bNodeType extend;
+  file_ns::graph_node_type_base(extend, "EeveeFilterGraphNodeExtend");
+  extend.ui_name = "Extend";
+  extend.ui_description =
+      "Carry colors or data from the closest masked boundary up to the specified distance";
+  extend.nclass = NODE_CLASS_OP_FILTER;
+  extend.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr);
     b.add_input<nodes::decl::Image>("Mask"_ustr);
+    b.add_input<nodes::decl::Float>("Distance"_ustr).default_value(32.0f).min(0.0f);
     b.add_input<nodes::decl::Float>("Threshold"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
-    b.add_output<nodes::decl::Image>("Distance"_ustr, "SDF"_ustr)
-        .description("Distance in source pixels, negative inside, zero on the inner boundary");
-    b.add_output<nodes::decl::Image>("Nearest UV"_ustr)
-        .description("Nearest boundary pixel center, or (-1, -1) for a uniform mask");
+    b.add_output<nodes::decl::Image>("Image"_ustr);
   };
-  bke::node_register_type(sdf);
+  bke::node_register_type(extend);
 
   static bke::bNodeType create;
   file_ns::graph_node_type_base(create, "EeveeFilterGraphNodeCreateImage");

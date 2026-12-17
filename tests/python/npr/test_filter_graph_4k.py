@@ -31,22 +31,23 @@ out = tree.nodes.new('ShaderNodeOutputFilter')
 tree.links.new(columns.outputs[0], out.inputs[0])
 graph, producer, stage = attach_filter_material(source)
 producer.format = 'RG16F'
-sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
-graph.links.new(producer.outputs[0], sdf.inputs['Mask'])
+extend = graph.nodes.new('EeveeFilterGraphNodeExtend')
+extend.inputs['Distance'].default_value = 4096
+graph.links.new(producer.outputs[0], extend.inputs['Image'])
+graph.links.new(producer.outputs[0], extend.inputs['Mask'])
 
 mat = bpy.data.materials.new('Nearest color')
 mat.eevee_domain = 'FILTER'
 tree = mat.node_tree
 tree.nodes.clear()
 params = tree.nodes.new('ShaderNodeFilterGraphInput')
-for name in ['Nearest', 'Noise', 'Paper', 'Scene']:
+for name in ['Noise', 'Paper', 'Scene']:
     params.interface_items.new(name)
 refresh_tree(tree)
 decode = graph.nodes.new(producer.bl_idname)
 decode.material = mat
 refresh_tree(graph)
-graph.links.new(producer.outputs[0], decode.inputs[0])
-graph.links.new(sdf.outputs['Nearest UV'], decode.inputs['Nearest'])
+graph.links.new(extend.outputs[0], decode.inputs[0])
 scene_input = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
 graph.links.new(scene_input.outputs[0], decode.inputs['Scene'])
 graph.links.new(decode.outputs[0], stage.inputs[0])
@@ -62,7 +63,7 @@ def sample(name, coord=None):
 
 
 expected = [.625]
-colors = {'nearestColor': sample('Image', sample('Nearest')), 'stageColor': sample('Scene')}
+colors = {'nearestColor': sample('Image'), 'stageColor': sample('Scene')}
 rng = np.random.default_rng(839)
 for label, size in [('Noise', 256), ('Paper', 1024)]:
     values = rng.standard_normal((size, size))

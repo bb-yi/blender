@@ -25,8 +25,11 @@ out = t.nodes.new('ShaderNodeOutputFilter')
 t.links.new(info.outputs['Pixel Size'], out.inputs[0])
 graph, node, stage = attach_filter_material(mat)
 assert not hasattr(node, 'sampling_mode')
-sdf = graph.nodes.new('EeveeFilterGraphNodeMaskToSDF')
-assert sdf.outputs.keys() == ['Distance', 'Nearest UV']
+for kind in ('Blur', 'Kuwahara', 'Gradient', 'Warp', 'BilateralBlur', 'DirectionalBlur',
+             'DilateErode', 'StructureTensor', 'MaskToSDF'):
+    assert not hasattr(bpy.types, 'EeveeFilterGraphNode' + kind)
+assert hasattr(bpy.types, 'EeveeFilterGraphNodeExtend')
+assert hasattr(bpy.types, 'ShaderNodeFilterSDF')
 node.resolution_basis = 'FIXED'
 node.resolution_width = 31
 node.resolution_height = 19

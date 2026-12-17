@@ -51,7 +51,6 @@
 #include "BKE_screen.hh"
 #include "MEM_guardedalloc.h"
 
-#include "NOD_filter_graph.hh"
 #include "NOD_geometry_nodes_srna.hh"
 
 #include "SEQ_iterator.hh"
@@ -358,21 +357,6 @@ void do_versions_after_linking_503(FileData * /*fd*/, Main *bmain)
 
 void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
 {
-  /* Fixed Stage Outputs predate the virtual add socket. Only linked inputs were overrides. */
-  for (bNodeTree &tree : bmain->nodetrees) {
-    if (!STREQ(tree.idname, nodes::eevee_filter_graph_tree_idname.c_str())) {
-      continue;
-    }
-    for (const bNodeLink &link : tree.links) {
-      if (link.tonode && link.tosock &&
-          STREQ(link.tonode->idname, "EeveeFilterGraphNodeStageOutput") &&
-          !bke::node_find_socket(*link.tonode, SOCK_IN, "__extend__"_ustr))
-      {
-        link.tonode->custom2 |= nodes::filter_channel_bit(link.tosock->identifier);
-      }
-    }
-  }
-
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 1)) {
     for (Scene &scene : bmain->scenes) {
       VPaint *wpaint = scene.toolsettings->wpaint;

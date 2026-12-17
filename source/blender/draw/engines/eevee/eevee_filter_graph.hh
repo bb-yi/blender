@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "DNA_node_types.h"
+
 #include "eevee_filter_material.hh"
 #include "eevee_renderbuffers_shared.hh"
 
