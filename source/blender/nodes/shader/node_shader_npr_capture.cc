@@ -11,7 +11,6 @@
 #include "BLI_set.hh"
 #include <algorithm>
 #include "NOD_npr_capture.hh"
-#include "NOD_node_extra_info.hh"
 #include "RNA_access.hh"
 #include "NOD_shader_nodes_inline.hh"
 #include "UI_interface_layout.hh"
@@ -306,15 +305,6 @@ void lower(bNodeTree &tree, const Plan &plan, const int stage)
   BKE_ntree_update_without_main(tree);
 }
 
-static void experimental_info(NodeExtraInfoParams &params)
-{
-  NodeExtraInfoRow row;
-  row.text = RPT_("Experimental");
-  row.tooltip = TIP_("This node is experimental and may change in future versions");
-  row.icon = ICON_EXPERIMENTAL;
-  params.rows.append(std::move(row));
-}
-
 static int image_input(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *,
                        GPUNodeStack *out)
 {
@@ -334,7 +324,7 @@ void register_node_types_npr_capture()
   capture.nclass = NODE_CLASS_CONVERTER;
   capture.add_ui_poll = npr_shader_nodes_poll;
   capture.no_muting = true;
-  capture.get_extra_info = npr::experimental_info;
+  capture.get_extra_info = node_shader_experimental_info;
   capture.initfunc = [](bNodeTree *, bNode *node) { node->custom3 = 1.0f; };
   capture.declare = [](NodeDeclarationBuilder &b) {
     const bNode *node = b.node_or_null();
@@ -369,7 +359,7 @@ void register_node_types_npr_capture()
   extend.ui_name = "Image Extend";
   extend.ui_description = "Expand the processing region of a captured image";
   extend.nclass = NODE_CLASS_OP_VECTOR;
-  extend.get_extra_info = npr::experimental_info;
+  extend.get_extra_info = node_shader_experimental_info;
   extend.add_ui_poll = npr_shader_nodes_poll;
   extend.initfunc = [](bNodeTree *, bNode *node) { node->custom1 = 8; };
   extend.declare = [](NodeDeclarationBuilder &b) {

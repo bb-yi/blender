@@ -44,6 +44,11 @@ struct GPUNodeLink;
 struct GPUNodeStack;
 struct GPUMaterial;
 
+namespace nodes {
+struct NodeExtraInfoParams;
+}
+void node_shader_experimental_info(nodes::NodeExtraInfoParams &params);
+
 namespace ui {
 struct Layout;
 }

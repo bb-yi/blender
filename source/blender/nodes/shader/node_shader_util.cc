@@ -34,6 +34,7 @@
 
 #include "node_shader_util.hh"
 
+#include "NOD_node_extra_info.hh"
 #include "NOD_shader_light_nodes.hh"
 #include "NOD_socket_search_link.hh"
 
@@ -42,6 +43,15 @@
 #include "node_exec.hh"
 
 namespace blender {
+
+void node_shader_experimental_info(nodes::NodeExtraInfoParams &params)
+{
+  nodes::NodeExtraInfoRow row;
+  row.text = RPT_("Experimental");
+  row.tooltip = TIP_("This node is experimental and may change in future versions");
+  row.icon = ICON_EXPERIMENTAL;
+  params.rows.append(std::move(row));
+}
 
 static bool line_field_node(const bke::bNodeType *type, const bNodeTree *tree)
 {

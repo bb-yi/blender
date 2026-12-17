@@ -190,6 +190,7 @@ void register_node_type_sh_npr_screen_displace()
   ntype.declare = file_ns::displace_declare;
   ntype.initfunc = file_ns::displace_init;
   ntype.draw_buttons = file_ns::displace_buttons;
+  ntype.get_extra_info = node_shader_experimental_info;
   ntype.add_ui_poll = npr_shader_nodes_poll;
   ntype.gpu_fn = file_ns::displace_gpu;
   bke::node_register_type(ntype);
