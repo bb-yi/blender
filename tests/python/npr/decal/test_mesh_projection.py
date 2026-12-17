@@ -42,6 +42,28 @@ def check(label, expected):
     return passes
 
 
+def check_depth_boundaries(projection):
+    # Align the shared diagonal with a pixel row. Half opacity exposes both cracks and
+    # double writes when a receiver lies exactly on one end of the projection volume.
+    scene.camera.data.type = projection
+    aim((1, -1, 1))
+    for label, z, back, red in (
+            ('coplanar', 0, 0, 0.5),
+            ('forward', 0.5, 0.5, 0.5),
+            ('backward', -0.5, 0.5, 0.5),
+            ('past_forward', 0.5005, 0.5, 0),
+            ('past_backward', -0.0005, 0, 0)):
+        decal.location.z = z
+        decal.decal_depth_back = back
+        name = f'{projection}_{label}'
+        passes = render(scene, directory, name)
+        p = passes['Position']
+        visible = passes['Depth']['Z'] < scene.camera.data.clip_end
+        inside = visible & (np.abs(p['X']) < 0.8) & (np.abs(p['Y']) < 0.8)
+        assert inside.sum() > 100
+        np.testing.assert_allclose(passes['Combined']['R'][inside], red, atol=0.005, err_msg=name)
+
+
 with tempfile.TemporaryDirectory() as folder:
     directory = Path(folder)
     aim((0, -4, 1))
@@ -55,6 +77,13 @@ with tempfile.TemporaryDirectory() as folder:
     decal.decal_max_distance = 3
     check('screen_misses', blue)
     decal.decal_mesh_projection = 'ORTHOGRAPHIC'
+    decal.decal_opacity = 0.5
+    check_depth_boundaries('PERSP')
+    check_depth_boundaries('ORTHO')
+    decal.decal_opacity = 1
+    aim((0, -4, 1))
+    decal.location.z = 0.4
+    decal.decal_depth_back = 0.5
     decal.decal_depth_front = 0.3
     check('front_limit', blue)
     decal.location.z = -0.4

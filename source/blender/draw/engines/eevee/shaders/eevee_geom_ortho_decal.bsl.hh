@@ -9,6 +9,7 @@
 #include "eevee_geom_decal.bsl.hh"
 #include "eevee_geom_types_lib.bsl.hh"
 #include "eevee_mesh_fetch_lib.glsl"
+#include "eevee_uniform.bsl.hh"
 
 namespace eevee {
 
@@ -18,6 +19,7 @@ struct OrthoDecalMesh {
 
 [[vertex]] void geom_ortho_decal([[resource_table]] const OrthoDecalMesh & /*mesh*/,
                                  [[resource_table]] const OrthoDecalProjection &projection,
+                                 [[resource_table]] const Uniform &uni,
                                  [[resource_table]] const MeshDecalInstances &instances,
                                  [[resource_table]] const draw::View &views,
                                  [[resource_table]] const draw::Model &models,
@@ -47,6 +49,12 @@ struct OrthoDecalMesh {
     bounds.add(view.point_world_to_homogenous(front));
     bounds.add(view.point_world_to_homogenous(back));
   }
+  /* At a cap, rasterization can round a shared edge to the opposite side of the
+   * reconstructed receiver. Give both candidates half a pixel of guard space in NDC.
+   * The fragment's half-open edge test still selects exactly one triangle. */
+  float2 half_pixel = 1.0f / float2(uni.uniform_buf.film.render_extent);
+  bounds.lo -= half_pixel;
+  bounds.hi += half_pixel;
   bounds.finish(6);
   out_position = bounds.vertex(vertex_id);
 }

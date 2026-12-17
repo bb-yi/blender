@@ -460,7 +460,8 @@ float decal_edge(float2 a, float2 b, float2 p, bool &inclusive)
   }
   const ViewMatrices view = kg.view.get(0);
   float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
-  float3 P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  float3 view_P = view.point_screen_to_view(float3(uv, reverse_z::read(scene_z)));
+  float3 P = view.point_view_to_world(view_P);
   draw::ID id{interp.resource_id_raw};
   const ObjectMatrices object = kg.model.get(id.resource_id<1>());
   float3 local_P = object.point_world_to_object(P);
@@ -493,8 +494,28 @@ float decal_edge(float2 a, float2 b, float2 p, bool &inclusive)
   float3 direction = safe_normalize(to_float3x3(object.model) * axis);
   float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
   float facing = dot(N, -direction);
-  if (depth < -limits.y || depth > limits.x || facing <= 0.0f) {
+  if (facing <= 0.0f) {
     return;
+  }
+  if (depth < -limits.y || depth > limits.x) {
+    /* Propagate depth rounding and raster subpixel snapping through the perspective
+     * divide onto the source plane. The absolute projected area is the plane normal's
+     * local axial component, so this also handles slopes and non-uniform scales. */
+    constexpr float ndc_error = 2.4e-7f;
+    /* Half a 1/256-pixel sample in NDC. */
+    float2 xy_error = (1.0f / 256.0f) / float2(textureSize(surface.decal_depth_tx, 0));
+    float clip_w = view.is_perspective() ? -view_P.z : 1.0f;
+    float3 dz = view.wininv[2].xyz - view_P * view.wininv[2].w;
+    float3 plane = cross(interp.p1 - interp.p0, interp.p2 - interp.p0);
+    float3 view_plane = object.normal_object_to_view(view, plane);
+    float2 slope = view_plane.xy * float2(view.wininv[0][0], view.wininv[1][1]);
+    float tolerance = abs(clip_w / area) *
+                      (ndc_error * abs(dot(view_plane, dz)) + dot(xy_error, abs(slope)));
+    float cap = clamp(depth, -limits.y, limits.x);
+    if (abs(depth - cap) > tolerance) {
+      return;
+    }
+    depth = cap;
   }
 
   bool front = dot(N, view.world_incident_vector(P)) >= 0.0f;
