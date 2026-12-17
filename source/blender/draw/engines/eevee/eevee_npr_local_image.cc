@@ -8,7 +8,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_mesh_types.h"
-#include "NOD_npr_graph.hh"
+#include "NOD_npr_capture.hh"
 #include "draw_cache.hh"
 #include "draw_common.hh"
 #include "eevee_instance.hh"
@@ -31,7 +31,7 @@ struct DeferredLayer::LocalPlan {
 
   bool compile(Instance &inst, blender::Material &material, bNodeTree &tree)
   {
-    nodes::npr::Plan plan = nodes::npr::compile(tree);
+    const nodes::npr::Plan &plan = inst.materials.capture_plan(tree);
     if (!plan.error.empty() || plan.steps.is_empty()) {
       return false;
     }
@@ -39,7 +39,7 @@ struct DeferredLayer::LocalPlan {
     steps.resize(plan.steps.size());
     for (const int i : steps.index_range().drop_front(1)) {
       Step &step = steps[i];
-      static_cast<nodes::npr::Plan::Step &>(step) = std::move(plan.steps[i]);
+      static_cast<nodes::npr::Plan::Step &>(step) = plan.steps[i];
       step.storage = i;
       if (i == geometry) {
         continue;
@@ -84,9 +84,6 @@ struct DeferredLayer::LocalPlan {
       step.shader = inst.filter_materials.sync_local_pass(
           &material, &tree, i, step.additional_inputs.size(), int(step.format));
       if (!step.shader) {
-        if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
-          fprintf(stderr, "NPR stage %d %s unavailable\n", i, step.name.c_str());
-        }
         return false;
       }
       inst.pipelines.needs_npr_emission |= GPU_material_flag_get(step.shader, GPU_MATFLAG_NPR_EMISSION);

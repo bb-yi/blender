@@ -43,7 +43,7 @@
 
 #include "UI_resources.hh"
 
-#include "NOD_npr_graph.hh"
+#include "NOD_npr_capture.hh"
 #include "NOD_shader.h"
 #include "NOD_shader_numeric.hh"
 #include "NOD_shader_nodes_inline.hh"

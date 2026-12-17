@@ -28,6 +28,7 @@ struct Plan {
   };
   Vector<Step> steps;
   int geometry = -1;
+  bool geometry_writes = false;
   std::string error;
 };
 

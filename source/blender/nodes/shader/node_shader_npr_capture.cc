@@ -9,7 +9,7 @@
 #include "BKE_node_tree_update.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BLI_set.hh"
-#include "NOD_npr_graph.hh"
+#include "NOD_npr_capture.hh"
 #include "NOD_shader_nodes_inline.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
@@ -54,6 +54,7 @@ struct Compiler {
   Vector<bNode *> roots;
   Map<bNode *, int> producers;
   bNode *output = nullptr;
+  bool geometry_required = false;
 
   int resolve(bNode &root)
   {
@@ -117,11 +118,13 @@ struct Compiler {
         step.scale == 1.0f && step.format == ImageFormat::Color &&
         !root.input_socket(1).is_directly_linked() &&
         root.input_socket(1).default_value_typed<bNodeSocketValueFloat>()->value == 1.0f &&
-        (plan.geometry < 0 || needs_surface))
+        root.input_socket(0).is_directly_linked() &&
+        (plan.geometry < 0 || (needs_surface && !geometry_required)))
     {
       plan.geometry = index;
+      geometry_required = needs_surface;
     }
-    if (needs_surface && plan.geometry != index) {
+    if (needs_surface && plan.geometry != index && (index > 1 || &root != output)) {
       plan.error = step.name + ": capture the geometry-only expression before image processing";
       return -1;
     }
@@ -151,6 +154,31 @@ struct Compiler {
     if (!output) {
       return;
     }
+    /* Side effects run only during the geometry submission. Never bind a future
+     * image as a geometry input or clone the write into every local shader. */
+    Vector<bNode *> writers;
+    for (bNode &node : tree.nodes) {
+      if (ELEM(node.type_legacy, SH_NODE_OUTPUT_AOV, SH_NODE_OUTLINE_CONTROL)) {
+        plan.geometry_writes = true;
+        writers.append(&node);
+      }
+    }
+    Set<bNode *> seen;
+    while (!writers.is_empty()) {
+      bNode *node = writers.pop_last();
+      if (!seen.add(node)) {
+        continue;
+      }
+      if (is_boundary(*node)) {
+        plan.error = std::string(node->name) + ": geometry outputs cannot depend on a capture";
+        return;
+      }
+      for (bNodeSocket *socket : node->input_sockets()) {
+        if (socket->link && socket->link->is_used()) {
+          writers.append(socket->link->fromnode);
+        }
+      }
+    }
     roots.append(nullptr);
     plan.steps.append_as();
     resolve(*output);
@@ -173,14 +201,17 @@ Plan compile(const bNodeTree &tree)
   Plan plan;
   if (inline_shader_node_tree(tree, *local, params)) {
     plan = std::move(Compiler(*local).plan);
+    for (const auto &message : params.r_error_messages) {
+      if (message.fatal) {
+        plan.error = message.message;
+        break;
+      }
+    }
   }
   else {
     plan.error = "Cannot resolve NPR capture dependencies";
   }
   BKE_id_free(nullptr, &local->id);
-  if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
-    fprintf(stderr, "PLAN %s stages=%lld geometry=%d error=%s\n", tree.id.name, (long long)plan.steps.size(), plan.geometry, plan.error.c_str());
-  }
   return plan;
 }
 
@@ -192,9 +223,6 @@ void lower(bNodeTree &tree, const int stage)
     return;
   }
   const int index = stage ? stage : plan.geometry;
-  if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
-    fprintf(stderr, "LOWER %d of %lld error=%s\n", index, (long long)plan.steps.size(), plan.error.c_str());
-  }
   bNode *output = compiler.output;
   if (!output) {
     return;

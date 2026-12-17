@@ -28,7 +28,7 @@
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "NOD_shader.h"
-#include "NOD_npr_graph.hh"
+#include "NOD_npr_capture.hh"
 #include "NOD_warning.hh"
 #include "eevee_instance.hh"
 #include "eevee_material.hh"
@@ -369,6 +369,7 @@ void MaterialModule::begin_sync()
   material_map_.clear();
   node_tree_info_.clear();
   local_image_trees_.clear();
+  capture_plans_.clear();
   node_tree_info_hits_ = 0;
   skipped_material_slots_ = 0;
   shader_map_.clear();
@@ -474,7 +475,7 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
     info.has_depth_offset = material_output_has_depth_offset(material->nodetree);
     info.npr_tree = npr_tree_get(material->nodetree);
     if (info.npr_tree) {
-      const nodes::npr::Plan plan = nodes::npr::compile(*info.npr_tree);
+      const nodes::npr::Plan &plan = capture_plan(*info.npr_tree);
       if (!plan.error.empty()) {
         inst_.info_append_i18n("NPR capture: {}", plan.error);
         info.npr_tree = nullptr;
@@ -482,7 +483,7 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
       else if (!plan.steps.is_empty()) {
         info.local_graph = info.npr_tree;
         info.local_image_id = int(local_image_trees_.index_of_or_add(info.local_graph)) + 1;
-        if (plan.geometry < 0) {
+        if (plan.geometry < 0 && !plan.geometry_writes) {
           info.npr_tree = nullptr;
         }
       }

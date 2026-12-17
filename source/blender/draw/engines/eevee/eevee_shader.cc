@@ -21,7 +21,7 @@
 #include "gpu_codegen.hh"
 #include "gpu_shader_create_info.hh"
 
-#include "NOD_npr_graph.hh"
+#include "NOD_npr_capture.hh"
 #include "NOD_shader.h"
 
 #include "eevee_shader.hh"
