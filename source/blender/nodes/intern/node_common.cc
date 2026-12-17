@@ -977,7 +977,7 @@ bNodeSocket *node_group_input_find_socket(bNode *node, const StringRef identifie
 
 namespace nodes {
 
-void declare_tree_inputs(NodeDeclarationBuilder &b)
+static void group_input_declare(NodeDeclarationBuilder &b)
 {
   const bNodeTree *node_tree = b.tree_or_null();
   if (node_tree == nullptr) {
@@ -1005,11 +1005,6 @@ void declare_tree_inputs(NodeDeclarationBuilder &b)
     }
     return true;
   });
-}
-
-static void group_input_declare(NodeDeclarationBuilder &b)
-{
-  declare_tree_inputs(b);
   b.add_output<decl::Extend>(""_ustr, "__extend__"_ustr);
 }
 

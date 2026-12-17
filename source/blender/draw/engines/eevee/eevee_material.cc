@@ -28,6 +28,7 @@
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "NOD_shader.h"
+#include "NOD_npr_graph.hh"
 #include "NOD_warning.hh"
 #include "eevee_instance.hh"
 #include "eevee_material.hh"
@@ -471,18 +472,20 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
     info.has_tessellation = material_tessellation_settings_get(
         const_cast<blender::Material *>(material), info.tessellation);
     info.has_depth_offset = material_output_has_depth_offset(material->nodetree);
-    bNodeTree *binding = npr_binding_get(material->nodetree);
-    if (binding && binding->type == NTREE_NPR_GRAPH) {
-      bool has_local_steps;
-      const bNode *geometry = npr_graph_geometry_pass(*binding, has_local_steps);
-      info.npr_tree = geometry ? reinterpret_cast<bNodeTree *>(geometry->id) : nullptr;
-      if (has_local_steps) {
-        info.local_graph = binding;
-        info.local_image_id = int(local_image_trees_.index_of_or_add(binding)) + 1;
+    info.npr_tree = npr_tree_get(material->nodetree);
+    if (info.npr_tree) {
+      const nodes::npr::Plan plan = nodes::npr::compile(*info.npr_tree);
+      if (!plan.error.empty()) {
+        inst_.info_append_i18n("NPR capture: {}", plan.error);
+        info.npr_tree = nullptr;
       }
-    }
-    else {
-      info.npr_tree = binding;
+      else if (!plan.steps.is_empty()) {
+        info.local_graph = info.npr_tree;
+        info.local_image_id = int(local_image_trees_.index_of_or_add(info.local_graph)) + 1;
+        if (plan.geometry < 0) {
+          info.npr_tree = nullptr;
+        }
+      }
     }
     bNode *shell = material_outline_shell_node_get(material);
     info.has_outline_shell = shell != nullptr;

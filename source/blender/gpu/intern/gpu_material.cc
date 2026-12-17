@@ -932,11 +932,6 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     localtree = bke::node_tree_add_tree(
         nullptr, (StringRef(ntree->id.name) + " Inlined").c_str(), ntree->idname);
     localtree->flag |= NTREE_IS_GPU_SHADER_INTERNAL;
-    if (npr_pass_outputs) {
-      /* Pass Input and NPR Output rebuild their sockets against the inlined tree. */
-      localtree->tree_interface.free_data();
-      localtree->tree_interface.copy_data(ntree->tree_interface, LIB_ID_CREATE_NO_USER_REFCOUNT);
-    }
     mat->uniform_tracking_tree = track_uniforms ? localtree : nullptr;
     nodes::InlineShaderNodeTreeParams inline_params;
     inline_params.allow_preserving_repeat_zones = true;

@@ -1124,7 +1124,7 @@ void FilterMaterialModule::update_filter_object_mask_buffer(GPUMaterial *gpumat)
 }
 
 bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
-                                           bNodeTree *tree, uint32_t outputs, int extra_inputs)
+                                           bNodeTree *tree, uint32_t stage, int extra_inputs, int format)
 {
   if (!tree && !filter_material_is_valid(material)) {
     return false;
@@ -1145,8 +1145,8 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
                                                           MAT_PROBE_NONE,
                                                           false,
                                                           nullptr,
-                                                          false, false, nullptr, false, outputs,
-                                                          extra_inputs);
+                                                          false, false, nullptr, false, stage,
+                                                          extra_inputs, format);
 
   bool shader_queued = false;
   bool optimize_queued = false;
@@ -1209,7 +1209,7 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
   entry.material = material;
   entry.gpumat = gpumat;
   entry.uses_aov_input = !aov_usage.input_names.is_empty();
-  entry.uses_aov_output = !aov_usage.output_names.is_empty();
+  entry.uses_aov_output = !stage && !aov_usage.output_names.is_empty();
   entry.uses_filter_object_mask = GPU_material_filter_object_info_count(gpumat) > 0 ||
                                   GPU_material_filter_mask_object_count(gpumat) > 0;
   entry.conflicting_aov_names = filter_material_collect_conflicting_aov_names(aov_usage);
@@ -1217,10 +1217,10 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
 }
 
 GPUMaterial *FilterMaterialModule::sync_local_pass(blender::Material *material, bNodeTree *tree,
-                                                    uint32_t outputs, int extra_inputs)
+                                                    uint32_t stage, int extra_inputs, int format)
 {
   FilterPassEntry entry;
-  if (!sync_pass_entry(material, entry, tree, outputs, extra_inputs)) {
+  if (!sync_pass_entry(material, entry, tree, stage, extra_inputs, format)) {
     return nullptr;
   }
   if (entry.uses_aov_output) {

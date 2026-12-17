@@ -6,32 +6,26 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_npr_graph_render import make_graph, make_pass_tree, render, scene_setup
+from npr_capture_utils import capture_tree, render, scene_setup
 
 
 def band(material, intensity):
-    graph, start, end = make_graph(material)
-    previous = start
-    for radius in (2, 4):
-        extend = graph.nodes.new('NPRGraphNodeImageExtend')
-        extend.inputs['Radius'].default_value = radius
-        graph.links.new(previous.outputs[0], extend.inputs[0])
-        previous = extend
-    tree = make_pass_tree('Surface')
-    color = tree.nodes.new('ShaderNodeRGB')
-    color.outputs[0].default_value = (intensity, 0, 0, 1)
-    output = tree.nodes['NPR Output']
-    tree.links.new(color.outputs[0], output.inputs[0])
-    output.inputs['Alpha'].default_value = .5
-    node = graph.nodes.new('NPRGraphNodePass')
-    node.node_tree = tree
-    node.region = 'EXTENDED_ONLY'
-    graph.links.new(previous.outputs[0], node.inputs[0])
-    transfer = graph.nodes.new('NPRGraphNodePass')
-    transfer.node_tree = make_pass_tree('Transfer RGBA')
-    graph.links.new(node.outputs[0], transfer.inputs[0])
-    graph.links.new(transfer.outputs[0], end.inputs[0])
-    return output.inputs['Alpha'], transfer.node_tree
+    tree = capture_tree(material, 2)
+    extend = tree.nodes.new('ShaderNodeNPR_ImageExtend')
+    extend.radius = 4
+    tree.links.new(tree.nodes['Image Extend'].outputs[0], extend.inputs[0])
+    mix = tree.nodes.new('ShaderNodeMixRGB')
+    info = tree.nodes.new('ShaderNodeNPR_RegionInfo')
+    sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
+    tree.links.new(extend.outputs[0], sample.inputs[0])
+    tree.links.new(info.outputs['Is Extended'], mix.inputs[0])
+    tree.links.new(sample.outputs[0], mix.inputs[1])
+    mix.inputs[2].default_value = (intensity, 0, 0, 1)
+    paint = tree.nodes.new('ShaderNodeNPR_CaptureImage')
+    tree.links.new(mix.outputs[0], paint.inputs[0])
+    paint.inputs['Alpha'].default_value = .5
+    tree.links.new(paint.outputs[0], tree.nodes['NPR Output'].inputs[0])
+    return paint.inputs['Alpha'], tree
 
 
 def main():
@@ -70,7 +64,7 @@ def main():
     value = render()[index]
     expected = .75 * .75 + baseline[index] * .25
     assert abs(value - expected) < .002, (value, expected)
-    print('NPR_GRAPH_OVERLAP_OK')
+    print('NPR_CAPTURE_OVERLAP_OK')
 
 
 if __name__ == '__main__':

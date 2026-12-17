@@ -830,8 +830,7 @@ class NodeTreeMainUpdater {
       return true;
     }
     if (ntree.tree_interface.requires_dependent_tree_updates()) {
-      if (node.is_group_input() || node.is_group_output() ||
-          ELEM(node.type_legacy, SH_NODE_NPR_PASS_INPUT, SH_NODE_NPR_OUTPUT)) {
+      if (node.is_group_input() || node.is_group_output()) {
         return true;
       }
     }

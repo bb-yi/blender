@@ -136,19 +136,6 @@ static bool node_filter_graph_return_poll(bContext *C)
   return node_filter_material_context_poll(*snode);
 }
 
-static wmOperatorStatus npr_pass_edit(bContext *C, bNode &node)
-{
-  bNodeTree *tree = id_cast<bNodeTree *>(node.id);
-  if (!tree || ID_MISSING(tree)) {
-    return OPERATOR_CANCELLED;
-  }
-  SpaceNode *snode = CTX_wm_space_node(C);
-  STRNCPY_UTF8(snode->tree_idname, "ShaderNodeTree");
-  snode->shaderfrom = SNODE_SHADER_NPR;
-  ED_node_tree_push(CTX_wm_region(C), snode, tree, &node);
-  return OPERATOR_FINISHED;
-}
-
 static wmOperatorStatus node_filter_pass_edit_material_exec(bContext *C, bNode &node)
 {
   Material *material = filter_pass_node_material_get(node);
@@ -195,7 +182,6 @@ static bool node_group_operator_active_poll(bContext *C)
                  "TextureNodeTree",
                  "GeometryNodeTree",
                  "NPRLineNodeTree",
-                 "NPRGraphNodeTree",
                  "EeveeFilterGraphNodeTree"))
     {
       return true;
@@ -224,7 +210,7 @@ static bool node_group_operator_editable(bContext *C)
      * Disabled otherwise to allow python-nodes define their own operators
      * with same key-map. */
     if (ED_node_is_shader(snode) || ED_node_is_compositor(snode) || ED_node_is_texture(snode) ||
-        ED_node_is_geometry(snode) || ELEM(snode->edittree->type, NTREE_NPR_LINE, NTREE_NPR_GRAPH))
+        ED_node_is_geometry(snode) || snode->edittree->type == NTREE_NPR_LINE)
     {
       return true;
     }
@@ -254,7 +240,7 @@ UString node_group_idname(const bContext *C)
   if (ED_node_is_geometry(snode)) {
     return ntreeType_Geometry->group_idname;
   }
-  if (snode->edittree && ELEM(snode->edittree->type, NTREE_NPR_LINE, NTREE_NPR_GRAPH)) {
+  if (snode->edittree && snode->edittree->type == NTREE_NPR_LINE) {
     return snode->edittree->typeinfo->group_idname;
   }
 
@@ -288,12 +274,6 @@ static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
   const UString node_idname = node_group_idname(C);
   const bool exit = RNA_boolean_get(op->ptr, "exit");
 
-  if (!exit && snode->edittree && snode->edittree->type == NTREE_NPR_GRAPH) {
-    bNode *node = bke::node_get_active(*snode->edittree);
-    if (node && node->type_legacy == NPR_GRAPH_PASS) {
-      return npr_pass_edit(C, *node);
-    }
-  }
   if (!exit && snode != nullptr && snode->edittree != nullptr &&
       STREQ(snode->edittree->idname, "EeveeFilterGraphNodeTree"))
   {
@@ -390,9 +370,6 @@ static wmOperatorStatus node_group_enter_exit_invoke(bContext *C,
     return OPERATOR_PASS_THROUGH;
   }
 
-  if (node && node->type_legacy == NPR_GRAPH_PASS) {
-    return npr_pass_edit(C, *node);
-  }
   if (!node || node->is_frame()) {
     ED_node_tree_pop(&region, &snode);
     return OPERATOR_FINISHED;

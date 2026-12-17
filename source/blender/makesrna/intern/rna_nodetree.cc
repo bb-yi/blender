@@ -54,7 +54,6 @@
 
 #include "../../nodes/shader/include/NOD_filter_graph.hh"
 #include "NOD_common.hh"
-#include "NOD_npr_graph.hh"
 #include "NOD_npr_line.hh"
 #include "NOD_principled_npr.hh"
 #include "NOD_socket.hh"
@@ -1366,7 +1365,6 @@ static const EnumPropertyItem node_cryptomatte_layer_name_items[] = {
 
 #  include <fmt/format.h>
 
-#  include "BLI_hash.hh"
 #  include "BLI_map.hh"
 #  include "BLI_string.hh"
 #  include "BLI_string_utf8.hh"
@@ -4218,26 +4216,6 @@ static bool rna_NodeGroup_node_tree_poll(PointerRNA *ptr, const PointerRNA value
   return bke::node_group_poll(ntree, ngroup, &disabled_hint);
 }
 
-static const EnumPropertyItem *rna_NPRGraphPass_reference_items(
-    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, bool *r_free)
-{
-  const bNode &node = *ptr->data_as<bNode>();
-  EnumPropertyItem *items = nullptr;
-  int count = 0;
-  const EnumPropertyItem automatic = {0, "AUTO", 0, "First Image", "First connected image"};
-  RNA_enum_item_add(&items, &count, &automatic);
-  for (const bNodeSocket &socket : node.inputs) {
-    if (socket.type == SOCK_IMAGE) {
-      const EnumPropertyItem item = {int(hash_string(socket.identifier) & 0x7fffffff),
-                                     socket.identifier, 0, socket.name, "Use this image's region"};
-      RNA_enum_item_add(&items, &count, &item);
-    }
-  }
-  RNA_enum_item_end(&items, &count);
-  *r_free = true;
-  return items;
-}
-
 static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngroup)
 {
   if (ngroup == nullptr) {
@@ -4245,15 +4223,12 @@ static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngrou
   }
 
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
-  const bNode *node = ptr->data_as<bNode>();
-  if (ngroup->type == NTREE_NPR_GRAPH) {
-    return node->type_legacy == SH_NODE_OUTPUT_MATERIAL;
-  }
-  if (ngroup->type != NTREE_SHADER) {
+  if (ngroup->type != ntree->type) {
     return false;
   }
+
   const char *disabled_hint = nullptr;
-  if (ntree->type == NTREE_SHADER && !bke::node_group_poll(ntree, ngroup, &disabled_hint)) {
+  if (!bke::node_group_poll(ntree, ngroup, &disabled_hint)) {
     return false;
   }
 
@@ -7276,72 +7251,35 @@ static void def_group(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
 }
 
-static void def_npr_output(BlenderRNA *brna, StructRNA *srna)
+static void def_npr_capture(BlenderRNA *, StructRNA *srna)
 {
-  using nodes::npr_graph::ImageFormat;
-  def_group_output(brna, srna);
   static const EnumPropertyItem formats[] = {
-      {int(ImageFormat::Color), "COLOR", 0, "Color", "Premultiplied RGBA (16-bit float)"},
-      {int(ImageFormat::Value), "VALUE", 0, "Value", "Raw X component (R16F), independent of alpha"},
-      {int(ImageFormat::Vector2D), "VECTOR_2D", 0, "2D Vector", "Raw XY components (RG16F), independent of alpha"},
+      {0, "COLOR", 0, "Color", "Premultiplied RGBA16F"},
+      {1, "VALUE", 0, "Value", "Raw red channel (R16F)"},
+      {2, "VECTOR_2D", 0, "2D Vector", "Raw red and green channels (RG16F)"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   PropertyRNA *prop = RNA_def_property(srna, "image_format", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "custom1");
   RNA_def_property_enum_items(prop, formats);
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_ui_text(prop, "Image Format", "Storage for all output images of this NPR pass");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
-static void def_npr_graph_pass(BlenderRNA * /*brna*/, StructRNA *srna)
-{
-  static const EnumPropertyItem regions[] = {
-      {0, "INHERIT", 0, "Inherit", "Process the entire reference region"},
-      {1, "GEOMETRY", 0, "Geometry", "Process only original surface pixels"},
-      {2, "EXTENDED_ONLY", 0, "Extended Only", "Process only added pixels"},
-      {0, nullptr, 0, nullptr, nullptr},
-  };
-  PropertyRNA *prop = RNA_def_property(srna, "node_tree", PROP_POINTER, PROP_NONE);
-  RNA_def_property_pointer_sdna(prop, nullptr, "id");
-  RNA_def_property_struct_type(prop, "ShaderNodeTree");
-  RNA_def_property_pointer_funcs(prop, nullptr, "rna_ShaderNodeOutput_nprtree_set", nullptr,
-                                 "rna_ShaderNodeOutput_nprtree_poll");
-  RNA_def_property_flag(prop, PROP_EDITABLE);
-  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(prop, "NPR Tree", "Shader tree evaluated by this pass");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
-  prop = RNA_def_property(srna, "region", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, regions);
-  RNA_def_property_ui_text(prop, "Region", "Pixels to process");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  static const EnumPropertyItem references[] = {
-      {0, "AUTO", 0, "First Image", "First connected image"},
-      {0, nullptr, 0, nullptr, nullptr},
-  };
-  prop = RNA_def_property(srna, "reference", PROP_ENUM, PROP_NONE);
-  RNA_def_property_flag(prop, PROP_IDPROPERTY);
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_enum_items(prop, references);
-  RNA_def_property_enum_funcs(prop, nullptr, nullptr, "rna_NPRGraphPass_reference_items");
-  RNA_def_property_ui_text(prop, "Reference", "Image supplying the region and input resolution");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  static const EnumPropertyItem resolutions[] = {
-      {0, "INPUT", 0, "Input", "Use the reference image resolution"},
-      {1, "SCREEN", 0, "Screen", "Use one texel per screen pixel in the local region"},
-      {0, nullptr, 0, nullptr, nullptr},
-  };
-  prop = RNA_def_property(srna, "resolution", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, resolutions);
-  RNA_def_property_ui_text(prop, "Resolution", "Base resolution before applying scale");
+  RNA_def_property_ui_text(prop, "Format", "Storage of the captured image");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
   prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "custom3");
   RNA_def_property_float_default(prop, 1.0f);
-  RNA_def_property_range(prop, 0.01f, 4.0f);
-  RNA_def_property_ui_text(prop, "Scale", "Resolution relative to the reference image");
+  RNA_def_property_range(prop, 0.0625f, 1.0f);
+  RNA_def_property_ui_text(prop, "Scale", "Resolution relative to screen pixels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_extend(BlenderRNA *, StructRNA *srna)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "radius", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "custom1");
+  RNA_def_property_int_default(prop, 8);
+  RNA_def_property_range(prop, 0, 128);
+  RNA_def_property_ui_text(prop, "Radius", "Additional screen pixels around the input region");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
@@ -15547,7 +15485,6 @@ static void rna_def_nodetree(BlenderRNA *brna)
        ICON_NODE_COMPOSITING,
        "Filter Graph",
        "Eevee filter graph nodes"},
-      {NTREE_NPR_GRAPH, "NPR_GRAPH", ICON_MATERIAL, "NPR Graph", "Material image processing passes"},
       {NTREE_NPR_LINE, "NPR_LINE", ICON_GREASEPENCIL, "Geometry Lines", "Scene geometry line nodes"},
       {0, nullptr, 0, nullptr, nullptr},
   };
@@ -16039,13 +15976,6 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("NodeInternal", "NPRLineNodeReduction", def_npr_line_reduction);
   define("NodeInternal", "NPRLineNodeMap", def_npr_line_map);
   define("NodeInternal", "NPRLineNodeGroup", def_group);
-  define("NodeInternal", "NPRGraphNodeGroup", def_group);
-  define("NodeInternal", "NPRGraphNodeInput");
-  define("NodeInternal", "NPRGraphNodeOutput");
-  define("NodeInternal", "NPRGraphNodePass", def_npr_graph_pass);
-  define("ShaderNode", "ShaderNodeNPR_PassInput");
-  define("NodeInternal", "NPRGraphNodeImageExtend");
-  define("ShaderNode", "ShaderNodeNPR_RegionInfo");
   define("NodeInternal", "EeveeFilterGraphNodeStageOutput", def_eevee_filter_graph_stage_output);
 
   define("ShaderNode", "ShaderNodeAddShader");
@@ -16112,7 +16042,10 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
   define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);
   define("ShaderNode", "ShaderNodeNPR_Input");
-  define("ShaderNode", "ShaderNodeNPR_Output", def_npr_output);
+  define("ShaderNode", "ShaderNodeNPR_CaptureImage", def_npr_capture);
+  define("ShaderNode", "ShaderNodeNPR_ImageExtend", def_npr_extend);
+  define("ShaderNode", "ShaderNodeNPR_RegionInfo");
+  define("ShaderNode", "ShaderNodeNPR_Output", def_group_output);
   define("ShaderNode", "ShaderNodeNPR_Refraction");
   define("ShaderNode", "ShaderNodeOutlineControl", def_sh_outline_control);
   define("ShaderNode", "ShaderNodeOutputOutlineShell");
@@ -16703,12 +16636,6 @@ void RNA_def_nodetree(BlenderRNA *brna)
 
   rna_def_composite_nodetree(brna);
   rna_def_eevee_filter_graph_nodetree(brna);
-  {
-    StructRNA *srna = RNA_def_struct(brna, "NPRGraphNodeTree", "NodeTree");
-    RNA_def_struct_ui_text(srna, "NPR Graph", "Material image processing passes");
-    RNA_def_struct_sdna(srna, "bNodeTree");
-    RNA_def_struct_ui_icon(srna, ICON_MATERIAL);
-  }
   {
     StructRNA *srna = RNA_def_struct(brna, "NPRLineNodeTree", "NodeTree");
     RNA_def_struct_ui_text(srna, "Geometry Lines", "Scene-wide geometry line node tree");

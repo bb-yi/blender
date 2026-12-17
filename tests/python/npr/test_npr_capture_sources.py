@@ -6,7 +6,7 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_npr_graph_render import make_graph, make_pass_tree, render, scene_setup
+from npr_capture_utils import capture_tree, render, scene_setup
 
 
 def rectangles(obj, bounds):
@@ -49,21 +49,16 @@ def main():
     obstacles = rectangles(bpy.context.object, [(8, 4, 12, 22, 1), (21, 12, 25, 27, .25)])
     region = {p: p for p, z in depths.items() if obstacles.get(p, -1) <= z}
     baseline = render()
-    graph, start, end = make_graph(material)
-    tree = make_pass_tree('Source UV')
+    tree = capture_tree(material, 0)
     info = tree.nodes.new('ShaderNodeNPR_RegionInfo')
     split = tree.nodes.new('ShaderNodeSeparateXYZ')
     tree.links.new(info.outputs['Source UV'], split.inputs[0])
-    node = graph.nodes.new('NPRGraphNodePass')
-    node.node_tree = tree
-    node.region = 'EXTENDED_ONLY'
-    graph.links.new(node.outputs[0], end.inputs[0])
-    previous = start
+    previous = tree.nodes['Image Extend']
     for radius in (7, 32):
-        extend = graph.nodes.new('NPRGraphNodeImageExtend')
-        extend.inputs['Radius'].default_value = radius
-        graph.links.new(previous.outputs[0], extend.inputs[0])
-        graph.links.new(extend.outputs[0], node.inputs[0])
+        extend = tree.nodes.new('ShaderNodeNPR_ImageExtend')
+        extend.radius = radius
+        tree.links.new(previous.outputs[0], extend.inputs[0])
+        tree.links.new(extend.outputs[0], tree.nodes['NPR Output'].inputs['Region'])
         previous = extend
         region = dilate(region, depths, obstacles, radius)
         for axis in (0, 1):
@@ -72,9 +67,9 @@ def main():
             for i, actual in enumerate(pixels):
                 p = (i % 64, i // 64)
                 source = region.get(p)
-                expected = (source[axis] + .5) / 64 if source and p != source else baseline[i]
+                expected = (source[axis] + .5) / 64 if source else baseline[i]
                 assert abs(actual - expected) < .002, (radius, axis, p, source, actual, expected)
-    print('NPR_GRAPH_SOURCES_OK')
+    print('NPR_CAPTURE_SOURCES_OK')
 
 
 if __name__ == '__main__':

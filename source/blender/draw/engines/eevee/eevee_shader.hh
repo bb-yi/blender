@@ -416,7 +416,7 @@ class ShaderModule {
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
                                    bool stencil_writer_surface = false,
                                    uint32_t npr_pass_outputs = 0,
-                                   int extra_inputs = 0);
+                                   int extra_inputs = 0, int image_format = 0);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
@@ -431,7 +431,7 @@ class ShaderModule {
                                 eLightShaderPipeline pipeline_type,
                                 bool deferred_compilation);
 
-  static gpu::TextureFormat npr_image_format(const bNodeTree &tree);
+  static gpu::TextureFormat npr_image_format(int format);
   void material_create_info_amend(GPUMaterial *mat,
                                   GPUCodegenOutput *codegen,
                                   const NPRShaderOptions &npr);

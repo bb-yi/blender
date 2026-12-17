@@ -1086,7 +1086,7 @@ static void ntree_shader_pruned_unused(bNodeTree *ntree,
   }
 }
 
-bNodeTree *npr_binding_get(bNodeTree *ntree)
+bNodeTree *npr_tree_get(bNodeTree *ntree)
 {
   if (ntree == nullptr) {
     return nullptr;
@@ -1096,28 +1096,6 @@ bNodeTree *npr_binding_get(bNodeTree *ntree)
     return nullptr;
   }
   return reinterpret_cast<bNodeTree *>(output->id);
-}
-
-bNodeTree *npr_tree_get(bNodeTree *ntree)
-{
-  bNodeTree *tree = npr_binding_get(ntree);
-  if (!tree || tree->type == NTREE_SHADER) {
-    return tree;
-  }
-  if (tree->type != NTREE_NPR_GRAPH) {
-    return nullptr;
-  }
-  bool has_local_steps;
-  const bNode *pass = npr_graph_geometry_pass(*tree, has_local_steps);
-  return pass ? reinterpret_cast<bNodeTree *>(pass->id) : nullptr;
-}
-
-const bNode *npr_graph_geometry_pass(bNodeTree &graph, bool &has_local_steps)
-{
-  const nodes::npr_graph::Dependencies dependencies(graph);
-  has_local_steps = !dependencies.valid || (dependencies.result.producer > 0 &&
-                                            dependencies.result.producer != dependencies.geometry);
-  return dependencies.geometry < 0 ? nullptr : dependencies.steps[dependencies.geometry].node;
 }
 
 const bNode *ntreeShaderGBufferOutputNode(const bNodeTree *ntree)
@@ -1310,6 +1288,10 @@ bNodeTree *ntreeGPUNPRNodes(bNodeTree *material_tree, GPUMaterial *mat,
   bNodeTree *localtree = bke::node_tree_add_tree(nullptr, "NPRShaderTree Inlined", npr_tree->idname);
   inline_params.allow_preserving_repeat_zones = true;
   nodes::inline_shader_node_tree(*npr_tree, *localtree, inline_params);
+  if (nodes::npr::has_capture(*localtree)) {
+    nodes::npr::lower(*localtree, 0);
+    ntree_shader_pruned_unused(localtree, ntreeShaderNPROutputNode(localtree));
+  }
 
   bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);
 
@@ -1436,6 +1418,9 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
   const bool is_filter_material = gpu_material_uses_filter_domain(mat);
   const bool is_outline_shell = GPU_material_is_outline_shell(mat);
 
+  if (const uint32_t stage = GPU_material_npr_pass_outputs(mat)) {
+    nodes::npr::lower(*localtree, stage);
+  }
   ntree_shader_unlink_script_nodes(localtree);
   bke::node_tree_runtime::materialize_shader_portals(*localtree);
   bNode *output = is_outline_shell ? ntreeShaderOutlineShellOutputNode(localtree) :

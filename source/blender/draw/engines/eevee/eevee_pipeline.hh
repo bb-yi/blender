@@ -746,7 +746,7 @@ class DeferredLayer : DeferredLayerBase {
   void render_local_images(View &view, int2 extent, gpu::Texture *owner);
   bool needs_local_owner_ = false;
   int surface_layer_count_ = 0;
-  void sync_local_tree(const ObjectHandle &object, const Material &material, uint tree_id);
+  void sync_local_tree(const ObjectHandle &object, const Material &material, uint tree_id, const Bounds<float3> &bounds);
   bool has_screen_displace_ = false;
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;

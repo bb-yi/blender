@@ -4,39 +4,37 @@
 
 #pragma once
 
+#include <string>
 #include "BLI_vector.hh"
 
 namespace blender {
-struct bNode;
-struct bNodeSocket;
 struct bNodeTree;
 
-namespace nodes::npr_graph {
+namespace nodes::npr {
 
-/** Storage of the image array produced by an NPR Output node (bNode.custom1). */
 enum class ImageFormat : int16_t { Color = 0, Value = 1, Vector2D = 2 };
-ImageFormat image_format(const bNodeTree &tree);
 
-/** Reachable images in dependency order. Index zero is the original visible surface. */
-struct Dependencies {
-  struct Image {
-    int producer = -1;
-    int output = 0;
-  };
+/** Index zero represents the original visible surface. Each step owns one immutable image. */
+struct Plan {
   struct Step {
-    const bNode *node = nullptr;
-    Vector<Image> inputs;
-    Vector<const bNodeSocket *> sockets;
-    uint32_t outputs = 0;
-    int radius = 0;
+    std::string name;
+    Vector<int> inputs;
+    ImageFormat format = ImageFormat::Color;
+    float scale = 1.0f;
+    /** Nonnegative only for an Image Extend view. Zero keeps the original region. */
+    int radius = -1;
+    int reference = -1;
+    int padding = 0;
   };
   Vector<Step> steps;
-  Image result;
   int geometry = -1;
-  bool valid = true;
-
-  explicit Dependencies(bNodeTree &graph);
+  std::string error;
 };
 
-}  // namespace nodes::npr_graph
+bool has_capture(const bNodeTree &tree);
+Plan compile(const bNodeTree &tree);
+/** Select a single stage on a private, already inlined shader tree. Zero selects geometry. */
+void lower(bNodeTree &tree, int stage);
+
+}  // namespace nodes::npr
 }  // namespace blender

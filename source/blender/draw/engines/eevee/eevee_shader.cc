@@ -2084,10 +2084,10 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   return available_slots;
 }
 
-gpu::TextureFormat ShaderModule::npr_image_format(const bNodeTree &tree)
+gpu::TextureFormat ShaderModule::npr_image_format(int format)
 {
-  using nodes::npr_graph::ImageFormat;
-  switch (nodes::npr_graph::image_format(tree)) {
+  using nodes::npr::ImageFormat;
+  switch (ImageFormat(format)) {
     case ImageFormat::Value:
       return gpu::TextureFormat::SFLOAT_16;
     case ImageFormat::Vector2D:
@@ -4286,7 +4286,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                const MaterialNodeTreeInfo *node_tree_info,
                                                bool stencil_writer_surface,
                                                uint32_t npr_pass_outputs,
-                                               int extra_inputs)
+                                               int extra_inputs, int image_format)
 {
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
@@ -4359,7 +4359,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
   if (npr_pass_outputs) {
-    npr.output_format = npr_image_format(*nodetree);
+    npr.output_format = npr_image_format(image_format);
     npr.extra_inputs = extra_inputs;
   }
   const uint64_t graph_key = npr_pass_outputs ?

@@ -7,8 +7,8 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_npr_graph_render import make_graph, make_pass_tree, render, scene_setup
-from test_npr_graph_sources import rectangles
+from npr_capture_utils import capture_tree, render, scene_setup
+from test_npr_capture_sources import rectangles
 
 
 def main():
@@ -24,19 +24,16 @@ def main():
         emission = mesh.materials[index].node_tree.nodes['Emission']
         emission.inputs['Color'].default_value = (energy, 0, 0, 1)
         mesh.polygons[index].material_index = index
-    graph, start, end = make_graph(material)
-    mesh.materials[1].node_tree.nodes['Material Output'].nprtree = graph
-    extend = graph.nodes.new('NPRGraphNodeImageExtend')
-    extend.inputs['Radius'].default_value = 3
-    graph.links.new(start.outputs[0], extend.inputs['Image'])
-    tree = make_pass_tree('Exposed border')
+    tree = capture_tree(material, 3)
+    mesh.materials[1].node_tree.nodes['Material Output'].nprtree = tree
     info = tree.nodes.new('ShaderNodeNPR_RegionInfo')
-    tree.links.new(info.outputs['Distance'], tree.nodes['NPR Output'].inputs['Color'])
-    stage = graph.nodes.new('NPRGraphNodePass')
-    stage.node_tree = tree
-    stage.region = 'EXTENDED_ONLY'
-    graph.links.new(extend.outputs[0], stage.inputs['Image'])
-    graph.links.new(stage.outputs[0], end.inputs[0])
+    mix = tree.nodes.new('ShaderNodeMixRGB')
+    sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
+    tree.links.new(tree.nodes['Image Extend'].outputs[0], sample.inputs[0])
+    tree.links.new(info.outputs['Is Extended'], mix.inputs[0])
+    tree.links.new(sample.outputs[0], mix.inputs[1])
+    tree.links.new(info.outputs['Distance'], mix.inputs[2])
+    tree.links.new(mix.outputs[0], tree.nodes['NPR Output'].inputs[0])
     linked = obj.copy()
     bpy.context.scene.collection.objects.link(linked)
     linked.location.y = 24 / 32
@@ -59,7 +56,7 @@ def main():
             elif 32 <= x < 39 and 12 <= y < 22:
                 expected = .625
             assert abs(value - expected) < .005, (camera_x, instance_x, i % 64, i // 64, value, expected)
-    print('NPR_GRAPH_OWNERSHIP_OK')
+    print('NPR_CAPTURE_OWNERSHIP_OK')
 
 
 if __name__ == '__main__':

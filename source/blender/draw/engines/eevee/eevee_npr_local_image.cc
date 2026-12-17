@@ -2,11 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-#include "BKE_idprop.hh"
-#include "BKE_node.hh"
-#include "BLI_hash.hh"
-#include "BKE_node_legacy_types.hh"
-#include "BKE_node_runtime.hh"
+#include <algorithm>
+#include "BKE_attribute.hh"
+#include "BLI_bounds.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "DNA_mesh_types.h"
@@ -18,146 +16,77 @@
 namespace blender::eevee {
 
 struct DeferredLayer::LocalPlan {
-  using Dependencies = nodes::npr_graph::Dependencies;
-  using Image = Dependencies::Image;
-  struct Step : Dependencies::Step {
+  struct Step : nodes::npr::Plan::Step {
     GPUMaterial *shader = nullptr;
-    gpu::TextureFormat format = RenderBuffers::color_format;
+    gpu::TextureFormat storage_format = RenderBuffers::color_format;
     Vector<FilterGraphInputHandleData> handles;
     Vector<int> additional_inputs;
     int storage = 0;
     int consumers = 0;
-    int reference = -1;
-    int padding = 0;
   };
   Vector<Step> steps;
   Vector<const GPUMaterialAttribute *> attributes;
-  Image result;
   int geometry = -1;
   int padding = 0;
 
-  int layer(Image image) const
+  bool compile(Instance &inst, blender::Material &material, bNodeTree &tree)
   {
-    return std::popcount(steps[image.producer].outputs & ((1u << image.output) - 1));
-  }
-
-  bool compile(Instance &inst, blender::Material &material, bNodeTree &graph)
-  {
-    Dependencies dependencies(graph);
-    if (!dependencies.valid) {
-      inst.info_append_i18n("Invalid interface or recursive dependency in NPR Graph");
+    nodes::npr::Plan plan = nodes::npr::compile(tree);
+    if (!plan.error.empty() || plan.steps.is_empty()) {
       return false;
     }
-    result = dependencies.result;
-    geometry = dependencies.geometry;
-    if (result.producer <= 0 || result.producer == geometry) {
-      return false;
-    }
-    steps.resize(dependencies.steps.size());
-    steps[0].outputs = 1;
+    geometry = plan.geometry;
+    steps.resize(plan.steps.size());
     for (const int i : steps.index_range().drop_front(1)) {
       Step &step = steps[i];
+      static_cast<nodes::npr::Plan::Step &>(step) = std::move(plan.steps[i]);
       step.storage = i;
-      static_cast<Dependencies::Step &>(step) = std::move(dependencies.steps[i]);
       if (i == geometry) {
-        step.inputs.clear();
         continue;
       }
-      const bNode &node = *step.node;
-      if (step.sockets.size() > FILTER_GRAPH_INPUT_MAX) {
-        inst.info_append_i18n("NPR Pass '{}': too many inputs", node.name);
+      if (step.inputs.size() > FILTER_GRAPH_INPUT_MAX) {
+        inst.info_append_i18n("NPR capture '{}': too many image inputs", step.name);
         return false;
       }
-      const int reference_id = node.system_properties ?
-                                   IDP_group_lookup_int(*node.system_properties, "reference").value_or(0) :
-                                   0;
-      for (const int j : step.sockets.index_range()) {
-        const bNodeSocket *socket = step.sockets[j];
-        const Image image = step.inputs[j];
+      padding = math::max(padding, step.padding);
+      if (step.inputs.is_empty()) {
+        steps[0].consumers++;
+      }
+      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference];
+      for (const int producer : step.inputs) {
+        Step &input = steps[producer];
+        input.consumers++;
         FilterGraphInputHandleData handle = {};
-        switch (socket->type) {
-          case SOCK_IMAGE:
-            if (image.producer >= 0) {
-              if (step.reference < 0 || (reference_id != 0 &&
-                  (hash_string(socket->identifier) & 0x7fffffff) == uint(reference_id))) {
-                step.reference = j;
-              }
-              steps[image.producer].consumers++;
-              handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
-              handle.source_kind = steps[image.producer].format == RenderBuffers::color_format ?
-                                       FILTER_GRAPH_SOURCE_INTERMEDIATE :
-                                       FILTER_GRAPH_SOURCE_DATA;
+        handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
+        handle.source_kind = input.storage_format == RenderBuffers::color_format ?
+                                 FILTER_GRAPH_SOURCE_INTERMEDIATE : FILTER_GRAPH_SOURCE_DATA;
+        if (input.storage != steps[reference].storage) {
+          int binding = 0;
+          for (const int other : step.additional_inputs) {
+            if (steps[other].storage == input.storage) {
+              break;
             }
-            break;
-          case SOCK_VECTOR:
-            handle.parameter = float4(float3(socket->default_value_typed<bNodeSocketValueVector>()->value), 0.0f);
-            break;
-          case SOCK_RGBA:
-            handle.parameter = float4(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
-            break;
-          case SOCK_FLOAT:
-            handle.parameter.x = socket->default_value_typed<bNodeSocketValueFloat>()->value;
-            break;
-          case SOCK_INT:
-            handle.parameter.x = float(socket->default_value_typed<bNodeSocketValueInt>()->value);
-            break;
-          case SOCK_BOOLEAN:
-            handle.parameter.x = socket->default_value_typed<bNodeSocketValueBoolean>()->value;
-            break;
-          default:
-            inst.info_append_i18n("NPR Pass '{}': invalid input type", node.name);
-            return false;
+            binding++;
+          }
+          if (binding == step.additional_inputs.size()) {
+            step.additional_inputs.append(producer);
+          }
+          handle.index = (binding + 1) * FILTER_GRAPH_OUTPUT_MAX;
         }
         step.handles.append(handle);
       }
-      if (step.reference >= 0) {
-        step.padding = steps[step.inputs[step.reference].producer].padding + step.radius;
-      }
-      else {
-        /* A procedural pass still needs surface coverage and a valid reference binding. */
-        steps[0].consumers++;
-      }
-      padding = math::max(padding, step.padding);
-      if (step.radius) {
-        step.format = steps[step.inputs.first().producer].format;
-        step.storage = steps[step.inputs.first().producer].storage;
+      if (step.radius >= 0) {
+        step.storage = steps[reference].storage;
+        step.storage_format = steps[reference].storage_format;
         continue;
       }
-      /* Layers of the same allocation share one binding, even through Image Extend.
-       * Keep the live producer index because its storage owner may already be released. */
-      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference].producer;
-      for (const int j : step.inputs.index_range()) {
-        const int producer = step.inputs[j].producer;
-        if (producer < 0 || steps[producer].storage == steps[reference].storage) {
-          continue;
-        }
-        int binding = 0;
-        for (const int other : step.additional_inputs) {
-          if (steps[producer].storage == steps[other].storage) {
-            break;
-          }
-          binding++;
-        }
-        if (binding == step.additional_inputs.size()) {
-          step.additional_inputs.append(producer);
-        }
-        step.handles[j].index = (binding + 1) * FILTER_GRAPH_OUTPUT_MAX;
-      }
-      auto *tree = reinterpret_cast<bNodeTree *>(step.node->id);
-      step.format = ShaderModule::npr_image_format(*tree);
-      tree->ensure_topology_cache();
-      for (const bNode *node : tree->all_nodes()) {
-        if (!node->is_muted() && ELEM(node->type_legacy, SH_NODE_NPR_SCREEN_DISPLACE,
-                                      SH_NODE_OUTPUT_AOV, SH_NODE_OUTLINE_CONTROL))
-        {
-          inst.info_append_i18n("NPR Pass '{}': node '{}' requires geometry execution",
-                                step.node->name, node->name);
-          return false;
-        }
-      }
+      step.storage_format = ShaderModule::npr_image_format(int(step.format));
       step.shader = inst.filter_materials.sync_local_pass(
-          &material, tree, step.outputs, step.additional_inputs.size());
+          &material, &tree, i, step.additional_inputs.size(), int(step.format));
       if (!step.shader) {
+        if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
+          fprintf(stderr, "NPR stage %d %s unavailable\n", i, step.name.c_str());
+        }
         return false;
       }
       inst.pipelines.needs_npr_emission |= GPU_material_flag_get(step.shader, GPU_MATFLAG_NPR_EMISSION);
@@ -175,7 +104,7 @@ struct DeferredLayer::LocalPlan {
         }
         if (layer == attributes.size()) {
           if (layer >= GPU_MAX_ATTR) {
-            inst.info_append_i18n("NPR Pass '{}': too many mesh attributes", step.node->name);
+            inst.info_append_i18n("NPR Pass '{}': too many mesh attributes", step.name.c_str());
             return false;
           }
           attributes.append(&attr);
@@ -207,20 +136,9 @@ Span<const GPUMaterialAttribute *> DeferredPipeline::prepare_local_graph(
 
 void DeferredPipeline::sync_local_images(const ObjectHandle &object, const MaterialArray &materials)
 {
-  Set<const bNodeTree *> seen;
-  for (const Material &material : materials.materials) {
-    if (material.local_image_tree && seen.add(material.local_image_tree)) {
-      const uint tree_id = materials.materials.size() > 1 ? material.local_image_id : 0;
-      opaque_layer_.sync_local_tree(object, material, tree_id);
-    }
-  }
-}
-
-void DeferredLayer::sync_local_tree(const ObjectHandle &object, const Material &material,
-                                    const uint tree_id)
-{
-  const auto &plan = local_plans_.lookup(material.local_image_tree);
-  if (!plan) {
+  if (std::none_of(materials.materials.begin(), materials.materials.end(), [](const Material &material) {
+        return material.local_image_tree != nullptr;
+      })) {
     return;
   }
   const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*object.object);
@@ -228,10 +146,60 @@ void DeferredLayer::sync_local_tree(const ObjectHandle &object, const Material &
   if (!bounds) {
     return;
   }
+  const bool multiple = materials.materials.size() > 1;
+  /* Match the evaluated face slots used by the draw batches. Accumulate all slots in one
+   * traversal, including disconnected parts that share a capture tree. Instance transforms
+   * are applied later. Edit and sculpt drawing can use separate geometry. */
+  Map<const bNodeTree *, Bounds<float3>> regions;
+  const bool by_slot = multiple && object.object->mode == OB_MODE_OBJECT && mesh.faces_num > 0;
+  if (by_slot) {
+    const auto faces = mesh.faces();
+    const Span<int> corners = mesh.corner_verts();
+    const Span<float3> positions = mesh.vert_positions();
+    const VArray<int> slots = *mesh.attributes().lookup_or_default<int>(
+        "material_index", bke::AttrDomain::Face, 0);
+    for (const int face : faces.index_range()) {
+      const int slot = std::clamp(slots[face], 0, int(materials.materials.size()) - 1);
+      const bNodeTree *tree = materials.materials[slot].local_image_tree;
+      if (!tree) {
+        continue;
+      }
+      const Span<int> verts = corners.slice(faces[face]);
+      Bounds<float3> &box = regions.lookup_or_add_cb(tree, [&]() {
+        return Bounds<float3>(positions[verts.first()], positions[verts.first()]);
+      });
+      for (const int vertex : verts) {
+        math::min_max(positions[vertex], box.min, box.max);
+      }
+    }
+  }
+  Set<const bNodeTree *> seen;
+  for (const Material &material : materials.materials) {
+    const bNodeTree *tree = material.local_image_tree;
+    if (!tree || !seen.add(tree)) {
+      continue;
+    }
+    const Bounds<float3> *box = by_slot ? regions.lookup_ptr(tree) : &*bounds;
+    if (box) {
+      const uint tree_id = multiple ? material.local_image_id : 0;
+      opaque_layer_.sync_local_tree(object, material, tree_id, *box);
+    }
+  }
+}
+
+void DeferredLayer::sync_local_tree(const ObjectHandle &object,
+                                    const Material &material,
+                                    const uint tree_id,
+                                    const Bounds<float3> &bounds)
+{
+  const auto &plan = local_plans_.lookup(material.local_image_tree);
+  if (!plan) {
+    return;
+  }
   needs_local_owner_ |= tree_id != 0;
   for (const int i : IndexRange(object.instances_count())) {
     local_images_.append(
-        {object.res_handle.sub_handle(i).index(), tree_id, object.object_to_world(i), *bounds, plan});
+        {object.res_handle.sub_handle(i).index(), tree_id, object.object_to_world(i), bounds, plan});
   }
 }
 
@@ -327,7 +295,6 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     struct Resource {
       std::shared_ptr<TextureFromPool> texture;
       std::shared_ptr<Region> region;
-      int layer = 0;
       int2 resolution;
       int remaining;
       size_t bytes = 0;
@@ -402,53 +369,39 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       result.resolution = size;
       result.region = surface;
       Vector<FilterGraphInputHandleData> handles = step.handles;
-      Vector<LocalPlan::Image> images;
-      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference].producer;
+      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference];
       if (!extract) {
         result.region = resources[reference].region;
-        if (step.node->custom2 == 0) {
-          result.resolution = resources[reference].resolution;
-        }
-        if (step.reference < 0) {
-          images.append({0, 0});
-        }
       }
-      for (const int j : step.inputs.index_range()) {
-        const LocalPlan::Image input = step.inputs[j];
-        if (input.producer < 0) {
-          continue;
-        }
-        handles[j].index += resources[input.producer].layer + plan.layer(input);
-        images.append(input);
-      }
-      if (step.radius > 0) {
-        Resource &input = resources[images.first().producer];
+      if (step.radius >= 0) {
+        Resource &input = resources[reference];
         /* The transparent area already exists in the padded image. Only the region changes. */
         result.texture = input.texture;
         result.bytes = input.bytes;
-        result.layer = handles.first().index;
-        result.region = std::make_shared<Region>();
-        result.region->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
-        result.region->offsets.acquire_2d(size, gpu::TextureFormat::SINT_16_16, usage);
-        transfer(*result.texture, result.layer, *input.region, *result.region, step.radius);
+        if (step.radius > 0) {
+          result.region = std::make_shared<Region>();
+          result.region->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
+          result.region->offsets.acquire_2d(size, gpu::TextureFormat::SINT_16_16, usage);
+          transfer(*result.texture, 0, *input.region, *result.region, step.radius);
+        }
         if (--input.remaining == 0) {
           input.texture.reset();
           input.region.reset();
         }
         continue;
       }
-      if (step.node) {
+      if (!extract) {
         result.resolution = math::max(int2(1), int2(math::round(float2(result.resolution) *
-                                                                 step.node->custom3)));
+                                                                 step.scale)));
       }
       {
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Acquire");
         result.texture = std::make_shared<TextureFromPool>("NPR.Graph.Image");
-        result.texture->acquire_2d_array(result.resolution, std::popcount(step.outputs), step.format, usage);
+        result.texture->acquire_2d_array(result.resolution, 1, step.storage_format, usage);
       }
       live++;
       peak = math::max(peak, live);
-      result.bytes = color_bytes(result.resolution, std::popcount(step.outputs), step.format);
+      result.bytes = color_bytes(result.resolution, 1, step.storage_format);
       live_bytes += result.bytes;
       peak_bytes = math::max(peak_bytes, live_bytes);
       if (extract) {
@@ -477,9 +430,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Prepare");
         PassSimple prepare("NPR.Region.Prepare");
         prepare.init();
-        const eShaderType prepare_shader = step.format == gpu::TextureFormat::SFLOAT_16 ?
+        const eShaderType prepare_shader = step.storage_format == gpu::TextureFormat::SFLOAT_16 ?
                                                NPR_PREPARE_VALUE :
-                                           step.format == gpu::TextureFormat::SFLOAT_16_16 ?
+                                           step.storage_format == gpu::TextureFormat::SFLOAT_16_16 ?
                                                NPR_PREPARE_VECTOR : NPR_PREPARE;
         prepare.shader_set(inst_.shaders.static_shader_get(prepare_shader));
         prepare.bind_texture("region_tx", result.region->coverage.gpu_texture());
@@ -504,17 +457,18 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         inst_.manager->submit(classify);
       }
       {
-        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, step.node->name);
+        ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, step.name.c_str());
         inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
                                                  *source, *result.texture, result.region->coverage,
                                                  result.region->offsets, origin, size,
-                                                 result.resolution, step.node->custom1, *tiles,
-                                                 !(step.outputs & 1u) ? -1 :
-                                                 step.reference < 0 ? 0 : handles[step.reference].index,
-                                                 additional_inputs);
+                                                 result.resolution, 0, *tiles,
+                                                 step.reference < 0 ? -1 : 0, additional_inputs);
       }
-      for (const LocalPlan::Image input : images) {
-        Resource &resource = resources[input.producer];
+      const int surface_id = 0;
+      const Span<int> dependencies = step.inputs.is_empty() ? Span<int>(&surface_id, 1) :
+                                                              step.inputs.as_span();
+      for (const int producer : dependencies) {
+        Resource &resource = resources[producer];
         if (--resource.remaining == 0) {
           if (resource.texture.use_count() == 1) {
             live--;
@@ -525,8 +479,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         }
       }
     }
-    Resource &final_image = resources[plan.result.producer];
-    transfer(*final_image.texture, final_image.layer + plan.layer(plan.result),
+    Resource &final_image = resources.last();
+    transfer(*final_image.texture, 0,
              *final_image.region, *final_image.region, 0);
     if (&projected == &visible.last() && overlap_size.x > 0) {
       transfer(*final_image.texture, 0, *final_image.region, *final_image.region, -1);

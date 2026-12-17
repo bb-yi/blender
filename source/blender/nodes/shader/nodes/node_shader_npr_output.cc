@@ -32,15 +32,8 @@ static void node_declare(NodeDeclarationBuilder &b)
 {
   b.add_input<NPRColorOrImage>("Color"_ustr).hide_value();
   b.add_input<decl::Float>("Alpha"_ustr).default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
-  if (const bNodeTree *tree = b.tree_or_null()) {
-    tree->ensure_interface_cache();
-    for (const bNodeTreeInterfaceSocket *socket : tree->interface_outputs()) {
-      const std::string name = socket->name();
-      b.add_input<NPRColorOrImage>(UString(name), UString(socket->identifier)).hide_value();
-      b.add_input<decl::Float>(UString(name + " Alpha"), UString(std::string(socket->identifier) + "_alpha"))
-          .default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
-    }
-  }
+  b.add_input<decl::Image>("Region"_ustr).hide_value().description(
+      "Include the processing region of a captured or extended image");
 }
 
 static bool input_link_is_image(const bNode &node)
@@ -56,39 +49,26 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
                                       GPUNodeStack *in,
                                       GPUNodeStack * /*out*/)
 {
-  if (const uint32_t mask = GPU_material_npr_pass_outputs(mat)) {
+  if (GPU_material_npr_pass_outputs(mat)) {
     GPU_material_flag_set(mat, GPU_MATFLAG_FILTER_MATERIAL);
-    for (const int i : IndexRange(node->input_sockets().size() / 2)) {
-      if (i >= 32 || !(mask & (1u << i))) {
-        continue;
-      }
-      GPUNodeStack &color = in[i * 2];
-      GPUNodeStack &alpha = in[i * 2 + 1];
-      GPUNodeLink *value = color.link ? color.link : GPU_constant(color);
-      const bNodeLink *link = node->input_socket(i * 2).link;
-      if (link && link->fromsock->type == SOCK_IMAGE) {
-        GPUNodeLink *sample_alpha = nullptr;
-        const float zero[3] = {};
-        if (!GPU_link(mat, "npr_image_sample_view", value, GPU_constant(zero),
-                      GPU_kernel_globals(), GPU_shading_data(), &value, &sample_alpha)) {
-          return false;
-        }
-        /* Inlining may fold a connected Value into a default. The authored link still
-         * replaces image opacity, while an unconnected factor modulates it. */
-        const bNode &original = node->runtime->original ? *node->runtime->original : *node;
-        if (!original.input_socket(i * 2 + 1).is_logically_linked()) {
-          GPUNodeLink *opacity = alpha.link ? alpha.link : GPU_constant(alpha);
-          if (!GPU_link(mat, "math_multiply", sample_alpha, opacity, GPU_constant(zero), &alpha.link)) {
-            return false;
-          }
-        }
-      }
-      GPUNodeLink *result = nullptr;
-      if (!GPU_link(mat, "node_output_filter", value, alpha.link ? alpha.link : GPU_constant(alpha), &result)) {
+    GPUNodeLink *value = in[0].link ? in[0].link : GPU_constant(in[0]);
+    GPUNodeLink *alpha = in[1].link ? in[1].link : GPU_constant(in[1]);
+    if (input_link_is_image(*node)) {
+      GPUNodeLink *sample_alpha = nullptr;
+      const float zero[3] = {};
+      if (!GPU_link(mat, "npr_image_sample_view", value, GPU_constant(zero),
+                    GPU_kernel_globals(), GPU_shading_data(), &value, &sample_alpha)) {
         return false;
       }
-      GPU_material_output_filter_item(mat, i, result);
+      if (!node->custom2) {
+        GPU_link(mat, "math_multiply", sample_alpha, alpha, GPU_constant(zero), &alpha);
+      }
     }
+    GPUNodeLink *result = nullptr;
+    if (!GPU_link(mat, "node_output_filter", value, alpha, &result)) {
+      return false;
+    }
+    GPU_material_output_filter_item(mat, 0, result);
     return true;
   }
   GPUNodeLink *outlink_npr = nullptr;
@@ -189,9 +169,6 @@ void register_node_type_sh_npr_output()
   ntype.ui_description = "Output color from the NPR shader tree";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::node_declare;
-  ntype.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
-    layout.prop(ptr, "image_format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
-  };
   ntype.add_ui_poll = npr_shader_nodes_poll;
   ntype.gpu_fn = file_ns::node_shader_gpu_npr_output;
 

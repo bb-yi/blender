@@ -6,7 +6,7 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_npr_graph_render import make_graph, make_pass_tree, render, scene_setup
+from npr_capture_utils import capture_tree, render, scene_setup
 
 
 def main():
@@ -17,11 +17,7 @@ def main():
     weight = mesh.attributes.new('Weight', 'FLOAT', 'POINT')
     for v, point in zip(mesh.vertices, weight.data):
         point.value = (v.co.y + 1) / 2
-    graph, start, end = make_graph(mat)
-    extend = graph.nodes.new('NPRGraphNodeImageExtend')
-    extend.inputs['Radius'].default_value = 3
-    graph.links.new(start.outputs[0], extend.inputs['Image'])
-    tree = make_pass_tree('Surface')
+    tree = capture_tree(mat, 3)
     uv = tree.nodes.new('ShaderNodeUVMap')
     uv.uv_map = mesh.uv_layers.active.name
     attribute = tree.nodes.new('ShaderNodeAttribute')
@@ -31,10 +27,6 @@ def main():
     tree.links.new(uv.outputs[0], add.inputs[0])
     tree.links.new(attribute.outputs['Fac'], add.inputs[1])
     tree.links.new(add.outputs[0], tree.nodes['NPR Output'].inputs[0])
-    node = graph.nodes.new('NPRGraphNodePass')
-    node.node_tree = tree
-    graph.links.new(extend.outputs[0], node.inputs['Image'])
-    graph.links.new(node.outputs[0], end.inputs[0])
     for x_offset in (0, 5):
         plane.location.x = x_offset / 32
         pixels = render()
@@ -58,7 +50,7 @@ def main():
         for x in (44, 45, 46, 47):
             value = pixels[32 * 64 + x]
             assert abs(value - expected) < .005, (source.name, x, value, expected)
-    print('NPR_GRAPH_SURFACE_OK')
+    print('NPR_CAPTURE_SURFACE_OK')
 
 
 if __name__ == '__main__':

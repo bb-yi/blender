@@ -44,7 +44,6 @@ node_tree_group_type = {
     'TextureNodeTree': 'TextureNodeGroup',
     'GeometryNodeTree': 'GeometryNodeGroup',
     'NPRLineNodeTree': 'NPRLineNodeGroup',
-    'NPRGraphNodeTree': 'NPRGraphNodeGroup',
 }
 
 
