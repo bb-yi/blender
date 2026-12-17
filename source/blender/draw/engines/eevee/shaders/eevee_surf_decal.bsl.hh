@@ -210,6 +210,9 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
 #endif
   float alpha = saturate(1.0f - average(sd.transmittance));
   float weight = alpha * decal.decal_opacity.x;
+#ifdef MAT_ORTHO_DECAL
+  weight *= sd.decal_fade;
+#endif
   if (weight <= 0.0f) {
     return;
   }
@@ -361,6 +364,21 @@ void composite_mesh_decal()
   apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, mesh_decal_sd,
               mesh_decal_sd.decal_receiver_N, mesh_decal_random);
 }
+
+void shade_mesh_decal([[resource_table]] KernelGlobals &kg,
+                      [[resource_table]] const Sampling &sampling,
+                      [[resource_table]] const UtilityTexture &util_tx,
+                      ShadingData &sd)
+{
+  float noise = util_tx.fetch(sd.frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+  mesh_decal_random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+  nodetree_surface(kg, sd, mesh_decal_random);
+  mesh_decal_sd = sd;
+  mesh_decal_valid = true;
+#  ifdef MAT_MESH_DECAL_SERIAL
+  composite_mesh_decal();
+#  endif
+}
 #endif
 
 [[fragment]] void surf_mesh_decal([[resource_table]] KernelGlobals &kg,
@@ -376,7 +394,7 @@ void composite_mesh_decal()
                                   [[front_facing]] const bool front_face,
                                   [[frag_coord]] const float4 frag_co)
 {
-#ifdef MAT_MESH_DECAL
+#if defined(MAT_MESH_DECAL) && !defined(MAT_ORTHO_DECAL)
   mesh_decal_valid = false;
   int2 texel = int2(frag_co.xy);
   float scene_z = texelFetch(surface.decal_depth_tx, texel, 0).r;
@@ -405,14 +423,103 @@ void composite_mesh_decal()
     N = -N;
   }
   sd.decal_receiver_N = N;
-  float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
-  mesh_decal_random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
-  nodetree_surface(kg, sd, mesh_decal_random);
-  mesh_decal_sd = sd;
-  mesh_decal_valid = true;
-#  ifdef MAT_MESH_DECAL_SERIAL
-  composite_mesh_decal();
-#  endif
+  shade_mesh_decal(kg, sampling, util_tx, sd);
+#endif
+}
+
+/* Evaluate a shared edge with identical operands in both triangles. A half-open ownership
+ * rule prevents cracks and double compositing, even across split UV corners. */
+float decal_edge(float2 a, float2 b, float2 p, bool &inclusive)
+{
+  inclusive = a.y < b.y || (a.y == b.y && a.x < b.x);
+  float2 start = inclusive ? a : b;
+  float2 edge = (inclusive ? b : a) - start;
+  float2 delta = p - start;
+  float value = edge.x * delta.y - edge.y * delta.x;
+  return inclusive ? value : -value;
+}
+
+[[fragment]] void surf_ortho_decal([[resource_table]] KernelGlobals &kg,
+                                   [[resource_table]] const DecalProjection &decal,
+                                   [[resource_table]] const OrthoDecalProjection &projection,
+                                   [[resource_table]] DecalSurface &surface,
+                                   [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                                   [[resource_table]] RenderPassOutput &render_passes,
+                                   [[resource_table]] const Uniform &uni,
+                                   [[resource_table]] const Sampling &sampling,
+                                   [[resource_table]] const UtilityTexture &util_tx,
+                                   [[in]] const OrthoDecalInterp &interp,
+                                   [[frag_coord]] const float4 frag_co)
+{
+#ifdef MAT_ORTHO_DECAL
+  mesh_decal_valid = false;
+  int2 texel = int2(frag_co.xy);
+  float scene_z = texelFetch(surface.decal_depth_tx, texel, 0).r;
+  if (scene_z <= 0.0f) {
+    return;
+  }
+  const ViewMatrices view = kg.view.get(0);
+  float2 uv = frag_co.xy / float2(textureSize(surface.decal_depth_tx, 0));
+  float3 P = view.point_screen_to_world(float3(uv, reverse_z::read(scene_z)));
+  draw::ID id{interp.resource_id_raw};
+  const ObjectMatrices object = kg.model.get(id.resource_id<1>());
+  float3 local_P = object.point_world_to_object(P);
+  float2 p = projection.plane(local_P);
+  float2 a = projection.plane(interp.p0);
+  float2 b = projection.plane(interp.p1);
+  float2 c = projection.plane(interp.p2);
+  bool own0, own1, own2;
+  float3 edges;
+  edges.x = decal_edge(b, c, p, own0);
+  edges.y = decal_edge(c, a, p, own1);
+  edges.z = decal_edge(a, b, p, own2);
+  float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  if (abs(area) <= 1e-7f * max(dot(b - a, b - a), dot(c - a, c - a))) {
+    return;
+  }
+  bool positive = area > 0.0f;
+  float3 weights = edges / area;
+  if (any(lessThan(weights, float3(0.0f))) || (edges.x == 0.0f && own0 != positive) ||
+      (edges.y == 0.0f && own1 != positive) || (edges.z == 0.0f && own2 != positive))
+  {
+    return;
+  }
+
+  /* Signed distance from the interpolated triangle, not from the object's origin. */
+  float3 axis = projection.direction();
+  float3 source = interp.p0 * weights.x + interp.p1 * weights.y + interp.p2 * weights.z;
+  float depth = dot(local_P - source, axis);
+  float3 limits = projection.decal_limits;
+  float3 direction = safe_normalize(to_float3x3(object.model) * axis);
+  float3 N = normalize(texelFetch(surface.decal_surface_tx, texel, 0).xyz * 2.0f - 1.0f);
+  float facing = dot(N, -direction);
+  if (depth < -limits.y || depth > limits.x || facing <= 0.0f) {
+    return;
+  }
+
+  bool front = dot(N, view.world_incident_vector(P)) >= 0.0f;
+  N = front ? N : -N;
+  ShadingData sd = {};
+  sd.frag_co = frag_co;
+  sd.resource_id_raw = interp.resource_id_raw;
+  sd.front_facing = front;
+  sd.P = P;
+  sd.N = sd.Ni = sd.Ng = N;
+  sd.npr_diffusion_weight = 1.0f;
+  sd.decal_receiver_P = P;
+  sd.decal_receiver_N = N;
+  sd.decal_direction = direction;
+  sd.decal_projected_depth = (depth + limits.y) / (limits.x + limits.y);
+  sd.decal_fade = smoothstep(0.0f, max(limits.z, 1e-6f), facing);
+  sd.barycentric_coords = weights.xy;
+  const ObjectInfos infos = kg.infos.get(id.resource_id<1>());
+  HitMeshVertex hit;
+  hit.mesh = MeshVertex{source, to_float3x3(object.model_inverse),
+                        source * infos.orco_mul + infos.orco_add};
+  hit.vertex_indices = int3(interp.indices);
+  hit.barycentric_weights = weights;
+  attrib_load(hit);
+  shade_mesh_decal(kg, sampling, util_tx, sd);
 #endif
 }
 

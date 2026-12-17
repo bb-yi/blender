@@ -136,11 +136,9 @@ GPU_SHADER_NAMED_INTERFACE_INFO(eevee_clip_plane_iface, clip_interp)
 SMOOTH(float, clip_distance)
 GPU_SHADER_NAMED_INTERFACE_END(clip_interp)
 
-/* Mesh batch of tessellated meshes, bound as storage buffers (see #GPU_batch_bind_as_resources).
- * Material attributes are added by the material code-generation. */
-GPU_SHADER_CREATE_INFO(eevee_geom_mesh_tess_data)
+/* Original triangles for primitive expansion (see #GPU_batch_bind_as_resources). */
+GPU_SHADER_CREATE_INFO(eevee_geom_mesh_fetch_data)
 TYPEDEF_SOURCE("eevee_defines.hh")
-PUSH_CONSTANT(int, tessellation_expand)
 PUSH_CONSTANT(bool, gpu_index_no_buffer)
 PUSH_CONSTANT(bool, gpu_index_16bit)
 PUSH_CONSTANT(int, gpu_index_base_index)
@@ -148,10 +146,15 @@ STORAGE_BUF_FREQ(MAT_TESS_INDEX_BUF_SLOT, read, uint, gpu_index_buf[], GEOMETRY)
 STORAGE_BUF_FREQ(MAT_TESS_POS_BUF_SLOT, read, uint, vbo_pos[], GEOMETRY)
 PUSH_CONSTANT(int2, gpu_attr_17)
 PUSH_CONSTANT(int, gpu_attr_17_meta)
+DEFINE("GPU_INDEX_LOAD")
+GPU_SHADER_CREATE_END()
+
+GPU_SHADER_CREATE_INFO(eevee_geom_mesh_tess_data)
+ADDITIONAL_INFO(eevee_geom_mesh_fetch_data)
+PUSH_CONSTANT(int, tessellation_expand)
 STORAGE_BUF_FREQ(MAT_TESS_NOR_BUF_SLOT, read, uint, vbo_nor[], GEOMETRY)
 PUSH_CONSTANT(int2, gpu_attr_18)
 PUSH_CONSTANT(int, gpu_attr_18_meta)
-DEFINE("GPU_INDEX_LOAD")
 DEFINE("MAT_GEOM_MESH_TESS")
 GPU_SHADER_CREATE_END()
 

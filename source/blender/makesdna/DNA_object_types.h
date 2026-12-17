@@ -639,9 +639,16 @@ struct Object {
   /** Flag for pinning. */
   eObject_ShapeFlag shapeflag = {};
 
-  char _pad3[3] = {};
+  char decal_mesh_projection = DECAL_MESH_ORTHOGRAPHIC;
+  char decal_projection_axis = OB_NEGZ;
+  char _pad3 = {};
   /** Maximum world-space gap along the viewing ray for a mesh decal. */
   float decal_max_distance = 0.15f;
+  /** Local distances along and against the projection axis, measured from the source surface. */
+  float decal_depth_front = 0.5f;
+  float decal_depth_back = 0.5f;
+  float decal_angle_fade = 1.04719755f;
+  char _pad_decal[4] = {};
 
   /** Object constraints. */
   ListBaseT<bConstraint> constraints = {nullptr, nullptr};

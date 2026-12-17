@@ -116,7 +116,15 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
             if ob.decal_mode == 'MESH':
                 layout.prop(ob, "decal_source")
                 layout.prop(ob, "decal_space", expand=True)
-                layout.prop(ob, "decal_max_distance")
+                layout.prop(ob, "decal_mesh_projection", expand=True)
+                if ob.decal_mesh_projection == 'ORTHOGRAPHIC':
+                    layout.prop(ob, "decal_projection_axis")
+                    col = layout.column(align=True)
+                    col.prop(ob, "decal_depth_front")
+                    col.prop(ob, "decal_depth_back")
+                    layout.prop(ob, "decal_angle_fade")
+                else:
+                    layout.prop(ob, "decal_max_distance")
             row = layout.row(align=True)
             row.template_ID(ob, "decal_material", new="material.new")
             if ob.decal_material and context.engine == 'BLENDER_EEVEE':

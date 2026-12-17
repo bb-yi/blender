@@ -7,6 +7,14 @@
 #include "draw_shader_shared.hh"
 #include "gpu_shader_compat.hh"
 
+namespace eevee {
+
+struct MeshDecalInstances {
+  [[push_constant]] int decal_first_resource;
+};
+
+}  // namespace eevee
+
 struct DecalPoint {
   float3 uvw;
   float4 tangent;
@@ -20,6 +28,13 @@ struct MeshVertex {
 
   /* Default derived from local position. */
   float3 orco_default;
+};
+
+/* Mesh samples reconstructed at ray hits and orthographic decal receivers. */
+struct HitMeshVertex {
+  MeshVertex mesh;
+  int3 vertex_indices;
+  float3 barycentric_weights;
 };
 
 struct PointCloudPoint {

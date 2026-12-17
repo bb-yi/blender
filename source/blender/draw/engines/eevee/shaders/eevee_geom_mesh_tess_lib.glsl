@@ -31,8 +31,7 @@
 
 SHADER_LIBRARY_CREATE_INFO(eevee_geom_mesh_tess_data)
 
-#include "gpu_shader_attribute_fetch_lib.glsl"
-#include "gpu_shader_index_load_lib.glsl"
+#include "eevee_mesh_fetch_lib.glsl"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
 
@@ -85,16 +84,6 @@ TessSettings tess_settings_unpack(float4 encoded)
 /* -------------------------------------------------------------------- */
 /** \name Mesh Data
  * \{ */
-
-uint tess_index_load(uint element_index)
-{
-  return gpu_index_load(element_index);
-}
-
-float3 tess_pos_load(uint vertex_index)
-{
-  return gpu_attr_fetch_float4(vbo_pos, gpu_attr_17, gpu_attr_17_meta, vertex_index).xyz;
-}
 
 float3 tess_nor_load(uint vertex_index)
 {
@@ -348,12 +337,10 @@ TessVertex tess_vertex_get(TessSettings settings,
   const int sub_triangle = local_vert / 3;
   const int corner = local_vert - sub_triangle * 3;
 
-  tv.indices = uint3(tess_index_load(uint(triangle) * 3u + 0u),
-                     tess_index_load(uint(triangle) * 3u + 1u),
-                     tess_index_load(uint(triangle) * 3u + 2u));
-  tv.P0 = tess_pos_load(tv.indices.x);
-  tv.P1 = tess_pos_load(tv.indices.y);
-  tv.P2 = tess_pos_load(tv.indices.z);
+  tv.indices = mesh_triangle_indices(uint(triangle));
+  tv.P0 = mesh_position_load(tv.indices.x);
+  tv.P1 = mesh_position_load(tv.indices.y);
+  tv.P2 = mesh_position_load(tv.indices.z);
 
   const float3 wP0 = (model * float4(tv.P0, 1.0f)).xyz;
   const float3 wP1 = (model * float4(tv.P1, 1.0f)).xyz;

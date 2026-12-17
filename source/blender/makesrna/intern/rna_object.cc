@@ -3644,6 +3644,49 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Coordinate Space", "Transform used to place the mesh decal");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
 
+  static const EnumPropertyItem decal_mesh_projections[] = {
+      {DECAL_MESH_ORTHOGRAPHIC,
+       "ORTHOGRAPHIC",
+       0,
+       "Orthographic Projection",
+       "Project the source mesh along a fixed local axis"},
+      {DECAL_MESH_SCREEN,
+       "SCREEN",
+       0,
+       "Screen Projection",
+       "Draw the visible source mesh along the view ray"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "decal_mesh_projection", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, decal_mesh_projections);
+  RNA_def_property_ui_text(prop, "Mesh Projection", "Mapping from the source mesh to the receiver");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_projection_axis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_object_axis_items);
+  RNA_def_property_ui_text(prop, "Projection Axis", "Local direction of orthographic projection");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_depth_front", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.00001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.001f, 2.0f, 1, 4);
+  RNA_def_property_ui_text(
+      prop, "Forward Depth", "Reach along the projection axis from the source mesh");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_depth_back", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 1, 4);
+  RNA_def_property_ui_text(
+      prop, "Backward Depth", "Reach opposite the projection axis from the source mesh");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "decal_angle_fade", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, 0.0f, M_PI_2);
+  RNA_def_property_ui_text(
+      prop, "Angle Fade", "Start fading at this receiver angle and reach zero at grazing incidence");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
   prop = RNA_def_property(srna, "decal_max_distance", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_range(prop, 0.00001f, FLT_MAX);
   RNA_def_property_ui_range(prop, 0.001f, 1.0f, 1, 4);

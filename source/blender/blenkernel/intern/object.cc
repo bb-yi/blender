@@ -885,6 +885,15 @@ static void object_blend_read_data(BlendDataReader *reader, ID *id)
   if (ob->decal_max_distance <= 0.0f) {
     ob->decal_max_distance = Object{}.decal_max_distance;
   }
+  /* Older files have no projection settings. Keep their view-dependent mesh coverage. */
+  if (ob->decal_depth_front == 0.0f) {
+    const Object defaults{};
+    ob->decal_mesh_projection = DECAL_MESH_SCREEN;
+    ob->decal_projection_axis = defaults.decal_projection_axis;
+    ob->decal_depth_front = defaults.decal_depth_front;
+    ob->decal_depth_back = defaults.decal_depth_back;
+    ob->decal_angle_fade = defaults.decal_angle_fade;
+  }
 
   ob->runtime = MEM_new<bke::ObjectRuntime>(__func__);
 

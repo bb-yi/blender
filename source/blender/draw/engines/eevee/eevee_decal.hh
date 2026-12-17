@@ -27,6 +27,8 @@ class DecalModule {
     bool linked;
     float3 size;
     float max_distance;
+    int projection_axis;
+    float3 projection_limits;
     float4 influence;
     float2 opacity;
     int modes;
@@ -38,6 +40,7 @@ class DecalModule {
   Instance &inst_;
   Map<blender::Material *, GPUMaterial *> materials_;
   Map<blender::Material *, GPUMaterial *> mesh_materials_;
+  Map<blender::Material *, GPUMaterial *> ortho_materials_;
   Vector<Projector> projectors_;
   draw::StorageArrayBuffer<uint, 128> sorted_ids_{"DecalResourceIDs"};
   draw::StorageArrayBuffer<uint, 4> link_words_{"DecalReceiverLinks"};

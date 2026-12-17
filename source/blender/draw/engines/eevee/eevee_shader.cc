@@ -1614,6 +1614,7 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
       return 9;
     case MAT_PIPE_DECAL:
     case MAT_PIPE_MESH_DECAL:
+    case MAT_PIPE_ORTHO_DECAL:
       return PREPASS_NORMAL_TEX_SLOT;
     case MAT_PIPE_SHADOW_TINT:
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
@@ -1875,11 +1876,19 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_bake_color.bsl.hh");
           info.fragment_function("eevee_surf_bake_color");
           break;
-        case MAT_PIPE_MESH_DECAL:
-          pipeline_info_name = "eevee_surf_mesh_decal_infos_";
-          info.name_ += "_mesh_decal";
+        case MAT_PIPE_ORTHO_DECAL:
+        case MAT_PIPE_MESH_DECAL: {
+          const bool ortho = pipeline_type == MAT_PIPE_ORTHO_DECAL;
+          pipeline_info_name = ortho ? "eevee_surf_ortho_decal_infos_" :
+                                       "eevee_surf_mesh_decal_infos_";
+          info.name_ += ortho ? "_ortho_decal" : "_mesh_decal";
           info.define("MAT_MESH_DECAL");
-          info.additional_info("eevee_MeshDecalInstances");
+          if (ortho) {
+            info.define("MAT_ORTHO_DECAL");
+          }
+          else {
+            info.additional_info("eevee_MeshDecalInstances");
+          }
           if (GPU_fragment_shader_interlock_support()) {
             info.fragment_interlock_fn_ = "eevee_composite_mesh_decal";
           }
@@ -1889,8 +1898,9 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.compilation_constant(Type::bool_t, "use_velocity", false);
           info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
           info.fragment_source("eevee_surf_decal.bsl.hh");
-          info.fragment_function("eevee_surf_mesh_decal");
+          info.fragment_function(ortho ? "eevee_surf_ortho_decal" : "eevee_surf_mesh_decal");
           break;
+        }
         case MAT_PIPE_DECAL:
           pipeline_info_name = "eevee_surf_decal_infos_";
           info.name_ += "_decal";
@@ -2012,6 +2022,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
         geometry_info_name = "eevee_geom_decal_infos_";
         info.vertex_source("eevee_geom_decal.bsl.hh");
         info.vertex_function("eevee_geom_decal");
+      }
+      else if (pipeline_type == MAT_PIPE_ORTHO_DECAL) {
+        geometry_info_name = "eevee_geom_ortho_decal_infos_";
+        info.define("MAT_GEOM_MESH");
+        info.vertex_source("eevee_geom_ortho_decal.bsl.hh");
+        info.vertex_function("eevee_geom_ortho_decal");
       }
       else if (pipeline_type == MAT_PIPE_SHADOW_TINT) {
         geometry_info_name = "eevee_geom_shadow_tint_infos_";
@@ -2165,6 +2181,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
   const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
                                 geometry_type == MAT_GEOM_MESH;
+  /* Ray hits and projected mesh decals both reconstruct corner attributes in the fragment. */
+  const bool fetch_triangle = is_hit_eval_mesh || pipeline_type == MAT_PIPE_ORTHO_DECAL;
   Map<std::string, int> hit_eval_attr_slots;
   Map<std::string, std::string> hit_eval_attr_symbols;
   bool use_shader_to_rgba = emit_surface_dependencies &&
@@ -2600,7 +2618,13 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   info.compilation_constant(
       gpu::shader::Type::int_t, "closure_bin_len", max(1, closure_bin_count));
 
-  if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_DECAL, MAT_PIPE_MESH_DECAL)) {
+  if (ELEM(pipeline_type,
+           MAT_PIPE_DEFERRED,
+           MAT_PIPE_DEFERRED_NPR,
+           MAT_PIPE_DECAL,
+           MAT_PIPE_MESH_DECAL,
+           MAT_PIPE_ORTHO_DECAL))
+  {
     if (pipeline_type != MAT_PIPE_DEFERRED) {
       /* Readers must handle the receiver's layout independently of their own closures. */
       info.compilation_constant(gpu::shader::Type::bool_t, "gbuffer_has_reflection", true);
@@ -2712,7 +2736,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       gpu::shader::Type::int_t, "light_closure_count_transmit", max(1, transmit_eval_count));
 
   /* Enabling barycentric coordinate only works for triangle primitives. */
-  bool use_barycentric = !is_hit_eval_mesh && GPU_material_flag_get(gpumat, GPU_MATFLAG_BARYCENTRIC) &&
+  bool use_barycentric = !fetch_triangle && GPU_material_flag_get(gpumat, GPU_MATFLAG_BARYCENTRIC) &&
                          ELEM(geometry_type, MAT_GEOM_MESH, MAT_GEOM_MESH_TESS);
   info.compilation_constant(gpu::shader::Type::bool_t, "use_barycentric", use_barycentric);
 
@@ -3223,7 +3247,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       else if (pipeline_type == MAT_PIPE_DECAL) {
         vertex_inputs.clear();
       }
-      else if (is_hit_eval_mesh) {
+      else if (fetch_triangle) {
         /* Reserve after all node dependencies have added their resources. */
         slots.reserve_slots(info);
         for (const auto &input : vertex_inputs) {
@@ -3309,7 +3333,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const bool do_vertex_attrib_load =
       !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_WORLD_SURFACE, MAT_GEOM_VOLUME) &&
       (pipeline_type != MAT_PIPE_VOLUME_MATERIAL || !support_volume_attributes) &&
-      !is_hit_eval_mesh && pipeline_type != MAT_PIPE_DECAL;
+      !fetch_triangle && pipeline_type != MAT_PIPE_DECAL;
 
   if (!do_vertex_attrib_load && !info.vertex_out_interfaces_.is_empty()) {
     /* Codegen outputs only one interface. */
@@ -3382,8 +3406,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       attr_load << ";\n";
     }
   }
-  else if (is_hit_eval_mesh) {
-    domain_type_frag = domain_type_vert = "HitMeshVertex";
+  else if (fetch_triangle) {
+    domain_type_frag = "HitMeshVertex";
+    if (is_hit_eval_mesh) {
+      domain_type_vert = domain_type_frag;
+    }
     for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
       const int *slot = hit_eval_attr_slots.lookup_ptr(std::string(attr.input_name));
       if (attr.type == CD_ORCO && slot == nullptr) {
@@ -3406,7 +3433,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
   attr_load << "}\n\n";
 
-  const bool use_vertex_displacement = !world_surface && !codegen.displacement.empty() &&
+  const bool use_vertex_displacement = pipeline_type != MAT_PIPE_ORTHO_DECAL &&
+                                       !world_surface && !codegen.displacement.empty() &&
                                        (displacement_type != MAT_DISPLACEMENT_BUMP) &&
                                        !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME);
   const bool use_tessellation_graph = (geometry_type == MAT_GEOM_MESH_TESS) &&
@@ -3551,8 +3579,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   if (pipeline_type != MAT_PIPE_VOLUME_OCCUPANCY) {
     Set<StringRefNull> dependencies_set;
-    if (is_hit_eval_mesh) {
+    if (fetch_triangle) {
       dependencies_set.add("eevee_hit_attr_lib.glsl");
+    }
+    if (is_hit_eval_mesh) {
       dependencies_set.add("eevee_surf_hit_eval_frag.glsl");
     }
     Set<StringRefNull> emitted_generated_sources;
@@ -4735,11 +4765,14 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
 
     case MAT_PIPE_DECAL:
     case MAT_PIPE_MESH_DECAL:
+    case MAT_PIPE_ORTHO_DECAL:
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()
           .primitive(GPU_PRIM_TRIS)
-          .state(ELEM(pipeline_type, MAT_PIPE_DECAL, MAT_PIPE_MESH_DECAL) ? GPU_WRITE_COLOR : GPU_WRITE_NONE,
+          .state(ELEM(pipeline_type, MAT_PIPE_DECAL, MAT_PIPE_MESH_DECAL, MAT_PIPE_ORTHO_DECAL) ?
+                     GPU_WRITE_COLOR :
+                     GPU_WRITE_NONE,
                  GPU_BLEND_NONE,
                  GPU_CULL_NONE,
                  GPU_DEPTH_NONE,

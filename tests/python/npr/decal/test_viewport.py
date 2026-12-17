@@ -116,6 +116,7 @@ def run():
     decal.decal_settings.write_diffuse = True
     yield from expect('enable', 1)
     decal.decal_mode = 'MESH'
+    decal.decal_mesh_projection = 'SCREEN'
     yield from expect('no mesh source', 2)
     mesh = bpy.data.meshes.new('Triangle')
     mesh.from_pydata([(-1, -1, 0), (1, -1, 0), (0, 1, 0)], [], [(0, 1, 2)])
@@ -137,6 +138,15 @@ def run():
     yield from expect('reject distant surface', 2)
     decal.decal_max_distance = 0.6
     yield from expect('increase receiver distance', 1)
+    decal.decal_mesh_projection = 'ORTHOGRAPHIC'
+    decal.decal_depth_front = 0.25
+    yield from expect('orthographic depth limit', 2)
+    decal.decal_depth_front = 0.6
+    yield from expect('orthographic projection', 1)
+    source.location.z = -0.2
+    yield from expect('reverse depth on hidden source', 1)
+    decal.decal_mesh_projection = 'SCREEN'
+    yield from expect('screen occluded', 2)
     source.location.z = 0
     decal.location.x = 2
     yield from expect('ignore empty transform', 1)

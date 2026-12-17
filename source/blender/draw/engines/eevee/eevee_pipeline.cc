@@ -3502,6 +3502,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
       return nullptr;
     case MAT_PIPE_DECAL:
     case MAT_PIPE_MESH_DECAL:
+    case MAT_PIPE_ORTHO_DECAL:
       BLI_assert_msg(0, "Projectors are submitted by the decal module.");
       return nullptr;
     case MAT_PIPE_HIT_EVAL:

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <algorithm>
+#include <cmath>
 
 #include "BKE_object.hh"
 #include "BLI_math_vector.hh"
@@ -22,6 +23,7 @@ void DecalModule::begin_sync()
 {
   materials_.clear();
   mesh_materials_.clear();
+  ortho_materials_.clear();
   projectors_.clear();
   pass_.init();
   draw_count_ = 0;
@@ -57,12 +59,15 @@ void DecalModule::sync_object(const ObjectRef &ref)
       return;
     }
   }
-  auto &materials = use_mesh ? mesh_materials_ : materials_;
+  const bool ortho = use_mesh && object.decal_mesh_projection == DECAL_MESH_ORTHOGRAPHIC;
+  const eMaterialPipeline pipeline = ortho ? MAT_PIPE_ORTHO_DECAL :
+                                     use_mesh ? MAT_PIPE_MESH_DECAL : MAT_PIPE_DECAL;
+  auto &materials = ortho ? ortho_materials_ : use_mesh ? mesh_materials_ : materials_;
   GPUMaterial *gpu_material = materials.lookup_or_add_cb(material, [&]() -> GPUMaterial * {
     bNodeTree *tree = material->nodetree;
     GPUMaterial *mat = inst_.shaders.material_shader_get(material,
                                                         tree,
-                                                        use_mesh ? MAT_PIPE_MESH_DECAL : MAT_PIPE_DECAL,
+                                                        pipeline,
                                                         MAT_GEOM_MESH,
                                                         MAT_PROBE_NONE,
                                                         false,
@@ -129,16 +134,22 @@ void DecalModule::sync_object(const ObjectRef &ref)
   ResourceHandleRange handles = use_mesh ? inst_.manager->mesh_decal_handle(ref) :
                                            inst_.manager->unique_handle(ref);
   inst_.manager->extract_object_attributes(handles, ref, gpu_material);
+  const float3 limits = ortho ? float3(object.decal_depth_front,
+                                      object.decal_depth_back,
+                                      std::cos(object.decal_angle_fade)) :
+                                float3(0.0f);
   for (const int i : IndexRange(handles.id_range().size())) {
     const float4x4 matrix = ref.object_to_world(i);
-    const float3 size(object.decal_size);
+    const float3 size = use_mesh ? float3(0.0f) : float3(object.decal_size);
     const float3 radius = (math::abs(matrix.x_axis()) * size.x +
                            math::abs(matrix.y_axis()) * size.y +
                            math::abs(matrix.z_axis()) * size.z) * 0.5f;
     projectors_.append({ObjectKey(ref, i), gpu_material, uint(handles.sub_handle(i).raw()),
                         object.decal_sort_order, channels,
                         object.light_linking && object.light_linking->receiver_collection, size,
-                        use_mesh ? object.decal_max_distance : 0.0f, influence, opacity, modes,
+                        use_mesh && !ortho ? object.decal_max_distance : 0.0f,
+                        ortho ? int(object.decal_projection_axis) : -1, limits,
+                        influence, opacity, modes,
                         matrix.location(), radius, mesh_batches});
   }
 }
@@ -205,7 +216,8 @@ void DecalModule::end_sync()
       if (next.material != item.material ||
           next.channels != item.channels || next.size != item.size || next.influence != item.influence ||
           next.opacity != item.opacity || next.modes != item.modes ||
-          next.max_distance != item.max_distance || end - first >= 128)
+          next.max_distance != item.max_distance || next.projection_axis != item.projection_axis ||
+          next.projection_limits != item.projection_limits || end - first >= 128)
       {
         break;
       }
@@ -258,24 +270,40 @@ void DecalModule::end_sync()
     }
     else {
       pass_.push_constant("decal_first_resource", int(first));
-      pass_.push_constant("decal_max_distance", item.max_distance);
+      const bool ortho = item.projection_axis >= 0;
+      if (ortho) {
+        pass_.push_constant("decal_axis", item.projection_axis);
+        pass_.push_constant("decal_limits", item.projection_limits);
+      }
+      else {
+        pass_.push_constant("decal_max_distance", item.max_distance);
+      }
       for (gpu::Batch *batch : item.mesh_batches) {
         if (!batch) {
           continue;
         }
-        if (GPU_fragment_shader_interlock_support()) {
-          pass_.draw(batch, uint(end - first));
+        /* Each projected triangle covers the bounding rectangle of a triangular prism.
+         * The fragment shader tests the exact volume before touching the G-buffer. */
+        const auto draw = [&](uint instances, uint len, uint start) {
+          if (ortho) {
+            pass_.draw_expand(batch, GPU_PRIM_TRIS, 2, instances, len, start);
+          }
+          else {
+            pass_.draw(batch, instances, len, start);
+          }
           draw_count_++;
+        };
+        int len, start, base, instances;
+        GPU_batch_draw_parameter_get(batch, &len, &start, &base, &instances);
+        if (GPU_fragment_shader_interlock_support()) {
+          draw(uint(end - first), len, ortho ? start : 0);
         }
         else {
           /* Without hardware ordering a single indexed draw may race with itself.
            * Extraction is complete at end_sync, so use the actual index range. */
-          int len, start, base, instances;
-          GPU_batch_draw_parameter_get(batch, &len, &start, &base, &instances);
           for (int vertex = 0; vertex + 2 < len; vertex += 3) {
-            pass_.draw(batch, 1, 3, vertex);
+            draw(1, 3, ortho ? start + vertex : vertex);
             pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-            draw_count_++;
           }
         }
       }

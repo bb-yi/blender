@@ -64,6 +64,7 @@ enum eMaterialPipeline {
   MAT_PIPE_WORLD_SURFACE_SKY,
   MAT_PIPE_DECAL,
   MAT_PIPE_MESH_DECAL,
+  MAT_PIPE_ORTHO_DECAL,
 };
 
 /**

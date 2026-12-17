@@ -23,6 +23,7 @@ scene.collection.objects.link(decal)
 decal.empty_display_type = 'DECAL'
 assert decal.decal_mode == 'PROJECT'
 decal.decal_mode = 'MESH'
+decal.decal_mesh_projection = 'SCREEN'
 assert decal.decal_space == 'OBJECT'
 decal.decal_opacity = 0.5
 decal.decal_material = emission_material('Ink', (1, 0, 0, 1))

@@ -13,6 +13,7 @@
 /* Loading of the attributes into GlobalData. */
 void attrib_load(WorldPoint /*domain*/) {}
 void attrib_load(DecalPoint /*domain*/) {}
+void attrib_load(HitMeshVertex /*domain*/) {}
 void attrib_load(VolumePoint /*domain*/) {}
 
 #ifndef NODETREE_FUNCTIONS /* Needed for linting. */

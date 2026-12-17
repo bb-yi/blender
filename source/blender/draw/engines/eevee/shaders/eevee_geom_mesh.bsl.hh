@@ -19,10 +19,6 @@ struct GeomMeshVertIn {
   [[attribute(1)]] float3 nor;
 };
 
-struct MeshDecalInstances {
-  [[push_constant]] int decal_first_resource;
-};
-
 struct HardwareShellGeometry {
   [[storage(29, write)]] float (&hardware_shell_positions)[];
 };

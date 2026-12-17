@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gpu_shader_material_interface.bsl.hh"
+#include "gpu_shader_math_vector_safe.bsl.hh"
 
 [[node]]
 void node_decal_info([[resource_table]] KernelGlobals &kg,
@@ -46,12 +47,19 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   position = sd.decal_receiver_P;
   surface_normal = sd.decal_receiver_N;
   tangent = mesh_tangent.xyz;
-  float sign = (kg.object_infos_get(sd).flag & OBJECT_NEGATIVE_SCALE) != 0 ? -1.0f : 1.0f;
-  bitangent = cross(sd.N, tangent) * mesh_tangent.w * sign;
+#  ifdef MAT_ORTHO_DECAL
+  direction = sd.decal_direction;
+  facing = abs(dot(surface_normal, direction));
+  depth = sd.decal_projected_depth;
+  tangent = safe_normalize(tangent - surface_normal * dot(surface_normal, tangent));
+#  else
   direction = -sd.N;
   facing = dot(surface_normal, sd.N);
-  edge_distance = 1.0f - 2.0f * max(abs(uv.x - 0.5f), abs(uv.y - 0.5f));
   depth = 0.0f;
+#  endif
+  float sign = (kg.object_infos_get(sd).flag & OBJECT_NEGATIVE_SCALE) != 0 ? -1.0f : 1.0f;
+  bitangent = cross(sd.N, tangent) * mesh_tangent.w * sign;
+  edge_distance = 1.0f - 2.0f * max(abs(uv.x - 0.5f), abs(uv.y - 0.5f));
   screen_size = 0.0f;
   surface_edge_distance = 0.0f;
 #else

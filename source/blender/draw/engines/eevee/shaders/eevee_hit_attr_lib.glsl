@@ -7,13 +7,6 @@
 #include "gpu_shader_attribute_load_lib.glsl"
 #include "eevee_attributes_mesh_lib.bsl.hh"
 
-/* Only sparse replay needs triangle indices; ordinary raster domains stay unchanged. */
-struct HitMeshVertex {
-  MeshVertex mesh;
-  int3 vertex_indices;
-  float3 barycentric_weights;
-};
-
 #ifndef GPU_COMP_I8
 #  define GPU_COMP_I8 0
 #  define GPU_COMP_U8 1

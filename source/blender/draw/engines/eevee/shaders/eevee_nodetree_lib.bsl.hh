@@ -97,13 +97,19 @@ struct ShadingData {
 #ifdef MAT_MESH_DECAL
   packed_float3 decal_receiver_P;
   packed_float3 decal_receiver_N;
+#  ifdef MAT_ORTHO_DECAL
+  float decal_projected_depth;
+  float decal_fade;
+#  endif
 #endif
 #ifdef MAT_DECAL
   packed_float3 decal_uvw;
   packed_float4 decal_tangent;
-  packed_float3 decal_direction;
   float decal_screen_size;
   float decal_surface_edge_distance;
+#endif
+#if defined(MAT_DECAL) || defined(MAT_ORTHO_DECAL)
+  packed_float3 decal_direction;
 #endif
   /** Fragment coordinate. */
   float4 frag_co;

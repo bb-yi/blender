@@ -172304,6 +172304,48 @@ msgstr "直接跟随源物体在世界空间中的位置、旋转和缩放"
 msgid "Maximum Receiver Distance"
 msgstr "最大接收距离"
 
+msgid "Mesh Projection"
+msgstr "网格投射方式"
+
+msgid "Orthographic Projection"
+msgstr "正交投射"
+
+msgid "Screen Projection"
+msgstr "屏幕投射"
+
+msgid "Mapping from the source mesh to the receiver"
+msgstr "从源网格映射到接收表面的方式"
+
+msgid "Project the source mesh along a fixed local axis"
+msgstr "沿固定的局部轴正交投射源网格"
+
+msgid "Draw the visible source mesh along the view ray"
+msgstr "沿视线方向绘制可见的源网格"
+
+msgid "Projection Axis"
+msgstr "投射轴向"
+
+msgid "Local direction of orthographic projection"
+msgstr "正交投射使用的局部方向"
+
+msgid "Forward Depth"
+msgstr "正向深度"
+
+msgid "Reach along the projection axis from the source mesh"
+msgstr "从源网格沿投射轴正向覆盖的深度"
+
+msgid "Backward Depth"
+msgstr "反向深度"
+
+msgid "Reach opposite the projection axis from the source mesh"
+msgstr "从源网格沿投射轴反向覆盖的深度"
+
+msgid "Angle Fade"
+msgstr "角度衰减"
+
+msgid "Start fading at this receiver angle and reach zero at grazing incidence"
+msgstr "接收面倾角超过此值时开始淡出，到 90 度时完全消失"
+
 msgid "Decal Linking"
 msgstr "贴花链接"
 

@@ -16,6 +16,11 @@ enum eDecalSpace : char {
   DECAL_SPACE_WORLD = 1,
 };
 
+enum eDecalMeshProjection : char {
+  DECAL_MESH_SCREEN = 0,
+  DECAL_MESH_ORTHOGRAPHIC = 1,
+};
+
 enum eDecalChannel : int {
   DECAL_COLOR = 1 << 0,
   DECAL_ROUGHNESS = 1 << 1,

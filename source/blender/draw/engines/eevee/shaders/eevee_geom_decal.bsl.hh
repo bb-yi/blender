@@ -24,6 +24,66 @@ struct DecalInterp {
   [[flat]] uint resource_id_raw;
 };
 
+struct OrthoDecalProjection {
+  [[push_constant]] int decal_axis;
+  /* Forward depth, backward depth and cosine of the angle at which fading starts. */
+  [[push_constant]] float3 decal_limits;
+
+  float3 direction() const
+  {
+    float3 axis = float3(0.0f);
+    axis[decal_axis % 3] = decal_axis < 3 ? 1.0f : -1.0f;
+    return axis;
+  }
+
+  float2 plane(float3 point) const
+  {
+    int axis = decal_axis % 3;
+    return axis == 0 ? point.yz : (axis == 1 ? point.zx : point.xy);
+  }
+};
+
+struct OrthoDecalInterp {
+  [[flat]] uint resource_id_raw;
+  [[flat]] uint3 indices;
+  [[flat]] float3 p0;
+  [[flat]] float3 p1;
+  [[flat]] float3 p2;
+};
+
+struct DecalBounds {
+  float2 lo;
+  float2 hi;
+  int behind;
+
+  void add(float4 clip)
+  {
+    if (clip.w <= 0.0f) {
+      behind++;
+      return;
+    }
+    lo = min(lo, clip.xy / clip.w);
+    hi = max(hi, clip.xy / clip.w);
+  }
+
+  void finish(int corners)
+  {
+    /* A volume crossing the eye plane has unbounded projected edges. */
+    if (behind > 0) {
+      lo = float2(-1.0f);
+      hi = float2(behind == corners ? -1.0f : 1.0f);
+    }
+  }
+
+  float4 vertex(int vertex_id) const
+  {
+    int v = vertex_id % 6;
+    float2 point = float2(v == 0 || v == 2 || v == 3 ? lo.x : hi.x,
+                          v == 0 || v == 1 || v == 4 ? lo.y : hi.y);
+    return float4(clamp(point, float2(-1.0f), float2(1.0f)), 0.0f, 1.0f);
+  }
+};
+
 [[vertex]] void geom_decal([[resource_table]] const DecalProjection &decal,
                            [[resource_table]] const draw::View &views,
                            [[resource_table]] const draw::Model &models,
@@ -36,34 +96,17 @@ struct DecalInterp {
   interp.resource_id_raw = id.raw_id;
   ObjectMatrices object = models.get(id.resource_id<1>());
   ViewMatrices view = views.get(0);
-  float2 lo = float2(1e20f);
-  float2 hi = float2(-1e20f);
-  int behind = 0;
+  DecalBounds bounds{float2(1e20f), float2(-1e20f), 0};
   for (int i = 0; i < 8; i++) {
     float3 corner = float3((i & 1) != 0 ? 0.5f : -0.5f,
                            (i & 2) != 0 ? 0.5f : -0.5f,
                            (i & 4) != 0 ? 0.5f : -0.5f);
     float3 world = object.point_object_to_world(corner * decal.decal_size);
-    float4 clip = view.point_world_to_homogenous(world);
-    if (clip.w <= 0.0f) {
-      behind++;
-      continue;
-    }
-    lo = min(lo, clip.xy / clip.w);
-    hi = max(hi, clip.xy / clip.w);
+    bounds.add(view.point_world_to_homogenous(world));
   }
-  /* A volume crossing the eye plane has unbounded projected edges. */
-  if (behind > 0) {
-    lo = float2(-1.0f);
-    hi = float2(behind == 8 ? -1.0f : 1.0f);
-  }
-  interp.screen_size = 0.5f * max(hi.x - lo.x, hi.y - lo.y);
-  lo = clamp(lo, float2(-1.0f), float2(1.0f));
-  hi = clamp(hi, float2(-1.0f), float2(1.0f));
-  int vertex = vertex_id % 6;
-  float2 point = float2(vertex == 0 || vertex == 2 || vertex == 3 ? lo.x : hi.x,
-                        vertex == 0 || vertex == 1 || vertex == 4 ? lo.y : hi.y);
-  out_position = float4(point, 0.0f, 1.0f);
+  bounds.finish(8);
+  interp.screen_size = 0.5f * max(bounds.hi.x - bounds.lo.x, bounds.hi.y - bounds.lo.y);
+  out_position = bounds.vertex(vertex_id);
 }
 
 }  // namespace eevee
