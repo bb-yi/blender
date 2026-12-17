@@ -6230,6 +6230,20 @@ static void rna_ShaderNodeParallax_mode_set(PointerRNA *ptr, int value)
   }
 }
 
+static int rna_ShaderNodeParallax_space_get(PointerRNA *ptr)
+{
+  return ptr->data_as<bNode>()->custom2;
+}
+
+static void rna_ShaderNodeParallax_space_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node->custom2 = value;
+  if (ptr->owner_id) {
+    nodes::update_node_declaration_and_sockets(*reinterpret_cast<bNodeTree *>(ptr->owner_id), *node);
+  }
+}
+
 static bool rna_ShaderNodeParallax_use_shadow_get(PointerRNA *ptr)
 {
   const NodeShaderParallax *data = rna_ShaderNodeParallax_storage(ptr);
@@ -10956,6 +10970,19 @@ static void def_sh_parallax(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_enum_funcs(
       prop, "rna_ShaderNodeParallax_mode_get", "rna_ShaderNodeParallax_mode_set", nullptr);
   RNA_def_property_ui_text(prop, "Mode", "Parallax offset algorithm");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+
+  static const EnumPropertyItem space_items[] = {
+      {0, "UV", 0, "UV", "Scale displacement in UV coordinates"},
+      {1, "WORLD", 0, "World", "Measure the height field thickness in world units"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, space_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_ShaderNodeParallax_space_get", "rna_ShaderNodeParallax_space_set", nullptr);
+  RNA_def_property_ui_text(prop, "Space", "Units used for parallax displacement");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
 

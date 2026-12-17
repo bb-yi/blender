@@ -1552,10 +1552,14 @@ class NodeTreeMainUpdater {
       }
 
       ShaderNodeAncestorFlags node_flags = ShaderNodeAncestorFlags::None;
+      ShaderNodeAncestorFlags shadow_flags = ShaderNodeAncestorFlags::None;
       for (const bNodeSocket *socket : node->output_sockets()) {
         for (const bNodeLink *link : socket->directly_linked_links()) {
           if (link->is_used()) {
             node_flags |= input_ancestors[link->tosock->index_in_all_inputs()];
+            if (node->type_legacy == SH_NODE_PARALLAX && socket->identifier_ustr() == "Shadow"_ustr) {
+              shadow_flags |= input_ancestors[link->tosock->index_in_all_inputs()];
+            }
           }
         }
       }
@@ -1572,6 +1576,13 @@ class NodeTreeMainUpdater {
       for (const bNodeSocket *socket : node->input_sockets()) {
         ShaderNodeAncestorFlags &socket_flags = input_ancestors[socket->index_in_all_inputs()];
         socket_flags = node_flags;
+        /* Only the visibility query consumes a light direction. The view hit can also feed
+         * Material Output depth or a Light Accumulation color outside the lighting loop. */
+        if (node->type_legacy == SH_NODE_PARALLAX &&
+            socket->identifier_ustr() == "Sun Direction (World Space)"_ustr)
+        {
+          socket_flags = shadow_flags;
+        }
         if (node->type_legacy == SH_NODE_LIGHT_ACCUMULATION && ELEM(socket->identifier_ustr(),
                                                                     "Diffuse Color"_ustr,
                                                                     "Glossy Color"_ustr,

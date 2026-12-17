@@ -13,7 +13,6 @@
 #include "node_util.hh"
 
 #include "BKE_context.hh"
-#include "BKE_image.hh"
 #include "BKE_node_runtime.hh"
 
 #include "BLO_read_write.hh"
@@ -24,6 +23,7 @@
 #include "DNA_node_types.h"
 #include "DNA_space_types.h"
 
+#include "BLI_listbase.hh"
 #include "BLI_memory_utils.hh"
 #include "BLI_set.hh"
 #include "BLI_string.hh"
@@ -46,8 +46,7 @@ static CLG_LogRef LOG = {"node.shader.parallax"};
 static constexpr const char *parallax_helper_filename = "gpu_shader_material_parallax.glsl";
 static constexpr const char *parallax_plane_wrapper_filename =
     "__node_parallax_plane_offset_runtime.glsl";
-static constexpr const char *parallax_plane_wrapper_name =
-    "node_parallax_plane_offset_runtime";
+static constexpr const char *parallax_plane_wrapper_name = "node_parallax_plane_offset_runtime";
 static constexpr const char *parallax_plane_normal_wrapper_name =
     "node_parallax_plane_offset_normal_runtime";
 static thread_local Set<std::string> active_height_helper_keys;
@@ -87,50 +86,55 @@ static void node_declare(NodeDeclarationBuilder &b)
   const bool uses_refinement = mode_uses_refinement(mode);
   const bool uses_shadow = uses_height_source && node && node_use_shadow(*node);
 
-  if (uses_height_source) {
-    b.add_input<decl::Closure>("Height Source"_ustr)
-        .description("Closure Output or Image to Closure source sampled as height");
-  }
+  const bool world = uses_height_source && node && node->custom2 == 1;
+  b.add_input<decl::Closure>("Height Source"_ustr)
+      .description("Closure Output or Image to Closure source sampled as height")
+      .available(uses_height_source);
   b.add_input<decl::Vector>("UV"_ustr).default_input_type(NODE_DEFAULT_INPUT_POSITION_FIELD);
   b.add_input<decl::Float>("Scale"_ustr)
       .default_value(0.05f)
       .min(-FLT_MAX)
       .max(FLT_MAX)
-      .description("Parallax displacement amount in UV space");
-  if (uses_height_source) {
-    b.add_input<decl::Float>("Offset"_ustr)
-        .default_value(0.0f)
-        .min(-1.0f)
-        .max(1.0f)
-        .description("Bias added to the sampled height");
-    b.add_input<decl::Float>("Min Steps"_ustr)
-        .default_value(8.0f)
-        .min(1.0f)
-        .max(128.0f)
-        .description("Minimum samples used at near-normal view angles");
-    b.add_input<decl::Float>("Max Steps"_ustr)
-        .default_value(32.0f)
-        .min(1.0f)
-        .max(128.0f)
-        .description("Maximum samples used at grazing view angles");
-    if (uses_refinement) {
-      b.add_input<decl::Float>("Refinement Steps"_ustr)
-          .default_value(2.0f)
-          .min(0.0f)
-          .max(8.0f)
-          .description("Intersection refinement samples used by relief modes");
-    }
-    if (uses_shadow) {
-      b.add_input<decl::Vector>("Sun Direction (World Space)"_ustr)
-          .default_value({0.0f, 0.0f, 1.0f})
-          .description("Single directional light direction in world space for parallax shadow");
-    }
-  }
+      .description("Parallax displacement amount in UV space")
+      .available(!world);
+  b.add_input<decl::Float>("Height"_ustr)
+      .default_value(0.05f)
+      .min(0.0f)
+      .subtype(PROP_DISTANCE)
+      .description("Inward thickness of the height field in world units")
+      .available(world);
+  b.add_input<decl::Float>("Offset"_ustr)
+      .min(-1.0f)
+      .max(1.0f)
+      .description("Bias applied before clamping height to the unit interval")
+      .available(uses_height_source);
+  b.add_input<decl::Float>("Min Steps"_ustr)
+      .default_value(8.0f)
+      .min(1.0f)
+      .max(128.0f)
+      .available(uses_height_source);
+  b.add_input<decl::Float>("Max Steps"_ustr)
+      .default_value(32.0f)
+      .min(1.0f)
+      .max(128.0f)
+      .available(uses_height_source);
+  b.add_input<decl::Float>("Refinement Steps"_ustr)
+      .default_value(2.0f)
+      .min(0.0f)
+      .max(8.0f)
+      .available(uses_refinement);
+  b.add_input<decl::Vector>("Sun Direction (World Space)"_ustr)
+      .default_value({0.0f, 0.0f, 1.0f})
+      .description("Direction towards the light, including Light Evaluation Direction")
+      .available(uses_shadow);
   b.add_output<decl::Vector>("UV"_ustr).description("Parallax-adjusted UV coordinates");
-  b.add_output<decl::Vector>("Normal"_ustr).description("Normal estimated from the parallax height source");
-  if (uses_shadow) {
-    b.add_output<decl::Float>("Shadow"_ustr).description("Directional parallax shadow factor");
-  }
+  b.add_output<decl::Vector>("Normal"_ustr).description("World normal from the height field");
+  b.add_output<decl::Float>("Shadow"_ustr)
+      .description("Height field visibility towards the light")
+      .available(uses_shadow);
+  b.add_output<decl::Float>("Depth Offset"_ustr)
+      .description("View Z change for Material Output Depth Offset")
+      .available(world);
 }
 
 static const char *node_uv_map(const bNode &node)
@@ -144,6 +148,7 @@ static void node_layout(ui::Layout &layout, bContext *C, PointerRNA *ptr)
   layout.prop(ptr, "mode", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
   bNode *node = static_cast<bNode *>(ptr->data);
   if (node && effective_mode(node->custom1) != SHD_PARALLAX_PLANE_OFFSET) {
+    layout.prop(ptr, "space", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     layout.prop(ptr, "use_shadow", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
   }
 
@@ -169,7 +174,9 @@ static void node_init(bNodeTree * /*ntree*/, bNode *node)
   node->storage = MEM_new<NodeShaderParallax>("NodeShaderParallax");
 }
 
-static void node_blend_read_storage(bNodeTree & /*ntree*/, bNode &node, BlendDataReader & /*reader*/)
+static void node_blend_read_storage(bNodeTree & /*ntree*/,
+                                    bNode &node,
+                                    BlendDataReader & /*reader*/)
 {
   if (node.storage == nullptr) {
     node.storage = MEM_new<NodeShaderParallax>("NodeShaderParallax");
@@ -238,7 +245,9 @@ static const bNodeLink *find_any_direct_link(const bNodeSocket &socket)
 static bool closure_output_has_required_height_signature(const bNode &closure_output_node,
                                                          std::string &r_error)
 {
-  if (!closure_output_node.is_type("NodeClosureOutput"_ustr) || closure_output_node.storage == nullptr) {
+  if (!closure_output_node.is_type("NodeClosureOutput"_ustr) ||
+      closure_output_node.storage == nullptr)
+  {
     r_error = "Height Source must be a Closure Output or Image to Closure node";
     return false;
   }
@@ -259,7 +268,7 @@ static bool closure_output_has_required_height_signature(const bNode &closure_ou
   }
 
   const bNodeSocket *height_socket = find_closure_output_socket_by_name(closure_output_node,
-                                                                       "Height");
+                                                                        "Height");
   if (height_socket == nullptr || height_socket->type != SOCK_FLOAT) {
     r_error = "Closure Output must expose a Float output item named 'Height'";
     return false;
@@ -268,7 +277,8 @@ static bool closure_output_has_required_height_signature(const bNode &closure_ou
   return true;
 }
 
-static void mark_node_upstream_for_height_helper(const bNode &node, Set<const bNode *> &r_visited_nodes);
+static void mark_node_upstream_for_height_helper(const bNode &node,
+                                                 Set<const bNode *> &r_visited_nodes);
 
 static void mark_socket_upstream_for_height_helper(const bNodeSocket &socket,
                                                    Set<const bNode *> &r_visited_nodes)
@@ -287,7 +297,7 @@ static void mark_node_upstream_for_height_helper(const bNode &node,
   const bNode *node_to_mark = &node;
   const bNode *node_original = node.runtime->original ? node.runtime->original : &node;
   if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                        *node_original))
+                                                                         *node_original))
   {
     node_to_mark = localized_node;
   }
@@ -301,67 +311,10 @@ static void mark_node_upstream_for_height_helper(const bNode &node,
   }
 }
 
-static const NodeShaderImageToClosure *image_to_closure_storage(const bNode &node)
-{
-  return static_cast<const NodeShaderImageToClosure *>(node.storage);
-}
-
-static int image_to_closure_texture_type(const bNode &node)
-{
-  const NodeShaderImageToClosure *storage = image_to_closure_storage(node);
-  return storage ? storage->texture_type : IMA_IMAGE_TO_CLOSURE_TEXTURE_2D;
-}
-
-static int image_to_closure_interpolation(const bNode &node)
-{
-  const NodeShaderImageToClosure *storage = image_to_closure_storage(node);
-  return storage ? storage->interpolation : SHD_INTERP_LINEAR;
-}
-
-static int image_to_closure_extension(const bNode &node)
-{
-  const NodeShaderImageToClosure *storage = image_to_closure_storage(node);
-  return storage ? storage->extension : SHD_IMAGE_EXTENSION_REPEAT;
-}
-
-static GPUSamplerState sampler_state_from_image_to_closure_node(const bNode &node)
-{
-  GPUSamplerState sampler_state = GPUSamplerState::default_sampler();
-
-  switch (image_to_closure_extension(node)) {
-    case SHD_IMAGE_EXTENSION_EXTEND:
-      sampler_state.extend_x = GPU_SAMPLER_EXTEND_MODE_EXTEND;
-      sampler_state.extend_yz = GPU_SAMPLER_EXTEND_MODE_EXTEND;
-      break;
-    case SHD_IMAGE_EXTENSION_REPEAT:
-      sampler_state.extend_x = GPU_SAMPLER_EXTEND_MODE_REPEAT;
-      sampler_state.extend_yz = GPU_SAMPLER_EXTEND_MODE_REPEAT;
-      break;
-    case SHD_IMAGE_EXTENSION_CLIP:
-      sampler_state.extend_x = GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER;
-      sampler_state.extend_yz = GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER;
-      break;
-    case SHD_IMAGE_EXTENSION_MIRROR:
-      sampler_state.extend_x = GPU_SAMPLER_EXTEND_MODE_MIRRORED_REPEAT;
-      sampler_state.extend_yz = GPU_SAMPLER_EXTEND_MODE_MIRRORED_REPEAT;
-      break;
-    default:
-      break;
-  }
-
-  if (image_to_closure_interpolation(node) != SHD_INTERP_CLOSEST) {
-    sampler_state.filtering = GPU_SAMPLER_FILTERING_ANISOTROPIC_ENABLE |
-                              GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP;
-  }
-
-  return sampler_state;
-}
-
 struct HeightHelper {
   std::string helper_name;
   std::string uv_global_name;
   std::string sub_function_name;
-  GPUType return_type = GPU_VEC4;
   bool uses_image = false;
 };
 
@@ -386,7 +339,8 @@ static bool resolve_height_source_link(const bNode &node, const bNodeLink *&r_li
 {
   r_link = nullptr;
   const bNodeSocket *height_socket = find_node_input_socket_by_identifier(node, "Height Source");
-  if ((height_socket == nullptr || !height_socket->is_directly_linked()) && node.runtime->original) {
+  if ((height_socket == nullptr || !height_socket->is_directly_linked()) && node.runtime->original)
+  {
     height_socket = find_node_input_socket_by_identifier(*node.runtime->original, "Height Source");
   }
   if (height_socket == nullptr || !height_socket->is_directly_linked()) {
@@ -408,7 +362,7 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
   const bNode *logical_node = node.runtime->original ? node.runtime->original : &node;
   const bNode *eval_node = &node;
   if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                        *logical_node))
+                                                                         *logical_node))
   {
     eval_node = localized_node;
   }
@@ -436,7 +390,7 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
                                              closure_output_node->runtime->original :
                                              closure_output_node;
   if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                        *closure_output_original))
+                                                                         *closure_output_original))
   {
     closure_output_node = localized_node;
   }
@@ -448,7 +402,7 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
   }
 
   const bNodeSocket *height_socket = find_closure_output_socket_by_name(*closure_output_node,
-                                                                       "Height");
+                                                                        "Height");
   const bNodeLink *height_source_link = find_any_direct_link(*height_socket);
   const bNodeSocket *sample_socket = height_socket;
 
@@ -509,7 +463,7 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
   ntreeExecGPUNodes(exec, mat, nullptr);
 
   bNodeStack *height_stack = node_get_socket_stack(exec->stack,
-                                                  const_cast<bNodeSocket *>(sample_socket));
+                                                   const_cast<bNodeSocket *>(sample_socket));
   GPUNodeLink *height_gpu_link = (height_stack != nullptr) ?
                                      static_cast<GPUNodeLink *>(height_stack->data) :
                                      nullptr;
@@ -529,7 +483,6 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
   r_helper.helper_name = helper_name;
   r_helper.uv_global_name = uv_global_name;
   r_helper.sub_function_name = sub_function_name;
-  r_helper.return_type = GPU_FLOAT;
   r_helper.uses_image = false;
   return true;
 }
@@ -541,26 +494,15 @@ static bool build_image_height_helper(GPUMaterial *mat,
                                       GPUNodeStack *height_stack)
 {
   bNode *image_node = height_link.fromnode;
-  if (image_node == nullptr || !image_node->is_type("ShaderNodeImageToClosure"_ustr) ||
-      image_to_closure_texture_type(*image_node) != IMA_IMAGE_TO_CLOSURE_TEXTURE_2D)
+  const auto *data = static_cast<const NodeShaderImageToClosure *>(image_node->storage);
+  std::string error;
+  if (!height_stack || !data || data->texture_type != IMA_IMAGE_TO_CLOSURE_TEXTURE_2D ||
+      !node_shader_image_to_closure_bind(mat, *image_node, *height_stack, error))
   {
     return false;
   }
-
-  Image *image = id_cast<Image *>(image_node->id);
-  if (image == nullptr || image->source == IMA_SRC_TILED) {
-    return false;
-  }
-
-  if (height_stack == nullptr) {
-    return false;
-  }
-  height_stack->type = GPU_TEX2D;
-  height_stack->link = GPU_image(
-      mat, image, nullptr, sampler_state_from_image_to_closure_node(*image_node));
   r_helper.helper_name = helper_name;
   r_helper.uses_image = true;
-  r_helper.return_type = GPU_VEC4;
   return true;
 }
 
@@ -568,13 +510,17 @@ static GPUNodeStack *ensure_uv_stack(GPUMaterial *mat, bNode *node, GPUNodeStack
 {
   GPUNodeStack *uv_stack = find_input_stack_by_identifier(*node, in, "UV");
   if (uv_stack != nullptr && uv_stack->link == nullptr) {
-    uv_stack->link = GPU_attribute(mat, CD_AUTO_FROM_NAME, "");
+    uv_stack->link = GPU_attribute(
+        mat, CD_AUTO_FROM_NAME, node->custom2 ? node_uv_map(*node) : "");
     node_shader_gpu_bump_tex_coord(mat, node, &uv_stack->link);
   }
   return uv_stack;
 }
 
-static void set_fallback_outputs(GPUMaterial *mat, bNode *node, GPUNodeStack *in, GPUNodeStack *out)
+static void set_fallback_outputs(GPUMaterial *mat,
+                                 bNode *node,
+                                 GPUNodeStack *in,
+                                 GPUNodeStack *out)
 {
   static float zero_value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   static float one_value[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -593,6 +539,9 @@ static void set_fallback_outputs(GPUMaterial *mat, bNode *node, GPUNodeStack *in
   }
   if (!out[2].end) {
     out[2].link = GPU_constant(one_value);
+    if (!out[3].end) {
+      out[3].link = GPU_constant(zero_value);
+    }
   }
 }
 
@@ -603,338 +552,211 @@ static std::string build_height_helper_block(const HeightHelper &helper)
   }
 
   std::stringstream ss;
-  switch (helper.return_type) {
-    case GPU_FLOAT:
-      ss << "float " << helper.sub_function_name << "(KernelGlobals kg, ShadingData sd);\n";
-      break;
-    case GPU_VEC3:
-      ss << "float3 " << helper.sub_function_name << "(KernelGlobals kg, ShadingData sd);\n";
-      break;
-    case GPU_VEC4:
-    default:
-      ss << "float4 " << helper.sub_function_name << "(KernelGlobals kg, ShadingData sd);\n";
-      break;
-  }
+  ss << "float " << helper.sub_function_name << "(KernelGlobals kg, ShadingData sd);\n";
   ss << "\n";
   ss << "float3 " << helper.uv_global_name << " = float3(0.0);\n";
   ss << "float2 " << helper.uv_global_name << "_dx = float2(0.0);\n";
   ss << "float2 " << helper.uv_global_name << "_dy = float2(0.0);\n\n";
-  ss << "float " << helper.helper_name << "(KernelGlobals kg, ShadingData sd, float3 uv, float2 uv_dx, float2 uv_dy)\n{\n";
+  ss << "float " << helper.helper_name
+     << "(KernelGlobals kg, ShadingData sd, float3 uv, float2 uv_dx, float2 uv_dy)\n{\n";
   ss << "  " << helper.uv_global_name << " = uv;\n";
   ss << "  " << helper.uv_global_name << "_dx = uv_dx;\n";
   ss << "  " << helper.uv_global_name << "_dy = uv_dy;\n";
-  switch (helper.return_type) {
-    case GPU_FLOAT:
-      ss << "  return " << helper.sub_function_name << "(kg, sd);\n";
-      break;
-    case GPU_VEC3:
-      ss << "  return " << helper.sub_function_name << "(kg, sd).x;\n";
-      break;
-    case GPU_VEC4:
-    default:
-      ss << "  return " << helper.sub_function_name << "(kg, sd).x;\n";
-      break;
-  }
-  ss << "}\n\n";
+  ss << "  return " << helper.sub_function_name << "(kg, sd);\n}\n\n";
   return ss.str();
 }
 
-static std::string build_wrapper_source(const StringRef wrapper_name,
-                                        const HeightHelper &height_helper,
+/* Only the height callback and the active sockets vary between images and closures. */
+static std::string build_wrapper_source(const StringRef name,
+                                        const HeightHelper &helper,
                                         const int mode,
-                                        const bool use_normal,
-                                        const bool has_shadow_input,
-                                        const bool compute_shadow)
+                                        const bool world,
+                                        const bool normal,
+                                        const bool depth,
+                                        const bool shadow)
 {
   std::stringstream ss;
-  const bool uses_refinement = mode_uses_refinement(mode);
-  ss << build_height_helper_block(height_helper);
-  if (!height_helper.uses_image) {
-    /* The prototype is a redeclaration inside the MSL wrapper class. */
-    ss << "#ifndef GPU_METAL\n";
-    ss << "void node_parallax_closure_mode_" << wrapper_name
-       << "(float3 uv_in, float scale, float height_offset, ";
-    ss << "float min_steps, float max_steps, ";
-    if (uses_refinement) {
-      ss << "float refinement_steps, ";
-    }
-    if (has_shadow_input) {
-      ss << "float3 sun_direction, ";
-    }
-    ss << "float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out, out float3 normal_out, out float shadow_out";
-    ss << ");\n#endif\n\n";
-  }
-  ss << "void " << wrapper_name << "(";
-  if (height_helper.uses_image) {
-    ss << "sampler2D height_image, ";
-  }
-  ss << "float3 uv_in, float scale, float height_offset, ";
-  ss << "float min_steps, float max_steps, ";
-  if (uses_refinement) {
-    ss << "float refinement_steps, ";
-  }
-  if (has_shadow_input) {
-    ss << "float3 sun_direction, ";
-  }
-  ss << "float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out";
-  if (use_normal) {
-    ss << ", out float3 normal_out";
-  }
-  if (compute_shadow) {
-    ss << ", out float shadow_out";
-  }
-  ss << ")\n{\n";
-  if (height_helper.uses_image) {
-    if (!use_normal) {
-      ss << "  float3 normal_tmp;\n";
-    }
-    if (!compute_shadow) {
-      ss << "  float shadow_tmp;\n";
-    }
-    ss << "  node_parallax_image_mode(kg, sd, height_image, uv_in, scale, height_offset, ";
-    ss << "min_steps, max_steps, ";
-    ss << (uses_refinement ? "refinement_steps" : "0.0f") << ", " << mode;
-    ss << ", " << (use_normal ? "true" : "false") << ", "
-       << (compute_shadow ? "true" : "false") << ", ";
-    if (has_shadow_input) {
-      ss << "sun_direction, ";
-    }
-    else {
-      ss << "float3(0.0f, 0.0f, 1.0f), ";
-    }
-    ss << "tangent, uv_out, " << (use_normal ? "normal_out" : "normal_tmp") << ", "
-       << (compute_shadow ? "shadow_out" : "shadow_tmp") << ");\n";
+  ss << build_height_helper_block(helper);
+  const char *sampler = helper.uses_image ? "sampler2D height_image, " : "";
+  if (helper.uses_image) {
+    ss << "#define PX_SAMPLE(p) saturate(parallax_height_image(height_image, p, dx, dy) + bias)\n";
   }
   else {
-    if (!use_normal) {
-      ss << "  float3 normal_tmp;\n";
+    ss << "#define PX_SAMPLE(p) saturate(" << helper.helper_name
+       << "(kg, sd, float3(p, uv.z), dx, dy) + bias)\n";
+  }
+  ss << "void " << name << "(" << sampler
+     << "float3 uv, float scale, float bias, float minimum, float maximum, ";
+  if (mode_uses_refinement(mode)) {
+    ss << "float refinement, ";
+  }
+  ss << "float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 hit";
+  if (normal) {
+    ss << ", out float3 normal";
+  }
+  if (depth) {
+    ss << ", out float offset";
+  }
+  if (shadow) {
+    ss << ", out float4 params, out float4 gradients, out float3 axis_u, out float3 axis_v,"
+          " out float3 axis_n, out float center";
+  }
+  ss << ")\n{\n  const bool world = " << (world ? "true" : "false") << ";\n";
+  if (!shadow) {
+    ss << "  float3 axis_u, axis_v, axis_n;\n";
+  }
+  ss << R"GLSL(
+  float3 eye;
+  float camera_z;
+  bool valid = parallax_frame(kg, sd, tangent, uv, world, axis_u, axis_v, axis_n, eye, camera_z);
+  float2 dx, dy;
+  parallax_uv_gradients(uv, dx, dy);
+  hit = uv;
+)GLSL";
+  if (normal) {
+    ss << "  normal = axis_n;\n";
+  }
+  if (depth) {
+    ss << "  offset = 0.0f;\n";
+  }
+  if (shadow) {
+    ss << "  params = float4(0.0f); gradients = float4(dx, dy); center = 1.0f;\n";
+  }
+  ss << R"GLSL(
+  if (!valid || scale == 0.0f || (world && scale < 0.0f)) {
+    return;
+  }
+  float cosine = max(abs(dot(eye, axis_n)), 1.0e-5f);
+  float2 travel = -scale * float2(dot(eye, axis_u), dot(eye, axis_v)) / cosine;
+  float count = parallax_steps(minimum, maximum, cosine);
+  float lo = 0.0f;
+  float hi = 0.0f;
+  float start_height = PX_SAMPLE(uv.xy);
+  float a = start_height - 1.0f;
+  float b = a;
+  float t = -a;
+  if (a < 0.0f && dot(travel, travel) > 0.0f) {
+    for (int i = 1; i <= 128; ++i) {
+      hi = float(i) / count;
+      b = PX_SAMPLE(uv.xy + travel * hi) - (1.0f - hi);
+      if (b >= 0.0f || float(i) >= count) {
+        break;
+      }
+      lo = hi;
+      a = b;
     }
-    if (!compute_shadow) {
-      ss << "  float shadow_tmp;\n";
+)GLSL";
+  if (mode_uses_refinement(mode)) {
+    ss << R"GLSL(
+    for (int j = 0; j < 8; ++j) {
+      if (float(j) >= floor(refinement + 0.5f) || b == 0.0f) {
+        break;
+      }
+      float w = 0.5f;
+)GLSL";
+    if (mode == SHD_PARALLAX_SECANT_RELIEF) {
+      ss << R"GLSL(
+      float candidate = -a / max(b - a, 1.0e-7f);
+      if (candidate > 0.05f && candidate < 0.95f) {
+        w = candidate;
+      }
+)GLSL";
     }
-    ss << "  node_parallax_closure_mode_" << wrapper_name
-       << "(uv_in, scale, height_offset, min_steps, max_steps, ";
-    if (uses_refinement) {
-      ss << "refinement_steps, ";
+    ss << R"GLSL(
+      float mid = mix(lo, hi, w);
+      float residual = PX_SAMPLE(uv.xy + travel * mid) - (1.0f - mid);
+      if (residual >= 0.0f) {
+        hi = mid;
+        b = residual;
+      }
+      else {
+        lo = mid;
+        a = residual;
+      }
+      if (abs(residual) <= 1.0e-5f) {
+        break;
+      }
     }
-    if (has_shadow_input) {
-      ss << "sun_direction, ";
-    }
-    ss << "tangent, kg, sd, uv_out";
-    ss << ", " << (use_normal ? "normal_out" : "normal_tmp");
-    if (compute_shadow) {
-      ss << ", shadow_out";
-    }
-    else {
-      ss << ", shadow_tmp";
-    }
-    ss << ");\n";
+)GLSL";
+  }
+  ss << R"GLSL(
+    t = b == 0.0f ? hi : mix(lo, hi, saturate(-a / max(b - a, 1.0e-7f)));
+    hit.xy += travel * t;
+  }
+)GLSL";
+  if (depth) {
+    ss << "  offset = -scale * t * camera_z / cosine;\n";
+  }
+  if (shadow) {
+    ss << "  params = float4(scale, bias, minimum, maximum);\n";
+  }
+  if (normal || shadow) {
+    ss << (shadow ? "  " : "  float ")
+       << "center = all(equal(hit.xy, uv.xy)) ? start_height : PX_SAMPLE(hit.xy);\n";
+  }
+  if (normal) {
+    ss << R"GLSL(
+  float2 step_uv = max(sqrt(dx * dx + dy * dy), float2(1.0e-4f));
+  float du = PX_SAMPLE(hit.xy + float2(step_uv.x, 0.0f)) - center;
+  float dv = PX_SAMPLE(hit.xy + float2(0.0f, step_uv.y)) - center;
+  normal = parallax_safe_normalize(axis_n - scale *
+      (axis_u * (du / step_uv.x) + axis_v * (dv / step_uv.y)));
+)GLSL";
   }
   ss << "}\n";
-  if (!height_helper.uses_image) {
-    ss << "\nvoid node_parallax_closure_mode_" << wrapper_name
-       << "(float3 uv_in, float scale, float height_offset, ";
-    ss << "float min_steps, float max_steps, ";
-    if (uses_refinement) {
-      ss << "float refinement_steps, ";
-    }
-    if (has_shadow_input) {
-      ss << "float3 sun_direction, ";
-    }
-    ss << "float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out, out float3 normal_out, out float shadow_out";
-    ss << ")\n{\n";
-    ss << "  shadow_out = 1.0f;\n";
-    ss << "  normal_out = parallax_base_normal(kg, sd, tangent);\n";
-    if (!uses_refinement) {
-      ss << "  float refinement_steps = 0.0f;\n";
-    }
-    ss << "  if (scale == 0.0f) {\n";
-    ss << "    uv_out = uv_in;\n";
-    ss << "    return;\n";
-    ss << "  }\n";
-    ss << "  if (" << mode << " == PARALLAX_MODE_PLANE_OFFSET) {\n";
-    ss << "    node_parallax_plane_offset(uv_in, scale, tangent, kg, sd, uv_out, normal_out);\n";
-    ss << "    return;\n";
-    ss << "  }\n";
-    ss << "  float2 direction;\n";
-    ss << "  float layer_count;\n";
-    ss << "  float layer_depth;\n";
-    ss << "  parallax_march_init(kg, sd, tangent, min_steps, max_steps, direction, ";
-    ss << "layer_count, layer_depth);\n";
-    ss << "  float2 uv_dx;\n";
-    ss << "  float2 uv_dy;\n";
-    ss << "  parallax_uv_gradients(uv_in, uv_dx, uv_dy);\n";
-    ss << "  float2 delta_uv = direction * scale / max(layer_count, 1.0f);\n";
-    ss << "  float2 previous_uv = uv_in.xy;\n";
-    ss << "  float previous_ray_height = 1.0f;\n";
-    ss << "  float2 current_uv = uv_in.xy - delta_uv;\n";
-    ss << "  float current_height = " << height_helper.helper_name;
-    ss << "(kg, sd, float3(current_uv, uv_in.z), uv_dx, uv_dy) + height_offset;\n";
-    ss << "  float previous_height = " << height_helper.helper_name;
-    ss << "(kg, sd, uv_in, uv_dx, uv_dy) + height_offset;\n";
-    ss << "  float ray_height = 1.0f - layer_depth;\n";
-    ss << "  for (int i = 0; i < 128; i++) {\n";
-    ss << "    if (i >= int(layer_count) || current_height > ray_height) {\n";
-    ss << "      break;\n";
-    ss << "    }\n";
-    ss << "    previous_uv = current_uv;\n";
-    ss << "    previous_ray_height = ray_height;\n";
-    ss << "    previous_height = current_height;\n";
-    ss << "    ray_height -= layer_depth;\n";
-    ss << "    current_uv -= delta_uv;\n";
-    ss << "    current_height = " << height_helper.helper_name;
-    ss << "(kg, sd, float3(current_uv, uv_in.z), uv_dx, uv_dy) + height_offset;\n";
-    ss << "  }\n";
-    ss << "  if (" << mode << " == PARALLAX_MODE_OCCLUSION) {\n";
-    ss << "    uv_out = float3(parallax_interpolate_uv(current_uv, current_height, ";
-    ss << "ray_height, previous_uv, previous_height, previous_ray_height), uv_in.z);\n";
-    ss << "  }\n";
-    ss << "  else if (" << mode << " == PARALLAX_MODE_RELIEF) {\n";
-    ss << "    float2 after_uv = current_uv;\n";
-    ss << "    float after_height = current_height;\n";
-    ss << "    float after_ray_height = ray_height;\n";
-    ss << "    float2 before_uv = previous_uv;\n";
-    ss << "    float before_height = previous_height;\n";
-    ss << "    float before_ray_height = previous_ray_height;\n";
-    ss << "    int refine_count = int(clamp(floor(refinement_steps + 0.5f), 0.0f, 8.0f));\n";
-    ss << "    for (int i = 0; i < 8; i++) {\n";
-    ss << "      if (i >= refine_count) {\n";
-    ss << "        break;\n";
-    ss << "      }\n";
-    ss << "      float2 middle_uv = (after_uv + before_uv) * 0.5f;\n";
-    ss << "      float middle_ray_height = (after_ray_height + before_ray_height) * 0.5f;\n";
-    ss << "      float middle_height = " << height_helper.helper_name;
-    ss << "(kg, sd, float3(middle_uv, uv_in.z), uv_dx, uv_dy) + height_offset;\n";
-    ss << "      float delta = middle_height - middle_ray_height;\n";
-    ss << "      if (delta > 0.0f) {\n";
-    ss << "        after_uv = middle_uv;\n";
-    ss << "        after_height = middle_height;\n";
-    ss << "        after_ray_height = middle_ray_height;\n";
-    ss << "      }\n";
-    ss << "      else {\n";
-    ss << "        before_uv = middle_uv;\n";
-    ss << "        before_height = middle_height;\n";
-    ss << "        before_ray_height = middle_ray_height;\n";
-    ss << "      }\n";
-    ss << "      if (abs(delta) <= 0.01f) {\n";
-    ss << "        break;\n";
-    ss << "      }\n";
-    ss << "    }\n";
-    ss << "    uv_out = float3(parallax_interpolate_uv(after_uv, after_height, ";
-    ss << "after_ray_height, before_uv, before_height, before_ray_height), uv_in.z);\n";
-    ss << "  }\n";
-    ss << "  else if (" << mode << " == PARALLAX_MODE_SECANT_RELIEF) {\n";
-    ss << "    float2 before_uv = previous_uv;\n";
-    ss << "    float before_ray_height = previous_ray_height;\n";
-    ss << "    float before_height = previous_height;\n";
-    ss << "    float before_delta = before_ray_height - before_height;\n";
-    ss << "    float2 after_uv = current_uv;\n";
-    ss << "    float after_ray_height = ray_height;\n";
-    ss << "    float after_height = current_height;\n";
-    ss << "    float after_delta = after_ray_height - after_height;\n";
-    ss << "    int refine_count = int(clamp(floor(refinement_steps + 0.5f), 0.0f, 8.0f));\n";
-    ss << "    for (int i = 0; i < 8; i++) {\n";
-    ss << "      if (i >= refine_count || abs(after_delta - before_delta) <= 1.0e-5f) {\n";
-    ss << "        break;\n";
-    ss << "      }\n";
-    ss << "      float intersection_ray_height = (before_ray_height * after_delta - ";
-    ss << "after_ray_height * before_delta) / (after_delta - before_delta);\n";
-    ss << "      float2 intersection_uv = uv_in.xy - ";
-    ss << "(1.0f - intersection_ray_height) * delta_uv * layer_count;\n";
-    ss << "      float intersection_height = " << height_helper.helper_name;
-    ss << "(kg, sd, float3(intersection_uv, uv_in.z), uv_dx, uv_dy) + height_offset;\n";
-    ss << "      float delta = intersection_ray_height - intersection_height;\n";
-    ss << "      if (delta < 0.0f) {\n";
-    ss << "        after_uv = intersection_uv;\n";
-    ss << "        after_ray_height = intersection_ray_height;\n";
-    ss << "        after_height = intersection_height;\n";
-    ss << "        after_delta = delta;\n";
-    ss << "      }\n";
-    ss << "      else {\n";
-    ss << "        before_uv = intersection_uv;\n";
-    ss << "        before_ray_height = intersection_ray_height;\n";
-    ss << "        before_height = intersection_height;\n";
-    ss << "        before_delta = delta;\n";
-    ss << "      }\n";
-    ss << "      if (abs(delta) <= 0.01f) {\n";
-    ss << "        break;\n";
-    ss << "      }\n";
-    ss << "    }\n";
-    ss << "    uv_out = float3(parallax_interpolate_uv(after_uv, after_height, ";
-    ss << "after_ray_height, before_uv, before_height, before_ray_height), uv_in.z);\n";
-    ss << "  }\n";
-    ss << "  else {\n";
-    ss << "    uv_out = float3(current_uv, uv_in.z);\n";
-    ss << "  }\n";
-    ss << "  float hit_height = " << height_helper.helper_name;
-    ss << "(kg, sd, uv_out, uv_dx, uv_dy) + height_offset;\n";
-    if (use_normal) {
-      ss << "  float normal_step = max(max(length(uv_dx), length(uv_dy)), 1.0e-4f);\n";
-      ss << "  float u_height = " << height_helper.helper_name;
-      ss << "(kg, sd, float3(uv_out.xy + float2(normal_step, 0.0f), uv_out.z), uv_dx, uv_dy) + ";
-      ss << "height_offset;\n";
-      ss << "  float v_height = " << height_helper.helper_name;
-      ss << "(kg, sd, float3(uv_out.xy + float2(0.0f, normal_step), uv_out.z), uv_dx, uv_dy) + ";
-      ss << "height_offset;\n";
-      ss << "  normal_out = parallax_normal_from_height_samples(kg, sd, tangent, hit_height, ";
-      ss << "u_height, v_height, normal_step, normal_step, scale);\n";
-    }
-    if (compute_shadow) {
-      ss << "  float3 L = parallax_safe_normalize(";
-      ss << "parallax_world_direction_to_tangent(kg, sd, tangent, sun_direction));\n";
-      ss << "  if (dot(L, L) <= 1.0e-12f) {\n";
-      ss << "    return;\n";
-      ss << "  }\n";
-      ss << "  if (L.z <= 1.0e-5f) {\n";
-      ss << "    shadow_out = 0.0f;\n";
-      ss << "    return;\n";
-      ss << "  }\n";
-      ss << "  float shadow_min_count = clamp(floor(min_steps + 0.5f), 1.0f, 128.0f);\n";
-      ss << "  float shadow_max_count = clamp(floor(max_steps + 0.5f), shadow_min_count, ";
-      ss << "128.0f);\n";
-      ss << "  float shadow_layer_count = clamp(ceil(mix(shadow_max_count, shadow_min_count, ";
-      ss << "clamp(abs(L.z), 0.0f, 1.0f))), shadow_min_count, shadow_max_count);\n";
-      ss << "  float shadow_layer_depth = (1.0f - hit_height) / max(shadow_layer_count, ";
-      ss << "1.0f);\n";
-      ss << "  if (shadow_layer_depth <= 1.0e-6f) {\n";
-      ss << "    return;\n";
-      ss << "  }\n";
-      ss << "  float2 shadow_delta_uv = scale * L.xy / max(L.z * shadow_layer_count, ";
-      ss << "1.0e-5f);\n";
-      ss << "  float2 shadow_uv_offset = shadow_delta_uv;\n";
-      ss << "  float shadow_ray_height = hit_height + shadow_layer_depth;\n";
-      ss << "  float shadow_height = " << height_helper.helper_name;
-      ss << "(kg, sd, float3(uv_out.xy + shadow_uv_offset, uv_out.z), uv_dx, uv_dy) + height_offset;\n";
-      ss << "  for (int i = 0; i < 128; i++) {\n";
-      ss << "    if (i >= int(shadow_layer_count) || shadow_ray_height >= 1.0f) {\n";
-      ss << "      break;\n";
-      ss << "    }\n";
-      ss << "    if (shadow_height > shadow_ray_height) {\n";
-      ss << "      shadow_out = 0.0f;\n";
-      ss << "      break;\n";
-      ss << "    }\n";
-      ss << "    shadow_ray_height += shadow_layer_depth;\n";
-      ss << "    shadow_uv_offset += shadow_delta_uv;\n";
-      ss << "    shadow_height = " << height_helper.helper_name;
-      ss << "(kg, sd, float3(uv_out.xy + shadow_uv_offset, uv_out.z), uv_dx, uv_dy) + height_offset;\n";
-      ss << "  }\n";
-    }
-    ss << "}\n";
+  if (shadow) {
+    ss << "void " << name << "_shadow(" << sampler << R"GLSL(float3 sun, float3 uv,
+    float4 params, float4 gradients, float3 axis_u, float3 axis_v, float3 axis_n,
+    float center, KernelGlobals kg, _ref(ShadingData, sd), out float visibility)
+{
+  visibility = 1.0f;
+  if (params.x == 0.0f || dot(sun, sun) == 0.0f) {
+    return;
   }
+  float3 L = parallax_safe_normalize(sun);
+  float cosine = dot(L, axis_n);
+  if (cosine <= 1.0e-5f) {
+    visibility = 0.0f;
+    return;
+  }
+  float bias = params.y;
+  float2 dx = gradients.xy;
+  float2 dy = gradients.zw;
+  float count = parallax_steps(params.z, params.w, cosine);
+  float2 slope = params.x * float2(dot(L, axis_u), dot(L, axis_v)) / cosine;
+  if (center >= 1.0f || dot(slope, slope) == 0.0f) {
+    return;
+  }
+  float dh = (1.0f - center) / count;
+  for (int i = 1; i < 128; ++i) {
+    if (float(i) >= count) {
+      break;
+    }
+    float rise = float(i) * dh;
+    if (PX_SAMPLE(uv.xy + slope * rise) > center + rise) {
+      visibility = 0.0f;
+      break;
+    }
+  }
+}
+)GLSL";
+  }
+  ss << "#undef PX_SAMPLE\n";
   return ss.str();
 }
-
 static std::string build_plane_offset_wrapper_source()
 {
   std::stringstream ss;
   ss << "void " << parallax_plane_wrapper_name
-     << "(float3 uv_in, float scale, float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out)\n";
+     << "(float3 uv_in, float scale, float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out "
+        "float3 uv_out)\n";
   ss << "{\n";
   ss << "  float3 normal_tmp;\n";
   ss << "  node_parallax_plane_offset(uv_in, scale, tangent, kg, sd, uv_out, normal_tmp);\n";
   ss << "}\n\n";
   ss << "void " << parallax_plane_normal_wrapper_name;
-  ss << "(float3 uv_in, float scale, float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out float3 uv_out, ";
+  ss << "(float3 uv_in, float scale, float4 tangent, KernelGlobals kg, _ref(ShadingData, sd), out "
+        "float3 uv_out, ";
   ss << "out float3 normal_out)\n";
   ss << "{\n";
   ss << "  node_parallax_plane_offset(uv_in, scale, tangent, kg, sd, uv_out, normal_out);\n";
@@ -975,56 +797,36 @@ static Vector<GPUNodeStack> input_stack_with_tangent(GPUMaterial *mat,
   return stack;
 }
 
-static Vector<GPUNodeStack> output_stack_for_used_outputs(GPUNodeStack *out,
-                                                          const bool use_normal,
-                                                          const bool compute_shadow)
+/* GPU code generation preserves insertion order. A link from Light Evaluation causes the
+ * iteration to start before this node is visited. Move the hit and only its dependencies
+ * ahead of that iteration, unless they need a zone value themselves. */
+static void schedule_view_hit(GPUMaterial *mat, GPUNode *hit)
 {
-  Vector<GPUNodeStack> stack;
-  if (out != nullptr) {
-    for (int i = 0; !out[i].end; i++) {
-      stack.append(out[i]);
+  Set<GPUNode *> needed;
+  needed.add(hit);
+  Vector<GPUNode *> ordered;
+  for (GPUNode *current = hit; current; current = current->prev) {
+    if (current->zone_index != -1) {
+      if (STREQ(current->name, "LIGHT_ITER_BEGIN") && !needed.contains(current)) {
+        auto &nodes = gpu_material_node_graph(mat)->nodes;
+        while (!ordered.is_empty()) {
+          GPUNode *move = ordered.pop_last();
+          BLI_remlink(&nodes, move);
+          BLI_insertlinkbefore(&nodes, current, move);
+        }
+      }
+      return;
     }
-  }
-  if (stack.size() > 1 && !use_normal) {
-    stack[1].type = GPU_NONE;
-  }
-  if (stack.size() > 2 && !compute_shadow) {
-    stack[2].type = GPU_NONE;
-  }
-
-  GPUNodeStack end = {};
-  end.end = true;
-  stack.append(end);
-  return stack;
-}
-
-static bool parallax_stack_link_custom(GPUMaterial *mat,
-                                       bNode *node,
-                                       const StringRefNull function_name,
-                                       const StringRefNull filename,
-                                       GPUNodeStack *in,
-                                       GPUNodeStack *out,
-                                       const bool use_normal,
-                                       const bool compute_shadow)
-{
-  Vector<GPUNodeStack> input_stack = input_stack_with_tangent(mat, *node, in);
-  Vector<GPUNodeStack> output_stack = output_stack_for_used_outputs(
-      out, use_normal, compute_shadow);
-  const bool linked = GPU_stack_link_custom(mat,
-                                            node,
-                                            function_name,
-                                            filename,
-                                            GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT,
-                                            input_stack.data(),
-                                            output_stack.data());
-  if (linked && out != nullptr) {
-    for (int i = 0; !out[i].end; i++) {
-      if (output_stack[i].type != GPU_NONE) {
-        out[i].link = output_stack[i].link;
+    if (!needed.contains(current)) {
+      continue;
+    }
+    ordered.append(current);
+    for (GPUInput &input : current->inputs) {
+      if (input.source == GPU_SOURCE_OUTPUT && input.link && input.link->output) {
+        needed.add(input.link->output->node);
       }
     }
   }
-  return linked;
 }
 
 static int gpu_shader_parallax(GPUMaterial *mat,
@@ -1033,7 +835,9 @@ static int gpu_shader_parallax(GPUMaterial *mat,
                                GPUNodeStack *in,
                                GPUNodeStack *out)
 {
-  if (!active_height_helper_nodes.is_empty() && !GPU_material_closure_uv_source_get(mat).is_empty()) {
+  if (!active_height_helper_nodes.is_empty() &&
+      !GPU_material_closure_uv_source_get(mat).is_empty())
+  {
     const bNode *logical_node = node->runtime->original ? node->runtime->original : node;
     for (const bNode *active_logical_node : active_height_helper_nodes) {
       if (active_logical_node == logical_node) {
@@ -1043,37 +847,46 @@ static int gpu_shader_parallax(GPUMaterial *mat,
     }
   }
 
-  const bNode *logical_node = node->runtime->original ? node->runtime->original : node;
-  const std::string unique_suffix = std::to_string(logical_node->identifier);
+  const std::string unique_suffix = std::to_string(node->identifier);
   const std::string wrapper_name = "node_parallax_" + unique_suffix;
   const std::string wrapper_filename = "__node_parallax_" + unique_suffix + ".glsl";
   const std::string helper_name = "parallax_height_sample_" + unique_suffix;
   const std::string uv_global_name = "parallax_height_uv_" + unique_suffix;
   const int mode = effective_mode(node->custom1);
-  const bool use_normal = out != nullptr && !out[1].end && out[1].hasoutput;
-  const bool has_shadow_input = mode != SHD_PARALLAX_PLANE_OFFSET && node_use_shadow(*node);
-  const bool compute_shadow = has_shadow_input && out != nullptr && !out[2].end &&
-                              out[2].hasoutput;
+  const bool use_normal = out[1].hasoutput;
+  const bool world = node->custom2 && mode != SHD_PARALLAX_PLANE_OFFSET;
+  const bool depth = world && out[3].hasoutput;
+  const bool shadow = mode != SHD_PARALLAX_PLANE_OFFSET && node_use_shadow(*node) &&
+                      out[2].hasoutput;
 
   GPU_material_flag_set(mat, GPU_MATFLAG_OBJECT_INFO);
-
+  for (const int i : node->input_sockets().index_range()) {
+    if (!node->input_socket(i).is_available()) {
+      in[i].type = GPU_NONE;
+    }
+  }
   if (mode == SHD_PARALLAX_PLANE_OFFSET) {
     ensure_uv_stack(mat, node, in);
     add_plane_offset_wrapper_source(mat);
-    return parallax_stack_link_custom(mat,
-                                      node,
-                                      use_normal ? parallax_plane_normal_wrapper_name :
-                                                   parallax_plane_wrapper_name,
-                                      parallax_plane_wrapper_filename,
-                                      in,
-                                      out,
-                                      use_normal,
-                                      false);
+    Vector<GPUNodeStack> inputs = input_stack_with_tangent(mat, *node, in);
+    out[2].type = out[3].type = GPU_NONE;
+    if (!use_normal) {
+      out[1].type = GPU_NONE;
+    }
+    return GPU_stack_link_custom(mat,
+                                 node,
+                                 use_normal ? parallax_plane_normal_wrapper_name :
+                                              parallax_plane_wrapper_name,
+                                 parallax_plane_wrapper_filename,
+                                 GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT,
+                                 inputs.data(),
+                                 out);
   }
 
   const bNodeLink *height_link = nullptr;
   if (!resolve_height_source_link(*node, height_link)) {
-    CLOG_WARN(&LOG, "Parallax node '%s' is missing a Height Source; passing UV through", node->name);
+    CLOG_WARN(
+        &LOG, "Parallax node '%s' is missing a Height Source; passing UV through", node->name);
     set_fallback_outputs(mat, node, in, out);
     return 1;
   }
@@ -1121,20 +934,92 @@ static int gpu_shader_parallax(GPUMaterial *mat,
 
   ensure_uv_stack(mat, node, in);
 
-  const std::string wrapper_source = build_wrapper_source(
-      wrapper_name, height_helper, mode, use_normal, has_shadow_input, compute_shadow);
+  const std::string source = build_wrapper_source(
+      wrapper_name, height_helper, mode, world, use_normal, depth, shadow);
   const Vector<StringRefNull> dependencies = {parallax_helper_filename};
-  GPU_material_generated_source_add(
-      mat, wrapper_filename.c_str(), dependencies, wrapper_source.c_str());
+  GPU_material_generated_source_add(mat, wrapper_filename.c_str(), dependencies, source.c_str());
 
-  return parallax_stack_link_custom(mat,
-                                    node,
-                                    wrapper_name.c_str(),
-                                    wrapper_filename.c_str(),
-                                    in,
-                                    out,
-                                    use_normal,
-                                    compute_shadow);
+  /* The view intersection must not depend on a LightIndex, even when its visibility does. */
+  Vector<GPUNodeStack> inputs = input_stack_with_tangent(mat, *node, in);
+  GPUNodeStack *sun = find_input_stack_by_identifier(*node, in, "Sun Direction (World Space)");
+  inputs[sun - in].type = GPU_NONE;
+  Vector<GPUNodeStack> hit;
+  hit.append(out[0]);
+  if (use_normal) {
+    hit.append(out[1]);
+  }
+  if (depth) {
+    hit.append(out[3]);
+  }
+  const int first_extra = hit.size();
+  if (shadow) {
+    for (GPUType type : {GPU_VEC4, GPU_VEC4, GPU_VEC3, GPU_VEC3, GPU_VEC3, GPU_FLOAT}) {
+      GPUNodeStack extra = {};
+      extra.type = type;
+      hit.append(extra);
+    }
+  }
+  GPUNodeStack end = {};
+  end.end = true;
+  hit.append(end);
+  if (!GPU_stack_link_custom(mat,
+                             node,
+                             wrapper_name.c_str(),
+                             wrapper_filename.c_str(),
+                             GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT,
+                             inputs.data(),
+                             hit.data()))
+  {
+    return 0;
+  }
+  out[0].link = hit[0].link;
+  if (use_normal) {
+    out[1].link = hit[1].link;
+  }
+  if (depth) {
+    out[3].link = hit[first_extra - 1].link;
+  }
+  if (!shadow) {
+    return 1;
+  }
+
+  if (sun->link) {
+    schedule_view_hit(mat, hit[0].link->output->node);
+  }
+  Vector<GPUNodeStack> lighting;
+  for (int i = 0; !in[i].end; ++i) {
+    GPUNodeStack entry = {};
+    entry.type = GPU_NONE;
+    if (&in[i] == sun) {
+      entry = *sun;
+    }
+    if (&in[i] == height_stack && height_helper.uses_image) {
+      std::string error;
+      if (!node_shader_image_to_closure_bind(mat, *height_link->fromnode, entry, error)) {
+        return 0;
+      }
+    }
+    lighting.append(entry);
+  }
+  lighting.append(hit[0]);
+  for (int i = first_extra; !hit[i].end; ++i) {
+    lighting.append(hit[i]);
+  }
+  lighting.append(end);
+  GPUNodeStack visibility[] = {out[2], end};
+  const std::string shadow_name = wrapper_name + "_shadow";
+  if (!GPU_stack_link_custom(mat,
+                             node,
+                             shadow_name.c_str(),
+                             wrapper_filename.c_str(),
+                             GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT,
+                             lighting.data(),
+                             visibility))
+  {
+    return 0;
+  }
+  out[2].link = visibility[0].link;
+  return 1;
 }
 
 static bool node_insert_link(bke::NodeInsertLinkParams &params)
@@ -1163,7 +1048,8 @@ static bool node_insert_link(bke::NodeInsertLinkParams &params)
     return true;
   }
 
-  sync_sockets_closure(*snode, *closure_input_node, closure_output_node, nullptr, params.link.fromsock);
+  sync_sockets_closure(
+      *snode, *closure_input_node, closure_output_node, nullptr, params.link.fromsock);
   return true;
 }
 
