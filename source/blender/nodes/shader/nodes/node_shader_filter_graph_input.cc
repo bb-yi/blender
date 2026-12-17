@@ -337,9 +337,7 @@ void register_node_type_sh_filter_graph_input()
   sdf.gpu_fn =
       [](GPUMaterial *mat, bNode *, bNodeExecData *, GPUNodeStack *in, GPUNodeStack *out) -> int {
     if (!in[0].link) {
-      static const float zero = 0.0f;
-      out[0].link = GPU_constant(&zero);
-      return true;
+      return GPU_link(mat, "set_value_zero", &out[0].link);
     }
     const int index = GPU_material_filter_sdf_ensure(mat, in[0].link);
     if (index < 0 || index >= nodes::eevee_filter_graph_input_cap) {

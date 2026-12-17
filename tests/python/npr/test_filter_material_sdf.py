@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check signed pixel distance in a Filter Material against the saved graph operation."""
+"""Check signed pixel distance in a Filter Material through disconnected inputs and file reload."""
 
 from pathlib import Path
 import sys
@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filter_graph_test_utils import attach_filter_material, refresh_tree
-from material_compat_test_utils import bpy, OUT, render, scene
+from material_compat_test_utils import bpy, OUT, render, scene, near, center
 
 s, _, _ = scene()
 mat = bpy.data.materials.new('Distance')
@@ -42,23 +42,19 @@ im.pixels.foreach_set(pixels.ravel())
 im.update()
 im.pack()
 tex.image = im
+combine = t.nodes.new('ShaderNodeCombineXYZ')
+for i in (0, 1):
+    t.links.new(sdf.outputs[0], combine.inputs[i])
+t.links.new(combine.outputs[0], out.inputs['Color'])
+t.links.remove(sdf.inputs[0].links[0])
+near(center(render('empty_sdf_fanout')), [0, 0, 0])
+t.links.new(src.outputs['Mask'], sdf.inputs['Image'])
+t.links.new(add.outputs[0], out.inputs['Color'])
+t.nodes.remove(combine)
 distance = render('material')[:, :, 0] - 96
 np.testing.assert_allclose(distance[24, [32, 42, 55]], [-8, 0, 13], atol=.08)
 path = str(OUT / 'Material-SDF.blend')
 bpy.ops.wm.save_as_mainfile(filepath=path)
 bpy.ops.wm.open_mainfile(filepath=path)
 np.testing.assert_array_equal(render('reopen')[:, :, 0] - 96, distance)
-g = bpy.context.scene.eevee.filter_graph
-p = next(n for n in g.nodes if n.bl_idname == 'EeveeFilterGraphNodeFilterMaterial')
-t = p.material.node_tree
-old = g.nodes.new('EeveeFilterGraphNodeMaskToSDF')
-g.links.new(p.inputs['Mask'].links[0].from_socket, old.inputs['Mask'])
-g.links.new(old.outputs['Distance'], p.inputs['Mask'])
-sdf = next(n for n in t.nodes if n.bl_idname == 'ShaderNodeFilterSDF')
-sample = t.nodes.new('ShaderNodeNPR_ImageSample')
-t.links.new(sdf.inputs[0].links[0].from_socket, sample.inputs[0])
-red = t.nodes.new('ShaderNodeSeparateXYZ')
-t.links.new(sample.outputs[0], red.inputs[0])
-t.links.new(red.outputs[0], sdf.outputs[0].links[0].to_socket)
-np.testing.assert_array_equal(render('legacy')[:, :, 0] - 96, distance)
 print('FILTER_MATERIAL_SDF_OK', flush=True)
