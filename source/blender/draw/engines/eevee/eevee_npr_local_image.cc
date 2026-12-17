@@ -31,7 +31,7 @@ struct DeferredLayer::LocalPlan {
 
   bool compile(Instance &inst, blender::Material &material, bNodeTree &tree)
   {
-    const nodes::npr::Plan &plan = inst.materials.capture_plan(tree);
+    const nodes::npr::Plan &plan = *inst.materials.node_tree_info_get(&material).capture_plan;
     if (!plan.error.empty() || plan.steps.is_empty()) {
       return false;
     }
@@ -52,13 +52,13 @@ struct DeferredLayer::LocalPlan {
       if (step.inputs.is_empty()) {
         steps[0].consumers++;
       }
-      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference];
+      const int reference = step.inputs.is_empty() ? 0 : step.inputs.first();
       for (const int producer : step.inputs) {
         Step &input = steps[producer];
         input.consumers++;
         FilterGraphInputHandleData handle = {};
         handle.type = TEX_HANDLE_FILTER_GRAPH_TEXTURE;
-        handle.source_kind = input.storage_format == RenderBuffers::color_format ?
+        handle.source_kind = input.format == nodes::npr::ImageFormat::Color ?
                                  FILTER_GRAPH_SOURCE_INTERMEDIATE : FILTER_GRAPH_SOURCE_DATA;
         if (input.storage != steps[reference].storage) {
           int binding = 0;
@@ -82,7 +82,7 @@ struct DeferredLayer::LocalPlan {
       }
       step.storage_format = ShaderModule::npr_image_format(int(step.format));
       step.shader = inst.filter_materials.sync_local_pass(
-          &material, &tree, i, step.additional_inputs.size(), int(step.format));
+          &material, &tree, i, step.additional_inputs.size());
       if (!step.shader) {
         return false;
       }
@@ -116,7 +116,7 @@ struct DeferredLayer::LocalPlan {
   }
 };
 
-Span<const GPUMaterialAttribute *> DeferredPipeline::prepare_local_graph(
+Span<const GPUMaterialAttribute *> DeferredPipeline::prepare_capture(
     blender::Material &material, bNodeTree &graph)
 {
   auto &plan = opaque_layer_.local_plans_.lookup_or_add_cb(&graph, [&]() {
@@ -293,6 +293,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       std::shared_ptr<TextureFromPool> texture;
       std::shared_ptr<Region> region;
       int2 resolution;
+      /* Texel centers map onto a grid fixed in screen space, independent of downstream padding. */
+      float4 grid = float4(1, 1, 0, 0);
       int remaining;
       size_t bytes = 0;
     };
@@ -301,8 +303,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
     surface->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
     surface->offsets.acquire_2d(int2(1), gpu::TextureFormat::SINT_16_16, usage);
     auto transfer = [&](Texture &image, int layer, Region &input, Region &output, int radius,
-                        bool geometry = false) {
-      const char *operation = radius > 0 ? "Extend" : (layer < 0 ? "Extract" : "Composite");
+                        bool geometry = false, Region *other = nullptr) {
+      const char *operation = other ? "Union" : radius > 0 ? "Extend" : (layer < 0 ? "Extract" : "Composite");
       ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, operation);
       TextureFromPool mask("NPR.Region.RowMask");
       if (radius > 0) {
@@ -332,7 +334,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("depth_tx", &buffers.depth_tx);
       pass.bind_texture("coverage_tx", input.coverage.gpu_texture());
       pass.bind_texture("offset_tx", input.offsets.gpu_texture());
-      pass.bind_texture("row_mask_tx", radius > 0 ? mask.gpu_texture() : input.coverage.gpu_texture());
+      pass.bind_texture("row_mask_tx", other ? other->coverage.gpu_texture() :
+                                         radius > 0 ? mask.gpu_texture() : input.coverage.gpu_texture());
+      pass.bind_texture("other_offset_tx", other ? other->offsets.gpu_texture() : input.offsets.gpu_texture());
       pass.bind_image("coverage_img", output.coverage);
       pass.bind_image("offset_img", output.offsets);
       pass.bind_image("winner_img", winner);
@@ -345,7 +349,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.push_constant("instance_id", int(job.resource_id));
       pass.push_constant("tree_id", int(job.tree_id));
       pass.push_constant("source_layer", layer);
-      pass.dispatch(math::divide_ceil(radius < 0 ? overlap_size : size, int2(8)));
+      pass.dispatch(math::divide_ceil(radius == -1 ? overlap_size : size, int2(8)));
       inst_.manager->submit(pass);
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     };
@@ -366,7 +370,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       result.resolution = size;
       result.region = surface;
       Vector<FilterGraphInputHandleData> handles = step.handles;
-      const int reference = step.reference < 0 ? 0 : step.inputs[step.reference];
+      const int reference = step.inputs.is_empty() ? 0 : step.inputs.first();
       if (!extract) {
         result.region = resources[reference].region;
       }
@@ -375,6 +379,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         /* The transparent area already exists in the padded image. Only the region changes. */
         result.texture = input.texture;
         result.bytes = input.bytes;
+        result.grid = input.grid;
+        result.resolution = input.resolution;
         if (step.radius > 0) {
           result.region = std::make_shared<Region>();
           result.region->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
@@ -387,9 +393,43 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         }
         continue;
       }
+      Vector<gpu::Texture *> region_inputs;
       if (!extract) {
-        result.resolution = math::max(int2(1), int2(math::round(float2(result.resolution) *
-                                                                 step.scale)));
+        /* The surface is a subset of every region. Only distinct extended masks need merging. */
+        Set<const Region *> seen;
+        result.region = surface;
+        for (const int j : step.inputs.index_range()) {
+          const Resource &image = resources[step.inputs[j]];
+          const float2 step_px(image.grid.x, image.grid.y);
+          const float2 offset_px(image.grid.z, image.grid.w);
+          const float2 inv = 1.0f / (step_px * float2(image.resolution));
+          handles[j].parameter = float4(inv.x, inv.y, -offset_px.x * inv.x, -offset_px.y * inv.y);
+          if (image.region == surface || !seen.add(image.region.get())) {
+            continue;
+          }
+          if (result.region == surface) {
+            result.region = image.region;
+            continue;
+          }
+          auto combined = std::make_shared<Region>();
+          combined->coverage.acquire_2d(size, gpu::TextureFormat::UINT_8, usage);
+          combined->offsets.acquire_2d(size, gpu::TextureFormat::SINT_16_16, usage);
+          transfer(*image.texture, 0, *result.region, *combined, -2, false, image.region.get());
+          result.region = std::move(combined);
+        }
+        for (const int j : step.region_queries) {
+          region_inputs.append(resources[step.inputs[j]].region->offsets.gpu_texture());
+        }
+        if (step.scale != 1.0f) {
+          const float2 start = math::ceil(float2(origin) * step.scale - 0.5f);
+          const float2 end = math::ceil(float2(origin + size) * step.scale - 0.5f);
+          for (int axis = 0; axis < 2; axis++) {
+            const int count = int(end[axis] - start[axis]);
+            result.resolution[axis] = math::max(count, 1);
+            result.grid[axis] = count > 0 ? 1.0f / step.scale : float(size[axis]);
+            result.grid[axis + 2] = count > 0 ? start[axis] / step.scale - origin[axis] : 0.0f;
+          }
+        }
       }
       {
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, "Acquire");
@@ -435,6 +475,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         prepare.bind_texture("region_tx", result.region->coverage.gpu_texture());
         prepare.bind_image("target_img", result.texture->gpu_texture());
         prepare.bind_ssbo("draw_args", &tiles->command);
+        prepare.push_constant("capture_grid", result.grid);
         prepare.push_constant("reset_command", classify_region);
         prepare.dispatch(grid);
         prepare.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_SHADER_STORAGE);
@@ -446,6 +487,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         classify.init();
         classify.shader_set(inst_.shaders.static_shader_get(NPR_TILES));
         classify.bind_texture("region_tx", result.region->coverage.gpu_texture());
+        classify.push_constant("capture_grid", result.grid);
         classify.push_constant("target_size", result.resolution);
         classify.bind_ssbo("npr_tiles", &tiles->active);
         classify.bind_ssbo("draw_args", &tiles->command);
@@ -458,8 +500,8 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
                                                  *source, *result.texture, result.region->coverage,
                                                  result.region->offsets, origin, size,
-                                                 result.resolution, 0, *tiles,
-                                                 step.reference < 0 ? -1 : 0, additional_inputs);
+                                                 result.resolution, result.grid, *tiles,
+                                                 region_inputs, additional_inputs);
       }
       const int surface_id = 0;
       const Span<int> dependencies = step.inputs.is_empty() ? Span<int>(&surface_id, 1) :

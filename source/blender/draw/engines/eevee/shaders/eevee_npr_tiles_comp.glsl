@@ -16,7 +16,7 @@ void main()
   barrier();
   int2 p = int2(gl_GlobalInvocationID.xy);
   if (all(lessThan(p, target_size))) {
-    int2 source = int2((float2(p) + 0.5f) * float2(textureSize(region_tx, 0)) / float2(target_size));
+    int2 source = int2((float2(p) + 0.5f) * capture_grid.xy + capture_grid.zw);
     if (texelFetch(region_tx, source, 0).r != 0u) {
       atomicOr(occupied, 1u);
     }

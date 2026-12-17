@@ -1249,7 +1249,7 @@ static bNode *ntreeShaderEeveeLightShaderOutputNode(bNodeTree *localtree)
 static bool gpu_material_uses_filter_domain(GPUMaterial *mat)
 {
   const Material *material = GPU_material_get_material(mat);
-  return GPU_material_npr_pass_outputs(mat) ||
+  return GPU_material_npr_capture_stage(mat) ||
          (material != nullptr && material->eevee_domain == MA_EEVEE_DOMAIN_FILTER);
 }
 
@@ -1278,7 +1278,8 @@ static void ntree_shader_to_rgba_depth_count_of_type(bNodeTree *tree,
 }
 
 bNodeTree *ntreeGPUNPRNodes(bNodeTree *material_tree, GPUMaterial *mat,
-                              nodes::InlineShaderNodeTreeParams &inline_params)
+                              nodes::InlineShaderNodeTreeParams &inline_params,
+                              const nodes::npr::Plan *capture_plan)
 {
   bNodeTree *npr_tree = npr_tree_get(material_tree);
   if (npr_tree == nullptr) {
@@ -1288,8 +1289,8 @@ bNodeTree *ntreeGPUNPRNodes(bNodeTree *material_tree, GPUMaterial *mat,
   bNodeTree *localtree = bke::node_tree_add_tree(nullptr, "NPRShaderTree Inlined", npr_tree->idname);
   inline_params.allow_preserving_repeat_zones = true;
   nodes::inline_shader_node_tree(*npr_tree, *localtree, inline_params);
-  if (nodes::npr::has_capture(*localtree)) {
-    nodes::npr::lower(*localtree, 0);
+  if (capture_plan && !capture_plan->steps.is_empty()) {
+    nodes::npr::lower(*localtree, *capture_plan, 0);
     ntree_shader_pruned_unused(localtree, ntreeShaderNPROutputNode(localtree));
   }
 
@@ -1418,13 +1419,10 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
   const bool is_filter_material = gpu_material_uses_filter_domain(mat);
   const bool is_outline_shell = GPU_material_is_outline_shell(mat);
 
-  if (const uint32_t stage = GPU_material_npr_pass_outputs(mat)) {
-    nodes::npr::lower(*localtree, stage);
-  }
   ntree_shader_unlink_script_nodes(localtree);
   bke::node_tree_runtime::materialize_shader_portals(*localtree);
   bNode *output = is_outline_shell ? ntreeShaderOutlineShellOutputNode(localtree) :
-                  GPU_material_npr_pass_outputs(mat) ? ntreeShaderNPROutputNode(localtree) :
+                  GPU_material_npr_capture_stage(mat) ? ntreeShaderNPROutputNode(localtree) :
                   is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
                                        ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
 
@@ -1456,7 +1454,7 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat, const bool pr
   const bool is_filter_material = gpu_material_uses_filter_domain(mat);
   const bool is_outline_shell = GPU_material_is_outline_shell(mat);
   bNode *output = is_outline_shell ? ntreeShaderOutlineShellOutputNode(localtree) :
-                  GPU_material_npr_pass_outputs(mat) ? ntreeShaderNPROutputNode(localtree) :
+                  GPU_material_npr_capture_stage(mat) ? ntreeShaderNPROutputNode(localtree) :
                   is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
                                        ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
   bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);

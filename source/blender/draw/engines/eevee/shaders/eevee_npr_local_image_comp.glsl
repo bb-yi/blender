@@ -80,7 +80,38 @@ void extend_region(int2 p)
     }
   }
   imageStore(coverage_img, p, uint4(coverage));
-  imageStore(offset_img, p, int4(offset, 0, 0));
+  /* An invalid offset lets a branch query use one signed sampler without another mask. */
+  imageStore(offset_img, p, int4(coverage == 0u ? int2(32767) : offset, 0, 0));
+}
+
+/* The union must be commutative even for two paths of the same cumulative radius.
+ * Choose the nearest original surface, then frontmost depth and raster order. */
+void merge_regions(int2 p)
+{
+  uint a = texelFetch(coverage_tx, p, 0).r;
+  uint b = texelFetch(row_mask_tx, p, 0).r;
+  int2 delta = int2(32767);
+  uint mask = max(a, b);
+  if (mask == 1u) {
+    delta = int2(0);
+  }
+  if (mask == 2u) {
+    int2 x = texelFetch(offset_tx, p, 0).xy;
+    int2 y = texelFetch(other_offset_tx, p, 0).xy;
+    delta = a == 2u ? x : y;
+    if (a == 2u && b == 2u) {
+      float d1 = dot(float2(x), float2(x));
+      float d2 = dot(float2(y), float2(y));
+      float z1 = texelFetch(depth_tx, p + origin - x, 0).r;
+      float z2 = texelFetch(depth_tx, p + origin - y, 0).r;
+      bool earlier = y.y > x.y || (y.y == x.y && y.x > x.x);
+      if (d2 < d1 || (d2 == d1 && (z2 > z1 || (z2 == z1 && earlier)))) {
+        delta = y;
+      }
+    }
+  }
+  imageStore(coverage_img, p, uint4(mask));
+  imageStore(offset_img, p, int4(delta, 0, 0));
 }
 
 /* Each dispatch has a single writer per pixel. Job barriers serialize the reduction.
@@ -113,7 +144,7 @@ void nominate_source(int2 p, int2 q, int2 overlap_p, float4 color)
 void main()
 {
   int2 p = int2(gl_GlobalInvocationID.xy);
-  if (radius < 0) {
+  if (radius == -1) {
     if (all(lessThan(p, overlap_size)) && imageLoad(winner_img, p).r != 0u) {
       float4 color = imageLoad(overlay_img, p);
       float4 background = imageLoad(combined_img, p + overlap_origin);
@@ -122,6 +153,10 @@ void main()
     return;
   }
   if (any(greaterThanEqual(p, roi_size))) {
+    return;
+  }
+  if (radius == -2) {
+    merge_regions(p);
     return;
   }
   int2 screen_p = p + origin;

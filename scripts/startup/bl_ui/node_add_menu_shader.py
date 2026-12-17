@@ -986,7 +986,6 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
         self.repeat_zone(layout, label="Repeat")
         if npr_shader_nodes_poll(context):
             self.foreach_light_zone(layout, label="For Each Light")
-        if npr_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeNPR_CaptureImage")
             self.node_operator(layout, "ShaderNodeNPR_ImageExtend")
         self.node_operator(

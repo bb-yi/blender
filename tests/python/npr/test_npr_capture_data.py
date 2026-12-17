@@ -11,31 +11,38 @@ from npr_capture_utils import capture_tree, render, scene_setup
 
 def main():
     material = scene_setup()
-    tree = read = capture_tree(material)
-    output = tree.nodes.new('ShaderNodeNPR_CaptureImage')
-    assert output.image_format == 'COLOR'
-    output.inputs['Alpha'].default_value = 0
-    value = tree.nodes.new('ShaderNodeCombineXYZ')
-    for socket, number in zip(value.inputs, (-.75, 2.5, .625)):
-        socket.default_value = number
-    tree.links.new(value.outputs[0], output.inputs['Color'])
-    source = output
-    sample = read.nodes.new('ShaderNodeNPR_ImageSample')
-    read.links.new(source.outputs['Image'], sample.inputs[0])
-    split = read.nodes.new('ShaderNodeSeparateXYZ')
-    read.links.new(sample.outputs['Color'], split.inputs[0])
-    # Encode the signed result before it reaches the final scene radiance clamp.
-    bias = read.nodes.new('ShaderNodeMath')
+    tree = capture_tree(material)
+    new, link = tree.nodes.new, tree.links.new
+    capture = new('ShaderNodeNPR_CaptureImage')
+    assert capture.resolution == 'FULL'
+    for preset, scale in [('HALF', .5), ('QUARTER', .25), ('EIGHTH', .125), ('FULL', 1)]:
+        capture.resolution = preset
+        assert capture.scale == scale and capture.resolution == preset
+    capture.resolution = 'CUSTOM'
+    capture.scale = .75
+    assert capture.resolution == 'CUSTOM'
+    capture.resolution = 'FULL'
+    sample = new('ShaderNodeNPR_ImageSample')
+    link(capture.outputs[0], sample.inputs[0])
+    split = new('ShaderNodeSeparateXYZ')
+    link(sample.outputs['Vector'], split.inputs[0])
+    bias = new('ShaderNodeMath')
     bias.operation = 'ADD'
     bias.inputs[1].default_value = 1
-    read.links.new(bias.outputs[0], read.nodes['NPR Output'].inputs['Color'])
-    for kind, expected in [('VALUE', (-.75, 0, 0)), ('VECTOR_2D', (-.75, 2.5, 0)), ('COLOR', (0, 0, 0))]:
-        output.image_format = kind
+    link(bias.outputs[0], tree.nodes['NPR Output'].inputs['Color'])
+    for kind, dtype, default, expected in [
+            ('VALUE', 'VALUE', -.75, (-.75, 0, 0)),
+            ('VECTOR_2D', 'VECTOR', (-.75, 2.5), (-.75, 2.5, 0)),
+            ('VECTOR', 'VECTOR', (-.75, 2.5, .625), (-.75, 2.5, .625)),
+            ('COLOR', 'RGBA', (.25, .75, .5, 0), (0, 0, 0))]:
+        capture.image_format = kind
+        bpy.context.view_layer.update()
+        assert len(capture.inputs) == 1 and capture.inputs[0].type == dtype, (kind, capture.inputs[0].type)
+        capture.inputs[0].default_value = default
         for axis, reference in enumerate(expected):
-            read.links.new(split.outputs[axis], bias.inputs[0])
+            link(sample.outputs['Value'] if kind == 'VALUE' and axis == 0 else split.outputs[axis], bias.inputs[0])
             pixels = render()
             error = max(abs(v - 1 - reference) for v in pixels)
-            print(kind, axis, pixels[2080], error, flush=True)
             assert error < .003, (kind, axis, pixels[2080], reference, error)
     print('NPR_CAPTURE_DATA_OK')
 

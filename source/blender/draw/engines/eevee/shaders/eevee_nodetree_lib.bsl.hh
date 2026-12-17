@@ -47,7 +47,7 @@ int2 filter_graph_output_extent();
 float2 filter_pixel_position();
 bool filter_local_passthrough();
 float3 filter_region_data();
-float4 filter_pass_parameter(int index);
+float3 filter_input_region(int index, int2 p);
 float4 filter_surface_attribute(int index);
 bool TextureHandle_stores_transmittance_alpha(TextureHandle tex);
 int2 filter_output_extent();

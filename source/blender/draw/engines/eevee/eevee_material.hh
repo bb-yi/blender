@@ -67,7 +67,8 @@ struct MaterialNodeTreeInfo {
   ShaderTessellationSettings tessellation = {};
   bNodeTree *npr_tree = nullptr;
   int local_image_id = 0;
-  bNodeTree *local_graph = nullptr;
+  bNodeTree *capture_tree = nullptr;
+  std::shared_ptr<const nodes::npr::Plan> capture_plan;
   Span<const GPUMaterialAttribute *> local_attributes;
   bool has_tessellation = false;
   bool uses_outline_control = false;
@@ -571,7 +572,7 @@ class MaterialModule {
   Map<const blender::Material *, MaterialNodeTreeInfo> node_tree_info_;
   /* Evaluated NPR trees can have session_uid == 0. Index the active trees per sync. */
   VectorSet<const bNodeTree *> local_image_trees_;
-  Map<const bNodeTree *, nodes::npr::Plan> capture_plans_;
+  Map<const bNodeTree *, std::shared_ptr<const nodes::npr::Plan>> capture_plans_;
   int64_t node_tree_info_hits_ = 0;
   int64_t skipped_material_slots_ = 0;
   Map<ShaderKey, PassMain::Sub *> shader_map_;
@@ -605,11 +606,6 @@ class MaterialModule {
   {
     return guide_depth_uses_lights_;
   }
-  const nodes::npr::Plan &capture_plan(const bNodeTree &tree)
-  {
-    return capture_plans_.lookup_or_add_cb(&tree, [&]() { return nodes::npr::compile(tree); });
-  }
-
   int npr_material_count() const;
   int raycast_material_count() const;
   int glsl_function_material_count() const;

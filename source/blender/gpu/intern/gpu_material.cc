@@ -50,6 +50,7 @@
 #include "RNA_path.hh"
 
 #include "NOD_shader.h"
+#include "NOD_npr_capture.hh"
 #include "NOD_shader_glsl_bundle.hh"
 #include "CLG_log.h"
 #include "NOD_shader_nodes_inline.hh"
@@ -191,7 +192,7 @@ struct GPUMaterial {
   bool is_world = false;
   /* The node graph is rooted at an Outline Shell Output node instead of the
    * regular material output. */
-  uint32_t npr_pass_outputs = 0;
+  uint32_t npr_capture_stage = 0;
   bool is_outline_shell = false;
   bool outline_shell_has_alpha = false;
   /* 1D Texture array containing all color bands. */
@@ -821,8 +822,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool outline_shell_root,
     bool enable_gbuffer_output,
     bNodeTree *world_gbuffer_tree,
-    const uint32_t npr_pass_outputs,
-    Span<const GPUMaterialAttribute *> surface_attributes)
+    const uint32_t npr_capture_stage,
+    Span<const GPUMaterialAttribute *> surface_attributes,
+    const nodes::npr::Plan *capture_plan)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -830,7 +832,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
                                     nullptr;
   const bool has_gbuffer = gbuffer_output && ntreeShaderGBufferOutputHasInputs(*gbuffer_output);
   /* Search if this material is not already compiled. */
-  const bool cache_surface = !npr_pass_outputs && ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
+  const bool cache_surface = !npr_capture_stage && ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
                              !compile_light_shader_graph && !outline_shell_root && !has_gbuffer;
   bNodeTree *cached_surface = nullptr;
@@ -888,7 +890,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
    * The same default applies to the virtual surface, which has no mesh UV layer. */
   mat->is_world = compile_surface_graph && !compile_light_shader_graph &&
                   (ma == nullptr || world_gbuffer_tree != nullptr);
-  mat->npr_pass_outputs = npr_pass_outputs;
+  mat->npr_capture_stage = npr_capture_stage;
   mat->is_outline_shell = outline_shell_root;
   mat->uuid = shader_uuid;
   mat->name = name;
@@ -902,7 +904,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   bNodeTree *npr_localtree = nullptr;
   bNodeTree *localtree = nullptr;
   bool owns_localtree = true;
-  const bool track_uniforms = !npr_pass_outputs && ma != nullptr && mat->animation_state_valid &&
+  const bool track_uniforms = !npr_capture_stage && ma != nullptr && mat->animation_state_valid &&
                               engine == GPU_MAT_EEVEE && compile_surface_graph &&
                               !compile_light_shader_graph && !compile_npr_graph &&
                               !outline_shell_root && !has_gbuffer &&
@@ -1003,6 +1005,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       gpu_material_validate_stencil_dependencies(*mat, *localtree);
       {
         GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Preprocess);
+        if (npr_capture_stage) {
+          nodes::npr::lower(*localtree, *capture_plan, npr_capture_stage);
+        }
         ntreeGPUMaterialNodesPreprocess(localtree, mat);
       }
       if (cache_surface && !mat->uniform_tracking_supported && inline_success &&
@@ -1034,7 +1039,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (GPU_material_flag_get(mat, GPU_MATFLAG_NPR)) {
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::NPR);
       nodes::InlineShaderNodeTreeParams inline_params;
-      npr_localtree = ntreeGPUNPRNodes(ntree, mat, inline_params);
+      npr_localtree = ntreeGPUNPRNodes(ntree, mat, inline_params, capture_plan);
       for (auto &error : inline_params.r_error_messages) {
         if (error.fatal && mat->inline_node_error.empty()) {
           mat->inline_node_error = error.message;
@@ -1049,7 +1054,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   if (!surface_attributes.is_empty()) {
     GPU_material_flag_set(mat, GPU_MATFLAG_NPR);
     if (!gpu_node_graph_capture_attributes(mat->graph, surface_attributes)) {
-      mat->inline_node_error = "NPR Graph exceeds the mesh vertex attribute limit";
+      mat->inline_node_error = "NPR capture exceeds the mesh vertex attribute limit";
     }
   }
   mat->expression_root = nullptr;
@@ -1591,9 +1596,9 @@ bool GPU_material_is_world(const GPUMaterial *material)
   return material->is_world;
 }
 
-uint32_t GPU_material_npr_pass_outputs(const GPUMaterial *material)
+uint32_t GPU_material_npr_capture_stage(const GPUMaterial *material)
 {
-  return material->npr_pass_outputs;
+  return material->npr_capture_stage;
 }
 
 bool GPU_material_is_outline_shell(const GPUMaterial *material)

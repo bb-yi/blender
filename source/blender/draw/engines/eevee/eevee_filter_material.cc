@@ -1124,7 +1124,7 @@ void FilterMaterialModule::update_filter_object_mask_buffer(GPUMaterial *gpumat)
 }
 
 bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
-                                           bNodeTree *tree, uint32_t stage, int extra_inputs, int format)
+                                           bNodeTree *tree, uint32_t stage, int extra_inputs)
 {
   if (!tree && !filter_material_is_valid(material)) {
     return false;
@@ -1145,8 +1145,9 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
                                                           MAT_PROBE_NONE,
                                                           false,
                                                           nullptr,
-                                                          false, false, nullptr, false, stage,
-                                                          extra_inputs, format);
+                                                          false, false,
+                                                          stage ? &inst_.materials.node_tree_info_get(material) : nullptr,
+                                                          false, stage, extra_inputs);
 
   bool shader_queued = false;
   bool optimize_queued = false;
@@ -1217,10 +1218,10 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
 }
 
 GPUMaterial *FilterMaterialModule::sync_local_pass(blender::Material *material, bNodeTree *tree,
-                                                    uint32_t stage, int extra_inputs, int format)
+                                                    uint32_t stage, int extra_inputs)
 {
   FilterPassEntry entry;
-  if (!sync_pass_entry(material, entry, tree, stage, extra_inputs, format)) {
+  if (!sync_pass_entry(material, entry, tree, stage, extra_inputs)) {
     return nullptr;
   }
   if (entry.uses_aov_output) {
@@ -1370,8 +1371,8 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
                                              gpu::Texture *snapshot,
                                              Span<FilterGraphInputHandleData> inputs,
                                              Texture &source, Texture &target, gpu::Texture *coverage,
-                                             gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, int domain,
-                                             NPRRegionTiles &tiles, int reference_layer,
+                                             gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, float4 grid,
+                                             NPRRegionTiles &tiles, Span<gpu::Texture *> region_inputs,
                                              Span<gpu::Texture *> additional_inputs)
 {
   for (const int i : inputs.index_range()) {
@@ -1380,11 +1381,12 @@ void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *mate
   filter_graph_input_buf_.push_update();
   FilterPassEntry entry;
   entry.gpumat = material;
-  entry.reference_layer = reference_layer;
+  entry.region_inputs = region_inputs;
+  entry.grid = grid;
   entry.additional_inputs = additional_inputs;
   RenderBuffers &buffers = inst_.render_buffers;
   draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
-              source, target, origin, domain + 1, size, coverage, offsets, &tiles);
+              source, target, origin, true, size, coverage, offsets, &tiles);
 }
 
 void FilterMaterialModule::draw_filter(draw::View &view,
@@ -1396,7 +1398,7 @@ void FilterMaterialModule::draw_filter(draw::View &view,
                                        Texture &graph_input_tx,
                                        Texture &output_tx,
                                        const int2 origin,
-                                       const int local_domain,
+                                       const bool local_domain,
                                        const int2 local_extent,
                                        gpu::Texture *coverage,
                                        gpu::Texture *offsets,
@@ -1425,8 +1427,13 @@ void FilterMaterialModule::draw_filter(draw::View &view,
     inst_.pipelines.deferred.bind_local_lighting(pass);
   }
   pass.push_constant("filter_local_origin", origin);
-  pass.push_constant("filter_local_domain", local_domain);
-  pass.push_constant("filter_reference_layer", entry.reference_layer);
+  pass.push_constant("filter_local_domain", int(local_domain));
+  pass.push_constant("filter_capture_grid", entry.grid);
+  for (const int i : entry.region_inputs.index_range()) {
+    char name[32];
+    SNPRINTF(name, "npr_region_%d_tx", i);
+    pass.bind_texture(name, entry.region_inputs[i]);
+  }
   pass.push_constant("filter_local_extent", local_extent);
   if (coverage) {
     pass.bind_texture("filter_coverage_tx", coverage);

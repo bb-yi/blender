@@ -6,7 +6,7 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from npr_capture_utils import capture_tree, render, scene_setup
+from npr_capture_utils import capture_tree, render, scene_setup, use_region_as_alpha
 
 
 def main():
@@ -24,6 +24,7 @@ def main():
     bsdf.inputs['Roughness'].default_value = .45
     mat.node_tree.links.new(bsdf.outputs[0], output.inputs['Surface'])
     tree = capture_tree(mat, 3)
+    use_region_as_alpha(tree)
     npr = tree.nodes.new('ShaderNodeNPR_Input')
     plain = capture_tree(mat)
     original = plain.nodes.new('ShaderNodeNPR_Input')

@@ -415,8 +415,8 @@ class ShaderModule {
                                    bool outline_shell = false,
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
                                    bool stencil_writer_surface = false,
-                                   uint32_t npr_pass_outputs = 0,
-                                   int extra_inputs = 0, int image_format = 0);
+                                   uint32_t npr_capture_stage = 0,
+                                   int extra_inputs = 0);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,

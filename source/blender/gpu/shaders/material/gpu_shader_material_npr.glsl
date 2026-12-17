@@ -263,7 +263,7 @@ void FOREACH_LIGHT_END(float dummy)
 #endif
 
 [[node]]
-void npr_image_sample_view(TextureHandle image, float3 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_view(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, false);
@@ -284,10 +284,12 @@ void npr_image_sample_view(TextureHandle image, float3 offset, [[resource_table]
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_texel(TextureHandle image, float3 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_texel(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, true);
@@ -308,10 +310,12 @@ void npr_image_sample_texel(TextureHandle image, float3 offset, [[resource_table
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_uv(TextureHandle image, float3 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_uv(TextureHandle image, float2 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval_uv(kg, sd, image, uv.xy);
@@ -332,6 +336,8 @@ void npr_image_sample_uv(TextureHandle image, float3 uv, [[resource_table]] Kern
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
@@ -383,6 +389,13 @@ void npr_input(TextureHandle &combined_color,
 #    endif
 #  endif
 #endif
+}
+
+[[node]]
+void npr_rgba(float4 color, float alpha, float replace_alpha, float premultiply, float4 &result)
+{
+  float a = saturate(replace_alpha != 0.0f ? alpha : color.a * alpha);
+  result = float4(color.rgb * (premultiply != 0.0f ? a : 1.0f), a);
 }
 
 [[node]]
@@ -467,7 +480,7 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 }
 
 [[node]]
-void npr_region_info(bool &surface, bool &extended, float3 &source_uv, float3 &target_uv,
+void npr_region_info(TextureHandle image, bool &surface, bool &extended, float3 &source_uv, float3 &target_uv,
                      float3 &offset, float &distance_px)
 {
   float3 data = float3(0.0f, 0.0f, 1.0f);
@@ -476,6 +489,11 @@ void npr_region_info(bool &surface, bool &extended, float3 &source_uv, float3 &t
 #if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
   data = filter_region_data();
   target = filter_pixel_position();
+  if (data.z == 2.0f && image.type != TEX_HANDLE_NULL) {
+    data = image.type == TEX_HANDLE_FILTER_GRAPH_INPUT ?
+               filter_input_region(image.index, int2(target) - filter_local_origin) :
+               float3(0.0f);
+  }
   extent = float2(filter_graph_output_extent());
 #elif defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
   target = gl_FragCoord.xy;
@@ -487,36 +505,6 @@ void npr_region_info(bool &surface, bool &extended, float3 &source_uv, float3 &t
   distance_px = length(offset);
   source_uv = float3((target - data.xy) / extent, 0.0f);
   target_uv = float3(target / extent, 0.0f);
-}
-
-[[node]]
-void npr_parameter_value(float index, float &value)
-{
-#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
-  value = filter_pass_parameter(int(index)).x;
-#else
-  value = float(0.0f);
-#endif
-}
-
-[[node]]
-void npr_parameter_vector(float index, float3 &value)
-{
-#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
-  value = filter_pass_parameter(int(index)).xyz;
-#else
-  value = float3(0.0f);
-#endif
-}
-
-[[node]]
-void npr_parameter_color(float index, float4 &value)
-{
-#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
-  value = filter_pass_parameter(int(index));
-#else
-  value = float4(0.0f);
-#endif
 }
 
 [[node]]

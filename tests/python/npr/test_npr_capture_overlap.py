@@ -22,10 +22,12 @@ def band(material, intensity):
     tree.links.new(sample.outputs[0], mix.inputs[1])
     mix.inputs[2].default_value = (intensity, 0, 0, 1)
     paint = tree.nodes.new('ShaderNodeNPR_CaptureImage')
-    tree.links.new(mix.outputs[0], paint.inputs[0])
-    paint.inputs['Alpha'].default_value = .5
+    opacity = tree.nodes.new('ShaderNodeSetAlpha')
+    tree.links.new(mix.outputs[0], opacity.inputs[0])
+    opacity.inputs['Alpha'].default_value = .5
+    tree.links.new(opacity.outputs[0], paint.inputs[0])
     tree.links.new(paint.outputs[0], tree.nodes['NPR Output'].inputs[0])
-    return paint.inputs['Alpha'], tree
+    return opacity.inputs['Alpha'], tree
 
 
 def main():

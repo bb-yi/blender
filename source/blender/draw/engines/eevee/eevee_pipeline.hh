@@ -854,7 +854,7 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
-  Span<const GPUMaterialAttribute *> prepare_local_graph(blender::Material &material, bNodeTree &graph);
+  Span<const GPUMaterialAttribute *> prepare_capture(blender::Material &material, bNodeTree &graph);
   int local_surface_layers() const
   {
     return opaque_layer_.surface_layer_count_;

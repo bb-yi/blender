@@ -33,6 +33,9 @@
 #include "BLI_volume_texture.hh"
 
 namespace blender {
+namespace nodes::npr {
+struct Plan;
+}
 
 struct GHash;
 struct GPUMaterial;
@@ -282,8 +285,9 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool outline_shell_root = false,
     bool enable_gbuffer_output = false,
     bNodeTree *world_gbuffer_tree = nullptr,
-    uint32_t npr_pass_outputs = 0,
-    Span<const GPUMaterialAttribute *> surface_attributes = {});
+    uint32_t npr_capture_stage = 0,
+    Span<const GPUMaterialAttribute *> surface_attributes = {},
+    const nodes::npr::Plan *capture_plan = nullptr);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -325,7 +329,7 @@ const char *GPU_material_get_name(GPUMaterial *material);
  */
 Material *GPU_material_get_material(GPUMaterial *material);
 bool GPU_material_is_world(const GPUMaterial *material);
-uint32_t GPU_material_npr_pass_outputs(const GPUMaterial *material);
+uint32_t GPU_material_npr_capture_stage(const GPUMaterial *material);
 bool GPU_material_is_outline_shell(const GPUMaterial *material);
 /* Root Alpha only, not transparency used inside a Shader to RGB color branch. */
 bool GPU_material_outline_shell_has_alpha(const GPUMaterial *material);

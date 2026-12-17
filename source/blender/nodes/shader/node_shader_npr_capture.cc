@@ -9,7 +9,10 @@
 #include "BKE_node_tree_update.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BLI_set.hh"
+#include <algorithm>
 #include "NOD_npr_capture.hh"
+#include "NOD_node_extra_info.hh"
+#include "RNA_access.hh"
 #include "NOD_shader_nodes_inline.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
@@ -23,7 +26,7 @@ static bool is_boundary(const bNode &node)
   return ELEM(node.type_legacy, SH_NODE_NPR_CAPTURE_IMAGE, SH_NODE_NPR_IMAGE_EXTEND);
 }
 
-bool has_capture(const bNodeTree &tree)
+static bool has_capture(const bNodeTree &tree)
 {
   Set<const bNodeTree *> seen;
   Vector<const bNodeTree *> pending = {&tree};
@@ -51,7 +54,6 @@ bool has_capture(const bNodeTree &tree)
  * A boundary is a leaf for its consumers, even when reached via an ordinary numeric expression. */
 struct Compiler {
   Plan plan;
-  Vector<bNode *> roots;
   Map<bNode *, int> producers;
   bNode *output = nullptr;
   bool geometry_required = false;
@@ -63,6 +65,7 @@ struct Compiler {
     }
     Plan::Step step;
     step.name = root.name;
+    step.node_id = root.identifier;
     const bool extend = root.type_legacy == SH_NODE_NPR_IMAGE_EXTEND;
     if (extend) {
       step.radius = root.custom1;
@@ -75,6 +78,7 @@ struct Compiler {
     Vector<bNode *> pending = {&root};
     bool needs_surface = false;
     bool region_info = false;
+    Vector<bNode *> queries;
     while (!pending.is_empty()) {
       bNode *node = pending.pop_last();
       if (!seen.add(node)) {
@@ -86,17 +90,19 @@ struct Compiler {
           return -1;
         }
         if (!step.inputs.contains(id)) {
-          if (step.reference < 0 || plan.steps[id].padding > step.padding) {
-            step.reference = step.inputs.size();
-            step.padding = plan.steps[id].padding;
-          }
+          step.padding = std::max(step.padding, plan.steps[id].padding);
           step.inputs.append(id);
         }
         continue;
       }
       needs_surface |= ELEM(node->type_legacy, SH_NODE_NPR_SCREEN_DISPLACE, SH_NODE_NPR_REFRACTION) ||
                        node->is_type("ShaderNodeForeachLightOutput"_ustr);
-      region_info |= node->type_legacy == SH_NODE_NPR_REGION_INFO;
+      if (node->type_legacy == SH_NODE_NPR_REGION_INFO) {
+        region_info = true;
+        if (bNodeLink *link = node->input_socket(0).link) {
+          queries.append(link->fromnode);
+        }
+      }
       for (bNodeSocket *socket : node->input_sockets()) {
         for (const bNodeLink *link : socket->directly_linked_links()) {
           if (link->is_used()) {
@@ -105,19 +111,39 @@ struct Compiler {
         }
       }
     }
+    for (bNode *node : queries) {
+      if (const int *id = producers.lookup_ptr(node)) {
+        if (plan.steps[*id].padding > 0) {
+          step.region_queries.append_non_duplicates(step.inputs.first_index_of(*id));
+        }
+      }
+    }
     if (extend) {
+      const bNodeLink *source = root.input_socket(0).link;
+      if (source && source->fromnode->type_legacy == SH_NODE_NPR_INPUT) {
+        /* Combined is already available from the surface extraction. Materialize
+         * other original buffers once on their unextended surface. */
+        if (source->fromsock->index() == 0) {
+          step.inputs.append(0);
+        }
+        else {
+          Plan::Step original;
+          original.node_id = root.identifier;
+          original.name = source->fromsock->name;
+          step.inputs.append(plan.steps.size());
+          plan.steps.append(std::move(original));
+        }
+      }
       if (step.inputs.size() != 1) {
-        plan.error = "Image Extend requires a captured image";
+        plan.error = "Image Extend needs an NPR Input or captured image";
         return -1;
       }
       step.padding += step.radius;
       step.format = plan.steps[step.inputs.first()].format;
     }
-    const int index = roots.size();
+    const int index = plan.steps.size();
     if (!extend && &root != output && step.inputs.is_empty() && !region_info &&
         step.scale == 1.0f && step.format == ImageFormat::Color &&
-        !root.input_socket(1).is_directly_linked() &&
-        root.input_socket(1).default_value_typed<bNodeSocketValueFloat>()->value == 1.0f &&
         root.input_socket(0).is_directly_linked() &&
         (plan.geometry < 0 || (needs_surface && !geometry_required)))
     {
@@ -129,7 +155,6 @@ struct Compiler {
       return -1;
     }
     producers.add(&root, index);
-    roots.append(&root);
     plan.steps.append(std::move(step));
     return index;
   }
@@ -179,7 +204,7 @@ struct Compiler {
         }
       }
     }
-    roots.append(nullptr);
+    plan.output_id = output->identifier;
     plan.steps.append_as();
     resolve(*output);
     if (plan.steps.size() <= 2 && plan.error.empty()) {
@@ -215,48 +240,56 @@ Plan compile(const bNodeTree &tree)
   return plan;
 }
 
-void lower(bNodeTree &tree, const int stage)
+void lower(bNodeTree &tree, const Plan &plan, const int stage)
 {
-  Compiler compiler(tree);
-  const Plan &plan = compiler.plan;
-  if (plan.steps.is_empty() && plan.error.empty()) {
-    return;
-  }
+  /* The same inliner assigns sequential IDs in each private copy. The plan stores
+   * IDs only, never pointers into a different material's transient node tree. */
+  tree.ensure_topology_cache();
   const int index = stage ? stage : plan.geometry;
-  bNode *output = compiler.output;
-  if (!output) {
+  bNode *output = tree.node_by_id(plan.output_id);
+  if (!output || output->type_legacy != SH_NODE_NPR_OUTPUT) {
     return;
   }
-  if (!plan.error.empty() || index < 0 || index >= plan.steps.size()) {
+  if (index < 0) {
     bke::node_unlink_node(tree, *output);
     bke::node_free_node(&tree, *output);
     BKE_ntree_update_without_main(tree);
     return;
   }
-  bNode *root = compiler.roots[index];
   const Plan::Step &step = plan.steps[index];
+  bNode *root = tree.node_by_id(step.node_id);
+  if (!root) {
+    return;
+  }
   if (root != output) {
-    bke::node_remove_socket_links(tree, output->input_socket(2));
-    for (int i : IndexRange(2)) {
-      bNodeSocket &src = root->input_socket(i);
-      bNodeSocket &dst = output->input_socket(i);
-      bke::node_remove_socket_links(tree, dst);
-      if (src.link) {
-        bke::node_add_link(tree, *src.link->fromnode, *src.link->fromsock, *output, dst);
+    bNodeSocket &src = root->input_socket(0);
+    bNodeSocket &dst = output->input_socket(0);
+    bke::node_remove_socket_links(tree, dst);
+    bke::node_remove_socket_links(tree, output->input_socket(1));
+    output->input_socket(1).default_value_typed<bNodeSocketValueFloat>()->value = 1.0f;
+    output->runtime->original = nullptr;
+    if (src.link) {
+      bke::node_add_link(tree, *src.link->fromnode, *src.link->fromsock, *output, dst);
+    }
+    else {
+      float *color = dst.default_value_typed<bNodeSocketValueRGBA>()->value;
+      color[3] = 1.0f;
+      if (src.type == SOCK_FLOAT) {
+        color[0] = color[1] = color[2] = src.default_value_typed<bNodeSocketValueFloat>()->value;
       }
-      else if (i == 0) {
-        *dst.default_value_typed<bNodeSocketValueRGBA>() = *src.default_value_typed<bNodeSocketValueRGBA>();
+      else if (src.type == SOCK_VECTOR) {
+        std::copy_n(src.default_value_typed<bNodeSocketValueVector>()->value, 3, color);
       }
       else {
-        *dst.default_value_typed<bNodeSocketValueFloat>() = *src.default_value_typed<bNodeSocketValueFloat>();
+        std::copy_n(src.default_value_typed<bNodeSocketValueRGBA>()->value, 4, color);
       }
     }
   }
-  output->custom2 = root->runtime->original ?
-                        root->runtime->original->input_socket(1).is_logically_linked() :
-                        root->input_socket(1).link != nullptr;
   for (const int i : step.inputs.index_range()) {
-    bNode *source = compiler.roots[step.inputs[i]];
+    bNode *source = tree.node_by_id(plan.steps[step.inputs[i]].node_id);
+    if (!source) {
+      continue;
+    }
     source->custom2 = i;
     for (bNodeSocket *socket : source->input_sockets()) {
       bke::node_remove_socket_links(tree, *socket);
@@ -271,6 +304,15 @@ void lower(bNodeTree &tree, const int stage)
     }
   }
   BKE_ntree_update_without_main(tree);
+}
+
+static void experimental_info(NodeExtraInfoParams &params)
+{
+  NodeExtraInfoRow row;
+  row.text = RPT_("Experimental");
+  row.tooltip = TIP_("This node is experimental and may change in future versions");
+  row.icon = ICON_EXPERIMENTAL;
+  params.rows.append(std::move(row));
 }
 
 static int image_input(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack *,
@@ -292,15 +334,32 @@ void register_node_types_npr_capture()
   capture.nclass = NODE_CLASS_CONVERTER;
   capture.add_ui_poll = npr_shader_nodes_poll;
   capture.no_muting = true;
+  capture.get_extra_info = npr::experimental_info;
   capture.initfunc = [](bNodeTree *, bNode *node) { node->custom3 = 1.0f; };
   capture.declare = [](NodeDeclarationBuilder &b) {
-    b.add_input<decl::Color>("Color"_ustr);
-    b.add_input<decl::Float>("Alpha"_ustr).default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR);
+    const bNode *node = b.node_or_null();
+    switch (node ? npr::ImageFormat(node->custom1) : npr::ImageFormat::Color) {
+      case npr::ImageFormat::Value:
+        b.add_input<decl::Float>("Value"_ustr, "Color"_ustr);
+        break;
+      case npr::ImageFormat::Vector2D:
+        b.add_input<decl::Vector>("Vector"_ustr, "Color"_ustr).dimensions(2);
+        break;
+      case npr::ImageFormat::Vector3D:
+        b.add_input<decl::Vector>("Vector"_ustr, "Color"_ustr);
+        break;
+      case npr::ImageFormat::Color:
+        b.add_input<decl::Color>("Color"_ustr).default_value({0, 0, 0, 1});
+        break;
+    }
     b.add_output<decl::Image>("Image"_ustr);
   };
   capture.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
-    layout.prop(ptr, "image_format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
-    layout.prop(ptr, "scale", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "image_format", UI_ITEM_NONE, IFACE_("Type"), ICON_NONE);
+    layout.prop(ptr, "resolution", UI_ITEM_NONE, IFACE_("Size"), ICON_NONE);
+    if (RNA_enum_get(ptr, "resolution") == 0) {
+      layout.prop(ptr, "scale", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    }
   };
   capture.gpu_fn = npr::image_input;
   bke::node_register_type(capture);
@@ -310,6 +369,7 @@ void register_node_types_npr_capture()
   extend.ui_name = "Image Extend";
   extend.ui_description = "Expand the processing region of a captured image";
   extend.nclass = NODE_CLASS_OP_VECTOR;
+  extend.get_extra_info = npr::experimental_info;
   extend.add_ui_poll = npr_shader_nodes_poll;
   extend.initfunc = [](bNodeTree *, bNode *node) { node->custom1 = 8; };
   extend.declare = [](NodeDeclarationBuilder &b) {
@@ -329,6 +389,8 @@ void register_node_types_npr_capture()
   region.nclass = NODE_CLASS_INPUT;
   region.add_ui_poll = npr_shader_nodes_poll;
   region.declare = [](NodeDeclarationBuilder &b) {
+    b.add_input<decl::Image>("Image"_ustr).hide_value().description(
+        "Read the region of this image, or the current processing region when unconnected");
     b.add_output<decl::Bool>("Is Surface"_ustr);
     b.add_output<decl::Bool>("Is Extended"_ustr);
     b.add_output<decl::Vector>("Source UV"_ustr);

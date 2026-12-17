@@ -68,5 +68,14 @@ def capture_tree(mat, radius=None):
         tree.links.new(source.outputs[0], sample.inputs[0])
         tree.links.new(sample.outputs[0], capture.inputs[0])
         tree.links.new(capture.outputs[0], extend.inputs[0])
-        tree.links.new(extend.outputs[0], output.inputs['Region'])
     return tree
+
+
+def use_region_as_alpha(tree):
+    info = tree.nodes.new('ShaderNodeNPR_RegionInfo')
+    tree.links.new(tree.nodes['Image Extend'].outputs[0], info.inputs['Image'])
+    valid = tree.nodes.new('ShaderNodeMath')
+    valid.operation = 'MAXIMUM'
+    tree.links.new(info.outputs['Is Surface'], valid.inputs[0])
+    tree.links.new(info.outputs['Is Extended'], valid.inputs[1])
+    tree.links.new(valid.outputs[0], tree.nodes['NPR Output'].inputs['Alpha'])

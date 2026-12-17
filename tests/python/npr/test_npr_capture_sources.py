@@ -58,7 +58,7 @@ def main():
         extend = tree.nodes.new('ShaderNodeNPR_ImageExtend')
         extend.radius = radius
         tree.links.new(previous.outputs[0], extend.inputs[0])
-        tree.links.new(extend.outputs[0], tree.nodes['NPR Output'].inputs['Region'])
+        tree.links.new(extend.outputs[0], info.inputs['Image'])
         previous = extend
         region = dilate(region, depths, obstacles, radius)
         for axis in (0, 1):

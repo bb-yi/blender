@@ -19,7 +19,7 @@ void main()
   if (any(greaterThanEqual(p, extent.xy))) {
     return;
   }
-  int2 source = int2((float2(p) + 0.5f) * float2(textureSize(region_tx, 0)) / float2(extent.xy));
+  int2 source = int2((float2(p) + 0.5f) * capture_grid.xy + capture_grid.zw);
   /* Active pixels are overwritten by the fragment pass, including its pass-through path. */
   if (texelFetch(region_tx, source, 0).r == 0u) {
     for (int layer = 0; layer < extent.z; layer++) {

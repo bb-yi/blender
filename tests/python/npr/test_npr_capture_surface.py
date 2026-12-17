@@ -6,7 +6,7 @@ import sys
 import bpy
 
 sys.path.insert(0, os.path.dirname(__file__))
-from npr_capture_utils import capture_tree, render, scene_setup
+from npr_capture_utils import capture_tree, render, scene_setup, use_region_as_alpha
 
 
 def main():
@@ -18,6 +18,7 @@ def main():
     for v, point in zip(mesh.vertices, weight.data):
         point.value = (v.co.y + 1) / 2
     tree = capture_tree(mat, 3)
+    use_region_as_alpha(tree)
     uv = tree.nodes.new('ShaderNodeUVMap')
     uv.uv_map = mesh.uv_layers.active.name
     attribute = tree.nodes.new('ShaderNodeAttribute')

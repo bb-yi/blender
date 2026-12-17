@@ -53,7 +53,8 @@ class FilterMaterialModule {
     const bNode *graph_node = nullptr;
     blender::Material *material = nullptr;
     GPUMaterial *gpumat = nullptr;
-    int reference_layer = 0;
+    Span<gpu::Texture *> region_inputs;
+    float4 grid = float4(1, 1, 0, 0);
     Span<gpu::Texture *> additional_inputs;
     bool uses_aov_input = false;
     bool uses_aov_output = false;
@@ -103,7 +104,7 @@ class FilterMaterialModule {
                                  int layers);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
   bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
-                       bNodeTree *tree = nullptr, uint32_t stage = 0, int extra_inputs = 0, int format = 0);
+                       bNodeTree *tree = nullptr, uint32_t stage = 0, int extra_inputs = 0);
   void draw_filter(draw::View &view,
                    const FilterPassEntry &entry,
                    gpu::Texture *scene_color_tx,
@@ -113,7 +114,7 @@ class FilterMaterialModule {
                    Texture &graph_input_tx,
                    Texture &output_tx,
                    int2 origin,
-                   int local_domain,
+                   bool local_domain,
                    int2 local_extent = int2(0),
                    gpu::Texture *coverage = nullptr,
                    gpu::Texture *offsets = nullptr,
@@ -126,11 +127,11 @@ class FilterMaterialModule {
   void begin_sync();
   void end_sync() {}
   GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t stage,
-                               int extra_inputs, int format);
+                               int extra_inputs);
   void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
                          Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
                          gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
-                         int2 resolution, int domain, NPRRegionTiles &tiles, int reference_layer,
+                         int2 resolution, float4 grid, NPRRegionTiles &tiles, Span<gpu::Texture *> region_inputs,
                          Span<gpu::Texture *> additional_inputs);
 
   bool uses_aov() const;
