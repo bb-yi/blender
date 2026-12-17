@@ -798,6 +798,22 @@ static GPUMaterialAttribute *gpu_node_graph_add_attribute(GPUNodeGraph *graph,
   return attr;
 }
 
+bool gpu_node_graph_capture_attributes(GPUNodeGraph &graph,
+                                       Span<const GPUMaterialAttribute *> attributes)
+{
+  for (const int i : attributes.index_range()) {
+    const GPUMaterialAttribute &src = *attributes[i];
+    GPUMaterialAttribute *dst = gpu_node_graph_add_attribute(
+        &graph, eCustomDataType(src.type), src.name, src.is_default_color, false, false);
+    if (!dst) {
+      return false;
+    }
+    dst->surface_layer = i + 1;
+    dst->gputype = src.gputype;
+  }
+  return true;
+}
+
 /** Add a new uniform attribute of given type and name. Returns nullptr if out of slots. */
 static GPUUniformAttr *gpu_node_graph_add_uniform_attribute(GPUNodeGraph *graph,
                                                             const char *name,

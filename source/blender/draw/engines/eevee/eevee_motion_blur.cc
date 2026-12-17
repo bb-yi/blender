@@ -168,7 +168,10 @@ void MotionBlurModule::sync_passes(gpu::TextureFormat velocity_format)
     eShaderType shader = velocity_format == gpu::TextureFormat::SFLOAT_16_16 ?
                              MOTION_BLUR_TILE_FLATTEN_RG :
                              MOTION_BLUR_TILE_FLATTEN_RGBA;
-    sub.shader_set(inst_.shaders.static_shader_get(shader));
+    gpu::Shader *flatten = inst_.shaders.static_shader_get(shader);
+    sub.specialize_constant(flatten, "use_extension", &use_extension_);
+    sub.shader_set(flatten);
+    sub.bind_texture("extension_tx", &extension_tx_);
     sub.bind_ubo("motion_blur_buf", data_);
     sub.bind_texture("depth_tx", &depth_tx_);
     sub.bind_image("velocity_img", &velocity_tx_);
@@ -188,7 +191,10 @@ void MotionBlurModule::sync_passes(gpu::TextureFormat velocity_format)
   {
     /* Do the motion blur gather algorithm. */
     PassSimple::Sub &sub = motion_blur_ps_.sub("ConvolveGather");
-    sub.shader_set(inst_.shaders.static_shader_get(MOTION_BLUR_GATHER));
+    gpu::Shader *gather = inst_.shaders.static_shader_get(MOTION_BLUR_GATHER);
+    sub.specialize_constant(gather, "use_extension", &use_extension_);
+    sub.shader_set(gather);
+    sub.bind_texture("extension_tx", &extension_tx_);
     sub.bind_ubo("motion_blur_buf", data_);
     sub.bind_ssbo("tile_indirection_buf", tile_indirection_buf_);
     sub.bind_texture("depth_tx", &depth_tx_, no_filter);
@@ -212,6 +218,11 @@ void MotionBlurModule::render(View &view,
     return;
   }
 
+  /* Independent native outputs have their own coverage and velocity. */
+  const auto &extension = inst_.render_buffers.extension_motion;
+  use_extension_ = !depth_tx && !velocity_tx && extension.origin.x >= 0;
+  extension_tx_ = extension.input;
+  data_.extension_origin = extension.origin;
   depth_tx_ = (depth_tx != nullptr) ? depth_tx : inst_.render_buffers.depth_tx;
   velocity_tx_ = (velocity_tx != nullptr) ? velocity_tx : inst_.render_buffers.vector_tx;
 

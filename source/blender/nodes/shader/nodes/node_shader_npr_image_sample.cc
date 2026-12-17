@@ -13,10 +13,15 @@ namespace nodes::node_shader_npr_image_sample_cc {
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
-  b.add_input<decl::Image>("Image"_ustr).hide_value();
-  b.add_input<decl::Vector>("Offset"_ustr, "Vector"_ustr).hide_value();
+  b.use_custom_socket_order();
   b.add_output<decl::Color>("Color"_ustr);
   b.add_output<decl::Float>("Alpha"_ustr);
+  auto &data = b.add_panel("Data"_ustr).default_closed(true);
+  data.add_output<decl::Float>("Value"_ustr).description("Raw scalar (red channel)");
+  data.add_output<decl::Vector>("Vector"_ustr).description("Raw XYZ components");
+  b.add_default_layout();
+  b.add_input<decl::Image>("Image"_ustr).hide_value();
+  b.add_input<decl::Vector>("Offset"_ustr, "Vector"_ustr).dimensions(2);
 }
 
 static void node_shader_buts(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)

@@ -1224,16 +1224,18 @@ void ForwardPipeline::begin_deferred_layer(int2 extent)
   profile_memory();
 }
 
-Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement)
+Framebuffer &ForwardPipeline::npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement,
+                                              gpu::Texture *local_owner)
 {
   const bool coverage = layered_active_ && coverage_enabled_;
-  if (!coverage && !displacement) {
+  if (!coverage && !displacement && !local_owner) {
     return fallback;
   }
   npr_fb_.ensure(GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.depth_tx),
                  GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.combined_tx),
                  coverage ? GPU_ATTACHMENT_TEXTURE(coverage_) : GPU_ATTACHMENT_NONE,
-                 displacement ? GPU_ATTACHMENT_TEXTURE(displacement) : GPU_ATTACHMENT_NONE);
+                 displacement ? GPU_ATTACHMENT_TEXTURE(displacement) : GPU_ATTACHMENT_NONE,
+                 local_owner ? GPU_ATTACHMENT_TEXTURE(local_owner) : GPU_ATTACHMENT_NONE);
   return npr_fb_;
 }
 
@@ -2139,6 +2141,10 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_stencil_ = false;
   has_npr_aov_access_ = false;
   has_npr_refraction_ = false;
+  local_images_.clear();
+  local_plans_.clear();
+  surface_layer_count_ = 0;
+  needs_local_owner_ = false;
   has_screen_displace_ = false;
   is_first_pass_ = true;
   stencil_ps_.init();
@@ -2308,8 +2314,10 @@ void DeferredLayer::end_sync(bool is_first_pass,
     closure_bits_ |= inst_.decals.closure_bits();
     closure_count_ = max_ii(closure_count_, to_gbuffer_bin_count(closure_bits_));
   }
-  prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass(),
-                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_);
+  prepass_.end_sync(inst_.pipelines.deferred.uses_hardware_shadow_prepass() ||
+                        inst_.pipelines.needs_npr_normal,
+                    inst_.pipelines.needs_hardware_receiver_data() || has_screen_displace_ ||
+                        !local_images_.is_empty());
 
   const bool has_any_closure = closure_bits_ != 0;
   /* We need the feedback output in case of refraction in the next pass (see #126455). */
@@ -3021,7 +3029,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     inst_.manager->submit(combine_ps_, render_view);
   }
 
-  if (!npr_ps_.is_empty()) {
+  if (!npr_ps_.is_empty() || !local_images_.is_empty()) {
     shader_info_hardware_shadow_layers_ = *inst_.raytracing.hardware_shadow_ready() ?
                                              inst_.lights.hardware_shadow_layer_count() : 0;
     gpu::Texture *shadow_source_tx = (rb.data.shadow_id >= 0) ? rb.rp_value_tx.gpu_texture() :
@@ -3044,12 +3052,23 @@ gpu::Texture *DeferredLayer::render(View &main_view,
                        GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
       field.clear(float4(0.0f));
     }
-    {
+    TextureFromPool local_owner("NPR.Local.Owner");
+    if (needs_local_owner_) {
+      local_owner.acquire_2d(extent, gpu::TextureFormat::UINT_32,
+                             GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+      local_owner.clear(uint4(0u));
+    }
+    if (!npr_ps_.is_empty()) {
       ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
-      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field));
+      GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field, local_owner));
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
       inst_.raytracing.submit_material_pass(npr_ps_, render_view);
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    if (!local_images_.is_empty()) {
+      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::NPRGraph);
+      render_local_images(render_view, extent, local_owner);
+      combined_fb.bind();
     }
     if (has_screen_displace_) {
       combined_fb.bind();
@@ -3239,6 +3258,16 @@ void DeferredPipeline::render_early_stencil(View &view, Framebuffer &prepass_fb)
     GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
   }
   prepass_fb.bind();
+}
+
+void DeferredPipeline::bind_local_lighting(PassSimple &pass)
+{
+  pass.bind_resources(inst_.gbuffer);
+  pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.direct_radiance_txs_);
+  for (const int i : IndexRange(3)) {
+    pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.indirect_result_.closures[i]);
+  }
+  pass.push_constant("use_split_radiance", opaque_layer_.use_split_radiance_);
 }
 
 void DeferredPipeline::begin_sync()

@@ -4216,6 +4216,28 @@ static bool rna_NodeGroup_node_tree_poll(PointerRNA *ptr, const PointerRNA value
   return bke::node_group_poll(ntree, ngroup, &disabled_hint);
 }
 
+static int rna_NPR_capture_resolution_get(PointerRNA *ptr)
+{
+  const bNode &node = *ptr->data_as<bNode>();
+  if (!node.custom2) {
+    for (const int divisor : {1, 2, 4, 8}) {
+      if (node.custom3 == 1.0f / float(divisor)) {
+        return divisor;
+      }
+    }
+  }
+  return 0;
+}
+
+static void rna_NPR_capture_resolution_set(PointerRNA *ptr, int divisor)
+{
+  bNode &node = *ptr->data_as<bNode>();
+  node.custom2 = (divisor == 0);
+  if (divisor) {
+    node.custom3 = 1.0f / float(divisor);
+  }
+}
+
 static bool rna_ShaderNodeOutput_nprtree_valid(PointerRNA *ptr, bNodeTree *ngroup)
 {
   if (ngroup == nullptr) {
@@ -7263,6 +7285,54 @@ static void def_group(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop, "Node Tree", "");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeGroup_update");
+}
+
+static void def_npr_capture(BlenderRNA *, StructRNA *srna)
+{
+  static const EnumPropertyItem formats[] = {
+      {0, "COLOR", 0, "Color", "Color with opacity (RGBA16F)"},
+      {1, "VALUE", 0, "Float", "Signed scalar (R16F)"},
+      {2, "VECTOR_2D", 0, "2D Vector", "Signed XY (RG16F)"},
+      {3, "VECTOR", 0, "Vector", "Signed XYZ (RGBA16F)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "image_format", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, formats);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Data Type", "Type of the captured pixels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+  static const EnumPropertyItem sizes[] = {
+      {1, "FULL", 0, "Full", "Full resolution"},
+      {2, "HALF", 0, "1/2", "Half resolution"},
+      {4, "QUARTER", 0, "1/4", "Quarter resolution"},
+      {8, "EIGHTH", 0, "1/8", "One eighth resolution"},
+      {0, "CUSTOM", 0, "Custom", "Set a custom resolution scale"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, sizes);
+  RNA_def_property_enum_funcs(prop, "rna_NPR_capture_resolution_get", "rna_NPR_capture_resolution_set", nullptr);
+  RNA_def_property_enum_default(prop, 1);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Resolution", "Sampling resolution relative to the screen");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "custom3");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0625f, 1.0f);
+  RNA_def_property_ui_text(prop, "Scale", "Resolution relative to screen pixels");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_npr_extend(BlenderRNA *, StructRNA *srna)
+{
+  PropertyRNA *prop = RNA_def_property(srna, "radius", PROP_INT, PROP_PIXEL);
+  RNA_def_property_int_sdna(prop, nullptr, "custom1");
+  RNA_def_property_int_default(prop, 8);
+  RNA_def_property_range(prop, 0, 128);
+  RNA_def_property_ui_text(prop, "Radius", "Additional screen pixels around the input region");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 static void def_custom_group(BlenderRNA *brna,
@@ -16037,6 +16107,9 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeForeachLightOutput", def_sh_foreach_light_output);
   define("ShaderNode", "ShaderNodeFilterGraphInput", def_sh_filter_graph_input);
   define("ShaderNode", "ShaderNodeNPR_Input");
+  define("ShaderNode", "ShaderNodeNPR_CaptureImage", def_npr_capture);
+  define("ShaderNode", "ShaderNodeNPR_ImageExtend", def_npr_extend);
+  define("ShaderNode", "ShaderNodeNPR_RegionInfo");
   define("ShaderNode", "ShaderNodeNPR_Output", def_group_output);
   define("ShaderNode", "ShaderNodeNPR_Refraction");
   define("ShaderNode", "ShaderNodeOutlineControl", def_sh_outline_control);

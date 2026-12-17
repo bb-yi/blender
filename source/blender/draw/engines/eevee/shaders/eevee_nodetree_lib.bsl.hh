@@ -44,6 +44,13 @@ int2 npr_image_extent();
 
 #ifdef MAT_FILTER
 int2 filter_graph_output_extent();
+float2 filter_pixel_position();
+#  ifdef MAT_FILTER_NPR_CAPTURE
+bool filter_local_passthrough();
+#  endif
+float3 filter_region_data();
+float3 filter_input_region(int index, int2 p);
+float4 filter_surface_attribute(int index);
 bool TextureHandle_stores_transmittance_alpha(TextureHandle tex);
 int2 filter_output_extent();
 #endif

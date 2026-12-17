@@ -1123,27 +1123,31 @@ void FilterMaterialModule::update_filter_object_mask_buffer(GPUMaterial *gpumat)
   filter_object_info_buf_.push_update();
 }
 
-bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPassEntry &entry)
+bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
+                                           bNodeTree *tree, uint32_t stage, int extra_inputs)
 {
-  if (!filter_material_is_valid(material)) {
+  if (!tree && !filter_material_is_valid(material)) {
     return false;
   }
 
+  tree = tree ? tree : material->nodetree;
   Set<const bNodeTree *> visited;
   const bool collection_signature_changed = filter_mask_update_collection_signatures(
-      *material->nodetree, visited);
+      *tree, visited);
   if (collection_signature_changed) {
     GPU_material_free(&material->gpumaterial);
   }
 
   GPUMaterial *gpumat = inst_.shaders.material_shader_get(material,
-                                                          material->nodetree,
+                                                          tree,
                                                           MAT_PIPE_FILTER,
                                                           MAT_GEOM_WORLD,
                                                           MAT_PROBE_NONE,
                                                           false,
                                                           nullptr,
-                                                          false);
+                                                          false, false,
+                                                          stage ? &inst_.materials.node_tree_info_get(material) : nullptr,
+                                                          false, false, stage, extra_inputs);
 
   bool shader_queued = false;
   bool optimize_queued = false;
@@ -1201,16 +1205,30 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
 
   visited.clear();
   FilterMaterialAOVUsage aov_usage;
-  filter_material_collect_aov_usage(*material->nodetree, visited, aov_usage);
+  filter_material_collect_aov_usage(*tree, visited, aov_usage);
 
   entry.material = material;
   entry.gpumat = gpumat;
   entry.uses_aov_input = !aov_usage.input_names.is_empty();
-  entry.uses_aov_output = !aov_usage.output_names.is_empty();
+  entry.uses_aov_output = !stage && !aov_usage.output_names.is_empty();
   entry.uses_filter_object_mask = GPU_material_filter_object_info_count(gpumat) > 0 ||
                                   GPU_material_filter_mask_object_count(gpumat) > 0;
   entry.conflicting_aov_names = filter_material_collect_conflicting_aov_names(aov_usage);
   return true;
+}
+
+GPUMaterial *FilterMaterialModule::sync_local_pass(blender::Material *material, bNodeTree *tree,
+                                                    uint32_t stage, int extra_inputs)
+{
+  FilterPassEntry entry;
+  if (!sync_pass_entry(material, entry, tree, stage, extra_inputs)) {
+    return nullptr;
+  }
+  if (entry.uses_aov_output) {
+    inst_.info_append_i18n("NPR Pass: AOV writes require geometry execution");
+    return nullptr;
+  }
+  return entry.gpumat;
 }
 
 void FilterMaterialModule::begin_sync()
@@ -1347,6 +1365,120 @@ static FilterGraphImageHandle filter_graph_aov_output_handle(const bNode &node,
                FilterGraphImageHandle::null();
   }
   return FilterGraphImageHandle::null();
+}
+
+void FilterMaterialModule::render_local_pass(draw::View &view, GPUMaterial *material,
+                                             gpu::Texture *snapshot,
+                                             Span<FilterGraphInputHandleData> inputs,
+                                             Texture &source, Texture &target, gpu::Texture *coverage,
+                                             gpu::Texture *offsets, int2 origin, int2 size, int2 resolution, float4 grid,
+                                             NPRRegionTiles &tiles, Span<gpu::Texture *> region_inputs,
+                                             Span<gpu::Texture *> additional_inputs)
+{
+  for (const int i : inputs.index_range()) {
+    filter_graph_input_buf_[i] = inputs[i];
+  }
+  filter_graph_input_buf_.push_update();
+  FilterPassEntry entry;
+  entry.gpumat = material;
+  entry.region_inputs = region_inputs;
+  entry.grid = grid;
+  entry.additional_inputs = additional_inputs;
+  RenderBuffers &buffers = inst_.render_buffers;
+  draw_filter(view, entry, snapshot, buffers.rp_color_tx, buffers.rp_value_tx, resolution,
+              source, target, origin, true, size, coverage, offsets, &tiles);
+}
+
+void FilterMaterialModule::draw_filter(draw::View &view,
+                                       const FilterPassEntry &entry,
+                                       gpu::Texture *scene_color_tx,
+                                       gpu::Texture *aov_color_tx,
+                                       gpu::Texture *aov_value_tx,
+                                       const int2 pass_extent,
+                                       Texture &graph_input_tx,
+                                       Texture &output_tx,
+                                       const int2 origin,
+                                       const bool local_domain,
+                                       const int2 local_extent,
+                                       gpu::Texture *coverage,
+                                       gpu::Texture *offsets,
+                                       NPRRegionTiles *tiles)
+{
+  const GPUSamplerState linear_sampler = {GPU_SAMPLER_FILTERING_LINEAR};
+  /* This attachment is never a graph result. It need not stay live with the graph outputs. */
+  TextureFromPool pass_tx("FilterMaterial.Pass");
+  if (local_domain) {
+    local_fb_.ensure(pass_extent);
+  }
+  else {
+    pass_tx.acquire_2d(pass_extent, gpu::TextureFormat::SFLOAT_16_16_16_16, GPU_TEXTURE_USAGE_GENERAL);
+    framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(pass_tx));
+  }
+
+  PassSimple pass = {"FilterMaterial.Pass"};
+  /* The 5.3 world vertex entry uses zero-to-one clip coordinates. */
+  pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
+  pass.framebuffer_set(local_domain ? &local_fb_ : &framebuffer_);
+  if (entry.uses_filter_object_mask) {
+    update_filter_object_mask_buffer(entry.gpumat);
+  }
+  pass.material_set(*inst_.manager, entry.gpumat);
+  if (local_domain && (GPU_material_npr_features_get(entry.gpumat) & GPU_MAT_NPR_DEFERRED_LIGHT)) {
+    inst_.pipelines.deferred.bind_local_lighting(pass);
+  }
+  pass.push_constant("filter_local_origin", origin);
+  pass.push_constant("filter_local_domain", int(local_domain));
+  pass.push_constant("filter_capture_grid", entry.grid);
+  for (const int i : entry.region_inputs.index_range()) {
+    char name[32];
+    SNPRINTF(name, "npr_region_%d_tx", i);
+    pass.bind_texture(name, entry.region_inputs[i]);
+  }
+  pass.push_constant("filter_local_extent", local_extent);
+  if (coverage) {
+    pass.bind_texture("filter_coverage_tx", coverage);
+    pass.bind_texture("filter_origin_tx", offsets);
+  }
+  pass.bind_texture("filter_normal_tx", &inst_.render_buffers.prepass_normal_tx);
+  pass.bind_texture("scene_color_tx", &scene_color_tx, linear_sampler);
+  pass.bind_texture("rp_color_tx", &aov_color_tx, linear_sampler);
+  pass.bind_texture("rp_value_tx", &aov_value_tx);
+  pass.bind_texture("depth_tx", &inst_.render_buffers.depth_tx);
+  pass.bind_texture("cryptomatte_tx", &inst_.render_buffers.cryptomatte_tx);
+  const GPUSamplerState transparent_border = {GPU_SAMPLER_FILTERING_LINEAR,
+                                               GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                                               GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER};
+  pass.bind_texture("filter_graph_input_tx", graph_input_tx.gpu_texture(),
+                    local_domain ? transparent_border : linear_sampler);
+  for (const int i : entry.additional_inputs.index_range()) {
+    char name[32];
+    SNPRINTF(name, "npr_input_%d_tx", i);
+    pass.bind_texture(name, entry.additional_inputs[i], transparent_border);
+  }
+  pass.bind_image(FILTER_GRAPH_OUTPUT_IMG_SLOT, &output_tx);
+  pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
+  pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
+  pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+  pass.bind_ubo(FILTER_OBJECT_INFO_BUF_SLOT, &filter_object_info_buf_);
+  pass.bind_ubo(FILTER_GRAPH_INPUT_BUF_SLOT, &filter_graph_input_buf_);
+  pass.bind_resources(inst_.uniform_data);
+  pass.bind_resources(inst_.sampling);
+  pass.bind_resources(inst_.render_textures);
+  pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  if (tiles) {
+    pass.bind_ssbo("npr_tiles", &tiles->active);
+    pass.push_constant("npr_target_size", pass_extent);
+    pass.push_constant("npr_resource_id", int(tiles->resource_id));
+    pass.draw_procedural_indirect(GPU_PRIM_TRIS, tiles->command);
+  }
+  else {
+    pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  }
+
+  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  inst_.manager->submit(pass, view);
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
 }
 
 gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
@@ -1531,41 +1663,8 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     const float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     GPU_texture_clear(output_tx, GPU_DATA_FLOAT, clear_color);
     GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-    /* This attachment is never a graph result. It need not stay live with the graph outputs. */
-    TextureFromPool pass_tx("FilterMaterial.Pass");
-    pass_tx.acquire_2d(
-        pass_extent, gpu::TextureFormat::SFLOAT_16_16_16_16, GPU_TEXTURE_USAGE_GENERAL);
-    framebuffer_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(pass_tx));
-
-    PassSimple pass = {"FilterMaterial.Pass"};
-    /* The 5.3 world vertex entry uses zero-to-one clip coordinates. */
-    pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
-    pass.framebuffer_set(&framebuffer_);
-    if (entry.uses_filter_object_mask) {
-      update_filter_object_mask_buffer(entry.gpumat);
-    }
-    pass.material_set(*inst_.manager, entry.gpumat);
-    pass.bind_texture("scene_color_tx", &scene_color_tx, linear_sampler);
-    pass.bind_texture("rp_color_tx", &aov_color_tx, linear_sampler);
-    pass.bind_texture("rp_value_tx", &aov_value_tx);
-    pass.bind_texture("depth_tx", &inst_.render_buffers.depth_tx);
-    pass.bind_texture("cryptomatte_tx", &inst_.render_buffers.cryptomatte_tx);
-    pass.bind_texture("filter_graph_input_tx", graph_input_tx.gpu_texture(), linear_sampler);
-    pass.bind_image(FILTER_GRAPH_OUTPUT_IMG_SLOT, &output_tx);
-    pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
-    pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
-    pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-    pass.bind_ubo(FILTER_OBJECT_INFO_BUF_SLOT, &filter_object_info_buf_);
-    pass.bind_ubo(FILTER_GRAPH_INPUT_BUF_SLOT, &filter_graph_input_buf_);
-    pass.bind_resources(inst_.uniform_data);
-    pass.bind_resources(inst_.sampling);
-    pass.bind_resources(inst_.render_textures);
-    pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-    pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
-
-    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
-    inst_.manager->submit(pass, view);
-    GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+    draw_filter(view, entry, scene_color_tx, aov_color_tx, aov_value_tx, pass_extent,
+                graph_input_tx, output_tx, int2(0), 0);
   };
 
   struct FilterGraphResampleCacheEntry {

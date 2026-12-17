@@ -28,12 +28,6 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_npr)
 #define TEX_HANDLE_RP_VALUE 2u
 #define TEX_HANDLE_SCENE 30u
 #define TEX_HANDLE_COMBINED_COLOR 10u
-#define TEX_HANDLE_DIFFUSE_COLOR 11u
-#define TEX_HANDLE_DIFFUSE_DIRECT 12u
-#define TEX_HANDLE_DIFFUSE_INDIRECT 13u
-#define TEX_HANDLE_SPECULAR_COLOR 14u
-#define TEX_HANDLE_SPECULAR_DIRECT 15u
-#define TEX_HANDLE_SPECULAR_INDIRECT 16u
 #define TEX_HANDLE_POSITION 17u
 #define TEX_HANDLE_NORMAL 18u
 #define TEX_HANDLE_BACK_COMBINED_COLOR 19u
@@ -467,22 +461,10 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
       switch (tex.type) {
         case TEX_HANDLE_COMBINED_COLOR:
           return texelFetch(radiance_tx, texel, 0);
-        case TEX_HANDLE_DIFFUSE_COLOR:
-          return float4(dc.diffuse_color, 0.0f);
-        case TEX_HANDLE_DIFFUSE_DIRECT:
-          return float4(dc.diffuse_direct, 0.0f);
-        case TEX_HANDLE_DIFFUSE_INDIRECT:
-          return float4(dc.diffuse_indirect, 0.0f);
-        case TEX_HANDLE_SPECULAR_COLOR:
-          return float4(dc.specular_color, 0.0f);
-        case TEX_HANDLE_SPECULAR_DIRECT:
-          return float4(dc.specular_direct, 0.0f);
-        case TEX_HANDLE_SPECULAR_INDIRECT:
-          return float4(dc.specular_indirect, 0.0f);
         case TEX_HANDLE_NORMAL:
           return float4(dc.average_normal, 0.0f);
         default:
-          return float4(0.0f);
+          return float4(deferred_light_component(dc, tex.type), 0.0f);
       }
     }
   }
@@ -564,22 +546,10 @@ float4 TextureHandle_eval_uv_impl(KernelGlobals &kg, ShadingData &sd, TextureHan
   switch (tex.type) {
     case TEX_HANDLE_COMBINED_COLOR:
       return texelFetch(radiance_tx, texel, 0);
-    case TEX_HANDLE_DIFFUSE_COLOR:
-      return float4(dc.diffuse_color, 0.0f);
-    case TEX_HANDLE_DIFFUSE_DIRECT:
-      return float4(dc.diffuse_direct, 0.0f);
-    case TEX_HANDLE_DIFFUSE_INDIRECT:
-      return float4(dc.diffuse_indirect, 0.0f);
-    case TEX_HANDLE_SPECULAR_COLOR:
-      return float4(dc.specular_color, 0.0f);
-    case TEX_HANDLE_SPECULAR_DIRECT:
-      return float4(dc.specular_direct, 0.0f);
-    case TEX_HANDLE_SPECULAR_INDIRECT:
-      return float4(dc.specular_indirect, 0.0f);
     case TEX_HANDLE_NORMAL:
       return float4(dc.average_normal, 0.0f);
     default:
-      return float4(0.0f);
+      return float4(deferred_light_component(dc, tex.type), 0.0f);
   }
 }
 
@@ -641,7 +611,11 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 
   int2 texel = int2(gl_FragCoord.xy);
   sd.npr_screen_displace = float4(0.0f);
-#ifdef MAT_GBUFFER_EXTERNAL_ONLY
+#ifdef MAT_NPR_CAPTURE_ONLY
+  /* Capture requested attributes without evaluating deferred lighting a second time. */
+  nodetree_npr(kg, sd);
+  out_radiance = texelFetch(radiance_tx, texel, 0);
+#elif defined(MAT_GBUFFER_EXTERNAL_ONLY)
   out_radiance = texelFetch(radiance_tx, texel, 0);
 #else
   DeferredCombine dc = deferred_combine(texel);
@@ -668,7 +642,9 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
 #  endif
 #endif
   npr_layer_coverage = 1u;
+#ifdef MAT_NPR_LOCAL_OWNER
+  npr_local_owner = uint(npr_tree_id);
+#endif
   npr_displacement = sd.npr_screen_displace;
   nodetree_surface(kg, sd, 0.0f);
 }
-

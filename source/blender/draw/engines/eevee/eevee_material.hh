@@ -21,6 +21,7 @@
 
 #include "GPU_material.hh"
 #include "NOD_shader.h"
+#include "NOD_npr_capture.hh"
 
 #include "draw_pass.hh"
 
@@ -65,6 +66,10 @@ bool material_depth_offset_uses_lights(GPUMaterial *gpumat);
 struct MaterialNodeTreeInfo {
   ShaderTessellationSettings tessellation = {};
   bNodeTree *npr_tree = nullptr;
+  int local_image_id = 0;
+  bNodeTree *capture_tree = nullptr;
+  std::shared_ptr<const nodes::npr::Plan> capture_plan;
+  Span<const GPUMaterialAttribute *> local_attributes;
   bool has_tessellation = false;
   bool uses_outline_control = false;
   bool has_depth_offset = false;
@@ -480,6 +485,8 @@ struct MaterialPass {
 };
 
 struct Material {
+  bNodeTree *local_image_tree = nullptr;
+  int local_image_id = 0;
   bool is_alpha_blend_transparent;
   bool is_outline_shell_blended;
   bool has_outline_shell_transparent_shadows;
@@ -563,6 +570,9 @@ class MaterialModule {
 
   Map<MaterialKey, Material> material_map_;
   Map<const blender::Material *, MaterialNodeTreeInfo> node_tree_info_;
+  /* Evaluated NPR trees can have session_uid == 0. Index the active trees per sync. */
+  VectorSet<const bNodeTree *> local_image_trees_;
+  Map<const bNodeTree *, std::shared_ptr<const nodes::npr::Plan>> capture_plans_;
   int64_t node_tree_info_hits_ = 0;
   int64_t skipped_material_slots_ = 0;
   Map<ShaderKey, PassMain::Sub *> shader_map_;

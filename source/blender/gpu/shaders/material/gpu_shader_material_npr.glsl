@@ -263,7 +263,7 @@ void FOREACH_LIGHT_END(float dummy)
 #endif
 
 [[node]]
-void npr_image_sample_view(TextureHandle image, float3 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_view(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, false);
@@ -284,10 +284,12 @@ void npr_image_sample_view(TextureHandle image, float3 offset, [[resource_table]
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_texel(TextureHandle image, float3 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_texel(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, true);
@@ -308,10 +310,12 @@ void npr_image_sample_texel(TextureHandle image, float3 offset, [[resource_table
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_uv(TextureHandle image, float3 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
+void npr_image_sample_uv(TextureHandle image, float2 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval_uv(kg, sd, image, uv.xy);
@@ -332,6 +336,8 @@ void npr_image_sample_uv(TextureHandle image, float3 uv, [[resource_table]] Kern
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
+  value = color.r;
+  data_vector = color.rgb;
 }
 
 [[node]]
@@ -368,7 +374,31 @@ void npr_input(TextureHandle &combined_color,
   emission = TEXTURE_HANDLE_DEFAULT;
   position = TEXTURE_HANDLE_DEFAULT;
   normal = TEXTURE_HANDLE_DEFAULT;
+#  if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  combined_color = TextureHandle_new(TEX_HANDLE_SCENE, 0);
+  emission = TextureHandle_new(TEX_HANDLE_SCENE, 5);
+  normal = TextureHandle_new(TEX_HANDLE_SCENE, 2);
+  position = TextureHandle_new(TEX_HANDLE_SCENE, 4);
+#    ifdef MAT_FILTER_NPR_LIGHTING
+  diffuse_color = TextureHandle_new(TEX_HANDLE_DIFFUSE_COLOR, 0);
+  diffuse_direct = TextureHandle_new(TEX_HANDLE_DIFFUSE_DIRECT, 0);
+  diffuse_indirect = TextureHandle_new(TEX_HANDLE_DIFFUSE_INDIRECT, 0);
+  specular_color = TextureHandle_new(TEX_HANDLE_SPECULAR_COLOR, 0);
+  specular_direct = TextureHandle_new(TEX_HANDLE_SPECULAR_DIRECT, 0);
+  specular_indirect = TextureHandle_new(TEX_HANDLE_SPECULAR_INDIRECT, 0);
+#    endif
+#  endif
 #endif
+}
+
+[[node]]
+void npr_rgba(float4 color, float alpha, float replace_alpha, float premultiply,
+              float premultiplied, float4 &result)
+{
+  float a = saturate(replace_alpha != 0.0f ? alpha : color.a * alpha);
+  /* Refraction already carries premultiplied background radiance, including holdouts. */
+  float scale = premultiplied != 0.0f ? saturate(alpha) : a;
+  result = float4(color.rgb * (premultiply != 0.0f ? scale : 1.0f), a);
 }
 
 [[node]]
@@ -392,7 +422,7 @@ void npr_output_vec3(float3 color, float4 &out_color)
 [[node]]
 void npr_output_texture_handle(TextureHandle color, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &out_color)
 {
-#if defined(NPR_SHADER) && defined(GPU_FRAGMENT_SHADER)
+#if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   out_color = TextureHandle_eval(kg, sd, color, float2(0.0f), false);
 #else
   out_color = float4(0.0f);
@@ -450,6 +480,34 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
   combined_color = TEXTURE_HANDLE_DEFAULT;
   position = TEXTURE_HANDLE_DEFAULT;
 #endif
+}
+
+[[node]]
+void npr_region_info(TextureHandle image, bool &surface, bool &extended, float3 &source_uv, float3 &target_uv,
+                     float3 &offset, float &distance_px)
+{
+  float3 data = float3(0.0f, 0.0f, 1.0f);
+  float2 target = float2(0.0f);
+  float2 extent = float2(1.0f);
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  data = filter_region_data();
+  target = filter_pixel_position();
+  if (data.z == 2.0f && image.type != TEX_HANDLE_NULL) {
+    data = image.type == TEX_HANDLE_FILTER_GRAPH_INPUT ?
+               filter_input_region(image.index, int2(target) - filter_local_origin) :
+               float3(0.0f);
+  }
+  extent = float2(filter_graph_output_extent());
+#elif defined(MAT_DEFERRED_NPR) && defined(GPU_FRAGMENT_SHADER)
+  target = gl_FragCoord.xy;
+  extent = float2(npr_image_extent());
+#endif
+  surface = data.z == 1.0f;
+  extended = data.z == 2.0f;
+  offset = float3(data.xy, 0.0f);
+  distance_px = length(offset);
+  source_uv = float3((target - data.xy) / extent, 0.0f);
+  target_uv = float3(target / extent, 0.0f);
 }
 
 [[node]]

@@ -22,11 +22,13 @@
 #include "gpu_codegen.hh"
 #include "gpu_shader_create_info.hh"
 
+#include "NOD_npr_capture.hh"
 #include "NOD_shader.h"
 
 #include "eevee_shader.hh"
 
 #include "eevee_pipeline.hh"
+#include "eevee_renderbuffers.hh"
 #include "eevee_shadow.hh"
 
 #include "BLI_assert.hh"
@@ -1297,6 +1299,18 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_resolve";
     case NPR_LAYER_VOLUME:
       return "eevee_volume_layer_resolve";
+    case NPR_PREPARE:
+      return "eevee_npr_prepare";
+    case NPR_PREPARE_VALUE:
+      return "eevee_npr_prepare_value";
+    case NPR_PREPARE_VECTOR:
+      return "eevee_npr_prepare_vector";
+    case NPR_REGION_MASK:
+      return "eevee_npr_region_mask";
+    case NPR_TILES:
+      return "eevee_npr_tiles";
+    case NPR_LOCAL_IMAGE:
+      return "eevee_npr_local_image";
     case VOLUME_SCATTER:
       return "eevee_volume_scatter";
     case VOLUME_SCATTER_WITH_LIGHTS:
@@ -1652,7 +1666,8 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
                                               const bool use_lighting_nodes,
                                               const bool use_ao_node,
                                               const bool use_raycast,
-                                              const bool use_additional_data)
+                                              const bool use_additional_data,
+                                              const bool npr_tiles)
 {
   using namespace blender::gpu::shader;
   using gpu::shader::Type;
@@ -1997,12 +2012,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   switch (geometry_type) {
     case MAT_GEOM_WORLD:
     case MAT_GEOM_WORLD_SURFACE:
-      geometry_info_name = "eevee_geom_world_infos_";
+      geometry_info_name = npr_tiles ? "eevee_geom_npr_tiles_infos_" : "eevee_geom_world_infos_";
       info.name_ += "_world";
       /* Until every vertex shader are ported, we need to bridge the gap here by defining the
        * pipeline. */
       info.vertex_source("eevee_geom_world.bsl.hh");
-      info.vertex_function("eevee_geom_world");
+      info.vertex_function(npr_tiles ? "eevee_geom_npr_tiles" : "eevee_geom_world");
       break;
     case MAT_GEOM_CURVES:
       geometry_info_name = "eevee_geom_curves_infos_";
@@ -2125,7 +2140,34 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   return available_slots;
 }
 
-void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOutput *codegen_)
+gpu::TextureFormat ShaderModule::npr_image_format(int format)
+{
+  using nodes::npr::ImageFormat;
+  switch (ImageFormat(format)) {
+    case ImageFormat::Value:
+      return gpu::TextureFormat::SFLOAT_16;
+    case ImageFormat::Vector2D:
+      return gpu::TextureFormat::SFLOAT_16_16;
+    case ImageFormat::Vector3D:
+    case ImageFormat::Color:
+      return RenderBuffers::color_format;
+  }
+  BLI_assert_unreachable();
+  return RenderBuffers::color_format;
+}
+
+struct NPRShaderOptions {
+  enum class Geometry { Surface, SurfaceAndCapture, CaptureOnly };
+  Geometry geometry = Geometry::Surface;
+  gpu::TextureFormat output_format = RenderBuffers::color_format;
+  int extra_inputs = 0;
+  Span<int> region_queries;
+  bool raw_data = false;
+};
+
+void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
+                                              GPUCodegenOutput *codegen_,
+                                              const NPRShaderOptions &npr)
 {
   using namespace blender::gpu::shader;
 
@@ -2764,7 +2806,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                                                  use_lighting_nodes,
                                                  use_ao_node,
                                                  use_raycast,
-                                                 use_additional_data);
+                                                 use_additional_data,
+                                                 GPU_material_npr_capture_stage(gpumat) != 0);
   if (pipeline_type == MAT_PIPE_DEFERRED) {
     const bool unsupported = GPU_material_principled_npr_v2_has(gpumat) ||
                              GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT);
@@ -2789,6 +2832,14 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
   if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
     reserve_deferred_npr_pass_samplers(slots);
+    if (npr.geometry != NPRShaderOptions::Geometry::Surface) {
+      info.define("MAT_NPR_LOCAL_OWNER");
+      info.fragment_out(3, gpu::shader::Type::uint_t, "npr_local_owner");
+      info.push_constant(gpu::shader::Type::int_t, "npr_tree_id");
+      if (npr.geometry == NPRShaderOptions::Geometry::CaptureOnly) {
+        info.define("MAT_NPR_CAPTURE_ONLY");
+      }
+    }
     const char *direct_radiance_info = probe_capture == MAT_PROBE_NONE ?
                                           "eevee_surf_npr_direct_radiance" :
                                           "eevee_surf_npr_probe_direct_radiance";
@@ -3025,6 +3076,24 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   const eGPUMaterialNPRFeature npr_features = GPU_material_npr_features_get(gpumat);
+  if (GPU_material_npr_capture_stage(gpumat)) {
+    add_create_info_and_reserve(info, slots, "eevee_filter_npr_capture");
+    if (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT) {
+      add_create_info_and_reserve(info, slots, "eevee_filter_npr_lighting");
+    }
+  }
+  for (const int i : npr.region_queries.index_range()) {
+    char name[32];
+    SNPRINTF(name, "npr_region_%d_tx", i);
+    info.sampler(slots.get_next_sampler(), ImageType::Int2D,
+                 codegen_info.name_buffer.append_sampler_name(name));
+  }
+  for (const int i : IndexRange(npr.extra_inputs)) {
+    char name[32];
+    SNPRINTF(name, "npr_input_%d_tx", i);
+    info.sampler(slots.get_next_sampler(), ImageType::Float2DArray,
+                 codegen_info.name_buffer.append_sampler_name(name));
+  }
   if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR) &&
       ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && geometry_type == MAT_GEOM_MESH &&
       GPU_viewport_hardware_raytracing_support() &&
@@ -3431,6 +3500,13 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                 << *slot << ", gpu_attr_" << *slot << "_meta, " << attr.id << ");\n";
     }
   }
+  else if (GPU_material_npr_capture_stage(gpumat)) {
+    int index = 0;
+    for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
+      attr_load << "  var_attrs.v" << attr.id << " = filter_surface_attribute(" << index++ << ")"
+                << (attr.type == CD_ORCO ? ".xyz" : "") << ";\n";
+    }
+  }
   else {
     attr_load << (!codegen.attr_load.empty() ? codegen.attr_load : "");
   }
@@ -3639,6 +3715,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       dependencies_set.add("eevee_surf_bake_color_frag.glsl");
     }
     if (pipeline_type == MAT_PIPE_FILTER) {
+      if (GPU_material_npr_capture_stage(gpumat) && (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT)) {
+        dependencies_set.add("eevee_deferred_combine_lib.glsl");
+      }
       dependencies_set.add("eevee_filter_material_frag.glsl");
     }
     if (world_surface) {
@@ -3803,6 +3882,16 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "float4 " << (material_shadow_query ? "material_query_npr" : "nodetree_npr")
              << "(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
+    if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
+      for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
+        if (attr.surface_layer != 0) {
+          frag_gen << "  imageStore(rp_color_img, int3(int2(gl_FragCoord.xy), "
+                   << "imageSize(rp_color_img).z - " << attr.surface_layer << "), "
+                   << (attr.type == CD_ORCO ? "float4(" : "") << "var_attrs.v" << attr.id
+                   << (attr.type == CD_ORCO ? ", 1.0f)" : "") << ");\n";
+        }
+      }
+    }
     frag_gen << codegen.npr.serialized_or_default("return float4(0.0f);\n");
     frag_gen << "}\n\n";
     if (material_shadow_query) {
@@ -3829,14 +3918,38 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     frag_gen << "{\n";
     frag_gen << "  return nodetree_filter_output_0(kg, sd);\n";
     frag_gen << "}\n\n";
+    if (pipeline_type == MAT_PIPE_FILTER) {
+      frag_gen << "float3 filter_input_region(int index, int2 p) {\n";
+      for (const int i : npr.region_queries.index_range()) {
+        frag_gen << "  if (index == " << npr.region_queries[i] << ") {\n"
+                 << "    int2 q = texelFetch(npr_region_" << i << "_tx, p, 0).xy;\n"
+                 << "    return q.x == 32767 ? float3(0.0f) : float3(float2(q), 2.0f);\n  }\n";
+      }
+      frag_gen << "  return float3(0.0f);\n}\n";
+      /* Statically named samplers keep each producer's native grid on both GPU backends. */
+      frag_gen << "float4 filter_local_fetch(float2 uv, int index) {\n";
+      for (const int i : IndexRange(npr.extra_inputs)) {
+        frag_gen << "  if (index / FILTER_GRAPH_OUTPUT_MAX == " << i + 1 << ") {\n"
+                 << "    return textureLod(npr_input_" << i
+                 << "_tx, float3(uv, float(index % FILTER_GRAPH_OUTPUT_MAX)), 0.0f);\n  }\n";
+      }
+      frag_gen << "  return textureLod(filter_graph_input_tx, float3(uv, float(index)), 0.0f);\n}\n";
+    }
     frag_gen << "void nodetree_filter_outputs(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
     frag_gen << "#if defined(MAT_FILTER)\n";
+    if (GPU_material_npr_capture_stage(gpumat)) {
+      frag_gen << "  if (filter_local_passthrough()) { return; }\n";
+      frag_gen << "  filter_surface_init(sd);\n";
+    }
     for (const int i : filter_outputs.index_range()) {
       frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i
                << "(kg, sd);\n";
       frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
                << ".rgb, saturate(filter_result_" << i << ".a));\n";
+      if (GPU_material_npr_capture_stage(gpumat) && !npr.raw_data) {
+        frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
+      }
       frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
                << "), filter_store_" << i << ");\n";
       if (i == 0) {
@@ -3938,6 +4051,18 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   }
 
   material_create_info_pipelines_amend(geometry_type, pipeline_type, info);
+  if (npr.output_format != RenderBuffers::color_format) {
+    /* The filter image is inherited from the BSL resource table. Specialize only this pass. */
+    info.finalize();
+    for (auto &resource : info.pass_resources_) {
+      if (resource.bind_type == ShaderCreateInfo::Resource::BindType::IMAGE &&
+          resource.image.name == "filter_graph_output_img")
+      {
+        resource.image.format = npr.output_format;
+        break;
+      }
+    }
+  }
   if (pipeline_type == MAT_PIPE_PREPASS_DEFERRED_VELOCITY && material_shadow_query && query_depth) {
     info.finalize();
     for (auto *resources : {&info.pass_resources_, &info.batch_resources_, &info.geometry_resources_}) {
@@ -4159,6 +4284,7 @@ static void light_create_info_amend(GPUMaterial *gpumat,
 struct CallbackThunk {
   ShaderModule *shader_module;
   blender::Material *default_mat;
+  NPRShaderOptions npr = {};
 };
 
 /* WATCH: This can be called from another thread! Needs to not touch the shader module in any
@@ -4166,7 +4292,7 @@ struct CallbackThunk {
 static void codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
 {
   CallbackThunk *thunk = static_cast<CallbackThunk *>(void_thunk);
-  thunk->shader_module->material_create_info_amend(mat, codegen);
+  thunk->shader_module->material_create_info_amend(mat, codegen, thunk->npr);
 }
 
 static void light_codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
@@ -4283,7 +4409,9 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                bool outline_shell,
                                                const MaterialNodeTreeInfo *node_tree_info,
                                                bool stencil_writer_surface,
-                                               bool receive_decals)
+                                               bool receive_decals,
+                                               uint32_t npr_capture_stage,
+                                               int extra_inputs)
 {
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
@@ -4303,9 +4431,25 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                             (node_tree_info ? node_tree_info->npr_tree : npr_tree_get(nodetree));
   const bool compile_npr_graph = pipeline_type == MAT_PIPE_DEFERRED_NPR ||
                                  (pipeline_type == MAT_PIPE_BAKE_COLOR && npr_tree != nullptr);
-  const uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
+  const Span<const GPUMaterialAttribute *> capture = pipeline_type == MAT_PIPE_DEFERRED_NPR &&
+                                                       node_tree_info ?
+                                                   node_tree_info->local_attributes :
+                                                   Span<const GPUMaterialAttribute *>{};
+  uint64_t npr_tree_key = (compile_npr_graph && npr_tree != nullptr) ?
                                     shader_node_tree_key_get(npr_tree) :
                                     0;
+  NPRShaderOptions npr;
+  if (pipeline_type == MAT_PIPE_DEFERRED_NPR && node_tree_info && node_tree_info->capture_tree &&
+      probe_capture == MAT_PROBE_NONE)
+  {
+    npr.geometry = npr_tree ? NPRShaderOptions::Geometry::SurfaceAndCapture :
+                              NPRShaderOptions::Geometry::CaptureOnly;
+    npr_tree_key = get_default_hash(npr_tree_key, int(npr.geometry));
+  }
+  for (const GPUMaterialAttribute *attr : capture) {
+    npr_tree_key = get_default_hash(npr_tree_key, attr->type, StringRef(attr->name),
+                                    attr->is_default_color);
+  }
   const bool needs_npr_vertex_displacement = compile_npr_graph &&
                                              (displacement_type != MAT_DISPLACEMENT_BUMP);
   const bool needs_npr_depth_offset = compile_npr_graph && has_depth_offset_output;
@@ -4339,7 +4483,18 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   /* Shell modes are independent of the body's transparency settings. Shell graphs do not
    * use an NPR tree key, so reserve their extra-key space for shell options. */
-  uint64_t graph_key = outline_shell ?
+  if (npr_capture_stage) {
+    const auto &step = node_tree_info->capture_plan->steps[npr_capture_stage];
+    npr.output_format = npr_image_format(int(step.format));
+    npr.region_queries = step.region_queries;
+    npr.raw_data = step.format != nodes::npr::ImageFormat::Color;
+    npr.extra_inputs = extra_inputs;
+  }
+  uint64_t graph_key = npr_capture_stage ?
+                                 get_default_hash(shader_node_tree_key_get(nodetree), npr_capture_stage,
+                                                  int(npr.output_format), npr.extra_inputs, npr.raw_data,
+                                                  npr.region_queries.size()) :
+                             outline_shell ?
                                  uint64_t(blender_mat->outline_shell_transparency_method) |
                                      (uint64_t(pipeline_type != MAT_PIPE_SHADOW &&
                                                bool(blender_mat->outline_shell_flag &
@@ -4374,7 +4529,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   bool is_default_material = default_mat == nullptr && geometry_type != MAT_GEOM_GSPLAT;
   BLI_assert(blender_mat != default_mat);
 
-  CallbackThunk thunk = {this, default_mat};
+  CallbackThunk thunk = {this, default_mat, npr};
 
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
       blender_mat,
@@ -4394,7 +4549,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       outline_shell,
       supports_gbuffer,
       nullptr,
-      decal_mask != 0);
+      decal_mask != 0,
+      npr_capture_stage,
+      capture,
+      node_tree_info ? node_tree_info->capture_plan.get() : nullptr);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

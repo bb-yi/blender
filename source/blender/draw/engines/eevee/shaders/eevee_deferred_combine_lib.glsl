@@ -8,10 +8,20 @@
 
 #pragma once
 
+#include "infos/eevee_filter_material_infos.hh"
+#include "infos/eevee_surf_deferred_infos.hh"
+
 #include "eevee_colorspace_lib.glsl"
 #include "eevee_gbuffer_read_lib.glsl"
 #include "eevee_renderpass_lib.glsl"
 #include "gpu_shader_shared_exponent.bsl.hh"
+
+#define TEX_HANDLE_DIFFUSE_COLOR 11u
+#define TEX_HANDLE_DIFFUSE_DIRECT 12u
+#define TEX_HANDLE_DIFFUSE_INDIRECT 13u
+#define TEX_HANDLE_SPECULAR_COLOR 14u
+#define TEX_HANDLE_SPECULAR_DIRECT 15u
+#define TEX_HANDLE_SPECULAR_INDIRECT 16u
 
 float3 load_radiance_direct(int2 texel, uchar bin)
 {
@@ -277,6 +287,26 @@ void deferred_combine_clamp(DeferredCombine &dc)
   dc.diffuse_indirect *= uniform_buf.clamp.indirect_scale;
   dc.specular_direct *= uniform_buf.clamp.direct_scale;
   dc.specular_indirect *= uniform_buf.clamp.indirect_scale;
+}
+
+float3 deferred_light_component(DeferredCombine dc, uint type)
+{
+  switch (type) {
+    case TEX_HANDLE_DIFFUSE_COLOR:
+      return dc.diffuse_color;
+    case TEX_HANDLE_DIFFUSE_DIRECT:
+      return dc.diffuse_direct;
+    case TEX_HANDLE_DIFFUSE_INDIRECT:
+      return dc.diffuse_indirect;
+    case TEX_HANDLE_SPECULAR_COLOR:
+      return dc.specular_color;
+    case TEX_HANDLE_SPECULAR_DIRECT:
+      return dc.specular_direct;
+    case TEX_HANDLE_SPECULAR_INDIRECT:
+      return dc.specular_indirect;
+    default:
+      return float3(0.0f);
+  }
 }
 
 float4 deferred_combine_final_output(DeferredCombine dc)

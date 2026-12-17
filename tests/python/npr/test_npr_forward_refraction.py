@@ -171,7 +171,7 @@ class ForwardRefractionTest(unittest.TestCase):
         target = next(n for n in npr.nodes if n.bl_idname == 'ShaderNodeNPR_Output')
         sample = npr.nodes.new('ShaderNodeNPR_ImageSample')
         sample.offset_type = 'UV'
-        sample.inputs[1].default_value = (.73, .5, 0)
+        sample.inputs[1].default_value = (.73, .5)
         npr.links.new(source.outputs['Combined Color'], sample.inputs[0])
         npr.links.new(sample.outputs[0], target.inputs['Color'])
         a = render('uv_offset')
@@ -193,7 +193,7 @@ class ForwardRefractionTest(unittest.TestCase):
         target = next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeNPR_Output')
         sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
         sample.offset_type = 'UV'
-        sample.inputs[1].default_value = (.73, .5, 0)
+        sample.inputs[1].default_value = (.73, .5)
         tree.links.new(source.outputs['Combined Color'], sample.inputs[0])
         tree.links.new(sample.outputs[0], target.inputs['Color'])
         actual = render('fog_uv_layered')
@@ -290,7 +290,7 @@ class ForwardRefractionTest(unittest.TestCase):
         target = next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeNPR_Output')
         sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
         sample.offset_type = 'UV'
-        sample.inputs[1].default_value = (.73, .5, 0)
+        sample.inputs[1].default_value = (.73, .5)
         tree.links.new(source.outputs['Combined Color'], sample.inputs[0])
         tree.links.new(sample.outputs[0], target.inputs['Color'])
         actual = render('hdr_absorption_offset')

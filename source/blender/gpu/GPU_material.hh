@@ -33,9 +33,13 @@
 #include "BLI_volume_texture.hh"
 
 namespace blender {
+namespace nodes::npr {
+struct Plan;
+}
 
 struct GHash;
 struct GPUMaterial;
+struct GPUMaterialAttribute;
 struct GPUInput;
 struct GPUNodeLink;
 struct GPUNodeStack;
@@ -199,6 +203,8 @@ enum eGPUMaterialNPRFeature : uint32_t {
   GPU_MAT_NPR_MAP_TOTAL = (1 << 10),
   GPU_MAT_NPR_DRIVEN_RAMP = (1 << 11),
   GPU_MAT_NPR_SCREEN_DISPLACE = (1 << 12),
+  GPU_MAT_NPR_SURFACE_NORMAL = (1 << 13),
+  GPU_MAT_NPR_DEFERRED_LIGHT = (1 << 14),
 };
 ENUM_OPERATORS(eGPUMaterialNPRFeature);
 
@@ -281,7 +287,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool outline_shell_root = false,
     bool enable_gbuffer_output = false,
     bNodeTree *world_gbuffer_tree = nullptr,
-    bool decal_receiver_variant = false);
+    bool decal_receiver_variant = false,
+    uint32_t npr_capture_stage = 0,
+    Span<const GPUMaterialAttribute *> surface_attributes = {},
+    const nodes::npr::Plan *capture_plan = nullptr);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -323,6 +332,7 @@ const char *GPU_material_get_name(GPUMaterial *material);
  */
 Material *GPU_material_get_material(GPUMaterial *material);
 bool GPU_material_is_world(const GPUMaterial *material);
+uint32_t GPU_material_npr_capture_stage(const GPUMaterial *material);
 bool GPU_material_is_outline_shell(const GPUMaterial *material);
 /* Root Alpha only, not transparency used inside a Shader to RGB color branch. */
 bool GPU_material_outline_shell_has_alpha(const GPUMaterial *material);
@@ -601,6 +611,8 @@ struct GPUMaterialAttribute {
   GPUDefaultValue default_value; /* Only for volumes attributes. */
   int id;
   int users;
+  /** One-based layer from the end of the render pass array, zero for ordinary attributes. */
+  int surface_layer;
   /**
    * If true, the corresponding attribute is the specified default color attribute on the mesh,
    * if it exists. In that case the type and name data can vary per geometry, so it will not be

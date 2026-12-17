@@ -465,7 +465,8 @@ class ForwardPipeline {
   void begin_view();
   void begin_deferred_layer(int2 extent);
   void end_deferred_layer(View &view, Framebuffer &fb);
-  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement);
+  Framebuffer &npr_framebuffer(Framebuffer &fallback, gpu::Texture *displacement,
+                               gpu::Texture *local_owner);
   Framebuffer &gbuffer_framebuffer(Framebuffer &fallback);
   void resolve_background_volume(View &view, int2 extent, bool &volume_compute_done);
   void snapshot_background();
@@ -732,6 +733,21 @@ class DeferredLayer : DeferredLayerBase {
   bool has_stencil_ = false;
   bool has_npr_aov_access_ = false;
   bool has_npr_refraction_ = false;
+  struct LocalPlan;
+  struct LocalImageJob {
+    uint resource_id;
+    uint motion_owner;
+    uint tree_id;
+    float4x4 model;
+    Bounds<float3> bounds;
+    std::shared_ptr<LocalPlan> plan;
+  };
+  Map<const bNodeTree *, std::shared_ptr<LocalPlan>> local_plans_;
+  Vector<LocalImageJob> local_images_;
+  void render_local_images(View &view, int2 extent, gpu::Texture *owner);
+  bool needs_local_owner_ = false;
+  int surface_layer_count_ = 0;
+  void sync_local_tree(const ObjectHandle &object, const Material &material, uint tree_id, const Bounds<float3> &bounds);
   bool has_screen_displace_ = false;
   void resolve_screen_displace(int2 extent, gpu::Texture *field, gpu::Texture *snapshot);
   bool is_first_pass_ = true;
@@ -842,6 +858,17 @@ class DeferredPipeline {
   void begin_sync();
   void end_sync();
   bool uses_hardware_shadow_prepass() const;
+  Span<const GPUMaterialAttribute *> prepare_capture(blender::Material &material, bNodeTree &graph);
+  int local_surface_layers() const
+  {
+    return opaque_layer_.surface_layer_count_;
+  }
+  void sync_local_images(const ObjectHandle &object, const MaterialArray &materials);
+  void bind_local_lighting(PassSimple &pass);
+  bool uses_local_images() const
+  {
+    return !opaque_layer_.local_images_.is_empty();
+  }
   bool uses_screen_displace() const
   {
     return opaque_layer_.has_screen_displace_;
@@ -1326,6 +1353,7 @@ class PipelineModule {
 
   bool has_raycast = false;
   bool needs_npr_emission = false;
+  bool needs_npr_normal = false;
   bool has_hardware_shadow_classification = false;
   bool has_hardware_receiver_depth = false;
   bool has_hardware_cast_shadow_overlap = false;
@@ -1364,6 +1392,7 @@ class PipelineModule {
 
     has_raycast = false;
     needs_npr_emission = false;
+    needs_npr_normal = false;
     has_hardware_shadow_classification = false;
     has_hardware_receiver_depth = false;
     has_hardware_cast_shadow_overlap = false;
@@ -1373,7 +1402,8 @@ class PipelineModule {
   bool needs_hardware_receiver_data() const;
   bool needs_prepass_instance_id() const
   {
-    return deferred.uses_screen_displace() || needs_hardware_receiver_data();
+    return deferred.uses_local_images() || deferred.uses_screen_displace() ||
+           needs_hardware_receiver_data();
   }
 
   void require_native_shadows(const char *reason, const char *subject = nullptr)

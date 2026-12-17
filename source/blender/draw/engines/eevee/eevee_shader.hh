@@ -30,6 +30,7 @@ struct Light;
 namespace blender::eevee {
 
 struct MaterialNodeTreeInfo;
+struct NPRShaderOptions;
 
 using StaticShader = gpu::StaticShader;
 
@@ -271,6 +272,12 @@ enum eShaderType {
   VOLUME_OCCUPANCY_CONVERT,
   VOLUME_RESOLVE,
   NPR_LAYER_VOLUME,
+  NPR_LOCAL_IMAGE,
+  NPR_PREPARE,
+  NPR_PREPARE_VALUE,
+  NPR_PREPARE_VECTOR,
+  NPR_REGION_MASK,
+  NPR_TILES,
   VOLUME_SCATTER,
   VOLUME_SCATTER_WITH_LIGHTS,
 
@@ -409,7 +416,9 @@ class ShaderModule {
                                    bool outline_shell = false,
                                    const MaterialNodeTreeInfo *node_tree_info = nullptr,
                                    bool stencil_writer_surface = false,
-                                   bool receive_decals = false);
+                                   bool receive_decals = false,
+                                   uint32_t npr_capture_stage = 0,
+                                   int extra_inputs = 0);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
@@ -424,7 +433,10 @@ class ShaderModule {
                                 eLightShaderPipeline pipeline_type,
                                 bool deferred_compilation);
 
-  void material_create_info_amend(GPUMaterial *mat, GPUCodegenOutput *codegen);
+  static gpu::TextureFormat npr_image_format(int format);
+  void material_create_info_amend(GPUMaterial *mat,
+                                  GPUCodegenOutput *codegen,
+                                  const NPRShaderOptions &npr);
 
   /** Only to be used by Instance constructor. */
   static ShaderModule *module_get();

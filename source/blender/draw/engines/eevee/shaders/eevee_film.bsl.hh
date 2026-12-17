@@ -16,6 +16,7 @@
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "eevee_velocity.bsl.hh"
+#include "eevee_npr_motion_lib.bsl.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_math_safe.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
@@ -149,6 +150,10 @@ struct Film {
   [[sampler(6)]] sampler2D cryptomatte_tx;
   [[sampler(7)]] sampler2D outline_resolved_tx;
   [[sampler(9)]] sampler2D pre_fx_tx;
+  [[sampler(10)]] usampler2D extension_tx;
+  [[sampler(11)]] usampler2D extension_prev_tx;
+  [[push_constant]] const int2 extension_origin;
+  [[push_constant]] const int2 extension_prev_origin;
 
   /* Color History for TAA needs to be sampler to leverage bilinear sampling. */
   [[sampler(5)]] sampler2D in_combined_tx;
@@ -572,9 +577,28 @@ struct Film {
     out_depth = imageLoadFast(depth_img, texel_film).r;
   }
 
-  /* Returns motion in pixel space to retrieve the pixel history. */
-  float2 pixel_history_motion_vector(int2 texel_sample)
+  /* Later depth-writing passes can cover the extension before Film runs. */
+  uint extension_guide(int2 p, float &depth, int2 &source)
   {
+    uint guide = npr_motion::load(extension_tx, extension_origin, p);
+    if (guide != 0u) {
+      int2 q = npr_motion::source_texel(guide, p);
+      float z = reverse_z::read(texelFetch(depth_tx, q, 0).x);
+      if (z > depth) {
+        return 0u;
+      }
+      if (npr_motion::opacity(guide) >= 0.5f) {
+        depth = z;
+        source = q;
+      }
+    }
+    return guide;
+  }
+
+  /* Returns motion in pixel space to retrieve the pixel history. */
+  float2 pixel_history_motion_vector(int2 texel_sample, float &reject)
+  {
+    reject = 0.0f;
 
     /**
      * Dilate velocity by using the nearest pixel in a cross pattern.
@@ -583,18 +607,55 @@ struct Film {
     const int2 corners[4] = {int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)};
     float min_depth = reverse_z::read(texelFetch(depth_tx, texel_sample, 0).x);
     int2 nearest_texel = texel_sample;
+    uint guide = 0u;
+    int2 guide_texel = texel_sample;
+    int2 relative = texel_sample - extension_origin;
+    bool nearby = extension_origin.x >= 0 && all(greaterThanEqual(relative, int2(-2))) &&
+                  all(lessThan(relative, textureSize(extension_tx, 0) + 2));
+    if (nearby) {
+      guide = extension_guide(texel_sample, min_depth, nearest_texel);
+    }
     for (int i = 0; i < 4; i++) {
       int2 texel = clamp(texel_sample + corners[i], int2(0), textureSize(depth_tx, 0).xy - 1);
       float depth = reverse_z::read(texelFetch(depth_tx, texel, 0).x);
+      int2 source = texel;
+      uint candidate = 0u;
+      if (nearby) {
+        candidate = extension_guide(texel, depth, source);
+      }
       if (min_depth > depth) {
         min_depth = depth;
-        nearest_texel = texel;
+        nearest_texel = source;
+        /* Use the same footprint for owner validation as for velocity dilation.
+         * The center can be outside by one jittered sample even for a stable edge. */
+        guide_texel = texel;
+        guide = candidate;
       }
     }
 
     /* Only ever called through use_reprojection, which implies a non-panoramic camera. */
     float4 vector = camera.resolve_local(views, vector_tx, nearest_texel, min_depth);
 
+    if (extension_origin.x >= 0 || extension_prev_origin.x >= 0) {
+      /* History textures follow the cropped render grid, not the display grid.
+       * Do not integrate a different winner, a disocclusion or an abrupt change of source. */
+      int2 past = int2(floor(float2(guide_texel) + 0.5f +
+                             vector.xy * float2(textureSize(depth_tx, 0))));
+      uint prev = npr_motion::load(extension_prev_tx, extension_prev_origin, past);
+      if (guide != 0u || prev != 0u) {
+        float weight = npr_motion::opacity(guide);
+        float previous_weight = npr_motion::opacity(prev);
+        reject = max(abs(weight - previous_weight), 2.0f * weight * (1.0f - weight));
+        if (guide != 0u && prev != 0u) {
+          int2 a = npr_motion::source_texel(guide, guide_texel) - guide_texel;
+          int2 b = npr_motion::source_texel(prev, past) - past;
+          if ((guide >> 24u) != (prev >> 24u) || ((guide | prev) & 0x80000000u) != 0u ||
+              any(greaterThan(abs(a - b), int2(2)))) {
+            reject = 1.0f;
+          }
+        }
+      }
+    }
     /* Transform to pixel space. */
     vector.xy *= float2(uniforms.uniform_buf.film.extent);
 
@@ -836,7 +897,8 @@ struct Film {
       /* Interactive accumulation. Do reprojection and Temporal Anti-Aliasing. */
 
       /* Reproject by finding where this pixel was in the previous frame. */
-      float2 motion = pixel_history_motion_vector(src_texel);
+      float reject;
+      float2 motion = pixel_history_motion_vector(src_texel, reject);
       float2 history_texel = float2(dst.texel) + motion;
 
       float velocity = length(motion);
@@ -853,6 +915,7 @@ struct Film {
 
       float blend = history_blend_factor(
           velocity, history_texel, min_color.x, max_color.x, color_dst.x);
+      blend = mix(blend, 1.0f, reject);
       if (use_outline_in_combined && outline_factor > 1e-4f) {
         blend = max(blend, outline_factor * 0.35f);
       }

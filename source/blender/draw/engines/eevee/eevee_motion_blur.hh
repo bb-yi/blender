@@ -99,6 +99,8 @@ class MotionBlurModule {
 
   gpu::Texture *depth_tx_ = nullptr;
   gpu::Texture *velocity_tx_ = nullptr;
+  gpu::Texture *extension_tx_ = nullptr;
+  bool use_extension_ = false;
   gpu::Texture *input_color_tx_ = nullptr;
   gpu::Texture *output_color_tx_ = nullptr;
 

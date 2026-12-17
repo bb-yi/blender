@@ -38,6 +38,22 @@ class RenderBuffers {
 
   // TextureFromPool mist_tx; /* Derived from depth_tx during accumulation. */
   TextureFromPool vector_tx;
+
+  /* One screen-space crop for the visible Image Extend pixels. Keep the previous
+   * crop only for interactive reprojection. Never change Z or the vector pass. */
+  struct ExtensionMotion {
+    Texture current{"NPR.Motion"};
+    Texture previous{"NPR.MotionHistory"};
+    Texture dummy{"NPR.MotionDummy"};
+    gpu::Texture *input = nullptr;
+    gpu::Texture *history = nullptr;
+    int2 origin = int2(-1);
+    int2 history_origin = int2(-1);
+
+    void begin_sample();
+    void allocate(int2 offset, int2 size);
+    void finish_sample(bool keep_history);
+  } extension_motion;
   TextureFromPool raycast_depth_tx;
   TextureFromPool object_id_tx;
   TextureFromPool hwrt_receiver_id_tx;

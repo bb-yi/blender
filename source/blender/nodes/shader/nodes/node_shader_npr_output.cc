@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "BKE_node_runtime.hh"
+#include "BKE_node_tree_interface.hh"
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
@@ -29,6 +31,8 @@ class NPRColorOrImage : public decl::Color {
 static void node_declare(NodeDeclarationBuilder &b)
 {
   b.add_input<NPRColorOrImage>("Color"_ustr).hide_value();
+  b.add_input<decl::Float>("Alpha"_ustr).default_value(1.0f).min(0).max(1).subtype(PROP_FACTOR)
+      .description("Output opacity. For an image input, an unlinked factor scales its opacity");
 }
 
 static bool input_link_is_image(const bNode &node)
@@ -44,9 +48,10 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
                                       GPUNodeStack *in,
                                       GPUNodeStack * /*out*/)
 {
+  const bool local = GPU_material_npr_capture_stage(mat) != 0;
   GPUNodeLink *outlink_npr = nullptr;
   if (!in[0].link) {
-    return true;
+    in[0].link = GPU_constant(in[0]);
   }
 
   const eNodeSocketDatatype input_socket_type = input_link_is_image(*node) ?
@@ -71,8 +76,33 @@ static int node_shader_gpu_npr_output(GPUMaterial *mat,
   }
 
   if (outlink_npr != nullptr) {
-    /* The GPU tree is already inlined, including group sockets and reroutes. */
+    /* World NPR has its own background transmittance convention. */
+    if (!GPU_material_get_material(mat)) {
+      GPU_material_output_npr(mat, outlink_npr);
+      return true;
+    }
+    /* Capture preserves the entire RGBA value. At the final surface a color wire
+     * supplies RGB and the explicit alpha socket supplies opacity. Direct image
+     * connections retain their own opacity unless explicitly overridden. */
+    const bNode *original = node->runtime->original;
+    const float replace_alpha = float(original && original->type_legacy == SH_NODE_NPR_OUTPUT &&
+                                      (input_socket_type != SOCK_IMAGE ||
+                                       original->input_socket(1).is_logically_linked()));
     const bNodeLink *link = node->inputs.first()->link;
+    const float premultiply = local ? 0.0f : 1.0f;
+    const float premultiplied = float(input_socket_type == SOCK_IMAGE && link &&
+                                      link->fromnode->type_legacy == SH_NODE_NPR_REFRACTION);
+    GPUNodeLink *alpha = in[1].link ? in[1].link : GPU_constant(in[1]);
+    if (!GPU_link(mat, "npr_rgba", outlink_npr, alpha, GPU_constant(&replace_alpha),
+                  GPU_constant(&premultiply), GPU_constant(&premultiplied), &outlink_npr)) {
+      return false;
+    }
+    if (local) {
+      GPU_material_flag_set(mat, GPU_MATFLAG_FILTER_MATERIAL);
+      GPU_material_output_filter_item(mat, 0, outlink_npr);
+      return true;
+    }
+    /* The GPU tree is already inlined, including group sockets and reroutes. */
     if (link && link->fromnode->type_legacy == SH_NODE_NPR_SCREEN_DISPLACE) {
       GPU_material_npr_features_add(mat, GPU_MAT_NPR_SCREEN_DISPLACE);
     }

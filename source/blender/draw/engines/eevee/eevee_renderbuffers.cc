@@ -66,8 +66,53 @@ void RenderBuffers::init()
   data.line_aov_marker_info = int4(-1, 0, 0, 0);
 }
 
+void RenderBuffers::ExtensionMotion::begin_sample()
+{
+  dummy.ensure_2d(gpu::TextureFormat::UINT_32, int2(1),
+                  GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  input = dummy.gpu_texture();
+  history = previous.is_valid() ? previous.gpu_texture() : input;
+  origin = int2(-1);
+}
+
+void RenderBuffers::ExtensionMotion::allocate(const int2 offset, const int2 size)
+{
+  current.ensure_2d(gpu::TextureFormat::UINT_32, size,
+                    GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  current.clear(uint4(0));
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  input = current.gpu_texture();
+  origin = offset;
+}
+
+void RenderBuffers::ExtensionMotion::finish_sample(const bool keep_history)
+{
+  if (std::getenv("BLENDER_NPR_GRAPH_STATS")) {
+    const auto pixels = [](gpu::Texture *tx) -> size_t {
+      return size_t(GPU_texture_width(tx)) * GPU_texture_height(tx);
+    };
+    fprintf(stderr, "NPR_MOTION current_bytes=%zu history_bytes=%zu reproject=%d\n",
+            origin.x < 0 ? size_t(0) : 4 * pixels(input),
+            history_origin.x < 0 ? size_t(0) : 4 * pixels(history), int(keep_history));
+  }
+  if (keep_history && origin.x >= 0) {
+    Texture::swap(current, previous);
+    history_origin = origin;
+  }
+  else {
+    history_origin = int2(-1);
+    previous.free();
+    if (origin.x < 0) {
+      current.free();
+    }
+  }
+  input = history = dummy.gpu_texture();
+  origin = int2(-1);
+}
+
 int RenderBuffers::acquire(int2 extent)
 {
+  extension_motion.begin_sample();
   const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
 
   extent_ = extent;
@@ -96,7 +141,8 @@ int RenderBuffers::acquire(int2 extent)
 
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
-  const bool use_prepass_normal = inst_.pipelines.has_raycast || inst_.outline.enabled() ||
+  const bool use_prepass_normal = inst_.pipelines.needs_npr_normal || inst_.pipelines.has_raycast ||
+                                  inst_.outline.enabled() ||
                                   inst_.decals.has_draws() ||
                                   inst_.lights.needs_front_light_shader() ||
                                   inst_.pipelines.deferred.has_world_surface() ||
@@ -117,7 +163,7 @@ int RenderBuffers::acquire(int2 extent)
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
   }
   raycast_use_prepass();
-  if (inst_.raytracing.use_hardware_shadows() || inst_.pipelines.deferred.uses_screen_displace()) {
+  if (inst_.raytracing.use_hardware_shadows() || inst_.pipelines.needs_prepass_instance_id()) {
     const bool needed = inst_.pipelines.needs_prepass_instance_id();
     hwrt_receiver_id_tx.acquire_2d(needed ? extent : int2(1),
                                     inst_.pipelines.has_hardware_receiver_depth ?
@@ -153,6 +199,8 @@ int RenderBuffers::acquire(int2 extent)
     data.emission_id = color_len++;
   }
 
+  /* Surface capture layers are addressed from the end, independently of AOV ordering. */
+  color_len += inst_.pipelines.deferred.local_surface_layers();
   created += rp_color_tx.ensure_2d_array(color_format,
                                          (color_len > 0) ? extent : int2(1),
                                          math::max(1, color_len),

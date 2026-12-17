@@ -6,6 +6,7 @@
 
 #include "draw_math_geom.bsl.hh"
 #include "eevee_motion_blur_shared.hh"
+#include "eevee_npr_motion_lib.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_velocity.bsl.hh"
@@ -85,6 +86,8 @@ template<enum TextureWriteFormat velocity_format> struct Resources {
   [[resource_table]] CameraVelocity camera;
 
   [[uniform(0)]] const MotionBlurData &motion_blur_buf;
+  [[specialization_constant(false)]] bool use_extension;
+  [[sampler(3)]] usampler2D extension_tx;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[image(0, read_write, velocity_format)]] image2D velocity_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_tiles_img;
@@ -150,6 +153,23 @@ void flatten_comp([[resource_table]] Resources<velocity_format> &srt,
   float2 uv = (float2(texel) + 0.5f) / render_size;
   float depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
   float4 motion = srt.camera.resolve_local(view, imageLoad(srt.velocity_img, texel), uv, depth);
+  /* Every source is inside the crop. Keep it read-only across workgroups and
+   * retain the normal in-place camera resolve everywhere else. */
+  bool in_crop = srt.use_extension &&
+                 npr_motion::contains_texel(srt.extension_tx, srt.motion_blur_buf.extension_origin, texel);
+  if (in_crop) {
+    uint guide = texelFetch(srt.extension_tx, texel - srt.motion_blur_buf.extension_origin, 0).r;
+    if (guide != 0u) {
+      int2 q = npr_motion::source_texel(guide, texel);
+      float z = reverse_z::read(texelFetch(srt.depth_tx, q, 0).r);
+      if (z <= depth) {
+        float2 source_uv = (float2(q) + 0.5f) / render_size;
+        float4 source_motion = srt.camera.resolve_local(
+            view, imageLoad(srt.velocity_img, q), source_uv, z);
+        motion = mix(motion, source_motion, npr_motion::opacity(guide));
+      }
+    }
+  }
   if constexpr (velocity_format == SFLOAT_16_16) {
     /* imageLoad does not perform the swizzling like sampler does. Do it manually. */
     motion = motion.xyxy;
@@ -158,7 +178,9 @@ void flatten_comp([[resource_table]] Resources<velocity_format> &srt,
   /* Store resolved velocity to speedup the gather pass. Out of bounds writes are ignored.
    * Unfortunately, we cannot convert to pixel space here since it is also used by TAA and the
    * motion blur needs to remain optional. */
-  imageStore(srt.velocity_img, int2(global_id.xy), velocity::pack(motion));
+  if (!in_crop) {
+    imageStore(srt.velocity_img, int2(global_id.xy), velocity::pack(motion));
+  }
   /* Clip velocity to viewport bounds (in NDC space). */
   float2 line_clip;
   line_clip.x = line_unit_square_intersect_dist_safe(uv * 2.0f - 1.0f, motion.xy * 2.0f);
@@ -353,20 +375,56 @@ struct Accumulator {
 
 struct Resources {
   [[uniform(0)]] const MotionBlurData &motion_blur_buf;
+  [[specialization_constant(false)]] bool use_extension;
+  [[sampler(3)]] usampler2D extension_tx;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[sampler(1)]] sampler2D velocity_tx;
+  [[resource_table]] CameraVelocity camera;
   [[sampler(2)]] sampler2D in_color_tx;
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_tiles_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_color_img;
 
-  /* Converts uv velocity into pixel space. Assumes velocity_tx is the same resolution as the
-   * target post-FX frame-buffer. */
-  float4 motion_blur_sample_velocity(float2 uv)
+  /* Only velocity and depth follow the winning surface. Color is always gathered
+   * from the actual screen pixel, including its original alpha composite. */
+  float4 sample_motion_depth(ViewMatrices view, float2 uv, float &depth)
   {
-    /* We can load velocity without velocity_resolve() since we resolved during the flatten pass.
-     */
-    float4 velocity = velocity::unpack(texture(velocity_tx, uv));
-    return velocity * float2(textureSize(velocity_tx, 0)).xyxy * motion_blur_buf.motion_scale.xxyy;
+    float2 size = float2(textureSize(velocity_tx, 0));
+    float4 motion;
+    int2 p = clamp(int2(uv * size), int2(0), int2(size) - 1);
+    if (use_extension && npr_motion::contains_texel(extension_tx, motion_blur_buf.extension_origin, p)) {
+      depth = reverse_z::read(texelFetch(depth_tx, p, 0).r);
+      uint guide = texelFetch(extension_tx, p - motion_blur_buf.extension_origin, 0).r;
+      float weight = 0.0f;
+      float source_depth = depth;
+      float4 source_motion = float4(0.0f);
+      if (guide != 0u) {
+        int2 q = npr_motion::source_texel(guide, p);
+        float z = reverse_z::read(texelFetch(depth_tx, q, 0).r);
+        if (z <= depth) {
+          source_depth = z;
+          weight = npr_motion::opacity(guide);
+          source_motion = camera.resolve_local(
+              view, texelFetch(velocity_tx, q, 0), (float2(q) + 0.5f) / size, z);
+          if (weight >= 1.0f) {
+            depth = z;
+            return source_motion * size.xyxy * motion_blur_buf.motion_scale.xxyy;
+          }
+        }
+      }
+      motion = camera.resolve_local(
+          view, texelFetch(velocity_tx, p, 0), (float2(p) + 0.5f) / size, depth);
+      if (weight > 0.0f) {
+        motion = mix(motion, source_motion, weight);
+        if (weight >= 0.5f) {
+          depth = source_depth;
+        }
+      }
+    }
+    else {
+      depth = reverse_z::read(textureLod(depth_tx, uv, 0.0f).r);
+      motion = velocity::unpack(texture(velocity_tx, uv));
+    }
+    return motion * size.xyxy * motion_blur_buf.motion_scale.xxyy;
   }
 
   float2 spread_compare(float center_motion_length,
@@ -416,12 +474,12 @@ struct Resources {
                      Accumulator &accum)
   {
     float2 sample_uv = screen_uv - offset * motion_blur_buf.target_size_inv;
-    float4 sample_vectors = motion_blur_sample_velocity(sample_uv);
+    float sample_depth;
+    float4 sample_vectors = sample_motion_depth(view, sample_uv, sample_depth);
     float2 sample_motion = (next) ? sample_vectors.zw : sample_vectors.xy;
     /* Clamp to the same radius as the sampling offset (see gather_blur()). */
     float max_offset = motion_blur_buf.motion_max_offset_px;
     float sample_motion_len = clamp_motion_and_get_length(max_offset, sample_motion);
-    float sample_depth = reverse_z::read(textureLod(depth_tx, sample_uv, 0.0f).r);
     float4 sample_color = textureLod(in_color_tx, sample_uv, 0.0f);
 
     sample_depth = view.depth_screen_to_view(sample_depth);
@@ -523,9 +581,9 @@ void gather_comp([[resource_table]] Resources &srt,
   const ViewMatrices view = views.get(0);
 
   /* Data of the center pixel of the gather (target). */
-  float center_depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
+  float center_depth;
+  float4 center_motion = srt.sample_motion_depth(view, uv, center_depth);
   center_depth = view.depth_screen_to_view(center_depth);
-  float4 center_motion = srt.motion_blur_sample_velocity(uv);
 
   float4 center_color = textureLod(srt.in_color_tx, uv, 0.0f);
 

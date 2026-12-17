@@ -13,7 +13,9 @@
 
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
+#include "draw_pass.hh"
 
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 
 #include "GPU_material.hh"
@@ -39,12 +41,21 @@ using FilterGraphInputHandleBuf =
     draw::UniformArrayBuffer<FilterGraphInputHandleData, FILTER_GRAPH_INPUT_MAX>;
 class Instance;
 
+struct NPRRegionTiles {
+  uint resource_id = 0;
+  draw::StorageArrayBuffer<uint, 4, true> active{"NPR.Region.ActiveTiles"};
+  DrawIndirectBuf command{"NPR.Region.Draw"};
+};
+
 class FilterMaterialModule {
  private:
   struct FilterPassEntry {
     const bNode *graph_node = nullptr;
     blender::Material *material = nullptr;
     GPUMaterial *gpumat = nullptr;
+    Span<gpu::Texture *> region_inputs;
+    float4 grid = float4(1, 1, 0, 0);
+    Span<gpu::Texture *> additional_inputs;
     bool uses_aov_input = false;
     bool uses_aov_output = false;
     bool uses_filter_object_mask = false;
@@ -66,6 +77,7 @@ class FilterMaterialModule {
   Instance &inst_;
 
   blender::Vector<FilterPassEntry> entries_;
+  Framebuffer local_fb_ = {"NPR.Graph.Pass"};
   Framebuffer framebuffer_ = {"FilterMaterial.Framebuffer"};
   Framebuffer geometry_line_input_fb_ = {"FilterMaterial.GeometryLines"};
   Texture ping_tx_ = {"FilterMaterial.Ping"};
@@ -91,7 +103,22 @@ class FilterMaterialModule {
                                  int2 extent,
                                  int layers);
   void update_filter_object_mask_buffer(GPUMaterial *gpumat);
-  bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry);
+  bool sync_pass_entry(blender::Material *material, FilterPassEntry &entry,
+                       bNodeTree *tree = nullptr, uint32_t stage = 0, int extra_inputs = 0);
+  void draw_filter(draw::View &view,
+                   const FilterPassEntry &entry,
+                   gpu::Texture *scene_color_tx,
+                   gpu::Texture *aov_color_tx,
+                   gpu::Texture *aov_value_tx,
+                   int2 pass_extent,
+                   Texture &graph_input_tx,
+                   Texture &output_tx,
+                   int2 origin,
+                   bool local_domain,
+                   int2 local_extent = int2(0),
+                   gpu::Texture *coverage = nullptr,
+                   gpu::Texture *offsets = nullptr,
+                   NPRRegionTiles *tiles = nullptr);
 
  public:
   FilterMaterialModule(Instance &inst) : inst_(inst) {}
@@ -99,6 +126,13 @@ class FilterMaterialModule {
   void init();
   void begin_sync();
   void end_sync() {}
+  GPUMaterial *sync_local_pass(blender::Material *material, bNodeTree *tree, uint32_t stage,
+                               int extra_inputs);
+  void render_local_pass(draw::View &view, GPUMaterial *material, gpu::Texture *snapshot,
+                         Span<FilterGraphInputHandleData> inputs, Texture &source, Texture &target,
+                         gpu::Texture *coverage, gpu::Texture *offsets, int2 origin, int2 size,
+                         int2 resolution, float4 grid, NPRRegionTiles &tiles, Span<gpu::Texture *> region_inputs,
+                         Span<gpu::Texture *> additional_inputs);
 
   bool uses_aov() const;
   bool uses_aov_name(const char *name) const;

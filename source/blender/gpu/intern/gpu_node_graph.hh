@@ -297,6 +297,7 @@ struct GPUNodeGraph {
 void gpu_nodes_tag(GPUNodeGraph *graph, GPUNodeLink *link_start, GPUNodeTag tag);
 void gpu_node_link_discard(GPUNodeLink *link);
 void gpu_node_graph_prune_unused(GPUNodeGraph *graph);
+bool gpu_node_graph_capture_attributes(GPUNodeGraph &graph, Span<const GPUMaterialAttribute *> attributes);
 void gpu_node_graph_finalize_uniform_attrs(GPUNodeGraph *graph);
 
 /**

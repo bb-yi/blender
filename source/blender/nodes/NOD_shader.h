@@ -14,6 +14,9 @@
 
 namespace blender {
 namespace nodes {
+namespace npr {
+struct Plan;
+}
 struct InlineShaderNodeTreeParams;
 const char *shader_numeric_link_error(const bNodeLink &link);
 }
@@ -90,7 +93,8 @@ struct bNodeTree *npr_tree_get(struct bNodeTree *ntree);
 struct bNodeTree *npr_tree_get_from_mat(struct Material *material);
 struct bNodeTree *ntreeGPUNPRNodes(struct bNodeTree *material_tree,
                                    struct GPUMaterial *mat,
-                                   nodes::InlineShaderNodeTreeParams &inline_params);
+                                   nodes::InlineShaderNodeTreeParams &inline_params,
+                                   const nodes::npr::Plan *capture_plan);
 void ntreeGPULightShaderNodes(struct bNodeTree *localtree, struct GPUMaterial *mat);
 
 /**

@@ -670,7 +670,7 @@ class ShaderNodesInliner {
                                                          this->get_next_node_identifier(),
                                                          socket_map);
         copied_node->parent = nullptr;
-        if (src_node.node == params_.gbuffer_output) {
+        if (src_node.node == params_.gbuffer_output || src_node->is_type("ShaderNodeNPR_Output"_ustr)) {
           copied_node->runtime->original = src_node->runtime->original ?
                                                src_node->runtime->original :
                                                const_cast<bNode *>(src_node.node);
@@ -1024,6 +1024,18 @@ class ShaderNodesInliner {
         this->store_socket_value_dangling(socket);
       }
       return;
+    }
+    /* A repeat may be unrolled before capture planning. Validate in the authored
+     * context so inlining a group or changing a loop count cannot hide a boundary. */
+    if (ELEM(node->type_legacy, SH_NODE_NPR_CAPTURE_IMAGE, SH_NODE_NPR_IMAGE_EXTEND)) {
+      for (const ComputeContext *context = node.context; context; context = context->parent()) {
+        if (!dynamic_cast<const bke::GroupNodeComputeContext *>(context)) {
+          params_.r_error_messages.append(
+              {node.node, TIP_("Capture images outside repeat and closure zones"),
+               NodeWarningType::Error, true});
+          break;
+        }
+      }
     }
     if (node->type_legacy == SH_NODE_PORTAL_OUT) {
       this->handle_output_socket__portal_out(socket);
