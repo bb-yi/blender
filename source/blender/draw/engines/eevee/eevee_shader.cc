@@ -841,12 +841,15 @@ bool ShaderModule::request_specializations(bool block_until_ready,
         const auto pipeline = GPU_backend_get_type() == GPU_BACKEND_VULKAN ?
                                   deferred_pipeline_state(DEFERRED_LIGHT_SINGLE) :
                                   nullptr;
+        gpu::Shader *shaders[3];
         for (int i : IndexRange(3)) {
-          gpu::Shader *shader = static_shader_get(eShaderType(DEFERRED_LIGHT_SINGLE + i));
-          if (shader == nullptr) {
+          shaders[i] = static_shader_get(eShaderType(DEFERRED_LIGHT_SINGLE + i));
+          if (shaders[i] == nullptr) {
             return handles;
           }
+        }
 
+        for (gpu::Shader *shader : shaders) {
           ShaderSpecialization specialization;
           specialization.shader = shader;
           specialization.graphics_pipeline = pipeline;
