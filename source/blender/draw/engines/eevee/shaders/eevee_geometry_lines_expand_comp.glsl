@@ -61,7 +61,7 @@ float3 line_point(GeometryLinePartData part, GeometryLineBrushData brush, float 
   float offset = brush.deformation.y + (line_noise(seed + 131u) * 2.0f - 1.0f) * brush.wave_options.z;
   float legacy_offset = 0.0f;
   if (brush.wave_options.y != 0.0f) {
-    offset += line_pixel_wave(brush, arc, p.xy, seed);
+    offset += line_pixel_wave(brush, arc, p.xy - float(film_overscan), seed);
   }
   else {
     /* Keep the original per-stroke cycle/noise pattern for saved legacy brushes. */
@@ -79,7 +79,7 @@ float3 line_point(GeometryLinePartData part, GeometryLineBrushData brush, float 
     else if (valid) {
       float2 uv;
       if (map.rotation.z == 1.0f) {
-        uv = float2(p.x / float(line_extent.x), 1.0f - p.y / float(line_extent.y));
+        uv = line_film_uv(p.xy, line_extent, film_overscan);
       }
       else {
         float q = mix(part.distortion_uv_a.z, part.distortion_uv_b.z, t);
@@ -139,7 +139,7 @@ void main()
                 (brush.variation.x + part.a.w) * 0.01745329252f;
   uint tip_layer = part.meta.y >> 8u;
   if (!simple && brush.curve_options.w == 2) {
-    float2 point = float2(a.x, float(line_extent.y) - a.y);
+    float2 point = float2(a.x, float(line_extent.y) - a.y) - float(film_overscan);
     uint random = line_tip_random_entry(uint((int(point.y) * 2697 + int(point.x)) * 3));
     uint warmup = uint(int(point.x - point.y)) & 3u;
     for (uint i = 0u; i < warmup; i++) { random = line_tip_random_next(random); }
@@ -183,7 +183,7 @@ void main()
         float2 uv;
         if (map.rotation.z == 1.0f) {
           float2 pixel = end == 0 ? a.xy : b.xy;
-          uv = float2(pixel.x / float(line_extent.x), 1.0f - pixel.y / float(line_extent.y));
+          uv = line_film_uv(pixel, line_extent, film_overscan);
         }
         else {
           float q = mix(part.width_uv_a.z, part.width_uv_b.z, t);

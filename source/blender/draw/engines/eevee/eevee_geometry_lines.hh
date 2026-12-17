@@ -32,6 +32,7 @@ class GeometryLineModule {
   gpu::Texture *composite(draw::View &view, gpu::Texture *scene);
   gpu::Texture *texture() const;
   gpu::Texture *pass_texture() const;
+  gpu::Texture *film_pass_texture();
   gpu::Texture *depth_texture() const;
   gpu::Texture *velocity_texture() const;
   float *read_pass();

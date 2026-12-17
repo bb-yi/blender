@@ -638,6 +638,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        FILM_CRYPTOMATTE_POST,
                                        FILM_FRAG,
                                        FILM_PASS_CONVERT_COMBINED,
+                                       FILM_PASS_CONVERT_COMBINED_32,
                                        FILM_PASS_CONVERT_DEPTH,
                                        FILM_PASS_CONVERT_VALUE,
                                        FILM_PASS_CONVERT_COLOR,
@@ -903,6 +904,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_film_frag";
     case FILM_PASS_CONVERT_COMBINED:
       return "eevee_film_pass_convert_combined";
+    case FILM_PASS_CONVERT_COMBINED_32:
+      return "eevee_film_pass_convert_combined_32";
     case FILM_PASS_CONVERT_DEPTH:
       return "eevee_film_pass_convert_depth";
     case FILM_PASS_CONVERT_VALUE:

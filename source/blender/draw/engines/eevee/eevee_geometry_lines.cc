@@ -189,15 +189,15 @@ struct StrokeTipParameters {
 };
 
 StrokeTipParameters stroke_tip_parameters(const glines::Stroke &stroke, const glines::Brush &brush,
-                                          int group, int copy, int height)
+                                          int group, int copy, int2 extent, int film_overscan)
 {
   uint32_t state = uint32_t(brush.seed) + uint32_t(group) * 1023u;
   /* One generator step per copy, followed by the spatial generator's nine warm-up steps. */
   for (int i = 0; i < copy + 10; i++) { state = tip_random_next(state); }
   const double3 &first = stroke.parts.front().segment.a;
   const double3 &last = stroke.parts.back().segment.b;
-  float2 a(float(first.x), float(height - first.y));
-  float2 b(float(last.x), float(height - last.y));
+  float2 a = float2(first.x, extent.y - first.y) - film_overscan;
+  float2 b = float2(last.x, extent.y - last.y) - film_overscan;
   if (stroke.closed) {
     b = a + float2(2);
     a -= float2(2);
@@ -488,11 +488,13 @@ struct GeometryLineModule::Impl {
   bool has_previous_projection = false;
   std::atomic<bool> cancelled{false};
   int2 extent = int2(1);
+  int film_overscan = 0;
 
   draw::Texture color_tx = {"GeometryLines.Color"};
   draw::Texture depth_tx = {"GeometryLines.Depth"};
   draw::Texture velocity_tx = {"GeometryLines.Velocity"};
   draw::Texture composite_tx = {"GeometryLines.Composite"};
+  draw::Texture film_pass_tx = {"GeometryLines.FilmPass"};
   draw::Texture processed_tx = {"GeometryLines.CameraEffects"};
   draw::Texture raw_accum_tx = {"GeometryLines.RawAccumulation"};
   draw::Texture processed_accum_tx = {"GeometryLines.ProcessedAccumulation"};
@@ -707,6 +709,7 @@ struct GeometryLineModule::Impl {
         depth_tx.free();
         velocity_tx.free();
         composite_tx.free();
+        film_pass_tx.free();
         processed_tx.free();
         preview_depth_tx.free();
         coverage_mask_fb.ensure();
@@ -819,6 +822,15 @@ struct GeometryLineModule::Impl {
     }
   }
 
+  float line_width_scale() const
+  {
+    if (graph.relative_width) {
+      return graph.width_scale * inst.film.film_extent_get().x /
+             std::max(graph.reference_width, 1.0f);
+    }
+    return graph.width_scale;
+  }
+
   void paint(draw::View &view)
   {
     drawing_instances = 0;
@@ -847,7 +859,7 @@ struct GeometryLineModule::Impl {
       GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
       return;
     }
-    const float scale = graph.width_scale * (graph.relative_width ? extent.x / std::max(graph.reference_width, 1.0f) : 1.0f);
+    const float scale = line_width_scale();
     const int samples = quick ? 1 : std::clamp(graph.samples, 1, 4);
     const bool has_sample_masks = samples > 1 && std::any_of(
         result->strokes.begin(), result->strokes.end(), [&](const auto &stroke) {
@@ -1125,6 +1137,7 @@ struct GeometryLineModule::Impl {
           draw.bind_texture("coverage_tx", guide_pass && mapped ? coverage_mask_tx.gpu_texture() : white_tx.gpu_texture());
           draw.bind_texture("preview_depth_tx", preview_depth_tx.is_valid() ? preview_depth_tx.gpu_texture() : white_tx.gpu_texture());
           draw.push_constant("line_extent", extent);
+          draw.push_constant("film_overscan", film_overscan);
           draw.push_constant("instance_start", range.start);
           draw.push_constant("antialiasing", graph.antialiasing);
           draw.push_constant("quick_preview", quick && preview_depth_tx.is_valid());
@@ -1339,6 +1352,7 @@ struct GeometryLineModule::Impl {
       expand.push_constant("width_scale", scale);
       expand.push_constant("world_from_clip", world_from_clip);
       expand.push_constant("line_extent", extent);
+      expand.push_constant("film_overscan", film_overscan);
       expand.push_constant("raster_response", graph.antialiasing > 0);
       expand.push_constant("raster_antialiasing", graph.antialiasing);
       expand.dispatch(int((instance_count + 63) / 64));
@@ -1370,7 +1384,8 @@ struct GeometryLineModule::Impl {
       for (int copy = 0; copy < brush.copies; copy++) {
         const StrokeTipParameters tip = brush.mode != 0 &&
                                                (brush.procedural_tip() || brush.angle_random != 0) ?
-            stroke_tip_parameters(*stroke, brush, stroke->brush, copy, extent.y) : StrokeTipParameters{};
+            stroke_tip_parameters(*stroke, brush, stroke->brush, copy, extent, film_overscan) :
+            StrokeTipParameters{};
         for (int i = 0; i < int(stroke->parts.size()); i++) {
           const glines::StrokePart &part = stroke->parts[i];
           const auto &segment = part.segment;
@@ -1633,8 +1648,12 @@ struct GeometryLineModule::Impl {
     if (!enabled || !geometry) { return; }
     if (raw_reference && !raw_reference->color_tx.is_valid()) { raw_reference->render(view); }
     render_view = &view;
-    extent = inst.film.film_extent_get();
-    if (extent.x <= 0 || extent.y <= 0) { return; }
+    const int2 film_extent = inst.film.film_extent_get();
+    if (film_extent.x <= 0 || film_extent.y <= 0) { return; }
+    /* Use the same padded projection and pixel grid as the scene. Crop only when presenting
+     * or exporting the Film result; Pre-FX and Filter Graph still consume the padded image. */
+    film_overscan = inst.film.film_overscan_get();
+    extent = film_extent + 2 * film_overscan;
     glines::Camera camera;
     camera.extent = extent;
     camera.position = double3(view.location());
@@ -1658,7 +1677,7 @@ struct GeometryLineModule::Impl {
     world_from_clip = float4x4(math::invert(camera.projection));
     camera.use_previous_geometry = !reference_camera && geometry->revision != last_geometry_revision;
     double margin = 0;
-    const double width_scale = graph.width_scale * (graph.relative_width ? extent.x / std::max(graph.reference_width, 1.0f) : 1.0f);
+    const double width_scale = line_width_scale();
     float maximum_type_scale = 1;
     for (const auto &rule : graph.rules) {
       for (float scale : rule.width_scale) { maximum_type_scale = std::max(maximum_type_scale, scale); }
@@ -1678,6 +1697,7 @@ struct GeometryLineModule::Impl {
       signature = hash_value(signature, camera.use_previous_geometry);
     }
     signature = hash_value(signature, extent);
+    signature = hash_value(signature, film_overscan);
     signature = hash_value(signature, camera.clip_margin);
     const uint64_t visibility_key = signature;
     signature = hash_value(signature, graph.connection_signature);
@@ -1821,9 +1841,37 @@ gpu::Texture *GeometryLineModule::pass_texture() const
 }
 gpu::Texture *GeometryLineModule::depth_texture() const { return impl_->depth_tx.is_valid() ? impl_->depth_tx.gpu_texture() : nullptr; }
 gpu::Texture *GeometryLineModule::velocity_texture() const { return impl_->velocity_tx.is_valid() ? impl_->velocity_tx.gpu_texture() : nullptr; }
+gpu::Texture *GeometryLineModule::film_pass_texture()
+{
+  gpu::Texture *input = pass_texture();
+  if (!input || impl_->film_overscan == 0) {
+    impl_->film_pass_tx.free();
+    return input;
+  }
+
+  const int2 extent = impl_->inst.film.film_extent_get();
+  const gpu::TextureFormat format = GPU_texture_format(input);
+  impl_->film_pass_tx.ensure_2d(
+      format, extent, GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  draw::PassSimple pass("GeometryLines.CropFilmPass");
+  pass.init();
+  pass.shader_set(impl_->inst.shaders.static_shader_get(
+      format == gpu::TextureFormat::SFLOAT_32_32_32_32 ? FILM_PASS_CONVERT_COMBINED_32 :
+                                                       FILM_PASS_CONVERT_COMBINED));
+  pass.push_constant("offset", int2(-impl_->film_overscan));
+  pass.bind_texture("input_tx", input);
+  pass.bind_image("output_img", impl_->film_pass_tx);
+  pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  pass.dispatch(math::divide_ceil(extent, int2(FILM_GROUP_SIZE)));
+  pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_TEXTURE_UPDATE);
+  impl_->inst.manager->submit(pass);
+  return impl_->film_pass_tx;
+}
+
 float *GeometryLineModule::read_pass()
 {
-  return pass_texture() ? static_cast<float *>(GPU_texture_read(pass_texture(), GPU_DATA_FLOAT, 0)) : nullptr;
+  gpu::Texture *film = film_pass_texture();
+  return film ? static_cast<float *>(GPU_texture_read(film, GPU_DATA_FLOAT, 0)) : nullptr;
 }
 
 void GeometryLineModule::present(draw::View &view)
@@ -1867,6 +1915,7 @@ void GeometryLineModule::present(draw::View &view)
   pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ALPHA_PREMUL);
   pass.shader_set(impl_->present_shader);
   pass.bind_texture("line_tx", impl_->display_texture());
+  pass.push_constant("film_overscan", impl_->film_overscan);
   pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   impl_->inst.manager->submit(pass, view);
   if (impl_->timing_enabled) { impl_->publish_timing(repainted, elapsed_ms(timing_start)); }
@@ -1883,6 +1932,7 @@ gpu::Texture *GeometryLineModule::composite(draw::View &view, gpu::Texture *scen
   pass.shader_set(impl_->composite_shader);
   pass.bind_texture("scene_tx", scene);
   pass.bind_texture("line_tx", impl_->display_texture());
+  pass.push_constant("film_overscan", impl_->film_overscan);
   pass.bind_image("output_img", impl_->composite_tx);
   pass.dispatch(int2((extent.x + 15) / 16, (extent.y + 15) / 16));
   impl_->inst.manager->submit(pass, view);

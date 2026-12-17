@@ -417,9 +417,7 @@ void Camera::sync()
   int2 display_extent = inst_.film.display_extent_get();
   int2 film_extent = inst_.film.film_extent_get();
   int2 film_offset = inst_.film.film_offset_get();
-  /* Over-scan in film pixel. Not the same as `render_overscan_get`.
-   * Panoramic camera render through per-face subviews so this isn't applicable */
-  int film_overscan = this->is_panoramic() ? 0 : Film::overscan_pixels_get(overscan_, film_extent);
+  const int film_overscan = inst_.film.film_overscan_get();
 
   rcti film_rect;
   BLI_rcti_init(&film_rect,

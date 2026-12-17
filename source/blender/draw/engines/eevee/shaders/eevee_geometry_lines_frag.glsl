@@ -226,7 +226,7 @@ void main()
       valid = false; /* The attribute has already been applied; no image lookup. */
     }
     else if (map.rotation.z == 1.0f) {
-      uv = float2(pixel.x / float(line_extent.x), 1.0f - pixel.y / float(line_extent.y));
+      uv = line_film_uv(pixel, line_extent, film_overscan);
     }
     else {
       float4 a = source_parts[instance.meta.z].color_uv_a;

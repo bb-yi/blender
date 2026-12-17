@@ -1580,6 +1580,11 @@ void Film::capture_pre_fx(View &view, gpu::Texture *input_tx, gpu::Texture *outl
   }
 }
 
+int Film::film_overscan_get() const
+{
+  return inst_.camera.is_panoramic() ? 0 : overscan_pixels_get(inst_.camera.overscan(), data_.extent);
+}
+
 void Film::write_viewport_compositor_passes()
 {
   this->cryptomatte_sort();
@@ -1628,7 +1633,7 @@ void Film::write_viewport_compositor_passes()
   }
 
   if (inst_.view_layer->eevee.use_pass_geometry_line) {
-    if (gpu::Texture *line = inst_.geometry_lines.texture()) {
+    if (gpu::Texture *line = inst_.geometry_lines.film_pass_texture()) {
       draw::TextureFromPool &output = DRW_viewport_pass_texture_get("Geometry Line");
       output.acquire_2d(this->display_extent, GPU_texture_format(line));
       PassSimple pass("Film.WriteGeometryLine");

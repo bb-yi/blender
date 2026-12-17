@@ -1726,6 +1726,12 @@ struct ConvertCombined {
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D output_img;
 };
 
+struct ConvertCombined32 {
+  [[push_constant]] const int2 offset;
+  [[sampler(0)]] sampler2D input_tx;
+  [[image(0, write, SFLOAT_32_32_32_32)]] image2D output_img;
+};
+
 /* The depth pass is stored into its own 2D texture with a format of SFLOAT_32. */
 struct ConvertDepth {
   [[push_constant]] const int2 offset;
@@ -1787,6 +1793,7 @@ void pass_convert([[resource_table]] ResourceT &srt,
 }
 
 template void pass_convert<ConvertCombined, false>(ConvertCombined &, const uint3);
+template void pass_convert<ConvertCombined32, false>(ConvertCombined32 &, const uint3);
 template void pass_convert<ConvertDepth, false>(ConvertDepth &, const uint3);
 template void pass_convert<ConvertValue, true>(ConvertValue &, const uint3);
 template void pass_convert<ConvertColor, true>(ConvertColor &, const uint3);
@@ -1816,6 +1823,8 @@ PipelineGraphic eevee_film_copy_frag(eevee::film::fullscreen_vert,
 
 PipelineCompute eevee_film_pass_convert_combined(
     eevee::film::pass_convert<eevee::film::ConvertCombined, false>);
+PipelineCompute eevee_film_pass_convert_combined_32(
+    eevee::film::pass_convert<eevee::film::ConvertCombined32, false>);
 PipelineCompute eevee_film_pass_convert_depth(
     eevee::film::pass_convert<eevee::film::ConvertDepth, false>);
 PipelineCompute eevee_film_pass_convert_value(

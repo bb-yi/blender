@@ -4,6 +4,18 @@
 
 #pragma once
 
+float2 line_film_uv(float2 pixel, int2 line_extent, int film_overscan)
+{
+  float2 uv = (pixel - float(film_overscan)) / float2(line_extent - 2 * film_overscan);
+  return float2(uv.x, 1.0f - uv.y);
+}
+
+float2 line_render_uv(float2 film_uv, int2 line_extent, int film_overscan)
+{
+  return (film_uv * float2(line_extent - 2 * film_overscan) + float(film_overscan)) /
+         float2(line_extent);
+}
+
 uint line_tip_random_next(uint state)
 {
   return (state * 2061u + 7u) & 65535u;

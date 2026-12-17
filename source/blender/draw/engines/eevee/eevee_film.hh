@@ -222,6 +222,9 @@ class Film {
     return data_.overscan;
   }
 
+  /** Padding at Film resolution, before any render scaling. */
+  int film_overscan_get() const;
+
   /** Returns number of overscan pixels for the given parameters. */
   static int overscan_pixels_get(float overscan, int2 extent)
   {
