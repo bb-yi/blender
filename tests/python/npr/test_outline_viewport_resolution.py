@@ -48,7 +48,7 @@ def viewport():
     return window, area, region, space
 
 
-def image(scene, size=(269, 157), expect_surface=True):
+def image(scene, size=(269, 157), expect_surface=True, *, draw_background=True):
     window, area, region, space = viewport()
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -60,7 +60,7 @@ def image(scene, size=(269, 157), expect_surface=True):
         for attempt in range(600):
             target.draw_view3d(scene, bpy.context.view_layer, space, region,
                               scene.camera.matrix_world.inverted(), projection,
-                              do_color_management=False, draw_background=True)
+                              do_color_management=False, draw_background=draw_background)
             pixels = np.array(target.texture_color.read(), dtype=np.float32).reshape(*size[::-1], 4)
             stable = stable + 1 if previous is not None and np.array_equal(previous, pixels) else 0
             # Allow asynchronous material compilation to finish before accepting a stable result.
