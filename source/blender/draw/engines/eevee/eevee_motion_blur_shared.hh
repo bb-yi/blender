@@ -29,8 +29,9 @@ struct [[host_shared]] MotionBlurData {
    * panoramic cameras, to the render extent's diagonal otherwise. */
   float motion_max_offset_px;
 
-  float _pad1;
-  float _pad2;
+  /* Keep the crop origin in the common block. A standalone uniform is optimized
+   * out of the default OpenGL specialization, making its location unavailable. */
+  int2 extension_origin;
 };
 
 /* For some reasons some GLSL compilers do not like this struct.

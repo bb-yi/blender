@@ -736,6 +736,7 @@ class DeferredLayer : DeferredLayerBase {
   struct LocalPlan;
   struct LocalImageJob {
     uint resource_id;
+    uint motion_owner;
     uint tree_id;
     float4x4 model;
     Bounds<float3> bounds;

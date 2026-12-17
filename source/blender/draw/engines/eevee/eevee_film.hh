@@ -143,6 +143,10 @@ class Film {
   void init(const int2 &full_extent, const rcti *output_rect);
 
   void sync();
+  bool reprojects_history() const
+  {
+    return use_reprojection_;
+  }
   bool pre_fx_needs_capture() const
   {
     return data_.pre_fx_id != -1;

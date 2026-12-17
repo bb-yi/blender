@@ -1248,7 +1248,8 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
                            TelemetryStageId::MainVolumeComputeSetup, TelemetryStageId::MainVolumeScatter,
                            TelemetryStageId::MainVolumeIntegration, TelemetryStageId::MainVolumeResolve,
                            TelemetryStageId::MainFilmAccumulate, TelemetryStageId::ScreenDisplace,
-                           TelemetryStageId::NPRGraph, TelemetryStageId::MainDeferredNPR))
+                           TelemetryStageId::NPRGraph, TelemetryStageId::MainDeferredNPR,
+                           TelemetryStageId::PostMotionBlur))
   {
     return gpu_queries_->timestamp_write();
   }

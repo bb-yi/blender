@@ -195,8 +195,18 @@ void DeferredLayer::sync_local_tree(const ObjectHandle &object,
   }
   needs_local_owner_ |= tree_id != 0;
   for (const int i : IndexRange(object.instances_count())) {
-    local_images_.append(
-        {object.res_handle.sub_handle(i).index(), tree_id, object.object_to_world(i), bounds, plan});
+    /* Resource indices may be reordered across frames. Use persistent instance identity. */
+    uint owner = 0;
+    if (inst_.is_viewport() && plan->steps.last().padding > 0) {
+      const uint64_t key = draw::ObjectKey(object, i).hash();
+      owner = (uint(key ^ (key >> 32)) * 2654435761u + tree_id * 2246822519u) >> 25;
+    }
+    local_images_.append({object.res_handle.sub_handle(i).index(),
+                          owner,
+                          tree_id,
+                          object.object_to_world(i),
+                          bounds,
+                          plan});
   }
 }
 
@@ -250,6 +260,22 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
   }
   if (visible.is_empty()) {
     return;
+  }
+  auto &motion = buffers.extension_motion;
+  if (inst_.motion_blur.postfx_enabled() || inst_.film.reprojects_history()) {
+    int2 lo = extent, hi(0);
+    for (const ProjectedJob &job : visible) {
+      if (job.job->plan->steps.last().padding > 0) {
+        lo = math::min(lo, job.origin);
+        hi = math::max(hi, job.end);
+      }
+    }
+    if (hi.x > lo.x && hi.y > lo.y) {
+      /* Jittered projections fluctuate by one pixel. Avoid reallocating for each
+       * shutter sample while keeping the crop bounded by the render extent. */
+      const int2 size = math::min(extent, math::divide_ceil(hi - lo + 1, int2(4)) * 4);
+      motion.allocate(lo, size);
+    }
   }
   /* Delay only pixels where an extension may compete with another instance. */
   std::sort(visible.begin(), visible.end(), [](const ProjectedJob &a, const ProjectedJob &b) {
@@ -329,6 +355,9 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
       pass.bind_texture("snapshot_tx", geometry ? buffers.combined_tx.gpu_texture() :
                                                  npr_radiance_input_tx_);
       pass.bind_image("combined_img", buffers.combined_tx);
+      pass.bind_image("extension_img", motion.input);
+      pass.push_constant("extension_origin", motion.origin);
+      pass.push_constant("extension_owner", int(job.motion_owner));
       /* Only extraction writes this RGBA storage image. Numeric inputs are sampled only. */
       pass.bind_image("result_img", layer < 0 ? image.gpu_texture() : buffers.rp_color_tx.gpu_texture());
       pass.bind_texture("depth_tx", &buffers.depth_tx);

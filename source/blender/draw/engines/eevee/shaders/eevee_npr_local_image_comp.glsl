@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "infos/eevee_npr_local_image_infos.hh"
+#include "eevee_npr_motion_lib.bsl.hh"
 
 COMPUTE_SHADER_CREATE_INFO(eevee_npr_local_image)
 
@@ -121,7 +122,7 @@ uint source_key(int2 q)
   return uint(q.x + q.y * imageSize(combined_img).x) + 1u;
 }
 
-void nominate_source(int2 p, int2 q, int2 overlap_p, float4 color)
+bool nominate_source(int2 p, int2 q, int2 overlap_p, float4 color)
 {
   uint key = imageLoad(winner_img, overlap_p).r;
   if (key != 0u) {
@@ -134,11 +135,12 @@ void nominate_source(int2 p, int2 q, int2 overlap_p, float4 color)
     uint other_id = texelFetch(instance_tx, other, 0).r & 0x7fffffffu;
     bool later = uint(instance_id) == other_id ? source_key(q) >= key : uint(instance_id) > other_id;
     if (z < other_z || (z == other_z && (d > other_d || (d == other_d && later)))) {
-      return;
+      return false;
     }
   }
   imageStore(winner_img, overlap_p, uint4(source_key(q)));
   imageStore(overlay_img, overlap_p, color);
+  return true;
 }
 
 void main()
@@ -179,9 +181,19 @@ void main()
     }
     else if (color.a > 0.0f) {
       int2 overlap_p = screen_p - overlap_origin;
-      if (all(greaterThanEqual(overlap_p, int2(0))) && all(lessThan(overlap_p, overlap_size))) {
-        int2 source = screen_p - texelFetch(offset_tx, p, 0).xy;
-        nominate_source(screen_p, source, overlap_p, color);
+      bool competing = all(greaterThanEqual(overlap_p, int2(0))) &&
+                       all(lessThan(overlap_p, overlap_size));
+      if (competing || extension_origin.x >= 0) {
+        int2 q = screen_p - texelFetch(offset_tx, p, 0).xy;
+        if (competing && !nominate_source(screen_p, q, overlap_p, color)) {
+          return;
+        }
+        if (extension_origin.x >= 0) {
+          uint guide = eevee::npr_motion::encode(screen_p, q, color.a, uint(extension_owner));
+          imageStore(extension_img, screen_p - extension_origin, uint4(guide));
+        }
+      }
+      if (competing) {
         return;
       }
       float4 background = imageLoad(combined_img, screen_p);

@@ -960,6 +960,11 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
   pass.bind_texture("depth_tx", &rbuffers.depth_tx);
   pass.bind_texture("combined_tx", &combined_final_tx_, filter);
   pass.bind_texture("vector_tx", &rbuffers.vector_tx);
+  auto &motion = rbuffers.extension_motion;
+  pass.bind_texture("extension_tx", &motion.input);
+  pass.bind_texture("extension_prev_tx", &motion.history);
+  pass.push_constant("extension_origin", &motion.origin, 1);
+  pass.push_constant("extension_prev_origin", &motion.history_origin, 1);
   pass.bind_texture("rp_color_tx", &rbuffers.rp_color_tx);
   pass.bind_texture("pre_fx_tx", &pre_fx_sample_tx_);
   pass.bind_texture("rp_value_tx", &rbuffers.rp_value_tx);
@@ -1318,6 +1323,7 @@ void Film::accumulate(View &view,
   }
   combined_tx_.swap();
   weight_tx_.swap();
+  inst_.render_buffers.extension_motion.finish_sample(use_reprojection_);
 
   /* copy_ps_ reads in_combined_tx so it must run after the swap. */
   inst_.manager->submit(copy_ps_, view);
