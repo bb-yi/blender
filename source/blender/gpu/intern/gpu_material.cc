@@ -209,6 +209,7 @@ struct GPUMaterial {
   Vector<GPUReferencedObject> referenced_objects;
   Vector<GPULightShaderParameterRequest> light_shader_parameters;
   Vector<Object *> filter_object_infos;
+  Vector<int> filter_sdf_inputs;
   Vector<Object *> filter_mask_objects;
   Vector<GPUMaterialGeneratedSource> generated_sources;
   Vector<std::string> closure_uv_source_stack;
@@ -1990,6 +1991,32 @@ eGPUMaterialNPRFeature GPU_material_npr_features_get(const GPUMaterial *mat)
 bool GPU_material_uses_hiz_data(const GPUMaterial *mat)
 {
   return mat != nullptr && mat->uses_hiz_data;
+}
+
+int GPU_material_filter_sdf_ensure(GPUMaterial *material, const GPUNodeLink *image)
+{
+  if (!image || image->link_type != GPU_NODE_LINK_OUTPUT || !image->output) {
+    return -1;
+  }
+  /* Resolve after shader groups and reroutes are inlined, in the same image-only
+   * index space used by Pass Input. Never retain links past shader compilation. */
+  const GPUNode &source = *image->output->node;
+  if (!STREQ(source.name, "node_filter_graph_input")) {
+    return -1;
+  }
+  const int index = int(std::get<float>(source.inputs.first()->constant_data));
+  Vector<int> &inputs = material->filter_sdf_inputs;
+  const int existing = inputs.first_index_of_try(index);
+  if (existing >= 0) {
+    return existing;
+  }
+  inputs.append(index);
+  return inputs.size() - 1;
+}
+
+Span<int> GPU_material_filter_sdf_inputs(const GPUMaterial *material)
+{
+  return material->filter_sdf_inputs;
 }
 
 int GPU_material_filter_object_info_ensure(GPUMaterial *material, Object *object)

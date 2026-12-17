@@ -482,6 +482,56 @@ void npr_refraction(TextureHandle &combined_color, TextureHandle &position)
 #endif
 }
 
+float4 filter_parameter_value(float index)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  return filter_graph_input_buf[int(index)].parameter;
+#else
+  return float4(0.0f);
+#endif
+}
+
+[[node]]
+void node_filter_parameter_float(float index, out float value)
+{
+  value = filter_parameter_value(index).x;
+}
+
+[[node]]
+void node_filter_parameter_vector(float index, out float3 value)
+{
+  value = filter_parameter_value(index).xyz;
+}
+
+[[node]]
+void node_filter_parameter_color(float index, out float4 value)
+{
+  value = filter_parameter_value(index);
+}
+
+[[node]]
+void node_filter_parameter_bool(float index, out bool value)
+{
+  value = filter_parameter_value(index).x != 0.0f;
+}
+
+[[node]]
+void node_filter_parameter_int(float index, out int value)
+{
+  value = floatBitsToInt(filter_parameter_value(index).x);
+}
+
+[[node]]
+void node_filter_sdf(float slot, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float &sdf)
+{
+#if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
+  TextureHandle image = TextureHandle_new(TEX_HANDLE_FILTER_GRAPH_INPUT, int(slot));
+  sdf = TextureHandle_eval(kg, sd, image, float2(0.0f), true).r;
+#else
+  sdf = 0.0f;
+#endif
+}
+
 [[node]]
 void npr_region_info(TextureHandle image, bool &surface, bool &extended, float3 &source_uv, float3 &target_uv,
                      float3 &offset, float &distance_px)

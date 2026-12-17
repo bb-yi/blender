@@ -27,10 +27,15 @@ float4 filter_local_fetch(float2 uv, int index);
 #endif
 
 #define TEXTURE_HANDLE_EVAL_DEFINED
+#ifdef MAT_FILTER_NPR_CAPTURE
+#  define FILTER_LOCAL_DOMAIN 1
+#else
+#  define FILTER_LOCAL_DOMAIN 0
+#endif
 
 int2 filter_output_extent()
 {
-  return int2(imageSize(filter_graph_output_img).xy);
+  return filter_pass_size;
 }
 
 void input_aov_impl(uint hash, out TextureHandle color, out TextureHandle value)
@@ -97,7 +102,7 @@ int TextureHandle_alpha_mode(TextureHandle tex)
 
 bool TextureHandle_stores_transmittance_alpha(TextureHandle tex)
 {
-  return filter_local_domain == 0 && TextureHandle_alpha_mode(tex) == FILTER_GRAPH_ALPHA_MODE_TRANSMITTANCE;
+  return FILTER_LOCAL_DOMAIN == 0 && TextureHandle_alpha_mode(tex) == FILTER_GRAPH_ALPHA_MODE_TRANSMITTANCE;
 }
 
 bool TextureHandle_is_scene_depth(TextureHandle tex)
@@ -141,12 +146,12 @@ bool filter_graph_use_linear_resample(int source_kind)
 
 int2 filter_graph_output_extent()
 {
-  return filter_local_domain == 0 ? filter_output_extent() : textureSize(scene_color_tx, 0);
+  return FILTER_LOCAL_DOMAIN == 0 ? filter_output_extent() : textureSize(scene_color_tx, 0);
 }
 
 float2 filter_pixel_position()
 {
-  if (filter_local_domain == 0) {
+  if (FILTER_LOCAL_DOMAIN == 0) {
     return gl_FragCoord.xy;
   }
   return float2(filter_local_origin) + gl_FragCoord.xy * filter_capture_grid.xy +
@@ -204,6 +209,60 @@ int2 filter_graph_source_texel(float2 uv, int2 source_extent)
   return clamp(int2(uv * float2(source_extent)), int2(0), source_extent - int2(1));
 }
 
+/* Direct inputs use negative indices to distinguish them from packed array layers. */
+int2 filter_source_extent(TextureHandle tex)
+{
+#ifndef MAT_FILTER_NPR_CAPTURE
+  tex = filter_graph_input_resolve(tex);
+  if (tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
+    if (tex.index >= 0) {
+      return filter_graph_input_buf[tex.index].packed_extent;
+    }
+    switch ((-1 - tex.index) % 4) {
+      case 0: return textureSize(filter_direct_0_tx, 0).xy;
+      case 1: return textureSize(filter_direct_1_tx, 0).xy;
+      case 2: return textureSize(filter_direct_2_tx, 0).xy;
+      default: return textureSize(filter_direct_3_tx, 0).xy;
+    }
+  }
+#endif
+  return textureSize(scene_color_tx, 0);
+}
+
+float4 filter_texture_sample(sampler2DArray image_array, int layer, float2 uv, bool linear_sample)
+{
+  if (linear_sample) {
+    return texture(image_array, float3(uv, float(layer)));
+  }
+  int2 pixel = filter_graph_source_texel(uv, textureSize(image_array, 0).xy);
+  return texelFetch(image_array, int3(pixel, layer), 0);
+}
+
+float4 filter_graph_sample(int index, float2 uv, bool linear_sample)
+{
+  if (index >= 0) {
+    int2 size = filter_graph_input_buf[index].packed_extent;
+    if (!linear_sample) {
+      int2 pixel = filter_graph_source_texel(uv, size);
+      return texelFetch(filter_graph_input_tx, int3(pixel, index), 0);
+    }
+    float2 center = clamp(uv * float2(size), float2(0.5f), float2(size) - 0.5f);
+    float2 mapped = center / float2(textureSize(filter_graph_input_tx, 0).xy);
+    return texture(filter_graph_input_tx, float3(mapped, float(index)));
+  }
+#ifndef MAT_FILTER_NPR_CAPTURE
+  int layer = (-1 - index) / 4;
+  switch ((-1 - index) % 4) {
+    case 0: return filter_texture_sample(filter_direct_0_tx, layer, uv, linear_sample);
+    case 1: return filter_texture_sample(filter_direct_1_tx, layer, uv, linear_sample);
+    case 2: return filter_texture_sample(filter_direct_2_tx, layer, uv, linear_sample);
+    default: return filter_texture_sample(filter_direct_3_tx, layer, uv, linear_sample);
+  }
+#else
+  return float4(0.0f);
+#endif
+}
+
 float filter_scene_depth_value(float2 uv)
 {
   return reverse_z::read(texture(depth_tx, uv).r);
@@ -222,11 +281,13 @@ float4 filter_scene_depth_color(float2 uv)
 
 float4 filter_scene_normal_color(int2 texel, float2 uv)
 {
-  if (filter_local_domain != 0) {
+#ifdef MAT_FILTER_NPR_CAPTURE
+  if (FILTER_LOCAL_DOMAIN != 0) {
     int2 p = filter_graph_source_texel(uv, textureSize(filter_normal_tx, 0));
     float3 packed_normal = texelFetch(filter_normal_tx, p, 0).rgb;
     return float4(normalize(packed_normal * 2.0f - 1.0f), 1.0f);
   }
+#endif
   if (uniform_buf.render_pass.normal_id >= 0) {
     return float4(texelFetch(rp_color_tx, int3(texel, uniform_buf.render_pass.normal_id), 0).rgb,
                   1.0f);
@@ -296,7 +357,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
 
   int2 output_extent = filter_graph_output_extent();
   float2 pixel = filter_pixel_position();
-  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_SCENE && tex.index != 0) {
+  if (FILTER_LOCAL_DOMAIN != 0 && tex.type == TEX_HANDLE_SCENE && tex.index != 0) {
     pixel -= filter_region_data().xy;
   }
 #ifdef MAT_FILTER_NPR_LIGHTING
@@ -306,12 +367,12 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
 #endif
   float2 uv = pixel / float2(output_extent);
   if (texel_offset) {
-    uv += offset / float2(output_extent);
+    uv += offset / float2(filter_source_extent(tex));
   }
   else {
     uv += offset;
   }
-  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
+  if (FILTER_LOCAL_DOMAIN != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
     return filter_local_sample(uv, tex.index, source_kind, input_index);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
@@ -337,13 +398,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
                     1.0f);
     }
     case TEX_HANDLE_FILTER_GRAPH_TEXTURE: {
-      int2 extent = int2(textureSize(filter_graph_input_tx, 0).xy);
-      if (filter_graph_use_linear_resample(source_kind)) {
-        return texture(filter_graph_input_tx, float3(uv, float(tex.index)));
-      }
-      return texelFetch(filter_graph_input_tx,
-                        int3(filter_graph_source_texel(uv, extent), int(tex.index)),
-                        0);
+      return filter_graph_sample(tex.index, uv, filter_graph_use_linear_resample(source_kind));
     }
     case TEX_HANDLE_SCENE:
       if (tex.index == 0) {
@@ -352,7 +407,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
         int2 extent = textureSize(scene_color_tx, 0);
         if (filter_graph_use_linear_resample(source_kind)) {
           float4 scene = texture(scene_color_tx, uv);
-          if (filter_local_domain != 0) {
+          if (FILTER_LOCAL_DOMAIN != 0) {
             scene.a = 1.0f - scene.a;
           }
           return scene;
@@ -389,7 +444,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex)
 /* Absolute UV sampling: use the provided uv directly (0-1 range), ignoring
  * gl_FragCoord. Enables procedural coordinate sampling (Voronoi, screen
  * coordinate nodes, etc.), matching the old Scene Color Vector input. */
-float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv)
+float4 filter_sample_uv(TextureHandle tex, float2 uv, bool linear_sample)
 {
   int input_index = tex.index;
   int source_kind = TextureHandle_source_kind(tex);
@@ -398,7 +453,7 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
     return float4(0.0f);
   }
 
-  if (filter_local_domain != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
+  if (FILTER_LOCAL_DOMAIN != 0 && tex.type == TEX_HANDLE_FILTER_GRAPH_TEXTURE) {
     return filter_local_sample(uv, tex.index, source_kind, input_index);
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
@@ -410,7 +465,7 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
   switch (tex.type) {
     case TEX_HANDLE_RP_COLOR: {
       int2 extent = int2(textureSize(rp_color_tx, 0).xy);
-      if (filter_graph_use_linear_resample(source_kind)) {
+      if (linear_sample) {
         return texture(rp_color_tx, float3(uv, float(tex.index)));
       }
       return texelFetch(rp_color_tx, int3(filter_graph_source_texel(uv, extent), int(tex.index)), 0);
@@ -424,20 +479,14 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
                     1.0f);
     }
     case TEX_HANDLE_FILTER_GRAPH_TEXTURE: {
-      int2 extent = int2(textureSize(filter_graph_input_tx, 0).xy);
-      if (filter_graph_use_linear_resample(source_kind)) {
-        return texture(filter_graph_input_tx, float3(uv, float(tex.index)));
-      }
-      return texelFetch(filter_graph_input_tx,
-                        int3(filter_graph_source_texel(uv, extent), int(tex.index)),
-                        0);
+      return filter_graph_sample(tex.index, uv, linear_sample);
     }
     case TEX_HANDLE_SCENE:
       if (tex.index == 0) {
         int2 extent = textureSize(scene_color_tx, 0);
-        if (filter_graph_use_linear_resample(source_kind)) {
+        if (linear_sample) {
           float4 scene = texture(scene_color_tx, uv);
-          if (filter_local_domain != 0) {
+          if (FILTER_LOCAL_DOMAIN != 0) {
             scene.a = 1.0f - scene.a;
           }
           return scene;
@@ -464,5 +513,10 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
     default:
       return float4(0.0f);
   }
+}
+
+float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv)
+{
+  return filter_sample_uv(tex, uv, filter_graph_use_linear_resample(TextureHandle_source_kind(tex)));
 }
 

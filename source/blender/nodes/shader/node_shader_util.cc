@@ -62,11 +62,42 @@ static bool line_field_node(const bke::bNodeType *type, const bNodeTree *tree)
               SH_NODE_CURVE_FLOAT, SH_NODE_TEX_WHITE_NOISE);
 }
 
+static bool filter_graph_node(const bke::bNodeType *type, const bNodeTree *tree)
+{
+  if (tree->type != NTREE_EEVEE_FILTER_GRAPH) {
+    return false;
+  }
+  switch (type->type_legacy) {
+    case SH_NODE_VALUE:
+    case SH_NODE_RGB:
+    case SH_NODE_MATH:
+    case SH_NODE_VECTOR_MATH:
+    case SH_NODE_COMBXYZ:
+    case SH_NODE_SEPXYZ:
+    case SH_NODE_MAP_RANGE:
+    case FN_NODE_INPUT_INT:
+    case FN_NODE_INPUT_BOOL:
+    case FN_NODE_INPUT_VECTOR:
+    case FN_NODE_INTEGER_MATH:
+    case FN_NODE_BOOLEAN_MATH:
+    case GEO_NODE_INPUT_SCENE_TIME:
+    case GEO_NODE_SWITCH:
+    case SH_NODE_FILTER_OBJECT_MASK:
+    case GEO_NODE_REPEAT_INPUT:
+    case GEO_NODE_REPEAT_OUTPUT:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool sh_node_poll_default(const bke::bNodeType *ntype,
                           const bNodeTree *ntree,
                           const char **r_disabled_hint)
 {
-  if (line_field_node(ntype, ntree)) { return true; }
+  if (line_field_node(ntype, ntree) || filter_graph_node(ntype, ntree)) {
+    return true;
+  }
   if (!STREQ(ntree->idname, "ShaderNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader node tree");
     return false;
@@ -78,7 +109,9 @@ static bool sh_geo_poll_default(const bke::bNodeType *ntype,
                                 const bNodeTree *ntree,
                                 const char **r_disabled_hint)
 {
-  if (line_field_node(ntype, ntree)) { return true; }
+  if (line_field_node(ntype, ntree) || filter_graph_node(ntype, ntree)) {
+    return true;
+  }
   if (!STR_ELEM(ntree->idname, "ShaderNodeTree", "GeometryNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader or geometry node tree");
     return false;
@@ -90,7 +123,9 @@ static bool common_poll_default(const bke::bNodeType *ntype,
                                 const bNodeTree *ntree,
                                 const char **r_disabled_hint)
 {
-  if (line_field_node(ntype, ntree)) { return true; }
+  if (line_field_node(ntype, ntree) || filter_graph_node(ntype, ntree)) {
+    return true;
+  }
   if (!STR_ELEM(ntree->idname, "ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree")) {
     *r_disabled_hint = RPT_("Not a shader, geometry, or compositor node tree");
     return false;
@@ -828,6 +863,21 @@ void ntreeExecGPUNodes(bNodeTreeExec *exec,
       BLI_assert(!depth_level || node->runtime->tmp_flag >= 0);
       if (node->typeinfo->gpu_fn) {
         node_get_stack(node, stack, nsin, nsout);
+        /* A closure itself has no execution stack. Forward the adapter's image handle
+         * after inlining, so each group instance uses the image it was passed. */
+        if (node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+          for (bNodeSocket *socket : node->input_sockets()) {
+            const bNodeLink *link = socket->link;
+            if (socket->type == SOCK_CLOSURE && link && link->is_used() &&
+                link->fromnode->type_legacy == SH_NODE_IMAGE_TO_CLOSURE)
+            {
+              bNodeSocket *image = link->fromnode->inputs.first();
+              if (image && image->link && image->link->is_used()) {
+                nsin[socket->index()] = node_get_socket_stack(stack, image);
+              }
+            }
+          }
+        }
         gpu_stack_from_data_list(gpuin, &node->inputs, nsin);
         gpu_stack_from_data_list(gpuout, &node->outputs, nsout);
         if (node->type_legacy == SH_NODE_PORTAL_OUT) {

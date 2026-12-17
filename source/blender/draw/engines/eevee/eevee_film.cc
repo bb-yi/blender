@@ -493,8 +493,9 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     if (inst_.filter_materials.uses_scene_position()) {
       needed_passes |= EEVEE_RENDER_PASS_POSITION;
     }
-    if (inst_.filter_materials.uses_cryptomatte_object() &&
-        (inst_.view_layer->cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_OBJECT))
+    if (inst_.filter_materials.needs_object_mask() ||
+        (inst_.filter_materials.uses_cryptomatte_object() &&
+         (inst_.view_layer->cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_OBJECT)))
     {
       needed_passes |= EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT;
     }
@@ -1098,7 +1099,8 @@ eViewLayerEEVEEPassType Film::enabled_passes_get() const
 
 eViewLayerEEVEEPassType Film::render_buffer_passes_get() const
 {
-  return enabled_passes_get() | inst_.native_postfx_outputs.required_passes_get();
+  return enabled_passes_get() | inst_.native_postfx_outputs.required_passes_get() |
+         eViewLayerEEVEEPassType(inst_.filter_materials.channels.read);
 }
 
 int Film::cryptomatte_layer_len_get() const

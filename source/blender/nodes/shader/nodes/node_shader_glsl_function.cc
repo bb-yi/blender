@@ -24,6 +24,7 @@
 
 #include "node_exec.hh"
 #include "node_shader_glsl_interface.hh"
+#include "node_shader_glsl_image_handle.hh"
 #include "node_shader_util.hh"
 #include "NOD_shader_numeric.hh"
 
@@ -484,6 +485,7 @@ namespace blender
       None = 0,
       FallbackWhite,
       ImageToClosure,
+      ImageHandle,
       ClosureOutput,
       GLSLFunction,
       GroupInput,
@@ -995,6 +997,10 @@ namespace blender
       }
       if (r_link->fromnode->is_type("ShaderNodeImageToClosure"_ustr))
       {
+        const bNodeSocket *image = r_link->fromnode->inputs.first();
+        if (image && find_used_direct_link(*image)) {
+          return GLSLSamplerSourceKind::ImageHandle;
+        }
         return GLSLSamplerSourceKind::ImageToClosure;
       }
       if (r_link->fromnode->is_type("NodeClosureOutput"_ustr))
@@ -1489,6 +1495,7 @@ namespace blender
         const GLSLSamplerSourceKind source_kind = entry_source_kinds.lookup_default(
           param.name, GLSLSamplerSourceKind::None);
         if (!ELEM(source_kind,
+                  GLSLSamplerSourceKind::ImageHandle,
                   GLSLSamplerSourceKind::ClosureOutput,
                   GLSLSamplerSourceKind::FallbackWhite))
         {
@@ -1596,6 +1603,14 @@ namespace blender
               {
                 r_bindings_by_function.append({ callee->name, {} });
                 callee_bindings = &r_bindings_by_function.last();
+              }
+              /* Handles are function arguments, unlike a specialized procedural callback.
+               * One helper can therefore sample several different incoming images. */
+              if (const auto *existing = callee_bindings->bindings.lookup_ptr(callee_param.name)) {
+                if (entry_source_kinds.lookup(*existing) == GLSLSamplerSourceKind::ImageHandle &&
+                    entry_source_kinds.lookup(*root_param_name) == GLSLSamplerSourceKind::ImageHandle) {
+                  continue;
+                }
               }
               if (!ensure_closure_binding(callee_bindings->bindings,
                 callee_param.name,
@@ -1854,7 +1869,8 @@ namespace blender
     static bool is_sampler_sampling_function_name(const StringRef name)
     {
       return name == "texture" || name == "textureLod" || name == "textureGrad" ||
-        name == "textureSize" || name == "texelFetch" || name == "textureGather";
+        name == "textureSize" || name == "texelFetch" || name == "textureGather" ||
+        name == "textureQueryLevels";
     }
 
     static std::string make_split_vec4_w_socket_identifier(const StringRef identifier)
@@ -2003,6 +2019,13 @@ namespace blender
               return false;
             }
             has_closure_output_sampler = true;
+            continue;
+          }
+          if (source_kind == GLSLSamplerSourceKind::ImageHandle) {
+            if (!glsl_boundary_type_is_sample2d(param.type)) {
+              r_error = "Linked render images require a sampler2D parameter: " + param.name;
+              return false;
+            }
             continue;
           }
           if (source_kind != GLSLSamplerSourceKind::ImageToClosure || used_link == nullptr)
@@ -8059,6 +8082,10 @@ namespace blender
 
       Vector<Replacement> replacements;
 
+      auto sampler_type = [&](const std::string &root) {
+        return entry_source_kinds.lookup(root) == GLSLSamplerSourceKind::ImageHandle ?
+                   "TextureHandle" : "float";
+      };
       for (const GLSLFunctionDefinition& function : functions)
       {
         const GLSLClosureFunctionBindings* seed_bindings = find_glsl_closure_function_bindings(
@@ -8075,7 +8102,8 @@ namespace blender
           {
             continue;
           }
-          replacements.append({ param.type_source_start, param.type_source_end, "float" });
+          replacements.append({param.type_source_start, param.type_source_end,
+                               sampler_type(seed_bindings->bindings.lookup(param.name))});
         }
 
         Map<std::string, std::string> local_bindings;
@@ -8109,7 +8137,8 @@ namespace blender
               ELEM(declared_type.text, "sampler2D", "sampler3D", "samplerCube"))
           {
             replacements.append(
-              {declared_type.source_start, declared_type.source_end, "float"});
+              {declared_type.source_start, declared_type.source_end,
+               sampler_type(local_bindings.lookup(lhs_identifier))});
           }
         }
 
@@ -8154,6 +8183,14 @@ namespace blender
             continue;
           }
 
+          if (entry_source_kinds.lookup(*root_param_name) == GLSLSamplerSourceKind::ImageHandle) {
+            replacements.append({token.source_start, token.source_end, "npr_handle_" + token.text});
+            continue;
+          }
+          if (token.text == "textureQueryLevels") {
+            r_error = "textureQueryLevels requires an image resource";
+            return false;
+          }
           const GLSLClosureSampleHelper* helper = find_closure_sample_helper(closure_helpers,
             *root_param_name);
           if (helper == nullptr)
@@ -9094,6 +9131,9 @@ vec3 glsl_ambient_lighting()
       {
         return param.type_name;
       }
+      if (sampler_source_kind == GLSLSamplerSourceKind::ImageHandle) {
+        return StringRefNull("TextureHandle");
+      }
       if (ELEM(sampler_source_kind,
                GLSLSamplerSourceKind::ClosureOutput,
                GLSLSamplerSourceKind::FallbackWhite))
@@ -9764,6 +9804,7 @@ vec3 glsl_ambient_lighting()
       const GLSLParseResult& parse_result,
       std::string& r_library_source,
       std::string& r_wrapper_source,
+      bool &r_uses_handles,
       std::string& r_error)
     {
       const GLSLSourceAnalysis &analysis = *parse_result.analysis;
@@ -9772,6 +9813,9 @@ vec3 glsl_ambient_lighting()
       const Vector<GLSLFunctionDefinition> &all_functions = analysis.all_functions;
       const Map<std::string, GLSLSamplerSourceKind> source_kinds = resolve_sampler_source_kinds(
         node, analysis.function, true);
+      for (const auto kind : source_kinds.values()) {
+        r_uses_handles |= kind == GLSLSamplerSourceKind::ImageHandle;
+      }
       if (!analysis.all_functions_valid)
       {
         r_error = analysis.all_functions_error;
@@ -11914,6 +11958,13 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
             continue;
           }
 
+          if (source_kind == GLSLSamplerSourceKind::ImageHandle) {
+            if (!stack->link || !glsl_boundary_type_is_sample2d(param.type)) {
+              return false;
+            }
+            stack->type = GPU_TEX_HANDLE;
+            continue;
+          }
           std::string error;
           if (source_kind != GLSLSamplerSourceKind::ImageToClosure || sampler_link == nullptr ||
               !node_shader_image_to_closure_bind(mat, *sampler_link->fromnode, *stack, error))
@@ -12205,36 +12256,18 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       return result;
     }
 
-    static int glsl_zero_outputs(GPUNodeStack *out)
+    static int glsl_zero_outputs(GPUMaterial *mat, GPUNodeStack *out)
     {
-      /* Links retain pointers until downstream nodes consume them. */
-      static const float zero_float[16] = {};
-      static const int zero_int[4] = {};
-      static const uint32_t zero_uint[4] = {};
-      static const bool zero_bool = false;
       for (GPUNodeStack *socket = out; socket && !socket->end; socket++) {
         if (!socket->hasoutput || socket->type == GPU_NONE) {
           continue;
         }
-        switch (socket->type) {
-          case GPU_INT:
-          case GPU_INT2:
-          case GPU_INT3:
-          case GPU_INT4:
-            socket->link = GPU_constant(zero_int);
-            break;
-          case GPU_UINT:
-          case GPU_UINT2:
-          case GPU_UINT3:
-          case GPU_UINT4:
-            socket->link = GPU_constant(zero_uint);
-            break;
-          case GPU_BOOL:
-            socket->link = GPU_constant(&zero_bool);
-            break;
-          default:
-            socket->link = GPU_constant(zero_float);
-            break;
+        /* GPU_constant is consumed by its first input. Only a node output can be
+         * shared by all downstream users while the function is invalid. */
+        const char *set_function = GPU_material_set_function(socket->type);
+        socket->value = GPU_node_stack_default_value(socket->type);
+        if (!set_function || !GPU_link(mat, set_function, GPU_constant(*socket), &socket->link)) {
+          return 0;
         }
       }
       return 1;
@@ -12264,7 +12297,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                          logical_node->name);
               return 0;
             }
-            return glsl_zero_outputs(out);
+            return glsl_zero_outputs(mat, out);
           }
         }
       }
@@ -12289,7 +12322,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         {
           return 0;
         }
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
       if (parse_result.analysis->uses_eevee_light_access)
       {
@@ -12321,14 +12354,15 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           "GLSL Function material '%s' node '%s' sampler preparation failed",
           glsl_function_material_name(mat),
           node->name);
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
 
       std::string library_source = parse_result.library_source;
       std::string wrapper_source = parse_result.wrapper_source;
       std::string specialized_error;
+      bool uses_handles = false;
       if (!build_specialized_glsl_sources(
-        mat, *node, parse_result, library_source, wrapper_source, specialized_error))
+        mat, *node, parse_result, library_source, wrapper_source, uses_handles, specialized_error))
       {
         GPU_material_node_error_record(mat,
                                        *node,
@@ -12352,7 +12386,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           glsl_function_material_name(mat),
           node->name,
           specialized_error.c_str());
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
       /* Pick hidden identifiers absent from this user's source, including locals and macros. */
       std::string context_prefix = "npr_material_context_";
@@ -12440,6 +12474,23 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           register_bundle_defaults(*param.bundle, param.name);
         }
       }
+      Vector<StringRefNull> library_dependencies;
+      if (uses_handles) {
+        Set<std::string> handle_functions;
+        handle_functions.add("TextureHandle_eval_uv");
+        const std::string helpers = std::string(
+            "#ifdef MAT_FILTER\n"
+            "ivec2 filter_source_extent(TextureHandle img);\n"
+            "vec4 filter_sample_uv(TextureHandle img, vec2 uv, bool linear_sample);\n"
+            "#endif\n") +
+            glsl_material_context_source(nodes::glsl_image_handle_source, handle_functions, {},
+                                         "handle_kg", "handle_sd");
+        for (const std::string &name : handle_functions) {
+          context_functions.add(name);
+        }
+        GPU_material_generated_source_add(mat, "glsl_image_handle.glsl", {}, helpers.c_str());
+        library_dependencies.append("glsl_image_handle.glsl");
+      }
       library_source = glsl_material_context_source(
         library_source, context_functions, {}, kg_name, sd_name);
       wrapper_source = glsl_material_context_source(
@@ -12447,7 +12498,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       GPU_material_generated_source_add(
         mat,
         parse_result.source_filename.c_str(),
-        {},
+        library_dependencies,
         library_source.c_str(),
         parse_result.analysis->shadow_independent);
 

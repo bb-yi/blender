@@ -106,8 +106,12 @@ set(SRC
   engines/eevee/eevee_dlss_sr.cc
   engines/eevee/dlss5_d3d12.cc
   engines/eevee/eevee_engine.cc
+  engines/eevee/eevee_filter_graph.cc
+  engines/eevee/eevee_filter_channels.cc
+  engines/eevee/eevee_filter_textures.cc
   engines/eevee/eevee_filter_material.cc
   engines/eevee/eevee_npr_local_image.cc
+  engines/eevee/eevee_filter_sdf.cc
   engines/eevee/eevee_film.cc
   engines/eevee/eevee_hizbuffer.cc
   engines/eevee/eevee_instance.cc
@@ -225,6 +229,8 @@ set(SRC
   engines/eevee/dlss5_d3d12.hh
   engines/eevee/eevee_engine.h
   engines/eevee/eevee_filter_material.hh
+  engines/eevee/eevee_filter_graph.hh
+  engines/eevee/eevee_filter_values.hh
   engines/eevee/eevee_film.hh
   engines/eevee/eevee_gbuffer.hh
   engines/eevee/eevee_hizbuffer.hh
@@ -474,6 +480,11 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_fast_gi.bsl.hh
   engines/eevee/shaders/eevee_film.bsl.hh
   engines/eevee/shaders/eevee_filter.bsl.hh
+  engines/eevee/shaders/eevee_filter_extend_comp.glsl
+  engines/eevee/shaders/eevee_filter_object_mask_comp.glsl
+  engines/eevee/shaders/eevee_filter_sdf_seed_comp.glsl
+  engines/eevee/shaders/eevee_filter_sdf_resolve_comp.glsl
+  engines/eevee/shaders/eevee_filter_graph_image_import_frag.glsl
   engines/eevee/shaders/eevee_filter_graph_input_copy_frag.glsl
   engines/eevee/shaders/eevee_npr_local_image_comp.glsl
   engines/eevee/shaders/eevee_npr_motion_lib.bsl.hh

@@ -24,6 +24,7 @@ class GeometryLineModule {
   void sync_object(const draw::ObjectRef &object);
   void end_sync();
   void render(draw::View &view);
+  void filter_updated(draw::View &view);
   /** Freeze the requested frame before the renderer evaluates shutter subframes. */
   void capture_reference_geometry();
   void reset_accumulation();

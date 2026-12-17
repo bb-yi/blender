@@ -24,6 +24,8 @@
 
 #include "WM_api.hh"
 
+#include "RNA_access.hh"
+
 #include "node_shader_util.hh"
 
 namespace blender {
@@ -46,8 +48,8 @@ char **FilterGraphSocketItemsAccessorBase::get_name(ItemT &item)
   return &item.name;
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-FilterGraphSocketItemsAccessorBase::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> FilterGraphSocketItemsAccessorBase::
+    get_items_from_node(bNode &node)
 {
   if (STREQ(node.idname, ShaderFilterGraphInputItemsAccessor::node_idname.c_str())) {
     auto &storage = *static_cast<NodeShaderFilterGraphInput *>(node.storage);
@@ -97,15 +99,15 @@ void FilterGraphSocketItemsAccessorBase::blend_read_data_item(BlendDataReader *r
   BLO_read_string(reader, &item.name);
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-ShaderFilterGraphInputItemsAccessor::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> ShaderFilterGraphInputItemsAccessor::
+    get_items_from_node(bNode &node)
 {
   auto &storage = *static_cast<NodeShaderFilterGraphInput *>(node.storage);
   return {&storage.items, &storage.items_num, &storage.active_index};
 }
 
-socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem>
-ShaderFilterOutputItemsAccessor::get_items_from_node(bNode &node)
+socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> ShaderFilterOutputItemsAccessor::
+    get_items_from_node(bNode &node)
 {
   auto &storage = *ensure_shader_filter_output_storage(node);
   return {&storage.items, &storage.items_num, &storage.active_index};
@@ -132,7 +134,8 @@ static void node_declare(NodeDeclarationBuilder &b)
       const StringRefNull name = item.name ? item.name : "";
       const std::string identifier =
           ShaderFilterGraphInputItemsAccessor::socket_identifier_for_item(item);
-      b.add_output<decl::Image>(UString(name), UString(identifier))
+      b.add_output(item.socket_type(), UString(name), UString(identifier))
+          .description(item.description)
           .socket_name_ptr(
               &tree->id, *ShaderFilterGraphInputItemsAccessor::item_srna, &item, "name")
           .structure_type(StructureType::Dynamic);
@@ -161,7 +164,8 @@ static void node_free_storage(bNode *node)
 static void node_copy_storage(bNodeTree * /*dst_tree*/, bNode *dst_node, const bNode *src_node)
 {
   const NodeShaderFilterGraphInput &src_storage = node_storage(*src_node);
-  auto *dst_storage = MEM_new<NodeShaderFilterGraphInput>(__func__, dna::shallow_copy(src_storage));
+  auto *dst_storage = MEM_new<NodeShaderFilterGraphInput>(__func__,
+                                                          dna::shallow_copy(src_storage));
   dst_node->storage = dst_storage;
   socket_items::copy_array<ShaderFilterGraphInputItemsAccessor>(*src_node, *dst_node);
 }
@@ -172,15 +176,51 @@ static void node_layout(ui::Layout &layout, bContext *C, PointerRNA *ptr)
   bNode &node = *ptr->data_as<bNode>();
   socket_items::ui::draw_items_list_with_operators<ShaderFilterGraphInputItemsAccessor>(
       C, &layout, ntree, node);
+  auto &storage = node_storage(node);
+  if (storage.active_index >= 0 && storage.active_index < storage.items_num) {
+    auto &item = storage.items[storage.active_index];
+    PointerRNA item_ptr = RNA_pointer_create_discrete(
+        &ntree.id, *ShaderFilterGraphInputItemsAccessor::item_srna, &item);
+    layout.prop(&item_ptr, "socket_type", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(&item_ptr, "description", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    if (item.socket_type() != SOCK_IMAGE) {
+      if (item.socket_type() == SOCK_BOOLEAN) {
+        layout.prop(&item_ptr, "default_boolean", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+      else if (item.socket_type() == SOCK_INT) {
+        layout.prop(&item_ptr, "default_int", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+      else {
+        PropertyRNA *prop = RNA_struct_find_property(&item_ptr, "default_value");
+        if (item.socket_type() == SOCK_FLOAT) {
+          layout.prop(&item_ptr, prop, 0, 0, UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        }
+        else {
+          static const char *vector_labels[] = {"X", "Y", "Z"};
+          static const char *color_labels[] = {"R", "G", "B", "A"};
+          const bool color = item.socket_type() == SOCK_RGBA;
+          for (const int i : IndexRange(color ? 4 : 3)) {
+            const char *label = color ? color_labels[i] : vector_labels[i];
+            layout.prop(&item_ptr, prop, i, 0, UI_ITEM_NONE, label, ICON_NONE);
+          }
+        }
+      }
+      if (ELEM(item.socket_type(), SOCK_FLOAT, SOCK_VECTOR, SOCK_INT)) {
+        layout.prop(&item_ptr, "subtype", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        layout.prop(&item_ptr, "min_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+        layout.prop(&item_ptr, "max_value", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+      }
+    }
+  }
 }
 
 static bool node_insert_link(bke::NodeInsertLinkParams &params)
 {
   NodeEeveeFilterGraphSocketItem *new_item = nullptr;
   const bool keep_link =
-      socket_items::try_add_item_via_any_extend_socket<ShaderFilterGraphInputItemsAccessor>(
+      socket_items::try_add_item_via_any_extend_socket<FilterGraphExtendItemsAccessor>(
           params.ntree, params.node, params.node, params.link, std::nullopt, &new_item);
-  Main *bmain = params.C ? CTX_data_main(params.C) : nullptr;
+  Main *bmain = params.C ? CTX_data_main(params.C) : params.bmain;
   if (keep_link && new_item != nullptr && bmain != nullptr) {
     ShaderFilterGraphInputItemsAccessor::post_item_change(*bmain, params.ntree, params.node);
   }
@@ -198,13 +238,37 @@ static int node_shader_gpu(GPUMaterial *mat,
   }
 
   const NodeShaderFilterGraphInput &storage = node_storage(*node);
+  int image_index = 0;
+  int parameter_index = 0;
   for (const int i : IndexRange(storage.items_num)) {
-    if (i >= eevee_filter_graph_input_cap) {
-      break;
+    const auto type = storage.items[i].socket_type();
+    const bool is_image = type == SOCK_IMAGE;
+    float index = float(is_image ? image_index++ : parameter_index++);
+    if (index >= eevee_filter_graph_input_cap) {
+      return false;
     }
-    float index = float(i);
+    const char *function = "node_filter_graph_input";
+    switch (type) {
+      case SOCK_FLOAT:
+        function = "node_filter_parameter_float";
+        break;
+      case SOCK_RGBA:
+        function = "node_filter_parameter_color";
+        break;
+      case SOCK_VECTOR:
+        function = "node_filter_parameter_vector";
+        break;
+      case SOCK_BOOLEAN:
+        function = "node_filter_parameter_bool";
+        break;
+      case SOCK_INT:
+        function = "node_filter_parameter_int";
+        break;
+      default:
+        break;
+    }
     GPUNodeLink *outlink = nullptr;
-    GPU_link(mat, "node_filter_graph_input", GPU_constant(&index), &outlink);
+    GPU_link(mat, function, GPU_constant(&index), &outlink);
     out[i].link = outlink;
   }
   return true;
@@ -240,7 +304,7 @@ void register_node_type_sh_filter_graph_input()
 
   sh_node_type_base(&ntype, "ShaderNodeFilterGraphInput"_ustr, SH_NODE_FILTER_GRAPH_INPUT);
   ntype.ui_name = "Pass Input";
-  ntype.ui_description = "Read image handles provided by the scene filter graph invocation";
+  ntype.ui_description = "Read images and per-instance parameters from the invoking Filter Pass";
   ntype.enum_name_legacy = "FILTER_GRAPH_INPUT";
   ntype.nclass = NODE_CLASS_INPUT;
   ntype.declare = file_ns::node_declare;
@@ -256,6 +320,38 @@ void register_node_type_sh_filter_graph_input()
       ntype, "NodeShaderFilterGraphInput", file_ns::node_free_storage, file_ns::node_copy_storage);
 
   bke::node_register_type(ntype);
+
+  static bke::bNodeType sdf;
+  sh_node_type_base(&sdf, "ShaderNodeFilterSDF"_ustr);
+  sdf.ui_name = "Mask to SDF";
+  sdf.ui_description = "Signed distance to the mask boundary in source pixels, negative inside";
+  sdf.enum_name_legacy = "FILTER_SDF";
+  sdf.nclass = NODE_CLASS_CONVERTER;
+  sdf.add_ui_poll = filter_eevee_shader_nodes_poll;
+  sdf.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr)
+        .hide_value()
+        .description("Pass Input image, red channel at or above 0.5 is inside");
+    b.add_output<nodes::decl::Float>("SDF"_ustr);
+  };
+  sdf.gpu_fn =
+      [](GPUMaterial *mat, bNode *, bNodeExecData *, GPUNodeStack *in, GPUNodeStack *out) -> int {
+    if (!in[0].link) {
+      return GPU_link(mat, "set_value_zero", &out[0].link);
+    }
+    const int index = GPU_material_filter_sdf_ensure(mat, in[0].link);
+    if (index < 0 || index >= nodes::eevee_filter_graph_input_cap) {
+      return false;
+    }
+    const float slot = float(nodes::eevee_filter_graph_input_cap - 1 - index);
+    return GPU_link(mat,
+                    "node_filter_sdf",
+                    GPU_constant(&slot),
+                    GPU_kernel_globals(),
+                    GPU_shading_data(),
+                    &out[0].link);
+  };
+  bke::node_register_type(sdf);
 }
 
 }  // namespace blender

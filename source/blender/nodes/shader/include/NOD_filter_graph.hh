@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "DNA_layer_types.h"
 #include "DNA_node_types.h"
 
 #include "BKE_node.hh"
@@ -20,12 +21,74 @@ namespace blender {
 struct bContext;
 struct Main;
 struct PointerRNA;
-}
+}  // namespace blender
 
 namespace blender::nodes {
 
+/* Non-native sources have no View Layer pass bit. Keep existing Image socket identifiers. */
+constexpr int filter_geometry_line = -1;
+constexpr int filter_combined = -2;
+constexpr int filter_split_first = -3;
+struct FilterChannel {
+  const char *panel;
+  const char *name;
+  int source;
+
+  /* Stage Output stores its explicit overrides in custom2, independent of display order.
+   * Named AOVs have a separate output node, leaving their bit for Geometry Lines. */
+  constexpr uint16_t override_bit() const
+  {
+    if (source == filter_geometry_line) {
+      return 1u << VIEW_LAYER_NATIVE_POSTFX_SOURCE_AOV;
+    }
+    return source >= 0 ? 1u << source : 0;
+  }
+};
+inline constexpr FilterChannel filter_channels[] = {
+    {"Common", "Color Image", filter_combined},
+    {"Lighting", "Diffuse Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR},
+    {"Lighting", "Diffuse Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT},
+    {"Lighting", "Specular Color", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR},
+    {"Lighting", "Specular Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT},
+    {"Lighting", "Emission", VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION},
+    {"Lighting", "Shadow", VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW},
+    {"Lighting", "AO", VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO},
+    {"Split Lighting", "Diffuse Direct", filter_split_first},
+    {"Split Lighting", "Diffuse Indirect", filter_split_first - 1},
+    {"Split Lighting", "Specular Direct", filter_split_first - 2},
+    {"Split Lighting", "Specular Indirect", filter_split_first - 3},
+    {"Geometry", "Depth Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH},
+    {"Geometry", "Normal Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL},
+    {"Geometry", "Position Image", VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION},
+    {"Geometry", "Vector", VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR},
+    {"Other", "Environment", VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT},
+    {"Other", "Volume Light", VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT},
+    {"Other", "Transparent", VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT},
+    {"Other", "Outline", VIEW_LAYER_NATIVE_POSTFX_SOURCE_OUTLINE},
+    {"Other", "Geometry Line Image", filter_geometry_line},
+};
+
+inline uint16_t filter_channel_bit(const StringRef name)
+{
+  for (const FilterChannel &channel : filter_channels) {
+    if (name == channel.name) {
+      return channel.override_bit();
+    }
+  }
+  return 0;
+}
+
+bool filter_stage_set_channel(Main &bmain, bNodeTree &tree, bNode &node, StringRef name, bool enabled);
+void filter_stage_channel_menu(bContext *C,
+                               const bNode &node,
+                               const bNodeLink *link,
+                               const bNodeSocket *previous_input);
+
 constexpr int eevee_filter_graph_input_cap = 32;
 constexpr int eevee_filter_graph_output_cap = 32;
+/** Create Image and Filter Pass share custom2 for the format and sampling semantics. */
+constexpr int filter_graph_format_mask = 0x7;
+constexpr int filter_graph_data = 1 << 3;
 constexpr StringRefNull eevee_filter_graph_tree_idname = "EeveeFilterGraphNodeTree";
 
 struct FilterGraphSocketItemsAccessorBase : public socket_items::SocketItemsAccessorDefaults {
@@ -41,6 +104,23 @@ struct FilterGraphSocketItemsAccessorBase : public socket_items::SocketItemsAcce
   static std::string socket_identifier_for_item(const ItemT &item);
   static void blend_write_item(BlendWriter *writer, const ItemT &item);
   static void blend_read_data_item(BlendDataReader *reader, ItemT &item);
+};
+
+/** Infer the socket type when dragging a link onto either end of a Pass Input interface. */
+struct FilterGraphExtendItemsAccessor : public FilterGraphSocketItemsAccessorBase {
+  static constexpr bool has_type = true;
+  static bool supports_socket_type(const eNodeSocketDatatype type, const int /*tree_type*/)
+  {
+    return ELEM(type, SOCK_IMAGE, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA);
+  }
+  static void init_with_socket_type_and_name(bNode &node,
+                                             ItemT &item,
+                                             const eNodeSocketDatatype type,
+                                             const char *name)
+  {
+    item.input_kind = type == SOCK_IMAGE ? 0 : int(type) + 1;
+    init_with_name(node, item, name);
+  }
 };
 
 struct ShaderFilterGraphInputItemsAccessor : public FilterGraphSocketItemsAccessorBase {

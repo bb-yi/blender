@@ -1595,6 +1595,25 @@ static wmOperatorStatus node_link_modal(bContext *C, wmOperator *op, const wmEve
         return OPERATOR_RUNNING_MODAL;
       }
       case int(NodeLinkAction::Confirm): {
+        /* The channel choice owns the undo step. Restore any detached input while
+         * the popup is pending so dismissing it never changes the original connection. */
+        if (nldrag.links.size() == 1 && nldrag.in_out == SOCK_OUT) {
+          const bNodeLink &link = nldrag.links.first();
+          if (link.tonode && link.tosock &&
+              link.tonode->type_legacy == EEVEE_FILTER_GRAPH_NODE_STAGE_OUTPUT &&
+              STREQ(link.tosock->identifier, "__extend__"))
+          {
+            if (link.fromsock && link.fromsock->type == SOCK_IMAGE) {
+              nodes::filter_stage_channel_menu(
+                  C,
+                  *link.tonode,
+                  &link,
+                  nldrag.start_socket->is_input() ? nldrag.start_socket : nullptr);
+            }
+            node_link_cancel(C, op);
+            return OPERATOR_CANCELLED;
+          }
+        }
         /* Add a search menu for compatible sockets if the drag released on empty space. */
         if (should_create_drag_link_search_menu(*snode.edittree, nldrag)) {
           bNodeLink &link = nldrag.links.first();

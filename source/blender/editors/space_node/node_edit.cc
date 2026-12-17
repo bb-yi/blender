@@ -230,6 +230,19 @@ void snode_set_context(const bContext &C)
     }
   }
 
+  /* A Filter Pass switches the editor type in the middle of a path. Redrawing its
+   * material must not replace the calling Filter Graph and its nested groups. */
+  if (ntree && snode->shaderfrom == SNODE_SHADER_FILTER && snode->id == id &&
+      snode->nodetree && snode->nodetree->type == NTREE_EEVEE_FILTER_GRAPH &&
+      ntree->type == NTREE_SHADER)
+  {
+    for (const bNodeTreePath &path : snode->treepath) {
+      if (path.nodetree == ntree) {
+        return;
+      }
+    }
+  }
+
   if (snode->nodetree != ntree || snode->id != id || snode->from != from ||
       (snode->treepath.last() == nullptr && ntree))
   {
@@ -846,6 +859,16 @@ bNodeSocket *node_find_indicated_socket(SpaceNode &snode,
         }
         const float2 location = sock->runtime->location;
         const float distance = math::distance(location, cursor);
+        /* Accept a drop anywhere on Add Channel, but let clicks reach its menu button. */
+        if (snode.runtime->linkdrag && !node_collapsed &&
+            node->type_legacy == EEVEE_FILTER_GRAPH_NODE_STAGE_OUTPUT &&
+            STREQ(sock->identifier, "__extend__") && cursor.x >= location.x &&
+            cursor.x <= node->runtime->draw_bounds.xmax &&
+            std::abs(cursor.y - location.y) < NODE_DY * 0.5f)
+        {
+          update_best_socket(sock, 0.0f);
+          continue;
+        }
         if (sock->flag & SOCK_MULTI_INPUT && !node_collapsed) {
           if (cursor_isect_multi_input_socket(cursor, *sock)) {
             update_best_socket(sock, distance);

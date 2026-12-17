@@ -653,7 +653,10 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     request(FILM_SHADERS, AS_SPAN(shader_list));
   }
   {
-    const eShaderType shader_list[] = {FILTER_GRAPH_INPUT_COPY, FILTER_GRAPH_RESOLVE};
+    const eShaderType shader_list[] = {
+        FILTER_GRAPH_INPUT_COPY, FILTER_GRAPH_IMAGE_IMPORT, FILTER_GRAPH_RESOLVE,
+        FILTER_GRAPH_OBJECT_MASK, FILTER_GRAPH_SDF_SEED, FILTER_GRAPH_SDF_FLOOD,
+        FILTER_GRAPH_EXTEND, FILTER_GRAPH_SDF_DISTANCE, FILTER_GRAPH_VECTOR};
     request(FILTER_GRAPH_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -929,8 +932,22 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_dlss5_depth_convert";
     case DLSS5_VELOCITY_CONVERT:
       return "eevee_dlss5_velocity_convert";
+    case FILTER_GRAPH_OBJECT_MASK:
+      return "eevee_filter_object_mask";
+    case FILTER_GRAPH_SDF_SEED:
+      return "eevee_filter_sdf_seed";
+    case FILTER_GRAPH_SDF_FLOOD:
+      return "compositor_jump_flooding";
+    case FILTER_GRAPH_EXTEND:
+      return "eevee_filter_extend";
+    case FILTER_GRAPH_SDF_DISTANCE:
+      return "eevee_filter_sdf_distance";
+    case FILTER_GRAPH_IMAGE_IMPORT:
+      return "eevee_filter_graph_image_import";
     case FILTER_GRAPH_INPUT_COPY:
       return "eevee_filter_graph_input_copy";
+    case FILTER_GRAPH_VECTOR:
+      return "eevee_filter_graph_vector";
     case FILTER_GRAPH_RESOLVE:
       return "eevee_filter_graph_resolve";
     case GEOMETRY_LINES_ACCUMULATE:
@@ -3082,6 +3099,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
       add_create_info_and_reserve(info, slots, "eevee_filter_npr_lighting");
     }
   }
+  else if (pipeline_type == MAT_PIPE_FILTER) {
+    add_create_info_and_reserve(info, slots, "eevee_filter_graph_inputs");
+  }
   for (const int i : npr.region_queries.index_range()) {
     char name[32];
     SNPRINTF(name, "npr_region_%d_tx", i);
@@ -3943,17 +3963,26 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
       frag_gen << "  filter_surface_init(sd);\n";
     }
     for (const int i : filter_outputs.index_range()) {
-      frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i
-               << "(kg, sd);\n";
-      frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
-               << ".rgb, saturate(filter_result_" << i << ".a));\n";
-      if (GPU_material_npr_capture_stage(gpumat) && !npr.raw_data) {
-        frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
+      if (GPU_material_npr_capture_stage(gpumat)) {
+        frag_gen << "  float4 filter_result_" << i << " = nodetree_filter_output_" << i
+                 << "(kg, sd);\n";
+        frag_gen << "  float4 filter_store_" << i << " = float4(filter_result_" << i
+                 << ".rgb, saturate(filter_result_" << i << ".a));\n";
+        if (!npr.raw_data) {
+          frag_gen << "  filter_store_" << i << ".rgb *= filter_store_" << i << ".a;\n";
+        }
+        frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
+                 << "), filter_store_" << i << ");\n";
+        if (i == 0) {
+          frag_gen << "  out_color = filter_store_0;\n";
+        }
       }
-      frag_gen << "  imageStore(filter_graph_output_img, int3(int2(gl_FragCoord.xy), " << i
-               << "), filter_store_" << i << ");\n";
-      if (i == 0) {
-        frag_gen << "  out_color = filter_store_0;\n";
+      else {
+        frag_gen << "  if (filter_output_index == " << i << ") {\n"
+                 << "    out_color = nodetree_filter_output_" << i << "(kg, sd);\n"
+                 << "    if (!filter_output_data) { out_color.a = saturate(out_color.a); }\n"
+                 << "    return;\n"
+                 << "  }\n";
       }
     }
     if (filter_outputs.is_empty()) {

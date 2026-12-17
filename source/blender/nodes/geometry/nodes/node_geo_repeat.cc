@@ -75,11 +75,14 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.allow_any_socket_order();
   b.add_output<decl::Int>("Iteration"_ustr)
       .description("Index of the current iteration. Starts counting at zero");
-  b.add_input<decl::Int>("Iterations"_ustr).min(0).default_value(1);
+  auto &iterations = b.add_input<decl::Int>("Iterations"_ustr).min(0).default_value(1);
 
   const bNode *node = b.node_or_null();
   const bNodeTree *tree = b.tree_or_null();
   if (node && tree) {
+    if (tree->type == NTREE_EEVEE_FILTER_GRAPH) {
+      iterations.max(1024);
+    }
     const NodeGeometryRepeatInput &storage = node_storage(*node);
     if (const bNode *output_node = tree->node_by_id(storage.output_node_id)) {
       const auto &output_storage = *static_cast<const NodeGeometryRepeatOutput *>(
@@ -210,10 +213,11 @@ static void node_init(bNodeTree *tree, bNode *node)
 
   data->next_identifier = 0;
 
-  if (tree->type == NTREE_GEOMETRY) {
+  if (ELEM(tree->type, NTREE_GEOMETRY, NTREE_EEVEE_FILTER_GRAPH)) {
+    const bool image = tree->type == NTREE_EEVEE_FILTER_GRAPH;
     data->items = MEM_new_array<NodeRepeatItem>(1, __func__);
-    data->items[0].name = BLI_strdup(DATA_("Geometry"));
-    data->items[0].socket_type = SOCK_GEOMETRY;
+    data->items[0].name = BLI_strdup(image ? DATA_("Image") : DATA_("Geometry"));
+    data->items[0].socket_type = image ? SOCK_IMAGE : SOCK_GEOMETRY;
     data->items[0].identifier = data->next_identifier++;
     data->items_num = 1;
   }

@@ -117,9 +117,18 @@ static wmOperatorStatus node_filter_graph_return_exec(bContext *C)
     return OPERATOR_CANCELLED;
   }
 
-  STRNCPY_UTF8(snode->tree_idname, "EeveeFilterGraphNodeTree");
-  snode->shaderfrom = SNODE_SHADER_OBJECT;
-  ED_node_tree_start(region, snode, scene->eevee.filter_graph, &scene->id, nullptr);
+  if (snode->nodetree && snode->nodetree->type == NTREE_EEVEE_FILTER_GRAPH) {
+    while (snode->edittree && snode->edittree->type == NTREE_SHADER &&
+           snode->treepath.last()->prev)
+    {
+      ED_node_tree_pop(region, snode);
+    }
+  }
+  else {
+    STRNCPY_UTF8(snode->tree_idname, "EeveeFilterGraphNodeTree");
+    snode->shaderfrom = SNODE_SHADER_OBJECT;
+    ED_node_tree_start(region, snode, scene->eevee.filter_graph, &scene->id, nullptr);
+  }
 
   WM_event_add_notifier(C, NC_SCENE | ND_NODES, nullptr);
   WM_event_add_notifier(C, NC_NODE | ND_NODE_GIZMO, nullptr);
@@ -153,8 +162,8 @@ static wmOperatorStatus node_filter_pass_edit_material_exec(bContext *C, bNode &
   STRNCPY_UTF8(snode->tree_idname, "ShaderNodeTree");
   snode->shaderfrom = SNODE_SHADER_FILTER;
   ED_node_tree_push(region, snode, material->nodetree, &node);
+  snode->from = snode->id;
   snode->id = &material->id;
-  snode->from = nullptr;
   bNodeTreePath *path = snode->treepath.last();
   if (path != nullptr) {
     STRNCPY_UTF8(path->display_name, material->id.name + 2);
@@ -210,7 +219,8 @@ static bool node_group_operator_editable(bContext *C)
      * Disabled otherwise to allow python-nodes define their own operators
      * with same key-map. */
     if (ED_node_is_shader(snode) || ED_node_is_compositor(snode) || ED_node_is_texture(snode) ||
-        ED_node_is_geometry(snode) || snode->edittree->type == NTREE_NPR_LINE)
+        ED_node_is_geometry(snode) ||
+        ELEM(snode->edittree->type, NTREE_NPR_LINE, NTREE_EEVEE_FILTER_GRAPH))
     {
       return true;
     }
@@ -240,7 +250,7 @@ UString node_group_idname(const bContext *C)
   if (ED_node_is_geometry(snode)) {
     return ntreeType_Geometry->group_idname;
   }
-  if (snode->edittree && snode->edittree->type == NTREE_NPR_LINE) {
+  if (snode->edittree && ELEM(snode->edittree->type, NTREE_NPR_LINE, NTREE_EEVEE_FILTER_GRAPH)) {
     return snode->edittree->typeinfo->group_idname;
   }
 
@@ -281,10 +291,10 @@ static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
     if (node != nullptr && STREQ(node->idname, "EeveeFilterGraphNodeFilterMaterial")) {
       return node_filter_pass_edit_material_exec(C, *node);
     }
-    return OPERATOR_CANCELLED;
   }
 
-  if (exit && snode != nullptr && node_filter_material_context_poll(*snode))
+  if (exit && snode != nullptr && node_filter_material_context_poll(*snode) &&
+      ED_node_tree_depth(snode) <= 1)
   {
     wmOperatorStatus status = node_filter_graph_return_exec(C);
     if (status == OPERATOR_FINISHED) {
@@ -362,13 +372,6 @@ static wmOperatorStatus node_group_enter_exit_invoke(bContext *C,
   float2 cursor;
   ui::view2d_region_to_view(&region.v2d, event->mval[0], event->mval[1], &cursor.x, &cursor.y);
   bNode *node = node_under_mouse_get(snode, cursor);
-
-  if (STREQ(snode.tree_idname, "EeveeFilterGraphNodeTree")) {
-    if (node != nullptr && STREQ(node->idname, "EeveeFilterGraphNodeFilterMaterial")) {
-      return node_filter_pass_edit_material_exec(C, *node);
-    }
-    return OPERATOR_PASS_THROUGH;
-  }
 
   if (!node || node->is_frame()) {
     ED_node_tree_pop(&region, &snode);
@@ -812,6 +815,13 @@ static bool node_group_make_test_selected(bNodeTree &ntree,
 
   /* check poll functions for selected nodes */
   for (bNode *node : nodes_to_group) {
+    if (ELEM(node->type_legacy,
+             EEVEE_FILTER_GRAPH_NODE_STAGE_OUTPUT,
+             EEVEE_FILTER_GRAPH_NODE_AOV_OUTPUT))
+    {
+      BKE_report(&reports, RPT_WARNING, "Stage and AOV outputs must stay in the root Filter Graph");
+      return false;
+    }
     const char *disabled_hint = nullptr;
     if (node->typeinfo->poll_instance &&
         !node->typeinfo->poll_instance(node, ngroup, &disabled_hint))

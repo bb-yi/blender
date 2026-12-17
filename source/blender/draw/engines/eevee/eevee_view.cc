@@ -312,6 +312,8 @@ void ShadingView::render()
     inst_.geometry_lines.render(main_view_);
   }
 
+  inst_.filter_materials.written_data = 0;
+  inst_.filter_materials.outline_input = nullptr;
   if (inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_VOLUME_FOG)) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry,
                                            TelemetryStageId::MainFilterBeforeVolumeFog);
@@ -370,6 +372,15 @@ void ShadingView::render()
   }
 
   gpu::Texture *outline_raw_tx = inst_.outline.resolved_texture();
+  inst_.filter_materials.outline_input = outline_raw_tx;
+  gpu::Texture *early_color = nullptr;
+  /* A replacement must pass through the same lens effects as the original outline. */
+  if (!is_stencil_value_preview() && inst_.filter_materials.channels.writes_outline &&
+      inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX))
+  {
+    early_color = inst_.filter_materials.render_stage(
+        render_view_, rbufs.combined_tx, extent_, SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX);
+  }
   gpu::Texture *outline_combined_tx = nullptr;
   if (inst_.outline.use_in_combined()) {
     outline_combined_tx = outline_raw_tx;
@@ -402,17 +413,19 @@ void ShadingView::render()
     gpu::Texture *postfx_input_tx;
     {
       ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainFilterBeforePostFX);
-      postfx_input_tx = inst_.filter_materials.render_stage(
+      postfx_input_tx = early_color ? early_color : inst_.filter_materials.render_stage(
           render_view_, rbufs.combined_tx, extent_, SCE_EEVEE_FILTER_STAGE_BEFORE_POSTFX);
     }
     inst_.film.capture_pre_fx(
         render_view_, postfx_input_tx, inst_.outline.use_in_combined() ? outline_raw_tx : nullptr);
+    inst_.filter_materials.outline_input = outline_combined_tx ? outline_combined_tx : outline_raw_tx;
     combined_final_tx = render_postfx(postfx_input_tx, postfx_tx_, dof_buffer_, true);
   }
   else {
     inst_.film.capture_pre_fx(render_view_,
                               rbufs.combined_tx,
                               inst_.outline.use_in_combined() ? outline_raw_tx : nullptr);
+    inst_.filter_materials.outline_input = outline_combined_tx ? outline_combined_tx : outline_raw_tx;
     combined_final_tx = render_postfx(rbufs.combined_tx, postfx_tx_, dof_buffer_, true);
   }
   {
@@ -422,6 +435,7 @@ void ShadingView::render()
     inst_.film.accumulate(jitter_view_, combined_final_tx, outline_raw_tx, outline_combined_tx);
   }
   inst_.outline.release_result();
+  inst_.filter_materials.outline_input = nullptr;
   inst_.native_postfx_outputs.release();
 
   inst_.pipelines.shadow_filter.release();

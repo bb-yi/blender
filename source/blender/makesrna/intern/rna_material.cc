@@ -104,6 +104,7 @@ const EnumPropertyItem rna_enum_material_shader_compile_status_items[] = {
 #  include "BKE_mesh.hh"
 #  include "BKE_mesh_types.hh"
 #  include "BKE_node.hh"
+#  include "NOD_filter_graph.hh"
 #  include "BKE_paint.hh"
 #  include "BKE_scene.hh"
 #  include "BKE_texture.h"
@@ -278,28 +279,21 @@ static void rna_Material_eevee_domain_update(Main *bmain, Scene * /*scene*/, Poi
     return;
   }
 
-  for (Scene *scene = bmain->scenes.first(); scene != nullptr;
-       scene = static_cast<Scene *>(scene->id.next))
-  {
+  for (bNodeTree &graph : bmain->nodetrees) {
+    if (graph.type != NTREE_EEVEE_FILTER_GRAPH) {
+      continue;
+    }
     bool changed = false;
-    bNodeTree *filter_graph = scene->eevee.filter_graph;
-    if (filter_graph != nullptr && filter_graph->type == NTREE_EEVEE_FILTER_GRAPH) {
-      for (bNode *node = static_cast<bNode *>(filter_graph->nodes.first()); node != nullptr;
-           node = node->next)
-      {
-        if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL || node->id != &ma->id) {
-          continue;
-        }
+    for (bNode *node : graph.all_nodes()) {
+      if (node->type_legacy == EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL && node->id == &ma->id) {
         id_us_min(&ma->id);
         node->id = nullptr;
-        BKE_ntree_update_tag_node_property(filter_graph, node);
+        BKE_ntree_update_tag_node_property(&graph, node);
         changed = true;
       }
     }
     if (changed) {
-      DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
-      WM_main_add_notifier(NC_SCENE | ND_NODES, scene);
-      WM_main_add_notifier(NC_SCENE | ND_RENDER_OPTIONS, scene);
+      nodes::filter_graph_tag_tree_changed(*bmain, graph);
     }
   }
 }

@@ -21,6 +21,42 @@
 
 namespace blender::eevee {
 
+int RenderBuffers::source_layer(const int source) const
+{
+  switch (source) {
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DEPTH:
+      return data.filter_data.x;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_VECTOR:
+      return data.filter_data.y;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_NORMAL:
+      return data.normal_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_POSITION:
+      return data.position_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_LIGHT:
+      return data.diffuse_light_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_DIFFUSE_COLOR:
+      return data.diffuse_color_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_LIGHT:
+      return data.specular_light_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SPECULAR_COLOR:
+      return data.specular_color_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_VOLUME_LIGHT:
+      return data.volume_light_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_EMISSION:
+      return data.emission_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_ENVIRONMENT:
+      return data.environment_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_SHADOW:
+      return data.shadow_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_AO:
+      return data.ambient_occlusion_id;
+    case VIEW_LAYER_NATIVE_POSTFX_SOURCE_TRANSPARENT:
+      return data.transparent_id;
+    default:
+      return -1;
+  }
+}
+
 void RenderBuffers::init()
 {
   const eViewLayerEEVEEPassType enabled_passes = inst_.film.render_buffer_passes_get();
@@ -56,6 +92,20 @@ void RenderBuffers::init()
   data.ambient_occlusion_id = pass_index_get(EEVEE_RENDER_PASS_AO);
   data.transparent_id = pass_index_get(EEVEE_RENDER_PASS_TRANSPARENT);
   data.outline_id = pass_index_get(EEVEE_RENDER_PASS_OUTLINE);
+  const FilterChannelUsage &usage = inst_.filter_materials.channels;
+  data.filter_light = int4(-1);
+  for (int i = 0; i < 4; i++) {
+    if (usage.split & (1 << i)) {
+      data.filter_light[i] = data.color_len++;
+    }
+  }
+  data.filter_data = int4(-1);
+  if (usage.write & enabled_passes & EEVEE_RENDER_PASS_DEPTH) {
+    data.filter_data.x = data.value_len++;
+  }
+  if (usage.write & enabled_passes & EEVEE_RENDER_PASS_VECTOR) {
+    data.filter_data.y = data.color_len++;
+  }
   data.denoising_depth_id = (enabled_passes & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? 0 : -1;
   data.denoising_normal_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_NORMAL);
   data.denoising_roughness_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_ROUGHNESS);
@@ -63,6 +113,10 @@ void RenderBuffers::init()
   data.denoising_specular_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
 
   data.aovs = inst_.film.aovs_info;
+  if (std::getenv("BLENDER_FILTER_PROFILE")) {
+    printf("FILTER_CHANNELS read=%x write=%x split=%x color=%d value=%d\n",
+           usage.read, usage.write, usage.split, data.color_len, data.value_len);
+  }
   data.line_aov_marker_info = int4(-1, 0, 0, 0);
 }
 

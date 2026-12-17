@@ -1628,17 +1628,33 @@ class ShaderNodesInliner {
       return;
     }
 
-    bNode &sample_node = *this->add_node("ShaderNodeImageClosureSample"_ustr);
-    MEM_delete(static_cast<NodeShaderImageToClosure *>(sample_node.storage));
-    sample_node.storage = MEM_new<NodeShaderImageToClosure>(
-        __func__,
-        dna::shallow_copy(*static_cast<const NodeShaderImageToClosure *>(image_node.storage)));
-    sample_node.id = image_node.id;
-    if (!(this->node_copy_flag() & LIB_ID_CREATE_NO_USER_REFCOUNT)) {
-      id_us_plus(sample_node.id);
+    /* Links on the inlined tree have not yet been assigned to socket->link. */
+    const bNodeLink *handle = nullptr;
+    for (const bNodeLink &link : dst_tree_.links) {
+      if (link.tonode == &image_node) {
+        handle = &link;
+        break;
+      }
+    }
+    bNode &sample_node = *this->add_node(handle ? "ShaderNodeNPR_ImageSample"_ustr :
+                                                 "ShaderNodeImageClosureSample"_ustr);
+    if (handle) {
+      sample_node.custom1 = SHD_IMG_SAMPLE_OFFSET_UV;
+      bke::node_add_link(dst_tree_, *handle->fromnode, *handle->fromsock, sample_node,
+                         *sample_node.inputs.first());
+    }
+    else {
+      MEM_delete(static_cast<NodeShaderImageToClosure *>(sample_node.storage));
+      sample_node.storage = MEM_new<NodeShaderImageToClosure>(
+          __func__,
+          dna::shallow_copy(*static_cast<const NodeShaderImageToClosure *>(image_node.storage)));
+      sample_node.id = image_node.id;
+      if (!(this->node_copy_flag() & LIB_ID_CREATE_NO_USER_REFCOUNT)) {
+        id_us_plus(sample_node.id);
+      }
     }
     /* The destination tree's topology cache is not built while nodes are being inserted. */
-    bNodeSocket &sample_input = *sample_node.inputs.first();
+    bNodeSocket &sample_input = *sample_node.inputs.last();
     const SocketValue uv = this->handle_implicit_conversion(
         value_by_socket_.lookup(*uv_socket), *(*uv_socket)->typeinfo, *sample_input.typeinfo);
     this->set_input_socket_value(evaluate_node, sample_node, sample_input, uv);

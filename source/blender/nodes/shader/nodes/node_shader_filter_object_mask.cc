@@ -117,6 +117,12 @@ static bool filter_mask_object_supported(const Object *object)
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
+  const bNodeTree *tree = b.tree_or_null();
+  if (tree && tree->type == NTREE_EEVEE_FILTER_GRAPH) {
+    b.add_output<decl::Image>("Mask"_ustr)
+        .description("Full-resolution object coverage from the current Cryptomatte buffer");
+    return;
+  }
   b.is_function_node();
   b.add_output<decl::Float>("Mask"_ustr)
       .description("Mask pixels that belong to the selected object set using Eevee Cryptomatte data");

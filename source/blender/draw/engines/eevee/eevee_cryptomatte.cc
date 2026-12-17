@@ -109,7 +109,8 @@ float Cryptomatte::register_id(const eViewLayerEEVEEPassType layer, const ID &id
                   EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL));
 
   uint32_t cryptomatte_hash = 0;
-  if (session_) {
+  /* Internal Filter Graph masks need hashes even when the layer is not exported. */
+  if (session_ && (layer != EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT || object_layer_)) {
     if (layer == EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT) {
       BLI_assert(object_layer_);
       cryptomatte_hash = object_layer_->add_ID(id);

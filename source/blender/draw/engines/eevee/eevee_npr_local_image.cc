@@ -528,7 +528,7 @@ void DeferredLayer::render_local_images(View &view, const int2 extent, gpu::Text
         ScopedTelemetrySample time(inst_.telemetry, TelemetryStageId::NPRGraphWork, step.name.c_str());
         inst_.filter_materials.render_local_pass(view, step.shader, npr_radiance_input_tx_, handles,
                                                  *source, *result.texture, result.region->coverage,
-                                                 result.region->offsets, origin, size,
+                                                 result.region->offsets, origin,
                                                  result.resolution, result.grid, *tiles,
                                                  region_inputs, additional_inputs);
       }

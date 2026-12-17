@@ -176,6 +176,8 @@ void register_node_type_sh_wireframe();
 
 void register_node_tree_type_eevee_filter_graph();
 void register_node_types_npr_capture();
+void register_node_type_eevee_filter_graph_images();
+void register_node_type_eevee_filter_graph_dimensions();
 void register_node_type_eevee_filter_graph_scene_color();
 void register_node_type_eevee_filter_graph_aov_input();
 void register_node_type_eevee_filter_graph_filter_material();

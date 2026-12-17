@@ -1010,6 +1010,9 @@ class NodeAddZoneOperator(ZoneOperator, NodeAddOperator):
         input_node.location -= Vector(self.offset)
         output_node.location += Vector(self.offset)
 
+        if tree.bl_idname == "EeveeFilterGraphNodeTree" and self.add_default_geometry_link:
+            tree.links.new(input_node.outputs[1], output_node.inputs[0])
+
         if tree.type == "GEOMETRY" and self.add_default_geometry_link:
             # Connect geometry sockets by default if available.
             # Get the sockets by their types, because the name is not guaranteed due to i18n.

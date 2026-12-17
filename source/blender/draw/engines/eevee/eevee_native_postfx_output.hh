@@ -75,6 +75,7 @@ class NativePostFXOutputModule {
 
   void init();
   eViewLayerEEVEEPassType required_passes_get() const;
+  static eViewLayerEEVEEPassType source_pass_bit(int source);
 
   int color_len_get() const
   {
@@ -126,7 +127,6 @@ class NativePostFXOutputModule {
 
  private:
   static bool output_is_enabled_and_valid(const ViewLayerNativePostFXOutput &output);
-  static eViewLayerEEVEEPassType source_pass_bit(int source);
   static uint64_t output_signature(const RuntimeOutput &output);
 
   bool resolve_source(RuntimeOutput &output);

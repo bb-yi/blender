@@ -713,7 +713,9 @@ void filter_graph_tag_tree_changed(Main &bmain, bNodeTree &ntree)
   }
 
   for (Scene &scene : bmain.scenes) {
-    if (scene.eevee.filter_graph != &ntree) {
+    if (!scene.eevee.filter_graph ||
+        !bke::node_tree_contains_tree(*scene.eevee.filter_graph, ntree))
+    {
       continue;
     }
     DEG_id_tag_update(&scene.id, ID_RECALC_SYNC_TO_EVAL);

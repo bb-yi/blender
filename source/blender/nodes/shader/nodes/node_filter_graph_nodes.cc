@@ -41,6 +41,7 @@
 #include "WM_api.hh"
 
 #include "RNA_access.hh"
+#include "RNA_define.hh"
 
 #include "node_shader_util.hh"
 #include "node_util.hh"
@@ -118,6 +119,21 @@ static void filter_graph_tag_node_changed(Main &bmain, bNodeTree &ntree, bNode &
   filter_graph_tag_tree_changed(bmain, ntree);
 }
 
+bool filter_stage_set_channel(
+    Main &bmain, bNodeTree &tree, bNode &node, const StringRef name, const bool enabled)
+{
+  const uint16_t bit = filter_channel_bit(name);
+  if (!bit) {
+    return false;
+  }
+  if (bool(node.custom2 & bit) != enabled) {
+    node.custom2 ^= bit;
+    update_node_declaration_and_sockets(tree, node);
+    filter_graph_tag_node_changed(bmain, tree, node);
+  }
+  return true;
+}
+
 static void filter_graph_copy_socket_items(
     socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> src_ref,
     socket_items::SocketItemsRef<NodeEeveeFilterGraphSocketItem> dst_ref)
@@ -166,7 +182,10 @@ static bool filter_graph_socket_items_match(
   for (const int i : IndexRange(*src_ref.items_num)) {
     const NodeEeveeFilterGraphSocketItem &src = (*src_ref.items)[i];
     const NodeEeveeFilterGraphSocketItem &dst = (*dst_ref.items)[i];
-    if (src.identifier != dst.identifier) {
+    if (src.identifier != dst.identifier || src.input_kind != dst.input_kind || src.subtype != dst.subtype ||
+        src.min_value != dst.min_value || src.max_value != dst.max_value ||
+        !STREQ(src.description, dst.description) ||
+        !std::equal(src.initial_value, src.initial_value + 4, dst.initial_value)) {
       return false;
     }
     if (!STREQ(src.name ? src.name : "", dst.name ? dst.name : "")) {
@@ -268,17 +287,13 @@ static bool filter_graph_sync_material_to_all_filter_passes(Main &bmain,
   bNode *pass_input_node = filter_graph_find_pass_input_node(material);
   const bool has_pass_input = pass_input_node != nullptr;
 
-  for (Scene &scene : bmain.scenes) {
-    bNodeTree *filter_graph = scene.eevee.filter_graph;
-    if (filter_graph == nullptr ||
-        !STREQ(filter_graph->idname, eevee_filter_graph_tree_idname.c_str()))
-    {
+  /* Shared groups and scene graphs are both standalone node-tree IDs. */
+  for (bNodeTree &graph : bmain.nodetrees) {
+    if (graph.type != NTREE_EEVEE_FILTER_GRAPH) {
       continue;
     }
-    for (bNode *node = static_cast<bNode *>(filter_graph->nodes.first()); node != nullptr;
-         node = node->next)
-    {
-      if (filter_graph == skip_tree && node == skip_node) {
+    for (bNode *node : graph.all_nodes()) {
+      if (&graph == skip_tree && node == skip_node) {
         continue;
       }
       if (node->type_legacy != EEVEE_FILTER_GRAPH_NODE_FILTER_MATERIAL ||
@@ -292,10 +307,10 @@ static bool filter_graph_sync_material_to_all_filter_passes(Main &bmain,
       else {
         filter_graph_clear_filter_pass_interface(*node);
       }
-      BKE_ntree_update_tag_node_property(filter_graph, node);
-      BKE_main_ensure_invariants(bmain, filter_graph->id);
-      update_node_declaration_and_sockets(*filter_graph, *node);
-      filter_graph_tag_node_changed(bmain, *filter_graph, *node);
+      BKE_ntree_update_tag_node_property(&graph, node);
+      BKE_main_ensure_invariants(bmain, graph.id);
+      update_node_declaration_and_sockets(graph, *node);
+      filter_graph_tag_node_changed(bmain, graph, *node);
     }
   }
 
@@ -464,7 +479,7 @@ static bool graph_node_poll(const bke::bNodeType * /*ntype*/,
 
 static void graph_node_type_base(bke::bNodeType &ntype,
                                  StringRefNull idname,
-                                 const int16_t legacy_type)
+                                 const std::optional<int16_t> legacy_type = std::nullopt)
 {
   bke::node_type_base(ntype, UString(idname), legacy_type);
   ntype.poll = graph_node_poll;
@@ -472,20 +487,75 @@ static void graph_node_type_base(bke::bNodeType &ntype,
   ntype.gather_link_search_ops = nodes::search_link_ops_for_basic_node;
 }
 
-namespace scene_color {
-
-static void node_declare(NodeDeclarationBuilder &b)
+static void declare_image_size(NodeDeclarationBuilder &b)
 {
-  b.is_function_node();
-  b.add_output<decl::Image>("Color Image"_ustr);
-  b.add_output<decl::Image>("Depth Image"_ustr);
-  b.add_output<decl::Image>("Normal Image"_ustr);
-  b.add_output<decl::Image>("Position Image"_ustr);
-  b.add_output<decl::Image>("Geometry Line Image"_ustr)
-      .description("Independent premultiplied scene Geometry Lines, before automatic compositing");
+  b.add_input<decl::Int>("Width"_ustr).min(1).default_value(1024);
+  b.add_input<decl::Int>("Height"_ustr).min(1).default_value(1024);
 }
 
-}  // namespace scene_color
+static void declare_create_image(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Reference"_ustr);
+  declare_image_size(b);
+  b.add_input<decl::Color>("Value"_ustr).default_value({0, 0, 0, 0});
+  b.add_output<decl::Image>("Image"_ustr);
+}
+
+static void declare_resize(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Image"_ustr);
+  declare_image_size(b);
+  b.add_output<decl::Image>("Image"_ustr);
+}
+
+static void update_create_image(bNodeTree *tree, bNode *node)
+{
+  bke::node_set_socket_availability(*tree, node->input_socket(0), node->custom1 == 1);
+  bke::node_set_socket_availability(*tree, node->input_socket(1), node->custom1 == 2);
+  bke::node_set_socket_availability(*tree, node->input_socket(2), node->custom1 == 2);
+}
+
+static void draw_image_texture(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+{
+  template_id(&layout, C, ptr, "image", "image.new", "image.open", nullptr);
+}
+
+static void declare_dimensions(NodeDeclarationBuilder &b)
+{
+  b.add_output<decl::Int>("Width"_ustr);
+  b.add_output<decl::Int>("Height"_ustr);
+  b.add_output<decl::Vector>("Pixel Size"_ustr)
+      .description("Normalized width and height of one source pixel");
+}
+
+static void declare_image_info(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Image"_ustr);
+  declare_dimensions(b);
+}
+
+static void declare_scene_input(NodeDeclarationBuilder &b)
+{
+  b.use_custom_socket_order();
+  PanelDeclarationBuilder *panel = nullptr;
+  StringRef previous;
+  for (const FilterChannel &channel : filter_channels) {
+    if (previous != channel.panel) {
+      const bool expanded = STREQ(channel.panel, "Common");
+      panel = &b.add_panel(UString(channel.panel)).default_closed(!expanded);
+      if (expanded) {
+        panel->translation_context("Filter Channels");
+      }
+      previous = channel.panel;
+    }
+    if (channel.source == filter_combined) {
+      panel->add_output<decl::Image>("Color Image"_ustr).translation_context("Filter Channels");
+    }
+    else {
+      panel->add_output<decl::Image>(UString(channel.name));
+    }
+  }
+}
 
 namespace aov_input {
 
@@ -551,11 +621,38 @@ static void node_declare(NodeDeclarationBuilder &b)
       const StringRefNull name = item.name ? item.name : "";
       const std::string identifier =
           EeveeFilterGraphMaterialItemsAccessor::socket_identifier_for_item(item);
-      b.add_input<decl::Image>(UString(name), UString(identifier))
-          .hide_value()
-          .socket_name_ptr(
-              &tree->id, *EeveeFilterGraphMaterialItemsAccessor::item_srna, &item, "name")
-          .structure_type(StructureType::Dynamic);
+      const UString label(name), id(identifier);
+      const float *value = item.initial_value;
+      switch (item.socket_type()) {
+        case SOCK_FLOAT:
+          b.add_input<decl::Float>(label, id).subtype(PropertySubType(item.subtype)).default_value(value[0]).min(item.min_value)
+              .max(item.max_value).description(item.description);
+          break;
+        case SOCK_VECTOR:
+          b.add_input<decl::Vector>(label, id).subtype(PropertySubType(item.subtype)).default_value(float3(value)).min(item.min_value)
+              .max(item.max_value).description(item.description);
+          break;
+        case SOCK_RGBA:
+          b.add_input<decl::Color>(label, id)
+              .default_value(ColorGeometry4f(value[0], value[1], value[2], value[3]))
+              .description(item.description);
+          break;
+        case SOCK_INT:
+          b.add_input<decl::Int>(label, id)
+              .subtype(PropertySubType(item.subtype))
+              .default_value(int(std::clamp(double(value[0]), double(INT_MIN), double(INT_MAX))))
+              .min(int(std::clamp(double(item.min_value), double(INT_MIN), double(INT_MAX))))
+              .max(int(std::clamp(double(item.max_value), double(INT_MIN), double(INT_MAX))))
+              .description(item.description);
+          break;
+        case SOCK_BOOLEAN:
+          b.add_input<decl::Bool>(label, id).default_value(value[0] != 0).description(item.description);
+          break;
+        default:
+          b.add_input<decl::Image>(label, id).hide_value()
+              .socket_name_ptr(&tree->id, *EeveeFilterGraphMaterialItemsAccessor::item_srna, &item, "name")
+              .structure_type(StructureType::Dynamic);
+      }
     }
     b.add_input<decl::Extend>(""_ustr, "__extend__"_ustr).structure_type(StructureType::Dynamic);
   }
@@ -623,6 +720,8 @@ static void node_update(bNodeTree * /*tree*/, bNode *node)
 
 static void draw_resolution(ui::Layout &layout, PointerRNA *ptr)
 {
+  layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  layout.prop(ptr, "is_data", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   ui::Layout &mode_row = layout.row(true);
   mode_row.prop(ptr, "resolution_basis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
   const int basis = RNA_enum_get(ptr, "resolution_basis");
@@ -695,9 +794,9 @@ static bool node_insert_link(bke::NodeInsertLinkParams &params)
     }
   }
   const bool keep_link =
-      socket_items::try_add_item_via_any_extend_socket<EeveeFilterGraphMaterialItemsAccessor>(
+      socket_items::try_add_item_via_any_extend_socket<FilterGraphExtendItemsAccessor>(
           params.ntree, params.node, params.node, params.link, std::nullopt, &new_item);
-  Main *bmain = params.C ? CTX_data_main(params.C) : nullptr;
+  Main *bmain = params.C ? CTX_data_main(params.C) : params.bmain;
   if (keep_link && new_item != nullptr && bmain != nullptr) {
     EeveeFilterGraphMaterialItemsAccessor::post_item_change(*bmain, params.ntree, params.node);
   }
@@ -756,11 +855,170 @@ static void node_blend_read(bNodeTree & /*tree*/, bNode &node, BlendDataReader &
 
 }  // namespace filter_material
 
+}  // namespace nodes::node_filter_graph_nodes_cc
+
+namespace nodes {
+
+static constexpr StringRefNull channel_op = "NODE_OT_filter_stage_channel";
+
+void filter_stage_channel_menu(bContext *C,
+                               const bNode &node,
+                               const bNodeLink *link,
+                               const bNodeSocket *previous_input)
+{
+  ui::PopupMenu *menu = ui::popup_menu_begin(C, IFACE_("Add Channel"), ICON_NONE);
+  ui::Layout &layout = *ui::popup_menu_layout(menu);
+  layout.operator_context_set(wm::OpCallContext::ExecDefault);
+  StringRef previous;
+  for (const FilterChannel &channel : filter_channels) {
+    if (!channel.override_bit() || (node.custom2 & channel.override_bit())) {
+      continue;
+    }
+    if (previous != channel.panel) {
+      layout.separator();
+      layout.label(IFACE_(channel.panel), ICON_NONE);
+      previous = channel.panel;
+    }
+    PointerRNA props = layout.op(channel_op, IFACE_(channel.name), ICON_NONE);
+    RNA_int_set(&props, "node_identifier", node.identifier);
+    RNA_string_set(&props, "channel", channel.name);
+    if (link) {
+      RNA_int_set(&props, "source_node", link->fromnode->identifier);
+      RNA_string_set(&props, "source_socket", link->fromsock->identifier);
+      if (previous_input) {
+        RNA_int_set(&props, "previous_node", previous_input->owner_node().identifier);
+        RNA_string_set(&props, "previous_socket", previous_input->identifier);
+      }
+    }
+  }
+  ui::popup_menu_end(C, menu);
+}
+
+}  // namespace nodes
+
+namespace nodes::node_filter_graph_nodes_cc {
 namespace stage_output {
+
+static bool insert_link(bke::NodeInsertLinkParams &params)
+{
+  return !STREQ(params.link.tosock->identifier, "__extend__") && node_insert_link_default(params);
+}
+
+static void register_operators()
+{
+  WM_operatortype_append([](wmOperatorType *ot) {
+    ot->idname = channel_op.c_str();
+    ot->name = "Channel Override";
+    ot->description = "Add or remove a stage override. Unconnected overrides clear the channel";
+    ot->flag = OPTYPE_UNDO | OPTYPE_INTERNAL;
+    socket_items::ops::add_node_identifier_property(ot);
+    RNA_def_property_flag(RNA_def_string(ot->srna, "channel", nullptr, 0, "Channel", ""),
+                          PROP_SKIP_SAVE);
+    RNA_def_property_flag(RNA_def_boolean(ot->srna, "remove", false, "Remove", ""),
+                          PROP_SKIP_SAVE);
+    RNA_def_property_flag(
+        RNA_def_int(ot->srna, "source_node", 0, 0, INT_MAX, "Source Node", "", 0, INT_MAX),
+        PROP_SKIP_SAVE);
+    RNA_def_property_flag(
+        RNA_def_string(ot->srna, "source_socket", nullptr, 0, "Source Socket", ""),
+        PROP_SKIP_SAVE);
+    RNA_def_property_flag(
+        RNA_def_int(ot->srna, "previous_node", 0, 0, INT_MAX, "Previous Node", "", 0, INT_MAX),
+        PROP_SKIP_SAVE);
+    RNA_def_property_flag(
+        RNA_def_string(ot->srna, "previous_socket", nullptr, 0, "Previous Socket", ""),
+        PROP_SKIP_SAVE);
+    ot->invoke = [](bContext *C, wmOperator *op, const wmEvent *) -> wmOperatorStatus {
+      if (RNA_struct_property_is_set(op->ptr, "channel")) {
+        return op->type->exec(C, op);
+      }
+      PointerRNA ptr = socket_items::ops::get_active_node_to_operate_on(
+          C, op, "EeveeFilterGraphNodeStageOutput");
+      if (!ptr.data) {
+        return OPERATOR_CANCELLED;
+      }
+      filter_stage_channel_menu(C, *ptr.data_as<bNode>(), nullptr, nullptr);
+      return OPERATOR_INTERFACE;
+    };
+    ot->exec = [](bContext *C, wmOperator *op) -> wmOperatorStatus {
+      PointerRNA ptr = socket_items::ops::get_active_node_to_operate_on(
+          C, op, "EeveeFilterGraphNodeStageOutput");
+      if (!ptr.data) {
+        return OPERATOR_CANCELLED;
+      }
+      bNodeTree &tree = *reinterpret_cast<bNodeTree *>(ptr.owner_id);
+      bNode &node = *ptr.data_as<bNode>();
+      const std::string name = RNA_string_get(op->ptr, "channel");
+      const bool remove = RNA_boolean_get(op->ptr, "remove");
+      if (!filter_channel_bit(name) || bool(node.custom2 & filter_channel_bit(name)) != remove) {
+        return OPERATOR_CANCELLED;
+      }
+      Main &bmain = *CTX_data_main(C);
+      const int source_id = RNA_int_get(op->ptr, "source_node");
+      bNode *source = nullptr;
+      bNodeSocket *socket = nullptr;
+      if (source_id && !remove) {
+        source = tree.node_by_id(source_id);
+        socket = source ? source->output_by_identifier(
+                              UString(RNA_string_get(op->ptr, "source_socket"))) :
+                          nullptr;
+        if (!socket || socket->type != SOCK_IMAGE || !socket->is_available()) {
+          return OPERATOR_CANCELLED;
+        }
+      }
+      filter_stage_set_channel(bmain, tree, node, name, !remove);
+      if (socket) {
+        const int previous = RNA_int_get(op->ptr, "previous_node");
+        if (previous) {
+          const std::string previous_socket = RNA_string_get(op->ptr, "previous_socket");
+          for (bNodeLink &link : tree.links) {
+            if (link.fromsock == socket && link.tonode->identifier == previous &&
+                previous_socket == link.tosock->identifier)
+            {
+              bke::node_remove_link(&tree, link);
+              break;
+            }
+          }
+        }
+        bke::node_add_link(tree, *source, *socket, node, *node.input_by_identifier(UString(name)));
+        filter_graph_tag_tree_changed(bmain, tree);
+      }
+      return OPERATOR_FINISHED;
+    };
+  });
+}
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
-  b.add_input<decl::Image>("Image"_ustr).hide_value();
+  b.use_custom_socket_order();
+  b.add_default_layout();
+  b.add_input<decl::Image>("Image"_ustr).hide_value().translation_context("Filter Channels");
+  const bNode *node = b.node_or_null();
+  if (!node) {
+    return;
+  }
+  for (const FilterChannel &channel : filter_channels) {
+    if (node->custom2 & channel.override_bit()) {
+      b.add_input<decl::Image>(UString(channel.name))
+          .hide_value()
+          .custom_draw([](CustomSocketDrawParams &params) {
+            ui::Layout &row = params.layout.row(true);
+            row.label(params.label, ICON_NONE);
+            row.emboss_set(ui::EmbossType::None);
+            PointerRNA props = row.op(channel_op, "", ICON_X);
+            RNA_int_set(&props, "node_identifier", params.node.identifier);
+            RNA_string_set(&props, "channel", params.socket.identifier);
+            RNA_boolean_set(&props, "remove", true);
+          });
+    }
+  }
+  if (uint16_t(node->custom2) != UINT16_MAX) {
+    b.add_input<decl::Extend>(""_ustr, "__extend__"_ustr)
+        .custom_draw([](CustomSocketDrawParams &params) {
+          PointerRNA props = params.layout.op(channel_op, IFACE_("Add Channel"), ICON_ADD);
+          RNA_int_set(&props, "node_identifier", params.node.identifier);
+        });
+  }
 }
 
 static void node_init(bNodeTree *tree, bNode *node)
@@ -788,17 +1046,89 @@ StructRNA **EeveeFilterGraphMaterialItemsAccessor::item_srna =
     &RNA_EeveeFilterGraphSocketItem;
 }  // namespace nodes
 
+void register_node_type_eevee_filter_graph_images()
+{
+  namespace file_ns = nodes::node_filter_graph_nodes_cc;
+  static bke::bNodeType extend;
+  file_ns::graph_node_type_base(extend, "EeveeFilterGraphNodeExtend");
+  extend.ui_name = "Extend";
+  extend.ui_description =
+      "Carry colors or data from the closest masked boundary up to the specified distance";
+  extend.nclass = NODE_CLASS_OP_FILTER;
+  extend.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_input<nodes::decl::Image>("Image"_ustr);
+    b.add_input<nodes::decl::Image>("Mask"_ustr);
+    b.add_input<nodes::decl::Float>("Distance"_ustr).default_value(32.0f).min(0.0f);
+    b.add_input<nodes::decl::Float>("Threshold"_ustr).default_value(0.5f).subtype(PROP_FACTOR);
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+  };
+  bke::node_register_type(extend);
+
+  static bke::bNodeType create;
+  file_ns::graph_node_type_base(create, "EeveeFilterGraphNodeCreateImage");
+  create.ui_name = "Create Image";
+  create.ui_description = "Initialize a temporary GPU image for this graph execution";
+  create.nclass = NODE_CLASS_INPUT;
+  create.declare = file_ns::declare_create_image;
+  create.updatefunc = file_ns::update_create_image;
+  create.draw_buttons = [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+    layout.prop(ptr, "size_mode", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "format", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "is_data", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  };
+  bke::node_register_type(create);
+
+  static bke::bNodeType resize;
+  file_ns::graph_node_type_base(resize, "EeveeFilterGraphNodeResize");
+  resize.ui_name = "Resize";
+  resize.ui_description = "Resample an image to the specified pixel dimensions";
+  resize.nclass = NODE_CLASS_CONVERTER;
+  resize.declare = file_ns::declare_resize;
+  bke::node_register_type(resize);
+
+  static bke::bNodeType texture;
+  file_ns::graph_node_type_base(texture, "EeveeFilterGraphNodeImageTexture");
+  texture.ui_name = "Image Texture";
+  texture.ui_description = "Use a two-dimensional Blender image at its source resolution";
+  texture.nclass = NODE_CLASS_INPUT;
+  texture.declare = [](nodes::NodeDeclarationBuilder &b) {
+    b.add_output<nodes::decl::Image>("Image"_ustr);
+  };
+  texture.draw_buttons = file_ns::draw_image_texture;
+  bke::node_register_type(texture);
+}
+
+void register_node_type_eevee_filter_graph_dimensions()
+{
+  namespace file_ns = nodes::node_filter_graph_nodes_cc;
+  static bke::bNodeType resolution;
+  file_ns::graph_node_type_base(resolution, "EeveeFilterGraphNodeRenderResolution");
+  resolution.ui_name = "Render Resolution";
+  resolution.ui_description = "Dimensions of the current render stage in pixels";
+  resolution.nclass = NODE_CLASS_INPUT;
+  resolution.declare = file_ns::declare_dimensions;
+  bke::node_register_type(resolution);
+
+  static bke::bNodeType info;
+  file_ns::graph_node_type_base(info, "EeveeFilterGraphNodeImageInfo");
+  info.ui_name = "Image Info";
+  info.ui_description = "Read image dimensions before resampling for a pass";
+  info.nclass = NODE_CLASS_CONVERTER;
+  info.declare = file_ns::declare_image_info;
+  bke::node_register_type(info);
+}
+
 void register_node_type_eevee_filter_graph_scene_color()
 {
   namespace file_ns = nodes::node_filter_graph_nodes_cc;
   static bke::bNodeType ntype;
   file_ns::graph_node_type_base(
       ntype, "EeveeFilterGraphNodeSceneColor", EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR);
-  ntype.ui_name = "Scene Color";
+  ntype.ui_name = "Scene Input";
   ntype.ui_description = "Current stage input image handles";
   ntype.enum_name_legacy = "SCENE_COLOR";
   ntype.nclass = NODE_CLASS_INPUT;
-  ntype.declare = file_ns::scene_color::node_declare;
+  ntype.declare = file_ns::declare_scene_input;
   bke::node_register_type(ntype);
 }
 
@@ -876,6 +1206,8 @@ void register_node_type_eevee_filter_graph_stage_output()
   ntype.enum_name_legacy = "STAGE_OUTPUT";
   ntype.nclass = NODE_CLASS_OUTPUT;
   ntype.declare = file_ns::stage_output::node_declare;
+  ntype.insert_link = file_ns::stage_output::insert_link;
+  ntype.register_operators = file_ns::stage_output::register_operators;
   ntype.initfunc = file_ns::stage_output::node_init;
   ntype.draw_buttons = file_ns::stage_output::draw_buttons;
   ntype.no_muting = true;

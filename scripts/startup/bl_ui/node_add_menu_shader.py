@@ -279,6 +279,10 @@ class NODE_MT_shader_node_input_base(node_add_menu.NodeMenu):
         )
         if eevee_shader_nodes_poll(context):
             self.node_operator(layout, "ShaderNodeDrawInfo")
+            if filter_eevee_shader_nodes_poll(context):
+                tree = context.space_data.edit_tree
+                if tree and not any(n.bl_idname == "ShaderNodeFilterGraphInput" for n in tree.nodes):
+                    self.node_operator(layout, "ShaderNodeFilterGraphInput")
             self.node_operator(
                 layout, "ShaderNodeStencilValue",
                 poll=object_or_npr_eevee_shader_nodes_poll(context),
@@ -995,6 +999,7 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
             label="Image Sample",
             poll=filter_or_npr_eevee_shader_nodes_poll(context),
         )
+        self.node_operator(layout, "ShaderNodeFilterSDF", poll=filter_eevee_shader_nodes_poll(context))
         self.node_operator(layout, "ShaderNodeNPR_ScreenDisplace", poll=npr_shader_nodes_poll(context))
         self.node_operator(
             layout,

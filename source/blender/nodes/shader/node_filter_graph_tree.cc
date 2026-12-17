@@ -25,8 +25,10 @@
 
 #include "DEG_depsgraph.hh"
 
+#include "NOD_common.hh"
 #include "NOD_filter_graph.hh"
 
+#include "RNA_access.hh"
 #include "RNA_prototypes.hh"
 
 #include "UI_resources.hh"
@@ -35,6 +37,7 @@
 #include "WM_types.hh"
 
 #include "node_common.h"
+#include "node_util.hh"
 
 namespace blender::nodes {
 
@@ -129,6 +132,7 @@ static void foreach_nodeclass(void *calldata, bke::bNodeClassCallback func)
   func(calldata, NODE_CLASS_INPUT, N_("Input"));
   func(calldata, NODE_CLASS_OUTPUT, N_("Output"));
   func(calldata, NODE_CLASS_SHADER, N_("Filter"));
+  func(calldata, NODE_CLASS_OP_FILTER, N_("Image Processing"));
   func(calldata, NODE_CLASS_GROUP, N_("Group"));
   func(calldata, NODE_CLASS_LAYOUT, N_("Layout"));
 }
@@ -142,13 +146,15 @@ static void update(bNodeTree *ntree)
 
 static bool filter_graph_validate_link(eNodeSocketDatatype from, eNodeSocketDatatype to)
 {
-  return from == SOCK_IMAGE && to == SOCK_IMAGE;
+  return from == to || (ELEM(from, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) &&
+                        ELEM(to, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA));
 }
 
 static bool filter_graph_socket_type_valid(bke::bNodeTreeType * /*ntreetype*/,
                                            bke::bNodeSocketType *socket_type)
 {
-  return bke::node_is_static_socket_type(*socket_type) && socket_type->type == SOCK_IMAGE;
+  return bke::node_is_static_socket_type(*socket_type) &&
+         ELEM(socket_type->type, SOCK_IMAGE, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA);
 }
 
 bke::bNodeTreeType *ntreeType_EeveeFilterGraph;
@@ -172,6 +178,21 @@ void register_node_tree_type_eevee_filter_graph()
   tt->rna_ext.srna = RNA_EeveeFilterGraphNodeTree;
 
   bke::node_tree_type_add(*tt);
+
+  static bke::bNodeType group;
+  bke::node_type_base_custom(group, tt->group_idname.c_str(), "Group", "GROUP", NODE_CLASS_GROUP);
+  group.type_legacy = NODE_GROUP;
+  group.poll = [](const bke::bNodeType *, const bNodeTree *tree, const char **) {
+    return is_eevee_filter_graph_tree(tree);
+  };
+  group.poll_instance = node_group_poll_instance;
+  group.insert_link = node_insert_link_default;
+  group.ui_description_fn = node_group_ui_description;
+  group.rna_ext.srna = RNA_struct_find(tt->group_idname.c_str());
+  RNA_struct_blender_type_set(group.rna_ext.srna, &group);
+  group.labelfunc = node_group_label;
+  group.declare = node_group_declare;
+  bke::node_register_type(group);
 }
 
 }  // namespace blender::nodes

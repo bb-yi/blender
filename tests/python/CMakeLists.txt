@@ -958,10 +958,31 @@ if(WITH_GPU_RENDER_TESTS)
     glsl_sampler_cube
     glsl_sampler_failure_memory
     filter_free_resolution
+    filter_graph_4k
+    filter_graph_capacity
+    filter_graph_editing
+    filter_graph_images
+    filter_graph_lifetime
+    filter_graph_repeat
+    filter_graph_sdf
+    filter_graph_values
     filter_legacy_resolution
+    filter_native_sampling
+    filter_pass_formats
+    filter_pass_parameters
+    filter_projects
+    filter_repeat_validation
+    filter_scene_inputs
+    filter_extend
+    filter_channel_demand
+    filter_channels
+    filter_graph_groups
+    filter_material_sdf
+    filter_simplified
     glsl_relative_image_cold_load
     glsl_group_callback_capture
     glsl_group_sampler_capture
+    image_closure_handle
     glsl_static_sampler_branches
     render_info_buffer_uv
     render_info_stages

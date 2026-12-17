@@ -454,6 +454,18 @@ class NODE_MT_filter_graph_node_input(node_add_menu.AddNodeMenu):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeSceneColor")
         self.node_operator(layout, "EeveeFilterGraphNodeAOVInput")
+        self.node_operator(layout, "ShaderNodeFilterObjectMask", label="Object Mask")
+        self.node_operator(layout, "EeveeFilterGraphNodeCreateImage")
+        self.node_operator(layout, "EeveeFilterGraphNodeImageTexture")
+        self.node_operator(layout, "EeveeFilterGraphNodeRenderResolution")
+        self.node_operator(layout, "EeveeFilterGraphNodeImageInfo")
+        self.node_operator(layout, "GeometryNodeInputSceneTime")
+        layout.separator()
+        self.node_operator(layout, "ShaderNodeValue")
+        self.node_operator(layout, "FunctionNodeInputInt")
+        self.node_operator(layout, "FunctionNodeInputBool")
+        self.node_operator(layout, "FunctionNodeInputVector")
+        self.node_operator(layout, "ShaderNodeRGB")
 
 
 class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
@@ -464,6 +476,35 @@ class NODE_MT_filter_graph_node_pass(node_add_menu.AddNodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "EeveeFilterGraphNodeFilterMaterial", label="Filter Pass")
+        self.repeat_zone(layout, label="Repeat Zone")
+
+
+class NODE_MT_filter_graph_node_processing(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = "Image Processing"
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "EeveeFilterGraphNodeExtend")
+        self.node_operator(layout, "EeveeFilterGraphNodeResize")
+
+
+class NODE_MT_filter_graph_node_math(node_add_menu.AddNodeMenu):
+    bl_space_type = 'NODE_EDITOR'
+    bl_label = "Math"
+    bl_translation_context = i18n_contexts.operator_default
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "ShaderNodeMath")
+        self.node_operator(layout, "FunctionNodeIntegerMath")
+        self.node_operator(layout, "ShaderNodeVectorMath")
+        self.node_operator(layout, "FunctionNodeBooleanMath")
+        self.node_operator(layout, "FunctionNodeCompare")
+        self.node_operator(layout, "GeometryNodeSwitch")
+        self.node_operator(layout, "ShaderNodeCombineXYZ")
+        self.node_operator(layout, "ShaderNodeSeparateXYZ")
+        self.node_operator(layout, "ShaderNodeMapRange")
 
 
 class NODE_MT_filter_graph_node_output(node_add_menu.AddNodeMenu):
@@ -484,8 +525,13 @@ class NODE_MT_filter_graph_node_add_all(Menu):
     def draw(self, _context):
         layout = self.layout
         layout.menu("NODE_MT_filter_graph_node_input")
+        layout.menu("NODE_MT_filter_graph_node_math")
         layout.menu("NODE_MT_filter_graph_node_pass")
+        layout.menu("NODE_MT_filter_graph_node_processing")
         layout.menu("NODE_MT_filter_graph_node_output")
+        layout.separator()
+        layout.menu("NODE_MT_group_add", text="Node Groups", text_ctxt=i18n_contexts.default)
+        layout.menu("NODE_MT_category_layout")
 
 
 class NODE_MT_swap(node_add_menu.SwapNodeMenu):
@@ -1436,7 +1482,9 @@ classes = (
     NODE_MT_npr_line_node_color_vector,
     NODE_MT_npr_line_node_setup,
     NODE_MT_filter_graph_node_input,
+    NODE_MT_filter_graph_node_math,
     NODE_MT_filter_graph_node_pass,
+    NODE_MT_filter_graph_node_processing,
     NODE_MT_filter_graph_node_output,
     NODE_MT_filter_graph_node_add_all,
     NODE_MT_swap,

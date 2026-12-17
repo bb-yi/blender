@@ -436,6 +436,10 @@ static void node_shader_buts_tex_environment_ex(ui::Layout &layout, bContext *C,
 
 static void node_shader_buts_image_to_closure(ui::Layout &layout, bContext *C, PointerRNA *ptr, bool advanced = false)
 {
+  const bNode &node = *ptr->data_as<bNode>();
+  if (node.input_socket(0).is_logically_linked()) {
+    return;
+  }
   PointerRNA imaptr = RNA_pointer_get(ptr, "image");
   template_id(&layout, C, ptr, "image", "IMAGE_OT_new", "IMAGE_OT_open", nullptr);
 
