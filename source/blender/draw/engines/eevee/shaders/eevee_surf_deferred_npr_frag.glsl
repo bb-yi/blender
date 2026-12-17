@@ -29,7 +29,6 @@ FRAGMENT_SHADER_CREATE_INFO(eevee_surf_npr)
 #define TEX_HANDLE_SCENE 30u
 #define TEX_HANDLE_COMBINED_COLOR 10u
 #define TEX_HANDLE_POSITION 17u
-#define TEX_HANDLE_NORMAL 18u
 #define TEX_HANDLE_BACK_COMBINED_COLOR 19u
 #define TEX_HANDLE_BACK_POSITION 20u
 #define TEX_HANDLE_EMISSION 21u
@@ -461,10 +460,8 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
       switch (tex.type) {
         case TEX_HANDLE_COMBINED_COLOR:
           return texelFetch(radiance_tx, texel, 0);
-        case TEX_HANDLE_NORMAL:
-          return float4(dc.average_normal, 0.0f);
         default:
-          return float4(deferred_light_component(dc, tex.type), 0.0f);
+          return float4(deferred_component(dc, tex.type), 0.0f);
       }
     }
   }
@@ -546,10 +543,8 @@ float4 TextureHandle_eval_uv_impl(KernelGlobals &kg, ShadingData &sd, TextureHan
   switch (tex.type) {
     case TEX_HANDLE_COMBINED_COLOR:
       return texelFetch(radiance_tx, texel, 0);
-    case TEX_HANDLE_NORMAL:
-      return float4(dc.average_normal, 0.0f);
     default:
-      return float4(deferred_light_component(dc, tex.type), 0.0f);
+      return float4(deferred_component(dc, tex.type), 0.0f);
   }
 }
 

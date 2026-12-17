@@ -25,4 +25,6 @@ EEVEE 的预通道负责深度和采样覆盖。Dithered 表面通过覆盖测�
 
 投射盒按顺序和稳定实例键排序。仅连续、投射范围互斥且状态一致的实例合并绘制。批次之间同步图像写入，避免重叠投射时读到上一层写入前的数据。性能面板的 Deferred.Decals 记录合成阶段时间和绘制批次数。评估总开销时还需对照完整 Deferred 阶段。[绘制调度](../../source/blender/draw/engines/eevee/eevee_decal.cc) · [延迟管线](../../source/blender/draw/engines/eevee/eevee_pipeline.cc)
 
-当前目标是 EEVEE 主视图中的普通延迟网格表面。SSS、折射、体积、NPR 专用材质及前向路径留待独立评估。Decal Info 提供投射与表面几何信息。Bump 和视差改变着色与采样坐标，真实轮廓和碰撞形状由网格提供。
+接收面的 NPR Tree 在贴花合成和延迟光照之后运行。贴花的法线与粗糙度参与同一次光照计算，NPR Input 和 Capture Image 读取合成后的表面。这样贴花与底材可以共享调色、明暗分段和轮廓处理。若 NPR Output 只输出常量或独立纹理，最终颜色由这条连线决定。[接收面回归](../../tests/python/npr/decal/test_npr_receiver.py) · [视口切换](../../tests/python/npr/decal/test_viewport.py)
+
+接收范围为 EEVEE 主视图中的普通延迟网格表面。Principled NPR 使用专用的 G-Buffer 布局，贴花通道位与其光照标志重叠。该闭包、SSS、折射、体积及前向路径仍在支持范围之外。Decal Info 提供投射与表面几何信息。Bump 和视差改变着色与采样坐标，真实轮廓和碰撞形状由网格提供。

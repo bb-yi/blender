@@ -329,12 +329,13 @@ void filter_surface_init(ShadingData &sd)
 }
 
 #ifdef MAT_FILTER_NPR_LIGHTING
-bool filter_is_deferred_light(TextureHandle tex)
+bool filter_is_deferred_component(TextureHandle tex)
 {
-  return tex.type >= TEX_HANDLE_DIFFUSE_COLOR && tex.type <= TEX_HANDLE_SPECULAR_INDIRECT;
+  return tex.type == TEX_HANDLE_NORMAL ||
+         (tex.type >= TEX_HANDLE_DIFFUSE_COLOR && tex.type <= TEX_HANDLE_SPECULAR_INDIRECT);
 }
 
-float4 filter_deferred_light(float2 uv, uint type)
+float4 filter_deferred_component(float2 uv, uint type)
 {
   int2 p = filter_graph_source_texel(uv, textureSize(depth_tx, 0));
   if (reverse_z::read(texelFetch(depth_tx, p, 0).r) >= 1.0f) {
@@ -342,7 +343,7 @@ float4 filter_deferred_light(float2 uv, uint type)
   }
   DeferredCombine dc = deferred_combine(p);
   deferred_combine_clamp(dc);
-  return float4(deferred_light_component(dc, type), 1.0f);
+  return float4(deferred_component(dc, type), 1.0f);
 }
 #endif
 
@@ -361,7 +362,7 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
     pixel -= filter_region_data().xy;
   }
 #ifdef MAT_FILTER_NPR_LIGHTING
-  if (filter_is_deferred_light(tex)) {
+  if (filter_is_deferred_component(tex)) {
     pixel -= filter_region_data().xy;
   }
 #endif
@@ -377,8 +378,8 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex, 
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
 #ifdef MAT_FILTER_NPR_LIGHTING
-  if (filter_is_deferred_light(tex)) {
-    return filter_deferred_light(uv, tex.type);
+  if (filter_is_deferred_component(tex)) {
+    return filter_deferred_component(uv, tex.type);
   }
 #endif
   switch (tex.type) {
@@ -458,8 +459,8 @@ float4 filter_sample_uv(TextureHandle tex, float2 uv, bool linear_sample)
   }
   uv = clamp(uv, float2(0.0f), float2(1.0f));
 #ifdef MAT_FILTER_NPR_LIGHTING
-  if (filter_is_deferred_light(tex)) {
-    return filter_deferred_light(uv, tex.type);
+  if (filter_is_deferred_component(tex)) {
+    return filter_deferred_component(uv, tex.type);
   }
 #endif
   switch (tex.type) {

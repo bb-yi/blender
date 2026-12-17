@@ -4531,11 +4531,13 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                       << 2) :
                                  npr_tree_key;
   int decal_mask = 0;
+  /* The receiver's NPR tree runs in MAT_PIPE_DEFERRED_NPR after decal composition and
+   * lighting. Only the surface pass needs the decal mask in its extra key. */
   if (receive_decals && blender_mat->surface_render_method == MA_SURFACE_METHOD_DEFERRED &&
       pipeline_type == MAT_PIPE_DEFERRED && geometry_type == MAT_GEOM_MESH &&
-      !outline_shell && !stencil_writer_surface && probe_capture == MAT_PROBE_NONE && !npr_tree &&
-      nodetree)
+      !outline_shell && !stencil_writer_surface && probe_capture == MAT_PROBE_NONE && nodetree)
   {
+    BLI_assert(graph_key == 0);
     decal_mask = DECAL_ALL & ~blender_mat->decal_exclude;
     graph_key = uint64_t(decal_mask);
   }

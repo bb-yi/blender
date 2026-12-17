@@ -377,9 +377,9 @@ void npr_input(TextureHandle &combined_color,
 #  if defined(MAT_FILTER) && defined(GPU_FRAGMENT_SHADER)
   combined_color = TextureHandle_new(TEX_HANDLE_SCENE, 0);
   emission = TextureHandle_new(TEX_HANDLE_SCENE, 5);
-  normal = TextureHandle_new(TEX_HANDLE_SCENE, 2);
   position = TextureHandle_new(TEX_HANDLE_SCENE, 4);
 #    ifdef MAT_FILTER_NPR_LIGHTING
+  normal = TextureHandle_new(TEX_HANDLE_NORMAL, 0);
   diffuse_color = TextureHandle_new(TEX_HANDLE_DIFFUSE_COLOR, 0);
   diffuse_direct = TextureHandle_new(TEX_HANDLE_DIFFUSE_DIRECT, 0);
   diffuse_indirect = TextureHandle_new(TEX_HANDLE_DIFFUSE_INDIRECT, 0);

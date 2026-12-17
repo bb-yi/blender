@@ -74,6 +74,23 @@ def run():
     color = paint.inputs['Base Color']
     color.default_value = (1, 0, 0, 1)
     yield from expect('add', 0)
+    # Turn only the red component of the lit decal into green. A stale red frame or
+    # the undecorated blue receiver cannot satisfy this check.
+    tree = bpy.data.node_groups.new('Grade receiver', 'ShaderNodeTree')
+    source = tree.nodes.new('ShaderNodeNPR_Input')
+    sample = tree.nodes.new('ShaderNodeNPR_ImageSample')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    combine = tree.nodes.new('ShaderNodeCombineXYZ')
+    output = tree.nodes.new('ShaderNodeNPR_Output')
+    tree.links.new(source.outputs['Combined Color'], sample.inputs['Image'])
+    tree.links.new(sample.outputs['Color'], split.inputs[0])
+    tree.links.new(split.outputs['X'], combine.inputs['Y'])
+    tree.links.new(combine.outputs[0], output.inputs['Color'])
+    surface = base.node_tree.nodes['Material Output']
+    surface.nprtree = tree
+    yield from expect('NPR grades decal', 1)
+    surface.nprtree = None
+    yield from expect('detach NPR', 0)
     receivers = bpy.data.collections.new('Linked receivers')
     receivers.objects.link(ground)
     decal.light_linking.receiver_collection = receivers

@@ -38,7 +38,9 @@ static int node_shader_gpu_npr_input(GPUMaterial *mat,
     }
   }
   if (out[9].hasoutput) {
-    GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
+    /* The NPR normal is the shaded G-buffer normal, including decals. Geometry nodes
+     * still use the original surface normal from the prepass. */
+    GPU_material_npr_features_add(mat, GPU_MAT_NPR_DEFERRED_LIGHT);
   }
   if (out[emission_socket_index].hasoutput) {
     GPU_material_flag_set(mat, GPU_MATFLAG_NPR_EMISSION);

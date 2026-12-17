@@ -22,6 +22,7 @@
 #define TEX_HANDLE_SPECULAR_COLOR 14u
 #define TEX_HANDLE_SPECULAR_DIRECT 15u
 #define TEX_HANDLE_SPECULAR_INDIRECT 16u
+#define TEX_HANDLE_NORMAL 18u
 
 float3 load_radiance_direct(int2 texel, uchar bin)
 {
@@ -289,7 +290,7 @@ void deferred_combine_clamp(DeferredCombine &dc)
   dc.specular_indirect *= uniform_buf.clamp.indirect_scale;
 }
 
-float3 deferred_light_component(DeferredCombine dc, uint type)
+float3 deferred_component(DeferredCombine dc, uint type)
 {
   switch (type) {
     case TEX_HANDLE_DIFFUSE_COLOR:
@@ -304,6 +305,8 @@ float3 deferred_light_component(DeferredCombine dc, uint type)
       return dc.specular_direct;
     case TEX_HANDLE_SPECULAR_INDIRECT:
       return dc.specular_indirect;
+    case TEX_HANDLE_NORMAL:
+      return dc.average_normal;
     default:
       return float3(0.0f);
   }
