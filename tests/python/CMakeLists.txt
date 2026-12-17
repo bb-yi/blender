@@ -978,6 +978,7 @@ if(WITH_GPU_RENDER_TESTS)
     glsl_relative_image_cold_load
     glsl_group_callback_capture
     glsl_group_sampler_capture
+    image_closure_handle
     glsl_static_sampler_branches
     render_info_buffer_uv
     render_info_stages

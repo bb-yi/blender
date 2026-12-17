@@ -122,7 +122,8 @@ Sync 保留现有标识符、数值、连线和额外字段，不猜测重命名
 | 来源 | 边界 / 连接 | 坐标与限制 |
 | --- | --- | --- |
 | 普通 2D 图像 | sampler2D ← Image to Closure | UV 绝对坐标；需要 LOD、导数、尺寸或 texel 查询时优先走真实图像资源 |
-| 程序化 2D / NPR 图像句柄 | sampler2D ← Closure Output | 只保证直接 `texture(tex, coord)`；坐标语义由闭包内部决定 |
+| NPR / Filter 图像句柄 | sampler2D ← Image to Closure ← Image | 绝对 UV；`textureSize(tex, 0)` 返回输入图像的实际尺寸，`texelFetch` 和 `textureGather` 使用源图像网格 |
+| 程序化 2D | sampler2D ← Closure Output | 只保证直接 `texture(tex, coord)`；坐标语义由闭包内部决定 |
 | 程序化三维场/SDF | sampler3D ← Closure Output | Closure Input 的 `UV: Vector` 传完整 XYZ；只保证 `texture(volume, vec3)`，不支持 LOD/grad/size/fetch/gather |
 | 硬件 3D LUT | sampler3D ← Image to Closure 的 3D LUT Strip | 原生 3D 纹理语义，不用程序化闭包近似插值 |
 | Cube | samplerCube ← Image to Closure 的 Cube Strip | 六个等大方形面水平排列 +X/-X/+Y/-Y/+Z/-Z；方向采样、textureLod、textureSize(ivec2)，自动生成 mip |
@@ -131,7 +132,9 @@ Cube 不支持程序化 Closure、直接读取 DDS Cube 或保留游戏原始 mi
 sampler2D/3D **真正未连接**时隐式使用不透明白色，不创建 Image 或 GPU 纹理；合法颜色查询返回 vec4(1)，textureSize 为对应维度的全 1。非法 GLSL 操作（如 3D textureGather）、显式错误连接或缺失图片仍报错；Cube 不适用此白色回退。
 sampler Closure 的标准接口为 `UV: Vector`、`Color: RGBA`、`Alpha: Float`，新 Alpha 默认 1；旧 Color-only Closure 保持兼容。
 
-**NPR 图像句柄的坐标是偏移，不是 mesh UV**：
+**直接采样 NPR / Filter 图像**时，将图像接入 Image to Closure 的 Image 插口。连线优先于节点保存的贴图，断开后恢复原贴图。该路径只提供基础层，`textureQueryLevels(tex)` 返回 1，`textureLod` 和 `textureGrad` 都采样第 0 层。精确读取用 `texelFetch(tex, pixel, 0)`。见[采样测试](../tests/python/npr/test_image_closure_handle.py)。
+
+**相对当前像素偏移采样**仍可使用自定义闭包：
 
 ```text
 NPR/AOV 等图像句柄 → Image Sample.Image

@@ -182,6 +182,7 @@ set(SRC
   node_shader_glsl_interface.cc
 
   node_shader_glsl_interface.hh
+  node_shader_glsl_image_handle.hh
   node_shader_register.hh
   node_shader_util.hh
   include/NOD_filter_graph.hh

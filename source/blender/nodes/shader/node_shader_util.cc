@@ -853,6 +853,21 @@ void ntreeExecGPUNodes(bNodeTreeExec *exec,
       BLI_assert(!depth_level || node->runtime->tmp_flag >= 0);
       if (node->typeinfo->gpu_fn) {
         node_get_stack(node, stack, nsin, nsout);
+        /* A closure itself has no execution stack. Forward the adapter's image handle
+         * after inlining, so each group instance uses the image it was passed. */
+        if (node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+          for (bNodeSocket *socket : node->input_sockets()) {
+            const bNodeLink *link = socket->link;
+            if (socket->type == SOCK_CLOSURE && link && link->is_used() &&
+                link->fromnode->type_legacy == SH_NODE_IMAGE_TO_CLOSURE)
+            {
+              bNodeSocket *image = link->fromnode->inputs.first();
+              if (image && image->link && image->link->is_used()) {
+                nsin[socket->index()] = node_get_socket_stack(stack, image);
+              }
+            }
+          }
+        }
         gpu_stack_from_data_list(gpuin, &node->inputs, nsin);
         gpu_stack_from_data_list(gpuout, &node->outputs, nsout);
         if (node->type_legacy == SH_NODE_PORTAL_OUT) {

@@ -20,6 +20,9 @@ namespace nodes::node_shader_image_to_closure_cc {
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
+  b.add_input<decl::Image>("Image"_ustr)
+      .hide_value()
+      .description("Use an NPR or Filter image at its native resolution instead of the selected image");
   b.add_output<decl::Closure>("Closure"_ustr).create_signature([](const bNode & /*node*/) {
     ClosureSignature signature;
     signature.inputs.add({.key = "UV",

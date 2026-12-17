@@ -317,9 +317,8 @@ float4 TextureHandle_eval(KernelGlobals kg, ShadingData &sd, TextureHandle tex)
 /* Absolute UV sampling: use the provided uv directly (0-1 range), ignoring
  * gl_FragCoord. Enables procedural coordinate sampling (Voronoi, screen
  * coordinate nodes, etc.), matching the old Scene Color Vector input. */
-float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv)
+float4 filter_sample_uv(TextureHandle tex, float2 uv, bool linear_sample)
 {
-  int source_kind = TextureHandle_source_kind(tex);
   tex = filter_graph_input_resolve(tex);
   if (tex.type == TEX_HANDLE_NULL) {
     return float4(0.0f);
@@ -329,7 +328,7 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
   switch (tex.type) {
     case TEX_HANDLE_RP_COLOR: {
       int2 extent = int2(textureSize(rp_color_tx, 0).xy);
-      if (filter_graph_use_linear_resample(source_kind)) {
+      if (linear_sample) {
         return texture(rp_color_tx, float3(uv, float(tex.index)));
       }
       return texelFetch(rp_color_tx, int3(filter_graph_source_texel(uv, extent), int(tex.index)), 0);
@@ -343,12 +342,12 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
                     1.0f);
     }
     case TEX_HANDLE_FILTER_GRAPH_TEXTURE: {
-      return filter_graph_sample(tex.index, uv, filter_graph_use_linear_resample(source_kind));
+      return filter_graph_sample(tex.index, uv, linear_sample);
     }
     case TEX_HANDLE_SCENE:
       if (tex.index == 0) {
         int2 extent = textureSize(scene_color_tx, 0);
-        if (filter_graph_use_linear_resample(source_kind)) {
+        if (linear_sample) {
           return texture(scene_color_tx, uv);
         }
         int2 texel = filter_graph_source_texel(uv, extent);
@@ -369,5 +368,10 @@ float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle te
     default:
       return float4(0.0f);
   }
+}
+
+float4 TextureHandle_eval_uv(KernelGlobals kg, ShadingData &sd, TextureHandle tex, float2 uv)
+{
+  return filter_sample_uv(tex, uv, filter_graph_use_linear_resample(TextureHandle_source_kind(tex)));
 }
 
