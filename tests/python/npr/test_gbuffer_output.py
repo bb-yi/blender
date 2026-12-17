@@ -142,6 +142,32 @@ def assert_close(label, actual, expected, tolerance=0.005):
     assert np.allclose(actual, expected, atol=tolerance, rtol=0), (label, actual, expected)
 
 
+def test_mute_updates_material():
+    setup_scene()
+    material = emission_material('Carrier', SKY_COLOR)
+    make_plane('Carrier', material, 0.0)
+    tree = material.node_tree
+    output = tree.nodes.new('ShaderNodeOutputGBuffer')
+    link_color(tree, gbuffer_final_color(output), PLATE_COLOR)
+    bpy.context.view_layer.update()
+
+    # A fresh render rebuilds the material even if the viewport missed the change.
+    shading_updates = set()
+
+    def record_updates(scene, depsgraph):
+        shading_updates.update(update.id.original for update in depsgraph.updates if update.is_updated_shading)
+
+    bpy.app.handlers.depsgraph_update_post.append(record_updates)
+    try:
+        for muted in (True, False):
+            shading_updates.clear()
+            output.mute = muted
+            bpy.context.view_layer.update()
+            assert material in shading_updates, f'Missing material shading update for mute={muted}'
+    finally:
+        bpy.app.handlers.depsgraph_update_post.remove(record_updates)
+
+
 def test_object(directory):
     scene = setup_scene()
     bpy.context.view_layer.use_pass_emit = True
@@ -1222,6 +1248,7 @@ def test_external_radiance(directory):
 def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get('BLENDER_TEST_OUTPUT_DIR')) as directory:
         path = Path(directory)
+        test_mute_updates_material()
         test_object(path)
         test_animated_unlinked_coverage(path)
         test_float_socket_pass_isolation(path)

@@ -1919,7 +1919,9 @@ class NodeTreeMainUpdater {
   bool is_output_node(const bNode &node) const
   {
     if (node.typeinfo->nclass == NODE_CLASS_OUTPUT) {
-      return node.type_legacy != SH_NODE_OUTLINE_CONTROL || !node.is_muted();
+      /* Muting these terminal nodes changes the output topology without bypass links. */
+      return !ELEM(node.type_legacy, SH_NODE_OUTLINE_CONTROL, SH_NODE_OUTPUT_GBUFFER) ||
+             !node.is_muted();
     }
     if (node.is_group_output()) {
       return true;
