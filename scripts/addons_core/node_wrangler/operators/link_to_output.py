@@ -55,8 +55,11 @@ def find_output(tree, node_type, source, *, preview=False):
             return output
         candidates = []
     else:
-        candidates = [n for n in tree.nodes if n.bl_idname == node_type
-                      and getattr(n, 'is_active_output', True)]
+        outputs = [n for n in tree.nodes if n.bl_idname == node_type]
+        # Match bNodeTree::group_output_node(): a sole group output is implicit.
+        if node_type == 'NodeGroupOutput' and len(outputs) == 1:
+            return outputs[0]
+        candidates = [n for n in outputs if getattr(n, 'is_active_output', True)]
     # Each Filter Graph execution stage has its own active output. Prefer the
     # stage already used by this branch, including connections via reroutes.
     pending = [source.node] if candidates else []
