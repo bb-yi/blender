@@ -12256,36 +12256,18 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       return result;
     }
 
-    static int glsl_zero_outputs(GPUNodeStack *out)
+    static int glsl_zero_outputs(GPUMaterial *mat, GPUNodeStack *out)
     {
-      /* Links retain pointers until downstream nodes consume them. */
-      static const float zero_float[16] = {};
-      static const int zero_int[4] = {};
-      static const uint32_t zero_uint[4] = {};
-      static const bool zero_bool = false;
       for (GPUNodeStack *socket = out; socket && !socket->end; socket++) {
         if (!socket->hasoutput || socket->type == GPU_NONE) {
           continue;
         }
-        switch (socket->type) {
-          case GPU_INT:
-          case GPU_INT2:
-          case GPU_INT3:
-          case GPU_INT4:
-            socket->link = GPU_constant(zero_int);
-            break;
-          case GPU_UINT:
-          case GPU_UINT2:
-          case GPU_UINT3:
-          case GPU_UINT4:
-            socket->link = GPU_constant(zero_uint);
-            break;
-          case GPU_BOOL:
-            socket->link = GPU_constant(&zero_bool);
-            break;
-          default:
-            socket->link = GPU_constant(zero_float);
-            break;
+        /* GPU_constant is consumed by its first input. Only a node output can be
+         * shared by all downstream users while the function is invalid. */
+        const char *set_function = GPU_material_set_function(socket->type);
+        socket->value = GPU_node_stack_default_value(socket->type);
+        if (!set_function || !GPU_link(mat, set_function, GPU_constant(*socket), &socket->link)) {
+          return 0;
         }
       }
       return 1;
@@ -12315,7 +12297,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
                          logical_node->name);
               return 0;
             }
-            return glsl_zero_outputs(out);
+            return glsl_zero_outputs(mat, out);
           }
         }
       }
@@ -12340,7 +12322,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         {
           return 0;
         }
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
       if (parse_result.analysis->uses_eevee_light_access)
       {
@@ -12372,7 +12354,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           "GLSL Function material '%s' node '%s' sampler preparation failed",
           glsl_function_material_name(mat),
           node->name);
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
 
       std::string library_source = parse_result.library_source;
@@ -12404,7 +12386,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           glsl_function_material_name(mat),
           node->name,
           specialized_error.c_str());
-        return glsl_zero_outputs(out);
+        return glsl_zero_outputs(mat, out);
       }
       /* Pick hidden identifiers absent from this user's source, including locals and macros. */
       std::string context_prefix = "npr_material_context_";

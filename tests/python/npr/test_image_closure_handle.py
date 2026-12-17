@@ -151,6 +151,24 @@ t.links.remove(adapter.inputs['Image'].links[0])
 near(center(render('local')), [2, 3, .25])
 t.links.new(src.outputs['Image'], adapter.inputs['Image'])
 adapter.image = None
+
+# No local image: cutting the link makes the sampler invalid. Its scalar result
+# must still be safe to share between an intermediate node and Filter Output.
+alpha = glsl(t, 'float mask(sampler2D img) { return texture(img, vec2(.5)).g; }', 'mask')
+t.links.new(adapter.outputs[0], alpha.inputs['img'])
+scale = t.nodes.new('ShaderNodeVectorMath')
+scale.operation = 'SCALE'
+scale.inputs[0].default_value = (.25, .5, .75)
+t.links.new(alpha.outputs[0], scale.inputs['Scale'])
+t.links.new(scale.outputs[0], out.inputs['Color'])
+t.links.new(alpha.outputs[0], out.inputs['Alpha'])
+near(center(render('before_cut')), [.25, .5, .75])
+t.links.remove(adapter.inputs['Image'].links[0])
+near(center(render('cut')), [0, 0, 0])
+t.links.new(src.outputs['Image'], adapter.inputs['Image'])
+near(center(render('reconnected')), [.25, .5, .75])
+t.links.remove(out.inputs['Alpha'].links[0])
+t.links.new(fn.outputs[0], out.inputs['Color'])
 path = str(OUT / 'Handle.blend')
 bpy.ops.wm.save_as_mainfile(filepath=path)
 bpy.ops.wm.open_mainfile(filepath=path)
