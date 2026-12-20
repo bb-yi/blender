@@ -828,7 +828,7 @@ class DeferredLayer : DeferredLayerBase {
                        bool early_stencil_stage = false,
                        bool scene_final_hardware_specular = false);
 
-  void render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
+  void render_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
 };
 
 class DeferredPipeline {

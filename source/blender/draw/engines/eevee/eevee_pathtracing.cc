@@ -1273,7 +1273,11 @@ void PathTracingModule::init()
   const bool raytracing_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
   const bool pathtracing_selected = inst_.scene->eevee.ray_tracing_method ==
                                     RAYTRACE_EEVEE_METHOD_PATH_TRACING;
+#ifdef WITH_EEVEE_PT_SER
   const bool ray_query_supported = GPU_ray_query_support();
+#else
+  const bool ray_query_supported = false;
+#endif
   if (raytracing_enabled && pathtracing_selected && !ray_query_supported) {
     static bool warned_unsupported = false;
     if (!warned_unsupported) {
@@ -3834,6 +3838,15 @@ void PathTracingModule::render(draw::View &view,
       denoised = !disable_nrd && gpu::nrd_denoise(nrd_input);
     }
     const bool force_raw_fallback = !denoised && !disable_nrd;
+    if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+      printf("PTDBG dispatch=%s trace=%dx%d denoiser=%s\n",
+             active_rt == rt_pipeline_ ? "SER" : "Compute",
+             trace_extent.x,
+             trace_extent.y,
+             denoised ? (use_dlss_rr ? "DLSS-RR" : "NRD") :
+                        (force_raw_fallback ? "failed" : "off"));
+      fflush(stdout);
+    }
     if (force_raw_fallback) {
       data_buf_.pad0 |= (1u << 19u); /* PT_DATA_FLAG_RAW_ONLY */
       data_buf_.push_update();

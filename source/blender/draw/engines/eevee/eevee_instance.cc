@@ -304,6 +304,7 @@ void Instance::init(const int2 &output_res,
 
   dlss5.init();
 
+  path_tracing.init();
   sampling.init(scene);
   camera.init();
   filter_materials.init();

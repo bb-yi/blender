@@ -12,8 +12,12 @@
 
 #  include "util/path.h"
 
+/* Keep the header-only CUDA callback state local to Cycles. The Vulkan NGX library
+ * defines its own NGXProgressCallbackHelper with external thread-local storage. */
+#  define NGXProgressCallbackHelper CyclesNGXProgressCallbackHelper
 #  define NVSDK_NGX_HEADER_ONLY
 #  include <nvsdk_ngx.h>
+#  undef NGXProgressCallbackHelper
 #  include <nvsdk_ngx_defs.h>
 #  include <nvsdk_ngx_defs_dlssd.h>
 

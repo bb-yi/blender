@@ -197,7 +197,11 @@ void ShadingView::render()
   }
 
   /* Needs to be before anything else because it query its own gbuffer. */
-  if (!pt_enabled) {
+  if (pt_enabled) {
+    /* Hybrid material passes bind planar textures even when PT handles reflections. */
+    inst_.planar_probes.ensure_resources();
+  }
+  else {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry,
                                            TelemetryStageId::MainPlanarProbesSetView);
     inst_.planar_probes.set_view(render_view_, extent_);

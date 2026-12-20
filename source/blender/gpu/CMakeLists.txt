@@ -531,9 +531,11 @@ if(WITH_VULKAN_BACKEND)
     ${VULKAN_INCLUDE_DIRS}
     ${SHADERC_INCLUDE_DIRS}
   )
-  # EEVEE PT uses the vendored NRD/NRI headers when the optional denoiser bridge is compiled.
-  set(EEVEE_PT_NRD_ROOT "${CMAKE_SOURCE_DIR}/../../third_party/eevee-pt/NRD-4.18.0")
-  if(EXISTS "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include/NRI.h")
+  set(EEVEE_PT_SDK_DIR "${CMAKE_SOURCE_DIR}/../../third_party/eevee-pt" CACHE PATH
+    "Directory containing EEVEE PT denoiser SDKs")
+  set(EEVEE_PT_NRD_ROOT "${EEVEE_PT_SDK_DIR}/NRD-4.18.0")
+  set(_nrd_bin "${EEVEE_PT_NRD_ROOT}/_Bin/Release")
+  if(WIN32 AND EXISTS "${_nrd_bin}/NRD.lib" AND EXISTS "${_nrd_bin}/NRI.lib")
     list(APPEND INC_SYS
       "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include"
       "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include/Extensions"
@@ -541,6 +543,16 @@ if(WITH_VULKAN_BACKEND)
       "${EEVEE_PT_NRD_ROOT}/External/NRD/Integration"
     )
     add_definitions(-DWITH_EEVEE_PT_NRD)
+    list(APPEND LIB PRIVATE "${_nrd_bin}/NRD.lib" "${_nrd_bin}/NRI.lib")
+    install(FILES "${_nrd_bin}/NRD.dll" "${_nrd_bin}/NRI.dll" DESTINATION ".")
+  endif()
+  set(_pt_dlss "${EEVEE_PT_SDK_DIR}/DLSS-310.9.16")
+  if(WIN32 AND WITH_DLSS AND EXISTS "${_pt_dlss}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    set_source_files_properties(vulkan/vk_dlss_rr.cc PROPERTIES
+      INCLUDE_DIRECTORIES "${_pt_dlss}/include"
+      COMPILE_DEFINITIONS WITH_EEVEE_PT_DLSS)
+    list(APPEND LIB PRIVATE "${_pt_dlss}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    install(FILES "${_pt_dlss}/lib/Windows_x86_64/rel/nvngx_dlssd.dll" DESTINATION ".")
   endif()
   list(APPEND SRC
     ${VULKAN_SRC}

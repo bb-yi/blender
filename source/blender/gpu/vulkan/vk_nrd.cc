@@ -27,6 +27,17 @@
 #include "vk_device.hh"
 #include "vk_texture.hh"
 
+#ifndef WITH_EEVEE_PT_NRD
+namespace blender::gpu {
+bool nrd_denoise(const NrdDenoiseInput &)
+{
+  return false;
+}
+void nrd_destroy_viewport(const void *) {}
+void nrd_shutdown() {}
+}  // namespace blender::gpu
+#else
+
 #include <NRI.h>
 #include <Extensions/NRIHelper.h>
 #include <Extensions/NRIRayTracing.h>
@@ -473,3 +484,4 @@ void nrd_shutdown()
 }
 
 }  // namespace blender::gpu
+#endif

@@ -24,6 +24,8 @@
 #include "gpu_shader_dependency_private.hh"
 
 #include "GPU_capabilities.hh"
+#include "GPU_dlss_rr.hh"
+#include "GPU_nrd.hh"
 #include "gpu_capabilities_private.hh"
 
 #include "BLI_math_matrix_types.hh"
@@ -113,6 +115,8 @@ void VKDevice::deinit()
   /* Release HWRT command buffers, pipelines and denoiser resources while the device and
    * allocator are still valid. The submission thread has finished using their outputs. */
   vulkan::raytrace_device_free();
+  dlss_rr_shutdown();
+  nrd_shutdown();
 
   dummy_buffer.free();
   samplers_.free();
