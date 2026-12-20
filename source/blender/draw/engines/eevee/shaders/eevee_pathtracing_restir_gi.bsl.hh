@@ -104,11 +104,14 @@ bool rgi_eval_target(float3 x,
   out_dist2 = 1.0f;
 
   const float flag = samp.x1_dist.w;
-  if (flag == 0.0f || (flag > -1.5f && flag < 0.0f)) {
+  if (isnan(flag) || isinf(flag) || flag == 0.0f || (flag > -1.5f && flag < 0.0f)) {
+    return false;
+  }
+  if (any(isnan(samp.rad_w)) || any(isinf(samp.rad_w))) {
     return false;
   }
   const float rad_l = rgi_luma(samp.rad_w.rgb);
-  if (rad_l <= 1e-7f) {
+  if (!(rad_l > 1e-7f)) {
     return false;
   }
 
@@ -163,16 +166,26 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
   }
 
   const uint idx = uint(px.y) * uint(res.x) + uint(px.x);
+  const bool dlss_rr_mode = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
+  const PathTracingAux aux = srt.in_aux_buf[idx];
+
+  /* DLSS-RR 模式下稳态像素（>=2.5 帧历史）直接直通，只对新露出/解遮挡区做单向大核矢量空间复用 */
+  if (dlss_rr_mode && aux.psr_throughput.w >= 2.5f) {
+    return;
+  }
+
   const RestirGIReservoir r_curr = srt.in_restir_curr_buf[idx];
 
   /* 不符合 ReSTIR GI 条件的像素（天空 / 玻璃 / PSR）清零输出蓄水池并保持原图像不变 */
   if (r_curr.meta.z == 0u) {
-    RestirGIReservoir empty_r;
-    empty_r.x1_dist = float4(0.0f);
-    empty_r.rad_w = float4(0.0f);
-    empty_r.x0_vz = float4(0.0f);
-    empty_r.meta = uint4(0u);
-    srt.out_restir_buf[idx] = empty_r;
+    if (!dlss_rr_mode) {
+      RestirGIReservoir empty_r;
+      empty_r.x1_dist = float4(0.0f);
+      empty_r.rad_w = float4(0.0f);
+      empty_r.x0_vz = float4(0.0f);
+      empty_r.meta = uint4(0u);
+      srt.out_restir_buf[idx] = empty_r;
+    }
     return;
   }
 
@@ -211,7 +224,9 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
   const float m_prev_cap = (mv_len > 4.0f) ? 1.5f : ((mv_len > 1.5f) ? 4.0f : 12.0f);
   const float2 prev_px_f = float2(px) + float2(0.5f) + float2(motion.x, -motion.y);
   const int2 prev_px = int2(floor(prev_px_f));
-  if (!reset_hist && prev_px.x >= 0 && prev_px.y >= 0 && prev_px.x < res.x && prev_px.y < res.y) {
+  if (!dlss_rr_mode && !reset_hist && prev_px.x >= 0 && prev_px.y >= 0 && prev_px.x < res.x &&
+      prev_px.y < res.y)
+  {
     const uint pidx = uint(prev_px.y) * uint(res.x) + uint(prev_px.x);
     const RestirGIReservoir r_prev = srt.in_restir_prev_buf[pidx];
     const float m_prev = min(uintBitsToFloat(r_prev.meta.z), m_prev_cap);
@@ -296,10 +311,11 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
 
   /* 收紧重投影失败区域的最大搜索半径至 3.0px，防止跨越几何边缘带入异相能量造成狂闪；
    * 降低采样数至 3，大幅缩减 Disocclusion 阶段的 GPU 耗时。 */
+  /* ReSTIR PT Enhanced: 对称 Pairwise MIS + Duplication 去重抑制 + 两段式大半径单向稳态借光 */
   const float disocc_t = saturate(temp_age * 0.25f);
-  const int K = 3;
-  const float base_radius = mix(3.0f, 1.2f, disocc_t);
-  const float m0_pair = m0 / float(K);
+  const int K = dlss_rr_mode ? 8 : 3;
+  const float base_radius = dlss_rr_mode ? 10.0f : mix(3.0f, 1.2f, disocc_t);
+  const float c_curr_pair = dlss_rr_mode ? clamp(1.0f + aux.psr_throughput.w, 1.0f, 4.0f) : m0;
   const float rot0 = rgi_rand(rng) * 6.2831853f;
   RestirGIReservoir winner = r_temp;
   float phat_win = phat0_0;
@@ -307,13 +323,22 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
   float m_sum = m0;
   float mis_canon = 0.0f;
   float3 gi_accum = float3(0.0f);
+  uint seen_x1_h[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 
-  for (int k = 0; k < 6; k++) {
+  for (int k = 0; k < 8; k++) {
     if (k >= K) {
       break;
     }
     const float ang = rot0 + (float(k) + rgi_rand(rng)) * (6.2831853f / float(K));
-    const float rad = sqrt((float(k) + rgi_rand(rng)) / float(K)) * base_radius + 1.0f;
+    float rad = 1.0f;
+    if (dlss_rr_mode) {
+      /* 兼顾 50% 低分辨率下的窄缝几何安全：局部 1.5..6px + 中距 6..14px，不再跨越 56px 抓错墙面 */
+      rad = (k < 4) ? (mix(1.5f, 6.0f, (float(k) + rgi_rand(rng)) * 0.25f)) :
+                      (mix(6.0f, 14.0f, (float(k - 4) + rgi_rand(rng)) * 0.25f));
+    }
+    else {
+      rad = sqrt((float(k) + rgi_rand(rng)) / float(K)) * base_radius + 1.0f;
+    }
     int2 qpx = px + int2(round(float2(cos(ang), sin(ang)) * rad));
     if (qpx.x < 0) {
       qpx.x = -qpx.x;
@@ -343,13 +368,31 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     const float vzq = rq.x0_vz.w;
     const float ndot = dot(n0, nq);
     const float dz = abs(vz0 - vzq);
-    if (ndot < 0.70f || dz > max(0.15f, vz0 * 0.10f)) {
+    const float ndot_min = dlss_rr_mode ? 0.85f : 0.70f;
+    const float dz_max = dlss_rr_mode ? clamp(vz0 * 0.06f, 0.015f, 0.08f) : max(0.15f, vz0 * 0.10f);
+    if (ndot < ndot_min || dz > dz_max) {
       mis_canon += 1.0f / float(K);
       continue;
     }
-    /* Compatibility-Guided 连续权重缩放（ReSTIR PT Enhanced / RTXDI） */
     const float compat = pow(saturate(ndot), 8.0f) * exp(-dz / max(0.05f * vz0, 0.02f));
-    const float mq_eff = mq * compat;
+    float mq_eff = mq * compat;
+    if (dlss_rr_mode) {
+      const float q_hist = srt.in_aux_buf[qidx].psr_throughput.w;
+      const float c_donor = clamp(1.0f + q_hist * 0.75f, 1.0f, 4.0f) * compat;
+      /* 在线 Duplication Suppression：若多个邻居命中同一 0.5m 空间块，降低其置信权重防泥巴复制 */
+      const uint x1_h = rgi_hash(
+          uint(int(floor(rq.x1_dist.x * 2.0f))) * 73856093u ^
+          uint(int(floor(rq.x1_dist.y * 2.0f))) * 19349663u ^
+          uint(int(floor(rq.x1_dist.z * 2.0f))) * 83492791u) | 1u;
+      seen_x1_h[k] = x1_h;
+      uint dup_cnt = 1u;
+      for (int p = 0; p < k; p++) {
+        if (seen_x1_h[p] == x1_h) {
+          dup_cnt++;
+        }
+      }
+      mq_eff = c_donor * inversesqrt(float(dup_cnt));
+    }
 
     float phat_0_q = 0.0f;
     float cos1_0_q = 1.0f;
@@ -384,11 +427,13 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
       continue;
     }
 
-    const float denom_q = mq_eff * phat_q_q + m0_pair * phat_0_q * j_q_to_0;
+    const float denom_q = mq_eff * phat_q_q + c_curr_pair * phat_0_q * j_q_to_0;
     const float mis_q = (denom_q > 1e-12f) ? ((mq_eff * phat_q_q) / denom_q) : 0.0f;
     const float cos_0_q = max(dot(n0, wi_0q), 0.0f);
     const float3 gi_q = rq.rad_w.rgb * (cos_0_q * 0.318309886f * rq.rad_w.w * j_q_to_0);
-    gi_accum += (mis_q / float(K)) * gi_q;
+    if (!any(isnan(gi_q)) && !any(isinf(gi_q)) && !isnan(mis_q) && !isinf(mis_q)) {
+      gi_accum += (mis_q / float(K)) * gi_q;
+    }
 
     const float w_q = (mis_q / float(K)) * phat_0_q * rq.rad_w.w * j_q_to_0;
     w_sum += w_q;
@@ -427,8 +472,8 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
         }
       }
     }
-    const float denom_0 = m0_pair * phat0_0 + mq_eff * phat_q_0 * j_0_to_q;
-    mis_canon += (1.0f / float(K)) * ((denom_0 > 1e-12f) ? ((m0_pair * phat0_0) / denom_0) : 1.0f);
+    const float denom_0 = c_curr_pair * phat0_0 + mq_eff * phat_q_0 * j_0_to_q;
+    mis_canon += (1.0f / float(K)) * ((denom_0 > 1e-12f) ? ((c_curr_pair * phat0_0) / denom_0) : 1.0f);
     m_sum += mq_eff;
   }
 
@@ -436,7 +481,9 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
   const float3 gi_0 = (w0 > 0.0f && phat0_0 > 0.0f) ?
                           (r_temp.rad_w.rgb * (cos_0_0 * 0.318309886f * w0)) :
                           float3(0.0f);
-  gi_accum += mis_canon * gi_0;
+  if (!dlss_rr_mode) {
+    gi_accum += mis_canon * gi_0;
+  }
 
   const float w_canon = mis_canon * phat0_0 * w0;
   w_sum += w_canon;
@@ -445,19 +492,20 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     phat_win = phat0_0;
   }
 
-  /* 只将纯时间结果 r_temp 写回下一帧；temp_age(0..8) 存于 meta.x/y 未使用的 bit 30..31，meta.w 保持存 vol_tr */
-  const uint age_i = uint(clamp(temp_age, 0.0f, 8.0f));
-  RestirGIReservoir out_r = r_temp;
-  out_r.x0_vz = float4(x0, vz0);
-  out_r.rad_w.w = min(w0, 4.0f);
-  out_r.meta.x = (r_curr.meta.x & 0x3FFFFFFFu) | ((age_i & 3u) << 30u);
-  out_r.meta.y = (r_temp.meta.y & 0x3FFFFFFFu) | (((age_i >> 2u) & 3u) << 30u);
-  out_r.meta.z = floatBitsToUint(min(m0, 12.0f));
-  out_r.meta.w = r_curr.meta.w;
-  srt.out_restir_buf[idx] = out_r;
+  /* 只将纯时间结果 r_temp 写回下一帧；DLSS-RR 模式下不走时间循环，无需写回 */
+  if (!dlss_rr_mode) {
+    const uint age_i = uint(clamp(temp_age, 0.0f, 8.0f));
+    RestirGIReservoir out_r = r_temp;
+    out_r.x0_vz = float4(x0, vz0);
+    out_r.rad_w.w = min(w0, 4.0f);
+    out_r.meta.x = (r_curr.meta.x & 0x3FFFFFFFu) | ((age_i & 3u) << 30u);
+    out_r.meta.y = (r_temp.meta.y & 0x3FFFFFFFu) | (((age_i >> 2u) & 3u) << 30u);
+    out_r.meta.z = floatBitsToUint(min(m0, 12.0f));
+    out_r.meta.w = r_curr.meta.w;
+    srt.out_restir_buf[idx] = out_r;
+  }
 
   /* 仅当不在 Guide/Direct 调试视图时更新 out_diffuse_img */
-  const bool dlss_rr_mode = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
   const float dbg_m = srt.pathtracing_data.pt_tuning_f.z;
   const bool is_dbg_guide = (dbg_m >= 8.5f) ||
                             (dlss_rr_mode &&
@@ -466,23 +514,27 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     return;
   }
 
-  /* 严禁向 DLSS-RR 的时域循环卷积网络输入随机脉冲噪点！
-   * 保持 gi_accum 的稳定时空均值，由 DLSS-RR 内部的 Transformer 自动识别高频运动。 */
+  /* DLSS-RR 下用完整 6-SPP 成果 (aux.spec_factor.rgb) 承接 mis_canon，绝不浪费 5/6 射线 */
   float3 gi_in = gi_accum;
   const float3 vol_tr = rgi_unpack_unorm10x3(r_curr.meta.w);
-  const float3 new_indir_diff = max(diff.rgb, float3(0.0f)) * gi_in * vol_tr;
+  const float3 own_6spp = max(aux.spec_factor.rgb, float3(0.0f));
+  const float3 new_indir_diff = dlss_rr_mode ?
+                                    (mis_canon * own_6spp +
+                                     max(diff.rgb, float3(0.0f)) * gi_in * vol_tr) :
+                                    (max(diff.rgb, float3(0.0f)) * gi_in * vol_tr);
 
   const int2 nrd_px = int2(px.x, res.y - 1 - px.y);
-  const PathTracingAux aux = srt.in_aux_buf[idx];
 
   if (dlss_rr_mode) {
     /* 与 composite 曝光还原配套：DLSS-RR 输入端先乘曝光 */
     const float dlss_exp = max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
+    const float3 base_non_diff = aux.psr_throughput.rgb;
+    const float auto_cap = clamp(
+        rgi_luma(base_non_diff) * 8.0f, 4.0f / dlss_exp, 20.0f / dlss_exp);
     const float indir_cap = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
                                 srt.pathtracing_data.clamp_indirect :
-                                64.0f;
+                                auto_cap;
     const float3 indir_diff_c = rgi_clamp_luma(new_indir_diff, indir_cap);
-    const float3 base_non_diff = aux.psr_throughput.rgb;
     imageStore(srt.out_diffuse_img,
                nrd_px,
                float4(rgi_clamp_fp16((base_non_diff + indir_diff_c) * dlss_exp), 1.0f));

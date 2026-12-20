@@ -40,7 +40,10 @@ class VKTopLevelAS : public TopLevelAS {
  public:
   VKTopLevelAS(const char *name);
   ~VKTopLevelAS();
-  InstanceID add_instance(const BottomLevelAS &blas, const float4x4 &mat, uint8_t mask) override;
+  InstanceID add_instance(const BottomLevelAS &blas,
+                          const float4x4 &mat,
+                          uint8_t mask,
+                          uint32_t custom_index) override;
   void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
   void build() override;
   void bind(int slot) override;

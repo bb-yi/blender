@@ -452,7 +452,7 @@ static void test_ray_tracing_fragment()
 }
 GPU_TEST(ray_tracing_fragment)
 
-/* Verify the per-instance custom index (Metal userID) is readable and 0 for a default instance. */
+/* Shared geometry must retain independent material lookup indices for secondary rays. */
 static void test_ray_tracing_instance_custom_index()
 {
   SUPPORTS_RAY_QUERY()
@@ -466,9 +466,11 @@ static void test_ray_tracing_instance_custom_index()
 
   TopLevelASPtr tlas(GPU_ray_tracing_tlas_alloc(__func__));
   tlas->add_instance(*blas, float4x4::identity());
+  const float3 second_center(4.0f, 0.0f, 0.0f);
+  tlas->add_instance(*blas, math::from_location<float4x4>(second_center), 0x02, 0x123456u);
   tlas->build();
 
-  /* All rays start at the cube center and hit it. */
+  /* Shoot from inside each instance to avoid dependence on face ordering. */
   Vector<Ray> rays;
   rays.append({float3(0.0f, 0.0f, 0.0f), float3(-1.0f, 0.0f, 0.0f), true});
   rays.append({float3(0.0f, 0.0f, 0.0f), float3(1.0f, 0.0f, 0.0f), true});
@@ -477,6 +479,7 @@ static void test_ray_tracing_instance_custom_index()
   rays.append({float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, -1.0f), true});
   rays.append({float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 1.0f), true});
 
+  rays.append({second_center, float3(1.0f, 0.0f, 0.0f), true});
   const int ray_count = rays.size();
   Array<float4> ray_pos(ray_count);
   Array<float4> ray_dir(ray_count);
@@ -514,8 +517,8 @@ static void test_ray_tracing_instance_custom_index()
   GPU_storagebuf_free(custom_index_buf);
   GPU_shader_free(shader);
 
-  /* Each hit returns the instance userID, hardcoded to 0. */
   Array<uint32_t> expected(ray_count, 0);
+  expected[ray_count - 1] = 0x123456u;
   EXPECT_EQ_SPAN(expected.as_span(), result.as_span());
 }
 GPU_TEST(ray_tracing_instance_custom_index)

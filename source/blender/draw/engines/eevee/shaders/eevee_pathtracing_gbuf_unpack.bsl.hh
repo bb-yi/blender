@@ -29,6 +29,8 @@ struct UnpackResources {
   [[sampler(0)]] const sampler2D in_depth_tx;
   [[sampler(1)]] const sampler2D in_vector_tx;
   [[sampler(2)]] const sampler2D in_emission_tx;
+  [[sampler(3)]] const sampler2D in_prev_motion_tx;
+  [[sampler(4)]] const sampler2D in_prev_hist_age_tx;
   [[image(0, write, SFLOAT_32_32_32_32)]] image2D out_pos_t_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_norm_rough_img;
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_diff_img;
@@ -36,8 +38,8 @@ struct UnpackResources {
   [[image(4, write, SFLOAT_16_16_16_16)]] image2D out_emis_trans_img;
   [[image(5, write, SFLOAT_16_16_16_16)]] image2D out_motion_img;
   [[image(6, write, SFLOAT_16_16_16_16)]] image2D out_trans_img;
+  [[image(7, write, SFLOAT_32)]] image2D out_hist_age_img;
   [[storage(1, write)]] PathTracingAux (&out_aux_buf)[];
-  [[storage(2, read_write)]] NEEATTileSlot (&out_regir_buf)[];
 };
 
 [[compute, local_size(8, 8, 1)]] void unpack_comp(
@@ -86,6 +88,7 @@ struct UnpackResources {
     imageStore(srt.out_emis_trans_img, px, float4(sky_or_em, 0.0f));
     imageStore(srt.out_motion_img, px, float4(sky_mv, 0.0f, 1.0e10f));
     imageStore(srt.out_trans_img, px, float4(0.0f));
+    imageStore(srt.out_hist_age_img, px, float4(0.0f));
     PathTracingAux sky_aux;
     sky_aux.diff_factor = float4(0.0f);
     sky_aux.spec_factor = float4(0.0f);
@@ -239,64 +242,51 @@ struct UnpackResources {
   imageStore(srt.out_trans_img, px, float4(trans_col, is_thin_glass ? 1.0f : 0.0f));
   const bool valid_ids = (snapped_inst_id < (1u << 24u)) && (snapped_prim_idx < (1u << 24u));
   PathTracingAux hit_aux;
-  hit_aux.diff_factor = float4(0.0f);
+  /* 跨帧 viewZ 重投影：抓柱子/家具后方 3~30px 的遮挡解除带（屏幕边缘检测漏掉的中间新露出区）。
+   * in_prev_motion_tx 存的是上一帧 out_motion = float4(mv_px, mv_z, vz)，.z 为上帧该像素 viewZ。
+   * 当前像素沿 mv_px 回到上帧坐标，读上帧该处 viewZ，与当前点在上帧的 viewZ (prev_vz) 对比。 */
+  float prev_disoccluded = 0.0f;
+  float hist_age = 0.0f;
+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_MOTION_VALID) != 0u) {
+    const float2 prev_px_f = float2(px) + float2(mv_px.x, -mv_px.y);
+    if (prev_px_f.x < 0.0f || prev_px_f.y < 0.0f ||
+        prev_px_f.x >= float(res.x) || prev_px_f.y >= float(res.y))
+    {
+      prev_disoccluded = 1.0f;
+      hist_age = 0.0f;
+    }
+    else {
+      const int2 base_p = clamp(int2(floor(prev_px_f)), int2(0), res - 1);
+      float best_gap = 1.0e30f;
+      float best_age = 0.0f;
+      const float vz_scale = max(abs(prev_vz), 0.5f);
+      const float max_gap = vz_scale * 0.20f + 0.10f;
+      for (int dy = 0; dy <= 1; dy++) {
+        for (int dx = 0; dx <= 1; dx++) {
+          const int2 np = clamp(base_p + int2(dx, dy), int2(0), res - 1);
+          const float np_vz = texelFetch(srt.in_prev_motion_tx, np, 0).w;
+          const float gap = abs(abs(np_vz) - abs(prev_vz));
+          if (gap < best_gap) {
+            best_gap = gap;
+            best_age = texelFetch(srt.in_prev_hist_age_tx, np, 0).r;
+          }
+        }
+      }
+      if (best_gap > max_gap) {
+        prev_disoccluded = 1.0f;
+        hist_age = 0.0f;
+      }
+      else {
+        hist_age = min(best_age + 1.0f, 32.0f);
+      }
+    }
+  }
+  imageStore(srt.out_hist_age_img, px, float4(hist_age, 0.0f, 0.0f, 0.0f));
+  hit_aux.diff_factor = float4(prev_disoccluded, hist_age, 0.0f, 0.0f);
   hit_aux.spec_factor = float4(0.0f);
   hit_aux.emission = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_inst_id) : -1.0f);
   hit_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_prim_idx) : -1.0f);
   srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_aux;
-
-  /* 每 2x2 块抽 1 个像素登记活跃 3D 单元（每帧轮换相位，原子竞争降为 1/4 且 100% 覆盖主表面） */
-  const uint regir_cap = srt.pathtracing_data.neeat_params.z;
-  const uint sub_phase = srt.pathtracing_data.sample_index & 3u;
-  const uint sub_id = (uint(px.x) & 1u) | ((uint(px.y) & 1u) << 1u);
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_REGIR) != 0u &&
-      (srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_NEEAT) == 0u &&
-      regir_cap > 1u && sub_id == sub_phase)
-  {
-    const float3 cam_p = view.position();
-    const float dist = max(length(wp - cam_p), 0.5f);
-    const int lvl = clamp(int(floor(log2(dist))), 0, 12);
-    const float cell_sz = 0.25f * max(srt.pathtracing_data.pt_tuning_f.x, 0.25f) * exp2(float(lvl));
-    const int3 ip = int3(floor(wp / cell_sz));
-    const float3 nn = (dot(n_out, n_out) > 1e-12f) ? normalize(n_out) : float3(0.0f, 0.0f, 1.0f);
-    const int3 inorm = clamp(int3(round(nn)) + int3(1), int3(0), int3(2));
-    const uint n_code = uint(inorm.x + inorm.y * 3 + inorm.z * 9);
-    uint klo = unpack_regir_hash(uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^
-                                 uint(ip.z) * 83492791u ^ uint(lvl) * 2654435761u);
-    if (klo == 0u) {
-      klo = 1u;
-    }
-    uint khi = unpack_regir_hash(uint(ip.x + 17) * 2971215073u ^ uint(ip.y - 31) * 480752697u ^
-                                 uint(ip.z + 13) * 1000000007u) ^
-               (n_code << 16u) ^ (uint(lvl) << 24u);
-    khi |= 0x80000000u;
-
-    const uint mask = regir_cap - 1u;
-    uint slot_i = unpack_regir_hash(klo ^ khi) & mask;
-    for (uint probe = 0u; probe < 8u; probe++) {
-      const uint prev_lo = atomicCompSwap(srt.out_regir_buf[slot_i].key_lo, 0u, klo);
-      if (prev_lo == 0u) {
-        atomicExchange(srt.out_regir_buf[slot_i].key_hi, khi);
-        srt.out_regir_buf[slot_i].cell_pos_r = float4(wp + nn * 0.03f, cell_sz * 0.5f);
-        srt.out_regir_buf[slot_i].cell_norm_pad = float4(nn, 0.0f);
-        srt.out_regir_buf[slot_i].age = 0u;
-        srt.out_regir_buf[slot_i].cand_lights0 = uint4(0xFFFFFFFFu);
-        srt.out_regir_buf[slot_i].cand_lights1 = uint4(0xFFFFFFFFu);
-        srt.out_regir_buf[slot_i].cand_weights0 = float4(0.0f);
-        srt.out_regir_buf[slot_i].cand_weights1 = float4(0.0f);
-        atomicOr(srt.out_regir_buf[slot_i].flags, 1u);
-        break;
-      }
-      if (prev_lo == klo) {
-        const uint cur_hi = atomicCompSwap(srt.out_regir_buf[slot_i].key_hi, 0u, khi);
-        if (cur_hi == 0u || cur_hi == khi) {
-          atomicOr(srt.out_regir_buf[slot_i].flags, 1u);
-          break;
-        }
-      }
-      slot_i = (slot_i + 1u) & mask;
-    }
-  }
 }
 
 PipelineCompute gbuf_unpack(unpack_comp);

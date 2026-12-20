@@ -239,7 +239,7 @@ bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
   }
 
   /* 2. 描述符集布局: 0(TLAS), 1(UBO), 2..15(SSBO), 16..23(Sampler),
-   * 24..30 and 33..36(Image), 31(Bindless), 32(ReSTIR). */
+   * 24..30 and 44..47(Image), 31(Bindless), 32..37(SSBO), 38..43(Volume). */
   Vector<VkDescriptorSetLayoutBinding> layout_bindings;
   auto add_b = [&](uint32_t b, VkDescriptorType t, uint32_t count = 1) {
     VkDescriptorSetLayoutBinding lb = {};
@@ -260,11 +260,16 @@ bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
   for (uint32_t b = 24; b <= 30; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   }
-  for (uint32_t b = 33; b <= 36; b++) {
+  for (uint32_t b = 44; b <= 47; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   }
   add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
-  add_b(32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  for (uint32_t b = 32; b <= 37; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  }
+  for (uint32_t b = 38; b <= 43; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  }
 
   VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl_ci.bindingCount = uint32_t(layout_bindings.size());
@@ -284,12 +289,12 @@ bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
     return false;
   }
 
-  /* 3. 描述符环形池 (kRingSize = 4 匹配 Blender WorkInFlight) */
+  /* 3. 描述符环形池 */
   VkDescriptorPoolSize pool_sizes[] = {
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 15},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (8 + kMaxMatTextures)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 20},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (14 + kMaxMatTextures)},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 11},
   };
   VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -301,8 +306,10 @@ bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
   {
     return false;
   }
-  VkDescriptorSetLayout layouts[kRingSize] = {
-      vk_desc_layout_, vk_desc_layout_, vk_desc_layout_, vk_desc_layout_};
+  VkDescriptorSetLayout layouts[kRingSize];
+  for (uint32_t i = 0; i < kRingSize; i++) {
+    layouts[i] = vk_desc_layout_;
+  }
   VkDescriptorSetAllocateInfo ds_ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
   ds_ai.descriptorPool = vk_desc_pool_;
   ds_ai.descriptorSetCount = kRingSize;
@@ -506,7 +513,7 @@ VKRTPipeline::~VKRTPipeline()
 void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 {
   if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
-      b.ssbos.size() > 15 || b.samplers.size() > 8 || b.storage_images.size() > 11)
+      b.ssbos.size() > 20 || b.samplers.size() > 8 || b.storage_images.size() > 11)
   {
     return;
   }
@@ -622,7 +629,7 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
     /* Bindings 31 and 32 are reserved by the bindless material array and ReSTIR buffer. */
-    w.dstBinding = (i < 7) ? uint32_t(24 + i) : uint32_t(33 + (i - 7));
+    w.dstBinding = (i < 7) ? uint32_t(24 + i) : uint32_t(44 + (i - 7));
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     w.pImageInfo = &img_infos[i];
@@ -632,6 +639,30 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT, {},
     });
+  }
+
+  Vector<VkDescriptorImageInfo> vol_samp_infos(6);
+  Texture *fallback_3d = b.dummy_3d_texture;
+  if (fallback_3d != nullptr) {
+    for (int i = 0; i < 6; i++) {
+      Texture *vt = (i < b.volume_samplers.size() && b.volume_samplers[i] != nullptr) ?
+                        b.volume_samplers[i] :
+                        fallback_3d;
+      VKTexture *vk_tex = unwrap(vt);
+      const VKImageView &view = vk_tex->image_view_get(
+          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+      vol_samp_infos[i] = {
+          vk_clamp_sampler_, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      w.dstSet = dst_set;
+      w.dstBinding = uint32_t(38 + i);
+      w.descriptorCount = 1;
+      w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      w.pImageInfo = &vol_samp_infos[i];
+      writes.append(w);
+      access_info.images.append(
+          {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
+    }
   }
 
   device.functions.vkUpdateDescriptorSets(

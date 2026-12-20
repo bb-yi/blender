@@ -19,6 +19,7 @@ struct DlssRrInput {
   int out_height = 0;
   float camera_jitter[2] = {0.0f, 0.0f};
   bool reset_history = false;
+  bool auto_exposure = true;
   int preset = 0;
   int spec_reproj_mode = 0;
   float mv_scale[2] = {1.0f, 1.0f};

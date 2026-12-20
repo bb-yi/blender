@@ -37,46 +37,93 @@ struct SharcResolveResources {
     srt.sharc_buf[idx].accum_samples = 0u;
     srt.sharc_buf[idx].age = 0u;
     srt.sharc_buf[idx].resolved = float4(0.0f);
+    srt.sharc_buf[idx].accum_dir_x = 0u;
+    srt.sharc_buf[idx].accum_dir_y = 0u;
+    srt.sharc_buf[idx].accum_dir_z = 0u;
+    srt.sharc_buf[idx].accum_dir_w = 0u;
+    srt.sharc_buf[idx].guiding_vmf = float4(0.0f);
     return;
   }
 
+  const bool has_decay = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DECAY_SHARC) != 0u;
   float3 prev_rad = slot.resolved.rgb;
   float prev_w = slot.resolved.a;
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_DECAY_SHARC) != 0u) {
-    /* 灯光或材质编辑发生：瞬间把历史权重砍到 2 以内，2 帧切到新光照 */
-    prev_w = min(prev_w, 2.0f);
+  if (any(isnan(prev_rad)) || any(isinf(prev_rad)) || isnan(prev_w) || isinf(prev_w)) {
+    prev_rad = float3(0.0f);
+    prev_w = 0.0f;
+  }
+  prev_rad = max(prev_rad, float3(0.0f));
+  prev_w = clamp(prev_w, 0.0f, 256.0f);
+  if (has_decay) {
+    prev_w = min(prev_w, 4.0f);
   }
 
+  bool any_update = false;
   if (slot.accum_samples > 0u) {
+    any_update = true;
     const float inv_n = 1.0f / (1024.0f * float(slot.accum_samples));
     float3 frame_rad = float3(float(slot.accum_r), float(slot.accum_g), float(slot.accum_b)) *
                        inv_n;
     if (any(isnan(frame_rad)) || any(isinf(frame_rad))) {
       frame_rad = prev_rad;
     }
-    /* 抑制单帧极少数过爆萤火虫把整块 0.4m SHaRC 体素瞬间污染成亮方块 */
-    if (prev_w >= 4.0f) {
-      const float prev_luma = dot(prev_rad, float3(0.2126f, 0.7152f, 0.0722f));
-      const float frame_luma = dot(frame_rad, float3(0.2126f, 0.7152f, 0.0722f));
-      /* 放宽 spike_cap 下限 3→32：高亮灯条场景预热期不再把 10~40 辐射度硬截断导致系统性偏暗 */
-      const float spike_cap = max(prev_luma * 4.0f, 32.0f);
-      if (frame_luma > spike_cap) {
-        frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
-      }
+    const float prev_luma = dot(prev_rad, float3(0.2126f, 0.7152f, 0.0722f));
+    const float frame_luma = dot(frame_rad, float3(0.2126f, 0.7152f, 0.0722f));
+    /* 冷体素(prev_w<12)放宽至 16.0f 防止白墙高反差房间冷启动偏暗；稳态(>=12)保持 4 倍历史限幅防闪烁 */
+    const float spike_cap = has_decay ? 16.0f : ((prev_w >= 12.0f) ? max(prev_luma * 4.0f, 0.12f) : 16.0f);
+    if (frame_luma > spike_cap) {
+      frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
     }
-    /* 上限设为 64，加快动态与视角旋转时的滞后收敛，防止旧照明拖影 */
-    const float new_w = min(prev_w + float(slot.accum_samples), 64.0f);
-    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.03f, 1.0f);
+    /* 对齐 NVIDIA SHARC 256 帧稳态累积窗口，解除 alpha >= 0.03f 硬下限消除体素频闪 */
+    const float new_w = min(prev_w + float(slot.accum_samples), 256.0f);
+    float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.004f, 1.0f);
+    if (has_decay) {
+      alpha = max(alpha, 0.20f);
+    }
     slot.resolved = float4(mix(prev_rad, frame_rad, alpha), new_w);
+  }
+  else {
+    slot.resolved.a = has_decay ? (min(prev_w, 4.0f) * 0.75f) : prev_w;
+  }
+
+  /* 亮度加权方向矩 EMA：亮面样本自动压住暗面样本权重，持续锁向窄缝亮区 */
+  const float g_decay = has_decay ? 0.5f : 0.96f;
+  float3 g_xyz = (any(isnan(slot.guiding_vmf.xyz)) || any(isinf(slot.guiding_vmf.xyz))) ?
+                     float3(0.0f) :
+                     slot.guiding_vmf.xyz;
+  float g_w = (isnan(slot.guiding_vmf.w) || isinf(slot.guiding_vmf.w)) ? 0.0f : slot.guiding_vmf.w;
+  float3 s_ema = g_xyz * g_decay;
+  float w_ema = g_w * g_decay;
+  if (slot.accum_dir_w > 0u) {
+    any_update = true;
+    const float w_f = float(slot.accum_dir_w) * (1.0f / 4096.0f);
+    const float3 s_f = float3(float(slot.accum_dir_x),
+                              float(slot.accum_dir_y),
+                              float(slot.accum_dir_z)) *
+                           (1.0f / 4096.0f) -
+                       float3(w_f);
+    if (!any(isnan(s_f)) && !any(isinf(s_f)) && !isnan(w_f) && !isinf(w_f)) {
+      s_ema += s_f;
+      w_ema += w_f;
+    }
+  }
+  if (w_ema > 1024.0f) {
+    const float sc = 1024.0f / w_ema;
+    s_ema *= sc;
+    w_ema = 1024.0f;
+  }
+  slot.guiding_vmf = float4(s_ema, w_ema);
+
+  if (any_update) {
     slot.age = 0u;
   }
   else {
-    slot.resolved.a = prev_w;
     slot.age = slot.age + 1u;
-    if (slot.age > 180u) {
+    if (slot.age > 90u) {
       slot.key_lo = 0u;
       slot.key_hi = 0u;
       slot.resolved = float4(0.0f);
+      slot.guiding_vmf = float4(0.0f);
     }
   }
 
@@ -84,7 +131,14 @@ struct SharcResolveResources {
   slot.accum_g = 0u;
   slot.accum_b = 0u;
   slot.accum_samples = 0u;
+  slot.accum_dir_x = 0u;
+  slot.accum_dir_y = 0u;
+  slot.accum_dir_z = 0u;
+  slot.accum_dir_w = 0u;
   srt.sharc_buf[idx] = slot;
+  if (gid.x == 0u && srt.pathtracing_data.sharc_capacity == 0u) {
+    imageStore(srt.sync_img, int2(0, 0), float4(0.0f));
+  }
 }
 
 PipelineCompute sharc_resolve(sharc_resolve_comp);

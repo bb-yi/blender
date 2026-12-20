@@ -19,15 +19,18 @@ struct RTDispatchBindings {
   /* 必须按顺序对应 binding 2..14: instance, primitive, material, light, aux,
    * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
   /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
-  Vector<StorageBuf *, 16> ssbos;
+  Vector<StorageBuf *, 20> ssbos;
   /* 按顺序对应 binding 16..23: 6张解包G-Buffer + world_env + mat_tex_array */
   Vector<Texture *, 8> samplers;
-  /* 按顺序对应 binding 24..30 和 33..36: NRD images followed by PT-NPR diffuse/specular
+  /* 按顺序对应 binding 24..30 和 44..47: NRD images followed by PT-NPR diffuse/specular
    * direct/indirect。31/32 保留给材质纹理和 ReSTIR。 */
   Vector<Texture *, 12> storage_images;
   /* binding 31: 原生分辨率 Mipmap 材质纹理数组 (最多 256 张，空槽用 dummy_texture 填充) */
   Vector<Texture *> bindless_textures;
   Texture *dummy_texture = nullptr;
+  /* binding 38..43: 3D 体积采样器 (atlas, indirection, lpv_r, lpv_g, lpv_b, vel_atlas) */
+  Vector<Texture *, 6> volume_samplers;
+  Texture *dummy_3d_texture = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
 };

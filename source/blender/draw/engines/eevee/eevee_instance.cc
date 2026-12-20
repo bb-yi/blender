@@ -304,7 +304,7 @@ void Instance::init(const int2 &output_res,
 
   dlss5.init();
 
-  path_tracing.init();
+  const bool path_tracing_ready = path_tracing.init();
   sampling.init(scene);
   camera.init();
   filter_materials.init();
@@ -382,7 +382,7 @@ void Instance::init(const int2 &output_res,
   if (is_image_render && shaders.static_shaders_has_failed(shader_request)) {
     info_append_i18n("Error: Failed to compile EEVEE engine shaders");
   }
-  skip_render_ = !is_loaded(needed_shaders) || !film.is_valid_render_extent();
+  skip_render_ = !path_tracing_ready || !is_loaded(needed_shaders) || !film.is_valid_render_extent();
 
   if (!samples_in_flight) {
     /** Allow up to 3 samples in flight on the GPU. */

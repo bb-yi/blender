@@ -10526,6 +10526,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {11, "GUIDE_DIFF_ALBEDO", 0, "Guide: Diffuse Albedo", "Guide diffuse albedo"},
       {12, "GUIDE_SPEC_ALBEDO", 0, "Guide: Specular Albedo", "Guide specular albedo"},
       {13, "GUIDE_MOTION", 0, "Guide: Motion Vectors", "Screen-space guide motion vectors"},
+      {14, "DEBUG_HIST_AGE", 0, "History Age", "Disoccluded, transitioning and stable regions"},
+      {15, "DEBUG_SHARC_STATUS", 0, "SHaRC and Adaptive SPP", "Adaptive sampling and cache hits"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "pathtracing_debug_view", PROP_ENUM, PROP_NONE);
@@ -10633,7 +10635,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "pathtracing_light_sampling", PROP_ENUM, PROP_NONE);
   static const EnumPropertyItem pathtracing_light_sampling_items[] = {
-      {0, "REGIR", 0, "3D ReGIR Grid", "World-space light reservoirs"},
+      {0, "REGIR", 0, "3D ReGIR Onion", "Camera-centered light grid and world-space GI reservoirs"},
       {1, "LIGHT_BVH", 0, "Global LightBVH", "Global light BVH sampling"},
       {0, nullptr, 0, nullptr, nullptr},
   };
@@ -10652,6 +10654,16 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_caustic_grid");
   RNA_def_property_enum_items(prop, pathtracing_caustic_grid_items);
   RNA_def_property_ui_text(prop, "Caustic Photons", "Caustic photon dispatch resolution");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_volume_mode_items[] = {
+      {PATHTRACING_EEVEE_VOLUME_SPARSE_LPV, "SPARSE_LPV", 0, "Sparse VDB", "Sparse brick atlas and light propagation"},
+      {PATHTRACING_EEVEE_VOLUME_LEGACY_BOX, "LEGACY_BOX", 0, "Homogeneous Box", "Uniform density inside volume bounds"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_volume_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, pathtracing_volume_mode_items);
+  RNA_def_property_ui_text(prop, "Volume Mode", "Volumetric rendering method");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "pathtracing_volume_steps", PROP_INT, PROP_NONE);
@@ -10717,6 +10729,22 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_dlss_jitter_sign");
   RNA_def_property_enum_items(prop, pathtracing_dlss_jitter_sign_items);
   RNA_def_property_ui_text(prop, "Jitter Sign", "Sign of the sub-pixel jitter offset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_auto_exposure_items[] = {
+      {0, "ON", 0, "NGX Auto Exposure", "Estimate global exposure automatically"},
+      {1, "OFF", 0, "Manual Pre-Exposure", "Apply the configured exposure multiplier"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_dlss_auto_exp", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, pathtracing_auto_exposure_items);
+  RNA_def_property_ui_text(prop, "DLSS Auto Exposure", "Exposure mode for ray reconstruction");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_exp_boost", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "DLSS Pre-Exposure", "Scale HDR radiance during ray reconstruction");
+  RNA_def_property_range(prop, 0.25f, 16.0f);
+  RNA_def_property_ui_range(prop, 0.25f, 8.0f, 10, 2);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "pathtracing_dlss_rcas", PROP_INT, PROP_PERCENTAGE);

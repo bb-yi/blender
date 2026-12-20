@@ -14,6 +14,8 @@ struct NEEATResolveResources {
   [[storage(1, read)]] const LightRecord (&light_buf)[];
   [[storage(2, read)]] const LightBVHNode (&light_bvh_buf)[];
   [[storage(3, read)]] const uint (&light_bvh_indices_buf)[];
+  [[storage(4, read)]] const float4 (&regir_onion_buf)[];
+  [[storage(5, read_write)]] ReGIRGISlot (&regir_gi_buf)[];
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D sync_img;
 };
@@ -33,12 +35,6 @@ float regir_rand(uint &s)
   s = s * 747796405u + 2891336453u;
   const uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
   return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
-}
-
-float3 regir_safe_norm(float3 v, float3 fb)
-{
-  const float l = dot(v, v);
-  return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
 }
 
 float regir_luma(float3 c)
@@ -68,104 +64,158 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
   return flux / (d * d);
 }
 
+/* 严格移植自 NVIDIA RTXDI-Library ReGIRSampling.hlsli + MathFunctions.hlsli (适配 BSL sin/cos) */
+float3 regir_spherical_to_cartesian(float r, float azimuth, float elevation)
+{
+  float sinAz = sin(azimuth);
+  float cosAz = cos(azimuth);
+  float sinEl = sin(elevation);
+  float cosEl = cos(elevation);
+  return float3(r * cosAz * cosEl, r * sinEl, r * sinAz * cosEl);
+}
+
+float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex)
+{
+  const float3 onionCenter = srt.pathtracing_data.regir_center_cell.xyz;
+  const int numLayerGroups = int(srt.pathtracing_data.regir_onion_factors.x + 0.5f);
+  float3 cellCenter = float3(0.0f);
+  float cellRadius = 0.0f;
+  if (cellIndex < 0 || numLayerGroups <= 0) {
+    return float4(0.0f, 0.0f, 0.0f, -1.0f);
+  }
+  const float4 g0_first = srt.regir_onion_buf[0];
+  if (cellIndex == 0) {
+    cellCenter = onionCenter;
+    cellRadius = g0_first.x;
+    return float4(cellCenter, cellRadius);
+  }
+
+  cellIndex -= 1;
+  float4 g0 = float4(0.0f);
+  float4 g1 = float4(0.0f);
+  float4 g2 = float4(0.0f);
+  int layerGroupIndex = 0;
+  for (; layerGroupIndex < numLayerGroups; layerGroupIndex++) {
+    g0 = srt.regir_onion_buf[layerGroupIndex * 3 + 0];
+    g1 = srt.regir_onion_buf[layerGroupIndex * 3 + 1];
+    g2 = srt.regir_onion_buf[layerGroupIndex * 3 + 2];
+    int cellsPerGroup = int(g1.y + 0.5f) * int(g0.w + 0.5f);
+    if (cellIndex < cellsPerGroup) {
+      break;
+    }
+    cellIndex -= cellsPerGroup;
+  }
+  if (layerGroupIndex >= numLayerGroups) {
+    return float4(0.0f, 0.0f, 0.0f, -1.0f);
+  }
+
+  int cellsPerLayer = int(g1.y + 0.5f);
+  int ringOffset = int(g1.z + 0.5f);
+  int ringCount = int(g1.w + 0.5f);
+  int layerIndex = cellIndex / max(cellsPerLayer, 1);
+  cellIndex -= layerIndex * cellsPerLayer;
+
+  float4 ring = float4(0.0f);
+  int ringIndex = 0;
+  for (; ringIndex < ringCount; ringIndex++) {
+    ring = srt.regir_onion_buf[24 + ringOffset + ringIndex];
+    int rc_off = int(ring.z + 0.5f);
+    int rc_cnt = int(ring.w + 0.5f);
+    if (cellIndex < rc_off + rc_cnt * ((ringIndex > 0) ? 2 : 1)) {
+      break;
+    }
+  }
+  if (ringIndex >= ringCount) {
+    return float4(0.0f, 0.0f, 0.0f, -1.0f);
+  }
+
+  cellIndex -= int(ring.z + 0.5f);
+  float elevation = float(ringIndex) * g2.x;
+  int r_cnt = int(ring.w + 0.5f);
+  if (cellIndex >= r_cnt) {
+    elevation = -elevation;
+    cellIndex -= r_cnt;
+  }
+  float azimuth = (float(cellIndex) + 0.5f) * ring.x;
+  if ((layerIndex & 1) != 0) {
+    azimuth += ring.x * 0.5f;
+  }
+  azimuth -= 3.1415926535f;
+
+  float layerInnerRadius = g0.x * pow(g2.y, float(layerIndex));
+  float layerOuterRadius = layerInnerRadius * g2.y;
+  float r = (layerInnerRadius + layerOuterRadius) * 0.5f;
+
+  cellCenter = regir_spherical_to_cartesian(r, azimuth, elevation);
+  azimuth += ring.x * 0.5f;
+  elevation = (elevation == 0.0f) ?
+                  (g2.x * 0.5f) :
+                  ((abs(elevation) - g2.x * 0.5f) * sign(elevation));
+  float3 cellCorner = regir_spherical_to_cartesian(layerOuterRadius, azimuth, elevation);
+  cellRadius = length(cellCorner - cellCenter);
+  cellCenter += onionCenter;
+  return float4(cellCenter, cellRadius);
+}
+
 [[compute, local_size(64, 1, 1)]] void neeat_resolve_comp(
     [[global_invocation_id]] const uint3 gid, [[resource_table]] NEEATResolveResources &srt)
 {
   const uint idx = gid.x;
-  if (idx >= srt.pathtracing_data.neeat_params.z) {
-    return;
-  }
+  const uint onion_cnt = srt.pathtracing_data.neeat_params.z;
 
-  NEEATTileSlot cell = srt.neeat_tile_buf[idx];
+  /* 重置信号到达时并行清空全量 ReGIR GI 世界缓冲 */
   if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_NEEAT) != 0u) {
-    cell.key_lo = 0u;
-    cell.key_hi = 0u;
-    cell.age = 0u;
-    cell.flags = 0u;
-    cell.cand_lights0 = uint4(0xFFFFFFFFu);
-    cell.cand_lights1 = uint4(0xFFFFFFFFu);
-    cell.cand_weights0 = float4(0.0f);
-    cell.cand_weights1 = float4(0.0f);
-    srt.neeat_tile_buf[idx] = cell;
+    const uint gi_tot = srt.pathtracing_data.regir_counts.z * 4u;
+    const uint stride = max(onion_cnt, 1u);
+    for (uint g = idx; g < gi_tot; g += stride) {
+      srt.regir_gi_buf[g].key_lo = 0u;
+      srt.regir_gi_buf[g].key_hi = 0u;
+      srt.regir_gi_buf[g].age = 0u;
+      srt.regir_gi_buf[g].norm_pk = 0u;
+      srt.regir_gi_buf[g].x1_luma = float4(0.0f);
+      srt.regir_gi_buf[g].rad_w = float4(0.0f);
+    }
+  }
+
+  if (idx >= onion_cnt) {
     return;
   }
 
-  if (cell.key_lo == 0u) {
-    return;
-  }
+  NEEATTileSlot cell = {};
+  cell.cand_lights0 = uint4(0xFFFFFFFFu);
+  cell.cand_lights1 = uint4(0xFFFFFFFFu);
+  cell.cand_weights0 = float4(0.0f);
+  cell.cand_weights1 = float4(0.0f);
+  cell.flags = 0u;
 
-  const bool touched = (cell.flags & 1u) != 0u;
-  if (touched) {
-    cell.age = 0u;
-    cell.flags &= ~1u;
-  }
-  else {
-    cell.age = cell.age + 1u;
-  }
-
-  if (cell.age > 45u) {
-    cell.key_lo = 0u;
-    cell.key_hi = 0u;
-    cell.age = 0u;
-    cell.flags = 0u;
-    cell.cand_lights0 = uint4(0xFFFFFFFFu);
-    cell.cand_lights1 = uint4(0xFFFFFFFFu);
-    cell.cand_weights0 = float4(0.0f);
-    cell.cand_weights1 = float4(0.0f);
-    srt.neeat_tile_buf[idx] = cell;
-    return;
-  }
-
-  /* 仅刷新活跃单元（age <= 1）；暂离视野的单元保留缓存但不消耗算力 */
-  if (cell.age > 1u || srt.pathtracing_data.light_bvh_node_count == 0u ||
+  const float4 cell_cwr = regir_onion_cell_to_world(srt, int(idx));
+  if (cell_cwr.w < 0.0f ||
+      srt.pathtracing_data.light_bvh_node_count == 0u ||
       srt.pathtracing_data.light_count == 0u)
   {
     srt.neeat_tile_buf[idx] = cell;
     return;
   }
 
-  uint ids[8] = {cell.cand_lights0.x,
-                 cell.cand_lights0.y,
-                 cell.cand_lights0.z,
-                 cell.cand_lights0.w,
-                 cell.cand_lights1.x,
-                 cell.cand_lights1.y,
-                 cell.cand_lights1.z,
-                 cell.cand_lights1.w};
-  float ws[8] = {cell.cand_weights0.x,
-                 cell.cand_weights0.y,
-                 cell.cand_weights0.z,
-                 cell.cand_weights0.w,
-                 cell.cand_weights1.x,
-                 cell.cand_weights1.y,
-                 cell.cand_weights1.z,
-                 cell.cand_weights1.w};
-
-  const bool is_fresh = (cell.flags & 2u) == 0u;
-  const float3 cpos = cell.cell_pos_r.xyz;
-  const float crad = max(cell.cell_pos_r.w, 0.05f);
-  const float3 cnorm = regir_safe_norm(cell.cell_norm_pad.xyz, float3(0.0f, 0.0f, 1.0f));
+  cell.cell_pos_r = cell_cwr;
+  const float3 cpos = cell_cwr.xyz;
+  const float crad = cell_cwr.w;
   const uint frame = srt.pathtracing_data.neeat_params.w;
+  uint rng = regir_hash(idx * 1973u ^ (frame * 2654435761u) ^ 0x4F4E494Fu);
 
-  uint rng = regir_hash(idx * 1973u ^ cell.key_lo ^ (frame * 2654435761u));
+  uint ids[8] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  float ws[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  uint valid_bits = 0u;
+  const uint M = 4u;
 
-  /* 新单元一次填满 8 个蓄水池槽位（0 延迟）；已初始化单元每帧轮流刷新 2 个槽位保持低耗时与稳定性 */
-  const int pass_count = is_fresh ? 8 : 2;
-  const uint base_slot = (frame + idx) & 7u;
-
-  for (int p_i = 0; p_i < 8; p_i++) {
-    if (p_i >= pass_count) {
-      break;
-    }
-    const uint s_idx = is_fresh ? uint(p_i) : ((base_slot + uint(p_i) * 4u) & 7u);
-
+  /* 严格遵循 Ultra+ ReGIR 1.3：每帧全量从头重建、无邻格共享槽、每槽带 Valid Bit */
+  for (uint s_idx = 0u; s_idx < 8u; s_idx++) {
     uint win_lid = 0xFFFFFFFFu;
     float win_target = 0.0f;
     float w_sum = 0.0f;
-    const uint M = is_fresh ? 6u : 4u;
 
     for (uint m = 0u; m < M; m++) {
-      /* 1. 遍历 LightBVH 抽 1 个候选光源（并展开 LightCluster） */
       float u = regir_rand(rng);
       uint node_idx = 0u;
       float c_pdf = 1.0f;
@@ -223,7 +273,6 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
         continue;
       }
 
-      /* 2. 在 3D 单元空间内评估该光源的目标贡献度（夹紧最小距离防止奇点霸占蓄水池） */
       const LightRecord l = srt.light_buf[cid];
       const uint lt = uint(l.position_type.w);
       if (lt == 1u || lt == 6u || (l.influence_shadow.x <= 0.0f && l.influence_shadow.y <= 0.0f)) {
@@ -241,11 +290,8 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
       const float3 to_l = lp - cpos;
       const float d_raw = max(length(to_l), 1e-4f);
       const float3 wi = to_l / d_raw;
-      const float cos_c = dot(cnorm, wi);
-      if (cos_c <= -0.45f) {
-        continue;
-      }
-      const float d_eff = max(d_raw, crad * 0.5f);
+      /* RTXDI ReGIR 球体上界距离：在 3D 格子内不做死板法线剔除，允许照亮格子内任意朝向的表面 */
+      const float d_eff = max(d_raw - crad, crad * 0.25f);
       const float d2_eff = d_eff * d_eff;
       float target = 0.0f;
 
@@ -258,14 +304,14 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
       }
       else if (lt == 4u) {
         const float cos_l = saturate(dot(-wi, l.direction_power.xyz));
-        const float cust = regir_custom_att(d_raw, l.area_up.w);
+        const float cust = regir_custom_att(d_eff, l.area_up.w);
         if (cos_l > 0.0f && cust > 0.0f) {
           target = regir_luma(l.color_radius.rgb) * l.direction_power.w * cos_l * cust /
                    max(3.14159265f * d2_eff, 1e-3f);
         }
       }
       else {
-        const float cust = regir_custom_att(d_raw, l.area_up.w);
+        const float cust = regir_custom_att(d_eff, l.area_up.w);
         if (cust > 0.0f) {
           const float r2 = l.color_radius.a * l.color_radius.a;
           const float falloff = 2.0f / max(d2_eff + r2 + d_eff * sqrt(d2_eff + r2), 1e-4f);
@@ -273,7 +319,8 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
                    12.5663706f;
           if (lt == 2u) {
             const float ca = dot(-wi, l.direction_power.xyz);
-            const float out_a = l.spot_flags.x * 0.5f;
+            const float sin_r = min(crad / d_raw, 1.0f);
+            const float out_a = min(l.spot_flags.x * 0.5f + asin(sin_r), 3.14159f);
             const float in_a = out_a * (1.0f - l.spot_flags.y);
             target *= (ca < cos(out_a)) ?
                           0.0f :
@@ -282,21 +329,8 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
         }
       }
 
-      target *= max(cos_c, 0.15f);
       if (target <= 1e-8f) {
         continue;
-      }
-
-      /* 无偏可见性引导：被不透明墙体/灯槽遮挡的候选灯降权 20 倍，大幅提升 ReGIR 命中率且数学期望严格无偏 */
-      if (d_raw > 0.1f) {
-        rayQuery vq;
-        rayQueryInitialize(
-            vq, srt.scene_as, gpu_RayFlagsNone, 0x01u, cpos, 1e-3f, wi, d_raw - 0.05f);
-        while (rayQueryProceed(vq)) {
-        }
-        if (rayQueryGetIntersectionType(vq, true) != gpu_RayQueryCommittedIntersectionNone) {
-          target *= 0.05f;
-        }
       }
 
       const float cw = target / max(c_pdf, 1e-7f);
@@ -307,18 +341,22 @@ float regir_bvh_importance(float3 p, const LightBVHNode node)
       }
     }
 
-    ids[s_idx] = win_lid;
-    ws[s_idx] = (win_lid < srt.pathtracing_data.light_count && win_target > 1e-8f) ?
-                    min(w_sum / (float(M) * win_target), 1.0e7f) :
-                    0.0f;
+    if (win_lid < srt.pathtracing_data.light_count && win_target > 1e-8f) {
+      ids[s_idx] = win_lid;
+      ws[s_idx] = min(w_sum / (float(M) * win_target), 1.0e7f);
+      valid_bits |= (1u << s_idx);
+    }
   }
 
-  cell.flags |= 2u;
+  cell.flags = valid_bits;
   cell.cand_lights0 = uint4(ids[0], ids[1], ids[2], ids[3]);
   cell.cand_lights1 = uint4(ids[4], ids[5], ids[6], ids[7]);
   cell.cand_weights0 = float4(ws[0], ws[1], ws[2], ws[3]);
   cell.cand_weights1 = float4(ws[4], ws[5], ws[6], ws[7]);
   srt.neeat_tile_buf[idx] = cell;
+  if (gid.x == 0u && srt.pathtracing_data.neeat_params.z == 0xFFFFFFFFu) {
+    imageStore(srt.sync_img, int2(0, 0), float4(0.0f));
+  }
 }
 
 PipelineCompute neeat_resolve(neeat_resolve_comp);

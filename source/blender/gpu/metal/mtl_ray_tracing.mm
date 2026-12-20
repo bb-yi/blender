@@ -155,10 +155,14 @@ MTLTopLevelAS::~MTLTopLevelAS()
 
 InstanceID MTLTopLevelAS::add_instance(const BottomLevelAS &blas,
                                        const float4x4 &mat,
-                                       uint8_t mask)
+                                       uint8_t mask,
+                                       uint32_t custom_index)
 {
+  if (custom_index >= (1u << 24)) {
+    return {-1};
+  }
   InstanceID id = {int64_t(instances_.size())};
-  instances_.append({mat, static_cast<const MTLBottomLevelAS *>(&blas), mask});
+  instances_.append({mat, static_cast<const MTLBottomLevelAS *>(&blas), mask, custom_index});
   is_dirty_ = true;
   needs_rebuild_ = true;
   return id;
@@ -223,8 +227,7 @@ void MTLTopLevelAS::build()
       descs[i].mask = (blas != nil) ? inst.mask : 0;
       descs[i].intersectionFunctionTableOffset = 0;
       descs[i].accelerationStructureIndex = uint32_t(i);
-      /* Per-instance custom index; hardcoded 0 to match Vulkan until add_instance exposes it. */
-      descs[i].userID = 0;
+      descs[i].userID = inst.custom_index;
       [blas_array addObject:(blas != nil) ? blas : fallback_blas];
     }
     desc.instanceCount = descs_count;

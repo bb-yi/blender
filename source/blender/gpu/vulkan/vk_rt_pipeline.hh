@@ -11,7 +11,7 @@
 namespace blender::gpu {
 
 class VKRTPipeline : public RTPipeline {
-  static constexpr uint32_t kRingSize = 4;
+  static constexpr uint32_t kRingSize = 8;
   static constexpr uint32_t kMaxMatTextures = 256;
 
   VkPipeline vk_pipeline_ = VK_NULL_HANDLE;

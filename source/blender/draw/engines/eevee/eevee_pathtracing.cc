@@ -704,7 +704,12 @@ struct ExtractedVolume {
   float3 sigma_s = float3(0.0f);
   float3 sigma_a = float3(0.0f);
   float3 emission = float3(0.0f);
+  float3 scatter_tint = float3(0.5f);
+  float3 absorb_tint = float3(0.5f);
   float anisotropy = 0.0f;
+  float blackbody_intensity = 0.0f;
+  float3 blackbody_tint = float3(1.0f);
+  float temperature_kelvin = 1000.0f;
   bool valid = false;
 };
 
@@ -735,12 +740,19 @@ void extract_full_volume_node(const bNode *node,
     const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
     out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
     const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
-    out.sigma_s += c3 * dens;
-    out.sigma_a += (float3(1.0f) - c3) * dens;
+    out.scatter_tint = c3 * dens;
+    out.absorb_tint = (float3(1.0f) - c3) * dens;
+    out.sigma_s += out.scatter_tint;
+    out.sigma_a += out.absorb_tint;
     const float em_str = std::max(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f);
     const float4 em_col = eval_color_socket(*node, "Emission Color", float4(1.0f), cache);
     out.emission += float3(em_col.x, em_col.y, em_col.z) * em_str;
-    out.valid |= (dens > 1e-6f || em_str > 1e-6f);
+    out.blackbody_intensity = std::max(
+        eval_float_socket(*node, "Blackbody Intensity", 0.0f, cache), 0.0f);
+    const float4 bb_t = eval_color_socket(*node, "Blackbody Tint", float4(1.0f), cache);
+    out.blackbody_tint = float3(bb_t.x, bb_t.y, bb_t.z);
+    out.temperature_kelvin = std::max(eval_float_socket(*node, "Temperature", 1000.0f, cache), 0.0f);
+    out.valid |= (dens > 1e-6f || em_str > 1e-6f || out.blackbody_intensity > 1e-6f);
   }
   else if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader"))
   {
@@ -1049,6 +1061,41 @@ float4x4 euler_xyz_inv_mat4(const float3 rot)
   return rx * ry * rz;
 }
 
+const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return nullptr;
+  }
+  if (STREQ(node->idname, "ShaderNodeTexEnvironment")) {
+    return node;
+  }
+  if (STREQ(node->idname, "ShaderNodeMix") || STREQ(node->idname, "ShaderNodeMixRGB")) {
+    const bool is_legacy = STREQ(node->idname, "ShaderNodeMixRGB");
+    if (const bNode *a = find_world_env_tex_node(
+            find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA) ?
+                find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA)->link ?
+                    find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA)
+                        ->link->fromnode :
+                    nullptr :
+                nullptr,
+            depth + 1))
+    {
+      return a;
+    }
+    const bNodeSocket *sb = find_input_socket_typed(*node, is_legacy ? "Color2" : "B", SOCK_RGBA);
+    return (sb && sb->link) ? find_world_env_tex_node(sb->link->fromnode, depth + 1) : nullptr;
+  }
+  if (STREQ(node->idname, "ShaderNodeHueSaturation") ||
+      STREQ(node->idname, "ShaderNodeBrightContrast") || STREQ(node->idname, "ShaderNodeGamma") ||
+      STREQ(node->idname, "ShaderNodeInvert"))
+  {
+    const bNodeSocket *sc = find_input_socket_typed(*node, "Color", SOCK_RGBA);
+    return (sc && sc->link) ? find_world_env_tex_node(sc->link->fromnode, depth + 1) : nullptr;
+  }
+  return nullptr;
+}
+
 void extract_world_node(const bNode *node,
                         ExtractedWorld &out,
                         Map<const blender::Image *, ImageAvgEntry> &cache,
@@ -1097,15 +1144,26 @@ void extract_world_node(const bNode *node,
         out.fallback_color = float3(0.45f, 0.55f, 0.72f) * out.env_strength;
         return;
       }
-      if (STREQ(src.idname, "ShaderNodeTexEnvironment")) {
-        out.env_image = reinterpret_cast<blender::Image *>(src.id);
+      if (const bNode *env_node = find_world_env_tex_node(col_src)) {
+        out.env_image = reinterpret_cast<blender::Image *>(env_node->id);
+        /* 若中间接了 HueSat/Mix/BrightContrast 调亮调暗，按求值均值缩放 env_strength */
+        if (env_node != col_src) {
+          const float4 mod_c = eval_color_socket(
+              *node, "Color", float4(1.0f), cache, 0);
+          const float4 raw_c = image_average_linear_color(out.env_image, cache);
+          const float mod_l = 0.2126f * mod_c.x + 0.7152f * mod_c.y + 0.0722f * mod_c.z;
+          const float raw_l = 0.2126f * raw_c.x + 0.7152f * raw_c.y + 0.0722f * raw_c.z;
+          if (raw_l > 1e-5f) {
+            out.env_strength *= std::clamp(mod_l / raw_l, 0.0f, 16.0f);
+          }
+        }
         out.fallback_color = float3(image_average_linear_color(out.env_image, cache).xyz()) *
                              out.env_strength;
-        const bNodeSocket *vec_sock = bke::node_find_socket(src, SOCK_IN, UString("Vector"));
-        if (vec_sock && vec_sock->link && vec_sock->link->fromnode &&
-            STREQ(vec_sock->link->fromnode->idname, "ShaderNodeMapping"))
-        {
-          const bNode &map_node = *vec_sock->link->fromnode;
+        const bNodeSocket *vec_sock = bke::node_find_socket(*env_node, SOCK_IN, UString("Vector"));
+        const bNode *vec_src = (vec_sock && vec_sock->link) ? unwrap_reroute(vec_sock->link->fromnode) :
+                                                             nullptr;
+        if (vec_src != nullptr && STREQ(vec_src->idname, "ShaderNodeMapping")) {
+          const bNode &map_node = *vec_src;
           const bNodeSocket *rot_sock = bke::node_find_socket(
               map_node, SOCK_IN, UString("Rotation"));
           if (rot_sock && rot_sock->link == nullptr && rot_sock->default_value != nullptr) {
@@ -1264,11 +1322,11 @@ PathTracingModule::~PathTracingModule()
   }
 }
 
-void PathTracingModule::init()
+bool PathTracingModule::init()
 {
   if (inst_.scene == nullptr) {
     enabled_ = false;
-    return;
+    return true;
   }
   const bool raytracing_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
   const bool pathtracing_selected = inst_.scene->eevee.ray_tracing_method ==
@@ -1278,18 +1336,8 @@ void PathTracingModule::init()
 #else
   const bool ray_query_supported = false;
 #endif
-  if (raytracing_enabled && pathtracing_selected && !ray_query_supported) {
-    static bool warned_unsupported = false;
-    if (!warned_unsupported) {
-      warned_unsupported = true;
-      printf("EEVEE Path Tracing: GPU ray query is unsupported on this backend. "
-             "Start Blender with --gpu-backend vulkan. Falling back to regular EEVEE.\n");
-    }
-  }
-  const bool object_is_edited = inst_.is_viewport() && inst_.draw_ctx &&
-                                inst_.draw_ctx->object_edit != nullptr;
-  enabled_ = ray_query_supported && raytracing_enabled && pathtracing_selected &&
-             !object_is_edited;
+  const bool requested = raytracing_enabled && pathtracing_selected;
+  enabled_ = requested && ray_query_supported;
   if (!enabled_) {
     last_depsgraph_update_ = 0;
     skip_sync_ = false;
@@ -1299,14 +1347,20 @@ void PathTracingModule::init()
     prev_composed_valid_ = false;
     nrd_session_started_ = false;
     has_prev_ = false;
+    prev_motion_valid_ = false;
+    hist_age_ping_ = 0;
     taa_history_valid_ = false;
     sharc_reset_pending_ = true;
   }
+  if (requested && !enabled_) {
+    inst_.info_append_i18n("EEVEE Path Tracing requires a Vulkan build with hardware ray queries");
+    return false;
+  }
+  return true;
 }
 
 void PathTracingModule::begin_sync()
 {
-  init();
   retire_gpu_resources_tick();
   if (!enabled_ || inst_.scene == nullptr || inst_.view_layer == nullptr ||
       inst_.depsgraph == nullptr)
@@ -1337,8 +1391,11 @@ void PathTracingModule::begin_sync()
    * graph changes. Camera navigation does not touch the depsgraph, so orbiting skips the
    * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
+  static char prev_vol_mode = -1;
+  const bool vol_mode_changed = (prev_vol_mode != inst_.scene->eevee.pathtracing_volume_mode);
+  prev_vol_mode = inst_.scene->eevee.pathtracing_volume_mode;
   skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-               !has_moving_instance_;
+               !has_moving_instance_ && !vol_mode_changed;
 
   /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
 
@@ -1371,8 +1428,12 @@ void PathTracingModule::begin_sync()
                               uint(std::clamp(neeat_cand, 2, 8)),
                               uint(std::clamp(caustic_grid, 64, 512)),
                               uint(std::clamp(vol_steps, 1, 8)));
-  /* 场景曝光乘子写入未使用的 pt_tuning_f.w，供 DLSS-RR 在正常曝光区间内工作 */
-  const float dlss_exp_scale = exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f));
+  /* 场景曝光乘子 * 手动 Pre-Exp Boost 写入 pt_tuning_f.w，让 DLSS-RR 在极暗室内也能跑在中灰甜区 */
+  const float dlss_boost = (inst_.scene->eevee.pathtracing_dlss_exp_boost > 0.0f) ?
+                               std::clamp(inst_.scene->eevee.pathtracing_dlss_exp_boost, 0.25f, 16.0f) :
+                               1.0f;
+  const float dlss_exp_scale =
+      exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f)) * dlss_boost;
   data_buf_.pt_tuning_f = float4(sharc_scl,
                                  std::clamp(sharc_rough, 0.0f, 1.0f),
                                  float(inst_.scene->eevee.pathtracing_debug_view),
@@ -1504,6 +1565,91 @@ void PathTracingModule::begin_sync()
           world_caustic_local_flux_ = float3(0.0f);
         }
 
+
+        /* --- 新增：构建 64x32 HDRI 重要度采样 Vose Alias Table（在 mipmap 覆盖 pixels 之前） --- */
+        {
+          constexpr int kEnvW = 64;
+          constexpr int kEnvH = 32;
+          constexpr int kEnvN = kEnvW * kEnvH;
+          Vector<double> weights(kEnvN, 0.0);
+          double sum_w = 0.0;
+          for (int cy = 0; cy < kEnvH; cy++) {
+            const int y0 = (cy * dst_h) / kEnvH;
+            const int y1 = std::max(y0 + 1, ((cy + 1) * dst_h) / kEnvH);
+            const float v = (float(cy) + 0.5f) / float(kEnvH);
+            const float theta = (1.0f - v) * float(M_PI);
+            const float sin_t = std::max(sinf(theta), 1e-4f);
+            for (int cx = 0; cx < kEnvW; cx++) {
+              const int x0 = (cx * dst_w) / kEnvW;
+              const int x1 = std::max(x0 + 1, ((cx + 1) * dst_w) / kEnvW);
+              double lum_acc = 0.0;
+              int cnt = 0;
+              for (int sy = y0; sy < y1; sy++) {
+                for (int sx = x0; sx < x1; sx++) {
+                  const float4 &c4 = pixels[size_t(sy) * size_t(dst_w) + size_t(sx)];
+                  const double lum = std::max(
+                      0.0, 0.2126 * double(c4.x) + 0.7152 * double(c4.y) + 0.0722 * double(c4.z));
+                  lum_acc += lum;
+                  cnt++;
+                }
+              }
+              const double w = (lum_acc / double(std::max(cnt, 1))) * double(sin_t);
+              weights[cy * kEnvW + cx] = w;
+              sum_w += w;
+            }
+          }
+
+          world_env_cdf_buf_.resize(kEnvN);
+          if (sum_w > 1e-12) {
+            Vector<double> scaled(kEnvN);
+            Vector<int> small_stk, large_stk;
+            const double inv_2pi2 = 1.0 / (2.0 * M_PI * M_PI);
+            for (int i = 0; i < kEnvN; i++) {
+              const double p_i = weights[i] / sum_w;
+              scaled[i] = p_i * double(kEnvN);
+              world_env_cdf_buf_[i].pdf = float(p_i * double(kEnvN) * inv_2pi2);
+              world_env_cdf_buf_[i].pad0 = 0u;
+              if (scaled[i] < 1.0) {
+                small_stk.append(i);
+              }
+              else {
+                large_stk.append(i);
+              }
+            }
+            while (!small_stk.is_empty() && !large_stk.is_empty()) {
+              const int l = small_stk.pop_last();
+              const int g = large_stk.pop_last();
+              world_env_cdf_buf_[l].prob = float(scaled[l]);
+              world_env_cdf_buf_[l].alias_idx = uint32_t(g);
+              scaled[g] = (scaled[g] + scaled[l]) - 1.0;
+              if (scaled[g] < 1.0) {
+                small_stk.append(g);
+              }
+              else {
+                large_stk.append(g);
+              }
+            }
+            while (!large_stk.is_empty()) {
+              const int g = large_stk.pop_last();
+              world_env_cdf_buf_[g].prob = 1.0f;
+              world_env_cdf_buf_[g].alias_idx = uint32_t(g);
+            }
+            while (!small_stk.is_empty()) {
+              const int l = small_stk.pop_last();
+              world_env_cdf_buf_[l].prob = 1.0f;
+              world_env_cdf_buf_[l].alias_idx = uint32_t(l);
+            }
+            world_env_cdf_valid_ = true;
+          }
+          else {
+            for (int i = 0; i < kEnvN; i++) {
+              world_env_cdf_buf_[i] = {1.0f, uint32_t(i), 0.0f, 0u};
+            }
+            world_env_cdf_valid_ = false;
+          }
+          world_env_cdf_buf_.push_update();
+        }
+        /* --- 新增结束 --- */
         int env_mip_len = 1;
         for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
           env_mip_len++;
@@ -1575,6 +1721,8 @@ void PathTracingModule::begin_sync()
   has_caustic_glass_ = false;
   caustic_bounds_min_ = float3(1e30f);
   caustic_bounds_max_ = float3(-1e30f);
+  scene_bounds_min_ = float3(1e30f);
+  scene_bounds_max_ = float3(-1e30f);
   sync_id_++;
   /* 注意：不再清空 image_avg_cache_！保留按 changeset_id 缓存的图片均值。 */
   current_object_to_world_.clear();
@@ -1590,6 +1738,10 @@ void PathTracingModule::begin_sync()
   materials_.clear();
   lights_.clear();
   volumes_.clear();
+  pt_volume_.reset_sync();
+  cpu_vdb_grids_.clear();
+  vdb_meta_records_.clear();
+  vvl_lights_.clear();
   emissive_lights_.clear();
   emissive_light_bounds_.clear();
   emissive_clusters_.clear();
@@ -1772,24 +1924,69 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                         inst_.materials.material_override :
                                         BKE_object_material_get_eval(ob_ref.object, 1);
     const std::optional<Bounds<float3>> vbounds = BKE_object_boundbox_get(ob_ref.object);
-    if (vmat && vmat->nodetree && vbounds.has_value()) {
+    ExtractedVolume ev;
+    bool has_mat = false;
+    if (vmat && vmat->nodetree) {
       if (const bNode *vn = output_socket_node(
               *vmat->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
       {
-        ExtractedVolume ev;
         extract_full_volume_node(vn, ev, image_avg_cache_);
-        if (ev.valid) {
-          for (int i = 0; i < ob_ref.instances_count(); i++) {
-            VolumeRecord vr = {};
-            vr.world_to_local = math::invert(ob_ref.object_to_world(i));
-            vr.local_min = float4(vbounds->min, ev.anisotropy);
-            vr.local_max = float4(vbounds->max, 1.0f);
-            vr.sigma_s = float4(ev.sigma_s, 0.0f);
-            vr.sigma_a = float4(ev.sigma_a, 0.0f);
-            vr.emission = float4(ev.emission, 0.0f);
-            volumes_.append(vr);
-          }
+        has_mat = ev.valid;
+      }
+    }
+    const bool use_sparse_vdb =
+        (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
+    if (use_sparse_vdb) {
+      VolumeShaderMeta smeta;
+      if (has_mat) {
+        smeta.scatter_rgb = ev.sigma_s;
+        smeta.absorb_rgb = ev.sigma_a;
+        smeta.emission_rgb = ev.emission;
+        smeta.blackbody_intensity = ev.blackbody_intensity;
+        smeta.blackbody_tint = ev.blackbody_tint;
+        smeta.temperature_kelvin = ev.temperature_kelvin;
+        smeta.anisotropy = ev.anisotropy;
+      }
+      else {
+        /* 刚导入 .vdb 还没赋材质时给出物理默认值，开箱即可直接渲染烟与黑体火 */
+        smeta.scatter_rgb = float3(0.85f);
+        smeta.absorb_rgb = float3(0.15f);
+        smeta.blackbody_intensity = 1.0f;
+      }
+      bool vdb_ok = false;
+      for (int i = 0; i < ob_ref.instances_count(); i++) {
+        const float4x4 o2w = ob_ref.object_to_world(i);
+        const draw::ObjectKey hkey(ob_ref, i);
+        const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+        const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
+        if (prev_o2w != o2w) {
+          has_moving_instance_ = true;
         }
+        current_object_to_world_.add_overwrite(hkey, o2w);
+        RawVoxelGridCPU cpu_g;
+        VolumeGridRecord grecord;
+        if (PTVolumeSubsystem::extract_blender_volume_grids(
+                ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord))
+        {
+          cpu_vdb_grids_.append(std::move(cpu_g));
+          vdb_meta_records_.append(grecord);
+          vdb_ok = true;
+        }
+      }
+      if (vdb_ok) {
+        return;
+      }
+    }
+    if (has_mat && vbounds.has_value()) {
+      for (int i = 0; i < ob_ref.instances_count(); i++) {
+        VolumeRecord vr = {};
+        vr.world_to_local = math::invert(ob_ref.object_to_world(i));
+        vr.local_min = float4(vbounds->min, ev.anisotropy);
+        vr.local_max = float4(vbounds->max, 1.0f);
+        vr.sigma_s = float4(ev.sigma_s, 0.0f);
+        vr.sigma_a = float4(ev.sigma_a, 0.0f);
+        vr.emission = float4(ev.emission, 0.0f);
+        volumes_.append(vr);
       }
     }
     return;
@@ -1824,6 +2021,54 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
             for (const float3 &p : pos) {
               lmin = math::min(lmin, p);
               lmax = math::max(lmax, p);
+            }
+            const bool use_sparse_vdb =
+                (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
+            if (use_sparse_vdb) {
+              VolumeShaderMeta smeta;
+              /* 当 Density 连了程序化节点时不再乘 CPU 占位均值 0.5，避免整体密度被减半 */
+              const bNodeSocket *ds = find_input_socket_typed(*vn, "Density", SOCK_FLOAT);
+              const bool dens_linked = (ds && ds->link != nullptr);
+              if (dens_linked && STREQ(vn->idname, "ShaderNodeVolumePrincipled")) {
+                const float4 col = eval_color_socket(
+                    *vn, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), image_avg_cache_);
+                const float3 c3 = math::clamp(
+                    float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
+                smeta.scatter_rgb = c3;
+                smeta.absorb_rgb = float3(1.0f) - c3;
+              }
+              else {
+                smeta.scatter_rgb = ev.sigma_s;
+                smeta.absorb_rgb = ev.sigma_a;
+              }
+              smeta.emission_rgb = ev.emission;
+              smeta.blackbody_intensity = ev.blackbody_intensity;
+              smeta.blackbody_tint = ev.blackbody_tint;
+              smeta.temperature_kelvin = ev.temperature_kelvin;
+              smeta.anisotropy = ev.anisotropy;
+              bool proc_ok = false;
+              for (int i = 0; i < ob_ref.instances_count(); i++) {
+                const float4x4 o2w = ob_ref.object_to_world(i);
+                const draw::ObjectKey hkey(ob_ref, i);
+                const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+                const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
+                if (prev_o2w != o2w) {
+                  has_moving_instance_ = true;
+                }
+                current_object_to_world_.add_overwrite(hkey, o2w);
+                RawVoxelGridCPU cpu_g;
+                VolumeGridRecord grecord;
+                if (PTVolumeSubsystem::extract_procedural_volume_grid(
+                        vn, lmin, lmax, o2w, prev_o2w, smeta, cpu_g, grecord))
+                {
+                  cpu_vdb_grids_.append(std::move(cpu_g));
+                  vdb_meta_records_.append(grecord);
+                  proc_ok = true;
+                }
+              }
+              if (proc_ok) {
+                return;
+              }
             }
             for (int i = 0; i < ob_ref.instances_count(); i++) {
               VolumeRecord vr = {};
@@ -2264,9 +2509,18 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
     }
     const gpu::InstanceID gpu_instance_id = tlas_->add_instance(
-        *geometry.blas, object_to_world, vis_mask);
+        *geometry.blas, object_to_world, vis_mask, instance_id);
     if (gpu_instance_id.id < 0) {
       continue;
+    }
+    for (int c = 0; c < 8; c++) {
+      const float3 corner(
+          (c & 1) ? geometry.local_max.x : geometry.local_min.x,
+          (c & 2) ? geometry.local_max.y : geometry.local_min.y,
+          (c & 4) ? geometry.local_max.z : geometry.local_min.z);
+      const float3 wc = math::transform_point(object_to_world, corner);
+      scene_bounds_min_ = math::min(scene_bounds_min_, wc);
+      scene_bounds_max_ = math::max(scene_bounds_max_, wc);
     }
     instance_meshes_.append(mesh);
 
@@ -2598,7 +2852,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
     current_object_to_world_.add_overwrite(hkey, o2w);
     const uint8_t vis_mask = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0x04u : 0x01u;
-    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, vis_mask);
+    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, vis_mask, instance_id);
     if (gid.id < 0) {
       continue;
     }
@@ -2797,6 +3051,15 @@ void PathTracingModule::end_sync()
 
     tlas_->build();
 
+    /* 锁定 1.0f，由用户 UI 的 Voxel Scale 滑块直接控制；不再被室外大地板/远山放大体素 */
+    auto_sharc_scale_ = 1.0f;
+
+    if (world_env_cdf_buf_.size() < 1) {
+      world_env_cdf_buf_.resize(1);
+      world_env_cdf_buf_[0] = {1.0f, 0u, 0.0f, 0u};
+      world_env_cdf_buf_.push_update();
+    }
+
     /* 必须在 primitive_buf_.resize() 之后写入 primitive_count，否则首帧会错误传入 1。 */
     data_buf_.instance_count = instances_.size();
     data_buf_.primitive_count = prim_buf_valid_ ? uint(primitive_buf_.size()) : 0u;
@@ -2852,6 +3115,11 @@ void PathTracingModule::end_sync()
     if (lights_.is_empty()) {
       light_buf_[0] = {};
     }
+    pt_volume_.build_and_upload(
+        cpu_vdb_grids_, vdb_meta_records_, vvl_lights_, false, data_buf_);
+    cpu_vdb_grids_.clear_and_shrink();
+    vdb_meta_records_.clear_and_shrink();
+
     light_buf_.push_update();
 
     build_light_bvh();
@@ -3089,10 +3357,8 @@ void PathTracingModule::end_sync()
       }
       sharc_decay_pending_ = true;
     }
-    else if (nrd_session_started_ &&
-             (sharc_light_hash != last_sharc_light_hash_ || has_moving_instance_))
-    {
-      /* 光源或自发光物体移动时只快速衰减 SHaRC 历史，不重置 NRD，避免拖影与沸腾。 */
+    else if (nrd_session_started_ && (sharc_light_hash != last_sharc_light_hash_)) {
+      /* 仅光源或自发光分布变化时才快速衰减 SHaRC 历史，避免移动几何体误清空静态场景缓存。 */
       sharc_decay_pending_ = true;
     }
     last_light_count_ = lc;
@@ -3407,7 +3673,25 @@ void PathTracingModule::render(draw::View &view,
   const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
   const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
   const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
-  const bool use_restir_gi = !is_ref_preset && !use_dlss_rr &&
+
+  const float sharc_ui_scale = std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
+  const float eff_sharc_scale = auto_sharc_scale_ * sharc_ui_scale;
+  const bool env_cdf_active = (data_buf_.world_env_params.x > 0.5f) && world_env_cdf_valid_;
+  data_buf_.sharc_auto_params = float4(
+      auto_sharc_scale_, env_cdf_active ? 1.0f : 0.0f, 64.0f, 32.0f);
+
+  if ((use_sharc && !prev_use_sharc_) ||
+      (use_sharc && (fabsf(eff_sharc_scale - prev_sharc_scale_eff_) > 1e-4f ||
+                     fabsf(data_buf_.pt_tuning_f.y - prev_sharc_roughness_) > 1e-4f)))
+  {
+    sharc_reset_pending_ = true;
+  }
+  prev_use_sharc_ = use_sharc;
+  prev_sharc_scale_eff_ = eff_sharc_scale;
+  prev_sharc_roughness_ = data_buf_.pt_tuning_f.y;
+
+  /* DLSS-RR 下启用“仅限新露区(hist<2.5)单向大核矢量空间复用”，稳态像素完全直通不冲突 */
+  const bool use_restir_gi = !is_ref_preset &&
                              ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
   const size_t needed_restir = use_restir_gi ?
                                    std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
@@ -3432,7 +3716,140 @@ void PathTracingModule::render(draw::View &view,
   prev_use_restir_gi_ = use_restir_gi;
   restir_reset_pending_ = false;
 
-  const size_t needed_neeat = use_regir ? size_t(PT_REGIR_CAPACITY) : 1u;
+  const float regir_cell_sz = 0.25f * std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
+  if (regir_onion_buf_.size() != PT_ONION_BUF_FLOAT4_COUNT ||
+      fabsf(regir_cell_sz - prev_onion_cell_size_) > 1e-5f)
+  {
+    regir_onion_buf_.resize(PT_ONION_BUF_FLOAT4_COUNT);
+    for (int i = 0; i < PT_ONION_BUF_FLOAT4_COUNT; i++) {
+      regir_onion_buf_[i] = float4(0.0f);
+    }
+    constexpr float c_pi = 3.1415926535f;
+    const int num_groups = PT_ONION_DETAIL_LAYERS;
+    float inner_r_norm = 1.0f;
+    int total_cells = 1;
+    int ring_cursor = 0;
+    struct LocalLG {
+      float inner_r, outer_r, inv_log, eq_angle, layer_scale;
+      int layer_count, cells_per_layer, ring_off, ring_cnt, cell_off;
+    };
+    struct LocalRing {
+      float cell_angle, inv_cell_angle;
+      int cell_off, cell_cnt;
+    };
+    Vector<LocalLG> lgs;
+    Vector<LocalRing> rings;
+    for (int g = 0; g < num_groups; g++) {
+      const int partitions = g * 4 + 8;
+      const int layer_cnt = (g < num_groups - 1) ? 1 : (PT_ONION_COVERAGE_LAYERS + 1);
+      const float r_ratio = (float(partitions) + c_pi) / (float(partitions) - c_pi);
+      const float outer_r_norm = inner_r_norm * powf(r_ratio, float(layer_cnt));
+      const float eq_angle = 2.0f * c_pi / float(partitions);
+
+      LocalLG lg = {};
+      lg.ring_off = ring_cursor;
+      lg.inner_r = inner_r_norm;
+      lg.outer_r = outer_r_norm;
+      lg.inv_log = 1.0f / logf(r_ratio);
+      lg.eq_angle = eq_angle;
+      lg.ring_cnt = partitions / 4 + 1;
+      lg.layer_scale = r_ratio;
+      lg.cell_off = total_cells;
+      lg.layer_count = layer_cnt;
+
+      LocalRing r0 = {};
+      r0.cell_cnt = partitions;
+      r0.cell_off = 0;
+      r0.inv_cell_angle = float(partitions) / (2.0f * c_pi);
+      r0.cell_angle = 1.0f / r0.inv_cell_angle;
+      rings.append(r0);
+      ring_cursor++;
+
+      int cpl = partitions;
+      for (int ri = 1; ri < lg.ring_cnt; ri++) {
+        LocalRing rk = {};
+        rk.cell_cnt = std::max(1, int(floorf(float(partitions) * cosf(float(ri) * eq_angle))));
+        rk.cell_off = cpl;
+        rk.inv_cell_angle = float(rk.cell_cnt) / (2.0f * c_pi);
+        rk.cell_angle = 1.0f / rk.inv_cell_angle;
+        rings.append(rk);
+        ring_cursor++;
+        cpl += rk.cell_cnt * 2;
+      }
+      lg.cells_per_layer = cpl;
+      lgs.append(lg);
+      inner_r_norm = outer_r_norm;
+      total_cells += cpl * layer_cnt;
+    }
+
+    /* ComputeOnionJitterCurve (使用归一化 inner=1.0 计算与 cellSize 无关的曲线系数) */
+    Vector<float> cubic_factors;
+    Vector<float> linear_factors;
+    for (int gi = 0; gi < lgs.size(); gi++) {
+      const LocalLG &lg = lgs[gi];
+      for (int li = 0; li < lg.layer_count; li++) {
+        const float ir = lg.inner_r * powf(lg.layer_scale, float(li));
+        const float orad = ir * lg.layer_scale;
+        const float mrad = (ir + orad) * 0.5f;
+        float max_cr = 0.0f;
+        for (int ri = 0; ri < lg.ring_cnt; ri++) {
+          const LocalRing &rg = rings[lg.ring_off + ri];
+          const float m_el = lg.eq_angle * float(ri);
+          const float v_el = (ri == 0) ? (lg.eq_angle * 0.5f) : (m_el - lg.eq_angle * 0.5f);
+          const float3 mp(mrad * cosf(m_el), mrad * sinf(m_el), 0.0f);
+          const float3 vp(orad * cosf(rg.cell_angle) * cosf(v_el),
+                          orad * sinf(v_el),
+                          orad * sinf(rg.cell_angle) * cosf(v_el));
+          max_cr = std::max(max_cr, math::length(mp - vp));
+        }
+        if (gi < lgs.size() - 1) {
+          cubic_factors.append(max_cr * powf(mrad, -1.0f / 3.0f));
+        }
+        else {
+          linear_factors.append(max_cr / mrad);
+        }
+      }
+    }
+    float cubic_med = 0.0f;
+    if (!cubic_factors.is_empty()) {
+      std::sort(cubic_factors.begin(), cubic_factors.end());
+      cubic_med = cubic_factors[cubic_factors.size() / 2];
+    }
+    float lin_sum = 0.0f;
+    for (float lf : linear_factors) {
+      lin_sum += lf;
+    }
+    const float lin_avg = lin_sum / std::max(float(linear_factors.size()), 1.0f);
+
+    /* 按 regir_cell_sz 缩放到世界空间半径后写入 regir_onion_buf_ */
+    for (int gi = 0; gi < lgs.size() && gi < 8; gi++) {
+      const LocalLG &lg = lgs[gi];
+      regir_onion_buf_[gi * 3 + 0] = float4(
+          lg.inner_r * regir_cell_sz, lg.outer_r * regir_cell_sz, lg.inv_log, float(lg.layer_count));
+      regir_onion_buf_[gi * 3 + 1] = float4(
+          1.0f / lg.eq_angle, float(lg.cells_per_layer), float(lg.ring_off), float(lg.ring_cnt));
+      regir_onion_buf_[gi * 3 + 2] = float4(
+          lg.eq_angle, lg.layer_scale, float(lg.cell_off), 0.0f);
+    }
+    for (int ri = 0; ri < rings.size() && ri < 52; ri++) {
+      const LocalRing &rg = rings[ri];
+      regir_onion_buf_[24 + ri] = float4(
+          rg.cell_angle, rg.inv_cell_angle, float(rg.cell_off), float(rg.cell_cnt));
+    }
+    regir_onion_buf_.push_update();
+    onion_cell_count_ = uint(std::min<int>(total_cells, int(PT_REGIR_CAPACITY)));
+    onion_num_layer_groups_ = uint(num_groups);
+    onion_cubic_root_factor_ = cubic_med;
+    onion_linear_factor_ = lin_avg;
+    prev_onion_cell_size_ = regir_cell_sz;
+  }
+
+  const float3 onion_cam_pos = math::invert(nrd_world_to_view).location();
+  data_buf_.regir_center_cell = float4(onion_cam_pos, regir_cell_sz);
+  data_buf_.regir_onion_factors = float4(
+      float(onion_num_layer_groups_), onion_cubic_root_factor_, onion_linear_factor_, 0.5f);
+
+  const size_t needed_neeat = use_regir ? size_t(std::max<uint>(onion_cell_count_, 1u)) : 1u;
   const bool neeat_alloc = (neeat_tile_gpu_size_ != needed_neeat);
   if (neeat_alloc) {
     neeat_tile_buf_.resize(needed_neeat);
@@ -3445,7 +3862,23 @@ void PathTracingModule::render(draw::View &view,
     neeat_tile_gpu_size_ = needed_neeat;
   }
 
+  const size_t needed_regir_gi = use_regir ? size_t(PT_REGIR_GI_SLOTS) : 1u;
+  const bool regir_gi_alloc = (regir_gi_gpu_size_ != needed_regir_gi);
+  if (regir_gi_alloc) {
+    regir_gi_buf_.resize(needed_regir_gi);
+    for (size_t i = 0; i < needed_regir_gi; i++) {
+      regir_gi_buf_[i] = {};
+    }
+    regir_gi_buf_.push_update();
+    regir_gi_gpu_size_ = needed_regir_gi;
+  }
+
   data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), frame_counter_);
+  data_buf_.regir_counts = uint4(
+      use_regir ? onion_cell_count_ : 0u,
+      8u,
+      use_regir ? PT_REGIR_GI_CELLS : 0u,
+      0u);
   data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
   const bool has_world_vol =
@@ -3459,7 +3892,15 @@ void PathTracingModule::render(draw::View &view,
   const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
   const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
-  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty());
+  pt_volume_.ensure_dummy_3d();
+  const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==
+                        PATHTRACING_EEVEE_VOLUME_SPARSE_LPV) &&
+                       !pt_volume_.grids_.is_empty();
+  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty() || has_vdb);
+  if (!has_vdb) {
+    data_buf_.vol_lpv_dims_count.w = 0u;
+    data_buf_.vol_lpv_params = uint4(0u);
+  }
 
   const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
                                 inst_.scene->eevee.pathtracing_denoiser_backend :
@@ -3469,8 +3910,11 @@ void PathTracingModule::render(draw::View &view,
                            is_ref_preset ||
                            (std::getenv("EEVEE_PT_NO_NRD") != nullptr);
 
+  const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
+                             !new_session;
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
+                   (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
                    (prev_composed_valid_ ? PT_DATA_FLAG_PREV_COMPOSED_VALID : 0u) |
                    (use_sharc ? PT_DATA_FLAG_USE_SHARC : 0u) |
                    (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
@@ -3541,6 +3985,7 @@ void PathTracingModule::render(draw::View &view,
   primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
   GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
 
+  data_buf_.pt_pad3 = (use_dlss_rr && !is_ref_preset) ? 3u : 4u;
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
   data_buf_.prev_world_to_view = prev_world_to_view_;
   data_buf_.prev_view_to_clip = prev_view_to_clip_;
@@ -3607,7 +4052,11 @@ void PathTracingModule::render(draw::View &view,
   }
 
 
-  if (active_rt != nullptr) {
+  if (active_rt == nullptr) {
+    inst_.raytracing.report_hardware_shadow_error("failed to create the PT ray tracing pipeline");
+    return;
+  }
+  {
     /* 1. 使用当前帧真实 extent 确保 6 张解包纹理（必须带 SHADER_WRITE） */
     const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
         GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
@@ -3616,8 +4065,16 @@ void PathTracingModule::render(draw::View &view,
     gbuf_diff_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
     gbuf_spec_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
     gbuf_emis_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-    gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    /* motion 纹理需跨帧拷贝，额外带 GENERAL usage */
+    const eGPUTextureUsage motion_usage = eGPUTextureUsage(unpack_usage | GPU_TEXTURE_USAGE_GENERAL);
+    gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
+    prev_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
+    hist_age_tx_[0].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
+    hist_age_tx_[1].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
     gbuf_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+
+    const int prev_age_slot = hist_age_ping_;
+    const int curr_age_slot = 1 - hist_age_ping_;
 
     unpack_pass_.init();
     unpack_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_GBUF_UNPACK));
@@ -3628,6 +4085,8 @@ void PathTracingModule::render(draw::View &view,
     unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
     unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
     unpack_pass_.bind_texture("in_emission_tx", &primary_emission_tx_);
+    unpack_pass_.bind_texture("in_prev_motion_tx", &prev_motion_tx_);
+    unpack_pass_.bind_texture("in_prev_hist_age_tx", &hist_age_tx_[prev_age_slot]);
     unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
     unpack_pass_.bind_image("out_norm_rough_img", &gbuf_norm_rough_tx_);
     unpack_pass_.bind_image("out_diff_img", &gbuf_diff_tx_);
@@ -3635,13 +4094,17 @@ void PathTracingModule::render(draw::View &view,
     unpack_pass_.bind_image("out_emis_trans_img", &gbuf_emis_trans_tx_);
     unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
     unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
+    unpack_pass_.bind_image("out_hist_age_img", &hist_age_tx_[curr_age_slot]);
     unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
-    unpack_pass_.bind_ssbo("out_regir_buf", &neeat_tile_buf_);
     unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
     unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
                          GPU_BARRIER_SHADER_IMAGE_ACCESS);
     inst_.manager->submit(unpack_pass_, view);
-    /* 2. 在主光追之前构建/刷新所有活跃 3D ReGIR 蓄水池，彻底消除新曝光区域冷启动噪点 */
+    GPU_texture_copy(prev_motion_tx_, gbuf_motion_tx_);
+    hist_age_ping_ = curr_age_slot;
+    prev_motion_valid_ = true;
+    prev_motion_extent_ = trace_extent;
+    /* 2. 在主光追之前全量重建 360° ReGIR 1.3 Onion 格子（屏幕上/外/背后全就绪） */
     if (use_regir) {
       neeat_resolve_pass_.init();
       neeat_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_NEEAT_RESOLVE));
@@ -3650,6 +4113,8 @@ void PathTracingModule::render(draw::View &view,
       neeat_resolve_pass_.bind_ssbo("light_buf", &light_buf_);
       neeat_resolve_pass_.bind_ssbo("light_bvh_buf", &light_bvh_buf_);
       neeat_resolve_pass_.bind_ssbo("light_bvh_indices_buf", &light_bvh_indices_buf_);
+      neeat_resolve_pass_.bind_ssbo("regir_onion_buf", &regir_onion_buf_);
+      neeat_resolve_pass_.bind_ssbo("regir_gi_buf", &regir_gi_buf_);
       neeat_resolve_pass_.bind_tlas("scene_as", tlas_.get());
       neeat_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
       neeat_resolve_pass_.dispatch(int3((int(needed_neeat) + 63) / 64, 1, 1));
@@ -3657,20 +4122,30 @@ void PathTracingModule::render(draw::View &view,
       inst_.manager->submit(neeat_resolve_pass_, view);
     }
 
-    /* 2. 独立 W/4 x H/4 SHaRC 训练 Pass（完全脱离主渲染 Warp） */
+    /* 2. 独立 W/4 x H/4 SHaRC + ReGIR GI 训练 Pass（完全脱离主渲染 Warp） */
     gpu::RTDispatchBindings b;
     b.tlas = tlas_.get();
     b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
     b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
                aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
                light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
-               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_};
+               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
+               world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_};
     b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                   gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                   world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
                   gbuf_trans_tx_};
     b.bindless_textures = active_mat_textures_;
     b.dummy_texture = dummy_world_env_tx_.gpu_texture();
+    b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
+    b.volume_samplers = {
+        has_vdb ? pt_volume_.brick_atlas_tx_.gpu_texture() : b.dummy_3d_texture,
+        has_vdb ? pt_volume_.indirection_tx_.gpu_texture() : b.dummy_3d_texture,
+        b.dummy_3d_texture,
+        b.dummy_3d_texture,
+        b.dummy_3d_texture,
+        (has_vdb && pt_volume_.has_vel_atlas_) ? pt_volume_.vel_atlas_tx_.gpu_texture() :
+                                                 b.dummy_3d_texture};
     /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
     b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
                                        inst_.render_buffers.nrd_normal_roughness_tx)
@@ -3711,8 +4186,7 @@ void PathTracingModule::render(draw::View &view,
     b.height = uint32_t(trace_extent.y);
     active_rt->dispatch(b);
 
-    /* 启用 DLSS-RR 时强制绕开屏幕空间 ReSTIR GI，防止时空双重滤波冲突引发爆炸沸腾 */
-    if (use_restir_gi && !use_dlss_rr) {
+    if (use_restir_gi) {
       const int prev_slot = restir_ping_;
       const int out_slot = 1 - restir_ping_;
       restir_gi_pass_.init();
@@ -3827,6 +4301,7 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.camera_jitter[1] = jsign * (-camera_jitter.y * trace_jitter_scale.y);
       dlss_in.world_to_view = nrd_world_to_view.base_ptr();
       dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
+      dlss_in.auto_exposure = (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
       dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
                               (dlss_in.preset != prev_dlss_preset_) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;

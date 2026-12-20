@@ -22,6 +22,12 @@ set(INC
 set(INC_SYS
 )
 
+if(WITH_OPENVDB)
+  set_source_files_properties(engines/eevee/eevee_pathtracing_volume.cc PROPERTIES
+    COMPILE_DEFINITIONS WITH_OPENVDB
+    INCLUDE_DIRECTORIES "${OPENVDB_INCLUDE_DIRS}")
+endif()
+
 set(SRC
   intern/attribute_convert.cc
   intern/draw_cache.cc
@@ -126,6 +132,7 @@ set(SRC
   engines/eevee/eevee_material.cc
   engines/eevee/eevee_motion_blur.cc
   engines/eevee/eevee_pathtracing.cc
+  engines/eevee/eevee_pathtracing_volume.cc
   engines/eevee/eevee_native_postfx_output.cc
   engines/eevee/eevee_outline.cc
   engines/eevee/eevee_screen_displace.cc
@@ -248,6 +255,7 @@ set(SRC
   engines/eevee/eevee_material_shared.hh
   engines/eevee/eevee_motion_blur.hh
   engines/eevee/eevee_pathtracing.hh
+  engines/eevee/eevee_pathtracing_volume.hh
   engines/eevee/eevee_native_postfx_output.hh
   engines/eevee/eevee_outline.hh
   engines/eevee/eevee_outline_shell.hh
@@ -951,7 +959,7 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
               -target spirv -profile spirv_1_5 -stage ${STAGE}
               ${EXTRA_ARGS} ${_PT_SLANG_OPT}
               -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
-      DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" ${ARGN}
+      DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" "${PT_SLANG_DIR}/pt_volume.slangh" ${ARGN}
       COMMENT "Compiling Slang PT shader: ${OUT_SPV}"
     )
   endmacro()

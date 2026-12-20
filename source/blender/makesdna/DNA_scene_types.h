@@ -2664,6 +2664,11 @@ enum PathTracingEEVEE_ResScale : char {
   PATHTRACING_EEVEE_SCALE_50 = 4,
 };
 
+enum PathTracingEEVEE_VolumeMode : char {
+  PATHTRACING_EEVEE_VOLUME_SPARSE_LPV = 0,
+  PATHTRACING_EEVEE_VOLUME_LEGACY_BOX = 1,
+};
+
 enum PathTracingEEVEE_FeatureFlag : int {
   PATHTRACING_EEVEE_FEATURE_SHARC = (1 << 0),
   PATHTRACING_EEVEE_FEATURE_NEEAT = (1 << 1),
@@ -3013,7 +3018,7 @@ struct SceneEEVEE {
   char pathtracing_dlss_rcas = 0;
   char pathtracing_dlss_mv_sign = 0;
   char pathtracing_light_sampling = 0;
-  char _pad_pathtracing_options[1] = {};
+  char pathtracing_dlss_auto_exp = 0;
 
   int pathtracing_diffuse_bounces = 4;
   int pathtracing_neeat_candidates = 4;
@@ -3021,6 +3026,9 @@ struct SceneEEVEE {
   int pathtracing_volume_steps = 2;
   float pathtracing_sharc_scale = 1.0f;
   float pathtracing_sharc_roughness = 0.35f;
+  float pathtracing_dlss_exp_boost = 1.0f;
+  char pathtracing_volume_mode = PATHTRACING_EEVEE_VOLUME_SPARSE_LPV;
+  char _pad_pathtracing_volume[3] = {};
 };
 
 struct SceneGpencil {

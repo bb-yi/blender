@@ -26,6 +26,7 @@
 #include "draw_pass.hh"
 
 #include "eevee_pathtracing_shared.hh"
+#include "eevee_pathtracing_volume.hh"
 
 struct Object;
 struct Mesh;
@@ -98,9 +99,17 @@ class PathTracingModule {
   draw::StorageArrayBuffer<SharcScratchNode, 1> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
   size_t sharc_scratch_gpu_size_ = 0;
 
-  /* NEE-AT 屏幕空间 16x16 瓦片反馈蓄水池与集群 LOD */
+  /* ReGIR 1.3 Onion 360° 洋葱直接光网格 + 世界空间 ReGIR GI 多热点间接引导 */
   draw::StorageArrayBuffer<NEEATTileSlot, 1> neeat_tile_buf_{"PathTracingNEEATTileBuf"};
+  draw::StorageArrayBuffer<float4, 1> regir_onion_buf_{"PathTracingReGIROnionBuf"};
+  draw::StorageArrayBuffer<ReGIRGISlot, 1> regir_gi_buf_{"PathTracingReGIRGIBuf"};
   size_t neeat_tile_gpu_size_ = 0;
+  size_t regir_gi_gpu_size_ = 0;
+  uint onion_cell_count_ = 0;
+  float prev_onion_cell_size_ = -1.0f;
+  float onion_cubic_root_factor_ = 0.0f;
+  float onion_linear_factor_ = 0.0f;
+  uint onion_num_layer_groups_ = 0;
   draw::PassSimple neeat_resolve_pass_{"PathTracing.NEEATResolve"};
 
   /* SER (RayGen + HitObject + ReorderThread) 后端；不支持时走同一套 Slang 源码编译的 Compute RayQuery。 */
@@ -132,6 +141,11 @@ class PathTracingModule {
   draw::Texture gbuf_spec_tx_ = {"PathTracingGbufSpec"};
   draw::Texture gbuf_emis_trans_tx_ = {"PathTracingGbufEmisTrans"};
   draw::Texture gbuf_motion_tx_ = {"PathTracingGbufMotion"};
+  draw::Texture prev_motion_tx_ = {"PathTracingPrevMotion"};
+  bool prev_motion_valid_ = false;
+  int2 prev_motion_extent_ = int2(0);
+  draw::Texture hist_age_tx_[2] = {{"PathTracingHistAge0"}, {"PathTracingHistAge1"}};
+  int hist_age_ping_ = 0;
   draw::Texture gbuf_trans_tx_ = {"PathTracingGbufTrans"};
   draw::PassSimple unpack_pass_{"PathTracing.GbufUnpack"};
 
@@ -213,6 +227,10 @@ class PathTracingModule {
 
   draw::StorageArrayBuffer<VolumeRecord, 1> volume_buf_{"PathTracingVolumeBuf"};
   Vector<VolumeRecord> volumes_;
+  PTVolumeSubsystem pt_volume_;
+  Vector<RawVoxelGridCPU> cpu_vdb_grids_;
+  Vector<VolumeGridRecord> vdb_meta_records_;
+  Vector<LightRecord> vvl_lights_;
 
   draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
 
@@ -261,6 +279,15 @@ class PathTracingModule {
   int64_t world_env_changeset_ = -1;
   float3 world_caustic_local_dir_ = float3(0.0f, 0.0f, 1.0f);
   float3 world_caustic_local_flux_ = float3(0.0f);
+  /* --- 新增：64x32 HDRI Alias Table 与 SHaRC 自适应尺度跟踪 --- */
+  draw::StorageArrayBuffer<EnvAliasRecord, 1> world_env_cdf_buf_{"PathTracingWorldEnvCdf"};
+  bool world_env_cdf_valid_ = false;
+  float auto_sharc_scale_ = 1.0f;
+  float3 scene_bounds_min_ = float3(1e30f);
+  float3 scene_bounds_max_ = float3(-1e30f);
+  bool prev_use_sharc_ = false;
+  float prev_sharc_scale_eff_ = 1.0f;
+  float prev_sharc_roughness_ = 0.35f;
   draw::Texture taa_composed_tx_ = {"PathTracingTAAComposed"};
   bool taa_history_valid_ = false;
   bool prev_use_dlss_rr_ = false;
@@ -280,7 +307,7 @@ class PathTracingModule {
 
   ~PathTracingModule();
 
-  void init();
+  bool init();
   void begin_sync();
   void object_sync(draw::ObjectRef &ob_ref);
   void end_sync();

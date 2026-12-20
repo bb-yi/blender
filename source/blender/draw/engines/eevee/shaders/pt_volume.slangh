@@ -1,0 +1,516 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+struct VolumeGridRecord {
+  float4 w2g_c0, w2g_c1, w2g_c2, w2g_c3;
+  float4 g2pw_c0, g2pw_c1, g2pw_c2, g2pw_c3;
+  float4 grid_dims_vox;
+  uint4  ind_dims_zoff;
+  float4 scatter_g1;
+  float4 absorb_g2;
+  float4 emission_bb;
+  float4 bb_tint_temp;
+  float4 phase_soot;
+};
+
+[[vk::binding(36)]] StructuredBuffer<VolumeGridRecord> volume_grid_buf;
+[[vk::binding(38)]] Sampler3D vol_brick_atlas; /* RGBA16F: R=density, G=flame, B=temp, A=soot */
+[[vk::binding(39)]] Sampler3D vol_indirection; /* RGBA32F: R=brick_id, G=sigma_t_max, B=emit_max, A=valid */
+[[vk::binding(40)]] Sampler3D vol_lpv_sh_r;
+[[vk::binding(41)]] Sampler3D vol_lpv_sh_g;
+[[vk::binding(42)]] Sampler3D vol_lpv_sh_b;
+[[vk::binding(43)]] Sampler3D vol_vel_atlas;   /* RGBA16F: xyz=velocity */
+
+float3 pt_blackbody_planck_d65(float temp_k)
+{
+  if (temp_k <= 400.0f) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  const float t = clamp(temp_k, 400.0f, 12000.0f);
+  const float3 lam = float3(0.650f, 0.530f, 0.460f);
+  const float3 c2_lam = 14388.0f / lam;
+  const float3 d65_d = exp(c2_lam / 6500.0f) - 1.0f;
+  const float3 cur_d = exp(min(c2_lam / t, float3(80.0f, 80.0f, 80.0f))) - 1.0f;
+  const float3 chrom = d65_d / max(cur_d, float3(1.0e-12f, 1.0e-12f, 1.0e-12f));
+  const float peak = pt_max3(chrom);
+  return (peak > 1.0e-12f) ? (chrom / peak) * pow(t / 2000.0f, 3.5f) : float3(0.0f, 0.0f, 0.0f);
+}
+
+float pt_phase_dual_hg(float cos_theta, float g1, float g2, float blend)
+{
+  return lerp(pt_hg_phase(cos_theta, g1), pt_hg_phase(cos_theta, g2), saturate(blend));
+}
+
+float3 pt_sample_dual_hg(float3 dir, float g1, float g2, float blend, inout PtRng rng)
+{
+  float g = (rng.next() < blend) ? g2 : g1;
+  float cos_t;
+  if (abs(g) < 1e-3f) {
+    cos_t = 1.0f - 2.0f * rng.next();
+  }
+  else {
+    float sqr = (1.0f - g * g) / (1.0f + g - 2.0f * g * rng.next());
+    cos_t = clamp((1.0f + g * g - sqr * sqr) / (2.0f * g), -1.0f, 1.0f);
+  }
+  float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
+  float phi = 6.2831853f * rng.next();
+  float3 up = abs(dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+  float3 t = pt_safe_normalize(cross(up, dir), float3(1.0f, 0.0f, 0.0f));
+  float3 b = cross(dir, t);
+  return pt_safe_normalize(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + dir * cos_t, dir);
+}
+
+/* 使用本工程真实 light_buf / sun_light_indices_buf / pt_trace_shadow_trans 计算双瓣单次散射 */
+float3 pt_eval_vdb_direct_nee(
+    float3 x_vol, float3 ray_dir, float g1, float g2, float g_blend, inout PtRng rng)
+{
+  float3 total = float3(0.0f, 0.0f, 0.0f);
+  uint nlights = min(pt.analytical_light_count, pt.light_count);
+
+  for (uint s = 0u; s < pt.sun_light_count; s++) {
+    uint sid = sun_light_indices_buf[s];
+    if (sid >= pt.light_count) {
+      continue;
+    }
+    LightRecord l = light_buf[sid];
+    float vol_fac = max(l.extra_influence.x, 0.0f);
+    if (vol_fac <= 0.0f) {
+      continue;
+    }
+    float3 wi = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
+    float3 str = (l.influence_shadow.z > 0.5f) ?
+                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false) :
+                     float3(1.0f, 1.0f, 1.0f);
+    if (pt_max3(str) > 0.0f) {
+      float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
+      total += l.color_radius.rgb * (l.direction_power.w * vol_fac) * str * phase;
+    }
+  }
+
+  uint local_cnt = (nlights > pt.sun_light_count) ? (nlights - pt.sun_light_count) : 0u;
+  if (local_cnt > 0u) {
+    bool eval_all = (local_cnt <= 4u) && (nlights <= 64u);
+    uint loop_cnt = min(nlights, 64u);
+    float w_sum = 0.0f, win_w = 0.0f, win_sd = 0.0f;
+    float3 win_c = float3(0.0f, 0.0f, 0.0f), win_wi = float3(0.0f, 0.0f, 1.0f);
+    bool win_shadow = false;
+
+    for (uint i = 0u; i < loop_cnt; i++) {
+      uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
+      LightRecord l = light_buf[lid];
+      uint lt = uint(l.position_type.w);
+      if (lt == 1u || lt == 5u || lt == 6u || l.extra_influence.x <= 0.0f) {
+        continue;
+      }
+      float3 to_l = l.position_type.xyz - x_vol;
+      float d2 = max(dot(to_l, to_l), 1e-3f);
+      float sd = sqrt(d2);
+      float cust = pt_light_custom_att(sd, l.area_up.w);
+      if (cust <= 0.0f) {
+        continue;
+      }
+      float3 wi = to_l / sd;
+      float3 irrad = l.color_radius.rgb * l.direction_power.w * cust / (4.0f * PT_PI * d2);
+      if (lt == 4u) {
+        float cos_l = saturate(dot(-wi, l.direction_power.xyz));
+        if (cos_l <= 0.0f) continue;
+        float spread_att = 1.0f;
+        if (l.spot_flags.y > 0.0f) {
+          float sin_l = sqrt(max(0.0f, 1.0f - cos_l * cos_l));
+          spread_att = max(1.0f - (sin_l / max(cos_l, 1e-5f)) / l.spot_flags.y, 0.0f) * l.spot_flags.x;
+          if (spread_att <= 0.0f) continue;
+        }
+        irrad = l.color_radius.rgb * l.direction_power.w * cos_l * cust * spread_att / max(PT_PI * d2, 1e-3f);
+      }
+      else if (lt == 2u) {
+        float ca = dot(-wi, l.direction_power.xyz);
+        float out_a = l.spot_flags.x * 0.5f;
+        float in_a = out_a * (1.0f - l.spot_flags.y);
+        if (ca < cos(out_a)) continue;
+        irrad *= smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
+      }
+      float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
+      float3 c_unsh = irrad * (phase * max(l.extra_influence.x, 0.0f));
+      bool cast_sh = (l.influence_shadow.z > 0.5f);
+      if (eval_all) {
+        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
+        if (pt_max3(str) > 0.0f) {
+          total += c_unsh * str * pt_volume_media_transmittance(x_vol, wi, sd);
+        }
+      }
+      else {
+        float cw = pt_max3(c_unsh);
+        if (cw > 0.0f) {
+          w_sum += cw;
+          if (rng.next() * w_sum <= cw) {
+            win_w = cw; win_c = c_unsh; win_wi = wi; win_sd = sd; win_shadow = cast_sh;
+          }
+        }
+      }
+    }
+    if (!eval_all && win_w > 0.0f) {
+      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
+      if (pt_max3(str) > 0.0f) {
+        float scale = (nlights <= 64u) ? 1.0f : (float(nlights) / 64.0f);
+        total += win_c * str * pt_volume_media_transmittance(x_vol, win_wi, win_sd) * (w_sum / win_w) * scale;
+      }
+    }
+  }
+  /* HDRI 环境光 NEE：云雾/烟尘在无灯纯环境光下也有方向性明暗、自阴影与银边 */
+  if (pt.sharc_auto_params.y > 0.5f) {
+    float3 env_wi, env_rad;
+    float env_pdf;
+    if (pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf)) {
+      float3 str = pt_trace_shadow_trans(x_vol, env_wi, 1.0e20f, 1e-3f, false);
+      if (pt_max3(str) > 0.0f) {
+        float phase = pt_phase_dual_hg(dot(ray_dir, env_wi), g1, g2, g_blend);
+        float mis_w = 1.0f;
+        if (pt.vol_lpv_params.z != 0u) {
+          mis_w = (env_pdf * env_pdf) / max(env_pdf * env_pdf + phase * phase, 1e-12f);
+        }
+        total += str * env_rad * (phase * mis_w / max(env_pdf, 1e-7f));
+      }
+    }
+  }
+  else if (pt_max3(pt.background.rgb) > 1e-5f) {
+    /* 纯色背景/Sky fallback：随机抽 1 个体积方向测遮挡后乘背景光 */
+    float3 sky_wi = pt_sample_dual_hg(ray_dir, g1, g2, g_blend, rng);
+    float3 str = pt_trace_shadow_trans(x_vol, sky_wi, 1.0e20f, 1e-3f, false);
+    total += str * pt.background.rgb;
+  }
+  return total;
+}
+
+float4 pt_sample_vdb_brick(VolumeGridRecord vg, float3 p_grid, out float3 out_vel)
+{
+  out_vel = float3(0.0f, 0.0f, 0.0f);
+  int3 b_dims = int3(vg.ind_dims_zoff.xyz);
+  int3 b_coord = clamp(int3(floor(p_grid * 0.125f)), int3(0, 0, 0), b_dims - 1);
+  float4 ind = vol_indirection.Load(int4(b_coord.x, b_coord.y, b_coord.z + int(vg.ind_dims_zoff.w), 0));
+  if (ind.w < 0.5f) {
+    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  uint bid = uint(ind.x + 0.5f);
+  float3 frac_b = clamp(p_grid - float3(b_coord) * 8.0f, float3(0.0f, 0.0f, 0.0f), float3(8.0f, 8.0f, 8.0f));
+  float3 uvw = (float3(bid & 31u, (bid >> 5u) & 31u, bid >> 10u) * 10.0f + (frac_b + 1.0f)) *
+               pt.vol_atlas_inv_size.xyz;
+  if (vg.phase_soot.w > 1e-6f) {
+    out_vel = vol_vel_atlas.SampleLevel(uvw, 0.0f).xyz;
+  }
+  return vol_brick_atlas.SampleLevel(uvw, 0.0f);
+}
+
+void pt_eval_vdb_props(
+    VolumeGridRecord vg, float4 vox, out float3 out_ss, out float3 out_sa, out float3 out_emit)
+{
+  float density = max(vox.x, 0.0f);
+  float flame = max(vox.y, 0.0f);
+  float temp_val = max(vox.z, 0.0f);
+  float soot = saturate(vox.w);
+
+  float soot_mix = saturate(soot * vg.phase_soot.z);
+  out_ss = vg.scatter_g1.rgb * density * lerp(1.0f, 0.25f, soot_mix);
+  out_sa = vg.absorb_g2.rgb * density + (vg.scatter_g1.rgb * density * 0.75f * soot_mix) +
+           float3(flame * vg.phase_soot.y, flame * vg.phase_soot.y, flame * vg.phase_soot.y);
+
+  float3 bb = float3(0.0f, 0.0f, 0.0f);
+  if (vg.emission_bb.w > 1e-4f && (temp_val > 1e-3f || flame > 1e-3f)) {
+    float t_eff = (temp_val > 1e-3f) ? temp_val : flame;
+    bb = pt_blackbody_planck_d65(t_eff * vg.bb_tint_temp.w) * vg.bb_tint_temp.rgb *
+         vg.emission_bb.w * saturate(flame * 2.0f + temp_val);
+  }
+  out_emit = vg.emission_bb.rgb * flame + bb;
+}
+
+float3 pt_sample_volume_lpv(float3 wp, float3 ray_dir, float g_avg)
+{
+  if (pt.vol_lpv_params.y == 0u) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  float3 uvw = (wp - pt.vol_lpv_min_voxel.xyz) /
+               max(float3(pt.vol_lpv_dims_count.xyz) * pt.vol_lpv_min_voxel.w,
+                   float3(1e-4f, 1e-4f, 1e-4f));
+  if (uvw.x < 0.0f || uvw.y < 0.0f || uvw.z < 0.0f || uvw.x > 1.0f || uvw.y > 1.0f || uvw.z > 1.0f) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  float4 shr = vol_lpv_sh_r.SampleLevel(uvw, 0.0f);
+  float4 shg = vol_lpv_sh_g.SampleLevel(uvw, 0.0f);
+  float4 shb = vol_lpv_sh_b.SampleLevel(uvw, 0.0f);
+  float3 dir_in = -ray_dir;
+  float sh_dir_w = 0.48860251f * saturate(abs(g_avg) * 0.4f);
+  float4 basis = float4(0.28209479f, dir_in.x * sh_dir_w, dir_in.y * sh_dir_w, dir_in.z * sh_dir_w);
+  return max(float3(dot(shr, basis), dot(shg, basis), dot(shb, basis)), float3(0.0f, 0.0f, 0.0f));
+}
+
+bool pt_intersect_grid_box(VolumeGridRecord vg,
+                           float3 ro,
+                           float3 rd,
+                           float max_t,
+                           out float t0,
+                           out float t1,
+                           out float3 ro_g,
+                           out float3 rd_g)
+{
+  t0 = 0.0f;
+  t1 = -1.0f;
+  ro_g = pt_mul_mat4(vg.w2g_c0, vg.w2g_c1, vg.w2g_c2, vg.w2g_c3, float4(ro, 1.0f)).xyz;
+  rd_g = vg.w2g_c0.xyz * rd.x + vg.w2g_c1.xyz * rd.y + vg.w2g_c2.xyz * rd.z;
+  float3 inv_d = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
+                        abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
+                        abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
+  float3 ta = (float3(0.0f, 0.0f, 0.0f) - ro_g) * inv_d;
+  float3 tb = (vg.grid_dims_vox.xyz - ro_g) * inv_d;
+  float3 tmin_v = min(ta, tb);
+  float3 tmax_v = max(ta, tb);
+  float te = max(0.0f, max(tmin_v.x, max(tmin_v.y, tmin_v.z)));
+  float tx = min(max_t, min(tmax_v.x, min(tmax_v.y, tmax_v.z)));
+  if (tx <= te) {
+    return false;
+  }
+  t0 = te;
+  t1 = tx;
+  return true;
+}
+
+float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, inout PtRng rng)
+{
+  uint gcnt = min(pt.vol_lpv_dims_count.w, 16u);
+  if (gcnt == 0u) {
+    return float3(1.0f, 1.0f, 1.0f);
+  }
+  float3 tr = float3(1.0f, 1.0f, 1.0f);
+  for (uint gi = 0u; gi < gcnt; gi++) {
+    VolumeGridRecord vg = volume_grid_buf[gi];
+    float t0, t1;
+    float3 ro_g, rd_g;
+    if (!pt_intersect_grid_box(vg, o, d, max_dist, t0, t1, ro_g, rd_g)) {
+      continue;
+    }
+    float3 p_start = ro_g + rd_g * (t0 + 1e-4f);
+    int3 b_dims = int3(vg.ind_dims_zoff.xyz);
+    int3 b = clamp(int3(floor(p_start * 0.125f)), int3(0, 0, 0), b_dims - 1);
+    int3 step_i = int3(rd_g.x >= 0.0f ? 1 : -1, rd_g.y >= 0.0f ? 1 : -1, rd_g.z >= 0.0f ? 1 : -1);
+    float3 inv_rd = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
+                           abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
+                           abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
+    float3 t_delta = abs(8.0f * inv_rd);
+    float3 next_bnd = float3(b + max(step_i, int3(0, 0, 0))) * 8.0f;
+    float3 t_max_v = (next_bnd - ro_g) * inv_rd;
+    if (abs(rd_g.x) <= 1e-8f) t_max_v.x = 1e30f;
+    if (abs(rd_g.y) <= 1e-8f) t_max_v.y = 1e30f;
+    if (abs(rd_g.z) <= 1e-8f) t_max_v.z = 1e30f;
+
+    float t_cur = t0;
+    for (int dda_it = 0; dda_it < 128 && t_cur < t1; dda_it++) {
+      float t_brick_exit = min(t1, min(t_max_v.x, min(t_max_v.y, t_max_v.z)));
+      if (b.x >= 0 && b.y >= 0 && b.z >= 0 && b.x < b_dims.x && b.y < b_dims.y && b.z < b_dims.z) {
+        float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
+        float sig_maj = max(ind.y, 0.0f);
+        if (ind.w > 0.5f && sig_maj > 1e-5f) {
+          float t_rt = t_cur;
+          for (int rt_it = 0; rt_it < 32; rt_it++) {
+            t_rt += -log(max(1.0f - rng.next(), 1e-6f)) / sig_maj;
+            if (t_rt >= t_brick_exit) break;
+            float3 unused_v;
+            float4 vox = pt_sample_vdb_brick(vg, ro_g + rd_g * t_rt, unused_v);
+            float3 ss, sa, em;
+            pt_eval_vdb_props(vg, vox, ss, sa, em);
+            tr *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - (ss + sa) / sig_maj);
+            if (pt_max3(tr) < 0.005f) {
+              return float3(0.0f, 0.0f, 0.0f);
+            }
+          }
+        }
+      }
+      t_cur = t_brick_exit;
+      if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) { t_max_v.x += t_delta.x; b.x += step_i.x; }
+      else if (t_max_v.y <= t_max_v.z) { t_max_v.y += t_delta.y; b.y += step_i.y; }
+      else { t_max_v.z += t_delta.z; b.z += step_i.z; }
+      if (b.x < 0 || b.y < 0 || b.z < 0 || b.x >= b_dims.x || b.y >= b_dims.y || b.z >= b_dims.z) break;
+    }
+  }
+  return tr;
+}
+
+struct PtVolumeOut {
+  float3 inscatter;
+  float3 transmittance;
+  float  expected_t;
+  float  opacity_w;
+  float3 guide_albedo;
+  float3 prev_world_pt;
+  bool   has_guide;
+};
+
+PtVolumeOut pt_integrate_vdb_segment(float3 ro,
+                                     float3 rd,
+                                     float max_dist,
+                                     bool eval_lighting,
+                                     bool is_primary_ray,
+                                     inout PtRng rng)
+{
+  PtVolumeOut out_v = (PtVolumeOut)0;
+  out_v.transmittance = float3(1.0f, 1.0f, 1.0f);
+  out_v.expected_t = max_dist;
+  uint gcnt = min(pt.vol_lpv_dims_count.w, 16u);
+  if (gcnt == 0u || max_dist <= 1e-4f) {
+    return out_v;
+  }
+
+  float sum_t_w = 0.0f, sum_t_val = 0.0f;
+  float3 sum_alb_w = float3(0.0f, 0.0f, 0.0f);
+  float3 sum_prev_w = float3(0.0f, 0.0f, 0.0f);
+
+  for (uint gi = 0u; gi < gcnt; gi++) {
+    VolumeGridRecord vg = volume_grid_buf[gi];
+    float t0, t1;
+    float3 ro_g, rd_g;
+    if (!pt_intersect_grid_box(vg, ro, rd, max_dist, t0, t1, ro_g, rd_g)) {
+      continue;
+    }
+    float3 p_start = ro_g + rd_g * (t0 + 1e-4f);
+    int3 b_dims = int3(vg.ind_dims_zoff.xyz);
+    int3 b = clamp(int3(floor(p_start * 0.125f)), int3(0, 0, 0), b_dims - 1);
+    int3 step_i = int3(rd_g.x >= 0.0f ? 1 : -1, rd_g.y >= 0.0f ? 1 : -1, rd_g.z >= 0.0f ? 1 : -1);
+    float3 inv_rd = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
+                           abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
+                           abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
+    float3 t_delta = abs(8.0f * inv_rd);
+    float3 next_bnd = float3(b + max(step_i, int3(0, 0, 0))) * 8.0f;
+    float3 t_max_v = (next_bnd - ro_g) * inv_rd;
+    if (abs(rd_g.x) <= 1e-8f) t_max_v.x = 1e30f;
+    if (abs(rd_g.y) <= 1e-8f) t_max_v.y = 1e30f;
+    if (abs(rd_g.z) <= 1e-8f) t_max_v.z = 1e30f;
+
+    float3 thp = out_v.transmittance;
+    float t_cur = t0;
+    float g1 = vg.scatter_g1.w, g2 = vg.absorb_g2.w, g_blend = vg.phase_soot.x;
+    float g_avg = lerp(g1, g2, g_blend);
+
+    for (int dda_it = 0; dda_it < 128 && t_cur < t1; dda_it++) {
+      float t_brick_exit = min(t1, min(t_max_v.x, min(t_max_v.y, t_max_v.z)));
+      if (b.x >= 0 && b.y >= 0 && b.z >= 0 && b.x < b_dims.x && b.y < b_dims.y && b.z < b_dims.z) {
+        float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
+        float sig_maj = max(ind.y, 0.0f);
+        float em_maj = max(ind.z, 0.0f);
+        float track_maj = max(sig_maj, (em_maj > 1e-4f) ? max(sig_maj, 2.0f) : 0.0f);
+
+        if (ind.w > 0.5f && track_maj > 1e-5f) {
+          float t_dt = t_cur;
+          for (int dt_it = 0; dt_it < 48; dt_it++) {
+            t_dt += -log(max(1.0f - rng.next(), 1e-6f)) / track_maj;
+            if (t_dt >= t_brick_exit) break;
+
+            float3 pg = ro_g + rd_g * t_dt;
+            float3 vel_l;
+            float4 vox = pt_sample_vdb_brick(vg, pg, vel_l);
+            float3 ss, sa, em;
+            pt_eval_vdb_props(vg, vox, ss, sa, em);
+            float3 st = ss + sa;
+
+            if (pt_max3(em) > 1e-5f) {
+              out_v.inscatter += thp * (em / track_maj);
+              if (is_primary_ray) {
+                float em_w = clamp(pt_luma(em) / track_maj, 0.0f, 1.0f) * 0.5f;
+                float3 pg_prev = pg - vel_l * vg.phase_soot.w;
+                float3 prev_wp_e = pt_mul_mat4(
+                    vg.g2pw_c0, vg.g2pw_c1, vg.g2pw_c2, vg.g2pw_c3, float4(pg_prev, 1.0f)).xyz;
+                sum_t_w += em_w;
+                sum_t_val += t_dt * em_w;
+                sum_alb_w += sqrt(em / (1.0f + pt_max3(em))) * em_w;
+                sum_prev_w += prev_wp_e * em_w;
+              }
+            }
+
+            float st_scalar = pt_max3(st);
+            float p_real = saturate(st_scalar / track_maj);
+            if (eval_lighting && st_scalar > 1e-6f && rng.next() < p_real) {
+              float3 wp = ro + rd * t_dt;
+              float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
+              if (pt_max3(ss) > 1e-6f) {
+                float3 direct_s = pt_eval_vdb_direct_nee(wp, rd, g1, g2, g_blend, rng);
+                float3 ms_rad = float3(0.0f, 0.0f, 0.0f);
+                if (pt.vol_lpv_params.z != 0u) {
+                  /* Round 3: Reference 无偏多跳体素随机游走 */
+                  float3 m_o = wp, m_d = pt_sample_dual_hg(rd, g1, g2, g_blend, rng);
+                  float3 m_thp = float3(1.0f, 1.0f, 1.0f);
+                  for (int mb = 0; mb < 4; mb++) {
+                    float m_t = 0.0f;
+                    bool hit_m = false;
+                    for (int ms_step = 0; ms_step < 16; ms_step++) {
+                      m_t += -log(max(1.0f - rng.next(), 1e-6f)) / max(sig_maj, 0.25f);
+                      float3 mg = pt_mul_mat4(vg.w2g_c0, vg.w2g_c1, vg.w2g_c2, vg.w2g_c3, float4(m_o + m_d * m_t, 1.0f)).xyz;
+                      if (mg.x < 0.0f || mg.y < 0.0f || mg.z < 0.0f || mg.x >= vg.grid_dims_vox.x || mg.y >= vg.grid_dims_vox.y || mg.z >= vg.grid_dims_vox.z) {
+                        float sky_mis = 1.0f;
+                        if (pt.sharc_auto_params.y > 0.5f) {
+                          float ep = pt_eval_world_env_pdf(m_d);
+                          float pp = pt_phase_dual_hg(dot(rd, m_d), g1, g2, g_blend);
+                          sky_mis = (pp * pp) / max(pp * pp + ep * ep, 1e-12f);
+                        }
+                        ms_rad += m_thp * pt_eval_world(m_d) * sky_mis;
+                        break;
+                      }
+                      float3 mv; float4 mvox = pt_sample_vdb_brick(vg, mg, mv);
+                      float3 mss, msa, mem; pt_eval_vdb_props(vg, mvox, mss, msa, mem);
+                      ms_rad += m_thp * (mem / max(sig_maj, 0.25f));
+                      float mst = pt_max3(mss + msa);
+                      if (rng.next() < saturate(mst / max(sig_maj, 0.25f))) {
+                        m_thp *= mss / max(mst, 1e-6f);
+                        m_o += m_d * m_t;
+                        ms_rad += m_thp * pt_eval_vdb_direct_nee(m_o, m_d, g1, g2, g_blend, rng);
+                        m_d = pt_sample_dual_hg(m_d, g1, g2, g_blend, rng);
+                        hit_m = true;
+                        break;
+                      }
+                    }
+                    if (!hit_m || pt_max3(m_thp) < 0.02f) break;
+                  }
+                }
+                else {
+                  ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
+                }
+                out_v.inscatter += col_w * (direct_s + ms_rad);
+              }
+              if (is_primary_ray) {
+                float hit_w = pt_max3(col_w);
+                float3 pg_prev = pg - vel_l * vg.phase_soot.w;
+                float3 prev_wp = pt_mul_mat4(
+                    vg.g2pw_c0, vg.g2pw_c1, vg.g2pw_c2, vg.g2pw_c3, float4(pg_prev, 1.0f)).xyz;
+                sum_t_w += hit_w;
+                sum_t_val += t_dt * hit_w;
+                sum_alb_w += (ss / max(st, float3(1e-5f, 1e-5f, 1e-5f))) * hit_w;
+                sum_prev_w += prev_wp * hit_w;
+              }
+              thp = float3(0.0f, 0.0f, 0.0f);
+              break;
+            }
+            else if (p_real > 0.0f && p_real < 0.999f) {
+              /* 彩色烟雾 Null-Collision 无偏权重修正 */
+              thp *= max(float3(0.0f, 0.0f, 0.0f), (track_maj - st) / max(track_maj - st_scalar, 1e-5f));
+            }
+          }
+        }
+      }
+      if (pt_max3(thp) <= 1e-4f) break;
+      t_cur = t_brick_exit;
+      if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) { t_max_v.x += t_delta.x; b.x += step_i.x; }
+      else if (t_max_v.y <= t_max_v.z) { t_max_v.y += t_delta.y; b.y += step_i.y; }
+      else { t_max_v.z += t_delta.z; b.z += step_i.z; }
+      if (b.x < 0 || b.y < 0 || b.z < 0 || b.x >= b_dims.x || b.y >= b_dims.y || b.z >= b_dims.z) break;
+    }
+    out_v.transmittance = thp;
+    if (pt_max3(thp) <= 1e-4f) break;
+  }
+
+  float mean_tr = (out_v.transmittance.x + out_v.transmittance.y + out_v.transmittance.z) * (1.0f / 3.0f);
+  out_v.opacity_w = saturate(1.0f - mean_tr);
+  if (is_primary_ray && sum_t_w > 1e-5f) {
+    out_v.has_guide = true;
+    out_v.expected_t = sum_t_val / sum_t_w;
+    out_v.guide_albedo = saturate(sum_alb_w / sum_t_w);
+    out_v.prev_world_pt = sum_prev_w / sum_t_w;
+  }
+  return out_v;
+}

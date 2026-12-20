@@ -102,7 +102,7 @@ static nrd::ReblurSettings make_reblur_settings(bool is_animation)
   settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
   settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
   // 适度收缩空间预模糊半径，避免将近处接触阴影和点光源暗部边界过度抹平
-  settings.diffusePrepassBlurRadius = 16.0f;
+  settings.diffusePrepassBlurRadius = 28.0f;
   settings.specularPrepassBlurRadius = 30.0f;
   return settings;
 }

@@ -611,6 +611,7 @@ class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
         col.prop(props, "pathtracing_use_volume")
         sub = col.column(align=True)
         sub.active = props.pathtracing_use_volume
+        sub.prop(props, "pathtracing_volume_mode", text="Volume Mode")
         sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
 
 
@@ -654,6 +655,8 @@ class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
             col.prop(props, "pathtracing_dlss_spec_reproj", text="Spec Reproj")
             col.prop(props, "pathtracing_dlss_jitter_sign", text="Jitter Sign")
             col.prop(props, "pathtracing_dlss_mv_sign", text="MV Sign")
+            col.prop(props, "pathtracing_dlss_auto_exp", text="Auto Exposure")
+            col.prop(props, "pathtracing_dlss_exp_boost", text="Pre-Exp Boost")
             col.prop(props, "pathtracing_dlss_rcas", text="DLSS RCAS")
 
 

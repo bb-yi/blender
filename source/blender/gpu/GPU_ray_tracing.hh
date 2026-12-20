@@ -40,9 +40,12 @@ class TopLevelAS {
  public:
   virtual ~TopLevelAS() = default;
 
+  /** The 24-bit shader-visible custom index is independent of the visibility mask and remains
+   * attached to the instance across transform updates. */
   virtual InstanceID add_instance(const BottomLevelAS &blas,
                                   const float4x4 &mat,
-                                  uint8_t mask = 0xFF) = 0;
+                                  uint8_t mask = 0xFF,
+                                  uint32_t custom_index = 0) = 0;
   virtual void update_instance(InstanceID instance_id,
                                const float4x4 &mat,
                                uint8_t mask = 0xFF) = 0;

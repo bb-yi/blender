@@ -69,8 +69,13 @@ void VKTopLevelAS::borrow(VkAccelerationStructureKHR handle,
 
 InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
                                       const float4x4 &mat,
-                                      const uint8_t mask)
+                                      const uint8_t mask,
+                                      const uint32_t custom_index)
 {
+  if (custom_index >= (1u << 24)) {
+    CLOG_ERROR(&LOG, "Ray tracing instance custom index exceeds 24 bits");
+    return {-1};
+  }
   BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
                  "Adding instances to an existing acceleration structure isn't supported. "
                  "Updating an existing instance of an acceleration structure is supported via the "
@@ -92,7 +97,7 @@ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
       {{{mat.x.x, mat.y.x, mat.z.x, mat.w.x},
         {mat.x.y, mat.y.y, mat.z.y, mat.w.y},
         {mat.x.z, mat.y.z, mat.z.z, mat.w.z}}},
-      0,    /* instanceCustomIndex */
+      custom_index,
       mask, /* mask */
       0,    /* instanceShaderBindingTableRecordOffset */
       0,    /* flags */

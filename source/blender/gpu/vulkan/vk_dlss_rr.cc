@@ -36,6 +36,7 @@ struct DlssState {
   int trace_w = 0, trace_h = 0;
   int out_w = 0, out_h = 0;
   int preset = -1;
+  bool auto_exp = true;
   bool create_failed = false;
 };
 
@@ -82,6 +83,7 @@ struct DlssPayload {
   float mv_scale[2] = {1.0f, 1.0f};
   float jitter[2];
   bool reset;
+  bool auto_exp = true;
   bool has_spec_hitt;
   bool has_matrices = false;
   float world_to_view[16] = {};
@@ -95,7 +97,8 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   DlssState *st = p->state;
   const bool need_create = (st->handle == nullptr || st->trace_w != p->trace_w ||
                             st->trace_h != p->trace_h || st->out_w != p->out_w ||
-                            st->out_h != p->out_h || st->preset != p->preset);
+                            st->out_h != p->out_h || st->preset != p->preset ||
+                            st->auto_exp != p->auto_exp);
   NVSDK_NGX_Parameter *params = nullptr;
   if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
     st->create_failed = true;
@@ -160,9 +163,11 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     params->Set(NVSDK_NGX_Parameter_PerfQualityValue, pq);
     params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
     /* AutoExposure 仅在神经网络内部对暗场景做归一化、输出时自动还原物理亮度，防止极暗室内掉进量化死区产生云絮斑块 */
-    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
-                    NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
+    uint32_t dlss_flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+    if (p->auto_exp && std::getenv("EEVEE_PT_DLSS_NO_AUTOEXP") == nullptr) {
+      dlss_flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+    }
+    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dlss_flags);
     params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
     params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
     params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
@@ -175,6 +180,7 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
       st->out_w = p->out_w;
       st->out_h = p->out_h;
       st->preset = p->preset;
+      st->auto_exp = p->auto_exp;
     }
     else {
       st->handle = nullptr;
@@ -184,6 +190,7 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
       st->out_w = p->out_w;
       st->out_h = p->out_h;
       st->preset = p->preset;
+      st->auto_exp = p->auto_exp;
     }
   }
   if (st->handle != nullptr) {
@@ -308,17 +315,17 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   }
   if (st->trace_w == input.trace_width && st->trace_h == input.trace_height &&
       st->out_w == input.out_width && st->out_h == input.out_height &&
-      st->preset == input.preset && st->create_failed)
+      st->preset == input.preset && st->auto_exp == input.auto_exposure && st->create_failed)
   {
     return false;
   }
   if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
       st->out_w != input.out_width || st->out_h != input.out_height ||
-      st->preset != input.preset)
+      st->preset != input.preset || st->auto_exp != input.auto_exposure)
   {
     st->create_failed = false;
     if (st->handle) {
-      GPU_finish(); // 宽高或 Preset 变化时等待在途命令完成后再重建特征
+      GPU_finish(); // 宽高、Preset 或 AutoExp 切换时等待在途命令完成后再重建特征
     }
   }
   DlssPayload *p = new DlssPayload();
@@ -334,6 +341,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   p->jitter[0] = input.camera_jitter[0];
   p->jitter[1] = input.camera_jitter[1];
   p->reset = input.reset_history;
+  p->auto_exp = input.auto_exposure;
   p->has_matrices = (input.world_to_view != nullptr && input.view_to_clip != nullptr);
   if (p->has_matrices) {
     std::memcpy(p->world_to_view, input.world_to_view, sizeof(p->world_to_view));
