@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Blender Authors
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""A mirror sees the secondary material while the camera sees the NPR Tree."""
+"""Secondary rays use Ray Surface, while the camera evaluates the NPR Tree."""
 
 from pathlib import Path
 import tempfile
@@ -75,6 +75,17 @@ def run(directory):
     subject.location.z = 6
     link.is_muted = True
     check('muted proxy uses Surface', 0)
+    link.is_muted = False
+    output.nprtree = npr
+    metal.inputs['Metallic'].default_value = 0
+    metal.inputs['Roughness'].default_value = 1
+    subject.scale = (10, 10, 1)
+    check('diffuse bounce uses Ray Surface', 1)
+    subject.location.z = -2
+    subject.rotation_euler.x = 0
+    metal.inputs['Transmission Weight'].default_value = 1
+    metal.inputs['Roughness'].default_value = 0
+    check('glass uses Ray Surface', 1)
     print('PT_RAY_SURFACE_OK', flush=True)
 
 

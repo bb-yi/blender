@@ -1214,31 +1214,6 @@ std::string json_escape(const std::string &value)
   return escaped;
 }
 
-/* 按 Scene session_uid 持久化动画渲染帧间状态：即使 Blender 正式渲染时每帧重建
- * eevee::Instance，下一帧也能无缝继承上一帧的 NRD 历史、运动向量与 RNG 序列。 */
-struct AnimRenderCache {
-  uint frame_counter = 0;
-  int last_render_frame = -1;
-  bool nrd_session_started = false;
-  int2 nrd_extent = int2(0);
-  bool has_prev = false;
-  float4x4 prev_world_to_view = float4x4::identity();
-  float4x4 prev_view_to_clip = float4x4::identity();
-  float2 prev_jitter = float2(0.0f);
-  Map<draw::ObjectKey, float4x4> prev_object_to_world;
-  uint64_t last_lighting_hash = 0;
-};
-
-/* 故意堆分配以绕过退出时静态对象析构顺序冲突。 */
-static Map<uint32_t, AnimRenderCache> *g_anim_render_cache =
-    new Map<uint32_t, AnimRenderCache>();
-
-static const void *anim_nrd_viewport_key(uint32_t scene_uid)
-{
-  /* 最低位置 1，避免与任何真实内存对齐的 PathTracingModule* 地址冲突。 */
-  return reinterpret_cast<const void *>((uintptr_t(scene_uid) << 1u) | 1u);
-}
-
 }  // namespace
 
 void PathTracingModule::retire_gpu_resources_tick()
@@ -1291,28 +1266,12 @@ PathTracingModule::~PathTracingModule()
     }
   }
   mat_tex_cache_.clear();
-  if (was_final_render_ && scene_uid_ != 0 && nrd_session_started_) {
-    /* 动画帧渲染结束：把当前帧状态写回持久化缓存并保留 NrdState 给下一帧继承。 */
-    AnimRenderCache &cache = g_anim_render_cache->lookup_or_add(scene_uid_, AnimRenderCache{});
-    cache.frame_counter = frame_counter_;
-    cache.last_render_frame = last_render_frame_;
-    cache.nrd_session_started = nrd_session_started_;
-    cache.nrd_extent = nrd_extent_;
-    cache.has_prev = has_prev_;
-    cache.prev_world_to_view = prev_world_to_view_;
-    cache.prev_view_to_clip = prev_view_to_clip_;
-    cache.prev_jitter = prev_jitter_;
-    cache.prev_object_to_world = prev_object_to_world_;
-    cache.last_lighting_hash = last_lighting_hash_;
-  }
-  else {
 #ifdef WITH_VULKAN_BACKEND
-    if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-      gpu::dlss_rr_destroy_viewport(this);
-      gpu::nrd_destroy_viewport(this);
-    }
-#endif
+  if (!animation_slot_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    gpu::dlss_rr_destroy_viewport(this);
+    gpu::nrd_destroy_viewport(this);
   }
+#endif
   if (rt_pipeline_) {
     gpu::GPU_rt_pipeline_free(rt_pipeline_);
     rt_pipeline_ = nullptr;
@@ -1337,7 +1296,8 @@ bool PathTracingModule::init()
   const bool pathtracing_selected = inst_.scene->eevee.ray_tracing_method ==
                                     RAYTRACE_EEVEE_METHOD_PATH_TRACING;
 #ifdef WITH_EEVEE_PT_SER
-  const bool ray_query_supported = GPU_ray_query_support();
+  const bool ray_query_supported = GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                                   GPU_ray_query_support();
 #else
   const bool ray_query_supported = false;
 #endif
@@ -1350,10 +1310,10 @@ bool PathTracingModule::init()
     prim_buf_valid_ = false;
     primitives_dirty_ = true;
     prev_composed_valid_ = false;
-    nrd_session_started_ = false;
+    history_.nrd_session_started = false;
     components_history_valid_ = false;
     prev_components_tx_.free();
-    has_prev_ = false;
+    history_.has_prev = false;
     prev_motion_valid_ = false;
     hist_age_ping_ = 0;
     taa_history_valid_ = false;
@@ -1373,25 +1333,6 @@ void PathTracingModule::begin_sync()
       inst_.depsgraph == nullptr)
   {
     return;
-  }
-
-  was_final_render_ = !inst_.is_viewport();
-  scene_uid_ = inst_.scene->id.session_uid;
-  if (was_final_render_ && !anim_state_restored_) {
-    /* 正式渲染 / 动画渲染启动时，尝试继承上一动画帧保存的历史与 prev 矩阵。 */
-    if (const AnimRenderCache *cache = g_anim_render_cache->lookup_ptr(scene_uid_)) {
-      frame_counter_ = cache->frame_counter;
-      last_render_frame_ = cache->last_render_frame;
-      nrd_session_started_ = cache->nrd_session_started;
-      nrd_extent_ = cache->nrd_extent;
-      has_prev_ = cache->has_prev;
-      prev_world_to_view_ = cache->prev_world_to_view;
-      prev_view_to_clip_ = cache->prev_view_to_clip;
-      prev_jitter_ = cache->prev_jitter;
-      prev_object_to_world_ = cache->prev_object_to_world;
-      last_lighting_hash_ = cache->last_lighting_hash;
-    }
-    anim_state_restored_ = true;
   }
 
   /* Static-scene caching: only rebuild the TLAS / upload scene buffers when the dependency
@@ -1958,7 +1899,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       for (int i = 0; i < ob_ref.instances_count(); i++) {
         const float4x4 o2w = ob_ref.object_to_world(i);
         const draw::ObjectKey hkey(ob_ref, i);
-        const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+        const float4x4 *prev_tf = history_.prev_object_to_world.lookup_ptr(hkey);
         const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
         if (prev_o2w != o2w) {
           has_moving_instance_ = true;
@@ -2051,7 +1992,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
               for (int i = 0; i < ob_ref.instances_count(); i++) {
                 const float4x4 o2w = ob_ref.object_to_world(i);
                 const draw::ObjectKey hkey(ob_ref, i);
-                const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+                const float4x4 *prev_tf = history_.prev_object_to_world.lookup_ptr(hkey);
                 const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
                 if (prev_o2w != o2w) {
                   has_moving_instance_ = true;
@@ -2449,7 +2390,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 
     const float4x4 object_to_world = ob_ref.object_to_world(i);
     const draw::ObjectKey history_key(ob_ref, i);
-    const float4x4 *prev_transform = prev_object_to_world_.lookup_ptr(history_key);
+    const float4x4 *prev_transform = history_.prev_object_to_world.lookup_ptr(history_key);
     const float4x4 prev_object_to_world = prev_transform ? *prev_transform : object_to_world;
     if (prev_object_to_world != object_to_world) {
       has_moving_instance_ = true;
@@ -2797,7 +2738,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
     const float4x4 o2w = ob_ref.object_to_world(i);
     const draw::ObjectKey hkey(ob_ref, i);
-    const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+    const float4x4 *prev_tf = history_.prev_object_to_world.lookup_ptr(hkey);
     const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
     if (prev_o2w != o2w) {
       has_moving_instance_ = true;
@@ -3315,20 +3256,20 @@ void PathTracingModule::end_sync()
       sharc_light_hash = hash_bytes(
           sharc_light_hash, &l.direction_power, sizeof(l.direction_power));
     }
-    if (nrd_session_started_ && lighting_hash != last_lighting_hash_) {
+    if (history_.nrd_session_started && lighting_hash != history_.last_lighting_hash) {
       /* 仅当灯光数量变化（增/删灯）时才重置 NRD/DLSS 历史；调亮度/色温/Volume 滑块时只快速衰减 SHaRC，避免拖滑块沸腾。 */
-      if (lc != last_light_count_) {
+      if (lc != history_.last_light_count) {
         lighting_reset_pending_ = true;
       }
       sharc_decay_pending_ = true;
     }
-    else if (nrd_session_started_ && (sharc_light_hash != last_sharc_light_hash_)) {
+    else if (history_.nrd_session_started && (sharc_light_hash != history_.last_sharc_light_hash)) {
       /* 仅光源或自发光分布变化时才快速衰减 SHaRC 历史，避免移动几何体误清空静态场景缓存。 */
       sharc_decay_pending_ = true;
     }
-    last_light_count_ = lc;
-    last_lighting_hash_ = lighting_hash;
-    last_sharc_light_hash_ = sharc_light_hash;
+    history_.last_light_count = lc;
+    history_.last_lighting_hash = lighting_hash;
+    history_.last_sharc_light_hash = sharc_light_hash;
   }
 
   denoising_range_ = std::max(10.0f, inst_.camera.data_get().clip_far * 2.0f);
@@ -3548,18 +3489,18 @@ void PathTracingModule::render(draw::View &view,
   for (int col = 0; col < 4; col++) {
     nrd_view_to_clip[col][2] = 0.5f * nrd_view_to_clip[col][2] + 0.5f * nrd_view_to_clip[col][3];
   }
-  if (!has_prev_) {
+  if (!history_.has_prev) {
     /* Motion vectors are reprojections; store the un-jittered matrices so the shader can
      * project the primary hit consistently between frames without a jitter delta. */
-    prev_world_to_view_ = nrd_world_to_view;
-    prev_view_to_clip_ = nrd_view_to_clip;
-    prev_jitter_ = camera_jitter;
-    has_prev_ = true;
+    history_.prev_world_to_view = nrd_world_to_view;
+    history_.prev_view_to_clip = nrd_view_to_clip;
+    history_.prev_jitter = camera_jitter;
+    history_.has_prev = true;
     camera_moved_ = false;
   }
   else {
-    camera_moved_ = (prev_world_to_view_ != nrd_world_to_view) ||
-                    (prev_view_to_clip_ != nrd_view_to_clip);
+    camera_moved_ = (history_.prev_world_to_view != nrd_world_to_view) ||
+                    (history_.prev_view_to_clip != nrd_view_to_clip);
   }
 
   const int2 extent = inst_.render_buffers.extent_get();
@@ -3629,7 +3570,7 @@ void PathTracingModule::render(draw::View &view,
   /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
    * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
    * accumulation. Use our own monotonically increasing counter for the RNG seed instead. */
-  data_buf_.sample_index = frame_counter_++;
+  data_buf_.sample_index = history_.frame_counter++;
   const uint debug_flags = uint(std::getenv("EEVEE_PT_DEBUG_FLAGS") ?
                                     std::atoi(std::getenv("EEVEE_PT_DEBUG_FLAGS")) :
                                     0);
@@ -3638,16 +3579,11 @@ void PathTracingModule::render(draw::View &view,
   /* Preserve NRD history through object edits and camera navigation, like NRD-Sample. The
    * denoiser rejects stale history through motion vectors and normal/depth tests. Only a new
    * session, a resolution change or a non-sequential still render starts a new session. */
-  const bool resolution_changed = trace_extent != nrd_extent_;
+  const bool resolution_changed = trace_extent != history_.nrd_extent;
   /* Sampling-state resets are tracked from EEVEE's own sample index, not the RNG counter. */
   const uint eevee_sample_index = uint(inst_.sampling.sample_index());
-  bool frame_jump = false;
-  /* Sampling::step() increments the CPU index after publishing the zero-based GPU index. */
-  if (!inst_.is_viewport() && eevee_sample_index == 1) {
-    const int frame = inst_.scene->r.cfra;
-    frame_jump = (frame != last_render_frame_ + 1);
-    last_render_frame_ = frame;
-  }
+  /* Sampling::step() increments the CPU index after publishing the zero-based GPU index.
+   * begin_render_frame() only restores complete, consecutive animation frames. */
   /* Sampling restarts at 0 whenever the viewport camera or the scene changes. This must reset
    * the EEVEE TAA double-buffer (which reprojects a single combined image and cannot tolerate a
    * teleporting camera), but it must NOT reset the NRD history. NRD-Sample keeps accumulating
@@ -3663,7 +3599,7 @@ void PathTracingModule::render(draw::View &view,
   lighting_reset_pending_ = false;
   /* NRD session reset: only a genuine new session, resolution change, or non-sequential still
    * render. Camera navigation and sampling restarts are deliberately excluded here. */
-  const bool new_session = !nrd_session_started_ || resolution_changed || frame_jump;
+  const bool new_session = !history_.nrd_session_started || resolution_changed;
   if (new_session || lighting_reset) {
     prev_composed_valid_ = false;
   }
@@ -3679,9 +3615,10 @@ void PathTracingModule::render(draw::View &view,
                            inst_.scene->eevee.pathtracing_channels :
                            15;
   const bool use_dlss_rr = use_dlss_rr_get();
-  const bool denoiser_switched = has_denoiser_prev_ && (prev_use_dlss_rr_ != use_dlss_rr);
-  prev_use_dlss_rr_ = use_dlss_rr;
-  has_denoiser_prev_ = true;
+  const bool denoiser_switched = history_.has_denoiser_prev &&
+                                 (history_.prev_use_dlss_rr != use_dlss_rr);
+  history_.prev_use_dlss_rr = use_dlss_rr;
+  history_.has_denoiser_prev = true;
 
   const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
   const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
@@ -3886,7 +3823,7 @@ void PathTracingModule::render(draw::View &view,
     regir_gi_gpu_size_ = needed_regir_gi;
   }
 
-  data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), frame_counter_);
+  data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), history_.frame_counter);
   data_buf_.regir_counts = uint4(
       use_regir ? onion_cell_count_ : 0u,
       8u,
@@ -3953,9 +3890,9 @@ void PathTracingModule::render(draw::View &view,
   sharc_decay_pending_ = false;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("PTDBG viewport=%d sample=%u pending=%d sampling_reset=%d new_session=%d "
-           "res_changed=%d frame_jump=%d extent=%dx%d\n",
+           "res_changed=%d rng=%u extent=%dx%d\n",
            int(inst_.is_viewport()), eevee_sample_index, int(pending_reset),
-           int(sampling_reset), int(new_session), int(resolution_changed), int(frame_jump),
+           int(sampling_reset), int(new_session), int(resolution_changed), data_buf_.sample_index,
            extent.x, extent.y);
     fflush(stdout);
   }
@@ -3963,19 +3900,19 @@ void PathTracingModule::render(draw::View &view,
   const bool validation_enabled =
       ((channels & PATHTRACING_EEVEE_CHANNEL_VALIDATION) != 0) ||
       std::getenv("EEVEE_PT_NRD_VALIDATE") != nullptr;
-  nrd_session_started_ = true;
-  nrd_extent_ = trace_extent;
+  history_.nrd_session_started = true;
+  history_.nrd_extent = trace_extent;
   /* The EEVEE TAA double-buffer still resets on sampling restarts (camera navigation, scene
    * edits). Only the NRD history is allowed to survive those, since it has motion vectors to
    * reject stale samples. */
   if (new_session || sampling_reset) {
     taa_history_valid_ = false;
   }
-  /* prev_jitter_ is the genuine previous-frame jitter consumed by NRD's jitter delta. It is
+  /* history_.prev_jitter is the genuine previous-frame jitter consumed by NRD's jitter delta. It is
    * updated at the end of every frame (see below). Only a true new session has no valid
    * previous frame; a camera move must keep it so NRD can reproject correctly. */
   if (new_session) {
-    prev_jitter_ = camera_jitter;
+    history_.prev_jitter = camera_jitter;
   }
   if (disable_taa) {
     taa_history_valid_ = false;
@@ -4003,12 +3940,12 @@ void PathTracingModule::render(draw::View &view,
 
   data_buf_.pt_pad3 = (use_dlss_rr && !is_ref_preset) ? 3u : 4u;
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
-  data_buf_.prev_world_to_view = prev_world_to_view_;
-  data_buf_.prev_view_to_clip = prev_view_to_clip_;
+  data_buf_.prev_world_to_view = history_.prev_world_to_view;
+  data_buf_.prev_view_to_clip = history_.prev_view_to_clip;
   data_buf_.curr_world_to_view = nrd_world_to_view;
   data_buf_.curr_view_to_clip = nrd_view_to_clip;
   data_buf_.curr_jitter = camera_jitter;
-  data_buf_.prev_jitter = prev_jitter_;
+  data_buf_.prev_jitter = history_.prev_jitter;
   data_buf_.push_update();
 
   const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
@@ -4230,16 +4167,14 @@ void PathTracingModule::render(draw::View &view,
     resolve_components(view, inst_.pipelines.needs_pt_components && (use_dlss_rr || !disable_nrd));
   }
   /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
-  prev_world_to_view_ = nrd_world_to_view;
-  prev_view_to_clip_ = nrd_view_to_clip;
+  history_.prev_world_to_view = nrd_world_to_view;
+  history_.prev_view_to_clip = nrd_view_to_clip;
 
 #ifdef WITH_VULKAN_BACKEND
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
 
     gpu::NrdDenoiseInput nrd_input;
-    /* 视口模式使用 this；正式/动画渲染使用与 Scene 绑定的跨帧持久化 Key，确保继承上帧历史。 */
-    nrd_input.viewport_id = inst_.is_viewport() ? static_cast<const void *>(this) :
-                                                  anim_nrd_viewport_key(scene_uid_);
+    nrd_input.viewport_id = animation_slot_ ? static_cast<const void *>(animation_slot_) : this;
     nrd_input.is_animation = !inst_.is_viewport();
     nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
     nrd_input.specular = inst_.render_buffers.nrd_specular_tx;
@@ -4283,16 +4218,15 @@ void PathTracingModule::render(draw::View &view,
                                           float2(std::max(extent.x, 1), std::max(extent.y, 1));
     nrd_input.camera_jitter[0] = camera_jitter.x * trace_jitter_scale.x;
     nrd_input.camera_jitter[1] = -camera_jitter.y * trace_jitter_scale.y;
-    nrd_input.camera_jitter_prev[0] = prev_jitter_.x * trace_jitter_scale.x;
-    nrd_input.camera_jitter_prev[1] = -prev_jitter_.y * trace_jitter_scale.y;
+    nrd_input.camera_jitter_prev[0] = history_.prev_jitter.x * trace_jitter_scale.x;
+    nrd_input.camera_jitter_prev[1] = -history_.prev_jitter.y * trace_jitter_scale.y;
     nrd_input.reset_history = new_session || lighting_reset || denoiser_switched ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
 
     bool denoised = false;
     if (use_dlss_rr) {
       gpu::DlssRrInput dlss_in;
-      dlss_in.viewport_id = inst_.is_viewport() ? static_cast<const void *>(this) :
-                                                  anim_nrd_viewport_key(scene_uid_);
+      dlss_in.viewport_id = nrd_input.viewport_id;
       dlss_in.color = inst_.render_buffers.nrd_diffuse_tx;            /* 完整混合HDR噪声图 */
       dlss_in.diffuse_albedo = inst_.render_buffers.nrd_specular_tx;  /* DiffuseAlbedo */
       dlss_in.specular_albedo = inst_.render_buffers.nrd_direct_tx;   /* SpecularAlbedo */
@@ -4323,9 +4257,9 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
       dlss_in.auto_exposure = (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
       dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
-                              (dlss_in.preset != prev_dlss_preset_) ||
+                              (dlss_in.preset != history_.prev_dlss_preset) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
-      prev_dlss_preset_ = dlss_in.preset;
+      history_.prev_dlss_preset = dlss_in.preset;
       denoised = gpu::dlss_rr_denoise(dlss_in);
       if (!denoised) {
         dlss_rr_runtime_failed_ = true;
@@ -4367,13 +4301,13 @@ void PathTracingModule::render(draw::View &view,
     }
 
     taa_history_valid_ = true;
-    prev_jitter_ = camera_jitter;
+    history_.prev_jitter = camera_jitter;
   }
 #endif
 
   /* Publish this frame's transforms for the next frame's motion vectors. */
   if (!skip_sync_) {
-    prev_object_to_world_ = current_object_to_world_;
+    history_.prev_object_to_world = current_object_to_world_;
   }
 }
 

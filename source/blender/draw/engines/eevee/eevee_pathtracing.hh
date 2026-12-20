@@ -40,6 +40,30 @@ struct ImageAvgEntry {
   int64_t changeset_id = -1;
 };
 
+/* Only the denoiser and motion state survive between consecutive frames of an animation.
+ * Scene geometry, sampling buffers and film accumulation belong to the current instance. */
+struct PathTracingHistory {
+  float4x4 prev_world_to_view = float4x4::identity();
+  float4x4 prev_view_to_clip = float4x4::identity();
+  float2 prev_jitter = float2(0.0f);
+  bool has_prev = false;
+  Map<draw::ObjectKey, float4x4> prev_object_to_world;
+  /* Independent of EEVEE's looping viewport sample index. */
+  uint frame_counter = 0;
+  int last_render_frame = -1;
+  uint32_t camera_uid = 0;
+  int2 film_extent = int2(0);
+  int2 film_offset = int2(0);
+  int2 nrd_extent = int2(0);
+  bool nrd_session_started = false;
+  uint64_t last_lighting_hash = 0;
+  uint32_t last_light_count = 0;
+  uint64_t last_sharc_light_hash = 0;
+  bool prev_use_dlss_rr = false;
+  bool has_denoiser_prev = false;
+  int prev_dlss_preset = 0;
+};
+
 class PathTracingModule {
  private:
   struct ObjectGeometry {
@@ -185,32 +209,14 @@ class PathTracingModule {
   Vector<std::string> material_names_;
   Vector<int> material_is_fallback_;
 
-  float4x4 prev_world_to_view_;
-  float4x4 prev_view_to_clip_;
-  /* Monotonically increasing frame counter for the path tracing RNG, independent of
-   * EEVEE's TAA sample index (which loops over a short sequence in interactive mode). */
-  uint frame_counter_ = 0;
-  bool has_prev_ = false;
+  PathTracingHistory history_;
+  PathTracingHistory *animation_slot_ = nullptr;
   float denoising_range_ = 1.0e6f;
-
-  /* Object transforms keyed by draw::ObjectKey — the same key EEVEE's VelocityModule uses,
-   * so CoW objects, linked duplicates, collection instances and dynamic GN instances all line
-   * up exactly with the native motion vectors. `current_` is filled during sync and becomes
-   * `prev_` after the frame is submitted. */
-  Map<draw::ObjectKey, float4x4> prev_object_to_world_;
+  /* Match VelocityModule's keys for linked duplicates and geometry node instances. */
   Map<draw::ObjectKey, float4x4> current_object_to_world_;
   uint64_t sync_id_ = 0;
-
-  /* NRD reprojects camera motion independently of the viewport sampling reset. */
-  bool nrd_session_started_ = false;
-  uint64_t last_lighting_hash_ = 0;
-  uint32_t last_light_count_ = 0;
-  uint64_t last_sharc_light_hash_ = 0;
   bool lighting_reset_pending_ = false;
-  int2 nrd_extent_ = int2(0);
-  int last_render_frame_ = -1;
   bool history_reset_pending_ = false;
-  float2 prev_jitter_ = float2(0.0f);
 
   /* Static-scene caching: the TLAS and the scene SSBOs only need rebuilding when the
    * dependency graph actually changes. Pure camera navigation leaves the depsgraph update
@@ -256,11 +262,6 @@ class PathTracingModule {
   Vector<const Mesh *> active_meshes_;
   Vector<const Mesh *> instance_meshes_;
 
-  /* 动画渲染会话跨帧持久化标记：避免 F12/Ctrl+F12 帧间重建 Instance 时丢失 NRD 历史。 */
-  bool anim_state_restored_ = false;
-  bool was_final_render_ = false;
-  uint32_t scene_uid_ = 0;
-
   /* Final temporal accumulation, following the NRD-Sample TAA pass. The composite writes its
    * result to `taa_composed_tx_`, and TAA resolves it into the render result while storing the
    * history in one of two ping-pong textures. */
@@ -294,9 +295,6 @@ class PathTracingModule {
   float prev_sharc_roughness_ = 0.35f;
   draw::Texture taa_composed_tx_ = {"PathTracingTAAComposed"};
   bool taa_history_valid_ = false;
-  bool prev_use_dlss_rr_ = false;
-  bool has_denoiser_prev_ = false;
-  int prev_dlss_preset_ = 0;
   bool dlss_rr_runtime_failed_ = false;
   float debug_view_ = 0.0f;
   bool debug_view_was_active_ = false;
@@ -312,6 +310,8 @@ class PathTracingModule {
   ~PathTracingModule();
 
   bool init();
+  void begin_render_frame(const char *view_name);
+  void complete_render_frame();
   void begin_sync();
   void object_sync(draw::ObjectRef &ob_ref);
   void end_sync();
@@ -342,7 +342,7 @@ class PathTracingModule {
   bool use_dlss_rr_get() const;
   uint frame_counter_get() const
   {
-    return frame_counter_;
+    return history_.frame_counter;
   }
 
  private:

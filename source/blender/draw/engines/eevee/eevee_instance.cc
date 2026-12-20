@@ -305,6 +305,9 @@ void Instance::init(const int2 &output_res,
   dlss5.init();
 
   const bool path_tracing_ready = path_tracing.init();
+  if (!path_tracing_ready && render) {
+    RE_engine_report(render, RPT_ERROR, info_.c_str());
+  }
   sampling.init(scene);
   camera.init();
   filter_materials.init();
@@ -1097,6 +1100,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   }
 
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
+  path_tracing.begin_render_frame(view_name);
 
   bool native_retry = false;
 
@@ -1198,6 +1202,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     return false;
   }
   this->render_read_result(render_layer, view_name);
+  path_tracing.complete_render_frame();
   telemetry.maybe_end_final_frame();
   if (telemetry.enabled()) {
     const std::string report = telemetry.render_report();
