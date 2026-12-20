@@ -56,6 +56,8 @@ class RenderBuffers {
   TextureFromPool nrd_direct_specular_tx;
   TextureFromPool nrd_indirect_diffuse_tx;
   TextureFromPool nrd_indirect_specular_tx;
+  /* Full-resolution camera lighting (four RGB9E5 lobes) and its reprojection guides. */
+  Texture pt_components_tx{"PathTracing.Components"};
   TextureFromPool nrd_shadow_tx;
   TextureFromPool nrd_shadow_output_tx;
 

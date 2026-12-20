@@ -2119,14 +2119,7 @@ template<typename F> void DeferredLayerBase::npr_pass_sync(Instance &inst, F cal
   npr_ps_.bind_resources(inst.shadows);
   npr_ps_.bind_resources(inst.sphere_probes);
   npr_ps_.bind_resources(inst.volume_probes);
-  npr_ps_.bind_texture(PT_NPR_DIFFUSE_DIRECT_TEX_SLOT,
-                       &inst.render_buffers.nrd_direct_diffuse_tx);
-  npr_ps_.bind_texture(PT_NPR_SPECULAR_DIRECT_TEX_SLOT,
-                       &inst.render_buffers.nrd_direct_specular_tx);
-  npr_ps_.bind_texture(PT_NPR_DIFFUSE_INDIRECT_TEX_SLOT,
-                       &inst.render_buffers.nrd_indirect_diffuse_tx);
-  npr_ps_.bind_texture(PT_NPR_SPECULAR_INDIRECT_TEX_SLOT,
-                       &inst.render_buffers.nrd_indirect_specular_tx);
+  npr_ps_.bind_texture(PT_NPR_COMPONENTS_TEX_SLOT, &inst.render_buffers.pt_components_tx);
 
   callback();
 
@@ -3308,10 +3301,7 @@ void DeferredPipeline::bind_local_lighting(PassSimple &pass)
   pass.push_constant("use_pt_npr_channels", pt);
   if (pt) {
     RenderBuffers &rb = inst_.render_buffers;
-    pass.bind_texture(PT_NPR_DIFFUSE_DIRECT_TEX_SLOT, &rb.nrd_direct_diffuse_tx);
-    pass.bind_texture(PT_NPR_SPECULAR_DIRECT_TEX_SLOT, &rb.nrd_direct_specular_tx);
-    pass.bind_texture(PT_NPR_DIFFUSE_INDIRECT_TEX_SLOT, &rb.nrd_indirect_diffuse_tx);
-    pass.bind_texture(PT_NPR_SPECULAR_INDIRECT_TEX_SLOT, &rb.nrd_indirect_specular_tx);
+    pass.bind_texture(PT_NPR_COMPONENTS_TEX_SLOT, &rb.pt_components_tx);
     pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.dummy_black_array);
     for (const int i : IndexRange(3)) {
       pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.dummy_black);

@@ -578,6 +578,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_common.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_components.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh

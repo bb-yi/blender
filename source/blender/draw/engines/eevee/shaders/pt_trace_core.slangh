@@ -271,6 +271,7 @@ static const uint PT_DATA_FLAG_RAW_ONLY = (1u << 19u);
 static const uint PT_DATA_FLAG_USE_RESTIR_GI = (1u << 20u);
 static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
 static const uint PT_DATA_FLAG_NPR_COMPONENTS = (1u << 24u);
+static const uint PT_DATA_FLAG_SHADOW_PASS = (1u << 25u);
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -1702,6 +1703,8 @@ float pt_trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
 
 struct PtDirectResult {
   float3 total;
+  float3 unshadowed;
+  float3 shadowed;
   float3 local_diff;
   float3 local_spec;
   float3 sun_direct;
@@ -1712,6 +1715,16 @@ struct PtDirectResult {
   float3 sun_dir;
   float tan_sun_radius;
 };
+
+/* The Film shadow pass is the mean RGB visibility weighted by the unoccluded light.
+ * Reuse the sampled direction and transmittance, including fully occluded candidates. */
+void pt_accumulate_visibility(inout PtDirectResult res, float3 incident, float3 visibility)
+{
+  if ((pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u && pt_valid_radiance(incident)) {
+    res.unshadowed += incident;
+    res.shadowed += incident * visibility;
+  }
+}
 
 PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       float3 n,
@@ -1727,6 +1740,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       inout PtRng rng)
 {
   PtDirectResult res;
+  res.unshadowed = res.shadowed = float3(0.0f);
   res.total = float3(0.0f, 0.0f, 0.0f);
   res.sun_direct = float3(0.0f, 0.0f, 0.0f);
   res.sun_diff = float3(0.0f, 0.0f, 0.0f);
@@ -1770,7 +1784,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float3 str = (eval_sun_shadow && cast_shadow) ?
                        pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, true, sl.excluded_shadow_sets) :
                        float3(1.0f, 1.0f, 1.0f);
-      if (pt_max3(str) <= 0.0f) {
+      if (pt_max3(str) <= 0.0f && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) {
         continue;
       }
       float3 hv = pt_safe_normalize(swi + wo, n);
@@ -1782,6 +1796,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
       float3 c_diff = sirrad * ndotl * str * (diff_col * PT_INV_PI * sl.influence_shadow.x);
       float3 c_spec = sirrad * ndotl * str * (spec_brdf * sl.influence_shadow.y);
+      pt_accumulate_visibility(res, sirrad * ndotl * (diff_col * PT_INV_PI * sl.influence_shadow.x +
+                                                       spec_brdf * sl.influence_shadow.y), str);
       float3 c_sum = c_diff + c_spec;
       float c_luma = pt_luma(c_sum);
       float c_scale = (pt.clamp_direct > 0.0f && c_luma > pt.clamp_direct) ?
@@ -1924,7 +1940,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float3 shadow_tr = float3(1.0f, 1.0f, 1.0f);
       if ((ltype != 1u || eval_sun_shadow) && cast_shadow) {
         shadow_tr = pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, true, l.excluded_shadow_sets);
-        if (pt_max3(shadow_tr) <= 0.0f) {
+        if (pt_max3(shadow_tr) <= 0.0f && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) {
           continue;
         }
       }
@@ -1947,6 +1963,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f)) * mis_w;
       float3 c_diff = irrad * ndotl * shadow_tr * (diff_col * PT_INV_PI * diff_fac);
       float3 c_spec = irrad * ndotl * shadow_tr * (spec_brdf * spec_fac);
+      pt_accumulate_visibility(res, irrad * ndotl * (diff_col * PT_INV_PI * diff_fac +
+                                                     spec_brdf * spec_fac), shadow_tr);
       float3 c_sum = c_diff + c_spec;
       float c_luma = pt_luma(c_sum);
       float c_scale = (pt.clamp_direct > 0.0f && c_luma > pt.clamp_direct) ?
@@ -2014,7 +2032,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float3 str = (l.influence_shadow.z > 0.5f) ?
                          pt_trace_shadow_trans(hit_p + n * eps, wi_b, ldist, eps, true, l.excluded_shadow_sets) :
                          float3(1.0f, 1.0f, 1.0f);
-        if (pt_max3(str) <= 0.0f) {
+        if (pt_max3(str) <= 0.0f && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) {
           continue;
         }
         float pdf_b = pt_ggx_dist(ndoth, a2) * pt_smith_g1(ndotv, a2) / max(4.0f * ndotv, 1e-6f);
@@ -2035,6 +2053,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float geom = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
         float3 spec_f = pt_multi_scatter_specular(a, ndotv, spec_col) * pt_fresnel_schlick(spec_col, vdoth);
         float3 spec_w = geom * spec_f * vdoth / max(ndotv * ndoth, 1e-4f);
+        pt_accumulate_visibility(res, spec_w * rad_l * mis_b * spec_fac, str);
         float3 contrib = pt_clamp_luma(
             spec_w * rad_l * mis_b * spec_fac * str, pt.clamp_direct);
         if (pt_valid_radiance(contrib)) {
@@ -2102,7 +2121,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float3 str = (wl.influence_shadow.z > 0.5f) ?
                        pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, true, wl.excluded_shadow_sets) :
                        float3(1.0f, 1.0f, 1.0f);
-      if (pt_max3(str) > 0.0f) {
+      if (pt_max3(str) > 0.0f || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
         float ndoth = saturate(dot(n, hv));
@@ -2122,6 +2141,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         }
         float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
         float3 w_base = str * win_irrad * ndotl * (wrs_scale * mis_nee);
+        pt_accumulate_visibility(res, win_irrad * ndotl * (wrs_scale * mis_nee) *
+                                     (diff_col * PT_INV_PI * wl.influence_shadow.x +
+                                      spec_brdf * wl.influence_shadow.y), str);
         float3 c_diff = w_base * (diff_col * PT_INV_PI * wl.influence_shadow.x);
         float3 c_spec = w_base * (spec_brdf * wl.influence_shadow.y);
         float3 c_sum = c_diff + c_spec;
@@ -4221,6 +4243,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
   /* 1. 统一主表面 / PSR 虚像表面直接光照（仅此一处调用，避免 Shader 体积与寄存器翻倍） */
   PtDirectResult d_res;
+  d_res.unshadowed = d_res.shadowed = float3(0.0f);
   d_res.total = float3(0.0f, 0.0f, 0.0f);
   d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
   d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
@@ -4822,7 +4845,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       direct_diff = direct_spec = indirect_diff = float3(0.0f);
       indirect_spec = max(emission - em_trans.rgb, float3(0.0f)) + indir_diff + indir_spec;
     }
-    out_pt_npr_diffuse_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_diff), 1.0f);
+    float visibility = 1.0f;
+    if ((pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u && !psr_replaced) {
+      float3 active = step(float3(1e-12f), d_res.unshadowed);
+      float3 ratio = saturate(d_res.shadowed / max(d_res.unshadowed, float3(1e-12f)));
+      float channels = active.x + active.y + active.z;
+      visibility = channels > 0.0f ? dot(ratio, active) / channels : 1.0f;
+    }
+    out_pt_npr_diffuse_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_diff), visibility);
     out_pt_npr_specular_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_spec), 1.0f);
     out_pt_npr_diffuse_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_diff), 1.0f);
     out_pt_npr_specular_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_spec), 1.0f);

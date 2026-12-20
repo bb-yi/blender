@@ -1351,6 +1351,8 @@ bool PathTracingModule::init()
     primitives_dirty_ = true;
     prev_composed_valid_ = false;
     nrd_session_started_ = false;
+    components_history_valid_ = false;
+    prev_components_tx_.free();
     has_prev_ = false;
     prev_motion_valid_ = false;
     hist_age_ping_ = 0;
@@ -1396,9 +1398,8 @@ void PathTracingModule::begin_sync()
    * graph changes. Camera navigation does not touch the depsgraph, so orbiting skips the
    * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
-  static char prev_vol_mode = -1;
-  const bool vol_mode_changed = (prev_vol_mode != inst_.scene->eevee.pathtracing_volume_mode);
-  prev_vol_mode = inst_.scene->eevee.pathtracing_volume_mode;
+  const bool vol_mode_changed = prev_volume_mode_ != inst_.scene->eevee.pathtracing_volume_mode;
+  prev_volume_mode_ = inst_.scene->eevee.pathtracing_volume_mode;
   skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
                !has_moving_instance_ && !vol_mode_changed;
 
@@ -2978,10 +2979,17 @@ void PathTracingModule::end_sync()
     return;
   }
 
-  /* `Sampling::step()` clears the reset flag before the draw pass, so record it now. A
-   * viewport camera change cannot be represented by motion vectors and must not reuse the
-   * previous NRD/TAA history; otherwise the old view remains as ghost copies and a red
-   * halo around the sphere. */
+  /* Render Layers and Filter Graph can request lighting even without an NPR Tree. */
+  const RenderBuffersInfoData &passes = inst_.render_buffers.data;
+  inst_.pipelines.needs_pt_components |= passes.shadow_id >= 0 || passes.diffuse_light_id >= 0 ||
+                                         passes.specular_light_id >= 0 ||
+                                         passes.filter_light != int4(-1);
+  if (!inst_.pipelines.needs_pt_components) {
+    prev_components_tx_.free();
+    components_history_valid_ = false;
+  }
+
+  /* Sampling::step() clears the reset flag before the draw pass. */
   if (inst_.is_viewport() && inst_.sampling.is_reset()) {
     history_reset_pending_ = true;
   }
@@ -3524,6 +3532,58 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
               std::max(1, int(std::round(float(full_extent.y) * scale))));
 }
 
+void PathTracingModule::resolve_components(draw::View &view, const bool temporal)
+{
+  RenderBuffers &rb = inst_.render_buffers;
+  const RenderBuffersInfoData &passes = rb.data;
+  const bool lighting = inst_.pipelines.needs_pt_components;
+  if (!lighting && passes.normal_id < 0 && passes.position_id < 0 &&
+      passes.denoising_normal_id < 0 && passes.denoising_diffuse_albedo_id < 0 &&
+      passes.denoising_specular_albedo_id < 0 && passes.denoising_roughness_id < 0)
+  {
+    return;
+  }
+
+  const int2 extent = rb.extent_get();
+  const bool resized = prev_components_tx_.ensure_2d_array(
+      gpu::TextureFormat::UINT_32_32_32_32,
+      temporal ? extent : int2(1),
+      2,
+      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  if (temporal) {
+    draw::Texture::swap(rb.pt_components_tx, prev_components_tx_);
+  }
+
+  auto &pass = components_pass_;
+  pass.init();
+  pass.shader_set(inst_.shaders.static_shader_get(PATHTRACING_COMPONENTS));
+  pass.bind_resources(inst_.gbuffer);
+  pass.bind_resources(inst_.uniform_data);
+  pass.bind_image(RBUFS_COLOR_SLOT, &rb.rp_color_tx);
+  pass.bind_image(RBUFS_VALUE_SLOT, &rb.rp_value_tx);
+  pass.bind_image("components_img", &rb.pt_components_tx);
+  pass.bind_texture("depth_tx", &rb.depth_tx);
+  pass.bind_texture("diffuse_direct_tx", &rb.nrd_direct_diffuse_tx);
+  pass.bind_texture("diffuse_indirect_tx", &rb.nrd_indirect_diffuse_tx);
+  pass.bind_texture("specular_direct_tx", &rb.nrd_direct_specular_tx);
+  pass.bind_texture("specular_indirect_tx", &rb.nrd_indirect_specular_tx);
+  pass.bind_texture("motion_tx", &gbuf_motion_tx_);
+  pass.bind_texture("normal_tx", &gbuf_norm_rough_tx_);
+  pass.bind_texture("diffuse_tx", &gbuf_diff_tx_);
+  pass.bind_texture("specular_tx", &gbuf_spec_tx_);
+  pass.bind_texture("transmission_tx", &gbuf_trans_tx_);
+  pass.bind_texture("history_tx", &prev_components_tx_);
+  pass.push_constant("use_lighting", lighting);
+  pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
+  pass.push_constant("weight_albedo",
+                     (inst_.view_layer->eevee.denoising_pass_flags &
+                      EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
+  pass.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
+  pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  inst_.manager->submit(pass, view);
+  components_history_valid_ = temporal;
+}
+
 void PathTracingModule::render(draw::View &view,
                                draw::View &main_view,
                                draw::Framebuffer &combined_fb,
@@ -3636,7 +3696,8 @@ void PathTracingModule::render(draw::View &view,
   /* Sampling-state resets are tracked from EEVEE's own sample index, not the RNG counter. */
   const uint eevee_sample_index = uint(inst_.sampling.sample_index());
   bool frame_jump = false;
-  if (!inst_.is_viewport() && eevee_sample_index == 0) {
+  /* Sampling::step() increments the CPU index after publishing the zero-based GPU index. */
+  if (!inst_.is_viewport() && eevee_sample_index == 1) {
     const int frame = inst_.scene->r.cfra;
     frame_jump = (frame != last_render_frame_ + 1);
     last_render_frame_ = frame;
@@ -3651,7 +3712,7 @@ void PathTracingModule::render(draw::View &view,
    * actually the emission-proxy demodulation bug, now fixed at the shader level. */
   const bool pending_reset = history_reset_pending_;
   const bool lighting_reset = lighting_reset_pending_;
-  const bool sampling_reset = eevee_sample_index == 0 || pending_reset;
+  const bool sampling_reset = eevee_sample_index == 1 || pending_reset;
   history_reset_pending_ = false;
   lighting_reset_pending_ = false;
   /* NRD session reset: only a genuine new session, resolution change, or non-sequential still
@@ -3918,6 +3979,8 @@ void PathTracingModule::render(draw::View &view,
 
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
                              !new_session;
+  components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
+                               !sharc_reset_pending_ && !denoiser_switched;
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
                    (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
@@ -3926,6 +3989,7 @@ void PathTracingModule::render(draw::View &view,
                    (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
                    (use_regir ? PT_DATA_FLAG_USE_REGIR : 0u) |
                    (inst_.pipelines.needs_pt_components ? PT_DATA_FLAG_NPR_COMPONENTS : 0u) |
+                   (inst_.render_buffers.data.shadow_id >= 0 ? PT_DATA_FLAG_SHADOW_PASS : 0u) |
                    (use_dlss_rr ? PT_DATA_FLAG_DLSS_RR_MODE : 0u) |
                    ((new_session || sharc_reset_pending_) ? PT_DATA_FLAG_RESET_SHARC : 0u) |
                    ((lighting_reset || sharc_decay_pending_) ? PT_DATA_FLAG_DECAY_SHARC : 0u) |
@@ -4209,12 +4273,15 @@ void PathTracingModule::render(draw::View &view,
       restir_gi_pass_.bind_texture("in_diff_tx", &gbuf_diff_tx_);
       restir_gi_pass_.bind_texture("in_motion_tx", &gbuf_motion_tx_);
       restir_gi_pass_.bind_image("out_diffuse_img", &inst_.render_buffers.nrd_diffuse_tx);
+      restir_gi_pass_.bind_image("out_indirect_diffuse_img",
+                                 &inst_.render_buffers.nrd_indirect_diffuse_tx);
       restir_gi_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
       restir_gi_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
                               GPU_BARRIER_TEXTURE_FETCH);
       inst_.manager->submit(restir_gi_pass_, view);
       restir_ping_ = out_slot;
     }
+    resolve_components(view, inst_.pipelines.needs_pt_components && (use_dlss_rr || !disable_nrd));
   }
   /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
   prev_world_to_view_ = nrd_world_to_view;

@@ -20,6 +20,7 @@ struct RestirGIResources {
   [[sampler(2)]] const sampler2D in_diff_tx;
   [[sampler(3)]] const sampler2D in_motion_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_diffuse_img;
+  [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_indirect_diffuse_img;
 };
 
 float3 rgi_safe_norm(float3 v, float3 fb)
@@ -524,6 +525,9 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
                                     (max(diff.rgb, float3(0.0f)) * gi_in * vol_tr);
 
   const int2 nrd_px = int2(px.x, res.y - 1 - px.y);
+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u) {
+    imageStore(srt.out_indirect_diffuse_img, px, float4(rgi_clamp_fp16(new_indir_diff), 1.0f));
+  }
 
   if (dlss_rr_mode) {
     /* 与 composite 曝光还原配套：DLSS-RR 输入端先乘曝光 */

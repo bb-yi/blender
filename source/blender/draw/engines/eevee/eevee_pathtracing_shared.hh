@@ -48,6 +48,7 @@
 #define PT_DATA_FLAG_USE_REGIR (1u << 22u)
 #define PT_DATA_FLAG_PREV_MOTION_VALID (1u << 23u)
 #define PT_DATA_FLAG_NPR_COMPONENTS (1u << 24u)
+#define PT_DATA_FLAG_SHADOW_PASS (1u << 25u)
 
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */

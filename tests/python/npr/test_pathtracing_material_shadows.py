@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_shadow_precision_penumbra import fixture, render_mask
+from filter_graph_test_utils import new_filter_graph
 
 
 def run(directory):
@@ -82,6 +83,26 @@ def check_direct(directory, kind):
     tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
     check('colored transmission', [1, 0.5, 0.25])
     print('PT_DIRECT_SHADOWS_OK', kind, flush=True)
+
+    graph = new_filter_graph(scene)
+    source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
+    target = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
+    target.execution_stage = 'BEFORE_COMPOSITE'
+    target.is_active_output = True
+    graph.links.new(source.outputs['Shadow'], target.inputs['Image'])
+
+    def check_shadow(expected):
+        pixels, _ = render_mask(scene, directory / 'visibility.exr')
+        values = pixels[48, [24, 72], 0]
+        print('PT_FILTER_SHADOW', kind, values, flush=True)
+        np.testing.assert_allclose(values, [1, expected], atol=0.025)
+
+    check_shadow((1 + 0.5 + 0.25) / 3)
+    tree.links.new(opaque.outputs[0], output.inputs['Ray Surface'])
+    check_shadow(0)
+    blocker.visible_shadow = False
+    check_shadow(1)
+    print('PT_FILTER_SHADOW_OK', kind, flush=True)
 
 
 with tempfile.TemporaryDirectory() as temp:

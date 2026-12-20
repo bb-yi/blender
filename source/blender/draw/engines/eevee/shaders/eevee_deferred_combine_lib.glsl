@@ -229,13 +229,11 @@ DeferredCombine deferred_combine(int2 texel)
         }
       }
     }
-    int2 size = textureSize(pt_npr_diffuse_direct_tx, 0);
-    int2 pixel = clamp(int2((float2(texel) + 0.5f) * float2(size) /
-                            float2(textureSize(gbuf_header_tx, 0).xy)), int2(0), size - 1);
-    float3 diff_direct = texelFetch(pt_npr_diffuse_direct_tx, pixel, 0).rgb;
-    float3 spec_direct = texelFetch(pt_npr_specular_direct_tx, pixel, 0).rgb;
-    float3 diff_indirect = texelFetch(pt_npr_diffuse_indirect_tx, pixel, 0).rgb;
-    float3 spec_indirect = texelFetch(pt_npr_specular_indirect_tx, pixel, 0).rgb;
+    uint4 components = texelFetch(pt_npr_components_tx, int3(texel, 0), 0);
+    float3 diff_direct = rgb9e5_decode(components.x);
+    float3 diff_indirect = rgb9e5_decode(components.y);
+    float3 spec_direct = rgb9e5_decode(components.z);
+    float3 spec_indirect = rgb9e5_decode(components.w);
     float3 inv_diff = step(float3(1e-8f), dc.diffuse_color) / max(dc.diffuse_color, float3(1e-8f));
     float3 inv_spec = step(float3(1e-8f), dc.specular_color) / max(dc.specular_color, float3(1e-8f));
     dc.diffuse_direct += diff_direct * (npr_radiance_outputs ? float3(1.0f) : inv_diff);

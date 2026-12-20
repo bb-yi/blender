@@ -148,6 +148,10 @@ class PathTracingModule {
   int hist_age_ping_ = 0;
   draw::Texture gbuf_trans_tx_ = {"PathTracingGbufTrans"};
   draw::PassSimple unpack_pass_{"PathTracing.GbufUnpack"};
+  draw::PassSimple components_pass_{"PathTracing.Components"};
+  draw::Texture prev_components_tx_{"PathTracing.PrevComponents"};
+  bool components_history_valid_ = false;
+  int prev_volume_mode_ = -1;
 
   draw::StorageArrayBuffer<LightBVHNode, 1> light_bvh_buf_{"PathTracingLightBVHBuf"};
   draw::StorageArrayBuffer<uint, 4> light_bvh_indices_buf_{"PathTracingLightBVHIdxBuf"};
@@ -194,10 +198,7 @@ class PathTracingModule {
   Map<draw::ObjectKey, float4x4> current_object_to_world_;
   uint64_t sync_id_ = 0;
 
-  /* NRD history is preserved across object edits. It is reset for a new session, a
-   * resolution change, a non-sequential still render, or a viewport sampling reset. The
-   * last case covers camera navigation: EEVEE clears its sampling state before the draw
-   * pass, so `end_sync()` records it here for the following `render()`. */
+  /* NRD reprojects camera motion independently of the viewport sampling reset. */
   bool nrd_session_started_ = false;
   uint64_t last_lighting_hash_ = 0;
   uint32_t last_light_count_ = 0;
@@ -343,6 +344,7 @@ class PathTracingModule {
 
  private:
   void retire_gpu_resources_tick();
+  void resolve_components(draw::View &view, bool temporal);
   void light_sync(draw::ObjectRef &ob_ref);
   void curves_sync(draw::ObjectRef &ob_ref);
   void build_light_bvh();

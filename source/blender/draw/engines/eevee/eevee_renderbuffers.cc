@@ -216,6 +216,10 @@ int RenderBuffers::acquire(int2 extent)
   nrd_direct_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   nrd_indirect_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   nrd_indirect_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
+  pt_components_tx.ensure_2d_array(gpu::TextureFormat::UINT_32_32_32_32,
+                                   inst_.pipelines.needs_pt_components ? extent : int2(1),
+                                   2,
+                                   GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   nrd_shadow_tx.acquire_2d(nrd_extent, float_format, usage_attachment_read_write);
   nrd_shadow_output_tx.acquire_2d(
       nrd_extent, gpu::TextureFormat::UNORM_8, usage_attachment_read_write);
