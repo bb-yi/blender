@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""A mirror sees the secondary material while the camera sees the NPR Tree."""
+
+from pathlib import Path
+import tempfile
+
+import bpy
+import numpy as np
+
+
+def run(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = 64
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.render.image_settings.color_depth = '32'
+    eevee = scene.eevee
+    eevee.use_raytracing = True
+    eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_res_scale_mode = '100'
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_neeat = False
+    eevee.pathtracing_use_caustics = False
+    eevee.taa_render_samples = 4
+    bpy.ops.object.camera_add(location=(0, 0, 4))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_plane_add(size=12)
+    mirror = bpy.data.materials.new('Mirror')
+    bpy.context.object.data.materials.append(mirror)
+    metal = mirror.node_tree.nodes['Principled BSDF']
+    metal.inputs['Metallic'].default_value = 1
+    metal.inputs['Roughness'].default_value = 0
+    metal.inputs['Base Color'].default_value = (1, 1, 1, 1)
+    bpy.ops.mesh.primitive_plane_add(size=16, location=(0, 0, 6), rotation=(np.pi, 0, 0))
+    subject = bpy.context.object
+    mat = bpy.data.materials.new('NPR surface')
+    subject.data.materials.append(mat)
+    tree = mat.node_tree
+    output = tree.nodes['Material Output']
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = (1, 0, 0, 1)
+    tree.links.new(emission.outputs[0], output.inputs['Surface'])
+    npr = bpy.data.node_groups.new('Blue for the camera', 'ShaderNodeTree')
+    blue = npr.nodes.new('ShaderNodeRGB')
+    blue.outputs[0].default_value = (0, 0, 1, 1)
+    npr.links.new(blue.outputs[0], npr.nodes.new('ShaderNodeNPR_Output').inputs['Color'])
+    output.nprtree = npr
+    proxy = tree.nodes.new('ShaderNodeEmission')
+    proxy.inputs['Color'].default_value = (0, 1, 0, 1)
+
+    def check(label, dominant):
+        path = directory / 'mirror.exr'
+        assert bpy.ops.render.render() == {'FINISHED'}
+        bpy.data.images['Render Result'].save_render(str(path), scene=scene)
+        image = bpy.data.images.load(str(path), check_existing=False)
+        try:
+            rgb = np.array(image.pixels[:]).reshape(64, 64, 4)[24:40, 24:40, :3].mean(axis=(0, 1))
+            print('PT_RAY_SURFACE', label, rgb, flush=True)
+            assert rgb[dominant] > 0.5 and np.max(np.delete(rgb, dominant)) < 0.02, rgb
+        finally:
+            bpy.data.images.remove(image)
+
+    check('mirror uses Surface', 0)
+    link = tree.links.new(proxy.outputs[0], output.inputs['Ray Surface'])
+    check('mirror uses Ray Surface', 1)
+    subject.location.z = 2
+    check('camera uses NPR Tree', 2)
+    output.nprtree = None
+    check('camera uses Surface', 0)
+    subject.location.z = 6
+    link.is_muted = True
+    check('muted proxy uses Surface', 0)
+    print('PT_RAY_SURFACE_OK', flush=True)
+
+
+with tempfile.TemporaryDirectory() as temp:
+    run(Path(temp))

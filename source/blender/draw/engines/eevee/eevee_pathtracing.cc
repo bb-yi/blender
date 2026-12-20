@@ -23,6 +23,7 @@
 #include "BKE_mesh.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_object.hh"
 
 #include "DNA_curves_types.h"
@@ -40,6 +41,7 @@
 #include "DNA_world_types.h"
 
 #include "IMB_imbuf_types.hh"
+#include "NOD_shader.h"
 
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
@@ -78,7 +80,8 @@ const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
 {
   while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
     const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
-    node = (in_sock != nullptr && in_sock->link != nullptr) ? in_sock->link->fromnode : nullptr;
+    node = (in_sock && in_sock->link && !in_sock->link->is_muted()) ?
+               in_sock->link->fromnode : nullptr;
   }
   return node;
 }
@@ -107,24 +110,24 @@ float3 approx_blackbody_rgb(float kelvin)
   return float3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
 }
 
-const bNode *output_socket_node(const bNodeTree &ntree,
-                                const int output_type,
-                                const char *socket_name)
+const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const char *socket_name)
 {
-  for (const bNode &node : ntree.nodes) {
-    if (node.type_legacy != output_type) {
-      continue;
-    }
-    const bNodeSocket *sock = bke::node_find_socket(node, SOCK_IN, UString(socket_name));
-    if (sock != nullptr && sock->link != nullptr) {
-      return unwrap_reroute(sock->link->fromnode);
-    }
+  const bNode *output = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
+  if (!output || output->type_legacy != output_type) {
+    return nullptr;
   }
-  return nullptr;
+  const bNodeSocket *socket = bke::node_find_socket(*output, SOCK_IN, UString(socket_name));
+  return socket && socket->link && !socket->link->is_muted() ?
+             unwrap_reroute(socket->link->fromnode) : nullptr;
 }
 
-const bNode *surface_shader_node(const bNodeTree &ntree, const int output_type)
+const bNode *surface_shader_node(bNodeTree &ntree, const int output_type)
 {
+  if (output_type == SH_NODE_OUTPUT_MATERIAL) {
+    if (const bNode *proxy = output_socket_node(ntree, output_type, "Ray Surface")) {
+      return proxy;
+    }
+  }
   return output_socket_node(ntree, output_type, "Surface");
 }
 
@@ -826,7 +829,9 @@ void extract_surface_node(const bNode *node,
   if (node == nullptr || depth > 8) {
     return;
   }
-  if (STREQ(node->idname, "ShaderNodeBsdfPrincipled")) {
+  /* Principled NPR shares the physical inputs. Ramps, light loops and the NPR Tree belong
+   * to the camera material, so secondary rays only use the physical lobe parameters. */
+  if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
     out.base_color = eval_color_socket(
         *node, "Base Color", out.base_color, cache, 0, &out.base_color_resolved);
     out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
@@ -2184,8 +2189,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   if (first_use_this_sync) {
     active_meshes_.append(mesh);
   }
-  gpu::BottomLevelAS *blas = geometry.blas.get();
-
   /* Geometry Nodes 的 Set Material 把材质挂在 evaluated mesh->totcol 上，
    * ob->totcol 可能为 0 或更小，取两者最大值避免面被夹回默认槽。 */
   const int material_slot_count = std::max<int>(ob->totcol, mesh->totcol);

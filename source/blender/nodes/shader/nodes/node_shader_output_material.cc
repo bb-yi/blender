@@ -22,6 +22,9 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_input<decl::Color>("Tessellation"_ustr)
       .hide_value()
       .description("Tessellation settings, from a Tessellation Control node (EEVEE only)");
+  b.add_input<decl::Shader>("Ray Surface"_ustr)
+      .description("Optional EEVEE path tracing material for reflections, refraction, indirect "
+                   "light and traced shadows. Uses Surface when disconnected");
 }
 
 static int node_shader_gpu_output_material(GPUMaterial *mat,

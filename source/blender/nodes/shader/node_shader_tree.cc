@@ -1426,6 +1426,15 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
                   is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
                                        ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
 
+  /* PT extracts the ray material from the evaluated tree. Disconnect it on the localized
+   * copy before pruning so it cannot add closures, uniforms or light reads to camera shading. */
+  if (output && output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
+    bNodeSocket *ray_surface = ntree_shader_node_find_input(output, "Ray Surface");
+    if (ray_surface && ray_surface->link) {
+      bke::node_remove_link(localtree, *ray_surface->link);
+    }
+  }
+
   /* Prune before implicit casts update the localized tree. Otherwise unreachable GLSL Function
    * nodes have their declarations rebuilt and sources parsed for every material pass before
    * being removed. Keep the later prune to also remove branches disconnected by the casts. */
