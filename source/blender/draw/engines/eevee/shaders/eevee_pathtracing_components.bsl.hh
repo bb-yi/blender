@@ -28,6 +28,7 @@ struct ComponentResources {
   [[sampler(10)]] const usampler2DArray history_tx;
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
   [[push_constant]] const bool use_lighting;
+  [[push_constant]] const bool denoise;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
@@ -93,6 +94,7 @@ float lobe_difference(float3 a, float3 b)
   float specular_weight = 0.0f;
   float3 normal = float3(0.0f);
   float roughness = 0.0f;
+  float spec_roughness = 0.0f;
   bool translucent = false;
   for (int i = 0; i < 3; i++) [[unroll]] {
     if (i < gbuf.header.closure_len() && gbuf.layer[i].type != CLOSURE_NONE_ID) {
@@ -115,6 +117,7 @@ float lobe_difference(float3 a, float3 b)
       }
       else {
         specular += cl.color;
+        spec_roughness += r * w;
         specular_add += cl.npr.additive;
         specular_weight += w * cl.npr.indirect_weight;
       }
@@ -145,26 +148,31 @@ float lobe_difference(float3 a, float3 b)
   light.specular_indirect = float3(0.0f);
   const int2 trace_size = textureSize(srt.motion_tx, 0);
   const float2 coord = uv * float2(trace_size) - 0.5f;
-  const int2 base = int2(floor(coord));
+  const int2 base = srt.denoise ? int2(floor(coord + 0.5f)) : int2(floor(coord));
   const float2 f = fract(coord);
   const bool scaled = any(notEqual(size, trace_size));
   float weight = 0.0f;
+  float spec_weight = 0.0f;
+  spec_roughness /= max(reduce_add(specular), 1e-8f);
   float visibility = 0.0f;
   float3 motion = float3(0.0f);
   float best_weight = 0.0f;
-  /* A full-size trace needs exactly one read and no spatial filtering. At lower resolutions
-   * reject samples from other surfaces before dividing by the camera material's color. */
-  const int count = reduce_max(diffuse + specular) > 0.0f ? (scaled ? 4 : 1) : 0;
+  /* Reconstruct split lighting in a single gather. Filter illumination, not the albedo
+   * that the NPR graph uses to remodulate it. Glossy reflections need a narrower kernel. */
+  const int count = reduce_max(diffuse + specular) > 0.0f ?
+                        (srt.denoise ? 25 : (scaled ? 4 : 1)) : 0;
   for (int i = 0; i < count; i++) {
-    const int2 offset = int2(i & 1, i >> 1);
-    const int2 p = scaled ? clamp(base + offset, int2(0), trace_size - 1) : px;
+    const int2 offset = srt.denoise ? int2(i % 5, i / 5) - 2 : int2(i & 1, i >> 1);
+    const int2 p = (scaled || srt.denoise) ? clamp(base + offset, int2(0), trace_size - 1) : px;
     const float4 mv = texelFetch(srt.motion_tx, p, 0);
     float w = 1.0f;
+    float spec_kernel = 1.0f;
     float3 diff_scale = float3(1.0f);
     float3 spec_scale = float3(1.0f);
-    if (scaled) {
+    if (scaled || srt.denoise) {
       const float dz = abs(abs(mv.w) - z) / max(z, 0.1f);
-      const float ndot = dot(normal, texelFetch(srt.normal_tx, p, 0).xyz);
+      const float4 nr = texelFetch(srt.normal_tx, p, 0);
+      const float ndot = saturate(dot(normal, nr.xyz));
       if (dz > 0.02f || ndot < 0.7f) {
         continue;
       }
@@ -177,15 +185,27 @@ float lobe_difference(float3 a, float3 b)
       }
       diff_scale = min(diffuse / max(d, float3(1e-8f)), float3(4.0f));
       spec_scale = min(specular / max(s, float3(1e-8f)), float3(4.0f));
-      const float2 bilinear = 1.0f - abs(f - float2(offset));
-      w = bilinear.x * bilinear.y * exp(-80.0f * dz - 4.0f * delta) * ndot;
+      if (srt.denoise) {
+        const float2 step_px = float2(p) - coord;
+        const float d2 = dot(step_px, step_px);
+        w = exp(-0.30f * d2 - 90.0f * dz - 6.0f * delta - 20.0f * (1.0f - ndot));
+        const float sharp = 1.0f - smoothstep(0.04f, 0.65f, spec_roughness);
+        spec_kernel = exp(-sharp * (3.0f * d2 + 96.0f * (1.0f - ndot)) -
+                          8.0f * abs(nr.w - spec_roughness));
+      }
+      else {
+        const float2 bilinear = 1.0f - abs(f - float2(offset));
+        w = bilinear.x * bilinear.y * exp(-80.0f * dz - 4.0f * delta) * ndot;
+      }
     }
     const float4 direct = texelFetch(srt.diffuse_direct_tx, p, 0);
     visibility += direct.a * w;
     light.diffuse_direct += direct.rgb * diff_scale * w;
     light.diffuse_indirect += texelFetch(srt.diffuse_indirect_tx, p, 0).rgb * diff_scale * w;
-    light.specular_direct += texelFetch(srt.specular_direct_tx, p, 0).rgb * spec_scale * w;
-    light.specular_indirect += texelFetch(srt.specular_indirect_tx, p, 0).rgb * spec_scale * w;
+    const float sw = w * spec_kernel;
+    light.specular_direct += texelFetch(srt.specular_direct_tx, p, 0).rgb * spec_scale * sw;
+    light.specular_indirect += texelFetch(srt.specular_indirect_tx, p, 0).rgb * spec_scale * sw;
+    spec_weight += sw;
     weight += w;
     if (w > best_weight) {
       motion = mv.xyz;
@@ -196,8 +216,8 @@ float lobe_difference(float3 a, float3 b)
   passes.store_value(px, rp.shadow_id, weight > 0.0f ? visibility * inv : 1.0f);
   light.diffuse_direct *= inv;
   light.diffuse_indirect *= inv;
-  light.specular_direct *= inv;
-  light.specular_indirect *= inv;
+  light.specular_direct /= max(spec_weight, 1e-8f);
+  light.specular_indirect /= max(spec_weight, 1e-8f);
 
   /* Reproject the split signal, never the final HDR result. Invalid history is explicitly
    * marked by zero age, including sky, emission-only pixels and missing trace samples. */
@@ -216,12 +236,12 @@ float lobe_difference(float3 a, float3 b)
         lobe_difference(rgb9e5_decode(guide.w), specular) < 0.05f)
     {
       const uint4 old = texelFetch(srt.history_tx, int3(prev, 0), 0);
-      age = min(n_age.w * 255.0f + 1.0f, 12.0f);
-      const float direct_rate = 1.0f / min(age, 4.0f);
-      const float spec_rate = 1.0f / min(age, 3.0f + 9.0f * roughness);
+      age = min(n_age.w * 255.0f + 1.0f, 24.0f);
+      const float direct_rate = 1.0f / min(age, 12.0f);
+      const float spec_rate = 1.0f / min(age, 3.0f + 15.0f * spec_roughness);
       light.diffuse_direct = mix(rgb9e5_decode(old.x), light.diffuse_direct, direct_rate);
       light.diffuse_indirect = mix(rgb9e5_decode(old.y), light.diffuse_indirect, 1.0f / age);
-      light.specular_direct = mix(rgb9e5_decode(old.z), light.specular_direct, direct_rate);
+      light.specular_direct = mix(rgb9e5_decode(old.z), light.specular_direct, max(spec_rate, direct_rate));
       light.specular_indirect = mix(rgb9e5_decode(old.w), light.specular_indirect, spec_rate);
     }
   }

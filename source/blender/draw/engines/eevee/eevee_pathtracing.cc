@@ -3679,6 +3679,7 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.bind_texture("transmission_tx", &gbuf_trans_tx_);
   pass.bind_texture("history_tx", &prev_components_tx_);
   pass.push_constant("use_lighting", lighting);
+  pass.push_constant("denoise", temporal);
   pass.push_constant("refraction_layer", refractor);
   pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
   pass.push_constant("weight_albedo",
