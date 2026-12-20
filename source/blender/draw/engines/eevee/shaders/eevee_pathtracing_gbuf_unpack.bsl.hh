@@ -147,6 +147,7 @@ struct UnpackResources {
   float r_trans = 1.0f;
   bool has_spec = false;
   bool has_trans = false;
+  bool has_refraction = false;
   bool is_thin_glass = false;
   float trans_out = 0.0f;
   float ior_out = 1.5f;
@@ -175,7 +176,6 @@ struct UnpackResources {
         trans_col += cl.color;
         trans_out = max(trans_out, max(w, 0.02f));
         has_trans = true;
-        is_thin_glass = false;
       }
       else if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
         spec_col += cl.color;
@@ -193,6 +193,7 @@ struct UnpackResources {
         has_trans = true;
         trans_out = max(trans_out, max(w, 0.02f));
         r_trans = min(r_trans, clamp(cl.data.x, 0.0f, 1.0f));
+        has_refraction = true;
         if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) {
           ior_out = max(cl.data.y, 1.0f);
         }
@@ -239,7 +240,10 @@ struct UnpackResources {
   imageStore(srt.out_spec_img, px, float4(spec_col, ior_out));
   imageStore(srt.out_emis_trans_img, px, float4(sky_or_em, trans_out));
   imageStore(srt.out_motion_img, px, float4(mv_px, mv_z, vz));
-  imageStore(srt.out_trans_img, px, float4(trans_col, is_thin_glass ? 1.0f : 0.0f));
+  /* Negative tags diffuse transmission. Roughness and IOR do not identify the closure. */
+  const float transmission_kind = has_trans && !has_refraction ? -1.0f :
+                                  is_thin_glass ? 1.0f : 0.0f;
+  imageStore(srt.out_trans_img, px, float4(trans_col, transmission_kind));
   const bool valid_ids = (snapped_inst_id < (1u << 24u)) && (snapped_prim_idx < (1u << 24u));
   PathTracingAux hit_aux;
   /* 跨帧 viewZ 重投影：抓柱子/家具后方 3~30px 的遮挡解除带（屏幕边缘检测漏掉的中间新露出区）。

@@ -1687,8 +1687,11 @@ bool pt_intersect_area_light(
 
 float pt_ggx_dist(float ndoth, float alpha2)
 {
-  float denom = ndoth * ndoth * (alpha2 - 1.0f) + 1.0f;
-  return alpha2 / max(PT_PI * denom * denom, 1e-7f);
+  /* A floor on the squared denominator destroys the GGX peak and collapses the BSDF
+   * weight in area-light MIS. Add the positive terms before squaring instead. */
+  float cos2 = saturate(ndoth * ndoth);
+  float denom = (1.0f - cos2) + cos2 * max(alpha2, 1e-10f);
+  return alpha2 / (PT_PI * denom * denom);
 }
 
 float pt_smith_g1(float ndotx, float alpha2)
@@ -1715,7 +1718,7 @@ float pt_eval_bsdf_pdf(float3 n, float3 wo, float3 wi, float3 diff_col, float3 f
   float s2_b = s_b * s_b;
   float k_b = (1.0f - alpha2) * s2_b / max(s2_b + alpha2 * ndotv * ndotv, 1e-7f);
   float t_b = sqrt(alpha2 * (1.0f - ndotv * ndotv) + ndotv * ndotv);
-  float pdf_s = (alpha2 < 1e-5f) ?
+  float pdf_s = (alpha2 == 0.0f) ?
                     0.0f :
                     (pt_ggx_dist(ndoth, alpha2) / max(2.0f * (k_b * ndotv + t_b), 1e-4f));
   return diff_p * pdf_d + (1.0f - diff_p) * pdf_s;
@@ -3791,7 +3794,7 @@ float3 pt_trace_path(float3 orig,
         break;
       }
     }
-    if ((bs.did_refract || (s.trans > 0.5f && s.rough < 0.15f)) && glass_bonus < 10u) {
+    if (bs.did_refract && glass_bonus < 10u) {
       glass_bonus++;
     }
     else {
@@ -4343,7 +4346,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* -----------------------------------------------------------------------
    * 材质分流：窗帘/树叶（Translucent，非玻璃）直接走背向漫反射透射，杜绝 Snell 折射闪烁
    * ----------------------------------------------------------------------- */
-  const bool is_pure_translucent = (trans_w > 0.01f) && (trans_buf.w < 0.5f) && (ior <= 1.001f || roughness > 0.35f);
+  const bool is_pure_translucent = trans_w > 0.01f && trans_buf.w < 0.0f;
   if (!psr_replaced && is_pure_translucent) {
     float3 wi_trans = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -n);
     PtRayCone tc = base_cone;
@@ -4876,8 +4879,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     indir_diff += caustic_diff;
   }
 
-  /* Capture the camera lobes before NRD moves direct light into indirect, or delta glass
-   * into emission. A PSR hit belongs to the camera mirror, never to its reflected material. */
+  /* Capture the camera lobes before NRD combines local lighting with indirect radiance.
+   * A PSR hit belongs to the camera mirror, never to its reflected material. */
   if (npr_components) {
     float3 direct_diff = d_res.local_diff + d_res.sun_diff;
     float3 direct_spec = d_res.local_spec + d_res.sun_spec;
@@ -4900,18 +4903,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     out_pt_npr_specular_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_spec), 1.0f);
   }
 
-  const bool is_delta_glass = (trans_w > 0.5f) && (roughness < 0.15f);
-  const bool bypass_nrd_spec = !dlss_rr_mode && !psr_replaced && is_delta_glass;
-  if (bypass_nrd_spec) {
-    emission += indir_diff + indir_spec;
-    indir_diff = float3(0.0f, 0.0f, 0.0f);
-    indir_spec = float3(0.0f, 0.0f, 0.0f);
-    diff_hitdist = 0.0f;
-    spec_hitdist = 0.0f;
-  }
-
   if (fold_local_into_nrd) {
-    if (!psr_replaced && !is_delta_glass) {
+    if (!psr_replaced) {
       if (pt_max3(d_res.local_diff) > 1e-5f) {
         float w_ld = saturate(pt_luma(d_res.local_diff) /
                               max(pt_luma(indir_diff + d_res.local_diff), 1e-5f));
@@ -4928,12 +4921,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
         indir_spec += d_res.local_spec;
       }
     }
-    else if (is_delta_glass && !psr_replaced) {
-      emission += d_res.local_diff + d_res.local_spec;
-    }
   }
 
-  /* 主视线空间体积积分（放在 bypass_nrd_spec 之后，确保玻璃前方体积雾也能进 NRD 降噪） */
+  /* Primary visibility volume integration. */
   float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
   float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
   float3 rgi_6spp_diff = indir_diff;
