@@ -71,11 +71,13 @@ void RayTraceModule::init()
   data_.thickness = ray_tracing_options_.screen_trace_thickness;
 
   tracing_method_ = RaytraceEEVEE_Method(sce_eevee.ray_tracing_method);
+  const bool pt = inst_.path_tracing.enabled();
+  const bool request_shadows = tracing_method_ == RAYTRACE_EEVEE_METHOD_HARDWARE ?
+                                   (sce_eevee.hardware_raytracing_features & RAYTRACE_EEVEE_HARDWARE_SHADOWS) :
+                                   (ray_tracing_options_.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS);
   hardware_shadows_requested_ = (sce_eevee.flag & SCE_EEVEE_SSR_ENABLED) &&
                                 (sce_eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
-                                (tracing_method_ == RAYTRACE_EEVEE_METHOD_HARDWARE ?
-                                     (sce_eevee.hardware_raytracing_features & RAYTRACE_EEVEE_HARDWARE_SHADOWS) :
-                                     (ray_tracing_options_.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS));
+                                (pt || request_shadows);
   hardware_feature_mask_ = 0;
   data_.hardware_trace_phase = HWRT_TRACE_PHASE_FULL;
   data_.hardware_feature_mask = 0;
@@ -88,8 +90,7 @@ void RayTraceModule::init()
       tracing_method_ = RAYTRACE_EEVEE_METHOD_SCREEN;
     }
   }
-  else if (ELEM(tracing_method_, RAYTRACE_EEVEE_METHOD_SCREEN, RAYTRACE_EEVEE_METHOD_PROBE) &&
-           (ray_tracing_options_.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS) &&
+  else if (hardware_shadows_requested_ &&
            GPU_viewport_hardware_raytracing_support())
   {
     hardware_feature_mask_ = RAYTRACE_EEVEE_HARDWARE_SHADOWS;
@@ -132,6 +133,13 @@ void RayTraceModule::init()
 
 void RayTraceModule::sync()
 {
+  /* A second sync after shader compilation replaces fallback draws with real materials.
+   * Re-evaluate PT visibility demand from the new draws, including on the first F12. */
+  if (inst_.path_tracing.enabled()) {
+    hardware_shadows_requested_ = (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0;
+    hardware_feature_mask_ = hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support() ?
+                                 RAYTRACE_EEVEE_HARDWARE_SHADOWS : 0;
+  }
   hardware_material_passes_.clear();
   forward_receivers_ps_.init();
   shell_geometry_ps_.init();
@@ -527,6 +535,15 @@ void RayTraceModule::report_hardware_shadow_error(const char *reason)
 void RayTraceModule::resolve_shadow_backend()
 {
   hardware_shadow_error_.clear();
+  /* PT traces ordinary lighting itself. Only explicit material queries and forward receivers
+   * need per-light visibility textures. Resolve this before finalizing any replay geometry. */
+  if (inst_.path_tracing.enabled() && !has_forward_hardware_shadows_ &&
+      !inst_.pipelines.deferred.uses_hardware_shadow_prepass() &&
+      !inst_.pipelines.native_shadow_requirement)
+  {
+    hardware_feature_mask_ &= ~uint32_t(RAYTRACE_EEVEE_HARDWARE_SHADOWS);
+    hardware_shadows_requested_ = false;
+  }
   if (!hardware_shadows_requested_) {
     if (!use_hardware_scene()) {
       free_hardware_rt_scene_cache();

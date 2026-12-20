@@ -707,7 +707,7 @@ float3 pt_trace_shadow_trans(
    *    所有 0x02u 多材质物体里的不透明实心墙体/屋顶会彻底对阴影射线隐身，导致全屋穿墙漏光！
    * 3. 只有全场景确认没有任何 0x02u 实例（PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW == 0）时，
    *    才可以安全走 0x01u 极速终止快路径。
-   * 4. 只要进入下方 0xFFu 循环，普通不透明面（0x01u 或 0x02u 物体内的实心槽位）在 step=0
+   * 4. 只要进入下方 0x03u 循环，普通不透明面（0x01u 或 0x02u 物体内的实心槽位）在 step=0
    *    就会立刻 return 0.0f 退出，不会多打射线；保留 4 步也能避免双层玻璃（4 个面）在
    *    b >= 2 时被强行算成全黑实体遮挡。
    * 5. 【同类隐患备忘】：
@@ -736,7 +736,7 @@ float3 pt_trace_shadow_trans(
       return trans;
     }
     PtHit th = pt_trace_ray_ser(
-        scene_as, 0u, 0xFFu, origin, t_cur, dir, max(shadow_max_d, t_cur), false, 0u);
+        scene_as, 0u, 0x03u, origin, t_cur, dir, max(shadow_max_d, t_cur), false, 0u);
     if (!th.hit) {
       return trans;
     }
@@ -1354,7 +1354,7 @@ float pt_trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
   }
   float t_cur = ray_eps;
   for (int step = 0; step < 4; step++) {
-    PtHit th = pt_trace_ray_ser(scene_as, 0u, 0xFFu, origin, t_cur, dir, 1.0e30f, false, 0u);
+    PtHit th = pt_trace_ray_ser(scene_as, 0u, 0x03u, origin, t_cur, dir, 1.0e30f, false, 0u);
     if (!th.hit) {
       return 1.0e30f;
     }

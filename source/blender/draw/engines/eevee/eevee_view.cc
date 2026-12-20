@@ -360,12 +360,11 @@ void ShadingView::render()
                                              TelemetryStageId::MainAmbientOcclusion);
       inst_.ambient_occlusion.render_pass(render_view_);
     }
-
-    {
-      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainForward);
-      inst_.pipelines.forward.render(
-          render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
-    }
+  }
+  {
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainForward);
+    inst_.pipelines.forward.render(
+        render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
   }
   inst_.outline_shell.release();
 

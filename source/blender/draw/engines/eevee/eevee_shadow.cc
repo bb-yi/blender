@@ -1334,6 +1334,7 @@ void ShadowModule::sync_bake_receiver_bounds(const ResourceHandleRange &resource
 void ShadowModule::end_sync()
 {
   const bool use_maps = (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
+                        !inst_.path_tracing.enabled() &&
                         !inst_.raytracing.hardware_shadows_requested();
   const bool enabled_changed = assign_if_different(enabled_, use_maps);
   if (enabled_changed) {

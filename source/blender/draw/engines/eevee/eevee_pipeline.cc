@@ -1891,8 +1891,10 @@ void ForwardLayer::render(View &view,
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry,
                                            TelemetryStageId::MainForwardShadowSetup);
-    inst_.shadows.set_view(view, extent, TelemetryShadowContext::MainView);
-    inst_.shadows.render(view, extent);
+    if (!inst_.path_tracing.enabled()) {
+      inst_.shadows.set_view(view, extent, TelemetryShadowContext::MainView);
+      inst_.shadows.render(view, extent);
+    }
     inst_.shadows.invalidate_node_cache();
   }
   {
@@ -2752,7 +2754,8 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
     material_pass->bind_texture(OBJECT_ID_TEX_SLOT, &buffers.raycast_object_id_tx);
     material_pass->bind_texture(PREPASS_NORMAL_TEX_SLOT, &buffers.raycast_normal_tx);
   }
-  bind_shader_info_hardware_shadow(inst_, *material_pass, shader);
+  const bool needs_shadow = bind_shader_info_hardware_shadow(inst_, *material_pass, shader);
+  has_hardware_shadow_surface_ |= inst_.path_tracing.enabled() && needs_shadow;
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR_REFRACTION)) {
     material_pass->push_constant("npr_background_resolved", &npr_background_resolved_);
   }

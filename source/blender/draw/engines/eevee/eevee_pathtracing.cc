@@ -2247,10 +2247,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       has_moving_instance_ = true;
     }
     current_object_to_world_.add_overwrite(history_key, object_to_world);
-    /* 0x01 bit = opaque shadow caster; transmissive/glass meshes use 0x02 so shadow rays
-     * (mask 0x01) pass cleanly through window panes and wine glasses. */
-    /* 不透明实例必须用 0x01u 而不是 0xFFu，否则 0x02u 射线也会误命中不透明物体！ */
-    const uint8_t vis_mask = has_transmissive_or_alpha ? 0x02u : 0x01u;
+    /* Shadow rays include opaque (1) and alpha (2) casters. Transport rays also see
+     * non-casters (4), so disabling shadows leaves reflections and GI intact. */
+    const uint8_t vis_mask = (ob_ref.object->visibility_flag & OB_HIDE_SHADOW) ?
+                                 0x04u : (has_transmissive_or_alpha ? 0x02u : 0x01u);
     if (has_solid_refractive) {
       has_caustic_glass_ = true;
       for (int c = 0; c < 8; c++) {
@@ -2597,7 +2597,8 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
       has_moving_instance_ = true;
     }
     current_object_to_world_.add_overwrite(hkey, o2w);
-    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, 0x01u);
+    const uint8_t vis_mask = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0x04u : 0x01u;
+    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, vis_mask);
     if (gid.id < 0) {
       continue;
     }
@@ -2608,7 +2609,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     irec.primitive_offset = geometry.primitive_offset;
     irec.primitive_count = tri_count;
     irec.object_id = ob->index + 1;
-    irec.visibility_mask = 0x01u;
+    irec.visibility_mask = vis_mask;
     irec.material_offset = mat_base;
     instances_.append(irec);
   }
