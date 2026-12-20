@@ -964,7 +964,7 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
               ${EXTRA_ARGS} ${_PT_SLANG_OPT}
               -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
       DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" "${PT_SLANG_DIR}/pt_volume.slangh"
-              "${PT_SLANG_DIR}/pt_subsurface.slangh" ${ARGN}
+              "${PT_SLANG_DIR}/pt_subsurface.slangh" "${PT_SLANG_DIR}/pt_light_sampling.slangh" ${ARGN}
       COMMENT "Compiling Slang PT shader: ${OUT_SPV}"
     )
   endmacro()

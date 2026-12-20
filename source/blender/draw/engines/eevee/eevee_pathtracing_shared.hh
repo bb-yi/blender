@@ -136,7 +136,7 @@ struct [[host_shared]] InstanceRecord {
   uint visibility_mask;
   uint flags;
   uint blocker_shadow_set;
-  uint pad1;
+  uint emissive_end; /* Exclusive primitive limit for the mesh light sampler. */
 };
 
 struct [[host_shared]] PrimitiveRecord {
@@ -240,16 +240,9 @@ struct [[host_shared]] LightBVHNode {
 };
 
 struct [[host_shared]] NEEATTileSlot {
-  uint key_lo;          /* 3D 空间哈希键低 32 位 (0 = 空槽) */
-  uint key_hi;          /* 3D 空间哈希键高 32 位 */
-  uint age;             /* 连续未被触达帧数 */
-  uint flags;           /* bit0 = 本帧已触达; bit1 = 已填充有效蓄水池 */
-  float4 cell_pos_r;    /* xyz = 单元代表世界位置, w = cell_radius */
-  float4 cell_norm_pad; /* xyz = 单元代表法线, w = 保留 */
+  /* Uniformly sample these eight slots. Repeated IDs contribute to the conditional PMF. */
   uint4 cand_lights0;   /* 8 个蓄水池槽位灯 ID (0..3) */
   uint4 cand_lights1;   /* (4..7) */
-  float4 cand_weights0; /* 对应无偏 RIS 权重 W (0..3) */
-  float4 cand_weights1; /* (4..7) */
 };
 
 struct [[host_shared]] VolumeRecord {

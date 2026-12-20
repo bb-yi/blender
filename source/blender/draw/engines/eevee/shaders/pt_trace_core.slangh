@@ -74,7 +74,7 @@ struct InstanceRecord {
   uint visibility_mask;
   uint flags;
   uint blocker_shadow_set;
-  uint pad1;
+  uint emissive_end;
 };
 
 struct PrimitiveRecord {
@@ -185,16 +185,8 @@ struct LightBVHNode {
 [[vk::binding(12)]] StructuredBuffer<uint> sun_light_indices_buf;
 
 struct NEEATTileSlot {
-  uint key_lo;
-  uint key_hi;
-  uint age;
-  uint flags;
-  float4 cell_pos_r;
-  float4 cell_norm_pad;
   uint4 cand_lights0;
   uint4 cand_lights1;
-  float4 cand_weights0;
-  float4 cand_weights1;
 };
 [[vk::binding(13)]] RWStructuredBuffer<NEEATTileSlot> neeat_tile_buf;
 
@@ -311,9 +303,10 @@ float pt_tri_lod_const(uint pid, InstanceRecord inst, MaterialRecord mat)
   float2 duv2 = ta.uv2 - ta.uv0;
   float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x) *
                   max(abs(mat.tex_uv_st.x * mat.tex_uv_st.y), 1e-6f);
-  float obj_scale = max(length(inst.o2w_c0.xyz),
-                        max(length(inst.o2w_c1.xyz), length(inst.o2w_c2.xyz)));
-  float world_pa = max(2.0f * primitive_buf[pid].area * obj_scale * obj_scale, 1e-12f);
+  PrimitiveRecord prim = primitive_buf[pid];
+  float3 area_normal = pt_transform_normal(
+      inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal.xyz);
+  float world_pa = max(2.0f * prim.area * length(area_normal), 1e-12f);
   return 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
 }
 
@@ -634,245 +627,7 @@ float pt_pdf_vmf(float3 wi, float3 mu, float kappa)
   return norm * exp(kappa * (dot(mu, wi) - 1.0f));
 }
 
-float pt_bvh_importance(float3 p, LightBVHNode node)
-{
-  float flux = node.bbox_min.w;
-  if (flux <= 0.0f) {
-    return 0.0f;
-  }
-  float3 center = 0.5f * (node.bbox_min.xyz + node.bbox_max.xyz);
-  float r = length(0.5f * (node.bbox_max.xyz - node.bbox_min.xyz));
-  float d = max(length(center - p) - r, 0.1f);
-  return flux / (d * d);
-}
-
-void pt_unwrap_light_cluster(inout uint lid, inout float pdf, inout PtRng rng)
-{
-  if (lid < pt.light_count) {
-    LightRecord lr = light_buf[lid];
-    if (uint(lr.position_type.w) == 6u) {
-      uint m_first = uint(lr.spot_flags.x);
-      uint m_cnt = max(uint(lr.spot_flags.y), 1u);
-      if ((m_first + m_cnt) <= pt.light_count) {
-        uint sub = min(uint(rng.next() * float(m_cnt)), m_cnt - 1u);
-        lid = m_first + sub;
-        pdf *= (1.0f / float(m_cnt));
-      }
-    }
-  }
-}
-
-bool pt_neeat_sample_global(
-    float3 p, inout PtRng rng, out uint out_light_id, out float out_sel_pdf)
-{
-  out_light_id = 0u;
-  out_sel_pdf = 0.0f;
-  if (pt.light_bvh_node_count == 0u) {
-    return false;
-  }
-  float u = rng.next();
-  uint node_idx = 0u;
-  float pdf = 1.0f;
-  for (int depth = 0; depth < 24; depth++) {
-    LightBVHNode node = light_bvh_buf[node_idx];
-    if (node.is_leaf != 0u) {
-      if (node.right_or_count == 0u) {
-        return false;
-      }
-      uint pick = min(uint(u * float(node.right_or_count)), node.right_or_count - 1u);
-      uint lid = light_bvh_indices_buf[node.left_or_first + pick];
-      pdf *= (1.0f / float(node.right_or_count));
-      /* 无论远近永远展开成真实发光三角形，绝不往灯罩包围盒中心打射线自遮挡 */
-      pt_unwrap_light_cluster(lid, pdf, rng);
-      out_light_id = lid;
-      out_sel_pdf = max(pdf, 1e-7f);
-      return true;
-    }
-    float il = pt_bvh_importance(p, light_bvh_buf[node.left_or_first]);
-    float ir = pt_bvh_importance(p, light_bvh_buf[node.right_or_count]);
-    float isum = il + ir;
-    if (isum <= 1e-12f) {
-      return false;
-    }
-    float pl = il / isum;
-    if (u < pl) {
-      u = u / max(pl, 1e-6f);
-      pdf *= pl;
-      node_idx = node.left_or_first;
-    }
-    else {
-      u = (u - pl) / max(1.0f - pl, 1e-6f);
-      pdf *= (1.0f - pl);
-      node_idx = node.right_or_count;
-    }
-  }
-  return false;
-}
-
-float pt_neeat_flux_pdf(uint lid)
-{
-  if (lid >= pt.light_count || pt.light_bvh_node_count == 0u) {
-    return 1e-6f;
-  }
-  float total_flux = max(light_bvh_buf[0].bbox_min.w, 1e-4f);
-  LightRecord l = light_buf[lid];
-  uint ltype = uint(l.position_type.w);
-  float lflux = (ltype == 5u || ltype == 6u) ?
-                    max(l.direction_power.w, 1e-4f) :
-                    max(pt_luma(l.color_radius.rgb) * l.direction_power.w, 1e-4f);
-  return clamp(lflux / total_flux, 1e-7f, 1.0f);
-}
-
-/* 严格移植自 NVIDIA RTXDI-Library ReGIRSampling.hlsli + MathFunctions.hlsli */
-void pt_rtxdi_cartesian_to_spherical(
-    float3 cartesian, out float r, out float azimuth, out float elevation)
-{
-  r = length(cartesian);
-  if (r <= 1e-6f) {
-    azimuth = 0.0f;
-    elevation = 0.0f;
-    return;
-  }
-  cartesian /= r;
-  azimuth = atan2(cartesian.z, cartesian.x);
-  elevation = asin(clamp(cartesian.y, -1.0f, 1.0f));
-}
-
-float pt_rtxdi_regir_get_jitter_scale(float3 worldPos)
-{
-  float3 translatedPos = worldPos - pt.regir_center_cell.xyz;
-  float cellSize = max(pt.regir_center_cell.w, 1e-4f);
-  float distanceToCenter = length(translatedPos) / cellSize;
-  float jitterScale = max(1.0f,
-                          max(pow(max(distanceToCenter, 1e-6f), 1.0f / 3.0f) *
-                                  pt.regir_onion_factors.y,
-                              distanceToCenter * pt.regir_onion_factors.z));
-  return jitterScale * pt.regir_onion_factors.w * cellSize;
-}
-
-int pt_rtxdi_regir_world_pos_to_cell_index(float3 worldPos)
-{
-  float3 translatedPos = worldPos - pt.regir_center_cell.xyz;
-  float r, azimuth, elevation;
-  pt_rtxdi_cartesian_to_spherical(translatedPos, r, azimuth, elevation);
-  azimuth += PT_PI;
-
-  int numLayerGroups = int(pt.regir_onion_factors.x + 0.5f);
-  if (numLayerGroups <= 0) {
-    return -1;
-  }
-  float4 g0_first = regir_onion_buf[0];
-  if (r <= g0_first.x) {
-    return 0;
-  }
-
-  float4 g0 = float4(0.0f);
-  float4 g1 = float4(0.0f);
-  float4 g2 = float4(0.0f);
-  int layerGroupIndex = 0;
-  for (; layerGroupIndex < numLayerGroups; layerGroupIndex++) {
-    g0 = regir_onion_buf[layerGroupIndex * 3 + 0];
-    if (r <= g0.y) {
-      g1 = regir_onion_buf[layerGroupIndex * 3 + 1];
-      g2 = regir_onion_buf[layerGroupIndex * 3 + 2];
-      break;
-    }
-  }
-  if (layerGroupIndex >= numLayerGroups) {
-    return -1;
-  }
-
-  uint layerCount = uint(max(int(g0.w + 0.5f), 1));
-  uint layerIndex = uint(floor(max(0.0f, log(max(r / g0.x, 1.0f)) * g0.z)));
-  layerIndex = min(layerIndex, layerCount - 1u);
-
-  uint ringIndex = uint(floor(abs(elevation) * g1.x + 0.5f));
-  uint ringOffset = uint(max(int(g1.z + 0.5f), 0));
-  uint ringCount = uint(max(int(g1.w + 0.5f), 1));
-  ringIndex = min(ringIndex, ringCount - 1u);
-  float4 ring = regir_onion_buf[24u + ringOffset + ringIndex];
-
-  if ((layerIndex & 1u) != 0u) {
-    azimuth -= ring.x * 0.5f;
-    if (azimuth < 0.0f) {
-      azimuth += 2.0f * PT_PI;
-    }
-  }
-
-  int cellCount = max(int(ring.w + 0.5f), 1);
-  int cellIndex = clamp(int(floor(azimuth * ring.y)), 0, cellCount - 1);
-  int ringCellOffset = int(ring.z + 0.5f);
-  if (elevation < 0.0f && ringIndex > 0u) {
-    ringCellOffset += cellCount;
-  }
-  return cellIndex + ringCellOffset + int(layerIndex) * int(g1.y + 0.5f) + int(g2.z + 0.5f);
-}
-
-bool pt_regir_lookup(
-    float3 pos, float3 normal, float3 cam_pos, inout PtRng rng, out uint out_cell_idx)
-{
-  out_cell_idx = 0xFFFFFFFFu;
-  uint onion_cnt = pt.regir_counts.x;
-  if ((pt.pad0 & PT_DATA_FLAG_USE_REGIR) == 0u || onion_cnt <= 1u) {
-    return false;
-  }
-  float jitter = pt_rtxdi_regir_get_jitter_scale(pos);
-  float3 jpos = pos + float3(rng.next() - 0.5f, rng.next() - 0.5f, rng.next() - 0.5f) * jitter;
-  int cidx = pt_rtxdi_regir_world_pos_to_cell_index(jpos);
-  if (cidx < 0 || uint(cidx) >= onion_cnt) {
-    cidx = pt_rtxdi_regir_world_pos_to_cell_index(pos);
-  }
-  if (cidx >= 0 && uint(cidx) < onion_cnt && neeat_tile_buf[uint(cidx)].flags != 0u) {
-    out_cell_idx = uint(cidx);
-    return true;
-  }
-  return false;
-}
-
-bool pt_regir_sample_cell(uint cell_idx, float u, out uint out_lid, out float out_ris_w)
-{
-  out_lid = 0xFFFFFFFFu;
-  out_ris_w = 0.0f;
-  if (cell_idx >= pt.regir_counts.x) {
-    return false;
-  }
-  NEEATTileSlot c = neeat_tile_buf[cell_idx];
-  uint valid_mask = c.flags;
-  uint s = min(uint(u * 8.0f), 7u);
-  if (((valid_mask >> s) & 1u) == 0u) {
-    return false;
-  }
-  uint ids[8] = {c.cand_lights0.x, c.cand_lights0.y, c.cand_lights0.z, c.cand_lights0.w,
-                 c.cand_lights1.x, c.cand_lights1.y, c.cand_lights1.z, c.cand_lights1.w};
-  float ws[8] = {c.cand_weights0.x, c.cand_weights0.y, c.cand_weights0.z, c.cand_weights0.w,
-                 c.cand_weights1.x, c.cand_weights1.y, c.cand_weights1.z, c.cand_weights1.w};
-  if (ids[s] >= pt.light_count || ws[s] <= 0.0f) {
-    return false;
-  }
-  out_lid = ids[s];
-  out_ris_w = ws[s];
-  return true;
-}
-
-float pt_regir_cell_pdf(uint cell_idx, uint lid)
-{
-  if (cell_idx >= pt.regir_counts.x) {
-    return 0.0f;
-  }
-  NEEATTileSlot c = neeat_tile_buf[cell_idx];
-  uint valid_mask = c.flags;
-  uint ids[8] = {c.cand_lights0.x, c.cand_lights0.y, c.cand_lights0.z, c.cand_lights0.w,
-                 c.cand_lights1.x, c.cand_lights1.y, c.cand_lights1.z, c.cand_lights1.w};
-  float ws[8] = {c.cand_weights0.x, c.cand_weights0.y, c.cand_weights0.z, c.cand_weights0.w,
-                 c.cand_weights1.x, c.cand_weights1.y, c.cand_weights1.z, c.cand_weights1.w};
-  float acc = 0.0f;
-  for (int i = 0; i < 8; i++) {
-    if (((valid_mask >> uint(i)) & 1u) != 0u && ids[i] == lid && ws[i] > 0.0f) {
-      acc += (1.0f / max(ws[i], 1e-4f));
-    }
-  }
-  return acc * 0.125f;
-}
+#include "pt_light_sampling.slangh"
 
 /* 蓝噪序列前置到文件靠前，保证 pt_eval_primary_direct 与主表面采样都能调用且只定义一份 */
 float2 pt_stbn_2d(uint2 px, uint frame, uint salt)
@@ -2097,58 +1852,12 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
     }
   }
 
-  /* 3D ReGIR 世界空间蓄水池 + 全局 LightBVH 无偏双技术 MIS 重采样 */
   if (use_neeat && (neeat_handles_analytical || pt.light_count > pt.analytical_light_count)) {
-    uint win_lid = 0xFFFFFFFFu;
-    float3 win_wi = float3(0.0f, 0.0f, 1.0f);
-    float3 win_irrad = float3(0.0f, 0.0f, 0.0f);
-    float win_sdist = 0.0f;
-    float win_target = 0.0f;
-    float w_sum = 0.0f;
-    uint cand_n = clamp(pt.pt_tuning.y, 2u, 8u);
-    uint cell_idx = 0xFFFFFFFFu;
-    /* 1~4 盏解析灯时解析灯已走确定性采样，避免 ReGIR 被亮解析灯占满而饿死自发光网灯 */
-    bool has_cell = (neeat_handles_analytical || local_analytical == 0u) ?
-                        pt_regir_lookup(hit_p, n, cam_pos, rng, cell_idx) :
-                        false;
-    uint local_c = has_cell ? (cand_n - 1u) : 0u;
-    uint global_c = cand_n - local_c;
-    for (uint c = 0u; c < cand_n; c++) {
-      bool from_cell = (c < local_c);
-      uint cid = 0xFFFFFFFFu;
-      float c_val = 0.0f; /* from_cell 时为 RIS 无偏权重 W；全局时为 c_pdf */
-      bool ok = from_cell ? pt_regir_sample_cell(cell_idx, rng.next(), cid, c_val) : false;
-      if (!ok) {
-        from_cell = false;
-        ok = pt_neeat_sample_global(hit_p, rng, cid, c_val);
-      }
-      if (!ok || (!neeat_handles_analytical && cid < pt.analytical_light_count)) {
-        continue;
-      }
-      float3 cwi, cirrad;
-      float csdist;
-      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
-        continue;
-      }
-      float q_cell = has_cell ? pt_regir_cell_pdf(cell_idx, cid) : 0.0f;
-      float q_glob = pt_neeat_flux_pdf(cid);
-      float w_cell = float(local_c) * q_cell;
-      float w_glob = float(global_c) * q_glob;
-      float mis_s = (from_cell ? w_cell : w_glob) / max(w_cell + w_glob, 1e-9f);
-      float cnt_s = float(from_cell ? local_c : global_c);
-      float target_w = pt_max3(cirrad) * max(dot(n, cwi), 0.0f);
-      float inv_p = from_cell ? c_val : (1.0f / max(c_val, 1e-7f));
-      float cw = (mis_s / max(cnt_s, 1.0f)) * target_w * inv_p;
-      w_sum += cw;
-      if (cw > 0.0f && rng.next() * w_sum <= cw) {
-        win_lid = cid;
-        win_wi = cwi;
-        win_irrad = cirrad;
-        win_sdist = csdist;
-        win_target = target_w;
-      }
-    }
-    if (win_lid < pt.light_count && win_target > 0.0f) {
+    uint win_lid;
+    float3 win_wi, win_irrad;
+    float win_sdist;
+    if (pt_resample_lights(hit_p, n, !neeat_handles_analytical && local_analytical > 0u, eps, rng,
+                           win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
                        pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, true, wl.excluded_shadow_sets) :
@@ -2162,18 +1871,10 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float vdoth_n = saturate(dot(wo, hv));
         float3 spec_f = pt_multi_scatter_specular(a, ndotv, spec_col) * pt_fresnel_schlick(spec_col, vdoth_n);
         float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
-        float mis_nee = 1.0f;
-        if (win_lid >= pt.analytical_light_count) {
-          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2);
-          float p_disc = pt_neeat_flux_pdf(win_lid);
-          float area_l = max(wl.color_radius.a, 1e-6f);
-          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
-          float nee_solid_pdf = float(cand_n) * max(p_disc, 1e-7f) * (win_sdist * win_sdist) / (area_l * cos_e);
-          mis_nee = nee_solid_pdf / max(nee_solid_pdf + bsdf_pdf_l, 1e-6f);
-        }
-        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
-        float3 w_base = str * win_irrad * ndotl * (wrs_scale * mis_nee);
-        pt_accumulate_visibility(res, win_irrad * ndotl * (wrs_scale * mis_nee) *
+        float mis_nee = pt_direct_mis(wl, win_wi, win_sdist,
+                                      pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2));
+        float3 w_base = str * win_irrad * ndotl * mis_nee;
+        pt_accumulate_visibility(res, win_irrad * ndotl * mis_nee *
                                      (diff_col * PT_INV_PI * wl.influence_shadow.x +
                                       spec_brdf * wl.influence_shadow.y), str);
         float3 c_diff = w_base * (diff_col * PT_INV_PI * wl.influence_shadow.x);
@@ -2522,16 +2223,7 @@ bool pt_eval_light_unshadowed(uint lid,
     return false;
   }
 
-  if (ltype == 6u) {
-    /* LightCluster LOD 聚合代理光 */
-    float3 to_l = l.position_type.xyz - hit_p;
-    float d2 = max(dot(to_l, to_l), 1e-4f);
-    out_sdist = sqrt(d2);
-    out_wi = to_l / out_sdist;
-    float cos_c = lerp(0.25f, saturate(dot(-out_wi, l.direction_power.xyz)), l.spot_flags.w);
-    out_irrad = l.color_radius.rgb * (l.spot_flags.z * cos_c / d2);
-  }
-  else if (ltype == 5u) {
+  if (ltype == 5u) {
     float su = sqrt(rng.next());
     float sv = rng.next();
     float3 lp = l.position_type.xyz + l.direction_power.xyz * (1.0f - su) +
@@ -2540,7 +2232,8 @@ bool pt_eval_light_unshadowed(uint lid,
     float d2 = max(dot(to_l, to_l), 1e-4f);
     out_sdist = sqrt(d2);
     out_wi = to_l / out_sdist;
-    float cos_e = saturate(dot(-out_wi, l.area_right.xyz));
+    /* Mesh emission is two-sided, including BSDF hits on back faces. */
+    float cos_e = abs(dot(out_wi, l.area_right.xyz));
     if (cos_e <= 0.0f) {
       return false;
     }
@@ -2701,56 +2394,11 @@ float3 pt_eval_bounce_direct(float3 hit_p,
       }
     }
 
-    /* 2. 3D ReGIR + LightBVH 无偏双技术 MIS（反射/折射/间接弹射均查询自身世界位置） */
-    uint win_lid = 0xFFFFFFFFu;
-    float3 win_wi = float3(0.0f, 0.0f, 1.0f);
-    float3 win_irrad = float3(0.0f, 0.0f, 0.0f);
-    float win_sdist = 0.0f;
-    float win_target = 0.0f;
-    float w_sum = 0.0f;
-
-    uint cand_n = clamp(pt.pt_tuning.y, 2u, 8u);
-    uint cell_idx = 0xFFFFFFFFu;
-    bool has_cell = pt_regir_lookup(hit_p, n, cam_pos, rng, cell_idx);
-    uint local_c = has_cell ? (cand_n - 1u) : 0u;
-    uint global_c = cand_n - local_c;
-    for (uint c = 0u; c < cand_n; c++) {
-      bool from_cell = (c < local_c);
-      uint cid = 0xFFFFFFFFu;
-      float c_val = 0.0f;
-      bool ok = from_cell ? pt_regir_sample_cell(cell_idx, rng.next(), cid, c_val) : false;
-      if (!ok) {
-        from_cell = false;
-        ok = pt_neeat_sample_global(hit_p, rng, cid, c_val);
-      }
-      if (!ok) {
-        continue;
-      }
-      float3 cwi, cirrad;
-      float csdist;
-      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
-        continue;
-      }
-      float q_cell = has_cell ? pt_regir_cell_pdf(cell_idx, cid) : 0.0f;
-      float q_glob = pt_neeat_flux_pdf(cid);
-      float w_cell = float(local_c) * q_cell;
-      float w_glob = float(global_c) * q_glob;
-      float mis_s = (from_cell ? w_cell : w_glob) / max(w_cell + w_glob, 1e-9f);
-      float cnt_s = float(from_cell ? local_c : global_c);
-      float target_w = pt_max3(cirrad) * max(dot(n, cwi), 0.0f);
-      float inv_p = from_cell ? c_val : (1.0f / max(c_val, 1e-7f));
-      float cw = (mis_s / max(cnt_s, 1.0f)) * target_w * inv_p;
-      w_sum += cw;
-      if (cw > 0.0f && rng.next() * w_sum <= cw) {
-        win_lid = cid;
-        win_wi = cwi;
-        win_irrad = cirrad;
-        win_sdist = csdist;
-        win_target = target_w;
-      }
-    }
-
-    if (win_lid < pt.light_count && win_target > 0.0f) {
+    uint win_lid;
+    float3 win_wi, win_irrad;
+    float win_sdist;
+    if (pt_resample_lights(hit_p, n, false, eps, rng,
+                           win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
                        pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
@@ -2772,20 +2420,12 @@ float3 pt_eval_bounce_direct(float3 hit_p,
           float c_val = dc * gc * fc / max(4.0f * ndotl * ndotv, 1e-4f);
           coat_spec = float3(c_val, c_val, c_val);
         }
-        float mis_nee = 1.0f;
-        if (win_lid >= pt.analytical_light_count) {
-          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, f0, a2);
-          float p_disc = pt_neeat_flux_pdf(win_lid);
-          float area_l = max(wl.color_radius.a, 1e-6f);
-          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
-          float nee_solid_pdf = float(cand_n) * max(p_disc, 1e-7f) * (win_sdist * win_sdist) / (area_l * cos_e);
-          mis_nee = nee_solid_pdf / max(nee_solid_pdf + bsdf_pdf_l, 1e-6f);
-        }
-        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
+        float mis_nee = pt_direct_mis(wl, win_wi, win_sdist,
+                                      pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, f0, a2));
         float3 d_diff = win_irrad * ndotl * diff_col * PT_INV_PI *
                         (float3(1.0f, 1.0f, 1.0f) - fres) * wl.influence_shadow.x;
         float3 d_spec = win_irrad * ndotl * (spec_brdf + coat_spec) * wl.influence_shadow.y;
-        total += str * (d_diff + d_spec) * (wrs_scale * mis_nee);
+        total += str * (d_diff + d_spec) * mis_nee;
       }
     }
   }
@@ -3162,7 +2802,6 @@ struct PtHitSurface {
   float3 tan_w;
   float3 bitan_w;
   float3 w_tan_raw;
-  float world_pa;
   float3 base_col;
   float alpha_op;
   float rough;
@@ -3202,10 +2841,9 @@ bool pt_decode_hit_surface(PtHit h,
   }
   s.mat = material_buf[s.mid];
 
-  s.gn = pt_safe_normalize(
-      pt_transform_normal(
-          s.inst.o2w_c0.xyz, s.inst.o2w_c1.xyz, s.inst.o2w_c2.xyz, prim.normal.xyz),
-      -ray_dir);
+  float3 area_normal = pt_transform_normal(
+      s.inst.o2w_c0.xyz, s.inst.o2w_c1.xyz, s.inst.o2w_c2.xyz, prim.normal.xyz);
+  s.gn = pt_safe_normalize(area_normal, -ray_dir);
   s.front_face = dot(s.gn, ray_dir) < 0.0f;
   s.off_n = s.front_face ? s.gn : -s.gn;
   float3 b3 = float3(1.0f - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
@@ -3225,10 +2863,6 @@ bool pt_decode_hit_surface(PtHit h,
   s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
   s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
 
-  float obj_scale = max(length(s.inst.o2w_c0.xyz),
-                        max(length(s.inst.o2w_c1.xyz), length(s.inst.o2w_c2.xyz)));
-  s.world_pa = max(2.0f * prim.area * obj_scale * obj_scale, 1e-12f);
-
   bool need_uv = full_shade || (s.mat.tex_indices0.x >= 0) || (s.mat.tex_indices1.y >= 0) ||
                  ((s.mat.flags & PT_MAT_FLAG_IS_HAIR) != 0u);
   float2 hit_uv = float2(0.0f, 0.0f);
@@ -3242,7 +2876,8 @@ bool pt_decode_hit_surface(PtHit h,
     float2 duv2 = ta.uv2 - ta.uv0;
     float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x) *
                     max(abs(s.mat.tex_uv_st.x * s.mat.tex_uv_st.y), 1e-6f);
-    tri_lod = 0.5f * log2(max(uv_area, 1e-12f) / s.world_pa);
+    float world_pa = max(2.0f * prim.area * length(area_normal), 1e-12f);
+    tri_lod = 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
 
     s.w_tan_raw = s.inst.o2w_c0.xyz * ta.tangent.x + s.inst.o2w_c1.xyz * ta.tangent.y +
                   s.inst.o2w_c2.xyz * ta.tangent.z;
@@ -3677,20 +3312,7 @@ float3 pt_trace_path(float3 orig,
       out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
     }
 
-    float emis_mis = 1.0f;
-    float em_luma = asfloat(s.mat.surface_grid.w);
-    if (prev_bsdf_pdf > 0.0f && em_luma > 1e-2f &&
-        (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u &&
-        pt.light_bvh_node_count > 0u && pt.light_count > pt.analytical_light_count)
-    {
-      float total_flux = max(light_bvh_buf[0].bbox_min.w, 1e-4f);
-      float world_tri_area = max(0.5f * s.world_pa, 1e-7f);
-      float p_flux = clamp((world_tri_area * PT_PI * em_luma) / total_flux, 1e-7f, 1.0f);
-      float cos_e = max(abs(dot(s.gn, dir)), 1e-3f);
-      float nee_solid_pdf = float(clamp(pt.pt_tuning.y, 2u, 8u)) * p_flux * (h.t * h.t) /
-                            max(world_tri_area * cos_e, 1e-7f);
-      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
-    }
+    float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
     accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
     float3 wo = -dir;
     bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
@@ -5281,19 +4903,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
       continue;
     }
 
-    float emis_mis = 1.0f;
-    float em_luma = asfloat(s.mat.surface_grid.w);
-    if (prev_bsdf_pdf > 0.0f && em_luma > 1e-2f &&
-        (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u &&
-        pt.light_bvh_node_count > 0u && pt.light_count > pt.analytical_light_count)
-    {
-      float total_flux = max(light_bvh_buf[0].bbox_min.w, 1e-4f);
-      float world_tri_area = max(0.5f * s.world_pa, 1e-7f);
-      float p_flux = clamp((world_tri_area * PT_PI * em_luma) / total_flux, 1e-7f, 1.0f);
-      float nee_solid_pdf = float(clamp(pt.pt_tuning.y, 2u, 8u)) * p_flux * (h.t * h.t) /
-                            max(world_tri_area * max(abs(dot(s.gn, dir)), 1e-3f), 1e-7f);
-      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
-    }
+    float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
 
     float3 wo = -dir;
     bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&

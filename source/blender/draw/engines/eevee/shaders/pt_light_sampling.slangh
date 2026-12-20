@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+float pt_bvh_importance(float3 p, LightBVHNode node)
+{
+  float flux = node.bbox_min.w;
+  if (flux <= 0.0f) {
+    return 0.0f;
+  }
+  float3 center = 0.5f * (node.bbox_min.xyz + node.bbox_max.xyz);
+  float r = length(0.5f * (node.bbox_max.xyz - node.bbox_min.xyz));
+  float d = max(length(center - p) - r, 0.1f);
+  return flux / (d * d);
+}
+
+void pt_unwrap_light_cluster(inout uint lid, inout float pdf, inout PtRng rng)
+{
+  if (lid < pt.light_count) {
+    LightRecord lr = light_buf[lid];
+    if (uint(lr.position_type.w) == 6u) {
+      uint m_first = uint(lr.spot_flags.x);
+      uint m_cnt = max(uint(lr.spot_flags.y), 1u);
+      if ((m_first + m_cnt) <= pt.light_count) {
+        uint sub = min(uint(rng.next() * float(m_cnt)), m_cnt - 1u);
+        lid = m_first + sub;
+        pdf *= (1.0f / float(m_cnt));
+      }
+    }
+  }
+}
+
+bool pt_neeat_sample_global(
+    float3 p, bool mesh_only, inout PtRng rng, out uint out_light_id, out float out_sel_pdf)
+{
+  out_light_id = 0u;
+  out_sel_pdf = 0.0f;
+  if (pt.light_bvh_node_count == 0u) {
+    return false;
+  }
+  float u = rng.next();
+  /* When primary analytic lights have already been evaluated, sample only the mesh
+   * subtree. Its root is the right child when both types are present. */
+  uint node_idx = mesh_only && pt.analytical_light_count > pt.sun_light_count ?
+                      light_bvh_buf[0].right_or_count : 0u;
+  float pdf = 1.0f;
+  for (int depth = 0; depth < 24; depth++) {
+    LightBVHNode node = light_bvh_buf[node_idx];
+    if (node.is_leaf != 0u) {
+      if (node.right_or_count == 0u) {
+        return false;
+      }
+      uint pick = min(uint(u * float(node.right_or_count)), node.right_or_count - 1u);
+      uint lid = light_bvh_indices_buf[node.left_or_first + pick];
+      pdf *= (1.0f / float(node.right_or_count));
+      /* 无论远近永远展开成真实发光三角形，绝不往灯罩包围盒中心打射线自遮挡 */
+      pt_unwrap_light_cluster(lid, pdf, rng);
+      out_light_id = lid;
+      out_sel_pdf = pdf;
+      return true;
+    }
+    float il = pt_bvh_importance(p, light_bvh_buf[node.left_or_first]);
+    float ir = pt_bvh_importance(p, light_bvh_buf[node.right_or_count]);
+    float isum = il + ir;
+    if (isum <= 1e-12f) {
+      return false;
+    }
+    float pl = il / isum;
+    if (u < pl) {
+      u = u / max(pl, 1e-6f);
+      pdf *= pl;
+      node_idx = node.left_or_first;
+    }
+    else {
+      u = (u - pl) / max(1.0f - pl, 1e-6f);
+      pdf *= (1.0f - pl);
+      node_idx = node.right_or_count;
+    }
+  }
+  return false;
+}
+
+/* 严格移植自 NVIDIA RTXDI-Library ReGIRSampling.hlsli + MathFunctions.hlsli */
+void pt_rtxdi_cartesian_to_spherical(
+    float3 cartesian, out float r, out float azimuth, out float elevation)
+{
+  r = length(cartesian);
+  if (r <= 1e-6f) {
+    azimuth = 0.0f;
+    elevation = 0.0f;
+    return;
+  }
+  cartesian /= r;
+  azimuth = atan2(cartesian.z, cartesian.x);
+  elevation = asin(clamp(cartesian.y, -1.0f, 1.0f));
+}
+
+float pt_rtxdi_regir_get_jitter_scale(float3 worldPos)
+{
+  float3 translatedPos = worldPos - pt.regir_center_cell.xyz;
+  float cellSize = max(pt.regir_center_cell.w, 1e-4f);
+  float distanceToCenter = length(translatedPos) / cellSize;
+  float jitterScale = max(1.0f,
+                          max(pow(max(distanceToCenter, 1e-6f), 1.0f / 3.0f) *
+                                  pt.regir_onion_factors.y,
+                              distanceToCenter * pt.regir_onion_factors.z));
+  return jitterScale * pt.regir_onion_factors.w * cellSize;
+}
+
+int pt_rtxdi_regir_world_pos_to_cell_index(float3 worldPos)
+{
+  float3 translatedPos = worldPos - pt.regir_center_cell.xyz;
+  float r, azimuth, elevation;
+  pt_rtxdi_cartesian_to_spherical(translatedPos, r, azimuth, elevation);
+  azimuth += PT_PI;
+
+  int numLayerGroups = int(pt.regir_onion_factors.x + 0.5f);
+  if (numLayerGroups <= 0) {
+    return -1;
+  }
+  float4 g0_first = regir_onion_buf[0];
+  if (r <= g0_first.x) {
+    return 0;
+  }
+
+  float4 g0 = float4(0.0f);
+  float4 g1 = float4(0.0f);
+  float4 g2 = float4(0.0f);
+  int layerGroupIndex = 0;
+  for (; layerGroupIndex < numLayerGroups; layerGroupIndex++) {
+    g0 = regir_onion_buf[layerGroupIndex * 3 + 0];
+    if (r <= g0.y) {
+      g1 = regir_onion_buf[layerGroupIndex * 3 + 1];
+      g2 = regir_onion_buf[layerGroupIndex * 3 + 2];
+      break;
+    }
+  }
+  if (layerGroupIndex >= numLayerGroups) {
+    return -1;
+  }
+
+  uint layerCount = uint(max(int(g0.w + 0.5f), 1));
+  uint layerIndex = uint(floor(max(0.0f, log(max(r / g0.x, 1.0f)) * g0.z)));
+  layerIndex = min(layerIndex, layerCount - 1u);
+
+  uint ringIndex = uint(floor(abs(elevation) * g1.x + 0.5f));
+  uint ringOffset = uint(max(int(g1.z + 0.5f), 0));
+  uint ringCount = uint(max(int(g1.w + 0.5f), 1));
+  ringIndex = min(ringIndex, ringCount - 1u);
+  float4 ring = regir_onion_buf[24u + ringOffset + ringIndex];
+
+  if ((layerIndex & 1u) != 0u) {
+    azimuth -= ring.x * 0.5f;
+    if (azimuth < 0.0f) {
+      azimuth += 2.0f * PT_PI;
+    }
+  }
+
+  int cellCount = max(int(ring.w + 0.5f), 1);
+  int cellIndex = clamp(int(floor(azimuth * ring.y)), 0, cellCount - 1);
+  int ringCellOffset = int(ring.z + 0.5f);
+  if (elevation < 0.0f && ringIndex > 0u) {
+    ringCellOffset += cellCount;
+  }
+  return cellIndex + ringCellOffset + int(layerIndex) * int(g1.y + 0.5f) + int(g2.z + 0.5f);
+}
+
+bool pt_regir_lookup(
+    float3 pos, inout PtRng rng, out uint out_cell_idx)
+{
+  out_cell_idx = 0xFFFFFFFFu;
+  uint onion_cnt = pt.regir_counts.x;
+  if ((pt.pad0 & PT_DATA_FLAG_USE_REGIR) == 0u || onion_cnt <= 1u) {
+    return false;
+  }
+  float jitter = pt_rtxdi_regir_get_jitter_scale(pos);
+  float3 jpos = pos + float3(rng.next() - 0.5f, rng.next() - 0.5f, rng.next() - 0.5f) * jitter;
+  int cidx = pt_rtxdi_regir_world_pos_to_cell_index(jpos);
+  if (cidx < 0 || uint(cidx) >= onion_cnt) {
+    cidx = pt_rtxdi_regir_world_pos_to_cell_index(pos);
+  }
+  if (cidx >= 0 && uint(cidx) < onion_cnt) {
+    out_cell_idx = uint(cidx);
+    return true;
+  }
+  return false;
+}
+
+/* Both directions of mesh-light MIS use the same area density. The flux proxy is
+ * independent of the sampled texel. The triangle area cancels analytically. */
+float pt_mesh_light_pdf(float luminance, float distance, float cosine)
+{
+  float flux = max(light_bvh_buf[0].bbox_min.w, 1e-12f);
+  float draws = float(clamp(pt.pt_tuning.y, 2u, 8u));
+  return draws * PT_PI * luminance * distance * distance / (flux * max(abs(cosine), 1e-6f));
+}
+
+float pt_emission_mis(float bsdf_pdf, MaterialRecord mat, InstanceRecord inst,
+                      uint prim_idx, float distance, float cosine)
+{
+  float luminance = asfloat(mat.surface_grid.w);
+  if (bsdf_pdf <= 0.0f || luminance <= 1e-2f || prim_idx >= inst.emissive_end ||
+      (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) == 0u || pt.light_bvh_node_count == 0u) {
+    return 1.0f;
+  }
+  return bsdf_pdf / (bsdf_pdf + pt_mesh_light_pdf(luminance, distance, cosine));
+}
+
+float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf)
+{
+  if (uint(light.position_type.w) != 5u) {
+    return 1.0f;
+  }
+  float pdf = pt_mesh_light_pdf(pt_luma(light.color_radius.rgb), distance, dot(wi, light.area_right.xyz));
+  return pdf / max(pdf + bsdf_pdf, 1e-20f);
+}
+
+/* Condition on the populated cell. Its actual discrete distribution is the frequency
+ * of each ID, including duplicates. Invalid slots are null draws. The global draw
+ * always has full support. A shared flux heuristic splits work between the two,
+ * while each estimator divides by its own sampling density. */
+bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, inout PtRng rng,
+                        out uint lid, out float3 wi, out float3 irrad, out float distance)
+{
+  lid = 0xFFFFFFFFu;
+  wi = irrad = float3(0.0f);
+  distance = 0.0f;
+  uint count = clamp(pt.pt_tuning.y, 2u, 8u);
+  uint cell_idx;
+  bool use_cell = !mesh_only && pt_regir_lookup(p, rng, cell_idx);
+  uint local_count = use_cell ? count - 1u : 0u;
+  uint global_count = count - local_count;
+  NEEATTileSlot cell = (NEEATTileSlot)0;
+  if (use_cell) {
+    cell = neeat_tile_buf[cell_idx];
+  }
+  float sum = 0.0f;
+  float selected = 0.0f;
+  for (uint i = 0u; i < count; i++) {
+    bool local = i < local_count;
+    uint id;
+    float global_pdf = 0.0f;
+    if (local) {
+      uint slot = min(uint(rng.next() * 8.0f), 7u);
+      id = slot < 4u ? cell.cand_lights0[slot] : cell.cand_lights1[slot - 4u];
+    }
+    else if (!pt_neeat_sample_global(p, mesh_only, rng, id, global_pdf)) {
+      continue;
+    }
+    float3 direction, radiance;
+    float dist;
+    if (id >= pt.light_count || !pt_eval_light_unshadowed(id, p, n, rng, direction, radiance, dist) ||
+        dist <= eps) {
+      continue;
+    }
+    float inv_density = 1.0f / max(float(global_count) * global_pdf, 1e-20f);
+    if (use_cell) {
+      float matches = 0.0f;
+      for (uint j = 0u; j < 4u; j++) {
+        matches += (cell.cand_lights0[j] == id ? 1.0f : 0.0f) +
+                   (cell.cand_lights1[j] == id ? 1.0f : 0.0f);
+      }
+      LightRecord light = light_buf[id];
+      float flux = light.direction_power.w;
+      if (id < pt.analytical_light_count) {
+        flux *= pt_luma(light.color_radius.rgb);
+      }
+      float proxy = max(flux, 1e-4f) / max(light_bvh_buf[0].bbox_min.w, 1e-12f);
+      float denom = float(local_count) * matches * 0.125f + float(global_count) * proxy;
+      inv_density = (local ? 1.0f : proxy / max(global_pdf, 1e-20f)) / denom;
+    }
+    float target = pt_max3(radiance) * saturate(dot(n, direction));
+    float weight = target * inv_density;
+    sum += weight;
+    if (weight > 0.0f && rng.next() * sum <= weight) {
+      lid = id;
+      wi = direction;
+      irrad = radiance;
+      distance = dist;
+      selected = target;
+    }
+  }
+  if (selected <= 0.0f) {
+    return false;
+  }
+  irrad *= sum / selected;
+  return true;
+}

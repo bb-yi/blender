@@ -184,9 +184,6 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
   NEEATTileSlot cell = {};
   cell.cand_lights0 = uint4(0xFFFFFFFFu);
   cell.cand_lights1 = uint4(0xFFFFFFFFu);
-  cell.cand_weights0 = float4(0.0f);
-  cell.cand_weights1 = float4(0.0f);
-  cell.flags = 0u;
 
   const float4 cell_cwr = regir_onion_cell_to_world(srt, int(idx));
   if (cell_cwr.w < 0.0f ||
@@ -197,7 +194,6 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
     return;
   }
 
-  cell.cell_pos_r = cell_cwr;
   const float3 cpos = cell_cwr.xyz;
   const float crad = cell_cwr.w;
   const uint frame = srt.pathtracing_data.neeat_params.w;
@@ -205,14 +201,11 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
 
   uint ids[8] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
                  0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-  float ws[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  uint valid_bits = 0u;
   const uint M = 4u;
 
-  /* 严格遵循 Ultra+ ReGIR 1.3：每帧全量从头重建、无邻格共享槽、每槽带 Valid Bit */
+  /* Invalid slots retain the sentinel and count as zero-contribution draws. */
   for (uint s_idx = 0u; s_idx < 8u; s_idx++) {
     uint win_lid = 0xFFFFFFFFu;
-    float win_target = 0.0f;
     float w_sum = 0.0f;
 
     for (uint m = 0u; m < M; m++) {
@@ -296,7 +289,7 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
       float target = 0.0f;
 
       if (lt == 5u) {
-        const float cos_e = saturate(dot(-wi, l.area_right.xyz));
+        const float cos_e = abs(dot(wi, l.area_right.xyz));
         if (cos_e > 0.0f) {
           target = regir_luma(l.color_radius.rgb) *
                    (max(l.color_radius.a, 1e-6f) * cos_e / d2_eff);
@@ -337,22 +330,14 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
       w_sum += cw;
       if (regir_rand(rng) * w_sum <= cw) {
         win_lid = cid;
-        win_target = target;
       }
     }
 
-    if (win_lid < srt.pathtracing_data.light_count && win_target > 1e-8f) {
-      ids[s_idx] = win_lid;
-      ws[s_idx] = min(w_sum / (float(M) * win_target), 1.0e7f);
-      valid_bits |= (1u << s_idx);
-    }
+    ids[s_idx] = win_lid;
   }
 
-  cell.flags = valid_bits;
   cell.cand_lights0 = uint4(ids[0], ids[1], ids[2], ids[3]);
   cell.cand_lights1 = uint4(ids[4], ids[5], ids[6], ids[7]);
-  cell.cand_weights0 = float4(ws[0], ws[1], ws[2], ws[3]);
-  cell.cand_weights1 = float4(ws[4], ws[5], ws[6], ws[7]);
   srt.neeat_tile_buf[idx] = cell;
   if (gid.x == 0u && srt.pathtracing_data.neeat_params.z == 0xFFFFFFFFu) {
     imageStore(srt.sync_img, int2(0, 0), float4(0.0f));

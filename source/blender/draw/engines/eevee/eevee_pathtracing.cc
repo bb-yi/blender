@@ -2599,6 +2599,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         lrec.area_up = float4(float(instance_id), float(tri_index), 0.0f, 0.0f);
         lrec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
         emissive_lights_.append(lrec);
+        instances_[instance_id].emissive_end = uint(tri_index) + 1;
       }
 
       const uint inst_em_count = uint(emissive_lights_.size()) - inst_em_start;
@@ -2894,7 +2895,11 @@ uint PathTracingModule::build_light_bvh_recursive(int start, int end)
   node.cone_axis = float4(axis_len > 1e-6f ? (axis_sum / axis_len) : float3(0.0f, 0.0f, 1.0f),
                           -1.0f);
 
-  if (count <= 4) {
+  /* Keep a separate entry to the mesh lights. Primary shading already samples small
+   * sets of analytic lights exhaustively, so drawing those again wastes candidates. */
+  const int analytic_count = int(data_buf_.analytical_light_count) - int(sun_light_indices_.size());
+  const bool split_types = node_idx == 0u && analytic_count > 0 && analytic_count < count;
+  if (!split_types && count <= 4) {
     node.is_leaf = 1u;
     node.left_or_first = uint(light_bvh_indices_.size());
     node.right_or_count = uint(count);
@@ -2908,12 +2913,15 @@ uint PathTracingModule::build_light_bvh_recursive(int start, int end)
   const float3 ext = cmax - cmin;
   const int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : ((ext.y >= ext.z) ? 1 : 2);
   const float mid_val = 0.5f * (cmin[axis] + cmax[axis]);
-  auto mid_it = std::partition(local_light_bounds_.begin() + start,
-                               local_light_bounds_.begin() + end,
-                               [&](const LocalLightBounds &b) { return b.centroid[axis] < mid_val; });
-  int mid = int(mid_it - local_light_bounds_.begin());
-  if (mid == start || mid == end) {
-    mid = start + count / 2;
+  int mid = analytic_count;
+  if (!split_types) {
+    auto mid_it = std::partition(local_light_bounds_.begin() + start,
+                                 local_light_bounds_.begin() + end,
+                                 [&](const LocalLightBounds &b) { return b.centroid[axis] < mid_val; });
+    mid = int(mid_it - local_light_bounds_.begin());
+    if (mid == start || mid == end) {
+      mid = start + count / 2;
+    }
   }
 
   node.is_leaf = 0u;
@@ -3349,6 +3357,7 @@ void PathTracingModule::end_sync()
       lighting_hash = hash_bytes(lighting_hash, &l.position_type.w, sizeof(float));
       /* 功率变化必须进 hash，否则调亮/调暗后 SHaRC/NRD 留旧亮度残影几十帧。 */
       lighting_hash = hash_bytes(lighting_hash, &l.direction_power.w, sizeof(float));
+      lighting_hash = hash_bytes(lighting_hash, &l.fade_inverse_range, sizeof(float));
       lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
       lighting_hash = hash_bytes(lighting_hash, &l.influence_shadow, sizeof(l.influence_shadow));
       lighting_hash = hash_bytes(
