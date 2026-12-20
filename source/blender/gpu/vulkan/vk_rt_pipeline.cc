@@ -528,6 +528,9 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 
   /* 写入当前帧描述符与 RenderGraph 图像访问记录 */
   Vector<VkWriteDescriptorSet> writes;
+  render_graph::VKResourceAccessInfo access_info;
+  access_info.buffers.append(
+      {unwrap(*b.tlas).vk_buffer(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR});
   VkAccelerationStructureKHR tlas_handle = unwrap(*b.tlas).vk_acceleration_structure();
   VkWriteDescriptorSetAccelerationStructureKHR as_write = {
       VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_handle};
@@ -543,6 +546,7 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 
   VKUniformBuffer *vk_ubo = static_cast<VKUniformBuffer *>(b.pathtracing_data);
   vk_ubo->ensure_updated();
+  access_info.buffers.append({vk_ubo->resource(), VK_ACCESS_UNIFORM_READ_BIT});
   VkDescriptorBufferInfo ubo_info = {vk_ubo->vk_handle(), 0, vk_ubo->size_in_bytes()};
   {
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -562,13 +566,18 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
     w.dstBinding = (i < 14) ? uint32_t(2 + i) : uint32_t(32 + (i - 14));
+    /* RWStructuredBuffer slots in pt_trace_core.slangh, shared by training and tracing. */
+    VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
+    if (ELEM(w.dstBinding, 6u, 7u, 9u, 13u, 15u, 32u, 35u)) {
+      access |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    access_info.buffers.append({vk_ssbo->resource(), access});
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     w.pBufferInfo = &ssbo_infos[i];
     writes.append(w);
   }
 
-  render_graph::VKResourceAccessInfo access_info;
   Vector<VkDescriptorImageInfo> samp_infos(b.samplers.size());
   for (int i = 0; i < b.samplers.size(); i++) {
     VKTexture *vk_tex = unwrap(b.samplers[i]);

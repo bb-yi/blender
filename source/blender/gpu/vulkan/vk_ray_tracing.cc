@@ -260,46 +260,45 @@ void VKTopLevelAS::build()
       &max_primitive_count_,
       &vk_acceleration_structure_build_sizes_info);
 
-  /* Allocate acceleration structure + backing buffer */
-  if (buffer_.is_allocated()) {
-    buffer_.free();
+  /* update_instance() cannot change the primitive count or geometry layout. Refit in place so
+   * the render graph can order the write against the previous frame's ray queries. */
+  if (!do_update) {
+    buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                   VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                   0,
+                   1.0f,
+                   false,
+                   name_get());
+    BLI_assert(buffer_.is_allocated());
+
+    VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+        nullptr,
+        0,
+        buffer_.vk_handle(),
+        0,
+        vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+        VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        0};
+    device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
+                                                      &vk_acceleration_structure_create_info,
+                                                      nullptr,
+                                                      &vk_acceleration_structure_);
+    BLI_assert(vk_acceleration_structure_ != VK_NULL_HANDLE);
+    debug::object_label(vk_acceleration_structure_, name_get());
+
+    BLI_assert(vk_device_address_ == 0);
+    VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        nullptr,
+        vk_acceleration_structure_,
+    };
+    vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+        device.vk_handle(), &vk_acceleration_structure_device_address_info);
+    BLI_assert(vk_device_address_ != 0);
   }
-  buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                 0,
-                 1.0f,
-                 false,
-                 name_get());
-  BLI_assert(buffer_.is_allocated());
-
-  VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
-      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-      nullptr,
-      0,
-      buffer_.vk_handle(),
-      0,
-      vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-      VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-      0};
-  device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
-                                                    &vk_acceleration_structure_create_info,
-                                                    nullptr,
-                                                    &vk_acceleration_structure_);
-  BLI_assert(vk_acceleration_structure_ != VK_NULL_HANDLE);
-  debug::object_label(vk_acceleration_structure_, name_get());
-
-  BLI_assert((do_update && vk_device_address_ != 0) || (!do_update && vk_device_address_ == 0));
-  vk_device_address_ = 0;
-  VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
-      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-      nullptr,
-      vk_acceleration_structure_,
-  };
-  vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
-      device.vk_handle(), &vk_acceleration_structure_device_address_info);
-  BLI_assert(vk_device_address_ != 0);
 
   /* Create scratch space for building */
   /* TODO: Only create when size differs from previous allocation. */
@@ -327,9 +326,6 @@ void VKTopLevelAS::build()
 
   render_graph::VKRenderGraph &render_graph = context.render_graph();
   render_graph.add_node(build_acceleration_structure_info_);
-  if (old_acceleration_structure) {
-    context.discard_pool.discard_acceleration_structure(old_acceleration_structure);
-  }
   is_dirty_ = false;
 }
 

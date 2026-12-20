@@ -29,7 +29,7 @@ class VKRTDispatchNode : public VKNodeInfo<VKNodeType::RT_DISPATCH,
                                            VKRTDispatchCreateInfo,
                                            VKRTDispatchData,
                                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                           VKResourceType::IMAGE> {
+                                           VKResourceType::IMAGE | VKResourceType::BUFFER> {
  public:
   template<typename Node, typename Storage>
   static void set_node_data(Node &node, Storage & /*storage*/, const CreateInfo &create_info)

@@ -71,8 +71,14 @@ class VKBuildAccelerationStructureNode
 
     ResourceWithStamp dst_acceleration_structure = resources.get_buffer_and_increase_stamp(
         create_info.dst_acceleration_structure);
-    links.buffers.append(
-        {dst_acceleration_structure, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR});
+    VkAccessFlags access = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    const auto &build = create_info.node_data.vk_acceleration_structure_build_geometry_info;
+    if (build.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR &&
+        build.srcAccelerationStructure == build.dstAccelerationStructure)
+    {
+      access |= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    }
+    links.buffers.append({dst_acceleration_structure, access});
 
     ResourceWithStamp scratch_buffer = resources.get_buffer_and_increase_stamp(
         create_info.scratch_buffer);

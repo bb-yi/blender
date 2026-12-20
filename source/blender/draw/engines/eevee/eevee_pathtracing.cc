@@ -1236,7 +1236,7 @@ static Map<uint32_t, AnimRenderCache> *g_anim_render_cache =
 static const void *anim_nrd_viewport_key(uint32_t scene_uid)
 {
   /* 最低位置 1，避免与任何真实内存对齐的 PathTracingModule* 地址冲突。 */
-  return reinterpret_cast<const void *>(uintptr_t(scene_uid) | 1ULL);
+  return reinterpret_cast<const void *>((uintptr_t(scene_uid) << 1u) | 1u);
 }
 
 }  // namespace
@@ -1777,11 +1777,6 @@ void PathTracingModule::begin_sync()
   materials_.append(default_material);
   material_names_.append("<default>");
   material_is_fallback_.append(1);
-
-  if (tlas_) {
-    retired_tlas_.append({std::move(tlas_), 4});
-  }
-  tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
 }
 
 void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
@@ -2107,62 +2102,28 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
    * order so `primitive_index` from the ray query indexes the matching normal/material.
    * Keyed by Mesh* so Alt+D, Collection Instances, and Geometry Nodes instances reuse one BLAS. */
   ObjectGeometry &geometry = geometry_.lookup_or_add(mesh, ObjectGeometry{});
-  const bool topology_changed = geometry.mesh != mesh ||
-                                geometry.corner_tris != corner_tris.data() ||
-                                geometry.cached_tri_count != triangle_count ||
-                                !geometry.blas;
-  const bool deformed_only = !topology_changed && (geometry.positions != positions.data());
-  if (topology_changed) {
-    if (geometry.blas || geometry.vertex_buffer || geometry.index_buffer) {
-      retired_geometry_.append({std::move(geometry.blas),
-                                std::move(geometry.vertex_buffer),
-                                std::move(geometry.index_buffer),
-                                4});
-    }
-    geometry = ObjectGeometry{};
-    geometry.mesh = mesh;
-    geometry.positions = positions.data();
-    geometry.corner_tris = corner_tris.data();
-    geometry.cached_tri_count = triangle_count;
-
-    const int vertex_count = triangle_count * 3;
-    const GPUVertFormat format = GPU_vertformat_from_attribute(
-        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
-    geometry.vertex_buffer->allocate(vertex_count);
-    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
-    float3 lmin(1e30f), lmax(-1e30f);
-    for (const int tri_index : corner_tris.index_range()) {
-      const int3 &tri = corner_tris[tri_index];
-      for (int k = 0; k < 3; k++) {
-        const float3 &p = positions[corner_verts[k == 0 ? tri.x : (k == 1 ? tri.y : tri.z)]];
-        verts[tri_index * 3 + k] = p;
-        lmin = math::min(lmin, p);
-        lmax = math::max(lmax, p);
+  const bool first_use_this_sync = geometry.last_used_sync != sync_id_;
+  const bool geometry_dirty = first_use_this_sync &&
+                              (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY);
+  const bool update_geometry = geometry_dirty || geometry.positions != positions.data() ||
+                               geometry.corner_tris != corner_tris.data() ||
+                               geometry.cached_tri_count != triangle_count || !geometry.blas;
+  if (update_geometry) {
+    if (geometry.cached_tri_count != triangle_count || geometry.mesh != mesh) {
+      if (geometry.blas) {
+        retired_geometry_.append({std::move(geometry.blas),
+                                  std::move(geometry.vertex_buffer),
+                                  std::move(geometry.index_buffer),
+                                  4});
       }
+      geometry = ObjectGeometry{};
+      geometry.mesh = mesh;
     }
-    geometry.local_min = lmin;
-    geometry.local_max = lmax;
-
-    Vector<uint32_t> indices(vertex_count);
-    for (int i = 0; i < vertex_count; i++) {
-      indices[i] = uint32_t(i);
-    }
-    geometry.index_buffer = gpu::IndexBufPtr(GPU_indexbuf_build_from_memory(
-        GPU_PRIM_TRIS, indices.data(), triangle_count, 0, vertex_count - 1, false));
-    GPU_vertbuf_use(geometry.vertex_buffer.get());
-    GPU_indexbuf_use(geometry.index_buffer.get());
-
-    geometry.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingObjectBLAS"));
-    geometry.blas->add_geometry(*geometry.index_buffer, *geometry.vertex_buffer, true);
-    geometry.blas->build();
-  }
-  else if (deformed_only) {
-    /* 拓扑未变仅顶点形变：旧 VBO 延迟 4 帧释放并原地 Refit BLAS，避免与在途帧竞争。 */
-    if (geometry.vertex_buffer) {
+    else {
       retired_geometry_.append({nullptr, std::move(geometry.vertex_buffer), nullptr, 4});
     }
     geometry.positions = positions.data();
+    geometry.corner_tris = corner_tris.data();
     const int vertex_count = triangle_count * 3;
     const GPUVertFormat format = GPU_vertformat_from_attribute(
         "pos", gpu::VertAttrType::SFLOAT_32_32_32);
@@ -2173,7 +2134,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     for (const int tri_index : corner_tris.index_range()) {
       const int3 &tri = corner_tris[tri_index];
       for (int k = 0; k < 3; k++) {
-        const float3 &p = positions[corner_verts[k == 0 ? tri.x : (k == 1 ? tri.y : tri.z)]];
+        const float3 &p = positions[corner_verts[tri[k]]];
         verts[tri_index * 3 + k] = p;
         lmin = math::min(lmin, p);
         lmax = math::max(lmax, p);
@@ -2181,11 +2142,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     }
     geometry.local_min = lmin;
     geometry.local_max = lmax;
-    GPU_vertbuf_use(geometry.vertex_buffer.get());
-    geometry.blas->update(*geometry.index_buffer, *geometry.vertex_buffer);
+    geometry.upload_triangles(triangle_count);
   }
   /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
-  const bool first_use_this_sync = (geometry.last_used_sync != sync_id_);
   geometry.last_used_sync = sync_id_;
   if (first_use_this_sync) {
     active_meshes_.append(mesh);
@@ -2408,7 +2367,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 
   /* 仅当网格几何或材质槽数量发生实质变化时才重建该 Mesh 的局部三角形表；
    * 拖拽/旋转/缩放物体时直接复用缓存的 local_primitives，彻底消除全场景三角形循环。 */
-  const bool rebuild_local_primitives = topology_changed || deformed_only ||
+  const bool rebuild_local_primitives = update_geometry ||
                                         (geometry.cached_totcol != material_slot_count) ||
                                         geometry.local_primitives.is_empty();
   if (rebuild_local_primitives) {
@@ -2512,11 +2471,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         caustic_bounds_max_ = math::max(caustic_bounds_max_, wc);
       }
     }
-    const gpu::InstanceID gpu_instance_id = tlas_->add_instance(
-        *geometry.blas, object_to_world, vis_mask, instance_id);
-    if (gpu_instance_id.id < 0) {
-      continue;
-    }
     for (int c = 0; c < 8; c++) {
       const float3 corner(
           (c & 1) ? geometry.local_max.x : geometry.local_min.x,
@@ -2534,7 +2488,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.primitive_offset = geometry.primitive_offset;
     instance.primitive_count = triangle_count;
     instance.object_id = ob->index + 1;
-    /* 0x01 bit = 阻挡阴影（不透明物体）；玻璃/透射物体用 0x02u，让阴影射线（mask 0x01u）直接穿透。 */
     instance.visibility_mask = vis_mask;
     instance.blocker_shadow_set = ob_ref.get_blocker_shadow_set();
     instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
@@ -2704,19 +2657,25 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
   const int tri_count = seg_count * 4;
   const Mesh *key_ptr = reinterpret_cast<const Mesh *>(curves_id);
   ObjectGeometry &geometry = geometry_.lookup_or_add(key_ptr, ObjectGeometry{});
-  const bool rebuild = geometry.curve_key != curves_id || geometry.positions != pos.data() ||
-                       geometry.cached_tri_count != tri_count || !geometry.blas;
-  if (rebuild) {
-    if (geometry.blas || geometry.vertex_buffer || geometry.index_buffer) {
-      retired_geometry_.append({std::move(geometry.blas),
-                                std::move(geometry.vertex_buffer),
-                                std::move(geometry.index_buffer),
-                                4});
+  const bool first_use = geometry.last_used_sync != sync_id_;
+  const bool geometry_dirty = first_use && (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY);
+  if (geometry_dirty || geometry.positions != pos.data() || geometry.cached_tri_count != tri_count ||
+      !geometry.blas)
+  {
+    if (geometry.cached_tri_count != tri_count || geometry.curve_key != curves_id) {
+      if (geometry.blas) {
+        retired_geometry_.append({std::move(geometry.blas),
+                                  std::move(geometry.vertex_buffer),
+                                  std::move(geometry.index_buffer),
+                                  4});
+      }
+      geometry = ObjectGeometry{};
+      geometry.curve_key = curves_id;
     }
-    geometry = ObjectGeometry{};
-    geometry.curve_key = curves_id;
+    else {
+      retired_geometry_.append({nullptr, std::move(geometry.vertex_buffer), nullptr, 4});
+    }
     geometry.positions = pos.data();
-    geometry.cached_tri_count = tri_count;
 
     const int vert_count = tri_count * 3;
     const GPUVertFormat format = GPU_vertformat_from_attribute(
@@ -2783,22 +2742,10 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
     geometry.local_min = lmin;
     geometry.local_max = lmax;
-    Vector<uint32_t> indices(vert_count);
-    for (int i = 0; i < vert_count; i++) {
-      indices[i] = uint32_t(i);
-    }
-    geometry.index_buffer = gpu::IndexBufPtr(GPU_indexbuf_build_from_memory(
-        GPU_PRIM_TRIS, indices.data(), tri_count, 0, vert_count - 1, false));
-    GPU_vertbuf_use(geometry.vertex_buffer.get());
-    GPU_indexbuf_use(geometry.index_buffer.get());
-
-    geometry.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingCurvesBLAS"));
-    geometry.blas->add_geometry(*geometry.index_buffer, *geometry.vertex_buffer);
-    geometry.blas->build();
+    geometry.upload_triangles(tri_count);
     primitives_dirty_ = true;
   }
 
-  const bool first_use = (geometry.last_used_sync != sync_id_);
   geometry.last_used_sync = sync_id_;
   if (first_use) {
     active_meshes_.append(key_ptr);
@@ -2857,10 +2804,6 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
     current_object_to_world_.add_overwrite(hkey, o2w);
     const uint8_t vis_mask = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0x04u : 0x01u;
-    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, vis_mask, instance_id);
-    if (gid.id < 0) {
-      continue;
-    }
     instance_meshes_.append(key_ptr);
     InstanceRecord irec = {};
     irec.object_to_world = o2w;
@@ -3062,7 +3005,9 @@ void PathTracingModule::end_sync()
     }
     /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
 
-    tlas_->build();
+    if (!sync_acceleration_structure()) {
+      return;
+    }
 
     /* 锁定 1.0f，由用户 UI 的 Voxel Scale 滑块直接控制；不再被室外大地板/远山放大体素 */
     auto_sharc_scale_ = 1.0f;
@@ -3590,7 +3535,7 @@ void PathTracingModule::render(draw::View &view,
                                draw::Framebuffer &combined_fb,
                                const float2 &camera_jitter)
 {
-  if (!enabled_) {
+  if (!enabled_ || !tlas_) {
     return;
   }
 

@@ -5,7 +5,7 @@
 /** \file
  * \ingroup eevee
  *
- * Path tracing scene data and the M1 debug hit pass.
+ * Eevee path tracing scene data and transport.
  */
 
 #pragma once
@@ -59,6 +59,8 @@ class PathTracingModule {
     uint64_t last_used_sync = 0;
     float3 local_min = float3(0.0f);
     float3 local_max = float3(0.0f);
+
+    void upload_triangles(int triangle_count);
   };
 
   Instance &inst_;
@@ -66,6 +68,7 @@ class PathTracingModule {
   bool enabled_ = false;
 
   gpu::TopLevelASPtr tlas_;
+  Vector<const gpu::BottomLevelAS *> tlas_instances_;
   /* Keyed by Mesh* so linked duplicates, collection instances, and GN instances share one BLAS. */
   Map<const Mesh *, ObjectGeometry> geometry_;
 
@@ -344,6 +347,7 @@ class PathTracingModule {
 
  private:
   void retire_gpu_resources_tick();
+  bool sync_acceleration_structure();
   void resolve_components(draw::View &view, bool temporal);
   void light_sync(draw::ObjectRef &ob_ref);
   void curves_sync(draw::ObjectRef &ob_ref);
