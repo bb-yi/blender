@@ -108,7 +108,7 @@ float3 pt_eval_vdb_direct_nee(
       float3 to_l = l.position_type.xyz - x_vol;
       float d2 = max(dot(to_l, to_l), 1e-3f);
       float sd = sqrt(d2);
-      float cust = pt_light_custom_att(sd, l.area_up.w);
+      float cust = pt_light_custom_att(sd, l);
       if (cust <= 0.0f) {
         continue;
       }

@@ -225,7 +225,7 @@ struct [[host_shared]] LightRecord {
   float4 area_up;
   float4 influence_shadow;
   float volume_factor;
-  uint pad;
+  float fade_inverse_range;
   uint2 excluded_shadow_sets;
 };
 

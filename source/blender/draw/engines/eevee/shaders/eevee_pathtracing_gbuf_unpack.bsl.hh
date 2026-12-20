@@ -139,6 +139,8 @@ struct UnpackResources {
   const float vz = view.point_world_to_view(wp).z;
 
   float3 diff_col = float3(0.0f);
+  float3 sss_radius = float3(0.0f);
+  float sss_energy = 0.0f;
   float3 spec_col = float3(0.0f);
   float3 trans_col = float3(0.0f);
   float3 n_out = float3(0.0f, 0.0f, 1.0f);
@@ -170,6 +172,10 @@ struct UnpackResources {
       }
       if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
         diff_col += cl.color;
+        if (cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
+          sss_radius = cl.data.rgb;
+          sss_energy += reduce_add(cl.color);
+        }
       }
       else if (cl.type == CLOSURE_BSDF_TRANSLUCENT_ID) {
         /* 半透材质（窗帘、树叶、纸张）是漫反射透射，绝不能标为 thin_glass 去做折射 */
@@ -287,7 +293,10 @@ struct UnpackResources {
   }
   imageStore(srt.out_hist_age_img, px, float4(hist_age, 0.0f, 0.0f, 0.0f));
   hit_aux.diff_factor = float4(prev_disoccluded, hist_age, 0.0f, 0.0f);
-  hit_aux.spec_factor = float4(0.0f);
+  /* EEVEE expresses Random Walk radii in Burley units. Undo the 4*pi scale before
+   * sampling path lengths. The trace stage replaces this scratch field with its guide. */
+  hit_aux.spec_factor = float4(sss_radius * (0.25f / M_PI),
+                               sss_energy / max(reduce_add(diff_col), 1e-8f));
   hit_aux.emission = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_inst_id) : -1.0f);
   hit_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_prim_idx) : -1.0f);
   srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_aux;

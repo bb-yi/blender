@@ -41,6 +41,7 @@
 #include "DNA_scene_types.h"
 #include "DNA_world_types.h"
 
+#include "IMB_colormanagement.hh"
 #include "IMB_imbuf_types.hh"
 #include "NOD_shader.h"
 
@@ -85,30 +86,6 @@ const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
                in_sock->link->fromnode : nullptr;
   }
   return node;
-}
-
-/* 近似黑体色温 -> 线性 RGB（Tanner Helland 拟合），供 ShaderNodeBlackbody 使用。 */
-float3 approx_blackbody_rgb(float kelvin)
-{
-  const float t = std::clamp(kelvin, 1000.0f, 40000.0f) * 0.01f;
-  float r, g, b;
-  if (t <= 66.0f) {
-    r = 1.0f;
-    g = std::clamp((99.4708025861f * logf(t) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
-    b = (t <= 19.0f) ? 0.0f :
-                       std::clamp((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f,
-                                  0.0f,
-                                  1.0f);
-  }
-  else {
-    r = std::clamp((329.698727446f * powf(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
-    g = std::clamp((288.1221695283f * powf(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
-    b = 1.0f;
-  }
-  auto srgb_to_lin = [](float c) {
-    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
-  };
-  return float3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
 }
 
 const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const char *socket_name)
@@ -313,7 +290,9 @@ float4 eval_color_socket(const bNode &node,
   }
   if (STREQ(src.idname, "ShaderNodeBlackbody")) {
     const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
-    return float4(approx_blackbody_rgb(temp), 1.0f);
+    float4 color;
+    IMB_colormanagement_blackbody_temperature_to_rgb(color, temp);
+    return color;
   }
   if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
     const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
@@ -903,6 +882,11 @@ void extract_surface_node(const bNode *node,
         *node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f));
     out.subsurface_scale = std::max(
         eval_float_socket(*node, "Subsurface Scale", 0.005f, cache), 0.0f);
+    if (node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
+        ELEM(node->custom2, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY))
+    {
+      out.subsurface_scale *= 0.25f / float(M_PI);
+    }
     out.subsurface_anisotropy = std::clamp(
         eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), -1.0f, 1.0f);
 
@@ -1773,6 +1757,55 @@ void PathTracingModule::begin_sync()
   material_is_fallback_.append(1);
 }
 
+/* Compile the distance fade used by light shaders into a signed inverse range. The two
+ * orientations of Mix Shader correspond to fading out and fading in respectively. */
+static const bNode *light_emission_node(const bNode &surface, float &inverse_range)
+{
+  if (surface.type_legacy == SH_NODE_EMISSION) {
+    return &surface;
+  }
+  if (surface.type_legacy != SH_NODE_MIX_SHADER) {
+    return nullptr;
+  }
+  const auto input = [](const bNode &node, const char *id) -> const bNodeLink * {
+    const bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(id));
+    return socket && socket->link && socket->link->is_used() ? socket->link : nullptr;
+  };
+  const bNodeLink *first = input(surface, "Shader");
+  const bNodeLink *second = input(surface, "Shader_001");
+  const bNodeLink *factor = input(surface, "Fac");
+  if (bool(first) == bool(second) || !factor || factor->fromnode->type_legacy != SH_NODE_MAP_RANGE) {
+    return nullptr;
+  }
+  const bNode *emission = (first ? first : second)->fromnode;
+  const bNode &map = *factor->fromnode;
+  const NodeMapRange *range = static_cast<const NodeMapRange *>(map.storage);
+  const bNodeLink *value = input(map, "Value");
+  if (emission->type_legacy != SH_NODE_EMISSION || !range ||
+      range->interpolation_type != NODE_MAP_RANGE_SMOOTHERSTEP || !value ||
+      value->fromnode->type_legacy != SH_NODE_MATH || value->fromnode->custom1 != NODE_MATH_DIVIDE)
+  {
+    return nullptr;
+  }
+  const auto constant = [](const bNode &node, const char *id) -> float {
+    const bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(id));
+    return socket && !socket->link && socket->type == SOCK_FLOAT ?
+               socket->default_value_typed<bNodeSocketValueFloat>()->value : -1.0f;
+  };
+  const bNode &divide = *value->fromnode;
+  const bNodeLink *length = input(divide, "Value");
+  const float distance = constant(divide, "Value_001");
+  if (!length || length->fromnode->type_legacy != SH_NODE_LIGHT_PATH ||
+      !STREQ(length->fromsock->identifier, "Ray Length") || !(distance > 0.0f) ||
+      constant(map, "From Min") != 0.0f || constant(map, "From Max") != 1.0f ||
+      constant(map, "To Min") != 0.0f || constant(map, "To Max") != 1.0f)
+  {
+    return nullptr;
+  }
+  inverse_range = (first ? 1.0f : -1.0f) / distance;
+  return emission;
+}
+
 void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
 {
   if (!inst_.use_scene_lights()) {
@@ -1815,10 +1848,10 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
     light_power *= BKE_light_area(*light, object_to_world);
   }
 
-  /* 解析灯光节点树：Emission 颜色/强度（含黑体色温节点）乘进灯色与功率。 */
+  float inverse_range = 0.0f;
   if (light->use_nodes && light->nodetree != nullptr) {
-    if (const bNode *lnode = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
-      if (STREQ(lnode->idname, "ShaderNodeEmission")) {
+    if (const bNode *surface = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
+      if (const bNode *lnode = light_emission_node(*surface, inverse_range)) {
         const float4 em_col = eval_color_socket(
             *lnode, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), image_avg_cache_);
         const float em_str = eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);
@@ -1869,6 +1902,7 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
                              area_size_y);
   record.area_right = float4(area_right, float(light->area_shape));
   record.area_up = float4(area_up, custom_att_inv_sqr);
+  record.fade_inverse_range = inverse_range;
   record.influence_shadow = float4(light->diff_fac * float(diffuse_vis),
                                    light->spec_fac * float(glossy_vis),
                                    (light->mode & LA_SHADOW) ? 1.0f : 0.0f,

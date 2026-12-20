@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+/* One diffuse event moves to an exit on the same instance. Glossy evaluation and all
+ * screen-space guides stay at the original hit. Lengths are in world units. */
+struct PtDiffuseEvent {
+  float3 position;
+  float3 normal;
+  float3 geometric;
+  float3 color;
+};
+
+/* Isotropic random walk with a spectral mixture for free-flight sampling. The reduced
+ * scattering length accounts for anisotropy. Use the van de Hulst albedo mapping from
+ * Cycles' subsurface_random_walk_remap; apply surface albedo only once. */
+PtDiffuseEvent pt_subsurface_walk(uint instance_id,
+                                  float3 position,
+                                  float3 normal,
+                                  float3 geometric,
+                                  float3 color,
+                                  float3 radius,
+                                  float eps,
+                                  inout PtRng rng)
+{
+  PtDiffuseEvent result = {position, normal, geometric, color};
+  if (pt_max3(radius) <= eps || pt_max3(color) <= 0.0f || instance_id >= pt.instance_count) {
+    return result;
+  }
+  const InstanceRecord inst = instance_buf[instance_id];
+  const float3 albedo = saturate(color);
+  float3 s = 4.20863f * albedo - sqrt(9.59217f + 41.6808f * albedo + 17.7126f * albedo * albedo) + 4.09712f;
+  float3 alpha = saturate(1.0f - s * s);
+  float3 sigma = 1.0f / max(radius, eps);
+  float3 weight = color / max(albedo, 1e-5f);
+  float3 dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -geometric);
+  float3 origin = position - geometric * eps;
+  result.color = float3(0.0f);
+  /* Bound traversal cost for real-time shading. Russian roulette handles the long tail,
+   * while an open mesh or a walk without an exit contributes no escaping energy. */
+  for (uint step = 0u; step < 32u; step++) {
+    float3 prob = weight * max(alpha, 0.001f);
+    prob /= max(prob.x + prob.y + prob.z, 1e-12f);
+    float choice = rng.next();
+    float rate = choice < prob.x ? sigma.x : choice < prob.x + prob.y ? sigma.y : sigma.z;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 0.0f;
+    ray.TMax = -log(max(1.0f - rng.next(), 1e-7f)) / rate;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(scene_as, 0u, 0xFFu, ray);
+    while (q.Proceed()) {
+      if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+          q.CandidateInstanceID() == instance_id) {
+        q.CommitNonOpaqueTriangleHit();
+      }
+    }
+    bool exit_hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    float distance = exit_hit ? q.CommittedRayT() : ray.TMax;
+    float3 transmittance = exp(-sigma * distance);
+    float3 density = exit_hit ? transmittance : sigma * transmittance;
+    weight *= density / max(dot(prob, density), 1e-20f);
+    origin += dir * distance;
+    if (exit_hit) {
+      uint pid = inst.primitive_offset + q.CommittedPrimitiveIndex();
+      PrimitiveRecord prim = primitive_buf[pid];
+      float3 gn = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal.xyz);
+      gn = pt_safe_normalize(gn, dir);
+      float2 uv = q.CommittedTriangleBarycentrics();
+      float3 sn = prim.normal0.xyz * (1.0f - uv.x - uv.y) + prim.normal1.xyz * uv.x + prim.normal2.xyz * uv.y;
+      sn = pt_safe_normalize(pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, sn), gn);
+      result.position = origin;
+      result.geometric = dot(gn, dir) < 0.0f ? -gn : gn;
+      result.normal = dot(result.geometric, sn) < 0.0f ? -sn : sn;
+      result.color = weight;
+      return result;
+    }
+    weight *= alpha;
+    float survival = min(pt_max3(weight), 0.95f);
+    if (survival <= 0.0f || rng.next() >= survival) {
+      break;
+    }
+    weight /= survival;
+    float z = 1.0f - 2.0f * rng.next();
+    float phi = 2.0f * PT_PI * rng.next();
+    dir = float3(sqrt(saturate(1.0f - z * z)) * float2(cos(phi), sin(phi)), z);
+  }
+  return result;
+}
