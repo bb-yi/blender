@@ -646,6 +646,8 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
   }
 
   if (object_is_visible) {
+    /* Build PT material records before mesh sync can request their shadow properties. */
+    path_tracing.object_sync(ob_ref);
     switch (ob->type) {
       case OB_LAMP:
         lights.sync_light(ob_ref);
@@ -671,7 +673,6 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
       default:
         break;
     }
-    path_tracing.object_sync(ob_ref);
   }
 }
 
@@ -701,6 +702,8 @@ void Instance::end_sync()
     }
   }
 
+  raytracing.resolve_hardware_material_demand();
+  sync.resolve_pt_shadow_materials();
   if (is_viewport() && manager->has_deferred_textures()) {
     sampling.reset();
   }
@@ -714,7 +717,6 @@ void Instance::end_sync()
     ScopedTelemetrySample phase(telemetry, TelemetryStageId::SyncEndVolumeShadowsLights);
     render_textures.end_sync();
     volume.end_sync();  /* Needs to be before shadows. */
-    raytracing.resolve_hardware_material_demand();
     raytracing.resolve_shadow_backend();
     sync.finalize_hardware_raytrace_scene_entries();
     shadows.end_sync(); /* Needs to be before lights. */

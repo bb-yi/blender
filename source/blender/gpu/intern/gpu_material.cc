@@ -826,7 +826,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool decal_receiver_variant,
     const uint32_t npr_capture_stage,
     Span<const GPUMaterialAttribute *> surface_attributes,
-    const nodes::npr::Plan *capture_plan)
+    const nodes::npr::Plan *capture_plan,
+    const bool use_ray_surface)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -834,7 +835,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
                                     nullptr;
   const bool has_gbuffer = gbuffer_output && ntreeShaderGBufferOutputHasInputs(*gbuffer_output);
   /* Search if this material is not already compiled. */
-  const bool cache_surface = !npr_capture_stage && ma != nullptr && ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
+  const bool cache_surface = !use_ray_surface && !npr_capture_stage && ma != nullptr &&
+                             ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
                              !compile_light_shader_graph && !outline_shell_root && !has_gbuffer;
   bNodeTree *cached_surface = nullptr;
@@ -1013,7 +1015,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         if (npr_capture_stage) {
           nodes::npr::lower(*localtree, *capture_plan, npr_capture_stage);
         }
-        ntreeGPUMaterialNodesPreprocess(localtree, mat);
+        ntreeGPUMaterialNodesPreprocess(localtree, mat, use_ray_surface);
       }
       if (cache_surface && !mat->uniform_tracking_supported && inline_success &&
           result.errors.is_empty() && mat->inline_node_error.empty() && gpu_material_can_cache_surface_tree(*localtree))

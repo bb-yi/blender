@@ -111,6 +111,15 @@ void RayTraceModule::resolve_hardware_material_demand()
     }
   }
   std::ranges::sort(hardware_raycast_attribute_names_, {}, &UString::ref);
+  /* Resolve demand before constructing any additional shadow material proxies. */
+  if (inst_.path_tracing.enabled() && !has_forward_hardware_shadows_ &&
+      material_shadow_shaders_.is_empty() &&
+      !inst_.pipelines.deferred.uses_hardware_shadow_prepass() &&
+      !inst_.pipelines.native_shadow_requirement)
+  {
+    hardware_feature_mask_ &= ~uint32_t(RAYTRACE_EEVEE_HARDWARE_SHADOWS);
+    hardware_shadows_requested_ = false;
+  }
 }
 
 void RayTraceModule::add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
@@ -250,10 +259,11 @@ void RayTraceModule::prepare_hardware_material_scene()
     hardware_raycast_attributes_ = hardware_forward_bindings_.alpha;
   }
   const SceneEEVEE &options = inst_.scene->eevee;
-  hardware_forward_shadow_options_ = float4(ready && hardware_shadows ? 1.0f : 0.0f,
-                                           hardware_forward_bindings_.has_alpha ? 1.0f : 0.0f,
-                                           options.hardware_raytracing_shadow_transparency,
-                                           options.hardware_raytracing_shadow_color_intensity);
+  hardware_forward_shadow_options_ = float4(
+      ready && hardware_shadows ? 1.0f : 0.0f,
+      hardware_forward_bindings_.has_alpha ? 1.0f : 0.0f,
+      inst_.path_tracing.enabled() ? 1.0f : options.hardware_raytracing_shadow_transparency,
+      inst_.path_tracing.enabled() ? 1.0f : options.hardware_raytracing_shadow_color_intensity);
   hardware_forward_shadow_samples_ = clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
 }
 
@@ -1396,8 +1406,9 @@ void RayTraceModule::evaluate_shadow_tint(
     hit_eval_ps_.framebuffer_set(&hit_eval_fb_);
     for (const int i : entries.index_range()) {
       const HardwareRaytraceSceneEntry &entry = hardware_rt_scene_entries_cache_[entries[i]];
+      /* Replay passes are recorded after Manager::end_sync has drained deferred textures. */
       hit_eval_ps_.material_set(
-          *inst_.manager, entry.shadow_tint_material, true, inst_.anisotropic_filtering);
+          *inst_.manager, entry.shadow_tint_material, false, inst_.anisotropic_filtering);
       hit_eval_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
       hit_eval_ps_.bind_resources(inst_.uniform_data);
       hit_eval_ps_.bind_resources(inst_.sampling);
@@ -1570,6 +1581,11 @@ void RayTraceModule::render_hardware_shadows(View &view,
   GPU_flush();
 
   const SceneEEVEE &options = inst_.scene->eevee;
+  /* PT stores actual ray transmission. The artistic HWRT multipliers belong to its own mode. */
+  const float saturation = inst_.path_tracing.enabled() ?
+                               1.0f : options.hardware_raytracing_shadow_color_intensity;
+  const float transparency = inst_.path_tracing.enabled() ?
+                                 1.0f : options.hardware_raytracing_shadow_transparency;
   const int sample_count = clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
   const float3 rng = inst_.sampling.rng_3d_get(SAMPLING_SHADOW_U);
   const float4 sampling_rand(rng, inst_.sampling.rng_get(SAMPLING_SHADOW_X));
@@ -1635,8 +1651,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
       p.normal_bias = std::max(5.0e-3f, light.filter_radius * 5.0e-3f);
       p.shadow_angle = light.hwrt_shadow_size;
       p.sample_count = sample_count;
-      p.color_intensity = options.hardware_raytracing_shadow_color_intensity;
-      p.shadow_transparency = options.hardware_raytracing_shadow_transparency;
+      p.color_intensity = saturation;
+      p.shadow_transparency = transparency;
       p.use_caustics = false;
       p.photons_intensity = 0.0f;
       p.sampling_rand = sampling_rand;
@@ -1677,8 +1693,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
       }
       p.normal_bias = std::max(4.0e-3f, light.filter_radius * 4.0e-3f);
       p.sample_count = sample_count;
-      p.color_intensity = options.hardware_raytracing_shadow_color_intensity;
-      p.shadow_transparency = options.hardware_raytracing_shadow_transparency;
+      p.color_intensity = saturation;
+      p.shadow_transparency = transparency;
       p.use_caustics = false;
       p.photons_intensity = 0.0f;
       p.sampling_rand = sampling_rand;
@@ -1812,7 +1828,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
                                tint_entries,
                                captures[slot],
                                light.hwrt_shadow_layer,
-                               options.hardware_raytracing_shadow_color_intensity,
+                               saturation,
                                index,
                                index + 1 < tiles.size(),
                                write_overlap ? overlap.gpu_texture() : nullptr);
@@ -1881,7 +1897,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
                              tint_entries,
                              capture,
                              light.hwrt_shadow_layer,
-                             options.hardware_raytracing_shadow_color_intensity, -1, false,
+                             saturation, -1, false,
                              write_overlap ? overlap.gpu_texture() : nullptr);
     }
   }

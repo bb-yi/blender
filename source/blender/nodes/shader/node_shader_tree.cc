@@ -1414,7 +1414,7 @@ static void ntree_shader_setup_custom_lighting_zone(bNodeTree *ntree)
   }
 }
 
-void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
+void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, bool use_ray_surface)
 {
   const bool is_filter_material = gpu_material_uses_filter_domain(mat);
   const bool is_outline_shell = GPU_material_is_outline_shell(mat);
@@ -1426,12 +1426,24 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat)
                   is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
                                        ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
 
-  /* PT extracts the ray material from the evaluated tree. Disconnect it on the localized
-   * copy before pruning so it cannot add closures, uniforms or light reads to camera shading. */
+  /* Select exactly one closure graph before pruning the localized copy. Material shadow
+   * replay can evaluate varying Alpha and tint at the actual ray hit. */
   if (output && output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
     bNodeSocket *ray_surface = ntree_shader_node_find_input(output, "Ray Surface");
     if (ray_surface && ray_surface->link) {
-      bke::node_remove_link(localtree, *ray_surface->link);
+      if (use_ray_surface && !ray_surface->link->is_muted()) {
+        bNodeSocket *surface = ntree_shader_node_find_input(output, "Surface");
+        if (surface->link) {
+          bke::node_remove_link(localtree, *surface->link);
+        }
+        surface->link = ray_surface->link;
+        surface->link->tosock = surface;
+        ray_surface->link = nullptr;
+        BKE_ntree_update_tag_link_changed(localtree);
+      }
+      else {
+        bke::node_remove_link(localtree, *ray_surface->link);
+      }
     }
   }
 

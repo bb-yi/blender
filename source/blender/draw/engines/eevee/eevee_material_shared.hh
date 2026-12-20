@@ -65,6 +65,8 @@ enum eMaterialPipeline {
   MAT_PIPE_DECAL,
   MAT_PIPE_MESH_DECAL,
   MAT_PIPE_ORTHO_DECAL,
+  /* Uses the same replay shader with the Ray Surface closure graph as its root. */
+  MAT_PIPE_RAY_SHADOW_TINT,
 };
 
 /**

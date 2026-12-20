@@ -98,6 +98,11 @@ class SyncModule {
  private:
   Instance &inst_;
   Vector<HardwareRaytraceSceneEntry> hardware_raytrace_scene_entries_;
+  struct PendingShadowMaterial {
+    GPUMaterial *material;
+    IndexRange instances;
+  };
+  Vector<PendingShadowMaterial> pending_shadow_materials_;
   uint64_t hardware_raytrace_scene_signature_ = 0;
   uint64_t hardware_raytrace_sync_generation_ = 0;
   bool pending_shadow_shells_ = false;
@@ -116,6 +121,7 @@ class SyncModule {
   ~SyncModule() {};
 
   void begin_sync();
+  void resolve_pt_shadow_materials();
   void finalize_hardware_raytrace_scene_entries();
   bool prepare_shadow_shell_batches();
   uint64_t hardware_raytrace_sync_generation() const

@@ -35,6 +35,36 @@ def run(directory):
             np.testing.assert_allclose(lit, [1, 1, 1], atol=0.01)
             # Combined visibility, self visibility and cast visibility are separate sockets.
             np.testing.assert_allclose(occluded, [0, 1, 0] if casts else [1, 1, 1], atol=0.01)
+    tree = blocker.active_material.node_tree
+    output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    ray_surface = tree.nodes.new('ShaderNodeBsdfTransparent')
+    link = tree.links.new(ray_surface.outputs[0], output.inputs['Ray Surface'])
+    for method in ('DITHERED', 'BLENDED'):
+        receiver.surface_render_method = method
+        for muted, transmission in ((False, 1.0), (False, 0.25), (True, 0.0)):
+            link.is_muted = muted
+            ray_surface.inputs['Color'].default_value = (transmission,) * 3 + (1,)
+            pixels, _ = render_mask(scene, directory / 'proxy.exr')
+            print('PT_MATERIAL_PROXY', method, muted, transmission, pixels[48, 72, :3], flush=True)
+            np.testing.assert_allclose(pixels[48, 72, :3], [transmission, 1, transmission], atol=0.01)
+
+    # Only the ray graph requests UVs. Sampling two regions catches missing UVs and mean tint.
+    uv = blocker.data.uv_layers.new()
+    for item, coords in zip(uv.data, ((0, 0), (5, 0), (5, 1), (0, 1))):
+        item.uv = coords
+    texture = tree.nodes.new('ShaderNodeTexImage')
+    texture.image = bpy.data.images.new('Ray tint', 8, 4, alpha=True, float_buffer=True)
+    texture.image.pixels[:] = ([0.375, 0.375, 0.375, 1] * 2 + [0.75, 0.75, 0.75, 1] * 6) * 4
+    texture.image.update()
+    texture.interpolation = 'Closest'
+    tree.links.new(texture.outputs['Color'], ray_surface.inputs['Color'])
+    link.is_muted = False
+    for method in ('DITHERED', 'BLENDED'):
+        receiver.surface_render_method = method
+        pixels, _ = render_mask(scene, directory / 'textured.exr')
+        samples = pixels[48, [60, 84], :3]
+        print('PT_TEXTURE', method, samples, flush=True)
+        np.testing.assert_allclose(samples, [[0.375, 1, 0.375], [0.75, 1, 0.75]], atol=0.015)
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
 
 
@@ -75,6 +105,9 @@ def check_direct(directory, kind):
     check('excluded', 1)
     light.light_linking.blocker_collection = None
     check('unlinked', 0)
+    eevee.use_shadows = False
+    check('scene shadows disabled', 1)
+    eevee.use_shadows = True
     blocker.visible_shadow = False
     check('hidden', 1)
     blocker.visible_shadow = True

@@ -100,7 +100,9 @@ void ntreeGPULightShaderNodes(struct bNodeTree *localtree, struct GPUMaterial *m
 /**
  * This one needs to work on a local tree.
  */
-void ntreeGPUMaterialNodesPreprocess(struct bNodeTree *localtree, struct GPUMaterial *mat);
+void ntreeGPUMaterialNodesPreprocess(struct bNodeTree *localtree,
+                                     struct GPUMaterial *mat,
+                                     bool use_ray_surface = false);
 void ntreeGPUMaterialNodes(struct bNodeTree *localtree,
                           struct GPUMaterial *mat,
                           bool preprocessed = false);

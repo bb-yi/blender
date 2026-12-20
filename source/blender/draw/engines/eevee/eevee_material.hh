@@ -502,6 +502,7 @@ struct Material {
   MaterialPass shadow;
   MaterialPass shading;
   MaterialPass hit_eval;
+  GPUMaterial *ray_shadow = nullptr;
   MaterialPass npr;
   MaterialPass prepass;
   MaterialPass stencil;

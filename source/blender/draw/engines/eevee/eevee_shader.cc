@@ -1678,10 +1678,11 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
     case MAT_PIPE_MESH_DECAL:
     case MAT_PIPE_ORTHO_DECAL:
       return PREPASS_NORMAL_TEX_SLOT;
-    case MAT_PIPE_SHADOW_TINT:
-      return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_NO_EVAL;
     case MAT_PIPE_OUTLINE_FREESTYLE:
       return OUTLINE_INFO_TEX_SLOT;
+    case MAT_PIPE_HARDWARE_SHELL_GEOMETRY:
+    case MAT_PIPE_RAY_SHADOW_TINT:
+    case MAT_PIPE_SHADOW_TINT:
     case MAT_PIPE_PREPASS_FORWARD_VELOCITY:
     case MAT_PIPE_PREPASS_DEFERRED_VELOCITY:
     case MAT_PIPE_PREPASS_OVERLAP:
@@ -4470,6 +4471,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                uint32_t npr_capture_stage,
                                                int extra_inputs)
 {
+  const bool ray_surface = pipeline_type == MAT_PIPE_RAY_SHADOW_TINT;
+  if (ray_surface) {
+    pipeline_type = MAT_PIPE_SHADOW_TINT;
+  }
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
                                 !stencil_writer_surface &&
                                 material_pipeline_supports_gbuffer(pipeline_type, geometry_type);
@@ -4558,6 +4563,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                     MA_OUTLINE_SHELL_SELF_OCCLUSION))
                                       << 2) :
                                  npr_tree_key;
+  if (ray_surface) {
+    BLI_assert(graph_key == 0);
+    graph_key = 1;
+  }
   int decal_mask = 0;
   /* The receiver's NPR tree runs in MAT_PIPE_DEFERRED_NPR after decal composition and
    * lighting. Only the surface pass needs the decal mask in its extra key. */
@@ -4611,7 +4620,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       decal_mask != 0,
       npr_capture_stage,
       capture,
-      node_tree_info ? node_tree_info->capture_plan.get() : nullptr);
+      node_tree_info ? node_tree_info->capture_plan.get() : nullptr,
+      ray_surface);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

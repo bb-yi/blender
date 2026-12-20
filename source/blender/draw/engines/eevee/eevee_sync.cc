@@ -51,6 +51,7 @@ static void append_npr_and_probe_materials(Vector<GPUMaterial *> &materials,
 {
   for (const Material *material : npr_materials) {
     for (GPUMaterial *gpumat : {material->npr.gpumat,
+                                material->ray_shadow,
                                 material->planar_probe_npr.gpumat,
                                 material->lightprobe_sphere_npr.gpumat,
                                 material->outline_shell_prepass.gpumat,
@@ -544,6 +545,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     }
   }
   for (const Material &material : material_array.materials) {
+    if (material.ray_shadow) {
+      attribute_materials.add(material.ray_shadow);
+    }
     if (material.outline_shell_self_depth.gpumat != nullptr) {
       attribute_materials.add(material.outline_shell_self_depth.gpumat);
     }

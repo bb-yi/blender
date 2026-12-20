@@ -535,15 +535,6 @@ void RayTraceModule::report_hardware_shadow_error(const char *reason)
 void RayTraceModule::resolve_shadow_backend()
 {
   hardware_shadow_error_.clear();
-  /* PT traces ordinary lighting itself. Only explicit material queries and forward receivers
-   * need per-light visibility textures. Resolve this before finalizing any replay geometry. */
-  if (inst_.path_tracing.enabled() && !has_forward_hardware_shadows_ &&
-      !inst_.pipelines.deferred.uses_hardware_shadow_prepass() &&
-      !inst_.pipelines.native_shadow_requirement)
-  {
-    hardware_feature_mask_ &= ~uint32_t(RAYTRACE_EEVEE_HARDWARE_SHADOWS);
-    hardware_shadows_requested_ = false;
-  }
   if (!hardware_shadows_requested_) {
     if (!use_hardware_scene()) {
       free_hardware_rt_scene_cache();

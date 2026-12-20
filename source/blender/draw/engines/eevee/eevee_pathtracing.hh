@@ -58,6 +58,7 @@ struct PathTracingHistory {
   bool nrd_session_started = false;
   uint64_t last_lighting_hash = 0;
   uint32_t last_light_count = 0;
+  bool shadows_enabled = true;
   uint64_t last_sharc_light_hash = 0;
   bool prev_use_dlss_rr = false;
   bool has_denoiser_prev = false;
@@ -276,6 +277,7 @@ class PathTracingModule {
     MaterialRecord record;
     std::string name;
     bool is_fallback = false;
+    bool has_ray_surface = false;
   };
   Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
   gpu::Texture *world_env_gpu_tx_ = nullptr;
@@ -326,6 +328,7 @@ class PathTracingModule {
   }
 
   bool realtime_1spp() const;
+  const MaterialRecord *ray_surface_get(const blender::Material *material) const;
   bool camera_moved() const
   {
     return enabled_ && camera_moved_;

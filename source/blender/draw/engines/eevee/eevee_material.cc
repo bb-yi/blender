@@ -1183,6 +1183,28 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
     }
     if (is_shadow_caster && !disable_depth_offset_shadow) {
       mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
+      /* Mesh extraction runs before end_sync. A textured Ray Surface can require UVs or
+       * attributes that are completely absent from the camera material. */
+      if (geometry_type == MAT_GEOM_MESH && inst_.path_tracing.enabled() &&
+          inst_.raytracing.use_hardware_shadows())
+      {
+        const MaterialRecord *ray = inst_.path_tracing.ray_surface_get(blender_mat);
+        if (ray && (ray->tex_indices1.y >= 0 || ray->tex_indices1.z >= 0 ||
+                    (ray->tex_indices0.x >= 0 && (ray->flags & PT_MAT_FLAG_TRANSPARENT_SHADOW))))
+        {
+          mat.ray_shadow = inst_.shaders.material_shader_get(
+              blender_mat, blender_mat->nodetree, MAT_PIPE_RAY_SHADOW_TINT, MAT_GEOM_MESH,
+              MAT_PROBE_NONE, false, nullptr, false);
+          if (mat.ray_shadow && GPU_material_status(mat.ray_shadow) == GPU_MAT_SUCCESS) {
+            inst_.manager->register_material_resources(mat.ray_shadow);
+          }
+          else {
+            mat.ray_shadow = nullptr;
+            inst_.pipelines.require_native_shadows("unable to compile Ray Surface visibility",
+                                                   blender_mat->id.name + 2);
+          }
+        }
+      }
     }
 
     if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_tracing() &&

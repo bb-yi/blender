@@ -963,6 +963,7 @@ void SyncModule::begin_sync()
   mesh_attribute_requests_ = 0;
   hardware_raytrace_sync_generation_++;
   hardware_raytrace_scene_entries_.clear();
+  pending_shadow_materials_.clear();
   pending_shadow_shells_ = false;
   hardware_raytrace_scene_signature_ = 0;
   untraced_shadow_caster_ = nullptr;
@@ -1060,6 +1061,48 @@ bool SyncModule::prepare_shadow_shell_batches()
   return have_draws;
 }
 
+static GPUMaterial *shadow_replay_material(Instance &inst,
+                                           GPUMaterial *gpu_material,
+                                           HardwareMaterialProxy &proxy,
+                                           bool supports_replay)
+{
+  blender::Material *material = GPU_material_get_material(gpu_material);
+  const bool alpha = material && (material->blend_flag & MA_BL_TRANSPARENT_SHADOW) &&
+                     !proxy.shadow_alpha.image &&
+                     !(proxy.flags & GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA) &&
+                     (proxy.dynamic_shadow_alpha ||
+                      GPU_material_flag_get(gpu_material, GPU_MATFLAG_TRANSPARENT));
+  const bool tint = proxy.dynamic_shadow_tint &&
+                    (inst.path_tracing.enabled() ||
+                     inst.scene->eevee.hardware_raytracing_shadow_transparency > 0.0f);
+  if (!alpha && !tint) {
+    return nullptr;
+  }
+  if (!supports_replay) {
+    inst.pipelines.require_native_shadows("shadow material replay requires a mesh",
+                                          material->id.name + 2);
+    return nullptr;
+  }
+  GPUMaterial *replay = inst.shaders.material_shader_get(
+      material, material->nodetree, MAT_PIPE_SHADOW_TINT, MAT_GEOM_MESH, MAT_PROBE_NONE,
+      false, nullptr, false);
+  if (!replay || GPU_material_status(replay) != GPU_MAT_SUCCESS) {
+    if (replay && std::getenv("BLENDER_EEVEE_HWRT_CACHE_LOG")) {
+      std::fprintf(stderr, "EEVEE HWRT shadow tint shader %s: %s\n",
+                   material->id.name + 2, std::string(GPU_material_error_message(replay)).c_str());
+    }
+    inst.pipelines.require_native_shadows("unable to compile the shadow material",
+                                          material->id.name + 2);
+    return nullptr;
+  }
+  inst.manager->register_material_resources(replay);
+  proxy.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
+  if (alpha) {
+    proxy.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
+  }
+  return replay;
+}
+
 void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_handle,
                                                        uint32_t shadow_blocker_set,
                                                        const Material &material,
@@ -1076,7 +1119,9 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
   }
   const bool casts_shadow = material.shadow.sub_pass != nullptr;
   const bool hardware_shadow_caster = inst_.raytracing.use_hardware_shadows() && casts_shadow;
-  const bool use_proxy = inst_.raytracing.use_hardware_tracing() || hardware_shadow_caster;
+  const bool pt_caster = inst_.path_tracing.enabled() && hardware_shadow_caster;
+  const bool use_proxy = inst_.raytracing.use_hardware_tracing() ||
+                         (hardware_shadow_caster && !pt_caster);
   if (hardware_shadow_caster && material.tessellation_level > 0) {
     untraced_shadow_caster_ = ob_handle.object;
   }
@@ -1086,57 +1131,25 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
                                !(ob_handle.object->visibility_flag & OB_HIDE_RAYCAST) &&
                                (!blender_mat ||
                                 blender_mat->surface_render_method != MA_SURFACE_METHOD_FORWARD);
-  if (!use_proxy && !visible_raycast) {
+  if (!use_proxy && !pt_caster && !visible_raycast) {
     return;
+  }
+  if (pt_caster && blender_mat && ob_handle.instances_count() > 0) {
+    pending_shadow_materials_.append(
+        {gpumat, IndexRange(hardware_raytrace_scene_entries_.size(), ob_handle.instances_count())});
   }
 
   HardwareMaterialProxy proxy;
   if (use_proxy) {
     proxy = material_hardware_proxy(blender_mat, ob_handle.object);
   }
-  const bool material_alpha = hardware_shadow_caster && blender_mat &&
-                              (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) &&
-                              !proxy.shadow_alpha.image &&
-                              !(proxy.flags & GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA) &&
-                              (proxy.dynamic_shadow_alpha ||
-                               GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT));
   if (!casts_shadow) {
     proxy.shadow_alpha = {};
   }
-  GPUMaterial *shadow_tint_material = nullptr;
-  const bool material_tint = hardware_shadow_caster && proxy.dynamic_shadow_tint &&
-                             inst_.scene->eevee.hardware_raytracing_shadow_transparency > 0.0f;
-  if ((material_alpha || material_tint) && (is_sculpt || ob_handle.object->type != OB_MESH)) {
-    inst_.pipelines.require_native_shadows("shadow material replay requires a mesh", blender_mat->id.name + 2);
-  }
-  else if (material_alpha || material_tint)
-  {
-    shadow_tint_material = inst_.shaders.material_shader_get(blender_mat,
-                                                             blender_mat->nodetree,
-                                                             MAT_PIPE_SHADOW_TINT,
-                                                             MAT_GEOM_MESH,
-                                                             MAT_PROBE_NONE,
-                                                             false,
-                                                             nullptr,
-                                                             false);
-    if (shadow_tint_material &&
-        GPU_material_status(shadow_tint_material) == GPU_MAT_SUCCESS)
-    {
-      inst_.manager->register_material_resources(shadow_tint_material);
-      proxy.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
-      if (material_alpha) {
-        proxy.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
-      }
-    }
-    else {
-      if (shadow_tint_material && std::getenv("BLENDER_EEVEE_HWRT_CACHE_LOG") != nullptr) {
-        std::fprintf(stderr, "EEVEE HWRT shadow tint shader %s: %s\n",
-                     blender_mat->id.name + 2,
-                     std::string(GPU_material_error_message(shadow_tint_material)).c_str());
-      }
-      shadow_tint_material = nullptr;
-      inst_.pipelines.require_native_shadows("unable to compile the shadow material", blender_mat->id.name + 2);
-    }
+  GPUMaterial *shadow_tint_material = material.ray_shadow;
+  if (hardware_shadow_caster && !pt_caster && blender_mat) {
+    shadow_tint_material = shadow_replay_material(
+        inst_, gpumat, proxy, !is_sculpt && ob_handle.object->type == OB_MESH);
   }
   const uint64_t material_hash = use_proxy ? gpu_material_runtime_hash(gpumat) : 0;
   const float3 emission = use_proxy ? material_emissive_radiance(blender_mat) : float3(0.0f);
@@ -1192,6 +1205,66 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
          proxy.shadow_alpha,
          shadow_tint_material,
          raycast_alpha_material});
+  }
+}
+
+/* Ordinary PT materials use only the PT TLAS. Delay classification work until all draws have
+ * registered their Shader Info / per-light visibility queries, independent of sync order. */
+void SyncModule::resolve_pt_shadow_materials()
+{
+  if (pending_shadow_materials_.is_empty() || !inst_.raytracing.use_hardware_shadows()) {
+    return;
+  }
+  for (const PendingShadowMaterial &pending : pending_shadow_materials_) {
+    GPUMaterial *gpu_material = pending.material;
+    blender::Material *material = GPU_material_get_material(gpu_material);
+    HardwareRaytraceSceneEntry &first = hardware_raytrace_scene_entries_[pending.instances.first()];
+    const MaterialRecord *ray = inst_.path_tracing.ray_surface_get(material);
+    HardwareMaterialProxy proxy;
+    GPUMaterial *replay = first.shadow_tint_material;
+    if (ray) {
+      /* A constant transfer needs no material draw. Match pt_trace_shadow_trans for the
+       * transmitted fraction, tint and the refraction loss of smooth solid glass. */
+      const float transmission = math::clamp(ray->params.z, 0.0f, 1.0f);
+      const float uncovered = 1.0f - math::clamp(ray->extra_params.w, 0.0f, 1.0f);
+      const float fraction = std::max(
+          transmission * (1.0f - math::clamp(ray->params.y, 0.0f, 1.0f)), uncovered);
+      if ((ray->flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) && fraction > 0.0f) {
+        const float3 tint = math::clamp(ray->base_color.xyz(), float3(0.0f), float3(1.0f));
+        proxy.transmission_color = math::interpolate(float3(1.0f), tint, fraction) * fraction;
+        if (transmission > 0.25f && !(ray->flags & PT_MAT_FLAG_THIN_WALLED)) {
+          const float rough = math::clamp((ray->params.x - 0.05f) / 0.3f, 0.0f, 1.0f);
+          const float bend = math::clamp((ray->params.w - 1.0f) * 3.0f, 0.0f, 1.0f) *
+                             (1.0f - rough * rough * (3.0f - 2.0f * rough));
+          proxy.transmission_color *= 1.0f - 0.45f * bend;
+        }
+        proxy.closure_type = HWRT_CLOSURE_REFRACTION;
+      }
+      if (replay) {
+        proxy.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
+        if (ray->tex_indices1.y >= 0 || ray->tex_indices1.z >= 0) {
+          proxy.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
+        }
+      }
+    }
+    else {
+      proxy = material_hardware_proxy(material, first.hit_eval_object);
+      replay = shadow_replay_material(inst_, gpu_material, proxy, !first.is_sculpt);
+    }
+    const uint64_t hash = gpu_material_runtime_hash(replay ? replay : gpu_material);
+    for (const int index : pending.instances) {
+      HardwareRaytraceSceneEntry &entry = hardware_raytrace_scene_entries_[index];
+      entry.transmission_color = proxy.transmission_color;
+      entry.closure_type = proxy.closure_type;
+      entry.proxy_flags = proxy.flags;
+      entry.alpha = proxy.alpha;
+      entry.shadow_alpha = proxy.shadow_alpha;
+      entry.shadow_tint_material = replay;
+      entry.material_runtime_hash = hash;
+      if (proxy.shadow_alpha.image) {
+        entry.raycast_alpha_material = nullptr;
+      }
+    }
   }
 }
 

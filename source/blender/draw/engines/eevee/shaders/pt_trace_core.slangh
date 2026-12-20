@@ -1011,7 +1011,7 @@ float3 pt_trace_shadow_trans(float3 origin,
     float mt = clamp(mat.params.z, 0.0f, 1.0f);
     float ma = clamp(mat.extra_params.w, 0.0f, 1.0f);
     float3 base_c = mat.base_color.rgb;
-    if (mat.tex_indices0.x >= 0 || mat.tex_indices1.y >= 0) {
+    if (mat.tex_indices0.x >= 0 || mat.tex_indices1.y >= 0 || mat.tex_indices1.z >= 0) {
       TriAuxRecord ta = tri_aux_buf[pid];
       float3 b3 = float3(1.0f - th.bary.x - th.bary.y, th.bary.x, th.bary.y);
       float2 suv = pt_transform_uv(
@@ -1028,6 +1028,10 @@ float3 pt_trace_shadow_trans(float3 origin,
       if (mat.tex_indices1.y >= 0) {
         float4 atex = pt_sample_mat_tex(mat.tex_indices1.y, suv, sh_lod, 0.02f, 1.0f);
         ma = saturate(pt_pick_channel(atex, (mat.tex_indices1.w >> 8) & 0xF));
+      }
+      if (mat.tex_indices1.z >= 0) {
+        float4 ttex = pt_sample_mat_tex(mat.tex_indices1.z, suv, sh_lod, 0.02f, 1.0f);
+        mt = saturate(pt_pick_channel(ttex, (mat.tex_indices1.w >> 12) & 0xF));
       }
     }
     if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u && mt <= 0.25f && ma >= 0.75f) {

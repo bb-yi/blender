@@ -290,7 +290,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     bool decal_receiver_variant = false,
     uint32_t npr_capture_stage = 0,
     Span<const GPUMaterialAttribute *> surface_attributes = {},
-    const nodes::npr::Plan *capture_plan = nullptr);
+    const nodes::npr::Plan *capture_plan = nullptr,
+    bool use_ray_surface = false);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */

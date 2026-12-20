@@ -121,10 +121,16 @@ const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const c
              unwrap_reroute(socket->link->fromnode) : nullptr;
 }
 
-const bNode *surface_shader_node(bNodeTree &ntree, const int output_type)
+const bNode *surface_shader_node(bNodeTree &ntree,
+                                 const int output_type,
+                                 bool *r_has_ray_surface = nullptr)
 {
   if (output_type == SH_NODE_OUTPUT_MATERIAL) {
-    if (const bNode *proxy = output_socket_node(ntree, output_type, "Ray Surface")) {
+    const bNode *proxy = output_socket_node(ntree, output_type, "Ray Surface");
+    if (r_has_ray_surface) {
+      *r_has_ray_surface = proxy != nullptr;
+    }
+    if (proxy) {
       return proxy;
     }
   }
@@ -939,6 +945,7 @@ void extract_surface_node(const bNode *node,
   else if (STREQ(node->idname, "ShaderNodeBsdfTransparent")) {
     out.base_color = eval_color_socket(
         *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
     out.alpha = 0.0f;
     out.transmission = 1.0f;
     out.ior = 1.0f;
@@ -974,6 +981,15 @@ void extract_surface_node(const bNode *node,
         }
         idx++;
       }
+    }
+    /* Camera visibility has already been evaluated by the rasterized first hit. */
+    const bNodeSocket *factor = is_add ? nullptr : find_input_socket_typed(*node, "Fac", SOCK_FLOAT);
+    if (factor && factor->link && factor->link->is_used() &&
+        factor->link->fromnode->type_legacy == SH_NODE_LIGHT_PATH &&
+        STREQ(factor->link->fromsock->identifier, "Is Camera Ray"))
+    {
+      extract_surface_node(n1, out, cache, depth + 1);
+      return;
     }
     ExtractedMaterial m1 = out;
     ExtractedMaterial m2 = out;
@@ -1341,8 +1357,15 @@ void PathTracingModule::begin_sync()
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
   const bool vol_mode_changed = prev_volume_mode_ != inst_.scene->eevee.pathtracing_volume_mode;
   prev_volume_mode_ = inst_.scene->eevee.pathtracing_volume_mode;
+  const bool shadows = (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0;
+  const bool shadows_changed = shadows != history_.shadows_enabled;
+  history_.shadows_enabled = shadows;
+  if (shadows_changed) {
+    lighting_reset_pending_ = true;
+    sharc_reset_pending_ = true;
+  }
   skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-               !has_moving_instance_ && !vol_mode_changed;
+               !has_moving_instance_ && !vol_mode_changed && !shadows_changed;
 
   /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
 
@@ -1845,6 +1868,12 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   }
 }
 
+const MaterialRecord *PathTracingModule::ray_surface_get(const blender::Material *material) const
+{
+  const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
+  return entry && entry->has_ray_surface ? &entry->record : nullptr;
+}
+
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
   if (!enabled_ || skip_sync_) {
@@ -2130,9 +2159,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       em.base_color = float4(material->r, material->g, material->b, 1.0f);
       em.roughness = material->roughness;
       em.metallic = material->metallic;
+      bool has_ray_surface = false;
       if (material->nodetree != nullptr) {
         if (const bNode *surface_node = surface_shader_node(
-                *material->nodetree, SH_NODE_OUTPUT_MATERIAL))
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
         {
           extract_surface_node(surface_node, em, image_avg_cache_);
         }
@@ -2179,6 +2209,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
       if (em.alpha_tex.image != nullptr) {
         mat_flags |= PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSPARENT_SHADOW;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      if (em.transmission_tex.image != nullptr) {
+        mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION | PT_MAT_FLAG_TRANSPARENT_SHADOW;
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;
       }
@@ -2263,10 +2298,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.tex_indices0 = int4(idx_base, idx_rough, idx_metal, idx_norm);
       material_record.tex_indices1 = int4(idx_emis, idx_alpha, idx_trans, int(packed_ch));
 
-      const TexSlotInfo &uv_ref = (em.base_color_tex.image != nullptr) ?
-                                      em.base_color_tex :
-                                      (em.normal_tex.image != nullptr ? em.normal_tex :
-                                                                        em.roughness_tex);
+      const TexSlotInfo &uv_ref = em.base_color_tex.image ? em.base_color_tex :
+                                  em.normal_tex.image ? em.normal_tex :
+                                  em.roughness_tex.image ? em.roughness_tex :
+                                  em.alpha_tex.image ? em.alpha_tex : em.transmission_tex;
       material_record.tex_uv_st = float4(uv_ref.uv_scale, uv_ref.uv_offset);
       material_record.tex_uv_rot = uv_ref.uv_rot;
 
@@ -2281,7 +2316,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
       material_record.tex_tint = tex_tint;
       std::string mname(material->id.name + 2);
-      synced_material_cache_.add_new(material, SyncedMaterialEntry{material_record, mname, is_fallback});
+      synced_material_cache_.add_new(
+          material, SyncedMaterialEntry{material_record, mname, is_fallback, has_ray_surface});
       material_names_.append(mname);
       }
     }
@@ -3009,6 +3045,9 @@ void PathTracingModule::end_sync()
 
     light_buf_.resize(std::max<size_t>(1, lights_.size()));
     for (int i = 0; i < lights_.size(); i++) {
+      if (!history_.shadows_enabled) {
+        lights_[i].influence_shadow.z = 0.0f;
+      }
       light_buf_[i] = lights_[i];
     }
     if (lights_.is_empty()) {
@@ -3024,7 +3063,6 @@ void PathTracingModule::end_sync()
     build_light_bvh();
     data_buf_.light_bvh_node_count = uint(light_bvh_nodes_.size());
     data_buf_.sun_light_count = uint(sun_light_indices_.size());
-    instances_.clear_and_shrink();
     emissive_lights_.clear_and_shrink();
     emissive_light_bounds_.clear_and_shrink();
     emissive_clusters_.clear_and_shrink();
@@ -3216,9 +3254,8 @@ void PathTracingModule::end_sync()
       }
       active_mat_textures_.append(entry.gpu_tx ? entry.gpu_tx : dummy_world_env_tx_.gpu_texture());
     }
-    /* Detect lighting/material/world edits so NRD can drop stale history in one frame instead
-     * of fading it out over 31 frames. Camera navigation and plain object motion leave this
-     * hash untouched, keeping the smooth 31-frame accumulation. */
+    /* Distinguish lighting edits from camera movement and rigid motion. Continuous edits decay
+     * the radiance cache. Changing the number of lights or toggling shadows resets history. */
     auto hash_bytes = [](uint64_t h, const void *data, size_t size) {
       const uint8_t *bytes = static_cast<const uint8_t *>(data);
       for (size_t i = 0; i < size; i++) {
@@ -3246,6 +3283,7 @@ void PathTracingModule::end_sync()
       lighting_hash = hash_bytes(lighting_hash, &instance.visibility_mask, sizeof(uint));
       lighting_hash = hash_bytes(lighting_hash, &instance.blocker_shadow_set, sizeof(uint));
     }
+    instances_.clear_and_shrink();
     if (!materials_.is_empty()) {
       lighting_hash = hash_bytes(
           lighting_hash, materials_.data(), materials_.size() * sizeof(MaterialRecord));
