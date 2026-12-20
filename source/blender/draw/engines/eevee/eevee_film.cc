@@ -14,6 +14,7 @@
 
 #include "BLI_hash_c.hh"
 #include "BLI_listbase.hh"
+#include "BLI_rand_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_set.hh"
 
@@ -1031,6 +1032,16 @@ void Film::end_sync()
 
 float2 Film::pixel_jitter_get() const
 {
+  if (inst_.path_tracing.enabled() &&
+      (inst_.path_tracing.use_dlss_rr_get() || inst_.path_tracing.realtime_1spp()))
+  {
+    const uint2 primes(2, 3);
+    double2 offset(0.0), sample;
+    BLI_halton_2d(primes, offset, (inst_.path_tracing.frame_counter_get() % 64u) + 1u, sample);
+    const int2 extent = math::max(render_extent_get(), int2(1));
+    const int2 trace = math::max(inst_.path_tracing.trace_extent_get(extent), int2(1));
+    return (float2(sample) - 0.5f) * (float2(extent) / float2(trace));
+  }
   if (data_.sr_active) {
     return inst_.sampling.rng_2d_get(SAMPLING_FILTER_U) - 0.5f;
   }
@@ -1114,7 +1125,9 @@ int Film::cryptomatte_layer_len_get() const
 
 void Film::update_sample_table()
 {
-  /* Offset in render target pixels. */
+  /* PT uses a trace-resolution sequence. The final gather must match the projection that
+   * produced the plate, its coverage and the NPR layers, including fractional trace scales. */
+  const bool reconstructed = inst_.path_tracing.use_dlss_rr_get();
   data_.subpixel_offset = pixel_jitter_get();
 
   int filter_radius_ceil = ceilf(data_.filter_radius);
@@ -1150,6 +1163,20 @@ void Film::update_sample_table()
       }
     }
     data_.samples_weight_total = -1.0f; /* Computed on GPU. */
+  }
+  else if (reconstructed) {
+    const float2 offset = data_.subpixel_offset;
+    const int2 base = int2(math::floor(offset));
+    const float2 f = offset - float2(base);
+    for (int i = 0; i < 4; i++) {
+      FilmSample &sample = data_.samples[i];
+      sample.texel = base + int2(i & 1, i >> 1);
+      sample.weight = ((i & 1) ? f.x : 1.0f - f.x) * ((i & 2) ? f.y : 1.0f - f.y);
+    }
+    const int nearest = int(f.x > 0.5f) + 2 * int(f.y > 0.5f);
+    std::swap(data_.samples[0], data_.samples[nearest]);
+    data_.samples_weight_total = 1.0f;
+    data_.samples_len = 4;
   }
   else if (use_box_filter || data_.filter_radius < 0.01f) {
     /* Disable gather filtering. */

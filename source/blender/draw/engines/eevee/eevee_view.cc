@@ -575,24 +575,6 @@ void ShadingView::update_view()
 
   /* Anti-Aliasing / Super-Sampling jitter. */
   render_jitter_ = inst_.film.pixel_jitter_get();
-  if (inst_.path_tracing.enabled() &&
-      (inst_.path_tracing.use_dlss_rr_get() || inst_.path_tracing.realtime_1spp()))
-  {
-    auto halton = [](uint32_t idx, uint32_t base) {
-      float f = 1.0f;
-      float r = 0.0f;
-      while (idx > 0u) {
-        f /= float(base);
-        r += f * float(idx % base);
-        idx /= base;
-      }
-      return r;
-    };
-    const uint32_t phase = (inst_.path_tracing.frame_counter_get() % 64u) + 1u;
-    const int2 trace_ext = inst_.path_tracing.trace_extent_get(extent_);
-    const float2 trace_jitter(halton(phase, 2u) - 0.5f, halton(phase, 3u) - 0.5f);
-    render_jitter_ = trace_jitter * (float2(extent_) / float2(math::max(trace_ext, int2(1))));
-  }
   float2 jitter = render_jitter_ / float2(extent_);
   /* Transform to NDC space. */
   jitter *= 2.0f;
