@@ -1,0 +1,49 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#pragma once
+
+#include "BLI_span.hh"
+#include "BLI_vector.hh"
+#include "GPU_ray_tracing.hh"
+#include "GPU_storage_buffer.hh"
+#include "GPU_texture.hh"
+#include "GPU_uniform_buffer.hh"
+
+namespace blender::gpu {
+
+struct RTDispatchBindings {
+  TopLevelAS *tlas = nullptr;
+  UniformBuf *pathtracing_data = nullptr;
+  /* 必须按顺序对应 binding 2..14: instance, primitive, material, light, aux,
+   * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
+  /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
+  Vector<StorageBuf *, 16> ssbos;
+  /* 按顺序对应 binding 16..23: 6张解包G-Buffer + world_env + mat_tex_array */
+  Vector<Texture *, 8> samplers;
+  /* 按顺序对应 binding 24..30 和 33..36: NRD images followed by PT-NPR diffuse/specular
+   * direct/indirect。31/32 保留给材质纹理和 ReSTIR。 */
+  Vector<Texture *, 12> storage_images;
+  /* binding 31: 原生分辨率 Mipmap 材质纹理数组 (最多 256 张，空槽用 dummy_texture 填充) */
+  Vector<Texture *> bindless_textures;
+  Texture *dummy_texture = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+
+class RTPipeline {
+ public:
+  virtual ~RTPipeline() = default;
+  virtual bool is_valid() const = 0;
+  virtual void dispatch(const RTDispatchBindings &bindings) = 0;
+};
+
+RTPipeline *GPU_rt_pipeline_create(const char *name,
+                                   Span<uint32_t> raygen_spv,
+                                   Span<uint32_t> miss_spv,
+                                   Span<uint32_t> closesthit_spv);
+RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv);
+void GPU_rt_pipeline_free(RTPipeline *pipeline);
+
+}  // namespace blender::gpu

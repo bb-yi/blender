@@ -1,0 +1,475 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Minimal NVIDIA NRD integration for the Vulkan backend.
+ */
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "BLI_assert.hh"
+
+#include "GPU_context.hh"
+#include "GPU_nrd.hh"
+
+#include "gpu_backend.hh"
+
+#include "render_graph/nodes/vk_nrd_denoise_node.hh"
+#include "vk_backend.hh"
+#include "vk_common.hh"
+#include "vk_context.hh"
+#include "vk_device.hh"
+#include "vk_texture.hh"
+
+#include <NRI.h>
+#include <Extensions/NRIHelper.h>
+#include <Extensions/NRIRayTracing.h>
+#include <Extensions/NRIWrapperVK.h>
+#include <NRD.h>
+#include "NRDIntegration.hpp"
+
+namespace blender::gpu {
+
+namespace {
+
+struct NrdState {
+  const void *key = nullptr;
+  nrd::Integration integration;
+  nrd::Identifier denoiser_id;
+  nrd::Identifier shadow_denoiser_id;
+  nrd::SigmaSettings sigma_settings;
+  bool initialized = false;
+  int width = 0;
+  int height = 0;
+  uint32_t frame_index = 0;
+  uint64_t last_used_seq = 0;
+  float prev_view_to_clip[16] = {};
+  float prev_world_to_view[16] = {};
+  bool has_prev = false;
+  bool force_reset = false;
+  bool is_animation = false;
+};
+
+/* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
+ * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
+static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
+static uint64_t g_nrd_use_seq = 0;
+static constexpr size_t kMaxNrdViewports = 4;
+
+static nrd::Resource nrd_resource(Texture *texture)
+{
+  VKTexture *vk_texture = static_cast<VKTexture *>(texture);
+  nrd::Resource resource = {};
+  resource.vk.image = (VKNonDispatchableHandle)vk_texture->vk_image_handle();
+  resource.vk.format = (VKEnum)to_vk_format(vk_texture->device_format_get());
+  resource.state.access = nri::AccessBits::SHADER_RESOURCE_STORAGE;
+  resource.state.layout = nri::Layout::GENERAL;
+  resource.state.stages = nri::StageBits::COMPUTE_SHADER;
+  return resource;
+}
+
+static nrd::ReblurSettings make_reblur_settings(bool is_animation)
+{
+  nrd::ReblurSettings settings = {};
+  settings.maxAccumulatedFrameNum = 31;
+  /* 视口交互优先响应速度（6 帧 / 1.5 sigma）；离线动画渲染优先时域稳态（10 帧 / 2.0 sigma），
+   * 避免单帧低频噪声随动画播放产生“沸腾闪烁（Temporal Boiling）”。 */
+  settings.maxFastAccumulatedFrameNum = is_animation ? 10 : 6;
+  settings.maxStabilizedFrameNum = 31;
+  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : 1.5f;
+  settings.minMaterialForDiffuse = 0.0f;
+  settings.minMaterialForSpecular = 0.0f;
+  settings.enableAntiFirefly = true;
+  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
+  /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
+  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
+  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
+  // 适度收缩空间预模糊半径，避免将近处接触阴影和点光源暗部边界过度抹平
+  settings.diffusePrepassBlurRadius = 16.0f;
+  settings.specularPrepassBlurRadius = 30.0f;
+  return settings;
+}
+
+static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int height)
+{
+  if (state.initialized && state.width == width && state.height == height) {
+    return true;
+  }
+
+  if (state.initialized) {
+    /* 确保 submission_thread_ 和 GPU 上的在途 NRD 节点全部完成后再销毁资源。 */
+    GPU_finish();
+    state.integration.Destroy();
+    state.initialized = false;
+  }
+
+  state.denoiser_id = nrd::Identifier(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
+  state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
+
+  nrd::DenoiserDesc denoiser_descs[2] = {};
+  denoiser_descs[0].identifier = state.denoiser_id;
+  denoiser_descs[0].denoiser = nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
+  denoiser_descs[1].identifier = state.shadow_denoiser_id;
+  denoiser_descs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
+
+  nrd::InstanceCreationDesc instance_desc = {};
+  instance_desc.denoisers = denoiser_descs;
+  instance_desc.denoisersNum = 2;
+
+  nrd::IntegrationCreationDesc integration_desc = {};
+  std::strncpy(integration_desc.name, "EEVEE", sizeof(integration_desc.name) - 1);
+  integration_desc.resourceWidth = uint16_t(width);
+  integration_desc.resourceHeight = uint16_t(height);
+  /* 匹配 Blender 的 WorkInFlight(3)，防止常量/描述符环形缓冲跨帧踩踏。 */
+  integration_desc.queuedFrameNum = 4;
+  integration_desc.autoWaitForIdle = false;
+  integration_desc.promoteFloat16to32 = false;
+  integration_desc.demoteFloat32to16 = false;
+
+  nri::QueueFamilyVKDesc queue_family = {};
+  queue_family.familyIndex = device.queue_family_get();
+  queue_family.queueType = nri::QueueType::GRAPHICS;
+  queue_family.queueNum = 1;
+
+  nri::DeviceCreationVKDesc device_desc = {};
+  device_desc.vkInstance = (VKHandle)device.instance_get();
+  device_desc.vkPhysicalDevice = (VKHandle)device.physical_device_get();
+  device_desc.vkDevice = (VKHandle)device.vk_handle();
+  device_desc.minorVersion = 3;
+  device_desc.queueFamilies = &queue_family;
+  device_desc.queueFamilyNum = 1;
+  device_desc.enableNRIValidation = false;
+
+  if (state.integration.RecreateVK(integration_desc, instance_desc, device_desc) !=
+      nrd::Result::SUCCESS)
+  {
+    return false;
+  }
+
+  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation);
+  state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
+
+  state.sigma_settings = nrd::SigmaSettings{};
+  state.sigma_settings.planeDistanceSensitivity = 0.02f;
+  state.sigma_settings.maxStabilizedFrameNum = 5;
+  state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &state.sigma_settings);
+
+  state.width = width;
+  state.height = height;
+  state.frame_index = 0;
+  state.has_prev = false;
+  state.force_reset = true;
+  state.initialized = true;
+  return true;
+}
+
+static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width, int height)
+{
+  auto &states = *g_nrd_states_heap;
+  NrdState *found = nullptr;
+  for (NrdState *s : states) {
+    if (s->key == key) {
+      found = s;
+      break;
+    }
+  }
+
+  if (found == nullptr) {
+    if (states.size() < kMaxNrdViewports) {
+      found = new NrdState();
+      found->key = key;
+      states.push_back(found);
+    }
+    else {
+      /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
+      auto lru_it = std::min_element(states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
+        return a->last_used_seq < b->last_used_seq;
+      });
+      found = *lru_it;
+      if (found->initialized) {
+        GPU_finish();
+        found->integration.Destroy();
+        found->initialized = false;
+      }
+      found->key = key;
+      found->has_prev = false;
+    }
+  }
+
+  found->last_used_seq = ++g_nrd_use_seq;
+  if (!nrd_init_state(*found, device, width, height)) {
+    return nullptr;
+  }
+  return found;
+}
+
+}  // namespace
+
+namespace {
+
+struct NrdFramePayload {
+  NrdState *state = nullptr;
+  nrd::CommonSettings common_settings = {};
+  nrd::SigmaSettings sigma_settings = {};
+  bool update_reblur_settings = false;
+  nrd::ReblurSettings reblur_settings = {};
+  bool shadow_enabled = false;
+  bool has_validation = false;
+  nrd::Resource motion = {};
+  nrd::Resource normal_roughness = {};
+  nrd::Resource viewz = {};
+  nrd::Resource diff_in = {};
+  nrd::Resource diff_out = {};
+  nrd::Resource spec_in = {};
+  nrd::Resource spec_out = {};
+  nrd::Resource shadow_in = {};
+  nrd::Resource shadow_out = {};
+  nrd::Resource validation = {};
+};
+
+static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
+{
+  const NrdFramePayload *payload = static_cast<const NrdFramePayload *>(user_data);
+  NrdState &state = *payload->state;
+
+  state.integration.NewFrame();
+  if (payload->update_reblur_settings) {
+    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->reblur_settings);
+  }
+  if (payload->shadow_enabled) {
+    state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
+  }
+  state.integration.SetCommonSettings(payload->common_settings);
+
+  nrd::ResourceSnapshot snapshot = {};
+  snapshot.restoreInitialState = true;
+  snapshot.SetResource(nrd::ResourceType::IN_MV, payload->motion);
+  snapshot.SetResource(nrd::ResourceType::IN_NORMAL_ROUGHNESS, payload->normal_roughness);
+  snapshot.SetResource(nrd::ResourceType::IN_VIEWZ, payload->viewz);
+  snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, payload->diff_in);
+  snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, payload->diff_out);
+  snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, payload->spec_in);
+  snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, payload->spec_out);
+  if (payload->shadow_enabled) {
+    snapshot.SetResource(nrd::ResourceType::IN_PENUMBRA, payload->shadow_in);
+    snapshot.SetResource(nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY, payload->shadow_out);
+  }
+  if (payload->has_validation) {
+    snapshot.SetResource(nrd::ResourceType::OUT_VALIDATION, payload->validation);
+  }
+
+  nri::CommandBufferVKDesc command_buffer_desc = {};
+  command_buffer_desc.vkCommandBuffer = (VKHandle)(uintptr_t)vk_cmd;
+  command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
+
+  if (payload->shadow_enabled) {
+    const nrd::Identifier denoisers[2] = {state.denoiser_id, state.shadow_denoiser_id};
+    state.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
+  }
+  else {
+    state.integration.DenoiseVK(&state.denoiser_id, 1, command_buffer_desc, snapshot);
+  }
+}
+
+static void nrd_free_payload(void *user_data)
+{
+  delete static_cast<NrdFramePayload *>(user_data);
+}
+
+}  // namespace
+
+bool nrd_denoise(const NrdDenoiseInput &input)
+{
+  if (!input.color || !input.specular || !input.normal_roughness || !input.viewz ||
+      !input.motion || !input.output || !input.output_specular || input.width <= 0 ||
+      input.height <= 0)
+  {
+    return false;
+  }
+  if (input.width > 65535 || input.height > 65535) {
+    return false;
+  }
+
+  GPUBackend *backend = GPUBackend::get();
+  VKContext *context = VKContext::get();
+  if (backend == nullptr || context == nullptr) {
+    return false;
+  }
+  VKBackend *vk_backend = dynamic_cast<VKBackend *>(backend);
+  if (vk_backend == nullptr) {
+    return false;
+  }
+  VKDevice &device = vk_backend->device;
+
+  /* 优先使用稳定的视口标识；仅当调用方未提供时才退回到 output 指针。 */
+  const void *state_key = input.viewport_id ? input.viewport_id :
+                          static_cast<const void *>(input.output);
+  NrdState *state = nrd_acquire_state(device, state_key, input.width, input.height);
+  if (state == nullptr) {
+    printf("[NRD] Init failed!\n");
+    return false;
+  }
+
+  NrdFramePayload *payload = new NrdFramePayload();
+  payload->state = state;
+  if (state->is_animation != input.is_animation) {
+    state->is_animation = input.is_animation;
+    payload->update_reblur_settings = true;
+    payload->reblur_settings = make_reblur_settings(input.is_animation);
+  }
+  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
+                            input.shadow_output != nullptr;
+  payload->has_validation = input.validation != nullptr;
+
+  if (payload->shadow_enabled) {
+    state->sigma_settings.lightDirection[0] = input.sun_direction[0];
+    state->sigma_settings.lightDirection[1] = input.sun_direction[1];
+    state->sigma_settings.lightDirection[2] = input.sun_direction[2];
+    payload->sigma_settings = state->sigma_settings;
+  }
+
+  nrd::CommonSettings &common_settings = payload->common_settings;
+  if (input.view_to_clip) {
+    std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
+    std::memcpy(common_settings.viewToClipMatrixPrev,
+                state->has_prev ? state->prev_view_to_clip : input.view_to_clip,
+                16 * sizeof(float));
+  }
+  if (input.world_to_view) {
+    std::memcpy(common_settings.worldToViewMatrix, input.world_to_view, 16 * sizeof(float));
+    std::memcpy(common_settings.worldToViewMatrixPrev,
+                state->has_prev ? state->prev_world_to_view : input.world_to_view,
+                16 * sizeof(float));
+  }
+  if (input.view_to_clip && input.world_to_view) {
+    std::memcpy(state->prev_view_to_clip, input.view_to_clip, 16 * sizeof(float));
+    std::memcpy(state->prev_world_to_view, input.world_to_view, 16 * sizeof(float));
+    state->has_prev = true;
+  }
+
+  const bool reset_history = input.reset_history || state->force_reset;
+  if (reset_history && std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf("[NRD] reset_history=1 (input=%d, force=%d, key=%p, size=%dx%d)\n",
+           int(input.reset_history),
+           int(state->force_reset),
+           state_key,
+           input.width,
+           input.height);
+    fflush(stdout);
+  }
+  state->force_reset = false;
+
+  common_settings.motionVectorScale[0] = 1.0f / float(input.width);
+  common_settings.motionVectorScale[1] = 1.0f / float(input.height);
+  common_settings.motionVectorScale[2] = 1.0f;
+  common_settings.resourceSize[0] = uint16_t(input.width);
+  common_settings.resourceSize[1] = uint16_t(input.height);
+  common_settings.resourceSizePrev[0] = uint16_t(input.width);
+  common_settings.resourceSizePrev[1] = uint16_t(input.height);
+  common_settings.rectSize[0] = uint16_t(input.width);
+  common_settings.rectSize[1] = uint16_t(input.height);
+  common_settings.rectSizePrev[0] = uint16_t(input.width);
+  common_settings.rectSizePrev[1] = uint16_t(input.height);
+  common_settings.viewZScale = input.view_z_scale;
+  common_settings.denoisingRange = input.denoising_range;
+  common_settings.cameraJitter[0] = input.camera_jitter[0];
+  common_settings.cameraJitter[1] = input.camera_jitter[1];
+  common_settings.cameraJitterPrev[0] = input.camera_jitter_prev[0];
+  common_settings.cameraJitterPrev[1] = input.camera_jitter_prev[1];
+  common_settings.disocclusionThreshold = 0.01f;
+  common_settings.disocclusionThresholdAlternate = 0.05f;
+  common_settings.frameIndex = state->frame_index++;
+  common_settings.accumulationMode = reset_history ? nrd::AccumulationMode::CLEAR_AND_RESTART :
+                                                      nrd::AccumulationMode::CONTINUE;
+  common_settings.isMotionVectorInWorldSpace = false;
+  common_settings.isHistoryConfidenceAvailable = false;
+  common_settings.enableValidation = payload->has_validation;
+
+  payload->motion = nrd_resource(input.motion);
+  payload->normal_roughness = nrd_resource(input.normal_roughness);
+  payload->viewz = nrd_resource(input.viewz);
+  payload->diff_in = nrd_resource(input.color);
+  payload->diff_out = nrd_resource(input.output);
+  payload->spec_in = nrd_resource(input.specular);
+  payload->spec_out = nrd_resource(input.output_specular);
+
+  render_graph::VKResourceAccessInfo access_info;
+  auto add_image = [&](Texture *tex) {
+    VKTexture *vk_tex = static_cast<VKTexture *>(tex);
+    access_info.images.append({
+        vk_tex->vk_image_handle(),
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        {},
+    });
+  };
+  add_image(input.motion);
+  add_image(input.normal_roughness);
+  add_image(input.viewz);
+  add_image(input.color);
+  add_image(input.output);
+  add_image(input.specular);
+  add_image(input.output_specular);
+
+  if (payload->shadow_enabled) {
+    payload->shadow_in = nrd_resource(input.shadow);
+    payload->shadow_out = nrd_resource(input.shadow_output);
+    add_image(input.shadow);
+    add_image(input.shadow_output);
+  }
+  if (payload->has_validation) {
+    payload->validation = nrd_resource(input.validation);
+    add_image(input.validation);
+  }
+
+  render_graph::VKNrdDenoiseNode::CreateInfo create_info(access_info);
+  create_info.nrd_node.record_fn = nrd_record_commands;
+  create_info.nrd_node.free_fn = nrd_free_payload;
+  create_info.nrd_node.user_data = payload;
+
+  context->render_graph().add_node(create_info);
+  return true;
+}
+
+void nrd_destroy_viewport(const void *viewport_id)
+{
+  if (viewport_id == nullptr) {
+    return;
+  }
+  auto &states = *g_nrd_states_heap;
+  for (auto it = states.begin(); it != states.end(); ++it) {
+    if ((*it)->key == viewport_id) {
+      NrdState *state = *it;
+      if (state->initialized) {
+        /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
+        GPU_finish();
+        state->integration.Destroy();
+      }
+      states.erase(it);
+      delete state;
+      return;
+    }
+  }
+}
+
+void nrd_shutdown()
+{
+  if (g_nrd_states_heap == nullptr || g_nrd_states_heap->empty()) {
+    return;
+  }
+  for (NrdState *state : *g_nrd_states_heap) {
+    if (state->initialized) {
+      state->integration.Destroy();
+    }
+    delete state;
+  }
+  g_nrd_states_heap->clear();
+}
+
+}  // namespace blender::gpu

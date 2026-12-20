@@ -1,0 +1,325 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Composites the denoised path tracing result with the raw radiance for sky pixels.
+ */
+
+#pragma once
+
+#include "eevee_pathtracing_shared.hh"
+#include "gpu_shader_fullscreen.bsl.hh"
+
+namespace eevee::pathtracing {
+
+struct CompositeFragOut {
+  [[frag_color(0)]] float4 color;
+};
+
+struct CompositeResources {
+  [[uniform(1)]] const PathTracingData &pathtracing_data;
+  [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
+  [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
+  [[image(1, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_img;
+  [[image(2, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_spec_img;
+  [[image(3, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_spec_img;
+  [[image(4, read, SFLOAT_16_16_16_16)]] const image2D in_direct_img;
+  [[image(5, read, UNORM_8)]] const image2D in_shadow_img;
+  [[image(6, read, SFLOAT_32)]] const image2D in_viewz_img;
+  [[push_constant]] const float denoising_range;
+  [[push_constant]] const float raw_only;
+  [[push_constant]] const float debug_view;
+  [[push_constant]] const float use_direct;
+  [[push_constant]] const float use_diffuse;
+  [[push_constant]] const float use_specular;
+  [[push_constant]] const float dlss_rcas;
+  [[image(7, write, SFLOAT_16_16_16_16)]] image2D out_composed_img;
+};
+
+float3 ycocg_to_linear(float3 color)
+{
+  // 当 NRD 滤波单独钳制 Y 而导致 Co/Cg 越界产生负 RGB 时，按比例向灰度轴回拉 (Co, Cg)，
+  // 保持亮度 Y 和原始色相不变，彻底杜绝暖光边缘炸出纯红 #FF0000 伪影
+  const float y = max(color.x, 0.0f);
+  const float t = y - color.z;
+  const float3 rgb = float3(t + color.y, y + color.z, t - color.y);
+  const float c_min = min(rgb.r, min(rgb.g, rgb.b));
+  if (c_min < 0.0f) {
+    if (y <= 1e-6f) {
+      return float3(0.0f);
+    }
+    const float scale = clamp(y / max(y - c_min, 1e-6f), 0.0f, 1.0f);
+    return max(float3(y) + (rgb - float3(y)) * scale, float3(0.0f));
+  }
+  return rgb;
+}
+
+float3 pt_rcas_tonemap(float3 c)
+{
+  float3 cp = max(c, float3(0.0f));
+  float m = max(cp.r, max(cp.g, cp.b));
+  return cp / (1.0f + m);
+}
+
+float3 pt_rcas_inv_tonemap(float3 c)
+{
+  float3 cp = max(c, float3(0.0f));
+  float m = min(max(cp.r, max(cp.g, cp.b)), 0.9999f);
+  return cp / max(1.0f - m, 1e-4f);
+}
+
+float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, float sharpness)
+{
+  float3 e_pos = max(e, float3(0.0f));
+  if (sharpness <= 1e-4f) {
+    return e_pos;
+  }
+  float3 eb = pt_rcas_tonemap(b);
+  float3 ed = pt_rcas_tonemap(d);
+  float3 ee = pt_rcas_tonemap(e_pos);
+  float3 ef = pt_rcas_tonemap(f);
+  float3 eh = pt_rcas_tonemap(h);
+
+  float3 mn = min(ee, min(min(eb, ed), min(ef, eh)));
+  float3 mx = max(ee, max(max(eb, ed), max(ef, eh)));
+  float3 hit_min = mn / max(4.0f * mx, float3(1e-5f));
+  float3 hit_max = (1.0f - mx) / min(4.0f * mn - 4.0f, float3(-1e-5f));
+  float3 lobe = max(-hit_min, hit_max);
+  float w = clamp(max(lobe.r, max(lobe.g, lobe.b)), -0.1875f, 0.0f) * sharpness;
+
+  float3 res = (ee + (eb + ed + ef + eh) * w) / max(1.0f + 4.0f * w, 1e-4f);
+  return max(pt_rcas_inv_tonemap(res), float3(0.0f));
+}
+
+[[vertex]] void composite_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
+{
+  fullscreen_vertex(vert_id, out_pos);
+}
+
+[[fragment]] void composite_frag([[frag_coord]] const float4 frag_co,
+                                 [[resource_table]] CompositeResources &srt,
+                                 [[out]] CompositeFragOut &frag_out)
+{
+  const int2 texel = int2(frag_co.xy);
+  const int2 extent = imageSize(srt.out_composed_img).xy;
+  const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
+  const int2 denoise_extent = imageSize(srt.in_denoised_img).xy;
+  const float2 uv_norm = (float2(texel) + 0.5f) / float2(extent);
+  const int2 trace_texel = clamp(
+      int2(uv_norm * float2(trace_extent)), int2(0), trace_extent - 1);
+  const int2 trace_nrd_texel = int2(trace_texel.x, trace_extent.y - 1 - trace_texel.y);
+  const int2 denoise_texel = clamp(
+      int2(uv_norm * float2(denoise_extent)), int2(0), denoise_extent - 1);
+  const int2 nrd_texel = int2(denoise_texel.x, denoise_extent.y - 1 - denoise_texel.y);
+  const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
+  const PathTracingAux aux = srt.in_aux_buf[aux_index];
+  const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
+  const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
+  const float4 denoised = imageLoad(srt.in_denoised_img, nrd_texel);
+  const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
+  const float3 diff_factor = aux.diff_factor.rgb;
+  const float3 spec_factor = aux.spec_factor.rgb;
+  const float3 direct_emission = aux.emission.rgb;
+  const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
+  const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
+  const bool is_sky = abs(viewz) >= srt.denoising_range;
+  const bool force_raw = (srt.raw_only != 0.0f) ||
+                         ((srt.pathtracing_data.pad0 & (1u << 19u)) != 0u);
+
+  /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
+  const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
+  if (srt.debug_view > 0.5f) {
+    const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
+    float3 debug_color = float3(0.0f);
+    const float mode = srt.debug_view;
+    if (is_dlss_rr) {
+      // DLSS-RR 下模式 6 (SpecHitDist) 与模式 8+ (Direct/Guide) 均已在 Slang 写入 raw 通道，
+      // 避免去读取绑定给 NRD SIGMA 的 UNORM_8 阴影贴图
+      if (mode < 1.5f) {
+        debug_color = denoised.rgb * dlss_inv_exp;
+      }
+      else if (mode < 2.5f) {
+        debug_color = imageLoad(srt.in_direct_img, trace_nrd_texel).rgb;
+      }
+      else if (mode < 3.5f) {
+        debug_color = raw.rgb * dlss_inv_exp;
+      }
+      else if (mode < 4.5f) {
+        debug_color = raw_spec.rgb;
+      }
+      else if (mode >= 5.5f && mode < 6.5f) {
+        debug_color = raw.rgb;
+      }
+      else if (mode >= 7.5f) {
+        debug_color = raw.rgb;
+      }
+      else {
+        debug_color = denoised.rgb * dlss_inv_exp;
+      }
+      imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
+      frag_out.color = float4(debug_color, 0.0f);
+      return;
+    }
+    if (mode < 1.5f) {
+      debug_color = ycocg_to_linear(denoised.rgb) * diff_factor;
+    }
+    else if (mode < 2.5f) {
+      debug_color = ycocg_to_linear(denoised_spec.rgb) * spec_factor;
+    }
+    else if (mode < 3.5f) {
+      debug_color = ycocg_to_linear(raw.rgb) * diff_factor;
+    }
+    else if (mode < 4.5f) {
+      debug_color = ycocg_to_linear(raw_spec.rgb) * spec_factor;
+    }
+    else if (mode < 5.5f) {
+      debug_color = float3(raw.a);
+    }
+    else if (mode < 6.5f) {
+      debug_color = float3(raw_spec.a);
+    }
+    else if (mode < 7.5f) {
+      debug_color = ycocg_to_linear(denoised.rgb) * diff_factor +
+                    ycocg_to_linear(denoised_spec.rgb) * spec_factor;
+    }
+    else if (mode < 8.5f) {
+      debug_color = direct.rgb + direct_emission;
+    }
+    else {
+      debug_color = direct.rgb;
+    }
+    imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
+    frag_out.color = float4(debug_color, 0.0f);
+    return;
+  }
+
+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u) {
+    float3 dlss_rgb;
+    if (force_raw) {
+      dlss_rgb = max(raw.rgb, float3(0.0f)) * dlss_inv_exp;
+    }
+    else if (srt.dlss_rcas > 1e-4f) {
+      const int2 max_d = denoise_extent - 1;
+      const float3 rc_b = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, -1), int2(0), max_d)).rgb;
+      const float3 rc_d = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(-1, 0), int2(0), max_d)).rgb;
+      const float3 rc_f = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(1, 0), int2(0), max_d)).rgb;
+      const float3 rc_h = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, 1), int2(0), max_d)).rgb;
+      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
+                 dlss_inv_exp;
+    }
+    else {
+      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
+    }
+    imageStore(srt.out_composed_img, texel, float4(dlss_rgb, abs(viewz)));
+    frag_out.color = float4(dlss_rgb, 0.0f);
+    return;
+  }
+
+  /* NRD 低分辨率追踪时做 2x2 深度感知双边上采样，消除 50%/67% 模式下的硬锯齿 */
+  float3 composed_diff;
+  float3 composed_spec;
+  float3 upsampled_direct;
+  float3 upsampled_emission;
+
+  if (trace_extent.x != extent.x || trace_extent.y != extent.y) {
+    const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
+    const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);
+    const float2 fr = clamp(fpos - float2(b0), float2(0.0f), float2(1.0f));
+    const float vz_ref = abs(viewz);
+
+    float w_sum = 0.0f;
+    float3 acc_diff = float3(0.0f);
+    float3 acc_spec = float3(0.0f);
+    float3 acc_dir = float3(0.0f);
+    float3 acc_emis = float3(0.0f);
+
+    for (int dy = 0; dy <= 1; dy++) {
+      for (int dx = 0; dx <= 1; dx++) {
+        const int2 st = clamp(b0 + int2(dx, dy), int2(0), trace_extent - 1);
+        const int2 st_nrd = int2(st.x, trace_extent.y - 1 - st.y);
+        const float st_vz = imageLoad(srt.in_viewz_img, st_nrd).r;
+        const bool st_sky = abs(st_vz) >= srt.denoising_range;
+        if (st_sky != is_sky) {
+          continue;
+        }
+        /* 严格 1.5% 深度截断 + 漫反射反照率相似性约束，彻底防止亮墙/日光地板渗漏到暗框边缘 */
+        const float vz_rel = abs(abs(st_vz) - vz_ref) / max(vz_ref, 0.1f);
+        if (vz_rel > 0.015f) {
+          continue;
+        }
+        const uint st_aux_idx = uint(st.y) * uint(trace_extent.x) + uint(st.x);
+        const PathTracingAux st_aux = srt.in_aux_buf[st_aux_idx];
+        const float alb_dist = dot(abs(st_aux.diff_factor.rgb - diff_factor), float3(1.0f));
+        const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
+                            ((dy == 0) ? (1.0f - fr.y) : fr.y);
+        const float w = bil_w * exp(-vz_rel * 80.0f) * exp(-alb_dist * 4.0f);
+        if (w <= 1e-6f) {
+          continue;
+        }
+
+        const float3 st_diff_src = (force_raw || st_sky) ?
+                                       imageLoad(srt.in_radiance_img, st_nrd).rgb :
+                                       imageLoad(srt.in_denoised_img, st_nrd).rgb;
+        const float3 st_spec_src = (force_raw || st_sky) ?
+                                       imageLoad(srt.in_radiance_spec_img, st_nrd).rgb :
+                                       imageLoad(srt.in_denoised_spec_img, st_nrd).rgb;
+        const float st_sh_p = imageLoad(srt.in_shadow_img, st_nrd).r;
+        const float st_shadow = (force_raw || st_sky) ? 1.0f : (st_sh_p * st_sh_p);
+        /* 关键修复：sun_fraction 必须按邻域样本各自乘完阴影再混合！ */
+        const float3 st_dir_lit = imageLoad(srt.in_direct_img, st).rgb *
+                                  mix(1.0f, st_shadow, st_aux.diff_factor.a);
+
+        acc_diff += ycocg_to_linear(st_diff_src) * st_aux.diff_factor.rgb * w;
+        acc_spec += ycocg_to_linear(st_spec_src) * st_aux.spec_factor.rgb * w;
+        acc_dir += st_dir_lit * w;
+        acc_emis += st_aux.emission.rgb * w;
+        w_sum += w;
+      }
+    }
+
+    if (w_sum > 1e-6f) {
+      const float inv_w = 1.0f / w_sum;
+      composed_diff = acc_diff * inv_w;
+      composed_spec = acc_spec * inv_w;
+      upsampled_direct = acc_dir * inv_w;
+      upsampled_emission = acc_emis * inv_w;
+    }
+    else {
+      composed_diff = ycocg_to_linear((force_raw || is_sky) ? raw.rgb : denoised.rgb) * diff_factor;
+      composed_spec = ycocg_to_linear((force_raw || is_sky) ? raw_spec.rgb : denoised_spec.rgb) * spec_factor;
+      const float sp = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
+      const float sh_c = (force_raw || is_sky) ? 1.0f : (sp * sp);
+      upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
+      upsampled_emission = direct_emission;
+    }
+  }
+  else {
+    composed_diff = ycocg_to_linear((force_raw || is_sky) ? raw.rgb : denoised.rgb) * diff_factor;
+    composed_spec = ycocg_to_linear((force_raw || is_sky) ? raw_spec.rgb : denoised_spec.rgb) * spec_factor;
+    const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
+    const float sh_c = (force_raw || is_sky) ? 1.0f : (shadow_packed * shadow_packed);
+    upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
+    upsampled_emission = direct_emission;
+  }
+
+  float3 radiance = float3(0.0f);
+  if (srt.use_diffuse != 0.0f) {
+    radiance += composed_diff;
+  }
+  if (srt.use_specular != 0.0f) {
+    radiance += composed_spec;
+  }
+  if (srt.use_direct != 0.0f) {
+    radiance += upsampled_direct + upsampled_emission;
+  }
+
+  imageStore(srt.out_composed_img, texel, float4(radiance, abs(viewz)));
+  frag_out.color = float4(radiance, 0.0f);
+}
+
+PipelineGraphic composite(composite_vert, composite_frag);
+
+}  // namespace eevee::pathtracing

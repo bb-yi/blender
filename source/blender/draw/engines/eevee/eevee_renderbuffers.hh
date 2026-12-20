@@ -29,12 +29,35 @@ class RenderBuffers {
   static constexpr gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8;
   static constexpr gpu::TextureFormat object_id_format = gpu::TextureFormat::UINT_16;
   static constexpr gpu::TextureFormat prepass_normal_format = gpu::TextureFormat::UNORM_10_10_10_2;
+  static constexpr gpu::TextureFormat nrd_normal_roughness_format =
+      gpu::TextureFormat::UNORM_10_10_10_2;
+  static constexpr gpu::TextureFormat nrd_viewz_format = gpu::TextureFormat::SFLOAT_32;
+  static constexpr gpu::TextureFormat nrd_validation_format = gpu::TextureFormat::UNORM_8_8_8_8;
 
   Texture depth_tx;
   TextureFromPool stencil_value_tx;
   TextureFromPool stencil_surface_value_tx;
   TextureFromPool stencil_surface_depth_tx;
   TextureFromPool combined_tx;
+
+  /* PT guide, denoiser, and direct-light buffers. These remain 1x1 when PT is disabled. */
+  TextureFromPool nrd_normal_roughness_tx;
+  TextureFromPool dlss_normal_roughness_tx;
+  TextureFromPool nrd_viewz_tx;
+  TextureFromPool nrd_diffuse_tx;
+  TextureFromPool nrd_specular_tx;
+  TextureFromPool nrd_motion_tx;
+  TextureFromPool nrd_output_tx;
+  TextureFromPool nrd_output_specular_tx;
+  TextureFromPool nrd_validation_tx;
+  TextureFromPool nrd_direct_tx;
+  /* PT direct-light split for the camera-hit NPR Tree contract. */
+  TextureFromPool nrd_direct_diffuse_tx;
+  TextureFromPool nrd_direct_specular_tx;
+  TextureFromPool nrd_indirect_diffuse_tx;
+  TextureFromPool nrd_indirect_specular_tx;
+  TextureFromPool nrd_shadow_tx;
+  TextureFromPool nrd_shadow_output_tx;
 
   // TextureFromPool mist_tx; /* Derived from depth_tx during accumulation. */
   TextureFromPool vector_tx;

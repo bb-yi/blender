@@ -53,6 +53,7 @@
 #include "eevee_outline.hh"
 #include "eevee_geometry_lines.hh"
 #include "eevee_outline_shell.hh"
+#include "eevee_pathtracing.hh"
 #include "eevee_pipeline.hh"
 #include "eevee_raytrace.hh"
 #include "eevee_render_texture.hh"
@@ -151,6 +152,7 @@ namespace blender::eevee
     LightModule lights;
     AmbientOcclusion ambient_occlusion;
     RayTraceModule raytracing;
+    PathTracingModule path_tracing;
     VelocityModule velocity;
     MotionBlurModule motion_blur;
     DepthOfField depth_of_field;
@@ -253,6 +255,7 @@ namespace blender::eevee
       lights(*this),
       ambient_occlusion(*this, uniform_data.data.ao),
       raytracing(*this, uniform_data.raytrace),
+      path_tracing(*this),
       velocity(*this),
       motion_blur(*this),
       depth_of_field(*this),
@@ -285,7 +288,7 @@ namespace blender::eevee
 
     StringRefNull name_get() final
     {
-      return "EEVEE";
+      return path_tracing.enabled() ? "EEVEE Path Tracing" : "EEVEE";
     }
 
     bool performance_capture_requested(const DRWContext &draw_ctx) const final;

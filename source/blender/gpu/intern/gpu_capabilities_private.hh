@@ -50,6 +50,9 @@ struct GPUCapabilities {
   bool fragment_shader_interlock_support = false;
   bool hardware_raytracing_support = false;
   bool ray_query_support = false;
+  bool rt_pipeline_support = false;
+  bool ser_nv_support = false;
+  bool ser_ext_support = false;
   bool vertex_pipeline_stores_and_atomics_support = false;
 
   /** Can an sRGB texture be written, with the hardware performing conversion to sRGB? */

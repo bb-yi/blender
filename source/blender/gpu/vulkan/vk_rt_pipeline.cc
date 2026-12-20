@@ -1,0 +1,678 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "vk_rt_pipeline.hh"
+#include "vk_backend.hh"
+#include "vk_common.hh"
+#include "vk_context.hh"
+#include "vk_device.hh"
+#include "vk_ray_tracing.hh"
+#include "vk_storage_buffer.hh"
+#include "vk_texture.hh"
+#include "vk_uniform_buffer.hh"
+#include "render_graph/nodes/vk_rt_dispatch_node.hh"
+
+#include "BKE_appdir.hh"
+#include "BLI_fileops.hh"
+#include "BLI_path_utils.hh"
+#include "GPU_capabilities.hh"
+#include <algorithm>
+#include <cstring>
+
+namespace blender::gpu {
+
+namespace {
+static uint32_t align_up_u32(uint32_t v, uint32_t align)
+{
+  return (v + align - 1u) & ~(align - 1u);
+}
+
+static VkShaderModule create_spv_module(VkDevice vk_dev, Span<uint32_t> spv)
+{
+  if (spv.is_empty()) {
+    return VK_NULL_HANDLE;
+  }
+  VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  ci.codeSize = size_t(spv.size()) * sizeof(uint32_t);
+  ci.pCode = spv.data();
+  VkShaderModule mod = VK_NULL_HANDLE;
+  if (VKBackend::get().device.functions.vkCreateShaderModule(vk_dev, &ci, nullptr, &mod) !=
+      VK_SUCCESS)
+  {
+    return VK_NULL_HANDLE;
+  }
+  return mod;
+}
+
+struct RTDispatchPayload {
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkDescriptorSet desc_set = VK_NULL_HANDLE;
+  VkStridedDeviceAddressRegionKHR rgen = {};
+  VkStridedDeviceAddressRegionKHR miss = {};
+  VkStridedDeviceAddressRegionKHR hit = {};
+  VkStridedDeviceAddressRegionKHR call = {};
+  PFN_vkCmdTraceRaysKHR cmd_trace_rays = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool is_compute = false;
+};
+
+static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
+{
+  const RTDispatchPayload *p = static_cast<const RTDispatchPayload *>(user_data);
+  const VolkDeviceTable &funcs = VKBackend::get().device.functions;
+  const VkPipelineStageFlags2 dst_stage = p->is_compute ?
+                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT :
+                                              VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+
+  /* 确保之前的 Compute (sharc_resolve / gbuf_unpack) 写入的 SSBO 与图像对追踪 Pass 可见 */
+  VkMemoryBarrier2 pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  pre_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+  pre_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  pre_barrier.dstStageMask = dst_stage;
+  pre_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                              VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+  VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep_pre.memoryBarrierCount = 1;
+  dep_pre.pMemoryBarriers = &pre_barrier;
+  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
+
+  if (p->is_compute) {
+    funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
+    funcs.vkCmdBindDescriptorSets(
+        vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &p->desc_set, 0, nullptr);
+    funcs.vkCmdDispatch(vk_cmd, (p->width + 7u) / 8u, (p->height + 7u) / 8u, 1u);
+  }
+  else {
+    funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
+    funcs.vkCmdBindDescriptorSets(
+        vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->layout, 0, 1, &p->desc_set, 0, nullptr);
+    p->cmd_trace_rays(vk_cmd, &p->rgen, &p->miss, &p->hit, &p->call, p->width, p->height, 1);
+  }
+
+  /* 确保写出的 SSBO (aux_buf / caustic_buf / sharc_buf) 对后续降噪与合成 Pass 可见 */
+  VkMemoryBarrier2 post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  post_barrier.srcStageMask = dst_stage;
+  post_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+  post_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+  post_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+  VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep_post.memoryBarrierCount = 1;
+  dep_post.pMemoryBarriers = &post_barrier;
+  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
+}
+
+static void rt_free_payload(void *user_data)
+{
+  delete static_cast<RTDispatchPayload *>(user_data);
+}
+
+struct RTLocalCacheHeader {
+  uint32_t magic = 0x52545043u; /* 'RTPC' */
+  uint32_t vendor_id = 0;
+  uint32_t device_id = 0;
+  uint32_t driver_version = 0;
+  uint8_t uuid[VK_UUID_SIZE] = {};
+  uint64_t spv_hash = 0;
+  uint32_t data_size = 0;
+};
+
+static uint64_t hash_spv_words(Span<uint32_t> spv)
+{
+  uint64_t h = 14695981039346656037ULL;
+  for (uint32_t w : spv) {
+    h ^= uint64_t(w);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static std::string rt_cache_path(const char *name)
+{
+  char buf[1024];
+  BKE_appdir_folder_caches(buf, sizeof(buf));
+  std::string dir = std::string(buf) + "vk-pipeline-cache" + SEP_STR;
+  BLI_dir_create_recursive(dir.c_str());
+  return dir + "pt_" + std::string(name ? name : "default") + ".bin";
+}
+
+static VkPipelineCache create_rt_pipeline_cache(VKDevice &device, const char *name, uint64_t spv_hash)
+{
+  const VkPhysicalDeviceProperties &props = device.physical_device_properties_get();
+  RTLocalCacheHeader expected;
+  expected.vendor_id = props.vendorID;
+  expected.device_id = props.deviceID;
+  expected.driver_version = props.driverVersion;
+  std::memcpy(expected.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+  expected.spv_hash = spv_hash;
+
+  std::string path = rt_cache_path(name);
+  Vector<char> init_blob;
+  if (BLI_exists(path.c_str())) {
+    fstream f(path, std::ios::binary | std::ios::in | std::ios::ate);
+    std::streamsize sz = f.tellg();
+    if (sz > std::streamsize(sizeof(RTLocalCacheHeader))) {
+      f.seekg(0, std::ios::beg);
+      Vector<char> raw(sz);
+      f.read(raw.data(), sz);
+      RTLocalCacheHeader read_hdr = *reinterpret_cast<const RTLocalCacheHeader *>(raw.data());
+      expected.data_size = read_hdr.data_size;
+      if (std::memcmp(&read_hdr, &expected, sizeof(RTLocalCacheHeader)) == 0 &&
+          read_hdr.data_size + sizeof(RTLocalCacheHeader) <= size_t(sz))
+      {
+        init_blob.resize(read_hdr.data_size);
+        std::memcpy(init_blob.data(), raw.data() + sizeof(RTLocalCacheHeader), read_hdr.data_size);
+      }
+    }
+  }
+
+  VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  ci.initialDataSize = init_blob.size();
+  ci.pInitialData = init_blob.is_empty() ? nullptr : init_blob.data();
+  VkPipelineCache cache = VK_NULL_HANDLE;
+  device.functions.vkCreatePipelineCache(device.vk_handle(), &ci, nullptr, &cache);
+  return cache;
+}
+
+static void save_rt_pipeline_cache(VKDevice &device,
+                                   VkPipelineCache cache,
+                                   const char *name,
+                                   uint64_t spv_hash)
+{
+  if (cache == VK_NULL_HANDLE) {
+    return;
+  }
+  size_t sz = 0;
+  device.functions.vkGetPipelineCacheData(device.vk_handle(), cache, &sz, nullptr);
+  if (sz == 0) {
+    return;
+  }
+  Vector<char> blob(sz);
+  device.functions.vkGetPipelineCacheData(device.vk_handle(), cache, &sz, blob.data());
+
+  const VkPhysicalDeviceProperties &props = device.physical_device_properties_get();
+  RTLocalCacheHeader hdr;
+  hdr.vendor_id = props.vendorID;
+  hdr.device_id = props.deviceID;
+  hdr.driver_version = props.driverVersion;
+  std::memcpy(hdr.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+  hdr.spv_hash = spv_hash;
+  hdr.data_size = uint32_t(sz);
+
+  std::string path = rt_cache_path(name);
+  fstream f(path, std::ios::binary | std::ios::out);
+  f.write(reinterpret_cast<const char *>(&hdr), sizeof(RTLocalCacheHeader));
+  f.write(blob.data(), sz);
+}
+}  // namespace
+
+bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
+{
+  VKDevice &device = VKBackend::get().device;
+  VkDevice vk_dev = device.vk_handle();
+
+  /* 1. 线性重复采样器 + HDRI/LUT 边缘夹紧采样器 */
+  VkSamplerCreateInfo samp_ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  samp_ci.magFilter = VK_FILTER_LINEAR;
+  samp_ci.minFilter = VK_FILTER_LINEAR;
+  samp_ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+  samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  samp_ci.maxLod = 16.0f;
+  if (device.functions.vkCreateSampler(vk_dev, &samp_ci, nullptr, &vk_linear_sampler_) !=
+      VK_SUCCESS)
+  {
+    return false;
+  }
+  samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  if (device.functions.vkCreateSampler(vk_dev, &samp_ci, nullptr, &vk_clamp_sampler_) !=
+      VK_SUCCESS)
+  {
+    return false;
+  }
+
+  /* 2. 描述符集布局: 0(TLAS), 1(UBO), 2..15(SSBO), 16..23(Sampler),
+   * 24..30 and 33..36(Image), 31(Bindless), 32(ReSTIR). */
+  Vector<VkDescriptorSetLayoutBinding> layout_bindings;
+  auto add_b = [&](uint32_t b, VkDescriptorType t, uint32_t count = 1) {
+    VkDescriptorSetLayoutBinding lb = {};
+    lb.binding = b;
+    lb.descriptorType = t;
+    lb.descriptorCount = count;
+    lb.stageFlags = stage_flags;
+    layout_bindings.append(lb);
+  };
+  add_b(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+  add_b(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+  for (uint32_t b = 2; b <= 15; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  }
+  for (uint32_t b = 16; b <= 23; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+  }
+  for (uint32_t b = 24; b <= 30; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  }
+  for (uint32_t b = 33; b <= 36; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  }
+  add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
+  add_b(32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+  VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  dsl_ci.bindingCount = uint32_t(layout_bindings.size());
+  dsl_ci.pBindings = layout_bindings.data();
+  if (device.functions.vkCreateDescriptorSetLayout(vk_dev, &dsl_ci, nullptr, &vk_desc_layout_) !=
+      VK_SUCCESS)
+  {
+    return false;
+  }
+
+  VkPipelineLayoutCreateInfo pl_ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pl_ci.setLayoutCount = 1;
+  pl_ci.pSetLayouts = &vk_desc_layout_;
+  if (device.functions.vkCreatePipelineLayout(vk_dev, &pl_ci, nullptr, &vk_pipeline_layout_) !=
+      VK_SUCCESS)
+  {
+    return false;
+  }
+
+  /* 3. 描述符环形池 (kRingSize = 4 匹配 Blender WorkInFlight) */
+  VkDescriptorPoolSize pool_sizes[] = {
+      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 15},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (8 + kMaxMatTextures)},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 11},
+  };
+  VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  dp_ci.maxSets = kRingSize;
+  dp_ci.poolSizeCount = uint32_t(std::size(pool_sizes));
+  dp_ci.pPoolSizes = pool_sizes;
+  if (device.functions.vkCreateDescriptorPool(vk_dev, &dp_ci, nullptr, &vk_desc_pool_) !=
+      VK_SUCCESS)
+  {
+    return false;
+  }
+  VkDescriptorSetLayout layouts[kRingSize] = {
+      vk_desc_layout_, vk_desc_layout_, vk_desc_layout_, vk_desc_layout_};
+  VkDescriptorSetAllocateInfo ds_ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ds_ai.descriptorPool = vk_desc_pool_;
+  ds_ai.descriptorSetCount = kRingSize;
+  ds_ai.pSetLayouts = layouts;
+  return device.functions.vkAllocateDescriptorSets(vk_dev, &ds_ai, vk_desc_sets_) == VK_SUCCESS;
+}
+
+VKRTPipeline::VKRTPipeline(const char *name, Span<uint32_t> compute_spv)
+{
+  if (!GPU_ray_query_support() || compute_spv.is_empty()) {
+    return;
+  }
+  VKDevice &device = VKBackend::get().device;
+  VkDevice vk_dev = device.vk_handle();
+
+  if (!init_shared_descriptors(VK_SHADER_STAGE_COMPUTE_BIT)) {
+    return;
+  }
+
+  VkShaderModule mod_comp = create_spv_module(vk_dev, compute_spv);
+  if (!mod_comp) {
+    return;
+  }
+
+  VkComputePipelineCreateInfo cp_ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cp_ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 nullptr,
+                 0,
+                 VK_SHADER_STAGE_COMPUTE_BIT,
+                 mod_comp,
+                 "main",
+                 nullptr};
+  cp_ci.layout = vk_pipeline_layout_;
+
+  const uint64_t spv_h = hash_spv_words(compute_spv);
+  vk_pipeline_cache_ = create_rt_pipeline_cache(device, name, spv_h);
+  const VkResult res = device.functions.vkCreateComputePipelines(
+      vk_dev, vk_pipeline_cache_, 1, &cp_ci, nullptr, &vk_pipeline_);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_comp, nullptr);
+  if (res != VK_SUCCESS) {
+    return;
+  }
+  save_rt_pipeline_cache(device, vk_pipeline_cache_, name, spv_h);
+
+  is_compute_ = true;
+  valid_ = true;
+}
+
+/* ---- RT (ray tracing pipeline) 构造 ---- */
+VKRTPipeline::VKRTPipeline(const char *name,
+                           Span<uint32_t> raygen_spv,
+                           Span<uint32_t> miss_spv,
+                           Span<uint32_t> closesthit_spv)
+{
+  if (!GPU_rt_pipeline_support()) {
+    return;
+  }
+  VKDevice &device = VKBackend::get().device;
+  VkDevice vk_dev = device.vk_handle();
+
+  pfn_create_rt_pipelines_ = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
+      vkGetDeviceProcAddr(vk_dev, "vkCreateRayTracingPipelinesKHR"));
+  pfn_get_group_handles_ = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(
+      vkGetDeviceProcAddr(vk_dev, "vkGetRayTracingShaderGroupHandlesKHR"));
+  pfn_cmd_trace_rays_ = reinterpret_cast<PFN_vkCmdTraceRaysKHR>(
+      vkGetDeviceProcAddr(vk_dev, "vkCmdTraceRaysKHR"));
+  if (!pfn_create_rt_pipelines_ || !pfn_get_group_handles_ || !pfn_cmd_trace_rays_) {
+    return;
+  }
+
+  if (!init_shared_descriptors(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+                               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR))
+  {
+    return;
+  }
+
+  /* 4. 创建 1 RayGen + 1 空Miss + 1 空ClosestHit 的光追管线 */
+  VkShaderModule mod_rgen = create_spv_module(vk_dev, raygen_spv);
+  VkShaderModule mod_miss = create_spv_module(vk_dev, miss_spv);
+  VkShaderModule mod_chit = create_spv_module(vk_dev, closesthit_spv);
+  if (!mod_rgen || !mod_miss || !mod_chit) {
+    if (mod_rgen) device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+    if (mod_miss) device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+    if (mod_chit) device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+    return;
+  }
+
+  VkPipelineShaderStageCreateInfo stages[3] = {};
+  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_RAYGEN_BIT_KHR, mod_rgen, "main", nullptr};
+  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_MISS_BIT_KHR, mod_miss, "main", nullptr};
+  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mod_chit, "main", nullptr};
+
+  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
+  for (int i = 0; i < 3; i++) {
+    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
+    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
+  }
+  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[0].generalShader = 0;
+  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[1].generalShader = 1;
+  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+  groups[2].closestHitShader = 2;
+
+  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
+      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+  rtp_ci.stageCount = 3;
+  rtp_ci.pStages = stages;
+  rtp_ci.groupCount = 3;
+  rtp_ci.pGroups = groups;
+  rtp_ci.maxPipelineRayRecursionDepth = 1; /* HitObject + TraceRay 模式只需递归深度 1 */
+  rtp_ci.layout = vk_pipeline_layout_;
+
+  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
+                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
+  vk_pipeline_cache_ = create_rt_pipeline_cache(device, name, spv_h);
+  const VkResult res = pfn_create_rt_pipelines_(
+      vk_dev, VK_NULL_HANDLE, vk_pipeline_cache_, 1, &rtp_ci, nullptr, &vk_pipeline_);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+  if (res != VK_SUCCESS) {
+    return;
+  }
+  save_rt_pipeline_cache(device, vk_pipeline_cache_, name, spv_h);
+
+  /* 5. 分配极简 SBT (< 1KB) */
+  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_props = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &rt_props};
+  vkGetPhysicalDeviceProperties2(device.physical_device_get(), &p2);
+
+  const uint32_t handle_size = rt_props.shaderGroupHandleSize;
+  const uint32_t stride = align_up_u32(handle_size, rt_props.shaderGroupHandleAlignment);
+  const uint32_t base_align = rt_props.shaderGroupBaseAlignment;
+  const uint32_t miss_off = align_up_u32(stride, base_align);
+  const uint32_t hit_off = align_up_u32(miss_off + stride, base_align);
+  const uint32_t sbt_size = hit_off + stride;
+
+  Vector<uint8_t> handles(3 * handle_size);
+  pfn_get_group_handles_(vk_dev, vk_pipeline_, 0, 3, handles.size(), handles.data());
+
+  Vector<uint8_t> sbt_cpu(sbt_size, 0);
+  std::memcpy(sbt_cpu.data() + 0, handles.data() + 0 * handle_size, handle_size);
+  std::memcpy(sbt_cpu.data() + miss_off, handles.data() + 1 * handle_size, handle_size);
+  std::memcpy(sbt_cpu.data() + hit_off, handles.data() + 2 * handle_size, handle_size);
+
+  sbt_buffer_.create(sbt_size,
+                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                     1.0f,
+                     false,
+                     name);
+  sbt_buffer_.update_immediately(sbt_cpu.data());
+
+  const VkDeviceAddress sbt_addr = sbt_buffer_.device_address_get();
+  raygen_region_ = {sbt_addr + 0, stride, stride};
+  miss_region_ = {sbt_addr + miss_off, stride, stride};
+  hit_region_ = {sbt_addr + hit_off, stride, stride};
+  callable_region_ = {};
+  valid_ = true;
+}
+
+VKRTPipeline::~VKRTPipeline()
+{
+  VKDevice &device = VKBackend::get().device;
+  VkDevice vk_dev = device.vk_handle();
+  if (vk_dev != VK_NULL_HANDLE) {
+    GPU_finish();
+    if (vk_pipeline_) device.functions.vkDestroyPipeline(vk_dev, vk_pipeline_, nullptr);
+    if (vk_pipeline_cache_) {
+      device.functions.vkDestroyPipelineCache(vk_dev, vk_pipeline_cache_, nullptr);
+    }
+    if (vk_pipeline_layout_) {
+      device.functions.vkDestroyPipelineLayout(vk_dev, vk_pipeline_layout_, nullptr);
+    }
+    if (vk_desc_pool_) device.functions.vkDestroyDescriptorPool(vk_dev, vk_desc_pool_, nullptr);
+    if (vk_desc_layout_) {
+      device.functions.vkDestroyDescriptorSetLayout(vk_dev, vk_desc_layout_, nullptr);
+    }
+    if (vk_linear_sampler_) {
+      device.functions.vkDestroySampler(vk_dev, vk_linear_sampler_, nullptr);
+    }
+    if (vk_clamp_sampler_) {
+      device.functions.vkDestroySampler(vk_dev, vk_clamp_sampler_, nullptr);
+    }
+  }
+  if (sbt_buffer_.is_allocated()) {
+    sbt_buffer_.free();
+  }
+}
+
+void VKRTPipeline::dispatch(const RTDispatchBindings &b)
+{
+  if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
+      b.ssbos.size() > 15 || b.samplers.size() > 8 || b.storage_images.size() > 11)
+  {
+    return;
+  }
+  VKDevice &device = VKBackend::get().device;
+  VKContext *context = VKContext::get();
+  if (!context) {
+    return;
+  }
+
+  const VkDescriptorSet dst_set = vk_desc_sets_[ring_index_];
+  ring_index_ = (ring_index_ + 1u) % kRingSize;
+
+  /* 写入当前帧描述符与 RenderGraph 图像访问记录 */
+  Vector<VkWriteDescriptorSet> writes;
+  VkAccelerationStructureKHR tlas_handle = unwrap(*b.tlas).vk_acceleration_structure();
+  VkWriteDescriptorSetAccelerationStructureKHR as_write = {
+      VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_handle};
+  {
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.pNext = &as_write;
+    w.dstSet = dst_set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    writes.append(w);
+  }
+
+  VKUniformBuffer *vk_ubo = static_cast<VKUniformBuffer *>(b.pathtracing_data);
+  vk_ubo->ensure_updated();
+  VkDescriptorBufferInfo ubo_info = {vk_ubo->vk_handle(), 0, vk_ubo->size_in_bytes()};
+  {
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = dst_set;
+    w.dstBinding = 1;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w.pBufferInfo = &ubo_info;
+    writes.append(w);
+  }
+
+  Vector<VkDescriptorBufferInfo> ssbo_infos(b.ssbos.size());
+  for (int i = 0; i < b.ssbos.size(); i++) {
+    VKStorageBuffer *vk_ssbo = unwrap(b.ssbos[i]);
+    vk_ssbo->ensure_allocated();
+    ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = dst_set;
+    w.dstBinding = (i < 14) ? uint32_t(2 + i) : uint32_t(32 + (i - 14));
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &ssbo_infos[i];
+    writes.append(w);
+  }
+
+  render_graph::VKResourceAccessInfo access_info;
+  Vector<VkDescriptorImageInfo> samp_infos(b.samplers.size());
+  for (int i = 0; i < b.samplers.size(); i++) {
+    VKTexture *vk_tex = unwrap(b.samplers[i]);
+    const bool is_arr = bool(vk_tex->type_get() & GPU_TEXTURE_ARRAY);
+    const VKImageView &view = vk_tex->image_view_get(
+        VKImageViewArrayed(is_arr ? 1 : 0), VKImageViewFlags::DEFAULT);
+    /* binding 22 (i == 6) 为 world_env 等距柱状投影，V 轴必须 Clamp 防止南北极漏光缝 */
+    VkSampler samp_use = (i == 6) ? vk_clamp_sampler_ : vk_linear_sampler_;
+    samp_infos[i] = {samp_use, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = dst_set;
+    w.dstBinding = uint32_t(16 + i);
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &samp_infos[i];
+    writes.append(w);
+    access_info.images.append(
+        {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
+  }
+
+  Texture *fallback_tex = b.dummy_texture ? b.dummy_texture :
+                                            (!b.samplers.is_empty() ? b.samplers[0] : nullptr);
+  Vector<VkDescriptorImageInfo> bindless_infos;
+  if (fallback_tex != nullptr) {
+    VKTexture *vk_dummy = unwrap(fallback_tex);
+    const VKImageView &dummy_view = vk_dummy->image_view_get(
+        VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+    bindless_infos.resize(kMaxMatTextures);
+    const int tex_count = std::min<int>(int(b.bindless_textures.size()), int(kMaxMatTextures));
+    for (int i = 0; i < tex_count; i++) {
+      Texture *t = b.bindless_textures[i] ? b.bindless_textures[i] : fallback_tex;
+      VKTexture *vk_tex = unwrap(t);
+      const VKImageView &view = vk_tex->image_view_get(
+          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+      bindless_infos[i] = {
+          vk_linear_sampler_, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      access_info.images.append(
+          {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
+    }
+    for (int i = tex_count; i < int(kMaxMatTextures); i++) {
+      bindless_infos[i] = {
+          vk_linear_sampler_, dummy_view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = dst_set;
+    w.dstBinding = 31;
+    w.descriptorCount = kMaxMatTextures;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = bindless_infos.data();
+    writes.append(w);
+  }
+  Vector<VkDescriptorImageInfo> img_infos(b.storage_images.size());
+  for (int i = 0; i < b.storage_images.size(); i++) {
+    VKTexture *vk_tex = unwrap(b.storage_images[i]);
+    const VKImageView &view = vk_tex->image_view_get(
+        VKImageViewArrayed(0), VKImageViewFlags::FOR_STORAGE_IMAGE);
+    img_infos[i] = {VK_NULL_HANDLE, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = dst_set;
+    /* Bindings 31 and 32 are reserved by the bindless material array and ReSTIR buffer. */
+    w.dstBinding = (i < 7) ? uint32_t(24 + i) : uint32_t(33 + (i - 7));
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.pImageInfo = &img_infos[i];
+    writes.append(w);
+    access_info.images.append({
+        vk_tex->vk_image_handle(),
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, {},
+    });
+  }
+
+  device.functions.vkUpdateDescriptorSets(
+      device.vk_handle(), uint32_t(writes.size()), writes.data(), 0, nullptr);
+
+  RTDispatchPayload *payload = new RTDispatchPayload();
+  payload->pipeline = vk_pipeline_;
+  payload->layout = vk_pipeline_layout_;
+  payload->desc_set = dst_set;
+  payload->rgen = raygen_region_;
+  payload->miss = miss_region_;
+  payload->hit = hit_region_;
+  payload->call = callable_region_;
+  payload->cmd_trace_rays = pfn_cmd_trace_rays_;
+  payload->width = b.width;
+  payload->height = b.height;
+  payload->is_compute = is_compute_;
+
+  render_graph::VKRTDispatchNode::CreateInfo ci(access_info);
+  ci.rt_node.record_fn = rt_record_commands;
+  ci.rt_node.free_fn = rt_free_payload;
+  ci.rt_node.user_data = payload;
+  context->render_graph().add_node(ci);
+}
+
+RTPipeline *GPU_rt_pipeline_create(const char *name,
+                                   Span<uint32_t> raygen_spv,
+                                   Span<uint32_t> miss_spv,
+                                   Span<uint32_t> closesthit_spv)
+{
+  return new VKRTPipeline(name, raygen_spv, miss_spv, closesthit_spv);
+}
+
+RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv)
+{
+  return new VKRTPipeline(name, compute_spv);
+}
+
+void GPU_rt_pipeline_free(RTPipeline *pipeline)
+{
+  delete pipeline;
+}
+
+}  // namespace blender::gpu

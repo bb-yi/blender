@@ -77,12 +77,18 @@ class VKBottomLevelAS : public BottomLevelAS {
   /** Create info for building the acceleration structure using the render graph.  */
   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
       {};
+  bool allow_update_ = false;
+  VKBuffer scratch_buffer_;
 
  public:
   VKBottomLevelAS(const char *name);
   ~VKBottomLevelAS();
 
   void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
+  void add_geometry(IndexBuf &index_buffer,
+                    VertBuf &vertex_buffer,
+                    bool allow_update) override;
+  void update(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
   void build() override;
 
   VkAccelerationStructureKHR vk_acceleration_structure() const

@@ -299,6 +299,21 @@ enum eMaterial_ThicknessMode : char {
   MA_THICKNESS_SLAB = 1,
 };
 
+/** #Material::pt_dominant_bounce */
+enum eMaterial_PTDominantBounce : char {
+  MA_PT_DOMINANT_AUTO = 0,
+  MA_PT_DOMINANT_SURFACE = 1,
+  MA_PT_DOMINANT_TRANSMISSION = 2,
+  MA_PT_DOMINANT_REFLECTION = 3,
+};
+
+/** #Material::pt_flags */
+enum eMaterial_PTFlags : char {
+  MA_PT_PSD_EXCLUDE = (1 << 0),
+  MA_PT_BLOCK_MV = (1 << 1),
+  MA_PT_PRIORITY_INIT = (1 << 2),
+};
+
 /* Grease Pencil Stroke styles */
 enum eMaterialGPencilStyle_StrokeStyle : short {
   GP_MATERIAL_STROKE_STYLE_SOLID = 0,
@@ -522,6 +537,12 @@ struct Material {
 
   /* Displacement. */
   float inflate_bounds = 0;
+
+  /* EEVEE Path Tracing / RTXPT path decomposition & nested dielectrics. */
+  char pt_dominant_bounce = MA_PT_DOMINANT_AUTO;
+  char pt_nested_priority = 14;
+  char pt_flags = 0;
+  char pt_pad[5] = {};
 
   char surface_cull_method = MA_SURFACE_CULL_NONE;
   char depth_offset_affect_lighting = false;

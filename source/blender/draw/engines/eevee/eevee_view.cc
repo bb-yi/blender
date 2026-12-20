@@ -174,6 +174,7 @@ void ShadingView::render()
     update_view();
   }
 
+  const bool pt_enabled = inst_.path_tracing.enabled();
   inst_.shadows.set_view(render_view_, extent_);
   inst_.volume.set_view(main_view_, extent_);
   inst_.uniform_data.data.push_update();
@@ -196,7 +197,7 @@ void ShadingView::render()
   }
 
   /* Needs to be before anything else because it query its own gbuffer. */
-  {
+  if (!pt_enabled) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry,
                                            TelemetryStageId::MainPlanarProbesSetView);
     inst_.planar_probes.set_view(render_view_, extent_);
@@ -267,7 +268,7 @@ void ShadingView::render()
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(render_view_, extent_, TelemetryShadowContext::MainView);
 
-  {
+  if (!pt_enabled) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumePrepass);
     inst_.volume.draw_prepass(main_view_);
   }
@@ -281,7 +282,7 @@ void ShadingView::render()
   }
 
   const bool scene_final_hardware_specular =
-      inst_.pipelines.deferred.use_scene_final_hardware_specular();
+      !pt_enabled && inst_.pipelines.deferred.use_scene_final_hardware_specular();
   /* TODO(Miguel Pozo): Deferred and forward prepass should happen before the GBuffer pass. */
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferred);
@@ -295,6 +296,15 @@ void ShadingView::render()
                                     rt_buffer_refract_,
                                     volume_compute_done,
                                     scene_final_hardware_specular);
+  }
+
+  if (pt_enabled) {
+    /* PT consumes the camera GBuffer and writes the final traced radiance into combined_tx.
+     * This must happen before GBuffer release and before NPR/post effects read the result. */
+    inst_.path_tracing.render(render_view_, main_view_, combined_fb_, render_jitter_);
+    /* NPR Tree remains a camera-hit postprocess. It consumes PT's independent linear direct and
+     * indirect channels while all secondary transport stays in the PT module. */
+    inst_.pipelines.deferred.render_pathtracing_npr(render_view_, combined_fb_, extent_);
   }
 
   /* NPR: the outline detect pass reads the deferred GBuffer (surface normals for raytrace
@@ -328,24 +338,26 @@ void ShadingView::render()
     inst_.pipelines.forward.filter_volume_end(render_view_, combined_fb_);
   }
 
-  if (!volume_compute_done) {
-    inst_.volume.draw_compute(main_view_, extent_);
-  }
+  if (!pt_enabled) {
+    if (!volume_compute_done) {
+      inst_.volume.draw_compute(main_view_, extent_);
+    }
 
-  if (!inst_.pipelines.forward.volume_resolved()) {
-    inst_.volume.draw_resolve(main_view_);
-  }
+    if (!inst_.pipelines.forward.volume_resolved()) {
+      inst_.volume.draw_resolve(main_view_);
+    }
 
-  {
-    ScopedTelemetrySample telemetry_sample(inst_.telemetry,
-                                           TelemetryStageId::MainAmbientOcclusion);
-    inst_.ambient_occlusion.render_pass(render_view_);
-  }
+    {
+      ScopedTelemetrySample telemetry_sample(inst_.telemetry,
+                                             TelemetryStageId::MainAmbientOcclusion);
+      inst_.ambient_occlusion.render_pass(render_view_);
+    }
 
-  {
-    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainForward);
-    inst_.pipelines.forward.render(
-        render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
+    {
+      ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainForward);
+      inst_.pipelines.forward.render(
+          render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
+    }
   }
   inst_.outline_shell.release();
 
@@ -394,13 +406,15 @@ void ShadingView::render()
   }
   inst_.native_postfx_outputs.render(render_view_);
 
-  inst_.lights.shape_display_draw(render_view_, combined_fb_);
-  inst_.lights.debug_draw(render_view_, combined_fb_);
-  inst_.hiz_buffer.debug_draw(render_view_, combined_fb_);
-  inst_.shadows.debug_draw(render_view_, combined_fb_);
-  inst_.volume_probes.viewport_draw(render_view_, combined_fb_);
-  inst_.sphere_probes.viewport_draw(render_view_, combined_fb_);
-  inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
+  if (!pt_enabled) {
+    inst_.lights.shape_display_draw(render_view_, combined_fb_);
+    inst_.lights.debug_draw(render_view_, combined_fb_);
+    inst_.hiz_buffer.debug_draw(render_view_, combined_fb_);
+    inst_.shadows.debug_draw(render_view_, combined_fb_);
+    inst_.volume_probes.viewport_draw(render_view_, combined_fb_);
+    inst_.sphere_probes.viewport_draw(render_view_, combined_fb_);
+    inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
+  }
 
   gpu::Texture *combined_final_tx = rbufs.combined_tx;
   if (is_stencil_value_preview()) {
@@ -567,7 +581,26 @@ void ShadingView::update_view()
   }
 
   /* Anti-Aliasing / Super-Sampling jitter. */
-  float2 jitter = inst_.film.pixel_jitter_get() / float2(extent_);
+  render_jitter_ = inst_.film.pixel_jitter_get();
+  if (inst_.path_tracing.enabled() &&
+      (inst_.path_tracing.use_dlss_rr_get() || inst_.path_tracing.realtime_1spp()))
+  {
+    auto halton = [](uint32_t idx, uint32_t base) {
+      float f = 1.0f;
+      float r = 0.0f;
+      while (idx > 0u) {
+        f /= float(base);
+        r += f * float(idx % base);
+        idx /= base;
+      }
+      return r;
+    };
+    const uint32_t phase = (inst_.path_tracing.frame_counter_get() % 64u) + 1u;
+    const int2 trace_ext = inst_.path_tracing.trace_extent_get(extent_);
+    const float2 trace_jitter(halton(phase, 2u) - 0.5f, halton(phase, 3u) - 0.5f);
+    render_jitter_ = trace_jitter * (float2(extent_) / float2(math::max(trace_ext, int2(1))));
+  }
+  float2 jitter = render_jitter_ / float2(extent_);
   /* Transform to NDC space. */
   jitter *= 2.0f;
 

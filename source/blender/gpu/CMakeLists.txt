@@ -149,7 +149,10 @@ set(SRC
   GPU_batch_presets.hh
   GPU_batch_utils.hh
   GPU_capabilities.hh
+  GPU_dlss_rr.hh
+  GPU_nrd.hh
   GPU_nuru_hardware_raytrace.hh
+  GPU_rt_pipeline.hh
   GPU_common.hh
   GPU_common_types.hh
   GPU_compilation_subprocess.hh
@@ -295,6 +298,8 @@ set(VULKAN_SRC
   vulkan/vk_descriptor_set_layouts.cc
   vulkan/vk_device.cc
   vulkan/vk_device_submission.cc
+  vulkan/vk_dlss_rr.cc
+  vulkan/vk_nrd.cc
   vulkan/vk_nuru_raytrace_acceleration.cc
   vulkan/vk_fence.cc
   vulkan/vk_framebuffer.cc
@@ -308,6 +313,7 @@ set(VULKAN_SRC
   vulkan/vk_push_constants.cc
   vulkan/vk_query.cc
   vulkan/vk_ray_tracing.cc
+  vulkan/vk_rt_pipeline.cc
   vulkan/render_graph/nodes/vk_pipeline_data.cc
   vulkan/render_graph/vk_command_buffer_wrapper.cc
   vulkan/render_graph/vk_command_builder.cc
@@ -366,6 +372,7 @@ set(VULKAN_SRC
   vulkan/vk_push_constants.hh
   vulkan/vk_query.hh
   vulkan/vk_ray_tracing.hh
+  vulkan/vk_rt_pipeline.hh
   vulkan/render_graph/nodes/vk_begin_query_node.hh
   vulkan/render_graph/nodes/vk_begin_rendering_node.hh
   vulkan/render_graph/nodes/vk_blit_image_node.hh
@@ -387,9 +394,12 @@ set(VULKAN_SRC
   vulkan/render_graph/nodes/vk_write_timestamp_node.hh
   vulkan/render_graph/nodes/vk_end_rendering_node.hh
   vulkan/render_graph/nodes/vk_fill_buffer_node.hh
+  vulkan/render_graph/nodes/vk_dlss_denoise_node.hh
+  vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
   vulkan/render_graph/nodes/vk_node_info.hh
   vulkan/render_graph/nodes/vk_pipeline_data.hh
   vulkan/render_graph/nodes/vk_reset_query_pool_node.hh
+  vulkan/render_graph/nodes/vk_rt_dispatch_node.hh
   vulkan/render_graph/nodes/vk_synchronization_node.hh
   vulkan/render_graph/nodes/vk_update_buffer_node.hh
   vulkan/render_graph/nodes/vk_update_mipmaps_node.hh
@@ -521,6 +531,17 @@ if(WITH_VULKAN_BACKEND)
     ${VULKAN_INCLUDE_DIRS}
     ${SHADERC_INCLUDE_DIRS}
   )
+  # EEVEE PT uses the vendored NRD/NRI headers when the optional denoiser bridge is compiled.
+  set(EEVEE_PT_NRD_ROOT "${CMAKE_SOURCE_DIR}/../../third_party/eevee-pt/NRD-4.18.0")
+  if(EXISTS "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include/NRI.h")
+    list(APPEND INC_SYS
+      "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include"
+      "${EEVEE_PT_NRD_ROOT}/External/NRIFramework/External/NRI/Include/Extensions"
+      "${EEVEE_PT_NRD_ROOT}/External/NRD/Include"
+      "${EEVEE_PT_NRD_ROOT}/External/NRD/Integration"
+    )
+    add_definitions(-DWITH_EEVEE_PT_NRD)
+  endif()
   list(APPEND SRC
     ${VULKAN_SRC}
   )

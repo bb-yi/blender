@@ -2620,7 +2620,64 @@ enum RaytraceEEVEE_Method : int {
   RAYTRACE_EEVEE_METHOD_PROBE = 0,
   RAYTRACE_EEVEE_METHOD_SCREEN = 1,
   RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
+  /* Unified real-time hardware path tracing backend. */
+  RAYTRACE_EEVEE_METHOD_PATH_TRACING = 3,
 };
+
+/** #SceneEEVEE::pathtracing_channels */
+enum PathTracingEEVEE_Channel : int {
+  PATHTRACING_EEVEE_CHANNEL_DIRECT = (1 << 0),
+  PATHTRACING_EEVEE_CHANNEL_DIFFUSE = (1 << 1),
+  PATHTRACING_EEVEE_CHANNEL_SPECULAR = (1 << 2),
+  PATHTRACING_EEVEE_CHANNEL_DENOISE = (1 << 3),
+  PATHTRACING_EEVEE_CHANNEL_VALIDATION = (1 << 4),
+};
+ENUM_OPERATORS(PathTracingEEVEE_Channel)
+
+enum PathTracingEEVEE_Preset : char {
+  PATHTRACING_EEVEE_PRESET_CUSTOM = 0,
+  PATHTRACING_EEVEE_PRESET_ULTRA_PERF = 1,
+  PATHTRACING_EEVEE_PRESET_BALANCED = 2,
+  PATHTRACING_EEVEE_PRESET_QUALITY = 3,
+  PATHTRACING_EEVEE_PRESET_NATIVE = 4,
+  PATHTRACING_EEVEE_PRESET_REFERENCE = 5,
+};
+
+enum PathTracingEEVEE_TracingBackend : char {
+  PATHTRACING_EEVEE_TRACE_AUTO = 0,
+  PATHTRACING_EEVEE_TRACE_RAYGEN_SER = 1,
+  PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY = 2,
+};
+
+enum PathTracingEEVEE_DenoiserBackend : char {
+  PATHTRACING_EEVEE_DENOISER_AUTO = 0,
+  PATHTRACING_EEVEE_DENOISER_DLSS_RR = 1,
+  PATHTRACING_EEVEE_DENOISER_NRD_SH = 2,
+  PATHTRACING_EEVEE_DENOISER_NONE = 3,
+};
+
+enum PathTracingEEVEE_ResScale : char {
+  PATHTRACING_EEVEE_SCALE_AUTO = 0,
+  PATHTRACING_EEVEE_SCALE_100 = 1,
+  PATHTRACING_EEVEE_SCALE_75 = 2,
+  PATHTRACING_EEVEE_SCALE_67 = 3,
+  PATHTRACING_EEVEE_SCALE_50 = 4,
+};
+
+enum PathTracingEEVEE_FeatureFlag : int {
+  PATHTRACING_EEVEE_FEATURE_SHARC = (1 << 0),
+  PATHTRACING_EEVEE_FEATURE_NEEAT = (1 << 1),
+  PATHTRACING_EEVEE_FEATURE_CAUSTICS = (1 << 2),
+  PATHTRACING_EEVEE_FEATURE_SSS = (1 << 3),
+  PATHTRACING_EEVEE_FEATURE_VOLUME = (1 << 4),
+  PATHTRACING_EEVEE_FEATURE_HAIR = (1 << 5),
+  PATHTRACING_EEVEE_FEATURE_CHECKERBOARD = (1 << 6),
+  PATHTRACING_EEVEE_FEATURE_PSR = (1 << 7),
+  PATHTRACING_EEVEE_FEATURE_RR = (1 << 8),
+  PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP = (1 << 9),
+  PATHTRACING_EEVEE_FEATURE_RESTIR_GI = (1 << 10),
+};
+ENUM_OPERATORS(PathTracingEEVEE_FeatureFlag)
 
 enum RaytraceEEVEE_HardwareFeature : int {
   RAYTRACE_EEVEE_HARDWARE_GI = (1 << 0),
@@ -2926,6 +2983,44 @@ struct SceneEEVEE {
 
   float time_limit = 0.0f;
   char _pad_time_limit[4] = {};
+
+  /** Total path length in the unified hardware path tracing mode. */
+  int pathtracing_max_bounces = 8;
+  int pathtracing_channels = PATHTRACING_EEVEE_CHANNEL_DIRECT |
+                              PATHTRACING_EEVEE_CHANNEL_DIFFUSE |
+                              PATHTRACING_EEVEE_CHANNEL_SPECULAR |
+                              PATHTRACING_EEVEE_CHANNEL_DENOISE;
+  int pathtracing_debug_view = 0;
+  char pathtracing_channels_initialized = 1;
+  char _pad_pathtracing_channels[3] = {};
+
+  char pathtracing_preset = PATHTRACING_EEVEE_PRESET_BALANCED;
+  char pathtracing_tracing_backend = PATHTRACING_EEVEE_TRACE_AUTO;
+  char pathtracing_denoiser_backend = PATHTRACING_EEVEE_DENOISER_AUTO;
+  char pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
+  int pathtracing_feature_flags = PATHTRACING_EEVEE_FEATURE_SHARC |
+                                  PATHTRACING_EEVEE_FEATURE_NEEAT |
+                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS |
+                                  PATHTRACING_EEVEE_FEATURE_SSS |
+                                  PATHTRACING_EEVEE_FEATURE_VOLUME |
+                                  PATHTRACING_EEVEE_FEATURE_HAIR |
+                                  PATHTRACING_EEVEE_FEATURE_PSR |
+                                  PATHTRACING_EEVEE_FEATURE_RR;
+  char pathtracing_feature_initialized = 1;
+  char pathtracing_dlss_preset = 0;
+  char pathtracing_dlss_spec_reproj = 0;
+  char pathtracing_dlss_jitter_sign = 0;
+  char pathtracing_dlss_rcas = 0;
+  char pathtracing_dlss_mv_sign = 0;
+  char pathtracing_light_sampling = 0;
+  char _pad_pathtracing_options[1] = {};
+
+  int pathtracing_diffuse_bounces = 4;
+  int pathtracing_neeat_candidates = 4;
+  int pathtracing_caustic_grid = 256;
+  int pathtracing_volume_steps = 2;
+  float pathtracing_sharc_scale = 1.0f;
+  float pathtracing_sharc_roughness = 0.35f;
 };
 
 struct SceneGpencil {

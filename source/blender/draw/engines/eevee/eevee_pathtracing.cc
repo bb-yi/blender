@@ -1,0 +1,3916 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+#include "BKE_attribute.hh"
+#include "BKE_curves.hh"
+#include "BKE_geometry_set.hh"
+#include "BKE_image.hh"
+#include "BKE_light.h"
+#include "BKE_material.hh"
+#include "DEG_depsgraph_query.hh"
+#include "BKE_mesh.hh"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_object.hh"
+
+#include "DNA_curves_types.h"
+
+#include "BLI_bounds.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_utildefines.hh"
+
+#include "DNA_color_types.h"
+#include "DNA_light_types.h"
+#include "DNA_material_types.h"
+#include "DNA_node_types.h"
+#include "DNA_scene_types.h"
+#include "DNA_world_types.h"
+
+#include "IMB_imbuf_types.hh"
+
+#include "GPU_capabilities.hh"
+#include "GPU_context.hh"
+#include "GPU_dlss_rr.hh"
+#include "GPU_nrd.hh"
+#include "GPU_state.hh"
+#include "GPU_texture.hh"
+
+#include "draw_cache.hh"
+#include "draw_manager.hh"
+
+#include "eevee_instance.hh"
+#include "eevee_pathtracing.hh"
+
+#ifdef WITH_EEVEE_PT_SER
+extern "C" {
+extern const char datatoc_pt_miss_spv[];
+extern const int datatoc_pt_miss_spv_size;
+extern const char datatoc_pt_closesthit_spv[];
+extern const int datatoc_pt_closesthit_spv_size;
+extern const char datatoc_pt_raygen_ser_spv[];
+extern const int datatoc_pt_raygen_ser_spv_size;
+extern const char datatoc_pt_trace_compute_spv[];
+extern const int datatoc_pt_trace_compute_spv_size;
+extern const char datatoc_pt_sharc_train_spv[];
+extern const int datatoc_pt_sharc_train_spv_size;
+}
+#endif
+
+namespace blender::eevee {
+
+namespace {
+
+/* NodeReroute 只是转接点，穿透后才能真正拿到上游着色/数值节点。 */
+const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
+{
+  while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
+    const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
+    node = (in_sock != nullptr && in_sock->link != nullptr) ? in_sock->link->fromnode : nullptr;
+  }
+  return node;
+}
+
+/* 近似黑体色温 -> 线性 RGB（Tanner Helland 拟合），供 ShaderNodeBlackbody 使用。 */
+float3 approx_blackbody_rgb(float kelvin)
+{
+  const float t = std::clamp(kelvin, 1000.0f, 40000.0f) * 0.01f;
+  float r, g, b;
+  if (t <= 66.0f) {
+    r = 1.0f;
+    g = std::clamp((99.4708025861f * logf(t) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
+    b = (t <= 19.0f) ? 0.0f :
+                       std::clamp((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f,
+                                  0.0f,
+                                  1.0f);
+  }
+  else {
+    r = std::clamp((329.698727446f * powf(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
+    g = std::clamp((288.1221695283f * powf(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
+    b = 1.0f;
+  }
+  auto srgb_to_lin = [](float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+  };
+  return float3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
+}
+
+const bNode *output_socket_node(const bNodeTree &ntree,
+                                const int output_type,
+                                const char *socket_name)
+{
+  for (const bNode &node : ntree.nodes) {
+    if (node.type_legacy != output_type) {
+      continue;
+    }
+    const bNodeSocket *sock = bke::node_find_socket(node, SOCK_IN, UString(socket_name));
+    if (sock != nullptr && sock->link != nullptr) {
+      return unwrap_reroute(sock->link->fromnode);
+    }
+  }
+  return nullptr;
+}
+
+const bNode *surface_shader_node(const bNodeTree &ntree, const int output_type)
+{
+  return output_socket_node(ntree, output_type, "Surface");
+}
+
+const bNodeSocket *find_input_socket_typed(const bNode &node, const char *name, const int type)
+{
+  for (const bNodeSocket &sock : node.inputs) {
+    if (sock.type == type && STREQ(sock.name, name)) {
+      return &sock;
+    }
+  }
+  return bke::node_find_socket(node, SOCK_IN, UString(name));
+}
+
+float3 eval_vector_socket(const bNode &node, const char *name, const float3 fallback)
+{
+  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_VECTOR);
+  if (socket != nullptr && socket->link == nullptr && socket->default_value != nullptr) {
+    const auto *val = static_cast<const bNodeSocketValueVector *>(socket->default_value);
+    return float3(val->value[0], val->value[1], val->value[2]);
+  }
+  return fallback;
+}
+
+bool eval_bool_socket(const bNode &node, const char *name, const bool fallback)
+{
+  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_BOOLEAN);
+  if (socket != nullptr && socket->link == nullptr && socket->default_value != nullptr) {
+    return static_cast<const bNodeSocketValueBoolean *>(socket->default_value)->value != 0;
+  }
+  return fallback;
+}
+
+float4 image_average_linear_color(blender::Image *ima,
+                                  Map<const blender::Image *, ImageAvgEntry> &cache)
+{
+  if (ima == nullptr) {
+    return float4(0.8f, 0.8f, 0.8f, 1.0f);
+  }
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
+  if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(ima, ibuf, lock);
+    }
+    if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
+      return cached->avg;
+    }
+    return float4(0.8f, 0.8f, 0.8f, 1.0f);
+  }
+
+  /* 仅当图像内容实际更新（changeset_id 变化）时重算 16x16 均值，拖拽物体时零像素读取。 */
+  const int64_t cs = ibuf->full_update_changeset_id.load();
+  if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
+    if (cached->changeset_id == cs) {
+      BKE_image_release_ibuf(ima, ibuf, lock);
+      return cached->avg;
+    }
+  }
+
+  float4 avg(0.8f, 0.8f, 0.8f, 1.0f);
+  {
+    const float *fdata = ibuf->float_data();
+    const uint8_t *bdata = ibuf->byte_data();
+    const int w = ibuf->x;
+    const int h = ibuf->y;
+    const int ch = (ibuf->channels > 0) ? ibuf->channels : 4;
+    const bool is_data = ibuf->colorspace_is_data();
+    auto srgb_to_lin = [](float c) {
+      return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+    };
+    float4 sum(0.0f);
+    int count = 0;
+    const int grid = 16;
+    for (int gy = 0; gy < grid; gy++) {
+      const int py = std::min((gy * h) / grid + h / (2 * grid), h - 1);
+      for (int gx = 0; gx < grid; gx++) {
+        const int px = std::min((gx * w) / grid + w / (2 * grid), w - 1);
+        const size_t idx = size_t(py) * size_t(w) + size_t(px);
+        float4 px_col(0.0f, 0.0f, 0.0f, 1.0f);
+        if (fdata != nullptr) {
+          const float *p = fdata + idx * size_t(ch);
+          px_col.x = p[0];
+          px_col.y = (ch >= 2) ? p[1] : p[0];
+          px_col.z = (ch >= 3) ? p[2] : p[0];
+          px_col.w = (ch >= 4) ? p[3] : 1.0f;
+        }
+        else if (bdata != nullptr) {
+          const uint8_t *p = bdata + idx * 4u;
+          float r = float(p[0]) / 255.0f;
+          float g = float(p[1]) / 255.0f;
+          float b = float(p[2]) / 255.0f;
+          float a = float(p[3]) / 255.0f;
+          if (!is_data) {
+            r = srgb_to_lin(r);
+            g = srgb_to_lin(g);
+            b = srgb_to_lin(b);
+          }
+          px_col = float4(r, g, b, a);
+        }
+        sum += px_col;
+        count++;
+      }
+    }
+    if (count > 0) {
+      avg = sum / float(count);
+    }
+  }
+  BKE_image_release_ibuf(ima, ibuf, lock);
+  cache.add_overwrite(ima, ImageAvgEntry{avg, cs});
+  return avg;
+}
+
+float eval_float_socket(const bNode &node,
+                        const char *name,
+                        const float fallback,
+                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        int depth = 0);
+
+float4 eval_color_socket(const bNode &node,
+                         const char *name,
+                         const float4 fallback,
+                         Map<const blender::Image *, ImageAvgEntry> &cache,
+                         int depth = 0,
+                         bool *out_resolved = nullptr)
+{
+  if (out_resolved) {
+    *out_resolved = true;
+  }
+  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_RGBA);
+  if (socket == nullptr) {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
+    return fallback;
+  }
+  if (socket->link == nullptr) {
+    if (socket->type == SOCK_RGBA && socket->default_value != nullptr) {
+      const auto *val = static_cast<const bNodeSocketValueRGBA *>(socket->default_value);
+      return float4(val->value[0], val->value[1], val->value[2], val->value[3]);
+    }
+    if (out_resolved) {
+      *out_resolved = false;
+    }
+    return fallback;
+  }
+  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
+  if (depth > 8 || src_ptr == nullptr) {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
+    return fallback;
+  }
+  const bNode &src = *src_ptr;
+  if (STREQ(src.idname, "ShaderNodeAmbientOcclusion")) {
+    return eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+  }
+  if (STREQ(src.idname, "ShaderNodeGroup") && src.id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src.id);
+    const char *out_name = (socket->link->fromsock != nullptr) ? socket->link->fromsock->name : "Color";
+    for (const bNode &gn : gtree->nodes) {
+      if (STREQ(gn.idname, "NodeGroupOutput")) {
+        return eval_color_socket(gn, out_name, fallback, cache, depth + 1, out_resolved);
+      }
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeTexImage")) {
+    return image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
+  }
+  if (STREQ(src.idname, "ShaderNodeRGB")) {
+    for (const bNodeSocket &out : src.outputs) {
+      if (out.type == SOCK_RGBA && out.default_value != nullptr) {
+        const auto *val = static_cast<const bNodeSocketValueRGBA *>(out.default_value);
+        return float4(val->value[0], val->value[1], val->value[2], val->value[3]);
+      }
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeBlackbody")) {
+    const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
+    return float4(approx_blackbody_rgb(temp), 1.0f);
+  }
+  if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
+    const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
+                                 0.0f,
+                                 1.0f);
+    const bool is_legacy = STREQ(src.idname, "ShaderNodeMixRGB");
+    bool a_ok = true;
+    bool b_ok = true;
+    const float4 a = eval_color_socket(
+        src, is_legacy ? "Color1" : "A", fallback, cache, depth + 1, &a_ok);
+    const float4 b = eval_color_socket(
+        src, is_legacy ? "Color2" : "B", fallback, cache, depth + 1, &b_ok);
+    if (out_resolved) {
+      *out_resolved = a_ok && b_ok;
+    }
+    if (is_legacy) {
+      if (src.custom1 == MA_RAMP_MULT) {
+        return a * (1.0f - fac) + (a * b) * fac;
+      }
+      if (src.custom1 == MA_RAMP_ADD) {
+        return a + b * fac;
+      }
+      if (src.custom1 == MA_RAMP_SCREEN) {
+        const float4 scr = float4(1.0f) - (float4(1.0f) - a) * (float4(1.0f) - b);
+        return a * (1.0f - fac) + scr * fac;
+      }
+    }
+    return a * (1.0f - fac) + b * fac;
+  }
+  if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
+    const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
+    if (coba->tot > 0) {
+      float4 sum(0.0f);
+      for (int i = 0; i < coba->tot; i++) {
+        sum += float4(coba->data[i].r, coba->data[i].g, coba->data[i].b, coba->data[i].a);
+      }
+      return sum / float(coba->tot);
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeInvert")) {
+    const float fac = std::clamp(eval_float_socket(src, "Factor", 1.0f, cache, depth + 1), 0.0f, 1.0f);
+    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    return c * (1.0f - fac) + (float4(1.0f) - c) * fac;
+  }
+  if (STREQ(src.idname, "ShaderNodeGamma")) {
+    const float g = std::max(eval_float_socket(src, "Gamma", 1.0f, cache, depth + 1), 0.01f);
+    const float4 c = math::max(
+        eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved), float4(0.0f));
+    return float4(powf(c.x, g), powf(c.y, g), powf(c.z, g), c.w);
+  }
+  if (STREQ(src.idname, "ShaderNodeBrightContrast")) {
+    // 使用 JSON 确认过的精确插槽标识符 Brightness / Bright 均可被 find_input_socket_typed 匹配
+    const float bright = eval_float_socket(src, "Brightness", 0.0f, cache, depth + 1);
+    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    return math::max(c + float4(bright, bright, bright, 0.0f), float4(0.0f));
+  }
+  if (STREQ(src.idname, "ShaderNodeHueSaturation")) {
+    const float v = eval_float_socket(src, "Value", 1.0f, cache, depth + 1);
+    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    return float4(c.x * v, c.y * v, c.z * v, c.w);
+  }
+  if (STREQ(src.idname, "ShaderNodeCombineColor") || STREQ(src.idname, "ShaderNodeCombineRGB")) {
+    const char *r_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "R" : "Red";
+    const char *g_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "G" : "Green";
+    const char *b_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "B" : "Blue";
+    return float4(eval_float_socket(src, r_name, 0.5f, cache, depth + 1),
+                  eval_float_socket(src, g_name, 0.5f, cache, depth + 1),
+                  eval_float_socket(src, b_name, 0.5f, cache, depth + 1),
+                  1.0f);
+  }
+  /* 程序化纹理接到 Base Color / Emission Color 时给中性灰，避免整块纯黑或纯白。 */
+  if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
+      STREQ(src.idname, "ShaderNodeTexWave") || STREQ(src.idname, "ShaderNodeTexChecker") ||
+      STREQ(src.idname, "ShaderNodeTexGradient") || STREQ(src.idname, "ShaderNodeTexMusgrave") ||
+      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise"))
+  {
+    return float4(0.5f, 0.5f, 0.5f, 1.0f);
+  }
+  // 遇到未支持的节点时标记为未解析，后续禁止拿默认值 0.8 除以暗贴图均值
+  if (out_resolved) {
+    *out_resolved = false;
+  }
+  return fallback;
+}
+
+float eval_float_socket(const bNode &node,
+                        const char *name,
+                        const float fallback,
+                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        int depth)
+{
+  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
+  if (socket == nullptr) {
+    return fallback;
+  }
+  if (socket->link == nullptr) {
+    if (socket->type == SOCK_FLOAT && socket->default_value != nullptr) {
+      return static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value;
+    }
+    return fallback;
+  }
+  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
+  if (depth > 8 || src_ptr == nullptr) {
+    return fallback;
+  }
+  const bNode &src = *src_ptr;
+  if (STREQ(src.idname, "ShaderNodeValue")) {
+    for (const bNodeSocket &out : src.outputs) {
+      if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
+        return static_cast<const bNodeSocketValueFloat *>(out.default_value)->value;
+      }
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeTexImage")) {
+    const float4 col = image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
+    return 0.2126f * col.x + 0.7152f * col.y + 0.0722f * col.z;
+  }
+  if (STREQ(src.idname, "ShaderNodeMath") && src.storage == nullptr) {
+    /* 兼容常用 Math 节点（Add/Subtract/Multiply/Divide/Power/Min/Max）。 */
+    const float a = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
+    float b = 0.5f;
+    int val_idx = 0;
+    for (const bNodeSocket &sock : src.inputs) {
+      if (sock.type == SOCK_FLOAT && STREQ(sock.name, "Value")) {
+        if (val_idx == 1) {
+          if (sock.link && sock.link->fromnode) {
+            /* 复用同名插槽查找第二个 Value。 */
+            const bNodeSocket *s1 = &sock;
+            if (s1->link->fromnode && STREQ(s1->link->fromnode->idname, "ShaderNodeValue")) {
+              for (const bNodeSocket &out : s1->link->fromnode->outputs) {
+                if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
+                  b = static_cast<const bNodeSocketValueFloat *>(out.default_value)->value;
+                }
+              }
+            }
+          }
+          else if (sock.default_value != nullptr) {
+            b = static_cast<const bNodeSocketValueFloat *>(sock.default_value)->value;
+          }
+          break;
+        }
+        val_idx++;
+      }
+    }
+    switch (src.custom1) {
+      case NODE_MATH_ADD:
+        return a + b;
+      case NODE_MATH_SUBTRACT:
+        return a - b;
+      case NODE_MATH_MULTIPLY:
+        return a * b;
+      case NODE_MATH_DIVIDE:
+        return (fabsf(b) > 1e-6f) ? (a / b) : 0.0f;
+      case NODE_MATH_POWER:
+        return powf(std::max(a, 0.0f), b);
+      case NODE_MATH_MINIMUM:
+        return std::min(a, b);
+      case NODE_MATH_MAXIMUM:
+        return std::max(a, b);
+      default:
+        return a;
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeMapRange")) {
+    const float val = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
+    const float fmin = eval_float_socket(src, "From Min", 0.0f, cache, depth + 1);
+    const float fmax = eval_float_socket(src, "From Max", 1.0f, cache, depth + 1);
+    const float tmin = eval_float_socket(src, "To Min", 0.0f, cache, depth + 1);
+    const float tmax = eval_float_socket(src, "To Max", 1.0f, cache, depth + 1);
+    const float t = (fabsf(fmax - fmin) > 1e-6f) ? ((val - fmin) / (fmax - fmin)) : 0.0f;
+    return tmin + std::clamp(t, 0.0f, 1.0f) * (tmax - tmin);
+  }
+  if (STREQ(src.idname, "ShaderNodeMix")) {
+    const float fac = std::clamp(
+        eval_float_socket(src, "Factor", 0.5f, cache, depth + 1), 0.0f, 1.0f);
+    const float a = eval_float_socket(src, "A", fallback, cache, depth + 1);
+    const float b = eval_float_socket(src, "B", fallback, cache, depth + 1);
+    return a * (1.0f - fac) + b * fac;
+  }
+  /* ColorRamp：取所有色标亮度的均值（Alpha 输出取 alpha 均值），避免程序化
+   * 渐变/噪波接到 Roughness / Metallic / Alpha 时直接回退默认值 1.0。 */
+  if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
+    const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
+    if (coba->tot > 0) {
+      const bool want_alpha = (socket->link->fromsock != nullptr) &&
+                              STREQ(socket->link->fromsock->name, "Alpha");
+      float sum = 0.0f;
+      for (int i = 0; i < coba->tot; i++) {
+        sum += want_alpha ? coba->data[i].a :
+                            (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
+                             0.0722f * coba->data[i].b);
+      }
+      return sum / float(coba->tot);
+    }
+  }
+  if (STREQ(src.idname, "ShaderNodeClamp")) {
+    const float v = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
+    const float mn = eval_float_socket(src, "Min", 0.0f, cache, depth + 1);
+    const float mx = eval_float_socket(src, "Max", 1.0f, cache, depth + 1);
+    return std::clamp(v, std::min(mn, mx), std::max(mn, mx));
+  }
+  if (STREQ(src.idname, "ShaderNodeRGBToBW")) {
+    const float4 c = eval_color_socket(src, "Color", float4(fallback), cache, depth + 1);
+    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+  }
+  if (STREQ(src.idname, "ShaderNodeSeparateColor") ||
+      STREQ(src.idname, "ShaderNodeSeparateRGB"))
+  {
+    const float4 c = eval_color_socket(
+        src,
+        STREQ(src.idname, "ShaderNodeSeparateRGB") ? "Image" : "Color",
+        float4(0.5f),
+        cache,
+        depth + 1);
+    const char *out_name = socket->link->fromsock ? socket->link->fromsock->name : "Red";
+    if (STREQ(out_name, "Green") || STREQ(out_name, "G")) {
+      return c.y;
+    }
+    if (STREQ(out_name, "Blue") || STREQ(out_name, "B")) {
+      return c.z;
+    }
+    if (STREQ(out_name, "Alpha") || STREQ(out_name, "A")) {
+      return c.w;
+    }
+    return c.x;
+  }
+  /* 程序化纹理无法在 CPU 侧求逐像素值，用中性 0.5 让参数保持在可用区间。 */
+  if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
+      STREQ(src.idname, "ShaderNodeTexWave") || STREQ(src.idname, "ShaderNodeTexChecker") ||
+      STREQ(src.idname, "ShaderNodeTexGradient") || STREQ(src.idname, "ShaderNodeTexMusgrave") ||
+      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise"))
+  {
+    return 0.5f;
+  }
+  if (STREQ(src.idname, "ShaderNodeFresnel") || STREQ(src.idname, "ShaderNodeLayerWeight")) {
+    return 0.15f;
+  }
+  return fallback;
+}
+
+struct TexSlotInfo {
+  const blender::Image *image = nullptr;
+  int channel = 4; /* 0=R, 1=G, 2=B, 3=A, 4=RGB/Luma */
+  float2 uv_scale = float2(1.0f);
+  float2 uv_offset = float2(0.0f);
+  float uv_rot = 0.0f;
+  float normal_strength = 1.0f;
+};
+
+void extract_uv_mapping(const bNode &tex_node, TexSlotInfo &info)
+{
+  const bNodeSocket *vec_sock = bke::node_find_socket(tex_node, SOCK_IN, UString("Vector"));
+  if (vec_sock == nullptr || vec_sock->link == nullptr) {
+    return;
+  }
+  const bNode *map_node = unwrap_reroute(vec_sock->link->fromnode);
+  if (map_node != nullptr && STREQ(map_node->idname, "ShaderNodeMapping")) {
+    const float3 loc = eval_vector_socket(*map_node, "Location", float3(0.0f));
+    const float3 rot = eval_vector_socket(*map_node, "Rotation", float3(0.0f));
+    const float3 scl = eval_vector_socket(*map_node, "Scale", float3(1.0f));
+    info.uv_scale = float2(scl.x, scl.y);
+    info.uv_offset = float2(loc.x, loc.y);
+    info.uv_rot = rot.z;
+  }
+}
+
+TexSlotInfo find_socket_image(const bNode &node,
+                              const char *name,
+                              const int preferred_type,
+                              Map<const blender::Image *, ImageAvgEntry> &cache,
+                              int depth = 0)
+{
+  TexSlotInfo out;
+  const bNodeSocket *socket = find_input_socket_typed(node, name, preferred_type);
+  if (socket == nullptr || socket->link == nullptr || depth > 8) {
+    return out;
+  }
+  const bNode *src = unwrap_reroute(socket->link->fromnode);
+  if (src == nullptr) {
+    return out;
+  }
+  const char *from_name = socket->link->fromsock ? socket->link->fromsock->name : "";
+  int link_channel = 4;
+  if (STREQ(from_name, "Alpha") || STREQ(from_name, "A")) {
+    link_channel = 3;
+  }
+  else if (STREQ(from_name, "Red") || STREQ(from_name, "R")) {
+    link_channel = 0;
+  }
+  else if (STREQ(from_name, "Green") || STREQ(from_name, "G")) {
+    link_channel = 1;
+  }
+  else if (STREQ(from_name, "Blue") || STREQ(from_name, "B")) {
+    link_channel = 2;
+  }
+
+  if (STREQ(src->idname, "ShaderNodeTexImage")) {
+    out.image = reinterpret_cast<const blender::Image *>(src->id);
+    out.channel = link_channel;
+    extract_uv_mapping(*src, out);
+    return out;
+  }
+  if (STREQ(src->idname, "ShaderNodeNormalMap")) {
+    out = find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    out.normal_strength = std::clamp(eval_float_socket(*src, "Strength", 1.0f, cache), 0.0f, 4.0f);
+    return out;
+  }
+  if (STREQ(src->idname, "ShaderNodeAmbientOcclusion")) {
+    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+  }
+  if (STREQ(src->idname, "ShaderNodeGroup") && src->id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src->id);
+    const char *out_name = (socket->link->fromsock != nullptr) ? socket->link->fromsock->name : "Color";
+    for (const bNode &gn : gtree->nodes) {
+      if (STREQ(gn.idname, "NodeGroupOutput")) {
+        return find_socket_image(gn, out_name, preferred_type, cache, depth + 1);
+      }
+    }
+  }
+  if (STREQ(src->idname, "ShaderNodeSeparateColor") || STREQ(src->idname, "ShaderNodeSeparateRGB"))
+  {
+    out = find_socket_image(*src,
+                            STREQ(src->idname, "ShaderNodeSeparateRGB") ? "Image" : "Color",
+                            SOCK_RGBA,
+                            cache,
+                            depth + 1);
+    out.channel = (link_channel < 4) ? link_channel : 0;
+    return out;
+  }
+  if (STREQ(src->idname, "ShaderNodeRGBToBW")) {
+    out = find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    out.channel = 4;
+    return out;
+  }
+  if (STREQ(src->idname, "ShaderNodeMapRange") || STREQ(src->idname, "ShaderNodeClamp")) {
+    return find_socket_image(*src, "Value", SOCK_FLOAT, cache, depth + 1);
+  }
+  if (STREQ(src->idname, "ShaderNodeInvert") || STREQ(src->idname, "ShaderNodeGamma") ||
+      STREQ(src->idname, "ShaderNodeBrightContrast") || STREQ(src->idname, "ShaderNodeHueSaturation"))
+  {
+    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+  }
+  if (STREQ(src->idname, "ShaderNodeMix") || STREQ(src->idname, "ShaderNodeMixRGB")) {
+    const bool is_legacy = STREQ(src->idname, "ShaderNodeMixRGB");
+    TexSlotInfo a = find_socket_image(*src, is_legacy ? "Color1" : "A", preferred_type, cache, depth + 1);
+    if (a.image != nullptr) {
+      return a;
+    }
+    return find_socket_image(*src, is_legacy ? "Color2" : "B", preferred_type, cache, depth + 1);
+  }
+  return out;
+}
+
+struct ExtractedMaterial {
+  float4 base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
+  float roughness = 0.5f;
+  float diffuse_roughness = 0.0f;
+  float metallic = 0.0f;
+  float transmission = 0.0f;
+  float ior = 1.5f;
+  float coat_weight = 0.0f;
+  float coat_roughness = 0.03f;
+  float coat_ior = 1.5f;
+  float3 coat_tint = float3(1.0f);
+  float specular_ior_level = 0.5f;
+  float3 specular_tint = float3(1.0f);
+  float anisotropic = 0.0f;
+  float anisotropic_rotation = 0.0f;
+  float sheen_weight = 0.0f;
+  float sheen_roughness = 0.5f;
+  float3 sheen_tint = float3(1.0f);
+  float subsurface_weight = 0.0f;
+  float3 subsurface_radius = float3(1.0f, 0.2f, 0.1f);
+  float subsurface_scale = 0.005f;
+  float subsurface_anisotropy = 0.0f;
+  float thin_film_thickness = 0.0f;
+  float thin_film_ior = 1.33f;
+  float alpha = 1.0f;
+  float3 emission = float3(0.0f);
+  float dispersion_inv_abbe = 0.0f;
+  bool thin_walled = false;
+  bool is_fallback = true;
+  bool is_translucent = false;
+  bool base_color_resolved = true;
+
+  TexSlotInfo base_color_tex;
+  TexSlotInfo roughness_tex;
+  TexSlotInfo metallic_tex;
+  TexSlotInfo normal_tex;
+  TexSlotInfo emission_tex;
+  TexSlotInfo alpha_tex;
+  TexSlotInfo transmission_tex;
+  float3 volume_att_color = float3(1.0f);
+  float volume_att_dist = 1.0e6f;
+};
+
+struct ExtractedVolume {
+  float3 sigma_s = float3(0.0f);
+  float3 sigma_a = float3(0.0f);
+  float3 emission = float3(0.0f);
+  float anisotropy = 0.0f;
+  bool valid = false;
+};
+
+void extract_full_volume_node(const bNode *node,
+                              ExtractedVolume &out,
+                              Map<const blender::Image *, ImageAvgEntry> &cache,
+                              int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeVolumeScatter")) {
+    const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
+    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
+    out.sigma_s += math::max(float3(col.x, col.y, col.z), float3(0.0f)) * dens;
+    out.valid |= (dens > 1e-6f);
+  }
+  else if (STREQ(node->idname, "ShaderNodeVolumeAbsorption")) {
+    const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
+    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    out.sigma_a += math::max(float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f)) * dens;
+    out.valid |= (dens > 1e-6f);
+  }
+  else if (STREQ(node->idname, "ShaderNodeVolumePrincipled")) {
+    const float4 col = eval_color_socket(*node, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), cache);
+    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
+    const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
+    out.sigma_s += c3 * dens;
+    out.sigma_a += (float3(1.0f) - c3) * dens;
+    const float em_str = std::max(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f);
+    const float4 em_col = eval_color_socket(*node, "Emission Color", float4(1.0f), cache);
+    out.emission += float3(em_col.x, em_col.y, em_col.z) * em_str;
+    out.valid |= (dens > 1e-6f || em_str > 1e-6f);
+  }
+  else if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader"))
+  {
+    const bool is_mix = STREQ(node->idname, "ShaderNodeMixShader");
+    const float fac = is_mix ? std::clamp(eval_float_socket(*node, "Fac", 0.5f, cache), 0.0f, 1.0f) :
+                               1.0f;
+    const bNode *n1 = nullptr;
+    const bNode *n2 = nullptr;
+    int idx = 0;
+    for (const bNodeSocket &sock : node->inputs) {
+      if (sock.type == SOCK_SHADER) {
+        if (idx == 0 && sock.link) {
+          n1 = sock.link->fromnode;
+        }
+        else if (idx == 1 && sock.link) {
+          n2 = sock.link->fromnode;
+        }
+        idx++;
+      }
+    }
+    ExtractedVolume v1, v2;
+    extract_full_volume_node(n1, v1, cache, depth + 1);
+    extract_full_volume_node(n2, v2, cache, depth + 1);
+    const float w1 = is_mix ? (1.0f - fac) : 1.0f;
+    const float w2 = is_mix ? fac : 1.0f;
+    out.sigma_s += v1.sigma_s * w1 + v2.sigma_s * w2;
+    out.sigma_a += v1.sigma_a * w1 + v2.sigma_a * w2;
+    out.emission += v1.emission * w1 + v2.emission * w2;
+    out.anisotropy = (math::length(v2.sigma_s) > math::length(v1.sigma_s)) ? v2.anisotropy :
+                                                                             v1.anisotropy;
+    out.valid |= v1.valid || v2.valid;
+  }
+}
+
+void extract_volume_node(const bNode *node,
+                         ExtractedMaterial &out,
+                         Map<const blender::Image *, ImageAvgEntry> &cache,
+                         int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeVolumeAbsorption") ||
+      STREQ(node->idname, "ShaderNodeVolumePrincipled"))
+  {
+    const float4 col = eval_color_socket(*node, "Color", float4(1.0f), cache);
+    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    if (dens > 1e-5f) {
+      out.volume_att_color = math::clamp(float3(col.x, col.y, col.z), float3(1e-4f), float3(1.0f));
+      out.volume_att_dist = 1.0f / dens;
+    }
+    if (STREQ(node->idname, "ShaderNodeVolumePrincipled")) {
+      const float4 abs_col = eval_color_socket(*node, "Absorption Color", float4(1.0f), cache);
+      if (dens > 1e-5f) {
+        out.volume_att_color = math::clamp(
+            out.volume_att_color * float3(abs_col.x, abs_col.y, abs_col.z),
+            float3(1e-4f),
+            float3(1.0f));
+      }
+    }
+  }
+}
+
+void extract_surface_node(const bNode *node,
+                          ExtractedMaterial &out,
+                          Map<const blender::Image *, ImageAvgEntry> &cache,
+                          int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeBsdfPrincipled")) {
+    out.base_color = eval_color_socket(
+        *node, "Base Color", out.base_color, cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
+    out.roughness = eval_float_socket(*node, "Roughness", out.roughness, cache);
+    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
+    out.diffuse_roughness = std::clamp(
+        eval_float_socket(*node, "Diffuse Roughness", 0.0f, cache), 0.0f, 1.0f);
+    out.metallic = eval_float_socket(*node, "Metallic", out.metallic, cache);
+    out.metallic_tex = find_socket_image(*node, "Metallic", SOCK_FLOAT, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.transmission = eval_float_socket(*node, "Transmission Weight", 0.0f, cache);
+    out.transmission_tex = find_socket_image(*node, "Transmission Weight", SOCK_FLOAT, cache);
+    out.ior = std::max(eval_float_socket(*node, "IOR", 1.5f, cache), 1.0f);
+    out.thin_walled = eval_bool_socket(*node, "Thin Wall", false);
+
+    out.specular_ior_level = std::clamp(
+        eval_float_socket(*node, "Specular IOR Level", 0.5f, cache), 0.0f, 1.0f);
+    const float4 st = eval_color_socket(*node, "Specular Tint", float4(1.0f), cache);
+    out.specular_tint = float3(st.x, st.y, st.z);
+    out.anisotropic = std::clamp(eval_float_socket(*node, "Anisotropic", 0.0f, cache), 0.0f, 1.0f);
+    out.anisotropic_rotation = eval_float_socket(*node, "Anisotropic Rotation", 0.0f, cache);
+
+    out.coat_weight = std::clamp(eval_float_socket(*node, "Coat Weight", 0.0f, cache), 0.0f, 1.0f);
+    out.coat_roughness = std::clamp(
+        eval_float_socket(*node, "Coat Roughness", 0.03f, cache), 0.0f, 1.0f);
+    out.coat_ior = std::max(eval_float_socket(*node, "Coat IOR", 1.5f, cache), 1.0f);
+    const float4 ct = eval_color_socket(*node, "Coat Tint", float4(1.0f), cache);
+    out.coat_tint = float3(ct.x, ct.y, ct.z);
+
+    out.sheen_weight = std::max(eval_float_socket(*node, "Sheen Weight", 0.0f, cache), 0.0f);
+    out.sheen_roughness = std::clamp(
+        eval_float_socket(*node, "Sheen Roughness", 0.5f, cache), 0.0f, 1.0f);
+    const float4 sht = eval_color_socket(*node, "Sheen Tint", float4(1.0f), cache);
+    out.sheen_tint = float3(sht.x, sht.y, sht.z);
+
+    out.subsurface_weight = std::clamp(
+        eval_float_socket(*node, "Subsurface Weight", 0.0f, cache), 0.0f, 1.0f);
+    out.subsurface_radius = eval_vector_socket(
+        *node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f));
+    out.subsurface_scale = std::max(
+        eval_float_socket(*node, "Subsurface Scale", 0.005f, cache), 0.0f);
+    out.subsurface_anisotropy = std::clamp(
+        eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), -1.0f, 1.0f);
+
+    out.thin_film_thickness = std::max(
+        eval_float_socket(*node, "Thin Film Thickness", 0.0f, cache), 0.0f);
+    out.thin_film_ior = std::max(eval_float_socket(*node, "Thin Film IOR", 1.33f, cache), 1.0f);
+
+    out.alpha = std::clamp(eval_float_socket(*node, "Alpha", 1.0f, cache), 0.0f, 1.0f);
+    out.alpha_tex = find_socket_image(*node, "Alpha", SOCK_FLOAT, cache);
+
+    const float4 em_col = eval_color_socket(
+        *node, "Emission Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache);
+    const float em_str = eval_float_socket(*node, "Emission Strength", 0.0f, cache);
+    out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
+    out.emission_tex = find_socket_image(*node, "Emission Color", SOCK_RGBA, cache);
+
+    const float disp_scale = std::clamp(
+        eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
+    const float disp_abbe = std::max(
+        eval_float_socket(*node, "Transmission Dispersion Abbe Number", 20.0f, cache), 0.0f);
+    out.dispersion_inv_abbe = (disp_abbe > 1e-5f) ? (disp_scale / disp_abbe) : 0.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeEmission")) {
+    const float4 em_col = eval_color_socket(*node, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), cache);
+    const float em_str = eval_float_socket(*node, "Strength", 1.0f, cache);
+    out.base_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
+    out.emission_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeBsdfDiffuse")) {
+    out.base_color = eval_color_socket(
+        *node, "Color", out.base_color, cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.roughness = 1.0f;
+    out.metallic = 0.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeBsdfGlossy")) {
+    out.base_color = eval_color_socket(
+        *node, "Color", out.base_color, cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.roughness = eval_float_socket(*node, "Roughness", 0.5f, cache);
+    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.metallic = 1.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeBsdfGlass") ||
+           STREQ(node->idname, "ShaderNodeBsdfRefraction"))
+  {
+    out.base_color = eval_color_socket(
+        *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.roughness = eval_float_socket(*node, "Roughness", 0.0f, cache);
+    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.ior = eval_float_socket(*node, "IOR", 1.45f, cache);
+    out.transmission = 1.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeBsdfTransparent")) {
+    out.base_color = eval_color_socket(
+        *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
+    out.alpha = 0.0f;
+    out.transmission = 1.0f;
+    out.ior = 1.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeBsdfTranslucent")) {
+    out.base_color = eval_color_socket(
+        *node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.is_translucent = true;
+    out.roughness = 1.0f;
+    out.transmission = 0.5f;
+    out.ior = 1.0f;
+    out.is_fallback = false;
+  }
+  else if (STREQ(node->idname, "ShaderNodeMixShader") ||
+           STREQ(node->idname, "ShaderNodeAddShader"))
+  {
+    const bool is_add = STREQ(node->idname, "ShaderNodeAddShader");
+    const float fac = is_add ? 0.5f :
+                               std::clamp(eval_float_socket(*node, "Fac", 0.5f, cache), 0.0f, 1.0f);
+    const bNode *n1 = nullptr;
+    const bNode *n2 = nullptr;
+    int idx = 0;
+    for (const bNodeSocket &sock : node->inputs) {
+      if (sock.type == SOCK_SHADER) {
+        if (idx == 0 && sock.link) {
+          n1 = sock.link->fromnode;
+        }
+        else if (idx == 1 && sock.link) {
+          n2 = sock.link->fromnode;
+        }
+        idx++;
+      }
+    }
+    ExtractedMaterial m1 = out;
+    ExtractedMaterial m2 = out;
+    extract_surface_node(n1, m1, cache, depth + 1);
+    extract_surface_node(n2, m2, cache, depth + 1);
+    if (is_add) {
+      out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
+      out.emission = m1.emission + m2.emission;
+      out.transmission = std::max(m1.transmission, m2.transmission);
+      out.coat_weight = std::max(m1.coat_weight, m2.coat_weight);
+      out.alpha = std::max(m1.alpha, m2.alpha);
+      out.dispersion_inv_abbe = std::max(m1.dispersion_inv_abbe, m2.dispersion_inv_abbe);
+    }
+    else {
+      out.base_color = m1.base_color * (1.0f - fac) + m2.base_color * fac;
+      out.roughness = m1.roughness * (1.0f - fac) + m2.roughness * fac;
+      out.diffuse_roughness = m1.diffuse_roughness * (1.0f - fac) + m2.diffuse_roughness * fac;
+      out.metallic = m1.metallic * (1.0f - fac) + m2.metallic * fac;
+      out.transmission = m1.transmission * (1.0f - fac) + m2.transmission * fac;
+      out.ior = m1.ior * (1.0f - fac) + m2.ior * fac;
+      out.coat_weight = m1.coat_weight * (1.0f - fac) + m2.coat_weight * fac;
+      out.coat_roughness = m1.coat_roughness * (1.0f - fac) + m2.coat_roughness * fac;
+      out.coat_ior = m1.coat_ior * (1.0f - fac) + m2.coat_ior * fac;
+      out.coat_tint = m1.coat_tint * (1.0f - fac) + m2.coat_tint * fac;
+      out.specular_ior_level = m1.specular_ior_level * (1.0f - fac) +
+                               m2.specular_ior_level * fac;
+      out.specular_tint = m1.specular_tint * (1.0f - fac) + m2.specular_tint * fac;
+      out.sheen_weight = m1.sheen_weight * (1.0f - fac) + m2.sheen_weight * fac;
+      out.sheen_roughness = m1.sheen_roughness * (1.0f - fac) + m2.sheen_roughness * fac;
+      out.sheen_tint = m1.sheen_tint * (1.0f - fac) + m2.sheen_tint * fac;
+      out.subsurface_weight = m1.subsurface_weight * (1.0f - fac) + m2.subsurface_weight * fac;
+      out.alpha = m1.alpha * (1.0f - fac) + m2.alpha * fac;
+      out.emission = m1.emission * (1.0f - fac) + m2.emission * fac;
+      out.dispersion_inv_abbe = m1.dispersion_inv_abbe * (1.0f - fac) +
+                                m2.dispersion_inv_abbe * fac;
+    }
+    const bool pick_m1 = (fac < 0.5f);
+    out.base_color_tex = (pick_m1 && m1.base_color_tex.image) ?
+                             m1.base_color_tex :
+                             (m2.base_color_tex.image ? m2.base_color_tex : m1.base_color_tex);
+    out.roughness_tex = (pick_m1 && m1.roughness_tex.image) ?
+                            m1.roughness_tex :
+                            (m2.roughness_tex.image ? m2.roughness_tex : m1.roughness_tex);
+    out.metallic_tex = (pick_m1 && m1.metallic_tex.image) ?
+                           m1.metallic_tex :
+                           (m2.metallic_tex.image ? m2.metallic_tex : m1.metallic_tex);
+    out.normal_tex = (pick_m1 && m1.normal_tex.image) ?
+                         m1.normal_tex :
+                         (m2.normal_tex.image ? m2.normal_tex : m1.normal_tex);
+    out.emission_tex = (pick_m1 && m1.emission_tex.image) ?
+                           m1.emission_tex :
+                           (m2.emission_tex.image ? m2.emission_tex : m1.emission_tex);
+    out.alpha_tex = (pick_m1 && m1.alpha_tex.image) ?
+                        m1.alpha_tex :
+                        (m2.alpha_tex.image ? m2.alpha_tex : m1.alpha_tex);
+    out.transmission_tex = (pick_m1 && m1.transmission_tex.image) ?
+                               m1.transmission_tex :
+                               (m2.transmission_tex.image ? m2.transmission_tex :
+                                                            m1.transmission_tex);
+    out.thin_walled = m1.thin_walled || m2.thin_walled;
+    out.is_translucent = m1.is_translucent || m2.is_translucent;
+    out.base_color_resolved = m1.base_color_resolved && m2.base_color_resolved;
+    out.is_fallback = m1.is_fallback && m2.is_fallback;
+  }
+}
+/* Extract World Background (supports MixShader + LightPath IsCameraRay, Mapping rotation,
+ * and Environment Texture HDRI for indirect bounces). */
+struct ExtractedWorld {
+  float3 fallback_color = float3(0.05f);
+  blender::Image *env_image = nullptr;
+  float env_strength = 1.0f;
+  float4x4 world_to_env = float4x4::identity();
+};
+
+float4x4 euler_xyz_inv_mat4(const float3 rot)
+{
+  const float cx = cosf(-rot.x), sx = sinf(-rot.x);
+  const float cy = cosf(-rot.y), sy = sinf(-rot.y);
+  const float cz = cosf(-rot.z), sz = sinf(-rot.z);
+  float4x4 rz = float4x4::identity();
+  rz[0][0] = cz;  rz[1][0] = -sz;
+  rz[0][1] = sz;  rz[1][1] = cz;
+  float4x4 ry = float4x4::identity();
+  ry[0][0] = cy;  ry[2][0] = sy;
+  ry[0][2] = -sy; ry[2][2] = cy;
+  float4x4 rx = float4x4::identity();
+  rx[1][1] = cx;  rx[2][1] = -sx;
+  rx[1][2] = sx;  rx[2][2] = cx;
+  /* Inverse of Rz * Ry * Rx is Rx^-1 * Ry^-1 * Rz^-1. */
+  return rx * ry * rz;
+}
+
+void extract_world_node(const bNode *node,
+                        ExtractedWorld &out,
+                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeMixShader")) {
+    /* If driven by LightPath -> Is Camera Ray, pick the non-camera (GI) branch! */
+    const bNodeSocket *fac_sock = find_input_socket_typed(*node, "Fac", SOCK_FLOAT);
+    const bNode *n1 = nullptr;
+    const bNode *n2 = nullptr;
+    int idx = 0;
+    for (const bNodeSocket &sock : node->inputs) {
+      if (sock.type == SOCK_SHADER) {
+        if (idx == 0 && sock.link) {
+          n1 = sock.link->fromnode;
+        }
+        else if (idx == 1 && sock.link) {
+          n2 = sock.link->fromnode;
+        }
+        idx++;
+      }
+    }
+    const bNode *fac_node = (fac_sock && fac_sock->link) ?
+                                unwrap_reroute(fac_sock->link->fromnode) :
+                                nullptr;
+    if (fac_node && STREQ(fac_node->idname, "ShaderNodeLightPath")) {
+      extract_world_node(n1, out, cache, depth + 1);
+      return;
+    }
+    extract_world_node(n2 ? n2 : n1, out, cache, depth + 1);
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeBackground")) {
+    out.env_strength = eval_float_socket(*node, "Strength", 1.0f, cache);
+    const bNodeSocket *col_sock = find_input_socket_typed(*node, "Color", SOCK_RGBA);
+    const bNode *col_src = (col_sock && col_sock->link) ?
+                               unwrap_reroute(col_sock->link->fromnode) :
+                               nullptr;
+    if (col_src != nullptr) {
+      const bNode &src = *col_src;
+      if (STREQ(src.idname, "ShaderNodeTexSky")) {
+        out.fallback_color = float3(0.45f, 0.55f, 0.72f) * out.env_strength;
+        return;
+      }
+      if (STREQ(src.idname, "ShaderNodeTexEnvironment")) {
+        out.env_image = reinterpret_cast<blender::Image *>(src.id);
+        out.fallback_color = float3(image_average_linear_color(out.env_image, cache).xyz()) *
+                             out.env_strength;
+        const bNodeSocket *vec_sock = bke::node_find_socket(src, SOCK_IN, UString("Vector"));
+        if (vec_sock && vec_sock->link && vec_sock->link->fromnode &&
+            STREQ(vec_sock->link->fromnode->idname, "ShaderNodeMapping"))
+        {
+          const bNode &map_node = *vec_sock->link->fromnode;
+          const bNodeSocket *rot_sock = bke::node_find_socket(
+              map_node, SOCK_IN, UString("Rotation"));
+          if (rot_sock && rot_sock->link == nullptr && rot_sock->default_value != nullptr) {
+            const float *r = static_cast<const bNodeSocketValueVector *>(rot_sock->default_value)
+                                 ->value;
+            out.world_to_env = euler_xyz_inv_mat4(float3(r[0], r[1], r[2]));
+          }
+        }
+        return;
+      }
+    }
+    const float4 c = eval_color_socket(*node, "Color", float4(0.05f, 0.05f, 0.05f, 1.0f), cache);
+    out.fallback_color = float3(c.x, c.y, c.z) * out.env_strength;
+  }
+}
+
+std::string json_escape(const std::string &value)
+{
+  std::string escaped;
+  escaped.reserve(value.size());
+  for (const char c : value) {
+    switch (c) {
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '"':
+        escaped += "\\\"";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      default:
+        escaped += c;
+        break;
+    }
+  }
+  return escaped;
+}
+
+/* 按 Scene session_uid 持久化动画渲染帧间状态：即使 Blender 正式渲染时每帧重建
+ * eevee::Instance，下一帧也能无缝继承上一帧的 NRD 历史、运动向量与 RNG 序列。 */
+struct AnimRenderCache {
+  uint frame_counter = 0;
+  int last_render_frame = -1;
+  bool nrd_session_started = false;
+  int2 nrd_extent = int2(0);
+  bool has_prev = false;
+  float4x4 prev_world_to_view = float4x4::identity();
+  float4x4 prev_view_to_clip = float4x4::identity();
+  float2 prev_jitter = float2(0.0f);
+  Map<draw::ObjectKey, float4x4> prev_object_to_world;
+  uint64_t last_lighting_hash = 0;
+};
+
+/* 故意堆分配以绕过退出时静态对象析构顺序冲突。 */
+static Map<uint32_t, AnimRenderCache> *g_anim_render_cache =
+    new Map<uint32_t, AnimRenderCache>();
+
+static const void *anim_nrd_viewport_key(uint32_t scene_uid)
+{
+  /* 最低位置 1，避免与任何真实内存对齐的 PathTracingModule* 地址冲突。 */
+  return reinterpret_cast<const void *>(uintptr_t(scene_uid) | 1ULL);
+}
+
+}  // namespace
+
+void PathTracingModule::retire_gpu_resources_tick()
+{
+  for (int64_t i = retired_tlas_.size() - 1; i >= 0; i--) {
+    if (--retired_tlas_[i].frames_left <= 0) {
+      retired_tlas_.remove_and_reorder(i);
+    }
+  }
+  for (int64_t i = retired_textures_.size() - 1; i >= 0; i--) {
+    if (--retired_textures_[i].frames_left <= 0) {
+      if (retired_textures_[i].tex != nullptr) {
+        GPU_texture_free(retired_textures_[i].tex);
+      }
+      retired_textures_.remove_and_reorder(i);
+    }
+  }
+  for (int64_t i = retired_geometry_.size() - 1; i >= 0; i--) {
+    if (--retired_geometry_[i].frames_left <= 0) {
+      retired_geometry_.remove_and_reorder(i);
+    }
+  }
+}
+
+PathTracingModule::~PathTracingModule()
+{
+  if (!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
+      !retired_geometry_.is_empty() || !geometry_.is_empty() ||
+      world_env_gpu_tx_ != nullptr || !mat_tex_cache_.is_empty())
+  {
+    GPU_finish();
+  }
+  retired_tlas_.clear();
+  retired_geometry_.clear();
+  geometry_.clear();
+  for (RetiredTexture &rt : retired_textures_) {
+    if (rt.tex != nullptr) {
+      GPU_texture_free(rt.tex);
+    }
+  }
+  retired_textures_.clear();
+  if (world_env_gpu_tx_ != nullptr) {
+    GPU_texture_free(world_env_gpu_tx_);
+    world_env_gpu_tx_ = nullptr;
+  }
+  for (MatTexEntry &entry : mat_tex_cache_.values()) {
+    if (entry.gpu_tx != nullptr) {
+      GPU_texture_free(entry.gpu_tx);
+      entry.gpu_tx = nullptr;
+    }
+  }
+  mat_tex_cache_.clear();
+  if (was_final_render_ && scene_uid_ != 0 && nrd_session_started_) {
+    /* 动画帧渲染结束：把当前帧状态写回持久化缓存并保留 NrdState 给下一帧继承。 */
+    AnimRenderCache &cache = g_anim_render_cache->lookup_or_add(scene_uid_, AnimRenderCache{});
+    cache.frame_counter = frame_counter_;
+    cache.last_render_frame = last_render_frame_;
+    cache.nrd_session_started = nrd_session_started_;
+    cache.nrd_extent = nrd_extent_;
+    cache.has_prev = has_prev_;
+    cache.prev_world_to_view = prev_world_to_view_;
+    cache.prev_view_to_clip = prev_view_to_clip_;
+    cache.prev_jitter = prev_jitter_;
+    cache.prev_object_to_world = prev_object_to_world_;
+    cache.last_lighting_hash = last_lighting_hash_;
+  }
+  else {
+#ifdef WITH_VULKAN_BACKEND
+    if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+      gpu::dlss_rr_destroy_viewport(this);
+      gpu::nrd_destroy_viewport(this);
+    }
+#endif
+  }
+  if (rt_pipeline_) {
+    gpu::GPU_rt_pipeline_free(rt_pipeline_);
+    rt_pipeline_ = nullptr;
+  }
+  if (rt_compute_pipeline_) {
+    gpu::GPU_rt_pipeline_free(rt_compute_pipeline_);
+    rt_compute_pipeline_ = nullptr;
+  }
+  if (sharc_train_pipeline_) {
+    gpu::GPU_rt_pipeline_free(sharc_train_pipeline_);
+    sharc_train_pipeline_ = nullptr;
+  }
+}
+
+void PathTracingModule::init()
+{
+  if (inst_.scene == nullptr) {
+    enabled_ = false;
+    return;
+  }
+  const bool raytracing_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
+  const bool pathtracing_selected = inst_.scene->eevee.ray_tracing_method ==
+                                    RAYTRACE_EEVEE_METHOD_PATH_TRACING;
+  const bool ray_query_supported = GPU_ray_query_support();
+  if (raytracing_enabled && pathtracing_selected && !ray_query_supported) {
+    static bool warned_unsupported = false;
+    if (!warned_unsupported) {
+      warned_unsupported = true;
+      printf("EEVEE Path Tracing: GPU ray query is unsupported on this backend. "
+             "Start Blender with --gpu-backend vulkan. Falling back to regular EEVEE.\n");
+    }
+  }
+  const bool object_is_edited = inst_.is_viewport() && inst_.draw_ctx &&
+                                inst_.draw_ctx->object_edit != nullptr;
+  enabled_ = ray_query_supported && raytracing_enabled && pathtracing_selected &&
+             !object_is_edited;
+  if (!enabled_) {
+    last_depsgraph_update_ = 0;
+    skip_sync_ = false;
+    has_moving_instance_ = false;
+    prim_buf_valid_ = false;
+    primitives_dirty_ = true;
+    prev_composed_valid_ = false;
+    nrd_session_started_ = false;
+    has_prev_ = false;
+    taa_history_valid_ = false;
+    sharc_reset_pending_ = true;
+  }
+}
+
+void PathTracingModule::begin_sync()
+{
+  init();
+  retire_gpu_resources_tick();
+  if (!enabled_ || inst_.scene == nullptr || inst_.view_layer == nullptr ||
+      inst_.depsgraph == nullptr)
+  {
+    return;
+  }
+
+  was_final_render_ = !inst_.is_viewport();
+  scene_uid_ = inst_.scene->id.session_uid;
+  if (was_final_render_ && !anim_state_restored_) {
+    /* 正式渲染 / 动画渲染启动时，尝试继承上一动画帧保存的历史与 prev 矩阵。 */
+    if (const AnimRenderCache *cache = g_anim_render_cache->lookup_ptr(scene_uid_)) {
+      frame_counter_ = cache->frame_counter;
+      last_render_frame_ = cache->last_render_frame;
+      nrd_session_started_ = cache->nrd_session_started;
+      nrd_extent_ = cache->nrd_extent;
+      has_prev_ = cache->has_prev;
+      prev_world_to_view_ = cache->prev_world_to_view;
+      prev_view_to_clip_ = cache->prev_view_to_clip;
+      prev_jitter_ = cache->prev_jitter;
+      prev_object_to_world_ = cache->prev_object_to_world;
+      last_lighting_hash_ = cache->last_lighting_hash;
+    }
+    anim_state_restored_ = true;
+  }
+
+  /* Static-scene caching: only rebuild the TLAS / upload scene buffers when the dependency
+   * graph changes. Camera navigation does not touch the depsgraph, so orbiting skips the
+   * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
+  const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
+  skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
+               !has_moving_instance_;
+
+  /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
+
+  /* Zero is the value of newly added DNA fields in files saved before the field existed.
+   * It is also outside the RNA range, so treat it as the default instead of disabling
+   * all indirect bounces (which makes world lighting and shadowed areas completely black).
+   * These are updated every frame (even when skipping sync) so UI changes take effect; the
+   * render() path pushes data_buf_ each frame. */
+  const int feat_init = inst_.scene->eevee.pathtracing_feature_initialized;
+  const int scene_bounces = inst_.scene->eevee.pathtracing_max_bounces;
+  data_buf_.max_bounces = uint(std::clamp(scene_bounces > 0 ? scene_bounces : 8, 1, 64));
+  int diff_bounces = (feat_init && inst_.scene->eevee.pathtracing_diffuse_bounces > 0) ?
+                         inst_.scene->eevee.pathtracing_diffuse_bounces :
+                         4;
+  /* 不再强压 diff_bounces=2：命中 SHaRC 时本身会提前 break，未命中时保留后续反弹避免能量丢失变暗 */
+  const int neeat_cand = (feat_init && inst_.scene->eevee.pathtracing_neeat_candidates > 0) ?
+                             inst_.scene->eevee.pathtracing_neeat_candidates :
+                             4;
+  const int caustic_grid = (feat_init && inst_.scene->eevee.pathtracing_caustic_grid > 0) ?
+                               inst_.scene->eevee.pathtracing_caustic_grid :
+                               256;
+  const int vol_steps = (feat_init && inst_.scene->eevee.pathtracing_volume_steps > 0) ?
+                            inst_.scene->eevee.pathtracing_volume_steps :
+                            2;
+  const bool has_sharc_tuning = feat_init && (inst_.scene->eevee.pathtracing_sharc_scale > 0.0f);
+  const float sharc_scl = has_sharc_tuning ? inst_.scene->eevee.pathtracing_sharc_scale : 1.0f;
+  const float sharc_rough = has_sharc_tuning ? inst_.scene->eevee.pathtracing_sharc_roughness :
+                                               0.35f;
+  data_buf_.pt_tuning = uint4(uint(std::clamp(diff_bounces, 1, 32)),
+                              uint(std::clamp(neeat_cand, 2, 8)),
+                              uint(std::clamp(caustic_grid, 64, 512)),
+                              uint(std::clamp(vol_steps, 1, 8)));
+  /* 场景曝光乘子写入未使用的 pt_tuning_f.w，供 DLSS-RR 在正常曝光区间内工作 */
+  const float dlss_exp_scale = exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f));
+  data_buf_.pt_tuning_f = float4(sharc_scl,
+                                 std::clamp(sharc_rough, 0.0f, 1.0f),
+                                 float(inst_.scene->eevee.pathtracing_debug_view),
+                                 dlss_exp_scale);
+  data_buf_.clamp_direct = max_ff(inst_.scene->eevee.clamp_surface_direct, 0.0f);
+  data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
+
+  if (skip_sync_) {
+    /* 视角纯旋转/平移时跳过 World 节点树与 HDRI 查询，确保 0 CPU 同步开销。 */
+    return;
+  }
+
+  /* Parse the World node tree once and upload its HDRI (if any) for indirect bounces.
+   * The primary camera ray still sees the native background rendered by background.render();
+   * this path only supplies the environment radiance for secondary rays (and the fallback
+   * average color when no HDRI is present). */
+  /* 支持 ViewLayer 的 World Override，与原生 eevee_world.cc 保持一致。 */
+  ExtractedWorld world_info;
+  blender::World *bl_world = inst_.scene->world;
+  if (blender::World *world_override = DEG_get_evaluated(
+          inst_.depsgraph, inst_.view_layer->world_override))
+  {
+    bl_world = world_override;
+  }
+  ExtractedVolume world_vol;
+  if (bl_world != nullptr && bl_world->nodetree != nullptr) {
+    if (const bNode *w_node = surface_shader_node(*bl_world->nodetree, SH_NODE_OUTPUT_WORLD)) {
+      extract_world_node(w_node, world_info, image_avg_cache_);
+    }
+    if (const bNode *wv_node = output_socket_node(
+            *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume"))
+    {
+      extract_full_volume_node(wv_node, world_vol, image_avg_cache_);
+    }
+  }
+  data_buf_.background = float4(world_info.fallback_color, 1.0f);
+  data_buf_.world_to_env = world_info.world_to_env;
+  data_buf_.world_vol_scatter_g = float4(world_vol.sigma_s, world_vol.anisotropy);
+  data_buf_.world_vol_absorb_em = float4(world_vol.sigma_a, 0.0f);
+  data_buf_.world_vol_emission = float4(world_vol.emission, 120.0f);
+
+  bool has_world_env = false;
+  if (world_info.env_image != nullptr) {
+    void *lock = nullptr;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(world_info.env_image, nullptr, &lock);
+    if (ibuf != nullptr && ibuf->x > 0 && ibuf->y > 0) {
+      const int64_t cs = ibuf->full_update_changeset_id.load();
+      if (world_env_gpu_tx_ == nullptr || world_env_image_ != world_info.env_image ||
+          world_env_changeset_ != cs)
+      {
+        if (world_env_gpu_tx_ != nullptr) {
+          retired_textures_.append({world_env_gpu_tx_, 4});
+          world_env_gpu_tx_ = nullptr;
+        }
+        /* Upload HDRI (capped to max 1024x512 for fast indirect sampling). */
+        const int dst_w = std::min(ibuf->x, 1024);
+        const int dst_h = std::min(ibuf->y, 512);
+        Vector<float4> pixels(size_t(dst_w) * size_t(dst_h));
+        const float *fdata = ibuf->float_data();
+        const uint8_t *bdata = ibuf->byte_data();
+        const int ch = (ibuf->channels > 0) ? ibuf->channels : 4;
+        const bool is_data = ibuf->colorspace_is_data();
+        auto srgb_to_lin = [](float c) {
+          return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+        };
+        float3 env_avg_col(0.0f);
+        float d_omega_base = (2.0f * float(M_PI) / float(dst_w)) *
+                             (float(M_PI) / float(dst_h));
+        for (int y = 0; y < dst_h; y++) {
+          const int sy = (y * ibuf->y) / dst_h;
+          const float v = (float(y) + 0.5f) / float(dst_h);
+          const float sin_t = sinf((1.0f - v) * float(M_PI));
+          const float w_om = d_omega_base * sin_t;
+          for (int x = 0; x < dst_w; x++) {
+            const int sx = (x * ibuf->x) / dst_w;
+            const size_t sidx = size_t(sy) * size_t(ibuf->x) + size_t(sx);
+            float4 col(0.0f, 0.0f, 0.0f, 1.0f);
+            if (fdata != nullptr) {
+              const float *p = fdata + sidx * size_t(ch);
+              col = float4(p[0], (ch >= 2) ? p[1] : p[0], (ch >= 3) ? p[2] : p[0], 1.0f);
+            }
+            else if (bdata != nullptr) {
+              const uint8_t *p = bdata + sidx * 4u;
+              float r = float(p[0]) / 255.0f;
+              float g = float(p[1]) / 255.0f;
+              float b = float(p[2]) / 255.0f;
+              if (!is_data) {
+                r = srgb_to_lin(r);
+                g = srgb_to_lin(g);
+                b = srgb_to_lin(b);
+              }
+              col = float4(r, g, b, 1.0f);
+            }
+            pixels[size_t(y) * size_t(dst_w) + size_t(x)] = col;
+            env_avg_col += math::max(float3(col.x, col.y, col.z), float3(0.0f)) * w_om;
+          }
+        }
+        env_avg_col /= (4.0f * float(M_PI));
+        const float avg_luma = 0.2126f * env_avg_col.x + 0.7152f * env_avg_col.y +
+                               0.0722f * env_avg_col.z;
+        float3 hotspot_dir_sum(0.0f);
+        float3 hotspot_flux(0.0f);
+        for (int y = 0; y < dst_h; y++) {
+          const float v = (float(y) + 0.5f) / float(dst_h);
+          const float theta = (1.0f - v) * float(M_PI);
+          const float sin_t = sinf(theta);
+          const float cos_t = cosf(theta);
+          const float w_om = d_omega_base * sin_t;
+          for (int x = 0; x < dst_w; x++) {
+            const float4 &c4 = pixels[size_t(y) * size_t(dst_w) + size_t(x)];
+            const float3 c3 = math::max(float3(c4.x, c4.y, c4.z), float3(0.0f));
+            const float clum = 0.2126f * c3.x + 0.7152f * c3.y + 0.0722f * c3.z;
+            if (clum > avg_luma * 2.5f) {
+              const float u = (float(x) + 0.5f) / float(dst_w);
+              const float phi = (0.5f - u) * 2.0f * float(M_PI);
+              const float3 d_env(sin_t * cosf(phi), sin_t * sinf(phi), cos_t);
+              const float ex_l = (clum - avg_luma) * w_om;
+              hotspot_dir_sum += d_env * ex_l;
+              hotspot_flux += math::max(c3 - env_avg_col, float3(0.0f)) * w_om;
+            }
+          }
+        }
+        if (math::length_squared(hotspot_dir_sum) > 1e-10f) {
+          world_caustic_local_dir_ = math::normalize(hotspot_dir_sum);
+          world_caustic_local_flux_ = hotspot_flux;
+        }
+        else {
+          world_caustic_local_dir_ = float3(0.0f, 0.0f, 1.0f);
+          world_caustic_local_flux_ = float3(0.0f);
+        }
+
+        int env_mip_len = 1;
+        for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
+          env_mip_len++;
+        }
+        world_env_gpu_tx_ = GPU_texture_create_2d("PathTracingWorldEnv",
+                                                  dst_w,
+                                                  dst_h,
+                                                  env_mip_len,
+                                                  gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                  GPU_TEXTURE_USAGE_SHADER_READ,
+                                                  nullptr);
+        if (world_env_gpu_tx_ != nullptr) {
+          GPU_texture_update(world_env_gpu_tx_, GPU_DATA_FLOAT, pixels.data());
+          int pw = dst_w;
+          int ph = dst_h;
+          for (int mip = 1; mip < env_mip_len; mip++) {
+            const int nw = std::max(1, pw >> 1);
+            const int nh = std::max(1, ph >> 1);
+            Vector<float4> mip_next(size_t(nw) * size_t(nh));
+            for (int y = 0; y < nh; y++) {
+              const int y0 = std::min(y * 2, ph - 1);
+              const int y1 = std::min(y * 2 + 1, ph - 1);
+              for (int x = 0; x < nw; x++) {
+                const int x0 = std::min(x * 2, pw - 1);
+                const int x1 = std::min(x * 2 + 1, pw - 1);
+                const float4 c00 = pixels[size_t(y0) * size_t(pw) + size_t(x0)];
+                const float4 c10 = pixels[size_t(y0) * size_t(pw) + size_t(x1)];
+                const float4 c01 = pixels[size_t(y1) * size_t(pw) + size_t(x0)];
+                const float4 c11 = pixels[size_t(y1) * size_t(pw) + size_t(x1)];
+                mip_next[size_t(y) * size_t(nw) + size_t(x)] = (c00 + c10 + c01 + c11) * 0.25f;
+              }
+            }
+            GPU_texture_update_mipmap(world_env_gpu_tx_, mip, GPU_DATA_FLOAT, mip_next.data());
+            pixels = std::move(mip_next);
+            pw = nw;
+            ph = nh;
+          }
+          GPU_texture_mipmap_mode(world_env_gpu_tx_, true, true);
+          GPU_texture_extend_mode(world_env_gpu_tx_, GPU_SAMPLER_EXTEND_MODE_REPEAT);
+        }
+        world_env_image_ = world_info.env_image;
+        world_env_changeset_ = cs;
+      }
+      has_world_env = (world_env_gpu_tx_ != nullptr);
+    }
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(world_info.env_image, ibuf, lock);
+    }
+  }
+  data_buf_.world_env_params = float4(
+      has_world_env ? 1.0f : 0.0f, world_info.env_strength, 0.0f, 0.0f);
+  if (has_world_env) {
+    const float3 w_dir = math::normalize(
+        math::transform_direction(math::transpose(world_info.world_to_env),
+                                  world_caustic_local_dir_));
+    const float3 w_flux = world_caustic_local_flux_ * world_info.env_strength;
+    const float fl = 0.2126f * w_flux.x + 0.7152f * w_flux.y + 0.0722f * w_flux.z;
+    data_buf_.world_caustic_dir = float4(w_dir, (fl > 0.02f) ? 1.0f : 0.0f);
+    data_buf_.world_caustic_flux = float4(w_flux, 0.0f);
+  }
+  else {
+    data_buf_.world_caustic_dir = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    data_buf_.world_caustic_flux = float4(0.0f);
+  }
+
+  last_depsgraph_update_ = deg_update;
+  has_moving_instance_ = false;
+  has_transparent_shadows_ = false;
+  has_caustic_glass_ = false;
+  caustic_bounds_min_ = float3(1e30f);
+  caustic_bounds_max_ = float3(-1e30f);
+  sync_id_++;
+  /* 注意：不再清空 image_avg_cache_！保留按 changeset_id 缓存的图片均值。 */
+  current_object_to_world_.clear();
+  instances_.clear();
+  active_meshes_.clear();
+  instance_meshes_.clear();
+  primitives_dirty_ = !prim_buf_valid_;
+  primitives_.clear();
+  mat_tex_list_.clear();
+  mat_tex_slices_.clear();
+  active_mat_textures_.clear();
+  synced_material_cache_.clear();
+  materials_.clear();
+  lights_.clear();
+  volumes_.clear();
+  emissive_lights_.clear();
+  emissive_light_bounds_.clear();
+  emissive_clusters_.clear();
+  emissive_cluster_bounds_.clear();
+  material_names_.clear();
+  material_is_fallback_.clear();
+  local_light_bounds_.clear();
+  sun_light_indices_.clear();
+  light_bvh_nodes_.clear();
+  light_bvh_indices_.clear();
+
+  MaterialRecord default_material = {};
+  default_material.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
+  default_material.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
+  default_material.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+  default_material.specular_tint = float4(1.0f, 1.0f, 1.0f, 0.0f);
+  default_material.coat_tint = float4(1.0f, 1.0f, 1.0f, 1.5f);
+  default_material.sheen_params = float4(1.0f, 1.0f, 1.0f, 0.0f);
+  default_material.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
+  default_material.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
+  default_material.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
+  default_material.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
+  default_material.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  default_material.flags = PT_MAT_FLAG_IS_FALLBACK | (14u << PT_MAT_NESTED_SHIFT);
+  default_material.tex_indices0 = int4(-1, -1, -1, -1);
+  default_material.tex_indices1 = int4(-1, -1, -1, 0);
+  materials_.append(default_material);
+  material_names_.append("<default>");
+  material_is_fallback_.append(1);
+
+  if (tlas_) {
+    retired_tlas_.append({std::move(tlas_), 4});
+  }
+  tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
+}
+
+void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
+{
+  if (!inst_.use_scene_lights()) {
+    return;
+  }
+
+  const blender::Light *light = reinterpret_cast<const blender::Light *>(ob_ref.object->data);
+  if (light == nullptr) {
+    return;
+  }
+
+  const float4x4 object_to_world = ob_ref.object_to_world(0);
+  const float3 position = object_to_world.location();
+  const float3 forward = math::normalize(
+      math::transform_direction(object_to_world, float3(0.0f, 0.0f, -1.0f)));
+  const float3 area_right = math::normalize(
+      math::transform_direction(object_to_world, float3(1.0f, 0.0f, 0.0f)));
+  const float3 area_up = math::normalize(
+      math::transform_direction(object_to_world, float3(0.0f, 1.0f, 0.0f)));
+  const float scale_x = math::length(
+      math::transform_direction(object_to_world, float3(1.0f, 0.0f, 0.0f)));
+  const float scale_y = math::length(
+      math::transform_direction(object_to_world, float3(0.0f, 1.0f, 0.0f)));
+  const bool is_area = light->type == LA_AREA;
+  const bool is_irregular = is_area &&
+                            ELEM(light->area_shape, LA_AREA_RECT, LA_AREA_ELLIPSE);
+  const float area_size_x = max_ff(light->area_size * scale_x, 0.003f);
+  const float area_size_y = max_ff((is_irregular ? light->area_sizey : light->area_size) *
+                                       scale_y,
+                                   0.003f);
+  const float radius = is_area ? 0.0f : max_ff(light->radius, 0.001f);
+  const float sun_angle = (light->type == LA_SUN && light->sun_angle > 0.0f) ?
+                              light->sun_angle :
+                              DEG2RADF(0.526f);
+  const float tan_sun_radius = tanf(sun_angle * 0.5f);
+
+  float3 light_color = BKE_light_color(*light);
+  float light_power = BKE_light_power(*light);
+  if (light->mode & LA_UNNORMALIZED) {
+    light_power *= BKE_light_area(*light, object_to_world);
+  }
+
+  /* 解析灯光节点树：Emission 颜色/强度（含黑体色温节点）乘进灯色与功率。 */
+  if (light->use_nodes && light->nodetree != nullptr) {
+    if (const bNode *lnode = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
+      if (STREQ(lnode->idname, "ShaderNodeEmission")) {
+        const float4 em_col = eval_color_socket(
+            *lnode, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), image_avg_cache_);
+        const float em_str = eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);
+        light_color *= float3(em_col.x, em_col.y, em_col.z);
+        light_power *= em_str;
+      }
+    }
+  }
+
+  /* 面光源 Spread < 180° 时按 Blender 规范收束光束并保持通量守恒。 */
+  float area_tan_spread = -1.0f;
+  float area_spread_norm = 1.0f;
+  if (is_area && light->area_spread < float(M_PI) - 1e-3f) {
+    const float half_s = std::clamp(light->area_spread * 0.5f,
+                                    1e-3f,
+                                    float(M_PI) * 0.5f - 1e-3f);
+    area_tan_spread = tanf(half_s);
+    float flux = 0.0f;
+    const int steps = 64;
+    const float dtheta = half_s / float(steps);
+    for (int s = 0; s < steps; s++) {
+      const float th = (float(s) + 0.5f) * dtheta;
+      const float att = std::max(1.0f - tanf(th) / area_tan_spread, 0.0f);
+      flux += att * cosf(th) * sinf(th) * dtheta;
+    }
+    area_spread_norm = 1.0f / std::max(2.0f * flux, 1e-4f);
+  }
+
+  float custom_att_inv_sqr = 0.0f;
+  if (light->type != LA_SUN && (light->mode & LA_CUSTOM_ATTENUATION) != 0) {
+    custom_att_inv_sqr = (light->att_dist > 1e-6f) ?
+                             (1.0f / (light->att_dist * light->att_dist)) :
+                             1.0e12f;
+  }
+
+  const bool diffuse_vis = (ob_ref.object->visibility_flag & OB_HIDE_DIFFUSE) == 0;
+  const bool glossy_vis = (ob_ref.object->visibility_flag & OB_HIDE_GLOSSY) == 0;
+  const bool transmission_vis = (ob_ref.object->visibility_flag & OB_HIDE_TRANSMISSION) == 0;
+  const bool volume_vis = (ob_ref.object->visibility_flag & OB_HIDE_VOLUME_SCATTER) == 0;
+
+  LightRecord record = {};
+  record.position_type = float4(position, float(light->type));
+  record.direction_power = float4(forward, light_power);
+  record.color_radius = float4(light_color, radius);
+  record.spot_flags = float4(is_area ? area_spread_norm : light->spotsize,
+                             is_area ? area_tan_spread : light->spotblend,
+                             light->type == LA_SUN ? tan_sun_radius : area_size_x,
+                             area_size_y);
+  record.area_right = float4(area_right, float(light->area_shape));
+  record.area_up = float4(area_up, custom_att_inv_sqr);
+  record.influence_shadow = float4(light->diff_fac * float(diffuse_vis),
+                                   light->spec_fac * float(glossy_vis),
+                                   (light->mode & LA_SHADOW) ? 1.0f : 0.0f,
+                                   light->transmission_fac * float(transmission_vis));
+  record.extra_influence = float4(std::max(light->volume_fac, 0.0f) * float(volume_vis),
+                                  0.0f,
+                                  0.0f,
+                                  0.0f);
+  lights_.append(record);
+
+  const uint lidx = uint(lights_.size() - 1);
+  if (light->type == LA_SUN) {
+    sun_light_indices_.append(lidx);
+  }
+  else {
+    const float luma = 0.2126f * light_color.x + 0.7152f * light_color.y + 0.0722f * light_color.z;
+    const float flux = std::max(luma * light_power, 1e-4f);
+    const float bound_r = is_area ? std::max(area_size_x, area_size_y) * 0.5f : radius;
+    local_light_bounds_.append(LocalLightBounds{
+        position - float3(bound_r),
+        position + float3(bound_r),
+        position,
+        is_area ? -forward : float3(0.0f, 0.0f, 1.0f),
+        flux,
+        lidx,
+    });
+  }
+}
+
+void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
+{
+  if (!enabled_ || skip_sync_) {
+    return;
+  }
+
+  if (ob_ref.object->type == OB_LAMP) {
+    light_sync(ob_ref);
+    return;
+  }
+
+  if (ob_ref.object->type == OB_CURVES) {
+    curves_sync(ob_ref);
+    return;
+  }
+
+  if (ob_ref.object->type == OB_VOLUME) {
+    const blender::Material *vmat = inst_.materials.material_override ?
+                                        inst_.materials.material_override :
+                                        BKE_object_material_get_eval(ob_ref.object, 1);
+    const std::optional<Bounds<float3>> vbounds = BKE_object_boundbox_get(ob_ref.object);
+    if (vmat && vmat->nodetree && vbounds.has_value()) {
+      if (const bNode *vn = output_socket_node(
+              *vmat->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
+      {
+        ExtractedVolume ev;
+        extract_full_volume_node(vn, ev, image_avg_cache_);
+        if (ev.valid) {
+          for (int i = 0; i < ob_ref.instances_count(); i++) {
+            VolumeRecord vr = {};
+            vr.world_to_local = math::invert(ob_ref.object_to_world(i));
+            vr.local_min = float4(vbounds->min, ev.anisotropy);
+            vr.local_max = float4(vbounds->max, 1.0f);
+            vr.sigma_s = float4(ev.sigma_s, 0.0f);
+            vr.sigma_a = float4(ev.sigma_a, 0.0f);
+            vr.emission = float4(ev.emission, 0.0f);
+            volumes_.append(vr);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (ob_ref.object->type != OB_MESH) {
+    return;
+  }
+
+  Object *ob = ob_ref.object;
+  Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+  if (mesh == nullptr) {
+    return;
+  }
+
+  /* 若 Mesh 仅连接了 Volume 输出且未连接 Surface 输出，则作为局域体积盒加入 volume_buf_，
+   * 绝不加入不透明 TLAS 遮挡光线。 */
+  {
+    const blender::Material *mat0 = inst_.materials.material_override ?
+                                        inst_.materials.material_override :
+                                        BKE_object_material_get_eval(ob, 1);
+    if (mat0 != nullptr && mat0->nodetree != nullptr) {
+      const bNode *sn = surface_shader_node(*mat0->nodetree, SH_NODE_OUTPUT_MATERIAL);
+      const bNode *vn = output_socket_node(*mat0->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume");
+      if (sn == nullptr && vn != nullptr) {
+        ExtractedVolume ev;
+        extract_full_volume_node(vn, ev, image_avg_cache_);
+        if (ev.valid) {
+          const Span<float3> pos = mesh->vert_positions();
+          if (!pos.is_empty()) {
+            float3 lmin(1e30f), lmax(-1e30f);
+            for (const float3 &p : pos) {
+              lmin = math::min(lmin, p);
+              lmax = math::max(lmax, p);
+            }
+            for (int i = 0; i < ob_ref.instances_count(); i++) {
+              VolumeRecord vr = {};
+              vr.world_to_local = math::invert(ob_ref.object_to_world(i));
+              vr.local_min = float4(lmin, ev.anisotropy);
+              vr.local_max = float4(lmax, 1.0f);
+              vr.sigma_s = float4(ev.sigma_s, 0.0f);
+              vr.sigma_a = float4(ev.sigma_a, 0.0f);
+              vr.emission = float4(ev.emission, 0.0f);
+              volumes_.append(vr);
+            }
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  const Span<int3> corner_tris = mesh->corner_tris();
+  const int triangle_count = corner_tris.size();
+  if (triangle_count <= 0) {
+    return;
+  }
+
+  const Span<float3> positions = mesh->vert_positions();
+  const Span<int> corner_verts = mesh->corner_verts();
+
+  /* The draw manager's BLAS is built from the face-sorted final IBO, while the primitive
+   * table below follows `corner_tris()`. Build a dedicated triangle-soup BLAS in the same
+   * order so `primitive_index` from the ray query indexes the matching normal/material.
+   * Keyed by Mesh* so Alt+D, Collection Instances, and Geometry Nodes instances reuse one BLAS. */
+  ObjectGeometry &geometry = geometry_.lookup_or_add(mesh, ObjectGeometry{});
+  const bool topology_changed = geometry.mesh != mesh ||
+                                geometry.corner_tris != corner_tris.data() ||
+                                geometry.cached_tri_count != triangle_count ||
+                                !geometry.blas;
+  const bool deformed_only = !topology_changed && (geometry.positions != positions.data());
+  if (topology_changed) {
+    if (geometry.blas || geometry.vertex_buffer || geometry.index_buffer) {
+      retired_geometry_.append({std::move(geometry.blas),
+                                std::move(geometry.vertex_buffer),
+                                std::move(geometry.index_buffer),
+                                4});
+    }
+    geometry = ObjectGeometry{};
+    geometry.mesh = mesh;
+    geometry.positions = positions.data();
+    geometry.corner_tris = corner_tris.data();
+    geometry.cached_tri_count = triangle_count;
+
+    const int vertex_count = triangle_count * 3;
+    const GPUVertFormat format = GPU_vertformat_from_attribute(
+        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
+    geometry.vertex_buffer->allocate(vertex_count);
+    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
+    float3 lmin(1e30f), lmax(-1e30f);
+    for (const int tri_index : corner_tris.index_range()) {
+      const int3 &tri = corner_tris[tri_index];
+      for (int k = 0; k < 3; k++) {
+        const float3 &p = positions[corner_verts[k == 0 ? tri.x : (k == 1 ? tri.y : tri.z)]];
+        verts[tri_index * 3 + k] = p;
+        lmin = math::min(lmin, p);
+        lmax = math::max(lmax, p);
+      }
+    }
+    geometry.local_min = lmin;
+    geometry.local_max = lmax;
+
+    Vector<uint32_t> indices(vertex_count);
+    for (int i = 0; i < vertex_count; i++) {
+      indices[i] = uint32_t(i);
+    }
+    geometry.index_buffer = gpu::IndexBufPtr(GPU_indexbuf_build_from_memory(
+        GPU_PRIM_TRIS, indices.data(), triangle_count, 0, vertex_count - 1, false));
+    GPU_vertbuf_use(geometry.vertex_buffer.get());
+    GPU_indexbuf_use(geometry.index_buffer.get());
+
+    geometry.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingObjectBLAS"));
+    geometry.blas->add_geometry(*geometry.index_buffer, *geometry.vertex_buffer, true);
+    geometry.blas->build();
+  }
+  else if (deformed_only) {
+    /* 拓扑未变仅顶点形变：旧 VBO 延迟 4 帧释放并原地 Refit BLAS，避免与在途帧竞争。 */
+    if (geometry.vertex_buffer) {
+      retired_geometry_.append({nullptr, std::move(geometry.vertex_buffer), nullptr, 4});
+    }
+    geometry.positions = positions.data();
+    const int vertex_count = triangle_count * 3;
+    const GPUVertFormat format = GPU_vertformat_from_attribute(
+        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
+    geometry.vertex_buffer->allocate(vertex_count);
+    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
+    float3 lmin(1e30f), lmax(-1e30f);
+    for (const int tri_index : corner_tris.index_range()) {
+      const int3 &tri = corner_tris[tri_index];
+      for (int k = 0; k < 3; k++) {
+        const float3 &p = positions[corner_verts[k == 0 ? tri.x : (k == 1 ? tri.y : tri.z)]];
+        verts[tri_index * 3 + k] = p;
+        lmin = math::min(lmin, p);
+        lmax = math::max(lmax, p);
+      }
+    }
+    geometry.local_min = lmin;
+    geometry.local_max = lmax;
+    GPU_vertbuf_use(geometry.vertex_buffer.get());
+    geometry.blas->update(*geometry.index_buffer, *geometry.vertex_buffer);
+  }
+  /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
+  const bool first_use_this_sync = (geometry.last_used_sync != sync_id_);
+  geometry.last_used_sync = sync_id_;
+  if (first_use_this_sync) {
+    active_meshes_.append(mesh);
+  }
+  gpu::BottomLevelAS *blas = geometry.blas.get();
+
+  /* Geometry Nodes 的 Set Material 把材质挂在 evaluated mesh->totcol 上，
+   * ob->totcol 可能为 0 或更小，取两者最大值避免面被夹回默认槽。 */
+  const int material_slot_count = std::max<int>(ob->totcol, mesh->totcol);
+  const uint material_base = materials_.size();
+  const blender::Material *mat_override = inst_.materials.material_override;
+  /* 只要物体任一材质槽含透射/透明阴影，该实例即用 0x02u 遮罩交由透射阴影步进器判断：
+   * 实心部分（如石头）继续完全挡光，玻璃部分则按颜色透出彩色阴影！ */
+  bool has_transmissive_or_alpha = false;
+  /* 只有实心折射玻璃才参与焦散包围盒，薄壁窗片/纯 Alpha 面不算，否则 65536 颗光子
+   * 会被摊到整扇窗户上，真正产生聚焦亮斑的玻璃物体反而分不到光子。 */
+  bool has_solid_refractive = false;
+  for (int slot = 0; slot < material_slot_count; slot++) {
+    MaterialRecord material_record = {};
+    const blender::Material *material = mat_override ? mat_override :
+                                                       BKE_object_material_get_eval(ob, slot + 1);
+    bool is_fallback = true;
+    if (material) {
+      if (const SyncedMaterialEntry *cached = synced_material_cache_.lookup_ptr(material)) {
+        material_record = cached->record;
+        is_fallback = cached->is_fallback;
+        if ((material_record.flags &
+             (PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSLUCENT)) !=
+            0u)
+        {
+          has_transmissive_or_alpha = true;
+          has_transparent_shadows_ = true;
+        }
+        if (material_record.params.z > 0.25f &&
+            (material_record.flags & PT_MAT_FLAG_THIN_WALLED) == 0u &&
+            material_record.params.w > 1.005f)
+        {
+          has_solid_refractive = true;
+        }
+        material_names_.append(cached->name);
+      }
+      else {
+      ExtractedMaterial em;
+      em.base_color = float4(material->r, material->g, material->b, 1.0f);
+      em.roughness = material->roughness;
+      em.metallic = material->metallic;
+      if (material->nodetree != nullptr) {
+        if (const bNode *surface_node = surface_shader_node(
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL))
+        {
+          extract_surface_node(surface_node, em, image_avg_cache_);
+        }
+        if (const bNode *vol_node = output_socket_node(
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
+        {
+          extract_volume_node(vol_node, em, image_avg_cache_);
+        }
+      }
+      uint mat_flags = 0u;
+      if (em.transmission > 0.05f) {
+        mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
+      }
+      /* 仅当材质具有明显透射或半透时才标为透射阴影，防止不透明贴图误差导致阳光穿透实体墙/木框。 */
+      if (em.transmission > 0.25f || em.alpha < 0.75f ||
+          ((material->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
+           (em.transmission > 0.05f || em.alpha < 0.95f)))
+      {
+        mat_flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      if (em.alpha < 0.995f) {
+        mat_flags |= PT_MAT_FLAG_HAS_ALPHA;
+        has_transmissive_or_alpha = true;
+        /* alpha 在 0.75~0.995 之间既躲过 0x01u 又不触发 0x02u 步进 → 阴影消失。 */
+        has_transparent_shadows_ = true;
+      }
+      if (material->thickness_mode == MA_THICKNESS_SLAB || em.thin_walled) {
+        mat_flags |= PT_MAT_FLAG_THIN_WALLED;
+      }
+      if (em.transmission > 0.25f && (mat_flags & PT_MAT_FLAG_THIN_WALLED) == 0u &&
+          em.ior > 1.005f)
+      {
+        has_solid_refractive = true;
+      }
+      if (em.is_translucent) {
+        mat_flags |= PT_MAT_FLAG_TRANSLUCENT;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      if (em.subsurface_weight * (1.0f - em.transmission) * (1.0f - em.metallic) > 0.01f) {
+        mat_flags |= PT_MAT_FLAG_HAS_SSS;
+      }
+      if (em.alpha_tex.image != nullptr) {
+        mat_flags |= PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSPARENT_SHADOW;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      const uint dom_b = uint(std::clamp(int(material->pt_dominant_bounce), 0, 3));
+      const uint prio = (material->pt_flags & MA_PT_PRIORITY_INIT) ?
+                            uint(std::clamp(int(material->pt_nested_priority), 0, 14)) :
+                            14u;
+      mat_flags |= (dom_b << PT_MAT_DOMINANT_SHIFT) | (prio << PT_MAT_NESTED_SHIFT);
+      if (material->pt_flags & MA_PT_PSD_EXCLUDE) {
+        mat_flags |= PT_MAT_FLAG_PSD_EXCLUDE;
+      }
+      if (material->pt_flags & MA_PT_BLOCK_MV) {
+        mat_flags |= PT_MAT_FLAG_BLOCK_MV;
+      }
+      is_fallback = em.is_fallback;
+      if (is_fallback) {
+        mat_flags |= PT_MAT_FLAG_IS_FALLBACK;
+      }
+
+      material_record.base_color = em.base_color;
+      material_record.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
+      material_record.emission = float4(em.emission, em.diffuse_roughness);
+      material_record.extra_params = float4(
+          em.coat_weight, em.coat_roughness, em.specular_ior_level, em.alpha);
+      material_record.specular_tint = float4(em.specular_tint, em.anisotropic);
+      material_record.coat_tint = float4(em.coat_tint, em.coat_ior);
+      material_record.sheen_params = float4(em.sheen_tint, em.sheen_weight);
+      material_record.sss_params = float4(
+          em.subsurface_radius * em.subsurface_scale, em.subsurface_weight);
+      material_record.film_params = float4(em.thin_film_thickness,
+                                           em.thin_film_ior,
+                                           em.sheen_roughness,
+                                           em.anisotropic_rotation);
+      material_record.volume_params = float4(em.volume_att_color, em.volume_att_dist);
+      material_record.flags = mat_flags;
+      material_record.dispersion_inv_abbe = em.dispersion_inv_abbe;
+      material_record.sss_anisotropy = em.subsurface_anisotropy;
+
+      auto register_tex = [&](const blender::Image *ima) -> int {
+        if (ima == nullptr) {
+          return -1;
+        }
+        if (int *existing = mat_tex_slices_.lookup_ptr(ima)) {
+          return *existing;
+        }
+        if (mat_tex_list_.size() < 256) {
+          const int slot = int(mat_tex_list_.size());
+          mat_tex_slices_.add_new(ima, slot);
+          mat_tex_list_.append(ima);
+          return slot;
+        }
+        return -1;
+      };
+
+      const int idx_base = register_tex(em.base_color_tex.image);
+      const int idx_rough = register_tex(em.roughness_tex.image);
+      const int idx_metal = register_tex(em.metallic_tex.image);
+      const int idx_norm = register_tex(em.normal_tex.image);
+      const int idx_emis = register_tex(em.emission_tex.image);
+      /* 消除带纹理自发光材质在 GPU 端二次乘贴图均值的误差：CPU 侧先除掉均值 */
+      if (idx_emis >= 0) {
+        const float4 eavg = image_average_linear_color(
+            const_cast<blender::Image *>(em.emission_tex.image), image_avg_cache_);
+        if (eavg.x > 1e-3f) {
+          material_record.emission.x /= eavg.x;
+        }
+        if (eavg.y > 1e-3f) {
+          material_record.emission.y /= eavg.y;
+        }
+        if (eavg.z > 1e-3f) {
+          material_record.emission.z /= eavg.z;
+        }
+      }
+      const int idx_alpha = register_tex(em.alpha_tex.image);
+      const int idx_trans = register_tex(em.transmission_tex.image);
+
+      const uint packed_ch = (uint(em.roughness_tex.channel & 0xF)) |
+                             (uint(em.metallic_tex.channel & 0xF) << 4u) |
+                             (uint(em.alpha_tex.channel & 0xF) << 8u) |
+                             (uint(em.transmission_tex.channel & 0xF) << 12u);
+
+      material_record.tex_indices0 = int4(idx_base, idx_rough, idx_metal, idx_norm);
+      material_record.tex_indices1 = int4(idx_emis, idx_alpha, idx_trans, int(packed_ch));
+
+      const TexSlotInfo &uv_ref = (em.base_color_tex.image != nullptr) ?
+                                      em.base_color_tex :
+                                      (em.normal_tex.image != nullptr ? em.normal_tex :
+                                                                        em.roughness_tex);
+      material_record.tex_uv_st = float4(uv_ref.uv_scale, uv_ref.uv_offset);
+      material_record.tex_uv_rot = uv_ref.uv_rot;
+
+      float4 tex_tint(1.0f, 1.0f, 1.0f, em.normal_tex.normal_strength);
+      // 仅当 Base Color 节点链完整求值成功时才做微调色比例补偿；遇到未支持节点时保持 1.0 并钳制上限，杜绝暗贴图被炸亮
+      if (idx_base >= 0 && em.base_color_resolved) {
+        const float4 avg = image_average_linear_color(
+            const_cast<blender::Image *>(em.base_color_tex.image), image_avg_cache_);
+        tex_tint.x = std::clamp(em.base_color.x / std::max(avg.x, 1e-3f), 0.0f, 1.5f);
+        tex_tint.y = std::clamp(em.base_color.y / std::max(avg.y, 1e-3f), 0.0f, 1.5f);
+        tex_tint.z = std::clamp(em.base_color.z / std::max(avg.z, 1e-3f), 0.0f, 1.5f);
+      }
+      material_record.tex_tint = tex_tint;
+      std::string mname(material->id.name + 2);
+      synced_material_cache_.add_new(material, SyncedMaterialEntry{material_record, mname, is_fallback});
+      material_names_.append(mname);
+      }
+    }
+    else {
+      material_record.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
+      material_record.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
+      material_record.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+      material_record.specular_tint = float4(1.0f, 1.0f, 1.0f, 0.0f);
+      material_record.coat_tint = float4(1.0f, 1.0f, 1.0f, 1.5f);
+      material_record.sheen_params = float4(1.0f, 1.0f, 1.0f, 0.0f);
+      material_record.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
+      material_record.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
+      material_record.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
+      material_record.flags = PT_MAT_FLAG_IS_FALLBACK | (14u << PT_MAT_NESTED_SHIFT);
+      material_record.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
+      material_record.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
+      material_record.tex_indices0 = int4(-1, -1, -1, -1);
+      material_record.tex_indices1 = int4(-1, -1, -1, 0);
+      material_names_.append("<none>");
+    }
+    material_is_fallback_.append(is_fallback ? 1 : 0);
+    materials_.append(material_record);
+  }
+
+  /* 仅当网格几何或材质槽数量发生实质变化时才重建该 Mesh 的局部三角形表；
+   * 拖拽/旋转/缩放物体时直接复用缓存的 local_primitives，彻底消除全场景三角形循环。 */
+  const bool rebuild_local_primitives = topology_changed || deformed_only ||
+                                        (geometry.cached_totcol != material_slot_count) ||
+                                        geometry.local_primitives.is_empty();
+  if (rebuild_local_primitives) {
+    const VArray<int> material_indices = *mesh->attributes().lookup_or_default<int>(
+        "material_index", bke::AttrDomain::Face, 0);
+    const Span<float3> corner_normals = mesh->corner_normals();
+    const Span<int> tri_faces = mesh->corner_tri_faces();
+
+    const StringRef uv_name = mesh->default_uv_map_name().is_empty() ?
+                                  mesh->active_uv_map_name() :
+                                  mesh->default_uv_map_name();
+    const VArray<float2> uv_attr = *mesh->attributes().lookup_or_default<float2>(
+        uv_name.is_empty() ? "UVMap" : uv_name, bke::AttrDomain::Corner, float2(0.0f));
+    geometry.local_tri_aux.resize(triangle_count);
+    geometry.local_primitives.resize(triangle_count);
+    PrimitiveRecord primitive = {};
+    primitive.object_id = 0;
+    primitive.geometry_index = 0;
+    for (const int tri_index : corner_tris.index_range()) {
+      const int3 &tri = corner_tris[tri_index];
+      const int face_index = tri_faces[tri_index];
+      const int material_slot = std::clamp(int(material_indices[face_index]),
+                                           0,
+                                           std::max(material_slot_count - 1, 0));
+      /* 仅存局部槽位索引，实际材质通过 instance.material_offset + primitive.material_id 寻址。 */
+      primitive.material_id = (material_slot_count > 0) ? uint(material_slot) : 0u;
+      const float3 v0 = positions[corner_verts[tri.x]];
+      const float3 v1 = positions[corner_verts[tri.y]];
+      const float3 v2 = positions[corner_verts[tri.z]];
+      const float3 face_normal = math::cross(v1 - v0, v2 - v0);
+      primitive.normal = math::length_squared(face_normal) > 1e-20f ?
+                             float4(math::normalize(face_normal), 0.0f) :
+                             float4(0.0f, 0.0f, 1.0f, 0.0f);
+      primitive.normal0 = float4(corner_normals[tri.x], 0.0f);
+      primitive.normal1 = float4(corner_normals[tri.y], 0.0f);
+      primitive.normal2 = float4(corner_normals[tri.z], 0.0f);
+      primitive.area = 0.5f * math::length(face_normal);
+      geometry.local_primitives[tri_index] = primitive;
+
+      TriAuxRecord aux_tri = {};
+      aux_tri.uv0 = uv_attr[tri.x];
+      aux_tri.uv1 = uv_attr[tri.y];
+      aux_tri.uv2 = uv_attr[tri.z];
+      const float3 fn = primitive.normal.xyz();
+      const float3 e1 = v1 - v0;
+      const float3 e2 = v2 - v0;
+      const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
+      const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
+      const float det = duv1.x * duv2.y - duv1.y * duv2.x;
+      float3 tang(1.0f, 0.0f, 0.0f);
+      float handedness = 1.0f;
+      if (fabsf(det) > 1e-10f) {
+        const float inv_det = 1.0f / det;
+        const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+        const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+        const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
+        if (math::length_squared(t_orth) > 1e-12f) {
+          tang = math::normalize(t_orth);
+          handedness = (math::dot(math::cross(fn, tang), b_raw) < 0.0f) ? -1.0f : 1.0f;
+        }
+      }
+      else {
+        const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
+                                                 float3(1.0f, 0.0f, 0.0f);
+        tang = math::normalize(math::cross(up, fn));
+      }
+      aux_tri.tangent = float4(tang, handedness);
+      geometry.local_tri_aux[tri_index] = aux_tri;
+    }
+    geometry.cached_totcol = material_slot_count;
+    primitives_dirty_ = true;
+  }
+
+  for (int i = 0; i < ob_ref.instances_count(); i++) {
+    const uint instance_id = instances_.size();
+    if (instance_id >= (1u << 24u)) {
+      break;
+    }
+
+    const float4x4 object_to_world = ob_ref.object_to_world(i);
+    const draw::ObjectKey history_key(ob_ref, i);
+    const float4x4 *prev_transform = prev_object_to_world_.lookup_ptr(history_key);
+    const float4x4 prev_object_to_world = prev_transform ? *prev_transform : object_to_world;
+    if (prev_object_to_world != object_to_world) {
+      has_moving_instance_ = true;
+    }
+    current_object_to_world_.add_overwrite(history_key, object_to_world);
+    /* 0x01 bit = opaque shadow caster; transmissive/glass meshes use 0x02 so shadow rays
+     * (mask 0x01) pass cleanly through window panes and wine glasses. */
+    /* 不透明实例必须用 0x01u 而不是 0xFFu，否则 0x02u 射线也会误命中不透明物体！ */
+    const uint8_t vis_mask = has_transmissive_or_alpha ? 0x02u : 0x01u;
+    if (has_solid_refractive) {
+      has_caustic_glass_ = true;
+      for (int c = 0; c < 8; c++) {
+        const float3 corner(
+            (c & 1) ? geometry.local_max.x : geometry.local_min.x,
+            (c & 2) ? geometry.local_max.y : geometry.local_min.y,
+            (c & 4) ? geometry.local_max.z : geometry.local_min.z);
+        const float3 wc = math::transform_point(object_to_world, corner);
+        caustic_bounds_min_ = math::min(caustic_bounds_min_, wc);
+        caustic_bounds_max_ = math::max(caustic_bounds_max_, wc);
+      }
+    }
+    const gpu::InstanceID gpu_instance_id = tlas_->add_instance(
+        *geometry.blas, object_to_world, vis_mask);
+    if (gpu_instance_id.id < 0) {
+      continue;
+    }
+    instance_meshes_.append(mesh);
+
+    InstanceRecord instance = {};
+    instance.object_to_world = object_to_world;
+    instance.prev_object_to_world = prev_object_to_world;
+    instance.primitive_offset = geometry.primitive_offset;
+    instance.primitive_count = triangle_count;
+    instance.object_id = ob->index + 1;
+    /* 0x01 bit = 阻挡阴影（不透明物体）；玻璃/透射物体用 0x02u，让阴影射线（mask 0x01u）直接穿透。 */
+    instance.visibility_mask = vis_mask;
+    instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
+    instances_.append(instance);
+
+    /* 收集自发光三角形；超过 64 面的高面数自发光网格按 64 面一组聚合为 LightCluster (Light LOD)，
+     * 既不丢弃万面自发光灯具，又保证 LightBVH 树高始终紧凑。 */
+    /* NEE-AT 与 BSDF 发光能量守恒：有效自发光 = 材质 emission × 贴图线性均值 */
+    auto effective_emissive_rgb = [&](const MaterialRecord &mrec) -> float3 {
+      float3 em = mrec.emission.xyz();
+      if (mrec.tex_indices1.x >= 0 && mrec.tex_indices1.x < mat_tex_list_.size()) {
+        const float4 eavg = image_average_linear_color(
+            const_cast<blender::Image *>(mat_tex_list_[mrec.tex_indices1.x]), image_avg_cache_);
+        em *= float3(eavg.x, eavg.y, eavg.z);
+      }
+      return em;
+    };
+    const bool has_emissive_slot = [&]() {
+      for (int s = 0; s < material_slot_count; s++) {
+        const float3 em = effective_emissive_rgb(materials_[material_base + s]);
+        if ((0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z) > 1e-2f) {
+          return true;
+        }
+      }
+      return false;
+    }();
+    if (has_emissive_slot && emissive_lights_.size() < 262144) {
+      const uint inst_em_start = uint(emissive_lights_.size());
+      for (const int tri_index : corner_tris.index_range()) {
+        if (emissive_lights_.size() >= 262144) {
+          break;
+        }
+        const uint slot = geometry.local_primitives[tri_index].material_id;
+        const MaterialRecord &mrec = materials_[material_base + slot];
+        const float3 em = effective_emissive_rgb(mrec);
+        const float em_luma = 0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z;
+        if (em_luma <= 1e-2f) {
+          continue;
+        }
+        const int3 &tri = corner_tris[tri_index];
+        const float3 v0 = math::transform_point(object_to_world, positions[corner_verts[tri.x]]);
+        const float3 v1 = math::transform_point(object_to_world, positions[corner_verts[tri.y]]);
+        const float3 v2 = math::transform_point(object_to_world, positions[corner_verts[tri.z]]);
+        const float3 e1 = v1 - v0;
+        const float3 e2 = v2 - v0;
+        const float3 cr = math::cross(e1, e2);
+        const float area = 0.5f * math::length(cr);
+        if (area <= 1e-7f) {
+          continue;
+        }
+        const float3 wnorm = cr / (2.0f * area);
+        const float flux = area * float(M_PI) * em_luma;
+        LightRecord lrec = {};
+        lrec.position_type = float4(v0, 5.0f); /* type 5 = Emissive Triangle */
+        lrec.direction_power = float4(e1, flux);
+        lrec.color_radius = float4(em, area);
+        lrec.spot_flags = float4(e2, 0.0f);
+        lrec.area_right = float4(wnorm, 0.0f);
+        lrec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        emissive_lights_.append(lrec);
+      }
+
+      const uint inst_em_count = uint(emissive_lights_.size()) - inst_em_start;
+      if (inst_em_count > 0u && inst_em_count <= 64u) {
+        for (uint k = 0u; k < inst_em_count; k++) {
+          const LightRecord &tr = emissive_lights_[inst_em_start + k];
+          const float3 v0 = tr.position_type.xyz();
+          const float3 v1 = v0 + tr.direction_power.xyz();
+          const float3 v2 = v0 + tr.spot_flags.xyz();
+          emissive_light_bounds_.append(LocalLightBounds{
+              math::min(v0, math::min(v1, v2)),
+              math::max(v0, math::max(v1, v2)),
+              (v0 + v1 + v2) * (1.0f / 3.0f),
+              tr.area_right.xyz(),
+              tr.direction_power.w,
+              inst_em_start + k,
+          });
+        }
+      }
+      else if (inst_em_count > 64u) {
+        constexpr uint kClusterSize = 64u;
+        for (uint c_off = 0u; c_off < inst_em_count; c_off += kClusterSize) {
+          const uint cnt = std::min(kClusterSize, inst_em_count - c_off);
+          float3 bmin(1e30f), bmax(-1e30f), axis_sum(0.0f), em_area_sum(0.0f);
+          float flux_sum = 0.0f, area_sum = 0.0f;
+          for (uint k = 0u; k < cnt; k++) {
+            const LightRecord &tr = emissive_lights_[inst_em_start + c_off + k];
+            const float3 v0 = tr.position_type.xyz();
+            const float3 v1 = v0 + tr.direction_power.xyz();
+            const float3 v2 = v0 + tr.spot_flags.xyz();
+            bmin = math::min(bmin, math::min(v0, math::min(v1, v2)));
+            bmax = math::max(bmax, math::max(v0, math::max(v1, v2)));
+            flux_sum += tr.direction_power.w;
+            area_sum += tr.color_radius.w;
+            em_area_sum += tr.color_radius.xyz() * tr.color_radius.w;
+            axis_sum += tr.area_right.xyz() * tr.direction_power.w;
+          }
+          const float3 center = 0.5f * (bmin + bmax);
+          const float radius = std::max(0.5f * math::length(bmax - bmin), 1e-3f);
+          const float axis_len = math::length(axis_sum);
+          const float3 cone_axis = (axis_len > 1e-6f) ? (axis_sum / axis_len) : float3(0.0f, 0.0f, 1.0f);
+          const float dir_strength = std::clamp(axis_len / std::max(flux_sum, 1e-6f), 0.0f, 1.0f);
+          const float3 avg_em = em_area_sum / std::max(area_sum, 1e-6f);
+
+          LightRecord crec = {};
+          crec.position_type = float4(center, 6.0f); /* type 6 = LightCluster LOD */
+          crec.direction_power = float4(cone_axis, flux_sum);
+          crec.color_radius = float4(avg_em, radius);
+          /* x = 起始三角形偏移 (end_sync 加上 analytical_light_count), y = 成员数, z = 总面积, w = 方向一致性 */
+          crec.spot_flags = float4(float(inst_em_start + c_off), float(cnt), area_sum, dir_strength);
+          crec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+          emissive_clusters_.append(crec);
+          emissive_cluster_bounds_.append(LocalLightBounds{
+              bmin, bmax, center, cone_axis, flux_sum, uint(emissive_clusters_.size() - 1)});
+        }
+      }
+    }
+  }
+}
+
+void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
+{
+  const int feat_flags = inst_.scene->eevee.pathtracing_feature_initialized ?
+                             inst_.scene->eevee.pathtracing_feature_flags :
+                             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
+                              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
+                              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
+                              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  if ((feat_flags & PATHTRACING_EEVEE_FEATURE_HAIR) == 0) {
+    return;
+  }
+  Object *ob = ob_ref.object;
+  const Curves *curves_id = (ob->runtime && ob->runtime->geometry_set_eval) ?
+                                ob->runtime->geometry_set_eval->get_curves() :
+                                id_cast<const Curves *>(ob->data);
+  if (curves_id == nullptr) {
+    return;
+  }
+  const bke::CurvesGeometry &cg = curves_id->geometry.wrap();
+  const Span<float3> pos = cg.evaluated_positions();
+  const OffsetIndices points_by_curve = cg.evaluated_points_by_curve();
+  Vector<float> radii_eval(cg.evaluated_points_num(), 0.0f);
+  const VArray<float> radius = cg.radius();
+  if (const std::optional<float> radius_single = radius.get_if_single()) {
+    std::fill(radii_eval.begin(), radii_eval.end(), *radius_single);
+  }
+  else {
+    cg.ensure_can_interpolate_to_evaluated();
+    cg.interpolate_to_evaluated(radius.get_internal_span(), radii_eval.as_mutable_span());
+  }
+  const Span<float> radii = radii_eval.as_span();
+  if (pos.size() < 2 || cg.curves_num() <= 0) {
+    return;
+  }
+
+  /* 统计总线段数，每段生成交叉双面带（4个三角形），所有角度均有光追交点 */
+  int seg_count = 0;
+  for (const int ci : cg.curves_range()) {
+    const int n = points_by_curve[ci].size();
+    if (n >= 2) {
+      seg_count += (n - 1);
+    }
+  }
+  if (seg_count <= 0) {
+    return;
+  }
+  const int tri_count = seg_count * 4;
+  const Mesh *key_ptr = reinterpret_cast<const Mesh *>(curves_id);
+  ObjectGeometry &geometry = geometry_.lookup_or_add(key_ptr, ObjectGeometry{});
+  const bool rebuild = geometry.curve_key != curves_id || geometry.positions != pos.data() ||
+                       geometry.cached_tri_count != tri_count || !geometry.blas;
+  if (rebuild) {
+    if (geometry.blas || geometry.vertex_buffer || geometry.index_buffer) {
+      retired_geometry_.append({std::move(geometry.blas),
+                                std::move(geometry.vertex_buffer),
+                                std::move(geometry.index_buffer),
+                                4});
+    }
+    geometry = ObjectGeometry{};
+    geometry.curve_key = curves_id;
+    geometry.positions = pos.data();
+    geometry.cached_tri_count = tri_count;
+
+    const int vert_count = tri_count * 3;
+    const GPUVertFormat format = GPU_vertformat_from_attribute(
+        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
+    geometry.vertex_buffer->allocate(vert_count);
+    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
+    geometry.local_primitives.resize(tri_count);
+    geometry.local_tri_aux.resize(tri_count);
+
+    int t_idx = 0;
+    float3 lmin(1e30f), lmax(-1e30f);
+    for (const int ci : cg.curves_range()) {
+      const IndexRange pts = points_by_curve[ci];
+      for (int k = 0; k + 1 < pts.size(); k++) {
+        const int i0 = pts[k];
+        const int i1 = pts[k + 1];
+        const float3 p0 = pos[i0];
+        const float3 p1 = pos[i1];
+        const float r0 = std::max(radii.is_empty() ? 0.004f : radii[i0], 0.0015f);
+        const float r1 = std::max(radii.is_empty() ? 0.004f : radii[i1], 0.0015f);
+        const float3 dir = p1 - p0;
+        const float len = math::length(dir);
+        const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
+        const float3 up = fabsf(tang.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        const float3 ax = math::normalize(math::cross(up, tang));
+        const float3 ay = math::cross(tang, ax);
+
+        const float3 sides[2] = {ax, ay};
+        for (int s = 0; s < 2; s++) {
+          const float3 off0 = sides[s] * r0;
+          const float3 off1 = sides[s] * r1;
+          const float3 q0 = p0 - off0;
+          const float3 q1 = p0 + off0;
+          const float3 q2 = p1 + off1;
+          const float3 q3 = p1 - off1;
+          const float3 fn = sides[1 - s];
+
+          auto push_tri = [&](const float3 &a, const float3 &b, const float3 &c) {
+            verts[t_idx * 3 + 0] = a;
+            verts[t_idx * 3 + 1] = b;
+            verts[t_idx * 3 + 2] = c;
+            lmin = math::min(lmin, math::min(a, math::min(b, c)));
+            lmax = math::max(lmax, math::max(a, math::max(b, c)));
+            PrimitiveRecord &pr = geometry.local_primitives[t_idx];
+            pr = {};
+            pr.normal = float4(fn, 0.0f);
+            pr.normal0 = float4(fn, 0.0f);
+            pr.normal1 = float4(fn, 0.0f);
+            pr.normal2 = float4(fn, 0.0f);
+            pr.area = 0.5f * math::length(math::cross(b - a, c - a));
+            TriAuxRecord &ta = geometry.local_tri_aux[t_idx];
+            ta = {};
+            ta.uv0 = float2(0.0f, float(k) / float(pts.size()));
+            ta.uv1 = ta.uv0;
+            ta.uv2 = ta.uv0;
+            ta.tangent = float4(tang, 1.0f);
+            t_idx++;
+          };
+          push_tri(q0, q1, q2);
+          push_tri(q0, q2, q3);
+        }
+      }
+    }
+    geometry.local_min = lmin;
+    geometry.local_max = lmax;
+    Vector<uint32_t> indices(vert_count);
+    for (int i = 0; i < vert_count; i++) {
+      indices[i] = uint32_t(i);
+    }
+    geometry.index_buffer = gpu::IndexBufPtr(GPU_indexbuf_build_from_memory(
+        GPU_PRIM_TRIS, indices.data(), tri_count, 0, vert_count - 1, false));
+    GPU_vertbuf_use(geometry.vertex_buffer.get());
+    GPU_indexbuf_use(geometry.index_buffer.get());
+
+    geometry.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingCurvesBLAS"));
+    geometry.blas->add_geometry(*geometry.index_buffer, *geometry.vertex_buffer);
+    geometry.blas->build();
+    primitives_dirty_ = true;
+  }
+
+  const bool first_use = (geometry.last_used_sync != sync_id_);
+  geometry.last_used_sync = sync_id_;
+  if (first_use) {
+    active_meshes_.append(key_ptr);
+  }
+
+  const uint mat_base = materials_.size();
+  MaterialRecord mrec = {};
+  const blender::Material *mat = inst_.materials.material_override ?
+                                     inst_.materials.material_override :
+                                     BKE_object_material_get_eval(ob, 1);
+  if (mat) {
+    ExtractedMaterial em;
+    em.base_color = float4(mat->r, mat->g, mat->b, 1.0f);
+    em.roughness = mat->roughness;
+    if (mat->nodetree) {
+      if (const bNode *sn = surface_shader_node(*mat->nodetree, SH_NODE_OUTPUT_MATERIAL)) {
+        extract_surface_node(sn, em, image_avg_cache_);
+      }
+    }
+    mrec.base_color = em.base_color;
+    mrec.params = float4(em.roughness, 0.0f, 0.0f, 1.5f);
+    mrec.emission = float4(em.emission, 0.0f);
+    mrec.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+  }
+  else {
+    mrec.base_color = float4(0.18f, 0.12f, 0.08f, 1.0f);
+    mrec.params = float4(0.35f, 0.0f, 0.0f, 1.5f);
+    mrec.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+  }
+  mrec.specular_tint = float4(1.0f, 1.0f, 1.0f, 0.0f);
+  mrec.coat_tint = float4(1.0f, 1.0f, 1.0f, 1.5f);
+  mrec.sheen_params = float4(1.0f, 1.0f, 1.0f, 0.0f);
+  mrec.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
+  mrec.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
+  mrec.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
+  mrec.flags = PT_MAT_FLAG_IS_HAIR | (14u << PT_MAT_NESTED_SHIFT);
+  mrec.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
+  mrec.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  mrec.tex_indices0 = int4(-1, -1, -1, -1);
+  mrec.tex_indices1 = int4(-1, -1, -1, 0);
+  materials_.append(mrec);
+  material_names_.append(mat ? (mat->id.name + 2) : "<hair>");
+  material_is_fallback_.append(0);
+
+  for (int i = 0; i < ob_ref.instances_count(); i++) {
+    const uint instance_id = instances_.size();
+    if (instance_id >= (1u << 24u)) {
+      break;
+    }
+    const float4x4 o2w = ob_ref.object_to_world(i);
+    const draw::ObjectKey hkey(ob_ref, i);
+    const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
+    const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
+    if (prev_o2w != o2w) {
+      has_moving_instance_ = true;
+    }
+    current_object_to_world_.add_overwrite(hkey, o2w);
+    const gpu::InstanceID gid = tlas_->add_instance(*geometry.blas, o2w, 0x01u);
+    if (gid.id < 0) {
+      continue;
+    }
+    instance_meshes_.append(key_ptr);
+    InstanceRecord irec = {};
+    irec.object_to_world = o2w;
+    irec.prev_object_to_world = prev_o2w;
+    irec.primitive_offset = geometry.primitive_offset;
+    irec.primitive_count = tri_count;
+    irec.object_id = ob->index + 1;
+    irec.visibility_mask = 0x01u;
+    irec.material_offset = mat_base;
+    instances_.append(irec);
+  }
+}
+
+uint PathTracingModule::build_light_bvh_recursive(int start, int end)
+{
+  const uint node_idx = uint(light_bvh_nodes_.size());
+  light_bvh_nodes_.append(LightBVHNode{});
+
+  float3 bmin(1e30f), bmax(-1e30f), cmin(1e30f), cmax(-1e30f), axis_sum(0.0f);
+  float flux_sum = 0.0f;
+  for (int i = start; i < end; i++) {
+    const LocalLightBounds &b = local_light_bounds_[i];
+    bmin = math::min(bmin, b.bmin);
+    bmax = math::max(bmax, b.bmax);
+    cmin = math::min(cmin, b.centroid);
+    cmax = math::max(cmax, b.centroid);
+    axis_sum += b.axis * b.flux;
+    flux_sum += b.flux;
+  }
+
+  const int count = end - start;
+  LightBVHNode node = {};
+  node.bbox_min = float4(bmin, flux_sum);
+  node.bbox_max = float4(bmax, float(M_PI_2));
+  const float axis_len = math::length(axis_sum);
+  node.cone_axis = float4(axis_len > 1e-6f ? (axis_sum / axis_len) : float3(0.0f, 0.0f, 1.0f),
+                          -1.0f);
+
+  if (count <= 4) {
+    node.is_leaf = 1u;
+    node.left_or_first = uint(light_bvh_indices_.size());
+    node.right_or_count = uint(count);
+    for (int i = start; i < end; i++) {
+      light_bvh_indices_.append(local_light_bounds_[i].light_index);
+    }
+    light_bvh_nodes_[node_idx] = node;
+    return node_idx;
+  }
+
+  const float3 ext = cmax - cmin;
+  const int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : ((ext.y >= ext.z) ? 1 : 2);
+  const float mid_val = 0.5f * (cmin[axis] + cmax[axis]);
+  auto mid_it = std::partition(local_light_bounds_.begin() + start,
+                               local_light_bounds_.begin() + end,
+                               [&](const LocalLightBounds &b) { return b.centroid[axis] < mid_val; });
+  int mid = int(mid_it - local_light_bounds_.begin());
+  if (mid == start || mid == end) {
+    mid = start + count / 2;
+  }
+
+  node.is_leaf = 0u;
+  node.left_or_first = build_light_bvh_recursive(start, mid);
+  node.right_or_count = build_light_bvh_recursive(mid, end);
+  light_bvh_nodes_[node_idx] = node;
+  return node_idx;
+}
+
+void PathTracingModule::build_light_bvh()
+{
+  light_bvh_nodes_.clear();
+  light_bvh_indices_.clear();
+  if (!local_light_bounds_.is_empty()) {
+    build_light_bvh_recursive(0, int(local_light_bounds_.size()));
+  }
+
+  light_bvh_buf_.resize(std::max<size_t>(1, light_bvh_nodes_.size()));
+  for (int i = 0; i < light_bvh_nodes_.size(); i++) {
+    light_bvh_buf_[i] = light_bvh_nodes_[i];
+  }
+  if (light_bvh_nodes_.is_empty()) {
+    light_bvh_buf_[0] = {};
+  }
+  light_bvh_buf_.push_update();
+
+  /* 下面按元素逐个写 idx_data[i]（i 到 light_bvh_indices_.size()-1），
+   * buffer 必须按元素数分配；原来 /4 只分配 1/4，教室上万自发光三角形时堆溢出，
+   * 踩坏 ntdll 堆管理结构 → EXCEPTION_ACCESS_VIOLATION (0x290100002900)。 */
+  const size_t idx_count = std::max<size_t>(1, light_bvh_indices_.size());
+  light_bvh_indices_buf_.resize(int64_t(idx_count));
+  uint *idx_data = light_bvh_indices_buf_.data();
+  for (size_t i = 0; i < light_bvh_indices_.size(); i++) {
+    idx_data[i] = light_bvh_indices_[i];
+  }
+  if (light_bvh_indices_.is_empty()) {
+    idx_data[0] = 0u;
+  }
+  light_bvh_indices_buf_.push_update();
+
+  /* 同上：按元素数分配，不能 /4。 */
+  const size_t sun_count = std::max<size_t>(1, sun_light_indices_.size());
+  sun_light_indices_buf_.resize(int64_t(sun_count));
+  uint *sun_data = sun_light_indices_buf_.data();
+  for (size_t i = 0; i < sun_light_indices_.size(); i++) {
+    sun_data[i] = sun_light_indices_[i];
+  }
+  if (sun_light_indices_.is_empty()) {
+    sun_data[0] = 0u;
+  }
+  sun_light_indices_buf_.push_update();
+}
+
+void PathTracingModule::end_sync()
+{
+  if (!enabled_) {
+    return;
+  }
+
+  /* `Sampling::step()` clears the reset flag before the draw pass, so record it now. A
+   * viewport camera change cannot be represented by motion vectors and must not reuse the
+   * previous NRD/TAA history; otherwise the old view remains as ghost copies and a red
+   * halo around the sphere. */
+  if (inst_.is_viewport() && inst_.sampling.is_reset()) {
+    history_reset_pending_ = true;
+  }
+
+  if (!skip_sync_) {
+    /* Prune BLAS caches for meshes that are no longer in the scene (e.g. procedural GN). */
+    Vector<const Mesh *> unused_meshes;
+    for (const auto &item : geometry_.items()) {
+      if (item.value.last_used_sync != sync_id_) {
+        unused_meshes.append(item.key);
+      }
+    }
+    if (!unused_meshes.is_empty()) {
+      for (const Mesh *unused_mesh : unused_meshes) {
+        if (ObjectGeometry *ug = geometry_.lookup_ptr(unused_mesh)) {
+          if (ug->blas || ug->vertex_buffer || ug->index_buffer) {
+            retired_geometry_.append({std::move(ug->blas),
+                                      std::move(ug->vertex_buffer),
+                                      std::move(ug->index_buffer),
+                                      4});
+          }
+        }
+        geometry_.remove(unused_mesh);
+      }
+      /* 有网格被删除/隐藏时重新紧凑打包 primitive_buf_，释放显存。 */
+      primitives_dirty_ = true;
+    }
+
+    if (primitives_dirty_) {
+      primitives_.clear();
+      for (const Mesh *active_mesh : active_meshes_) {
+        if (ObjectGeometry *geom = geometry_.lookup_ptr(active_mesh)) {
+          geom->primitive_offset = primitives_.size();
+          primitives_.extend(geom->local_primitives);
+        }
+      }
+      for (int i = 0; i < instances_.size(); i++) {
+        if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
+          instances_[i].primitive_offset = geom->primitive_offset;
+        }
+      }
+
+      primitive_buf_.resize(std::max<size_t>(1, primitives_.size()));
+      for (int i = 0; i < primitives_.size(); i++) {
+        primitive_buf_[i] = primitives_[i];
+      }
+      if (primitives_.is_empty()) {
+        primitive_buf_[0] = {};
+      }
+      primitive_buf_.push_update();
+      prim_buf_valid_ = true;
+
+      tri_aux_.clear();
+      for (const Mesh *active_mesh : active_meshes_) {
+        if (ObjectGeometry *geom = geometry_.lookup_ptr(active_mesh)) {
+          tri_aux_.extend(geom->local_tri_aux);
+        }
+      }
+      tri_aux_buf_.resize(std::max<size_t>(1, tri_aux_.size()));
+      for (int i = 0; i < tri_aux_.size(); i++) {
+        tri_aux_buf_[i] = tri_aux_[i];
+      }
+      if (tri_aux_.is_empty()) {
+        tri_aux_buf_[0] = {};
+      }
+      tri_aux_buf_.push_update();
+      /* 已拷入 StorageArrayBuffer 并上传 GPU，立即释放数百 MB 临时拼接数组。 */
+      primitives_.clear_and_shrink();
+      tri_aux_.clear_and_shrink();
+    }
+    /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
+
+    tlas_->build();
+
+    /* 必须在 primitive_buf_.resize() 之后写入 primitive_count，否则首帧会错误传入 1。 */
+    data_buf_.instance_count = instances_.size();
+    data_buf_.primitive_count = prim_buf_valid_ ? uint(primitive_buf_.size()) : 0u;
+    data_buf_.material_count = materials_.size();
+    /* 布局: [0, analytical) 解析灯 | [analytical, cluster_base) 自发光三角形 | [cluster_base, light_count) LightCluster */
+    const uint analytical_light_count = uint(lights_.size());
+    data_buf_.analytical_light_count = analytical_light_count;
+    for (const LightRecord &el : emissive_lights_) {
+      lights_.append(el);
+    }
+    const uint cluster_base = uint(lights_.size());
+    for (LightRecord cl : emissive_clusters_) {
+      cl.spot_flags.x = float(uint(cl.spot_flags.x) + analytical_light_count);
+      lights_.append(cl);
+    }
+    for (LocalLightBounds eb : emissive_light_bounds_) {
+      eb.light_index += analytical_light_count;
+      local_light_bounds_.append(eb);
+    }
+    for (LocalLightBounds cb : emissive_cluster_bounds_) {
+      cb.light_index += cluster_base;
+      local_light_bounds_.append(cb);
+    }
+    data_buf_.light_count = lights_.size();
+    data_buf_.caustic_bounds_min = float4(
+        caustic_bounds_min_, has_caustic_glass_ ? 1.0f : 0.0f);
+    data_buf_.caustic_bounds_max = float4(caustic_bounds_max_, 0.0f);
+    /* 不在 end_sync 额外 push：render() 每帧会统一 push data_buf_（含 jitter/矩阵），省一次上传。 */
+
+    instance_buf_.resize(std::max<size_t>(1, instances_.size()));
+    for (int i = 0; i < instances_.size(); i++) {
+      instance_buf_[i] = instances_[i];
+    }
+    if (instances_.is_empty()) {
+      instance_buf_[0] = {};
+    }
+    instance_buf_.push_update();
+
+    material_buf_.resize(std::max<size_t>(1, materials_.size()));
+    for (int i = 0; i < materials_.size(); i++) {
+      material_buf_[i] = materials_[i];
+    }
+    material_buf_.push_update();
+
+    if (std::getenv("EEVEE_PT_DUMP_MATERIALS")) {
+      dump_materials();
+    }
+
+    light_buf_.resize(std::max<size_t>(1, lights_.size()));
+    for (int i = 0; i < lights_.size(); i++) {
+      light_buf_[i] = lights_[i];
+    }
+    if (lights_.is_empty()) {
+      light_buf_[0] = {};
+    }
+    light_buf_.push_update();
+
+    build_light_bvh();
+    data_buf_.light_bvh_node_count = uint(light_bvh_nodes_.size());
+    data_buf_.sun_light_count = uint(sun_light_indices_.size());
+    instances_.clear_and_shrink();
+    emissive_lights_.clear_and_shrink();
+    emissive_light_bounds_.clear_and_shrink();
+    emissive_clusters_.clear_and_shrink();
+    emissive_cluster_bounds_.clear_and_shrink();
+    local_light_bounds_.clear_and_shrink();
+    light_bvh_nodes_.clear_and_shrink();
+    light_bvh_indices_.clear_and_shrink();
+
+    data_buf_.volume_count = uint(volumes_.size());
+    volume_buf_.resize(std::max<size_t>(1, volumes_.size()));
+    for (int i = 0; i < volumes_.size(); i++) {
+      volume_buf_[i] = volumes_[i];
+    }
+    if (volumes_.is_empty()) {
+      volume_buf_[0] = {};
+    }
+    volume_buf_.push_update();
+
+  dummy_world_env_tx_.ensure_2d(
+        gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1), GPU_TEXTURE_USAGE_SHADER_READ);
+
+    active_mat_textures_.clear();
+    active_mat_textures_.reserve(mat_tex_list_.size());
+    for (int s = 0; s < mat_tex_list_.size(); s++) {
+      blender::Image *ima = const_cast<blender::Image *>(mat_tex_list_[s]);
+      MatTexEntry &entry = mat_tex_cache_.lookup_or_add(ima, MatTexEntry{});
+      void *lock = nullptr;
+      ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
+      if (ibuf != nullptr && ibuf->x > 0 && ibuf->y > 0) {
+        const int64_t cs = ibuf->full_update_changeset_id.load();
+        if (entry.gpu_tx == nullptr || entry.changeset_id != cs) {
+          if (entry.gpu_tx != nullptr) {
+            retired_textures_.append({entry.gpu_tx, 4});
+            entry.gpu_tx = nullptr;
+          }
+          const int dst_w = std::min(ibuf->x, 2048);
+          const int dst_h = std::min(ibuf->y, 2048);
+          int mip_len = 1;
+          for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
+            mip_len++;
+          }
+          const float *fdata = ibuf->float_data();
+          const uint8_t *bdata = ibuf->byte_data();
+          const int ch = (ibuf->channels > 0) ? ibuf->channels : 4;
+          const bool is_data = ibuf->colorspace_is_data();
+
+          if (fdata == nullptr && bdata != nullptr && is_data) {
+            /* 线性数据贴图使用 UNORM_8_8_8_8，CPU 端生成 Mipmap，彻底绕开同步期 GPU_shader_bind 崩溃。 */
+            entry.gpu_tx = GPU_texture_create_2d("PathTracingMatDataTex",
+                                                 dst_w,
+                                                 dst_h,
+                                                 mip_len,
+                                                 gpu::TextureFormat::UNORM_8_8_8_8,
+                                                 GPU_TEXTURE_USAGE_SHADER_READ,
+                                                 nullptr);
+            if (entry.gpu_tx != nullptr) {
+              Vector<uint8_t> mip_cur;
+              const uint8_t *mip0_ptr = bdata;
+              if (dst_w != ibuf->x || dst_h != ibuf->y) {
+                mip_cur.resize(size_t(dst_w) * size_t(dst_h) * 4u);
+                for (int y = 0; y < dst_h; y++) {
+                  const int sy = (y * ibuf->y) / dst_h;
+                  for (int x = 0; x < dst_w; x++) {
+                    const int sx = (x * ibuf->x) / dst_w;
+                    const uint8_t *src_p = bdata + (size_t(sy) * size_t(ibuf->x) + size_t(sx)) * 4u;
+                    uint8_t *dst_p = mip_cur.data() + (size_t(y) * size_t(dst_w) + size_t(x)) * 4u;
+                    dst_p[0] = src_p[0];
+                    dst_p[1] = src_p[1];
+                    dst_p[2] = src_p[2];
+                    dst_p[3] = src_p[3];
+                  }
+                }
+                mip0_ptr = mip_cur.data();
+              }
+              GPU_texture_update(entry.gpu_tx, GPU_DATA_UBYTE, mip0_ptr);
+              if (mip_len > 1) {
+                if (mip_cur.is_empty()) {
+                  mip_cur.resize(size_t(dst_w) * size_t(dst_h) * 4u);
+                  std::copy_n(bdata, mip_cur.size(), mip_cur.data());
+                }
+                int pw = dst_w;
+                int ph = dst_h;
+                for (int mip = 1; mip < mip_len; mip++) {
+                  const int nw = std::max(1, pw >> 1);
+                  const int nh = std::max(1, ph >> 1);
+                  Vector<uint8_t> mip_next(size_t(nw) * size_t(nh) * 4u);
+                  for (int y = 0; y < nh; y++) {
+                    const int y0 = std::min(y * 2, ph - 1);
+                    const int y1 = std::min(y * 2 + 1, ph - 1);
+                    for (int x = 0; x < nw; x++) {
+                      const int x0 = std::min(x * 2, pw - 1);
+                      const int x1 = std::min(x * 2 + 1, pw - 1);
+                      const uint8_t *p00 = mip_cur.data() + (size_t(y0) * size_t(pw) + size_t(x0)) * 4u;
+                      const uint8_t *p10 = mip_cur.data() + (size_t(y0) * size_t(pw) + size_t(x1)) * 4u;
+                      const uint8_t *p01 = mip_cur.data() + (size_t(y1) * size_t(pw) + size_t(x0)) * 4u;
+                      const uint8_t *p11 = mip_cur.data() + (size_t(y1) * size_t(pw) + size_t(x1)) * 4u;
+                      uint8_t *dp = mip_next.data() + (size_t(y) * size_t(nw) + size_t(x)) * 4u;
+                      for (int c = 0; c < 4; c++) {
+                        dp[c] = uint8_t((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
+                      }
+                    }
+                  }
+                  GPU_texture_update_mipmap(entry.gpu_tx, mip, GPU_DATA_UBYTE, mip_next.data());
+                  mip_cur = std::move(mip_next);
+                  pw = nw;
+                  ph = nh;
+                }
+              }
+            }
+          }
+          else {
+            auto srgb_to_lin = [](float c) {
+              return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+            };
+            Vector<float4> px_f(size_t(dst_w) * size_t(dst_h), float4(1.0f));
+            for (int y = 0; y < dst_h; y++) {
+              const int sy = (y * ibuf->y) / dst_h;
+              for (int x = 0; x < dst_w; x++) {
+                const int sx = (x * ibuf->x) / dst_w;
+                const size_t idx = size_t(sy) * size_t(ibuf->x) + size_t(sx);
+                float4 c(1.0f);
+                if (fdata != nullptr) {
+                  const float *p = fdata + idx * size_t(ch);
+                  c = float4(p[0],
+                             (ch >= 2) ? p[1] : p[0],
+                             (ch >= 3) ? p[2] : p[0],
+                             (ch >= 4) ? p[3] : 1.0f);
+                }
+                else if (bdata != nullptr) {
+                  const uint8_t *p = bdata + idx * 4u;
+                  float r = float(p[0]) / 255.0f;
+                  float g = float(p[1]) / 255.0f;
+                  float b = float(p[2]) / 255.0f;
+                  float a = float(p[3]) / 255.0f;
+                  if (!is_data) {
+                    r = srgb_to_lin(r);
+                    g = srgb_to_lin(g);
+                    b = srgb_to_lin(b);
+                  }
+                  c = float4(r, g, b, a);
+                }
+                px_f[size_t(y) * size_t(dst_w) + size_t(x)] = c;
+              }
+            }
+            entry.gpu_tx = GPU_texture_create_2d("PathTracingMatColorTex",
+                                                 dst_w,
+                                                 dst_h,
+                                                 mip_len,
+                                                 gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                                 GPU_TEXTURE_USAGE_SHADER_READ,
+                                                 nullptr);
+            if (entry.gpu_tx != nullptr) {
+              GPU_texture_update(entry.gpu_tx, GPU_DATA_FLOAT, px_f.data());
+              int pw = dst_w;
+              int ph = dst_h;
+              for (int mip = 1; mip < mip_len; mip++) {
+                const int nw = std::max(1, pw >> 1);
+                const int nh = std::max(1, ph >> 1);
+                Vector<float4> mip_next(size_t(nw) * size_t(nh));
+                for (int y = 0; y < nh; y++) {
+                  const int y0 = std::min(y * 2, ph - 1);
+                  const int y1 = std::min(y * 2 + 1, ph - 1);
+                  for (int x = 0; x < nw; x++) {
+                    const int x0 = std::min(x * 2, pw - 1);
+                    const int x1 = std::min(x * 2 + 1, pw - 1);
+                    const float4 c00 = px_f[size_t(y0) * size_t(pw) + size_t(x0)];
+                    const float4 c10 = px_f[size_t(y0) * size_t(pw) + size_t(x1)];
+                    const float4 c01 = px_f[size_t(y1) * size_t(pw) + size_t(x0)];
+                    const float4 c11 = px_f[size_t(y1) * size_t(pw) + size_t(x1)];
+                    mip_next[size_t(y) * size_t(nw) + size_t(x)] = (c00 + c10 + c01 + c11) * 0.25f;
+                  }
+                }
+                GPU_texture_update_mipmap(entry.gpu_tx, mip, GPU_DATA_FLOAT, mip_next.data());
+                px_f = std::move(mip_next);
+                pw = nw;
+                ph = nh;
+              }
+            }
+          }
+          if (entry.gpu_tx != nullptr) {
+            GPU_texture_mipmap_mode(entry.gpu_tx, true, true);
+            GPU_texture_extend_mode(entry.gpu_tx, GPU_SAMPLER_EXTEND_MODE_REPEAT);
+          }
+          entry.changeset_id = cs;
+        }
+      }
+      if (ibuf != nullptr) {
+        BKE_image_release_ibuf(ima, ibuf, lock);
+      }
+      active_mat_textures_.append(entry.gpu_tx ? entry.gpu_tx : dummy_world_env_tx_.gpu_texture());
+    }
+    /* Detect lighting/material/world edits so NRD can drop stale history in one frame instead
+     * of fading it out over 31 frames. Camera navigation and plain object motion leave this
+     * hash untouched, keeping the smooth 31-frame accumulation. */
+    auto hash_bytes = [](uint64_t h, const void *data, size_t size) {
+      const uint8_t *bytes = static_cast<const uint8_t *>(data);
+      for (size_t i = 0; i < size; i++) {
+        h ^= uint64_t(bytes[i]);
+        h *= 1099511628211ULL;
+      }
+      return h;
+    };
+    uint64_t lighting_hash = 14695981039346656037ULL;
+    lighting_hash = hash_bytes(lighting_hash, &data_buf_.background, sizeof(data_buf_.background));
+    lighting_hash = hash_bytes(
+        lighting_hash, &data_buf_.world_env_params, sizeof(data_buf_.world_env_params));
+    const uint32_t lc = uint32_t(lights_.size());
+    lighting_hash = hash_bytes(lighting_hash, &lc, sizeof(lc));
+    for (const LightRecord &l : lights_) {
+      lighting_hash = hash_bytes(lighting_hash, &l.position_type.w, sizeof(float));
+      /* 功率变化必须进 hash，否则调亮/调暗后 SHaRC/NRD 留旧亮度残影几十帧。 */
+      lighting_hash = hash_bytes(lighting_hash, &l.direction_power.w, sizeof(float));
+      lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
+    }
+    if (!materials_.is_empty()) {
+      lighting_hash = hash_bytes(
+          lighting_hash, materials_.data(), materials_.size() * sizeof(MaterialRecord));
+    }
+    uint64_t sharc_light_hash = lighting_hash;
+    for (const LightRecord &l : lights_) {
+      sharc_light_hash = hash_bytes(sharc_light_hash, &l.position_type, sizeof(l.position_type));
+      sharc_light_hash = hash_bytes(
+          sharc_light_hash, &l.direction_power, sizeof(l.direction_power));
+    }
+    if (nrd_session_started_ && lighting_hash != last_lighting_hash_) {
+      /* 仅当灯光数量变化（增/删灯）时才重置 NRD/DLSS 历史；调亮度/色温/Volume 滑块时只快速衰减 SHaRC，避免拖滑块沸腾。 */
+      if (lc != last_light_count_) {
+        lighting_reset_pending_ = true;
+      }
+      sharc_decay_pending_ = true;
+    }
+    else if (nrd_session_started_ &&
+             (sharc_light_hash != last_sharc_light_hash_ || has_moving_instance_))
+    {
+      /* 光源或自发光物体移动时只快速衰减 SHaRC 历史，不重置 NRD，避免拖影与沸腾。 */
+      sharc_decay_pending_ = true;
+    }
+    last_light_count_ = lc;
+    last_lighting_hash_ = lighting_hash;
+    last_sharc_light_hash_ = sharc_light_hash;
+  }
+
+  denoising_range_ = std::max(10.0f, inst_.camera.data_get().clip_far * 2.0f);
+
+  composite_pass_.init();
+  composite_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
+  composite_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_COMPOSITE));
+  composite_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
+  composite_pass_.bind_ubo("pathtracing_data", &data_buf_);
+  composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
+  composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
+  composite_pass_.bind_image("in_denoised_img", &inst_.render_buffers.nrd_output_tx);
+  composite_pass_.bind_image("in_denoised_spec_img", &inst_.render_buffers.nrd_output_specular_tx);
+  composite_pass_.bind_image("in_direct_img", &inst_.render_buffers.nrd_direct_tx);
+  composite_pass_.bind_image("in_shadow_img", &inst_.render_buffers.nrd_shadow_output_tx);
+  /* R32F viewZ, so the composite's sky test matches NRD's own denoising-range test. */
+  composite_pass_.bind_image("in_viewz_img", &inst_.render_buffers.nrd_viewz_tx);
+  composite_pass_.bind_image("out_composed_img", &taa_composed_tx_);
+  composite_pass_.push_constant("denoising_range", denoising_range_);
+  /* Newly added DNA fields read as zero in files saved before they existed. */
+  const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
+                           inst_.scene->eevee.pathtracing_channels :
+                           15;
+  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
+                                inst_.scene->eevee.pathtracing_denoiser_backend :
+                                PATHTRACING_EEVEE_DENOISER_AUTO;
+  const bool use_denoise = ((channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) != 0) &&
+                           (denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE) &&
+                           (inst_.scene->eevee.pathtracing_preset !=
+                            PATHTRACING_EEVEE_PRESET_REFERENCE);
+  composite_pass_.push_constant(
+      "raw_only",
+      (!use_denoise || std::getenv("EEVEE_PT_NO_NRD")) ? 1.0f : 0.0f);
+  const char *debug_view_env = std::getenv("EEVEE_PT_DEBUG_VIEW");
+  const float debug_view = debug_view_env ? float(std::atoi(debug_view_env)) :
+                                            float(inst_.scene->eevee.pathtracing_debug_view);
+  debug_view_ = debug_view;
+  composite_pass_.push_constant("debug_view", debug_view);
+  composite_pass_.push_constant(
+      "use_direct", (channels & PATHTRACING_EEVEE_CHANNEL_DIRECT) ? 1.0f : 0.0f);
+  composite_pass_.push_constant(
+      "use_diffuse", (channels & PATHTRACING_EEVEE_CHANNEL_DIFFUSE) ? 1.0f : 0.0f);
+  composite_pass_.push_constant(
+      "use_specular", (channels & PATHTRACING_EEVEE_CHANNEL_SPECULAR) ? 1.0f : 0.0f);
+  composite_pass_.push_constant(
+      "dlss_rcas", float(inst_.scene->eevee.pathtracing_dlss_rcas) * 0.01f);
+  composite_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  caustic_pass_.init();
+  caustic_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_CAUSTICS));
+  caustic_pass_.bind_ubo("pathtracing_data", &data_buf_);
+  caustic_pass_.bind_ssbo("instance_buf", &instance_buf_);
+  caustic_pass_.bind_ssbo("primitive_buf", &primitive_buf_);
+  caustic_pass_.bind_ssbo("material_buf", &material_buf_);
+  caustic_pass_.bind_ssbo("light_buf", &light_buf_);
+  caustic_pass_.bind_ssbo("out_caustic_buf", &caustic_buf_);
+  caustic_pass_.bind_tlas("scene_as", tlas_.get());
+  const int c_grid = std::clamp(int(data_buf_.pt_tuning.z), 64, 512);
+  caustic_pass_.dispatch(int3(c_grid / 8, c_grid / 8, 1));
+  caustic_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
+
+  /* sharc_resolve_pass_ 挪到 render() 中并绑定 sync_img，确保与 RTDispatchNode 在 VKRenderGraph 内严格串行。 */
+  /* G-Buffer 解包 pass 已挪到 render()：end_sync 时 render_buffers.extent_get() 仍为
+   * (0,0), 在这里分配会得到 0×0 纹理并派发 0 组。 */
+}
+
+bool PathTracingModule::realtime_1spp() const
+{
+  if (!enabled_) {
+    return false;
+  }
+  if (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE) {
+    return false;
+  }
+  if (!inst_.scene->eevee.pathtracing_feature_initialized) {
+    return false;
+  }
+  return (inst_.scene->eevee.pathtracing_feature_flags &
+          PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP) != 0;
+}
+
+bool PathTracingModule::use_dlss_rr_get() const
+{
+  if (!enabled_ || dlss_rr_runtime_failed_) {
+    return false;
+  }
+  const bool is_ref_preset =
+      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
+  const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
+                           inst_.scene->eevee.pathtracing_channels :
+                           15;
+  if (is_ref_preset || (channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) == 0 ||
+      std::getenv("EEVEE_PT_NO_NRD") != nullptr)
+  {
+    return false;
+  }
+  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
+                                inst_.scene->eevee.pathtracing_denoiser_backend :
+                                PATHTRACING_EEVEE_DENOISER_AUTO;
+  const bool dlss_supported = gpu::dlss_rr_is_supported();
+  if (denoiser_pref == PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
+    return dlss_supported;
+  }
+  if (denoiser_pref == PATHTRACING_EEVEE_DENOISER_AUTO) {
+    return dlss_supported;
+  }
+  return false;
+}
+
+int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
+{
+  if (!enabled_) {
+    return full_extent;
+  }
+  const char scale_mode = inst_.scene->eevee.pathtracing_feature_initialized ?
+                              inst_.scene->eevee.pathtracing_res_scale_mode :
+                              PATHTRACING_EEVEE_SCALE_AUTO;
+  float scale = 1.0f;
+  switch (scale_mode) {
+    case PATHTRACING_EEVEE_SCALE_100:
+      scale = 1.0f;
+      break;
+    case PATHTRACING_EEVEE_SCALE_75:
+      scale = 0.75f;
+      break;
+    case PATHTRACING_EEVEE_SCALE_67:
+      scale = 2.0f / 3.0f;
+      break;
+    case PATHTRACING_EEVEE_SCALE_50:
+      scale = 0.5f;
+      break;
+    case PATHTRACING_EEVEE_SCALE_AUTO:
+    default: {
+      switch (inst_.scene->eevee.pathtracing_preset) {
+        case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
+          scale = 0.5f;
+          break;
+        case PATHTRACING_EEVEE_PRESET_BALANCED:
+          scale = 2.0f / 3.0f;
+          break;
+        case PATHTRACING_EEVEE_PRESET_QUALITY:
+          scale = 0.75f;
+          break;
+        default:
+          scale = 1.0f;
+          break;
+      }
+      break;
+    }
+  }
+  return int2(std::max(1, int(std::round(float(full_extent.x) * scale))),
+              std::max(1, int(std::round(float(full_extent.y) * scale))));
+}
+
+void PathTracingModule::render(draw::View &view,
+                               draw::View &main_view,
+                               draw::Framebuffer &combined_fb,
+                               const float2 &camera_jitter)
+{
+  if (!enabled_) {
+    return;
+  }
+
+  /* NRD requires non-jittered projection matrices. The main view is the unjittered one.
+   * Blender's winmat uses OpenGL [-1,1] depth; NRD expects DirectX/Vulkan [0,1]. Convert
+   * only the Z row (column-major: row 2 = [col][2]); X/Y/W are unchanged, so the shader's
+   * clip.xy/clip.w projection stays identical. */
+  const float4x4 nrd_world_to_view = main_view.viewmat();
+  float4x4 nrd_view_to_clip = main_view.winmat();
+  for (int col = 0; col < 4; col++) {
+    nrd_view_to_clip[col][2] = 0.5f * nrd_view_to_clip[col][2] + 0.5f * nrd_view_to_clip[col][3];
+  }
+  if (!has_prev_) {
+    /* Motion vectors are reprojections; store the un-jittered matrices so the shader can
+     * project the primary hit consistently between frames without a jitter delta. */
+    prev_world_to_view_ = nrd_world_to_view;
+    prev_view_to_clip_ = nrd_view_to_clip;
+    prev_jitter_ = camera_jitter;
+    has_prev_ = true;
+    camera_moved_ = false;
+  }
+  else {
+    camera_moved_ = (prev_world_to_view_ != nrd_world_to_view) ||
+                    (prev_view_to_clip_ != nrd_view_to_clip);
+  }
+
+  const int2 extent = inst_.render_buffers.extent_get();
+  if (extent.x <= 0 || extent.y <= 0) {
+    return;
+  }
+  const int2 trace_extent = trace_extent_get(extent);
+  const int feat_flags_pre = inst_.scene->eevee.pathtracing_feature_initialized ?
+                                 inst_.scene->eevee.pathtracing_feature_flags :
+                                 (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
+                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
+                                  PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
+                                  PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  const bool is_ref_pre =
+      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
+  const bool caustic_active = has_caustic_glass_ && !is_ref_pre &&
+                              ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
+  const bool sharc_active = !is_ref_pre &&
+                            ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
+  data_buf_.caustic_bounds_min.w = caustic_active ? 1.0f : 0.0f;
+
+  const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
+  aux_buf_.resize(needed_aux);
+  if (aux_buf_gpu_size_ != needed_aux) {
+    aux_buf_.push_update();
+    aux_buf_gpu_size_ = needed_aux;
+  }
+
+  const size_t needed_caustic = caustic_active ?
+                                    std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
+                                    1u;
+  if (!caustic_buf_initialized_ || caustic_buf_.size() != needed_caustic) {
+    caustic_buf_.resize(needed_caustic);
+    if (caustic_buf_.as_span().data() == nullptr) {
+      return;
+    }
+    for (size_t i = 0; i < needed_caustic; i++) {
+      caustic_buf_[i] = uint4(0u);
+    }
+    caustic_buf_.push_update();
+    caustic_buf_initialized_ = true;
+  }
+
+  const size_t needed_sharc = sharc_active ? PT_SHARC_CAPACITY : 1u;
+  if (!sharc_buf_initialized_ || sharc_buf_.size() != needed_sharc) {
+    sharc_buf_.resize(needed_sharc);
+    if (sharc_buf_.as_span().data() == nullptr) {
+      return;
+    }
+    for (size_t i = 0; i < needed_sharc; i++) {
+      sharc_buf_[i] = {};
+    }
+    sharc_buf_.push_update();
+    sharc_buf_initialized_ = true;
+  }
+  const uint sharc_tw = (uint(trace_extent.x) + 3u) / 4u;
+  const uint sharc_th = (uint(trace_extent.y) + 3u) / 4u;
+  if (sharc_scratch_gpu_size_ != 1) {
+    sharc_scratch_buf_.resize(1);
+    sharc_scratch_buf_.push_update();
+    sharc_scratch_gpu_size_ = 1;
+  }
+  data_buf_.resolution = uint2(trace_extent);
+  data_buf_.pt_pad1 = uint(extent.x);
+  data_buf_.pt_pad2 = uint(extent.y);
+  data_buf_.pt_pad3 = 4u; /* 关闭 Sobol 稀疏，确保 DLSS-RR / NRD 拿到 100% 干净像素 */
+  /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
+   * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
+   * accumulation. Use our own monotonically increasing counter for the RNG seed instead. */
+  data_buf_.sample_index = frame_counter_++;
+  const uint debug_flags = uint(std::getenv("EEVEE_PT_DEBUG_FLAGS") ?
+                                    std::atoi(std::getenv("EEVEE_PT_DEBUG_FLAGS")) :
+                                    0);
+  const bool use_rr = std::getenv("EEVEE_PT_USE_RR") &&
+                      std::atoi(std::getenv("EEVEE_PT_USE_RR")) != 0;
+  /* Preserve NRD history through object edits and camera navigation, like NRD-Sample. The
+   * denoiser rejects stale history through motion vectors and normal/depth tests. Only a new
+   * session, a resolution change or a non-sequential still render starts a new session. */
+  const bool resolution_changed = trace_extent != nrd_extent_;
+  /* Sampling-state resets are tracked from EEVEE's own sample index, not the RNG counter. */
+  const uint eevee_sample_index = uint(inst_.sampling.sample_index());
+  bool frame_jump = false;
+  if (!inst_.is_viewport() && eevee_sample_index == 0) {
+    const int frame = inst_.scene->r.cfra;
+    frame_jump = (frame != last_render_frame_ + 1);
+    last_render_frame_ = frame;
+  }
+  /* Sampling restarts at 0 whenever the viewport camera or the scene changes. This must reset
+   * the EEVEE TAA double-buffer (which reprojects a single combined image and cannot tolerate a
+   * teleporting camera), but it must NOT reset the NRD history. NRD-Sample keeps accumulating
+   * through camera navigation (frameIndex is continuous, accumulationMode stays CONTINUE) and
+   * relies on motion vectors plus normal/depth tests to reject stale history. Clearing NRD on
+   * every camera move makes its Specular/Diffuse frame counter restart at 0 forever, so the
+   * denoised image never converges and stays noisy. The old "red halo" this workaround hid was
+   * actually the emission-proxy demodulation bug, now fixed at the shader level. */
+  const bool pending_reset = history_reset_pending_;
+  const bool lighting_reset = lighting_reset_pending_;
+  const bool sampling_reset = eevee_sample_index == 0 || pending_reset;
+  history_reset_pending_ = false;
+  lighting_reset_pending_ = false;
+  /* NRD session reset: only a genuine new session, resolution change, or non-sequential still
+   * render. Camera navigation and sampling restarts are deliberately excluded here. */
+  const bool new_session = !nrd_session_started_ || resolution_changed || frame_jump;
+  if (new_session || lighting_reset) {
+    prev_composed_valid_ = false;
+  }
+  const int feat_flags = inst_.scene->eevee.pathtracing_feature_initialized ?
+                             inst_.scene->eevee.pathtracing_feature_flags :
+                             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
+                              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
+                              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
+                              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  const bool is_ref_preset =
+      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
+  const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
+                           inst_.scene->eevee.pathtracing_channels :
+                           15;
+  const bool use_dlss_rr = use_dlss_rr_get();
+  const bool denoiser_switched = has_denoiser_prev_ && (prev_use_dlss_rr_ != use_dlss_rr);
+  prev_use_dlss_rr_ = use_dlss_rr;
+  has_denoiser_prev_ = true;
+
+  const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
+  const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
+  const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
+  const bool use_restir_gi = !is_ref_preset && !use_dlss_rr &&
+                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
+  const size_t needed_restir = use_restir_gi ?
+                                   std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
+                                   1u;
+  if (restir_buf_gpu_size_ != needed_restir) {
+    restir_curr_buf_.resize(needed_restir);
+    restir_hist_buf_[0].resize(needed_restir);
+    restir_hist_buf_[1].resize(needed_restir);
+    for (size_t i = 0; i < needed_restir; i++) {
+      restir_curr_buf_[i] = {};
+      restir_hist_buf_[0][i] = {};
+      restir_hist_buf_[1][i] = {};
+    }
+    restir_curr_buf_.push_update();
+    restir_hist_buf_[0].push_update();
+    restir_hist_buf_[1].push_update();
+    restir_buf_gpu_size_ = needed_restir;
+    restir_reset_pending_ = true;
+  }
+  const bool reset_restir_now = new_session || lighting_reset || restir_reset_pending_ ||
+                                (use_restir_gi && !prev_use_restir_gi_);
+  prev_use_restir_gi_ = use_restir_gi;
+  restir_reset_pending_ = false;
+
+  const size_t needed_neeat = use_regir ? size_t(PT_REGIR_CAPACITY) : 1u;
+  const bool neeat_alloc = (neeat_tile_gpu_size_ != needed_neeat);
+  if (neeat_alloc) {
+    neeat_tile_buf_.resize(needed_neeat);
+    for (size_t i = 0; i < needed_neeat; i++) {
+      neeat_tile_buf_[i] = {};
+      neeat_tile_buf_[i].cand_lights0 = uint4(0xFFFFFFFFu);
+      neeat_tile_buf_[i].cand_lights1 = uint4(0xFFFFFFFFu);
+    }
+    neeat_tile_buf_.push_update();
+    neeat_tile_gpu_size_ = needed_neeat;
+  }
+
+  data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), frame_counter_);
+  data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
+  data_buf_.mat_tex_count = uint(active_mat_textures_.size());
+  const bool has_world_vol =
+      (math::length(float3(data_buf_.world_vol_scatter_g.x,
+                           data_buf_.world_vol_scatter_g.y,
+                           data_buf_.world_vol_scatter_g.z)) +
+       math::length(float3(data_buf_.world_vol_absorb_em.x,
+                           data_buf_.world_vol_absorb_em.y,
+                           data_buf_.world_vol_absorb_em.z))) > 1e-6f;
+  const bool use_volume = ((feat_flags & PATHTRACING_EEVEE_FEATURE_VOLUME) != 0);
+  const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
+  const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
+  const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
+  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty());
+
+  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
+                                inst_.scene->eevee.pathtracing_denoiser_backend :
+                                PATHTRACING_EEVEE_DENOISER_AUTO;
+  const bool disable_nrd = ((channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) == 0) ||
+                           (denoiser_pref == PATHTRACING_EEVEE_DENOISER_NONE) ||
+                           is_ref_preset ||
+                           (std::getenv("EEVEE_PT_NO_NRD") != nullptr);
+
+  data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
+                   (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
+                   (prev_composed_valid_ ? PT_DATA_FLAG_PREV_COMPOSED_VALID : 0u) |
+                   (use_sharc ? PT_DATA_FLAG_USE_SHARC : 0u) |
+                   (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
+                   (use_regir ? PT_DATA_FLAG_USE_REGIR : 0u) |
+                   (use_dlss_rr ? PT_DATA_FLAG_DLSS_RR_MODE : 0u) |
+                   ((new_session || sharc_reset_pending_) ? PT_DATA_FLAG_RESET_SHARC : 0u) |
+                   ((lighting_reset || sharc_decay_pending_) ? PT_DATA_FLAG_DECAY_SHARC : 0u) |
+                   ((new_session || lighting_reset || sharc_decay_pending_ || neeat_alloc) ?
+                        PT_DATA_FLAG_RESET_NEEAT :
+                        0u) |
+                   (has_volumes ? PT_DATA_FLAG_HAS_VOLUMES : 0u) |
+                   (use_sss ? PT_DATA_FLAG_USE_SSS : 0u) |
+                   (use_psr ? PT_DATA_FLAG_USE_PSR : 0u) |
+                   (disable_rr_ui ? PT_DATA_FLAG_DISABLE_RR : 0u) |
+                   ((!use_dlss_rr && disable_nrd) ? PT_DATA_FLAG_DENOISE_OFF : 0u) |
+                   (use_restir_gi ? PT_DATA_FLAG_USE_RESTIR_GI : 0u) |
+                   (reset_restir_now ? PT_DATA_FLAG_RESET_RESTIR_GI : 0u);
+  sharc_reset_pending_ = false;
+  sharc_decay_pending_ = false;
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf("PTDBG viewport=%d sample=%u pending=%d sampling_reset=%d new_session=%d "
+           "res_changed=%d frame_jump=%d extent=%dx%d\n",
+           int(inst_.is_viewport()), eevee_sample_index, int(pending_reset),
+           int(sampling_reset), int(new_session), int(resolution_changed), int(frame_jump),
+           extent.x, extent.y);
+    fflush(stdout);
+  }
+  const bool disable_taa = std::getenv("EEVEE_PT_NO_TAA") != nullptr;
+  const bool validation_enabled =
+      ((channels & PATHTRACING_EEVEE_CHANNEL_VALIDATION) != 0) ||
+      std::getenv("EEVEE_PT_NRD_VALIDATE") != nullptr;
+  nrd_session_started_ = true;
+  nrd_extent_ = trace_extent;
+  /* The EEVEE TAA double-buffer still resets on sampling restarts (camera navigation, scene
+   * edits). Only the NRD history is allowed to survive those, since it has motion vectors to
+   * reject stale samples. */
+  if (new_session || sampling_reset) {
+    taa_history_valid_ = false;
+  }
+  /* prev_jitter_ is the genuine previous-frame jitter consumed by NRD's jitter delta. It is
+   * updated at the end of every frame (see below). Only a true new session has no valid
+   * previous frame; a camera move must keep it so NRD can reproject correctly. */
+  if (new_session) {
+    prev_jitter_ = camera_jitter;
+  }
+  if (disable_taa) {
+    taa_history_valid_ = false;
+  }
+  /* Debug frames are not accumulated (see TaaResources::bypass_taa), and switching back to
+   * Composite must not blend in those un-accumulated frames. Reset history while a debug
+   * view is active and on the first frame after leaving it. */
+  const bool debug_view_active = debug_view_ > 0.5f;
+  if (debug_view_active || debug_view_was_active_) {
+    taa_history_valid_ = false;
+  }
+  debug_view_was_active_ = debug_view_active;
+
+  const eGPUTextureUsage taa_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_SHADER_READ |
+                                                      GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                                      GPU_TEXTURE_USAGE_ATTACHMENT);
+  /* composite_pass_ writes straight to combined_fb_ for EEVEE's film.accumulate(); only the
+   * composed texture is kept, and only because the validation pass reads it as its base. The
+   * two full-resolution TAA history ping-pong textures and the TAA pass are gone. */
+  taa_composed_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, taa_usage);
+
+  const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
+  primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
+  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
+
+  data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
+  data_buf_.prev_world_to_view = prev_world_to_view_;
+  data_buf_.prev_view_to_clip = prev_view_to_clip_;
+  data_buf_.curr_world_to_view = nrd_world_to_view;
+  data_buf_.curr_view_to_clip = nrd_view_to_clip;
+  data_buf_.curr_jitter = camera_jitter;
+  data_buf_.prev_jitter = prev_jitter_;
+  data_buf_.push_update();
+
+  const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
+                             inst_.scene->eevee.pathtracing_tracing_backend :
+                             PATHTRACING_EEVEE_TRACE_AUTO;
+  const bool want_ser = (trace_pref == PATHTRACING_EEVEE_TRACE_RAYGEN_SER);
+  const bool use_caustics = !is_ref_preset &&
+                            ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
+
+  if (has_caustic_glass_ && use_caustics) {
+    inst_.manager->submit(caustic_pass_, view);
+  }
+
+  gpu::RTPipeline *active_rt = nullptr;
+#ifdef WITH_EEVEE_PT_SER
+  const bool use_ser = want_ser && GPU_rt_pipeline_support();
+  if (use_ser) {
+    if (rt_pipeline_ == nullptr) {
+      rt_pipeline_ = gpu::GPU_rt_pipeline_create(
+          "EEVEE_PT_SER",
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_raygen_ser_spv),
+                         datatoc_pt_raygen_ser_spv_size / 4),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_miss_spv),
+                         datatoc_pt_miss_spv_size / 4),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_closesthit_spv),
+                         datatoc_pt_closesthit_spv_size / 4));
+    }
+    if (rt_pipeline_ != nullptr && rt_pipeline_->is_valid()) {
+      active_rt = rt_pipeline_;
+    }
+  }
+  if (active_rt == nullptr && GPU_ray_query_support()) {
+    if (rt_compute_pipeline_ == nullptr) {
+      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
+          "EEVEE_PT_COMPUTE",
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
+                         datatoc_pt_trace_compute_spv_size / 4));
+    }
+    if (rt_compute_pipeline_ != nullptr && rt_compute_pipeline_->is_valid()) {
+      active_rt = rt_compute_pipeline_;
+    }
+  }
+#endif
+
+  if (use_sharc) {
+    sharc_resolve_pass_.init();
+    sharc_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_SHARC_RESOLVE));
+    sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
+    sharc_resolve_pass_.bind_ssbo("sharc_buf", &sharc_buf_);
+    sharc_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
+    sharc_resolve_pass_.dispatch(int3(PT_SHARC_CAPACITY / 64u, 1, 1));
+    sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
+  }
+  const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
+  if (use_sharc && sharc_reset_now) {
+    inst_.manager->submit(sharc_resolve_pass_, view);
+  }
+
+
+  if (active_rt != nullptr) {
+    /* 1. 使用当前帧真实 extent 确保 6 张解包纹理（必须带 SHADER_WRITE） */
+    const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
+        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+    gbuf_pos_t_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, trace_extent, unpack_usage);
+    gbuf_norm_rough_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    gbuf_diff_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    gbuf_spec_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    gbuf_emis_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+    gbuf_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+
+    unpack_pass_.init();
+    unpack_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_GBUF_UNPACK));
+    unpack_pass_.bind_resources(inst_.gbuffer);
+    unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
+    unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
+    unpack_pass_.bind_tlas("scene_as", tlas_.get());
+    unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
+    unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
+    unpack_pass_.bind_texture("in_emission_tx", &primary_emission_tx_);
+    unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
+    unpack_pass_.bind_image("out_norm_rough_img", &gbuf_norm_rough_tx_);
+    unpack_pass_.bind_image("out_diff_img", &gbuf_diff_tx_);
+    unpack_pass_.bind_image("out_spec_img", &gbuf_spec_tx_);
+    unpack_pass_.bind_image("out_emis_trans_img", &gbuf_emis_trans_tx_);
+    unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
+    unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
+    unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
+    unpack_pass_.bind_ssbo("out_regir_buf", &neeat_tile_buf_);
+    unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
+    unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
+                         GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    inst_.manager->submit(unpack_pass_, view);
+    /* 2. 在主光追之前构建/刷新所有活跃 3D ReGIR 蓄水池，彻底消除新曝光区域冷启动噪点 */
+    if (use_regir) {
+      neeat_resolve_pass_.init();
+      neeat_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_NEEAT_RESOLVE));
+      neeat_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
+      neeat_resolve_pass_.bind_ssbo("neeat_tile_buf", &neeat_tile_buf_);
+      neeat_resolve_pass_.bind_ssbo("light_buf", &light_buf_);
+      neeat_resolve_pass_.bind_ssbo("light_bvh_buf", &light_bvh_buf_);
+      neeat_resolve_pass_.bind_ssbo("light_bvh_indices_buf", &light_bvh_indices_buf_);
+      neeat_resolve_pass_.bind_tlas("scene_as", tlas_.get());
+      neeat_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
+      neeat_resolve_pass_.dispatch(int3((int(needed_neeat) + 63) / 64, 1, 1));
+      neeat_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
+      inst_.manager->submit(neeat_resolve_pass_, view);
+    }
+
+    /* 2. 独立 W/4 x H/4 SHaRC 训练 Pass（完全脱离主渲染 Warp） */
+    gpu::RTDispatchBindings b;
+    b.tlas = tlas_.get();
+    b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
+    b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
+               aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
+               light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
+               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_};
+    b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
+                  gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
+                  world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
+                  gbuf_trans_tx_};
+    b.bindless_textures = active_mat_textures_;
+    b.dummy_texture = dummy_world_env_tx_.gpu_texture();
+    /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
+    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
+                                       inst_.render_buffers.nrd_normal_roughness_tx)
+                            .gpu_texture(),
+                        inst_.render_buffers.nrd_viewz_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_diffuse_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_specular_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_motion_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_direct_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_shadow_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_direct_diffuse_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_direct_specular_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_indirect_diffuse_tx.gpu_texture(),
+                        inst_.render_buffers.nrd_indirect_specular_tx.gpu_texture()};
+
+#ifdef WITH_EEVEE_PT_SER
+    if (use_sharc && GPU_ray_query_support()) {
+      if (sharc_train_pipeline_ == nullptr) {
+        sharc_train_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
+            "EEVEE_PT_SHARC_TRAIN",
+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
+                           datatoc_pt_sharc_train_spv_size / 4));
+      }
+      if (sharc_train_pipeline_ != nullptr && sharc_train_pipeline_->is_valid()) {
+        b.width = sharc_tw;
+        b.height = sharc_th;
+        sharc_train_pipeline_->dispatch(b);
+      }
+    }
+#endif
+    if (use_sharc && !sharc_reset_now) {
+      /* 非重置帧在 Train 之后立刻 Resolve，使滑动视角新露出的区域当帧就能命中 SHaRC */
+      inst_.manager->submit(sharc_resolve_pass_, view);
+    }
+
+    /* 3. 统一派发 SER (RayGen + HitObject + ReorderThread) 或 Compute RayQuery 主渲染 */
+    b.width = uint32_t(trace_extent.x);
+    b.height = uint32_t(trace_extent.y);
+    active_rt->dispatch(b);
+
+    /* 启用 DLSS-RR 时强制绕开屏幕空间 ReSTIR GI，防止时空双重滤波冲突引发爆炸沸腾 */
+    if (use_restir_gi && !use_dlss_rr) {
+      const int prev_slot = restir_ping_;
+      const int out_slot = 1 - restir_ping_;
+      restir_gi_pass_.init();
+      restir_gi_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_RESTIR_GI));
+      restir_gi_pass_.bind_ubo("pathtracing_data", &data_buf_);
+      restir_gi_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
+      restir_gi_pass_.bind_ssbo("in_restir_curr_buf", &restir_curr_buf_);
+      restir_gi_pass_.bind_ssbo("in_restir_prev_buf", &restir_hist_buf_[prev_slot]);
+      restir_gi_pass_.bind_ssbo("out_restir_buf", &restir_hist_buf_[out_slot]);
+      restir_gi_pass_.bind_tlas("scene_as", tlas_.get());
+      restir_gi_pass_.bind_texture("in_pos_t_tx", &gbuf_pos_t_tx_);
+      restir_gi_pass_.bind_texture("in_norm_rough_tx", &gbuf_norm_rough_tx_);
+      restir_gi_pass_.bind_texture("in_diff_tx", &gbuf_diff_tx_);
+      restir_gi_pass_.bind_texture("in_motion_tx", &gbuf_motion_tx_);
+      restir_gi_pass_.bind_image("out_diffuse_img", &inst_.render_buffers.nrd_diffuse_tx);
+      restir_gi_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
+      restir_gi_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                              GPU_BARRIER_TEXTURE_FETCH);
+      inst_.manager->submit(restir_gi_pass_, view);
+      restir_ping_ = out_slot;
+    }
+  }
+  /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
+  prev_world_to_view_ = nrd_world_to_view;
+  prev_view_to_clip_ = nrd_view_to_clip;
+
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+
+    gpu::NrdDenoiseInput nrd_input;
+    /* 视口模式使用 this；正式/动画渲染使用与 Scene 绑定的跨帧持久化 Key，确保继承上帧历史。 */
+    nrd_input.viewport_id = inst_.is_viewport() ? static_cast<const void *>(this) :
+                                                  anim_nrd_viewport_key(scene_uid_);
+    nrd_input.is_animation = !inst_.is_viewport();
+    nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
+    nrd_input.specular = inst_.render_buffers.nrd_specular_tx;
+    nrd_input.normal_roughness = inst_.render_buffers.nrd_normal_roughness_tx;
+    nrd_input.viewz = inst_.render_buffers.nrd_viewz_tx;
+    nrd_input.motion = inst_.render_buffers.nrd_motion_tx;
+    nrd_input.output = inst_.render_buffers.nrd_output_tx;
+    nrd_input.output_specular = inst_.render_buffers.nrd_output_specular_tx;
+    nrd_input.shadow = inst_.render_buffers.nrd_shadow_tx;
+    nrd_input.shadow_output = inst_.render_buffers.nrd_shadow_output_tx;
+    nrd_input.has_sun = false;
+    for (const LightRecord &light : lights_) {
+      if (uint(light.position_type.w) == 1u && light.influence_shadow.z > 0.5f) {
+        const float3 to_sun = float3(-light.direction_power.x,
+                                     -light.direction_power.y,
+                                     -light.direction_power.z);
+        const float len_sq = math::length_squared(to_sun);
+        if (len_sq > 1e-12f) {
+          const float3 normalized = to_sun * (1.0f / math::sqrt(len_sq));
+          nrd_input.sun_direction[0] = normalized.x;
+          nrd_input.sun_direction[1] = normalized.y;
+          nrd_input.sun_direction[2] = normalized.z;
+          nrd_input.has_sun = true;
+          break;
+        }
+      }
+    }
+    nrd_input.validation = nullptr;
+    if (validation_enabled) {
+      nrd_input.validation = inst_.render_buffers.nrd_validation_tx;
+    }
+    nrd_input.width = trace_extent.x;
+    nrd_input.height = trace_extent.y;
+    nrd_input.view_to_clip = nrd_view_to_clip.base_ptr();
+    nrd_input.world_to_view = nrd_world_to_view.base_ptr();
+    nrd_input.denoising_range = denoising_range_;
+    /* NRD expects the jitter offset from the pixel center in pixels, in [-0.5; 0.5] (see
+     * NRDSettings.h / NRD-Sample's viewportJitter). Blender's film jitter uses the same units. */
+    /* Screen-space Y is flipped to NRD's top-down convention, so the jitter Y flips too. */
+    const float2 trace_jitter_scale = float2(trace_extent) /
+                                          float2(std::max(extent.x, 1), std::max(extent.y, 1));
+    nrd_input.camera_jitter[0] = camera_jitter.x * trace_jitter_scale.x;
+    nrd_input.camera_jitter[1] = -camera_jitter.y * trace_jitter_scale.y;
+    nrd_input.camera_jitter_prev[0] = prev_jitter_.x * trace_jitter_scale.x;
+    nrd_input.camera_jitter_prev[1] = -prev_jitter_.y * trace_jitter_scale.y;
+    nrd_input.reset_history = new_session || lighting_reset || denoiser_switched ||
+                              std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
+
+    bool denoised = false;
+    if (use_dlss_rr) {
+      gpu::DlssRrInput dlss_in;
+      dlss_in.viewport_id = inst_.is_viewport() ? static_cast<const void *>(this) :
+                                                  anim_nrd_viewport_key(scene_uid_);
+      dlss_in.color = inst_.render_buffers.nrd_diffuse_tx;            /* 完整混合HDR噪声图 */
+      dlss_in.diffuse_albedo = inst_.render_buffers.nrd_specular_tx;  /* DiffuseAlbedo */
+      dlss_in.specular_albedo = inst_.render_buffers.nrd_direct_tx;   /* SpecularAlbedo */
+      dlss_in.normal_roughness = inst_.render_buffers.dlss_normal_roughness_tx;
+      dlss_in.depth = inst_.render_buffers.nrd_viewz_tx;              /* 正线性viewZ */
+      dlss_in.motion = inst_.render_buffers.nrd_motion_tx;
+      dlss_in.specular_hit_distance = inst_.render_buffers.nrd_shadow_tx;
+      dlss_in.output = inst_.render_buffers.nrd_output_tx;
+      dlss_in.trace_width = trace_extent.x;
+      dlss_in.trace_height = trace_extent.y;
+      dlss_in.out_width = extent.x;
+      dlss_in.out_height = extent.y;
+      const char *jsign_env = std::getenv("EEVEE_PT_DLSS_JITTER_SIGN");
+      const float jsign = (jsign_env != nullptr) ?
+                              ((std::atoi(jsign_env) < 0) ? -1.0f : 1.0f) :
+                              ((inst_.scene->eevee.pathtracing_dlss_jitter_sign != 0) ? -1.0f : 1.0f);
+      const char *spec_reproj_env = std::getenv("EEVEE_PT_DLSS_SPEC_REPROJ");
+      dlss_in.preset = int(inst_.scene->eevee.pathtracing_dlss_preset);
+      dlss_in.spec_reproj_mode = (spec_reproj_env != nullptr) ?
+                                     std::atoi(spec_reproj_env) :
+                                     int(inst_.scene->eevee.pathtracing_dlss_spec_reproj);
+      const int mv_mode = int(inst_.scene->eevee.pathtracing_dlss_mv_sign);
+      dlss_in.mv_scale[0] = (mv_mode == 1 || mv_mode == 3) ? -1.0f : 1.0f;
+      dlss_in.mv_scale[1] = (mv_mode == 1 || mv_mode == 2) ? -1.0f : 1.0f;
+      dlss_in.camera_jitter[0] = jsign * camera_jitter.x * trace_jitter_scale.x;
+      dlss_in.camera_jitter[1] = jsign * (-camera_jitter.y * trace_jitter_scale.y);
+      dlss_in.world_to_view = nrd_world_to_view.base_ptr();
+      dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
+      dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
+                              (dlss_in.preset != prev_dlss_preset_) ||
+                              std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
+      prev_dlss_preset_ = dlss_in.preset;
+      denoised = gpu::dlss_rr_denoise(dlss_in);
+      if (!denoised) {
+        dlss_rr_runtime_failed_ = true;
+      }
+    }
+    else {
+      denoised = !disable_nrd && gpu::nrd_denoise(nrd_input);
+    }
+    const bool force_raw_fallback = !denoised && !disable_nrd;
+    if (force_raw_fallback) {
+      data_buf_.pad0 |= (1u << 19u); /* PT_DATA_FLAG_RAW_ONLY */
+      data_buf_.push_update();
+    }
+    /* 无论降噪是否成功都必须执行合成，避免静默失败时画面黑屏或冻结 */
+    combined_fb.bind();
+    inst_.manager->submit(composite_pass_, view);
+    prev_composed_valid_ = true;
+
+    if (denoised && validation_enabled) {
+      validation_pass_.init();
+      validation_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
+      validation_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_VALIDATION));
+      validation_pass_.bind_image("in_validation_img",
+                                  &inst_.render_buffers.nrd_validation_tx);
+      validation_pass_.bind_image("in_base_img", &taa_composed_tx_);
+      validation_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+      combined_fb.bind();
+      inst_.manager->submit(validation_pass_, view);
+    }
+
+    taa_history_valid_ = true;
+    prev_jitter_ = camera_jitter;
+  }
+#endif
+
+  /* Publish this frame's transforms for the next frame's motion vectors. */
+  if (!skip_sync_) {
+    prev_object_to_world_ = current_object_to_world_;
+  }
+}
+
+void PathTracingModule::dump_materials() const
+{
+  const char *dump = std::getenv("EEVEE_PT_DUMP_MATERIALS");
+  const char *path = "pt_materials.json";
+  if (dump != nullptr && dump[0] != '\0' && !(dump[0] == '1' && dump[1] == '\0')) {
+    path = dump;
+  }
+
+  FILE *file = std::fopen(path, "w");
+  if (file == nullptr) {
+    printf("[PT] Failed to open material dump '%s'\n", path);
+    return;
+  }
+
+  std::fprintf(file,
+               "{\n  \"material_count\": %d,\n  \"materials\": [\n",
+               int(materials_.size()));
+  for (int i = 0; i < materials_.size(); i++) {
+    const MaterialRecord &material = materials_[i];
+    const std::string name = i < material_names_.size() ? material_names_[i] : "<unknown>";
+    const bool fallback = i < material_is_fallback_.size() && material_is_fallback_[i] != 0;
+    std::fprintf(file,
+                 "    {\"index\": %d, \"name\": \"%s\", \"fallback\": %s, "
+                 "\"base_color\": [%.6f, %.6f, %.6f], \"roughness\": %.6f, "
+                 "\"metallic\": %.6f, \"transmission\": %.6f, \"ior\": %.6f, "
+                 "\"flags\": %u, \"tex_base\": %d, \"tex_rough\": %d, \"tex_norm\": %d}%s\n",
+                 i,
+                 json_escape(name).c_str(),
+                 fallback ? "true" : "false",
+                 material.base_color.x,
+                 material.base_color.y,
+                 material.base_color.z,
+                 material.params.x,
+                 material.params.y,
+                 material.params.z,
+                 material.params.w,
+                 material.flags,
+                 material.tex_indices0.x,
+                 material.tex_indices0.y,
+                 material.tex_indices0.w,
+                 i + 1 < materials_.size() ? "," : "");
+  }
+  std::fprintf(file, "  ]\n}\n");
+  std::fclose(file);
+  printf("[PT] Materials dumped to %s (%d materials)\n", path, int(materials_.size()));
+}
+
+}  // namespace blender::eevee

@@ -704,6 +704,7 @@ class DeferredLayer : DeferredLayerBase {
   TextureFromPool direct_radiance_txs_ = {"direct_radiance"};
   /* Used when there is no indirect radiance buffer. */
   Texture dummy_black = {"dummy_black"};
+  Texture dummy_black_array = {"dummy_black_array"};
   /* Reference to ray-tracing results. */
   gpu::Texture *radiance_feedback_tx_ = nullptr;
   gpu::Texture *radiance_back_tx_ = nullptr;
@@ -763,6 +764,11 @@ class DeferredLayer : DeferredLayerBase {
                           int2(1),
                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE,
                           data);
+    dummy_black_array.ensure_2d_array(gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT,
+                                      int2(1),
+                                      3,
+                                      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE,
+                                      data);
   }
 
   void begin_sync(bool refraction_layer = false);
@@ -821,6 +827,8 @@ class DeferredLayer : DeferredLayerBase {
                        bool &volume_compute_done,
                        bool early_stencil_stage = false,
                        bool scene_final_hardware_specular = false);
+
+  void render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
 };
 
 class DeferredPipeline {
@@ -917,6 +925,8 @@ class DeferredPipeline {
               RayTraceBuffer &rt_buffer_refract_layer,
               bool &volume_compute_done,
               bool scene_final_hardware_specular = false);
+
+  void render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
 
   /** Whether the main view can retain this GBuffer for Nuru's whole-frame specular phase. */
   bool use_scene_final_hardware_specular() const;

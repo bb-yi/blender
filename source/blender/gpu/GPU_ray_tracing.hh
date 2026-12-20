@@ -76,6 +76,13 @@ class BottomLevelAS {
    * index_buffer must use GPU_PRIM_TRIS.
    */
   virtual void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) = 0;
+  virtual void add_geometry(IndexBuf &index_buffer,
+                            VertBuf &vertex_buffer,
+                            bool /*allow_update*/)
+  {
+    add_geometry(index_buffer, vertex_buffer);
+  }
+  virtual void update(IndexBuf & /*index_buffer*/, VertBuf & /*vertex_buffer*/) {}
   virtual void build() = 0;
 };
 }  // namespace blender::gpu

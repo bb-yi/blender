@@ -1,0 +1,34 @@
+#pragma once
+#include "GPU_texture.hh"
+
+namespace blender::gpu {
+
+struct DlssRrInput {
+  const void *viewport_id = nullptr;
+  Texture *color = nullptr;
+  Texture *depth = nullptr;
+  Texture *diffuse_albedo = nullptr;
+  Texture *specular_albedo = nullptr;
+  Texture *normal_roughness = nullptr;
+  Texture *motion = nullptr;
+  Texture *specular_hit_distance = nullptr;
+  Texture *output = nullptr;
+  int trace_width = 0;
+  int trace_height = 0;
+  int out_width = 0;
+  int out_height = 0;
+  float camera_jitter[2] = {0.0f, 0.0f};
+  bool reset_history = false;
+  int preset = 0;
+  int spec_reproj_mode = 0;
+  float mv_scale[2] = {1.0f, 1.0f};
+  const float *world_to_view = nullptr;
+  const float *view_to_clip = nullptr;
+};
+
+bool dlss_rr_is_supported();
+bool dlss_rr_denoise(const DlssRrInput &input);
+void dlss_rr_destroy_viewport(const void *viewport_id);
+void dlss_rr_shutdown();
+
+}  // namespace blender::gpu

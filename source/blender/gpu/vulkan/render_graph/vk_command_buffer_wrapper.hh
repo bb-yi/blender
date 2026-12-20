@@ -27,6 +27,17 @@ class VKCommandBufferInterface {
   VKCommandBufferInterface() {}
   virtual ~VKCommandBufferInterface() = default;
 
+  /**
+   * Get the native Vulkan command buffer for extensions that record commands directly.
+   *
+   * Test command buffers and other interface implementations do not own a native handle, so the
+   * default implementation returns VK_NULL_HANDLE.
+   */
+  virtual VkCommandBuffer vk_command_buffer_get() const
+  {
+    return VK_NULL_HANDLE;
+  }
+
   virtual void begin_recording() = 0;
   virtual void end_recording() = 0;
 
@@ -172,6 +183,11 @@ class VKCommandBufferWrapper : public VKCommandBufferInterface {
                          const VolkDeviceTable &functions,
                          const VKExtensions &extensions,
                          const VKWorkarounds &workarounds);
+
+  VkCommandBuffer vk_command_buffer_get() const override
+  {
+    return vk_command_buffer_;
+  }
 
   void begin_recording() override;
   void end_recording() override;

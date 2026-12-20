@@ -24,8 +24,36 @@
 #define TEX_HANDLE_SPECULAR_INDIRECT 16u
 #define TEX_HANDLE_NORMAL 18u
 
-float3 load_radiance_direct(int2 texel, uchar bin)
+#ifdef NPR_SHADER
+int2 pt_npr_texel(int2 texel, int2 src_extent)
 {
+  int2 dst_extent = max(textureSize(radiance_tx, 0), int2(1));
+  src_extent = max(src_extent, int2(1));
+  int2 mapped = int2((float2(texel) + 0.5f) * float2(src_extent) / float2(dst_extent));
+  return clamp(mapped, int2(0), src_extent - int2(1));
+}
+
+bool pt_npr_is_diffuse(uint closure_type)
+{
+  return closure_type == CLOSURE_BSDF_TRANSLUCENT_ID ||
+         closure_type == CLOSURE_BSSRDF_BURLEY_ID || closure_type == CLOSURE_BSDF_DIFFUSE_ID;
+}
+#endif
+
+float3 load_radiance_direct(int2 texel, uchar bin, uint closure_type)
+{
+#ifdef NPR_SHADER
+  if (use_pt_npr_channels) {
+    if (pt_npr_is_diffuse(closure_type)) {
+      return texelFetch(pt_npr_diffuse_direct_tx,
+                        pt_npr_texel(texel, textureSize(pt_npr_diffuse_direct_tx, 0)),
+                        0).rgb;
+    }
+    return texelFetch(pt_npr_specular_direct_tx,
+                      pt_npr_texel(texel, textureSize(pt_npr_specular_direct_tx, 0)),
+                      0).rgb;
+  }
+#endif
 #ifdef MAT_PROBE_CAPTURE
   uint data = 0u;
   switch (bin) {
@@ -47,8 +75,20 @@ float3 load_radiance_direct(int2 texel, uchar bin)
   return rgb9e5_decode(data);
 }
 
-float3 load_radiance_indirect(int2 texel, uchar i)
+float3 load_radiance_indirect(int2 texel, uchar i, uint closure_type)
 {
+#ifdef NPR_SHADER
+  if (use_pt_npr_channels) {
+    if (pt_npr_is_diffuse(closure_type)) {
+      return texelFetch(pt_npr_diffuse_indirect_tx,
+                        pt_npr_texel(texel, textureSize(pt_npr_diffuse_indirect_tx, 0)),
+                        0).rgb;
+    }
+    return texelFetch(pt_npr_specular_indirect_tx,
+                      pt_npr_texel(texel, textureSize(pt_npr_specular_indirect_tx, 0)),
+                      0).rgb;
+  }
+#endif
   switch (i) {
     case 0:
       return texelFetch(indirect_radiance_1_tx, texel, 0).rgb;
@@ -205,9 +245,9 @@ DeferredCombine deferred_combine(int2 texel)
       if (cl.type != CLOSURE_NONE_ID) {
 
         uchar layer_index = bin_indices[i];
-        float3 closure_direct_light = load_radiance_direct(texel, layer_index);
+        float3 closure_direct_light = load_radiance_direct(texel, layer_index, uint(cl.type));
         float3 closure_indirect_light = use_split_radiance ?
-                                            load_radiance_indirect(texel, layer_index) :
+                                            load_radiance_indirect(texel, layer_index, uint(cl.type)) :
                                             float3(0.0f);
         closure_indirect_light *= cl.npr.indirect_weight;
 

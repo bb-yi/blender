@@ -461,6 +461,17 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
         col.prop(props, "ray_tracing_method", text="Method")
 
         options = props.ray_tracing_options
+        if props.ray_tracing_method == 'PATH_TRACING':
+            is_ref = (props.pathtracing_preset == 'REFERENCE')
+
+            col = layout.column(align=True)
+            col.prop(props, "pathtracing_preset", text="Preset")
+            col.prop(props, "pathtracing_tracing_backend", text="Backend")
+            sub = col.column(align=True)
+            sub.active = not is_ref
+            sub.prop(props, "pathtracing_denoiser_backend", text="Denoiser")
+            col.prop(props, "pathtracing_res_scale_mode", text="Tracing Scale")
+
         if props.ray_tracing_method in {'SCREEN', 'PROBE', 'HARDWARE'}:
             shadows = col.column()
             if props.ray_tracing_method != 'HARDWARE':
@@ -501,7 +512,149 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
             rays.active = props.use_hardware_raytracing_secondary_gi
             rays.prop(props, "hardware_raytracing_secondary_gi_samples")
 
-        col.prop(options, "resolution_scale")
+        if props.ray_tracing_method != 'PATH_TRACING':
+            col.prop(options, "resolution_scale")
+
+
+class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
+    bl_label = "Sampling & Performance"
+    bl_parent_id = "RENDER_PT_eevee_raytracing"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        eevee = context.scene.eevee
+        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+
+        col = layout.column(align=True)
+        col.prop(props, "pathtracing_max_bounces", text="Max Bounces")
+        col.prop(props, "pathtracing_diffuse_bounces", text="Diffuse Bounces")
+        col.prop(props, "clamp_surface_direct", text="Clamp Direct")
+        col.prop(props, "clamp_surface_indirect", text="Clamp Indirect")
+
+        col = layout.column()
+        col.prop(props, "pathtracing_use_rr")
+        sub = col.column()
+        sub.active = (props.pathtracing_preset != 'REFERENCE')
+        sub.prop(props, "pathtracing_realtime_1spp")
+        sub.prop(props, "pathtracing_use_checkerboard")
+
+
+class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
+    bl_label = "Guiding & Caches"
+    bl_parent_id = "RENDER_PT_eevee_raytracing"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        eevee = context.scene.eevee
+        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+        layout.active = (props.pathtracing_preset != 'REFERENCE')
+
+        col = layout.column()
+        col.prop(props, "pathtracing_use_sharc")
+        sub = col.column(align=True)
+        sub.active = props.pathtracing_use_sharc
+        sub.prop(props, "pathtracing_sharc_scale", text="Voxel Scale")
+        sub.prop(props, "pathtracing_sharc_roughness", text="Min Roughness")
+
+        col.separator()
+        col.prop(props, "pathtracing_use_neeat")
+        sub = col.column(align=True)
+        sub.active = props.pathtracing_use_neeat
+        sub.prop(props, "pathtracing_light_sampling", text="Reservoir")
+        sub.prop(props, "pathtracing_neeat_candidates", text="Candidates")
+
+        col.separator()
+        col.prop(props, "pathtracing_use_caustics")
+        sub = col.column(align=True)
+        sub.active = props.pathtracing_use_caustics
+        sub.prop(props, "pathtracing_caustic_grid", text="Photon Grid")
+
+        col.separator()
+        col.prop(props, "pathtracing_use_restir_gi")
+
+
+class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
+    bl_label = "Ray-Traced Effects"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_parent_id = "RENDER_PT_eevee_raytracing"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        eevee = context.scene.eevee
+        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+
+        col = layout.column()
+        col.prop(props, "pathtracing_use_psr")
+        col.prop(props, "pathtracing_use_sss")
+        col.prop(props, "pathtracing_use_hair")
+        col.prop(props, "pathtracing_use_volume")
+        sub = col.column(align=True)
+        sub.active = props.pathtracing_use_volume
+        sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
+
+
+class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
+    bl_label = "Output & Diagnostics"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_parent_id = "RENDER_PT_eevee_raytracing"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        eevee = context.scene.eevee
+        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+        is_ref = (props.pathtracing_preset == 'REFERENCE')
+
+        col = layout.column()
+        col.active = not is_ref
+        col.prop(props, "pathtracing_use_denoise")
+        sub = col.column()
+        sub.active = (not is_ref) and (props.pathtracing_denoiser_backend == 'NRD_SH')
+        sub.prop(props, "pathtracing_use_direct")
+        sub.prop(props, "pathtracing_use_diffuse")
+        sub.prop(props, "pathtracing_use_specular")
+        sub.prop(props, "pathtracing_use_validation")
+
+        col = layout.column()
+        col.prop(props, "pathtracing_debug_view")
+
+        if (not is_ref) and props.pathtracing_use_denoise and (
+            props.pathtracing_denoiser_backend in {'AUTO', 'DLSS_RR'}
+        ):
+            col = layout.column(align=True)
+            col.separator()
+            col.prop(props, "pathtracing_dlss_preset", text="DLSS Preset")
+            col.prop(props, "pathtracing_dlss_spec_reproj", text="Spec Reproj")
+            col.prop(props, "pathtracing_dlss_jitter_sign", text="Jitter Sign")
+            col.prop(props, "pathtracing_dlss_mv_sign", text="MV Sign")
+            col.prop(props, "pathtracing_dlss_rcas", text="DLSS RCAS")
 
 
 class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
@@ -1412,6 +1565,10 @@ classes = (
     RENDER_PT_eevee_light_paths_intensity,
     RENDER_PT_eevee_raytracing_presets,
     RENDER_PT_eevee_raytracing,
+    RENDER_PT_eevee_pathtracing_sampling,
+    RENDER_PT_eevee_pathtracing_gi,
+    RENDER_PT_eevee_pathtracing_effects,
+    RENDER_PT_eevee_pathtracing_debug,
     RENDER_PT_eevee_screen_trace,
     RENDER_PT_eevee_denoise,
     RENDER_PT_eevee_gi_approximation,

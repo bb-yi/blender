@@ -565,6 +565,7 @@ void Instance::begin_sync()
   {
     ScopedTelemetrySample phase(telemetry, TelemetryStageId::SyncBeginViewEffects);
     raytracing.sync();
+    path_tracing.begin_sync();
     /* Register World material draws after ray tracing clears its per-frame pass list. */
     world.sync_surface();
     depth_of_field.sync();
@@ -665,6 +666,7 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
       default:
         break;
     }
+    path_tracing.object_sync(ob_ref);
   }
 }
 
@@ -743,6 +745,7 @@ void Instance::end_sync()
     cryptomatte.end_sync();
     decals.end_sync();
     pipelines.end_sync();
+    path_tracing.end_sync();
     outline.sync();
   }
 

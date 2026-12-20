@@ -529,6 +529,15 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
         mat = context.material
 
         draw_material_surface_settings(layout, mat)
+
+        eevee = context.scene.eevee
+        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
+            col = layout.column(heading="Path Tracing")
+            col.prop(mat, "pt_dominant_bounce", text="Dominant Bounce")
+            col.prop(mat, "pt_nested_priority", text="Nested Priority")
+            col.prop(mat, "pt_psd_exclude", text="Disable Path Decomp")
+            col.prop(mat, "pt_block_mv", text="Block Virtual MVs")
+
         ob = context.object
         if ob and ob.type == 'MESH':
             header, body = layout.panel("decal_response", default_closed=True)

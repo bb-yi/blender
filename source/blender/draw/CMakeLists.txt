@@ -125,6 +125,7 @@ set(SRC
   engines/eevee/eevee_lut.cc
   engines/eevee/eevee_material.cc
   engines/eevee/eevee_motion_blur.cc
+  engines/eevee/eevee_pathtracing.cc
   engines/eevee/eevee_native_postfx_output.cc
   engines/eevee/eevee_outline.cc
   engines/eevee/eevee_screen_displace.cc
@@ -246,6 +247,7 @@ set(SRC
   engines/eevee/eevee_material.hh
   engines/eevee/eevee_material_shared.hh
   engines/eevee/eevee_motion_blur.hh
+  engines/eevee/eevee_pathtracing.hh
   engines/eevee/eevee_native_postfx_output.hh
   engines/eevee/eevee_outline.hh
   engines/eevee/eevee_outline_shell.hh
@@ -565,6 +567,16 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_ltc_lut_lib.bsl.hh
   engines/eevee/shaders/eevee_material_variants.bsl.hh
   engines/eevee/shaders/eevee_motion_blur.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_common.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_sharc_lib.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_taa.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_validation.bsl.hh
   engines/eevee/shaders/eevee_native_postfx_output_extract_comp.glsl
   engines/eevee/shaders/eevee_native_postfx_output_pack_comp.glsl
   engines/eevee/shaders/eevee_nodetree.bsl.hh
@@ -692,6 +704,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/eevee_hizbuffer_shared.hh
   engines/eevee/eevee_light_shared.hh
   engines/eevee/eevee_lightprobe_shared.hh
+  engines/eevee/eevee_pathtracing_shared.hh
   # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
   engines/eevee/eevee_motion_blur_shared.hh
   engines/eevee/eevee_precompute_shared.hh
@@ -909,6 +922,64 @@ set(SHADER_SRC_WORKBENCH
   engines/workbench/workbench_defines.hh
   engines/workbench/workbench_shader_shared.hh
 )
+
+find_program(SLANGC_EXECUTABLE NAMES slangc
+  HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
+        "D:/packman-repo/chk/slang/2024.1.34/bin"
+        "D:/下载/ReSTIR-PT-Enhanced-master/external/packman/slang/bin"
+)
+if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
+  add_definitions(-DWITH_EEVEE_PT_SER)
+  set(PT_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/engines/eevee/shaders")
+  set(PT_SPV_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/pt_spv")
+  file(MAKE_DIRECTORY "${PT_SPV_OUT_DIR}")
+
+  option(EEVEE_PT_FAST_SHADERS "Use -O1 for Slang PT shaders to speed up shader compilation" ON)
+  if(EEVEE_PT_FAST_SHADERS)
+    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O1>")
+  else()
+    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O2>")
+  endif()
+
+  macro(compile_pt_slang OUT_SPV SRC_FILE STAGE EXTRA_ARGS)
+    add_custom_command(
+      OUTPUT "${PT_SPV_OUT_DIR}/${OUT_SPV}"
+      COMMAND "${SLANGC_EXECUTABLE}" "${PT_SLANG_DIR}/${SRC_FILE}"
+              -I "${PT_SLANG_DIR}" -I "${CMAKE_CURRENT_SOURCE_DIR}/engines/eevee"
+              -target spirv -profile spirv_1_5 -stage ${STAGE}
+              ${EXTRA_ARGS} ${_PT_SLANG_OPT}
+              -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
+      DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" ${ARGN}
+      COMMENT "Compiling Slang PT shader: ${OUT_SPV}"
+    )
+  endmacro()
+
+  compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          "")
+  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    "")
+  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
+    "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
+    "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
+    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+
+  set(PT_SPV_C "")
+  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv pt_sharc_train.spv)
+    set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
+    set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
+    add_custom_command(
+      OUTPUT "${_spv_c}"
+      COMMAND "$<TARGET_FILE:datatoc>" "${_spv_in}" "${_spv_c}"
+      DEPENDS "${_spv_in}" datatoc
+      COMMENT "datatoc: ${SPV_NAME}")
+    set_source_files_properties("${_spv_c}" PROPERTIES GENERATED TRUE)
+    list(APPEND PT_SPV_C "${_spv_c}")
+  endforeach()
+  list(APPEND SRC ${PT_SPV_C})
+endif()
 
 # These tests depend on gpu_shader_test, so they're only included when
 # WITH_GPU_BACKEND_TESTS is enabled.

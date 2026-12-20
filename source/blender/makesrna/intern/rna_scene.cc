@@ -9833,6 +9833,11 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        0,
        "Hardware Ray Tracing (Experimental)",
        "Trace scene geometry using NVIDIA RTX and Vulkan; unsupported devices use screen tracing"},
+      {RAYTRACE_EEVEE_METHOD_PATH_TRACING,
+       "PATH_TRACING",
+       0,
+       "Path Tracing",
+       "Trace complete light paths using hardware ray queries"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -10460,6 +10465,270 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Time Limit", "Limit the render time. Zero disables the limit.");
   RNA_def_property_range(prop, 0.0f, FLT_MAX);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* Unified hardware path tracing. */
+  prop = RNA_def_property(srna, "pathtracing_max_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop,
+                           "Path Tracing Max Bounces",
+                           "Maximum number of path segments traced for each camera ray");
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_direct", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DIRECT);
+  RNA_def_property_ui_text(prop, "Direct", "Include primary-surface direct lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_diffuse", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DIFFUSE);
+  RNA_def_property_ui_text(prop, "Diffuse", "Include diffuse indirect lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_specular", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_SPECULAR);
+  RNA_def_property_ui_text(prop, "Specular", "Include specular indirect lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_denoise", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DENOISE);
+  RNA_def_property_ui_text(prop, "Denoise", "Enable real-time denoising (DLSS-RR or NRD)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_validation", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_VALIDATION);
+  RNA_def_property_ui_text(
+      prop, "NRD Validation", "Overlay NRD history-validity debug colors on the final image");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_debug_view_items[] = {
+      {0, "COMPOSITE", 0, "Composite", "Final composed path traced image"},
+      {1, "DENOISED_DIFFUSE", 0, "Denoised Diffuse", "Denoised diffuse indirect lighting"},
+      {2, "DENOISED_SPECULAR", 0, "Denoised Specular", "Denoised specular indirect lighting"},
+      {3, "RAW_DIFFUSE", 0, "Raw Diffuse", "Raw diffuse indirect lighting"},
+      {4, "RAW_SPECULAR", 0, "Raw Specular", "Raw specular indirect lighting"},
+      {5, "DIFFUSE_HIT_DISTANCE", 0, "Diffuse Hit Distance", "Diffuse path hit distance"},
+      {6, "SPECULAR_HIT_DISTANCE", 0, "Specular Hit Distance", "Specular path hit distance"},
+      {7, "INDIRECT", 0, "Indirect", "Denoised diffuse and specular indirect lighting"},
+      {8, "DIRECT", 0, "Direct", "Primary-surface direct lighting"},
+      {9, "GUIDE_NORMAL", 0, "Guide: Normals", "World-space guide normals"},
+      {10, "GUIDE_ROUGHNESS", 0, "Guide: Roughness", "Linear guide roughness"},
+      {11, "GUIDE_DIFF_ALBEDO", 0, "Guide: Diffuse Albedo", "Guide diffuse albedo"},
+      {12, "GUIDE_SPEC_ALBEDO", 0, "Guide: Specular Albedo", "Guide specular albedo"},
+      {13, "GUIDE_MOTION", 0, "Guide: Motion Vectors", "Screen-space guide motion vectors"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_debug_view", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_debug_view");
+  RNA_def_property_enum_items(prop, pathtracing_debug_view_items);
+  RNA_def_property_ui_text(prop, "Debug View", "Select which path tracing channel to display");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_preset_items[] = {
+      {PATHTRACING_EEVEE_PRESET_CUSTOM, "CUSTOM", 0, "Custom", "Use manual settings below"},
+      {PATHTRACING_EEVEE_PRESET_ULTRA_PERF, "ULTRA_PERF", 0, "Ultra Performance", "50% scale with temporal reconstruction"},
+      {PATHTRACING_EEVEE_PRESET_BALANCED, "BALANCED", 0, "Balanced", "67% scale with temporal reconstruction"},
+      {PATHTRACING_EEVEE_PRESET_QUALITY, "QUALITY", 0, "Quality", "75% scale with full GI features"},
+      {PATHTRACING_EEVEE_PRESET_NATIVE, "NATIVE", 0, "Native", "100% tracing resolution"},
+      {PATHTRACING_EEVEE_PRESET_REFERENCE, "REFERENCE", 0, "Reference", "Disable caches and denoisers"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_preset");
+  RNA_def_property_enum_items(prop, pathtracing_preset_items);
+  RNA_def_property_ui_text(prop, "Preset", "Performance and quality preset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_tracing_backend_items[] = {
+      {PATHTRACING_EEVEE_TRACE_AUTO, "AUTO", 0, "Auto", "Use RayGen + SER when supported, otherwise Compute RayQuery"},
+      {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "RayGen + SER", "RT pipeline with Shader Execution Reordering"},
+      {PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY, "COMPUTE_RAYQUERY", 0, "Compute RayQuery", "Inline hardware ray tracing"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_tracing_backend", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_tracing_backend");
+  RNA_def_property_enum_items(prop, pathtracing_tracing_backend_items);
+  RNA_def_property_ui_text(prop, "Tracing Backend", "Hardware ray tracing backend");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_denoiser_backend_items[] = {
+      {PATHTRACING_EEVEE_DENOISER_AUTO, "AUTO", 0, "Auto", "Use DLSS-RR or NRD when available"},
+      {PATHTRACING_EEVEE_DENOISER_DLSS_RR, "DLSS_RR", 0, "DLSS Ray Reconstruction", "NVIDIA AI denoising and upscaling"},
+      {PATHTRACING_EEVEE_DENOISER_NRD_SH, "NRD_SH", 0, "NRD", "NVIDIA Real-Time Denoisers"},
+      {PATHTRACING_EEVEE_DENOISER_NONE, "NONE", 0, "Off", "No denoiser"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_denoiser_backend", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_denoiser_backend");
+  RNA_def_property_enum_items(prop, pathtracing_denoiser_backend_items);
+  RNA_def_property_ui_text(prop, "Denoiser", "Real-time denoising backend");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_res_scale_items[] = {
+      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Auto", "Follow preset and denoiser optimal scale"},
+      {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100%", "Native resolution"},
+      {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality tracing resolution"},
+      {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced tracing resolution"},
+      {PATHTRACING_EEVEE_SCALE_50, "50", 0, "50%", "Performance tracing resolution"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pathtracing_res_scale_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_res_scale_mode");
+  RNA_def_property_enum_items(prop, pathtracing_res_scale_items);
+  RNA_def_property_ui_text(prop, "Tracing Scale", "Internal tracing resolution scale");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+#define DEF_PT_FEATURE(rna_name, flag_bit, ui_name, ui_desc) \
+  prop = RNA_def_property(srna, rna_name, PROP_BOOLEAN, PROP_NONE); \
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_feature_flags", flag_bit); \
+  RNA_def_property_ui_text(prop, ui_name, ui_desc); \
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY); \
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr)
+
+  DEF_PT_FEATURE("pathtracing_use_sharc", PATHTRACING_EEVEE_FEATURE_SHARC,
+                 "SHaRC Cache", "World-space radiance cache for multi-bounce GI");
+  DEF_PT_FEATURE("pathtracing_use_neeat", PATHTRACING_EEVEE_FEATURE_NEEAT,
+                 "NEE-AT Light Tree", "Adaptive light tree sampling");
+  DEF_PT_FEATURE("pathtracing_use_caustics", PATHTRACING_EEVEE_FEATURE_CAUSTICS,
+                 "Refractive Caustics", "Forward caustic photon pass");
+  DEF_PT_FEATURE("pathtracing_use_sss", PATHTRACING_EEVEE_FEATURE_SSS,
+                 "Subsurface Scattering", "Random-walk subsurface scattering");
+  DEF_PT_FEATURE("pathtracing_use_volume", PATHTRACING_EEVEE_FEATURE_VOLUME,
+                 "Volumetric Scattering", "Hardware ray-traced volume scattering");
+  DEF_PT_FEATURE("pathtracing_use_hair", PATHTRACING_EEVEE_FEATURE_HAIR,
+                 "Hair / Curves", "Trace hair and curve geometry");
+  DEF_PT_FEATURE("pathtracing_use_checkerboard", PATHTRACING_EEVEE_FEATURE_CHECKERBOARD,
+                 "Checkerboard Tracing", "Trace alternating pixels for performance");
+  DEF_PT_FEATURE("pathtracing_use_psr", PATHTRACING_EEVEE_FEATURE_PSR,
+                 "Mirror PSR", "Primary Surface Replacement for stable mirror reflections");
+  DEF_PT_FEATURE("pathtracing_use_rr", PATHTRACING_EEVEE_FEATURE_RR,
+                 "Russian Roulette", "Terminate low-energy paths after bounce two");
+  DEF_PT_FEATURE("pathtracing_realtime_1spp", PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP,
+                 "1-SPP Realtime", "Continuous one-sample-per-pixel traced viewport");
+  DEF_PT_FEATURE("pathtracing_use_restir_gi", PATHTRACING_EEVEE_FEATURE_RESTIR_GI,
+                 "ReSTIR GI", "Spatiotemporal diffuse GI resampling");
+#undef DEF_PT_FEATURE
+
+  prop = RNA_def_property(srna, "pathtracing_diffuse_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "Diffuse Bounces", "Maximum diffuse indirect bounces");
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_diffuse_bounces");
+  RNA_def_property_range(prop, 1, 32);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_neeat_candidates", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "NEE-AT Candidates", "Candidate light samples per bounce");
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_neeat_candidates");
+  RNA_def_property_range(prop, 2, 8);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_light_sampling", PROP_ENUM, PROP_NONE);
+  static const EnumPropertyItem pathtracing_light_sampling_items[] = {
+      {0, "REGIR", 0, "3D ReGIR Grid", "World-space light reservoirs"},
+      {1, "LIGHT_BVH", 0, "Global LightBVH", "Global light BVH sampling"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_light_sampling");
+  RNA_def_property_enum_items(prop, pathtracing_light_sampling_items);
+  RNA_def_property_ui_text(prop, "Light Reservoir", "Spatial light sampling strategy");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_caustic_grid", PROP_ENUM, PROP_NONE);
+  static const EnumPropertyItem pathtracing_caustic_grid_items[] = {
+      {128, "128", 0, "Low (128x128)", "Fast caustic photon pass"},
+      {256, "256", 0, "Medium (256x256)", "Balanced caustic photon pass"},
+      {512, "512", 0, "High (512x512)", "Sharp caustic photon pass"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_caustic_grid");
+  RNA_def_property_enum_items(prop, pathtracing_caustic_grid_items);
+  RNA_def_property_ui_text(prop, "Caustic Photons", "Caustic photon dispatch resolution");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_volume_steps", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "Volume Steps", "Volume scattering samples per ray segment");
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_volume_steps");
+  RNA_def_property_range(prop, 1, 8);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_sharc_scale", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "SHaRC Voxel Scale", "World-space radiance cache voxel scale");
+  RNA_def_property_float_sdna(prop, nullptr, "pathtracing_sharc_scale");
+  RNA_def_property_range(prop, 0.25f, 4.0f);
+  RNA_def_property_ui_range(prop, 0.25f, 4.0f, 5, 2);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_sharc_roughness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(prop, "SHaRC Min Roughness", "Minimum roughness during SHaRC training");
+  RNA_def_property_float_sdna(prop, nullptr, "pathtracing_sharc_roughness");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem pathtracing_dlss_preset_items[] = {
+      {0, "F", 0, "Preset F (4.5)", "DLSS 4.5 second-generation Transformer"},
+      {1, "D", 0, "Preset D (4.0)", "DLSS 4.0 Transformer"},
+      {2, "E", 0, "Preset E", "Transformer E"},
+      {3, "DEFAULT", 0, "Driver Default", "NGX default preset"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem pathtracing_dlss_spec_reproj_items[] = {
+      {0, "Z_COL", 0, "+Z Col-Major", "Positive-Z view matrices in column-major order"},
+      {1, "OFF", 0, "Off (Isolate)", "Disable specular hit-distance and matrix reprojection"},
+      {2, "Z_ROW", 0, "+Z Row-Major", "Positive-Z view matrices in row-major order"},
+      {3, "Z_ROW_FLIPY", 0, "+Z Row-Major FlipY", "Positive-Z row-major with inverted clip Y"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem pathtracing_dlss_jitter_sign_items[] = {
+      {0, "POS", 0, "+1 (Normal)", "Standard sub-pixel jitter offset sign"},
+      {1, "NEG", 0, "-1 (Inverted)", "Negated sub-pixel jitter offset sign"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem pathtracing_dlss_mv_sign_items[] = {
+      {0, "PP", 0, "(+X, +Y)", "Motion-vector scale (+1, +1)"},
+      {1, "NN", 0, "(-X, -Y)", "Motion-vector scale (-1, -1)"},
+      {2, "PN", 0, "(+X, -Y)", "Motion-vector scale (+1, -1)"},
+      {3, "NP", 0, "(-X, +Y)", "Motion-vector scale (-1, +1)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_dlss_preset");
+  RNA_def_property_enum_items(prop, pathtracing_dlss_preset_items);
+  RNA_def_property_ui_text(prop, "DLSS Preset", "DLSS Ray Reconstruction model preset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_spec_reproj", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_dlss_spec_reproj");
+  RNA_def_property_enum_items(prop, pathtracing_dlss_spec_reproj_items);
+  RNA_def_property_ui_text(
+      prop, "Spec Reproj", "Matrix convention for DLSS-RR specular hit-distance reprojection");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_jitter_sign", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_dlss_jitter_sign");
+  RNA_def_property_enum_items(prop, pathtracing_dlss_jitter_sign_items);
+  RNA_def_property_ui_text(prop, "Jitter Sign", "Sign of the sub-pixel jitter offset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_rcas", PROP_INT, PROP_PERCENTAGE);
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_dlss_rcas");
+  RNA_def_property_range(prop, 0, 100);
+  RNA_def_property_ui_text(prop, "DLSS RCAS", "Post-DLSS RCAS sharpening intensity");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_dlss_mv_sign", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_dlss_mv_sign");
+  RNA_def_property_enum_items(prop, pathtracing_dlss_mv_sign_items);
+  RNA_def_property_ui_text(prop, "MV Sign", "Motion-vector scale sign passed to DLSS-RR");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   /* Clamping */

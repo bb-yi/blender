@@ -789,6 +789,16 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     request(SHADOW_MOMENT_SHADERS, AS_SPAN(shader_list));
   }
   {
+    const eShaderType shader_list[] = {PATHTRACING_CAUSTICS,
+                                       PATHTRACING_COMPOSITE,
+                                       PATHTRACING_GBUF_UNPACK,
+                                       PATHTRACING_NEEAT_RESOLVE,
+                                       PATHTRACING_RESTIR_GI,
+                                       PATHTRACING_SHARC_RESOLVE,
+                                       PATHTRACING_VALIDATION};
+    request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
+  }
+  {
     const eShaderType shader_list[] = {SUBSURFACE_CONVOLVE, SUBSURFACE_SETUP};
     request(SUBSURFACE_SHADERS, AS_SPAN(shader_list));
   }
@@ -1280,6 +1290,20 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_shadow_tag_usage_volume";
     case SHADOW_VIEW_VISIBILITY:
       return "eevee_shadow_view_visibility";
+    case PATHTRACING_CAUSTICS:
+      return "eevee_pathtracing_caustics";
+    case PATHTRACING_COMPOSITE:
+      return "eevee_pathtracing_composite";
+    case PATHTRACING_GBUF_UNPACK:
+      return "eevee_pathtracing_gbuf_unpack";
+    case PATHTRACING_NEEAT_RESOLVE:
+      return "eevee_pathtracing_neeat_resolve";
+    case PATHTRACING_RESTIR_GI:
+      return "eevee_pathtracing_restir_gi";
+    case PATHTRACING_SHARC_RESOLVE:
+      return "eevee_pathtracing_sharc_resolve";
+    case PATHTRACING_VALIDATION:
+      return "eevee_pathtracing_validation";
     case SUBSURFACE_CONVOLVE:
       return "eevee_subsurface_convolve";
     case SUBSURFACE_SETUP:
@@ -1611,6 +1635,7 @@ static void reserve_deferred_npr_pass_samplers(SlotAllocator &slots)
   slots.reserve_sampler_range(DIRECT_RADIANCE_NPR_TX_SLOT_1, DIRECT_RADIANCE_NPR_TX_SLOT_1 + 2);
   slots.reserve_sampler_range(INDIRECT_RADIANCE_NPR_TX_SLOT_1,
                               INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 2);
+  slots.reserve_sampler_range(PT_NPR_DIFFUSE_DIRECT_TEX_SLOT, PT_NPR_SPECULAR_INDIRECT_TEX_SLOT);
   slots.reserve_sampler(VOLUME_SCATTERING_TEX_SLOT);
   slots.reserve_sampler(VOLUME_TRANSMITTANCE_TEX_SLOT);
   slots.reserve_sampler(BACK_HIZ_TX_SLOT);

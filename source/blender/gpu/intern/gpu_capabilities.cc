@@ -200,6 +200,21 @@ bool GPU_ray_query_support()
   return GCaps.ray_query_support;
 }
 
+bool GPU_rt_pipeline_support()
+{
+  return GCaps.rt_pipeline_support;
+}
+
+bool GPU_ser_nv_support()
+{
+  return GCaps.ser_nv_support;
+}
+
+bool GPU_ser_ext_support()
+{
+  return GCaps.ser_ext_support;
+}
+
 bool GPU_vertex_pipeline_stores_and_atomics_support()
 {
   return GCaps.vertex_pipeline_stores_and_atomics_support;

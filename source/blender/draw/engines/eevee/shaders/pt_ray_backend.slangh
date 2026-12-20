@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+struct PtHit {
+  bool hit;
+  float t;
+  uint inst_id;
+  uint prim_idx;
+  float2 bary;
+};
+
+#ifndef PT_USE_SER
+#  define PT_USE_SER 0
+#endif
+
+#if PT_USE_SER != 0
+/* 注意：Slang 中空的 Payload 结构体在 SPIR-V SER 下会触发 InternalError，至少放一个字段。 */
+struct PtDummyPayload {
+  uint dummy;
+};
+#endif
+
+PtHit pt_trace_ray_ser(RaytracingAccelerationStructure as_accel,
+                       uint ray_flags,
+                       uint mask,
+                       float3 origin,
+                       float t_min,
+                       float3 dir,
+                       float t_max,
+                       bool do_reorder,
+                       uint mat_hint)
+{
+  RayDesc r;
+  r.Origin = origin;
+  r.TMin = t_min;
+  r.Direction = dir;
+  r.TMax = t_max;
+
+#if PT_USE_SER != 0
+  if (do_reorder) {
+    PtDummyPayload payload;
+    payload.dummy = 0u;
+    /* 本渲染器没有 AnyHit 着色器，强制不透明可跳过任何 HitGroup 回调开销。 */
+    HitObject hit_obj = HitObject::TraceRay(
+        as_accel, ray_flags | RAY_FLAG_FORCE_OPAQUE, mask, 0u, 0u, 0u, r, payload);
+    /* 按 命中/未命中 + 材质类型 + 实例低位 合并 8bit 一致性提示，聚拢同材质同纹理线程。 */
+    uint hint = hit_obj.IsHit() ?
+                    ((mat_hint & 3u) | ((hit_obj.GetInstanceID() & 0x3Fu) << 2u)) :
+                    0xFFu;
+    ReorderThread(hit_obj, hint, 8u);
+
+    PtHit res;
+    res.hit = hit_obj.IsHit();
+    if (res.hit) {
+      res.t = hit_obj.GetRayDesc().TMax;
+      res.inst_id = hit_obj.GetInstanceID();
+      res.prim_idx = hit_obj.GetPrimitiveIndex();
+      res.bary = hit_obj.GetAttributes<BuiltInTriangleIntersectionAttributes>().barycentrics;
+    }
+    else {
+      res.t = t_max;
+      res.inst_id = 0u;
+      res.prim_idx = 0u;
+      res.bary = float2(0.0f, 0.0f);
+    }
+    return res;
+  }
+#endif
+
+  RayQuery<RAY_FLAG_NONE> q;
+  q.TraceRayInline(as_accel, ray_flags, mask, r);
+  while (q.Proceed()) {
+  }
+
+  PtHit res;
+  res.hit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+  if (res.hit) {
+    res.t = q.CommittedRayT();
+    res.inst_id = q.CommittedInstanceID();
+    res.prim_idx = q.CommittedPrimitiveIndex();
+    res.bary = q.CommittedTriangleBarycentrics();
+  }
+  else {
+    res.t = t_max;
+    res.inst_id = 0u;
+    res.prim_idx = 0u;
+    res.bary = float2(0.0f, 0.0f);
+  }
+  return res;
+}

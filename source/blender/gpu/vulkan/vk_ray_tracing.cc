@@ -368,12 +368,24 @@ VKBottomLevelAS::~VKBottomLevelAS()
   if (buffer_.is_allocated()) {
     buffer_.free();
   }
+  if (scratch_buffer_.is_allocated()) {
+    scratch_buffer_.free();
+  }
 }
 
 void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
 {
+  add_geometry(index_buffer_, vertex_buffer_, false);
+}
+
+void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
+                                   VertBuf &vertex_buffer_,
+                                   const bool allow_update)
+{
   BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
-                 "Updating an existing acceleration structure isn't implemented.");
+                 "Call update() to refit an already built BLAS.");
+
+  allow_update_ |= allow_update;
 
   VKDevice &device = VKBackend::get().device;
   const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
@@ -450,11 +462,17 @@ void VKBottomLevelAS::build()
   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
       build_acceleration_structure_info_.node_data;
 
+  const VkBuildAccelerationStructureFlagsKHR build_flags =
+      allow_update_ ? (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) :
+                      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  node_data.vk_acceleration_structure_build_geometry_info.flags = build_flags;
+
   VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {
       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
       nullptr,
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+      build_flags,
       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
       VK_NULL_HANDLE,
       VK_NULL_HANDLE,
@@ -511,9 +529,14 @@ void VKBottomLevelAS::build()
   BLI_assert(vk_device_address_ != 0);
 
   /* Create scratch space for building */
-  VKBuffer device_scratch_space;
-  device_scratch_space.create(
-      vk_acceleration_structure_build_sizes_info.buildScratchSize,
+  const VkDeviceSize scratch_size = allow_update_ ?
+                                        std::max(vk_acceleration_structure_build_sizes_info
+                                                     .buildScratchSize,
+                                                 vk_acceleration_structure_build_sizes_info
+                                                     .updateScratchSize) :
+                                        vk_acceleration_structure_build_sizes_info.buildScratchSize;
+  scratch_buffer_.create(
+      scratch_size,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
       VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
       0,
@@ -521,20 +544,68 @@ void VKBottomLevelAS::build()
       false,
       name_get(),
       acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment);
-  BLI_assert(device_scratch_space.is_allocated());
-  BLI_assert(device_scratch_space.device_address_get());
+  BLI_assert(scratch_buffer_.is_allocated());
+  BLI_assert(scratch_buffer_.device_address_get());
 
-  build_geometry_infos.scratchData.deviceAddress = device_scratch_space.device_address_get();
+  build_geometry_infos.scratchData.deviceAddress = scratch_buffer_.device_address_get();
+  node_data.vk_acceleration_structure_build_geometry_info.mode =
+      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+  node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
+      VK_NULL_HANDLE;
   node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
-      device_scratch_space.device_address_get();
+      scratch_buffer_.device_address_get();
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
-  build_acceleration_structure_info_.scratch_buffer = device_scratch_space.resource();
+  build_acceleration_structure_info_.scratch_buffer = scratch_buffer_.resource();
 
   VKContext &context = *VKContext::get();
   render_graph::VKRenderGraph &render_graph = context.render_graph();
   render_graph.add_node(build_acceleration_structure_info_);
+}
+
+void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
+{
+  if (vk_acceleration_structure_ == VK_NULL_HANDLE || !allow_update_) {
+    return;
+  }
+
+  VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
+  VKIndexBuffer &index_buffer = unwrap(index_buffer_);
+  index_buffer.ensure_updated();
+  vertex_buffer.ensure_updated();
+  if (!vertex_buffer.has_device_address() || !index_buffer.has_device_address()) {
+    return;
+  }
+
+  render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+      build_acceleration_structure_info_.node_data;
+  if (node_data.vk_acceleration_structure_geometries.is_empty()) {
+    return;
+  }
+
+  node_data.vk_acceleration_structure_geometries[0]
+      .geometry.triangles.vertexData.deviceAddress = vertex_buffer.device_address_get();
+  node_data.vk_acceleration_structure_geometries[0]
+      .geometry.triangles.indexData.deviceAddress = index_buffer.device_address_get();
+
+  build_acceleration_structure_info_.src_buffers.clear_and_keep_capacity();
+  build_acceleration_structure_info_.src_buffers.add(index_buffer.resource());
+  build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
+
+  node_data.vk_acceleration_structure_build_geometry_info.mode =
+      VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+  node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
+      vk_acceleration_structure_;
+  node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
+      vk_acceleration_structure_;
+  node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
+      scratch_buffer_.device_address_get();
+  build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
+  build_acceleration_structure_info_.scratch_buffer = scratch_buffer_.resource();
+
+  VKContext &context = *VKContext::get();
+  context.render_graph().add_node(build_acceleration_structure_info_);
 }
 
 /** \} */

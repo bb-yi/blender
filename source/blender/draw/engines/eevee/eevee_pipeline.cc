@@ -2117,6 +2117,14 @@ template<typename F> void DeferredLayerBase::npr_pass_sync(Instance &inst, F cal
   npr_ps_.bind_resources(inst.shadows);
   npr_ps_.bind_resources(inst.sphere_probes);
   npr_ps_.bind_resources(inst.volume_probes);
+  npr_ps_.bind_texture(PT_NPR_DIFFUSE_DIRECT_TEX_SLOT,
+                       &inst.render_buffers.nrd_direct_diffuse_tx);
+  npr_ps_.bind_texture(PT_NPR_SPECULAR_DIRECT_TEX_SLOT,
+                       &inst.render_buffers.nrd_direct_specular_tx);
+  npr_ps_.bind_texture(PT_NPR_DIFFUSE_INDIRECT_TEX_SLOT,
+                       &inst.render_buffers.nrd_indirect_diffuse_tx);
+  npr_ps_.bind_texture(PT_NPR_SPECULAR_INDIRECT_TEX_SLOT,
+                       &inst.render_buffers.nrd_indirect_specular_tx);
 
   callback();
 
@@ -2206,10 +2214,20 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   this->gbuffer_pass_sync(inst_);
   this->npr_pass_sync(inst_, [&]() {
     npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_);
-    npr_ps_.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &direct_radiance_txs_);
-    npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 0, &indirect_result_.closures[0]);
-    npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 1, &indirect_result_.closures[1]);
-    npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 2, &indirect_result_.closures[2]);
+    if (inst_.path_tracing.enabled()) {
+      /* PT owns the lighting channels. Keep the legacy bindings valid for shader interfaces that
+       * still declare them, while preventing an unacquired array/result from reaching Vulkan. */
+      npr_ps_.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &dummy_black_array);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 0, &dummy_black);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 1, &dummy_black);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 2, &dummy_black);
+    }
+    else {
+      npr_ps_.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &direct_radiance_txs_);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 0, &indirect_result_.closures[0]);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 1, &indirect_result_.closures[1]);
+      npr_ps_.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + 2, &indirect_result_.closures[2]);
+    }
     npr_ps_.bind_resources(inst_.volume.result);
     npr_ps_.bind_texture(BACK_RADIANCE_TX_SLOT, &radiance_back_tx_);
     npr_ps_.bind_texture(BACK_HIZ_TX_SLOT, &npr_background_depth_tx_);
@@ -2724,6 +2742,7 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   gpu::Shader *shader = GPU_pass_shader_get(gpupass);
   material_pass->shader_set(shader);
+  material_pass->push_constant("use_pt_npr_channels", inst_.path_tracing.enabled());
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST)) {
     RenderBuffers &buffers = inst_.render_buffers;
     material_pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &buffers.raycast_depth_tx);
@@ -2842,6 +2861,16 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredHiZUpdate);
     inst_.hiz_buffer.update();
+  }
+
+  if (inst_.path_tracing.enabled()) {
+    /* PT owns visibility, direct light, indirect light and transmission. Keep the raster
+     * prepass/GBuffer as the material contract for the camera hit, then hand the result to the
+     * PT module. */
+    inst_.gbuffer.bind(gbuffer_fb, false, !has_stencil_);
+    submit_gbuffer(render_view);
+    inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
+    return nullptr;
   }
 
   {
@@ -3101,6 +3130,62 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   return use_feedback_output_ ? radiance_feedback_tx_ : nullptr;
 }
 
+void DeferredLayer::render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent)
+{
+  if (npr_ps_.is_empty() && local_images_.is_empty() && !has_screen_displace_) {
+    return;
+  }
+
+  shader_info_hardware_shadow_layers_ = 0;
+
+  TextureFromPool npr_radiance_input = {"PT NPR Radiance Input"};
+  npr_radiance_input.acquire_2d(extent,
+                               GPU_texture_format(inst_.render_buffers.combined_tx),
+                               GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  npr_radiance_input_tx_ = npr_radiance_input;
+  GPU_texture_copy(npr_radiance_input_tx_, inst_.render_buffers.combined_tx);
+
+  TextureFromPool field = {"PT NPR Screen Displace"};
+  if (has_screen_displace_) {
+    field.acquire_2d(extent,
+                     gpu::TextureFormat::SFLOAT_16_16_16_16,
+                     GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+    field.clear(float4(0.0f));
+  }
+
+  TextureFromPool local_owner("PT NPR.Local.Owner");
+  if (needs_local_owner_) {
+    local_owner.acquire_2d(extent,
+                           gpu::TextureFormat::UINT_32,
+                           GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+    local_owner.clear(uint4(0u));
+  }
+
+  if (!npr_ps_.is_empty()) {
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
+    GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field, local_owner));
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    inst_.raytracing.submit_material_pass(npr_ps_, render_view);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  if (!local_images_.is_empty()) {
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::NPRGraph);
+    render_local_images(render_view, extent, local_owner);
+    combined_fb.bind();
+  }
+
+  if (has_screen_displace_) {
+    combined_fb.bind();
+    resolve_screen_displace(extent, field, npr_radiance_input_tx_);
+  }
+
+  npr_radiance_input_tx_ = nullptr;
+  field.release();
+  local_owner.release();
+  npr_radiance_input.release();
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -3283,7 +3368,8 @@ void DeferredPipeline::begin_sync()
                          inst_.v3d->shading.stencil_preview_source == V3D_STENCIL_PREVIEW_SNAPSHOT;
   early_stencil_ps_.init();
   stencil_snapshot_ps_.init();
-  use_combined_lightprobe_eval = !inst_.raytracing.use_raytracing();
+  use_combined_lightprobe_eval = !inst_.raytracing.use_raytracing() ||
+                                 inst_.path_tracing.enabled();
   opaque_layer_.begin_sync();
   refraction_layers_.clear();
 }
@@ -3563,7 +3649,8 @@ PassMain::Sub *DeferredPipeline::prepass_add(blender::Material *blender_mat,
                                              bool force_write_id)
 {
   /* Shell depth and shading belong to the same refraction layer as their owner. */
-  if (!use_combined_lightprobe_eval && (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
+  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
+      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
     return get_refraction_layer(refraction_layer)
         .prepass_add(draw_state, gpumat, has_motion, hide_from_raycast, force_write_id);
   }
@@ -3576,7 +3663,8 @@ PassMain::Sub *DeferredPipeline::material_add(blender::Material *blender_mat,
                                               GPUMaterial *gpumat,
                                               short refraction_layer)
 {
-  if (!use_combined_lightprobe_eval && (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
+  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
+      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
     return get_refraction_layer(refraction_layer).material_add(blender_mat, draw_state, gpumat);
   }
   return opaque_layer_.material_add(blender_mat, draw_state, gpumat);
@@ -3588,7 +3676,8 @@ PassMain::Sub *DeferredPipeline::stencil_add(blender::Material *blender_mat,
                                              bool has_motion,
                                              bool force_write_id)
 {
-  if (!use_combined_lightprobe_eval && (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
+  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
+      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
     return get_refraction_layer(refraction_layer).stencil_add(
         blender_mat, gpumat, has_motion, force_write_id);
   }
@@ -3599,7 +3688,8 @@ PassMain::Sub *DeferredPipeline::npr_add(blender::Material *blender_mat,
                                          GPUMaterial *gpumat,
                                          short refraction_layer)
 {
-  if (!use_combined_lightprobe_eval && (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
+  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
+      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
     return get_refraction_layer(refraction_layer).npr_add(blender_mat, gpumat);
   }
   opaque_layer_.has_screen_displace_ |= bool(GPU_material_npr_features_get(gpumat) &
@@ -3710,6 +3800,11 @@ void DeferredPipeline::render_dlss_guides(View &view, Framebuffer &framebuffer)
   for (auto &entry : refraction_layers_) {
     entry.second->render_dlss_guides(view, framebuffer);
   }
+}
+
+void DeferredPipeline::render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent)
+{
+  opaque_layer_.render_pathtracing_npr(render_view, combined_fb, extent);
 }
 
 void DeferredPipeline::render(View &main_view,
@@ -4186,6 +4281,7 @@ PassMain::Sub *DeferredProbePipeline::npr_add(blender::Material *blender_mat, GP
   inst_.lights.bind_npr_front_light_shader_resources(*material_ps);
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   material_ps->shader_set(GPU_pass_shader_get(gpupass));
+  material_ps->push_constant("use_pt_npr_channels", inst_.path_tracing.enabled());
   material_ps->push_constant("use_split_radiance", true);
   material_ps->push_constant("use_radiance_input_for_combined", false);
 
@@ -4407,6 +4503,7 @@ PassMain::Sub *PlanarProbePipeline::npr_add(blender::Material *blender_mat, GPUM
   inst_.lights.bind_npr_front_light_shader_resources(*material_ps);
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   material_ps->shader_set(GPU_pass_shader_get(gpupass));
+  material_ps->push_constant("use_pt_npr_channels", inst_.path_tracing.enabled());
   has_hardware_shadow_surface_ |= bind_shader_info_hardware_shadow(
       inst_, *material_ps, GPU_pass_shader_get(gpupass));
   material_ps->push_constant("use_split_radiance", true);

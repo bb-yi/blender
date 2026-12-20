@@ -1,0 +1,326 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Path tracing scene data and the M1 debug hit pass.
+ */
+
+#pragma once
+
+#include <string>
+
+#include "BLI_map.hh"
+#include "BLI_vector.hh"
+
+#include "DRW_gpu_wrapper.hh"
+#include "DNA_image_types.h"
+#include "GPU_index_buffer.hh"
+#include "GPU_ray_tracing.hh"
+#include "GPU_rt_pipeline.hh"
+#include "GPU_shader.hh"
+#include "GPU_vertex_buffer.hh"
+#include "draw_handle.hh"
+#include "draw_pass.hh"
+
+#include "eevee_pathtracing_shared.hh"
+
+struct Object;
+struct Mesh;
+
+namespace blender::eevee {
+
+class Instance;
+
+struct ImageAvgEntry {
+  float4 avg = float4(0.8f, 0.8f, 0.8f, 1.0f);
+  int64_t changeset_id = -1;
+};
+
+class PathTracingModule {
+ private:
+  struct ObjectGeometry {
+    gpu::BottomLevelASPtr blas;
+    gpu::VertBufPtr vertex_buffer;
+    gpu::IndexBufPtr index_buffer;
+    const Mesh *mesh = nullptr;
+    const void *positions = nullptr;
+    const void *corner_tris = nullptr;
+    const void *curve_key = nullptr;
+    int cached_tri_count = -1;
+    /* 缓存每网格的局部三角形表与偏移，拖动/旋转物体时完全跳过全场景三角形遍历与上传。 */
+    Vector<PrimitiveRecord> local_primitives;
+    Vector<TriAuxRecord> local_tri_aux;
+    int cached_totcol = -1;
+    uint primitive_offset = 0;
+    uint64_t last_used_sync = 0;
+    float3 local_min = float3(0.0f);
+    float3 local_max = float3(0.0f);
+  };
+
+  Instance &inst_;
+
+  bool enabled_ = false;
+
+  gpu::TopLevelASPtr tlas_;
+  /* Keyed by Mesh* so linked duplicates, collection instances, and GN instances share one BLAS. */
+  Map<const Mesh *, ObjectGeometry> geometry_;
+
+  draw::UniformBuffer<PathTracingData> data_buf_{"PathTracingData"};
+  draw::StorageArrayBuffer<InstanceRecord, 1> instance_buf_{"PathTracingInstanceBuf"};
+  draw::StorageArrayBuffer<PrimitiveRecord, 1> primitive_buf_{"PathTracingPrimitiveBuf"};
+  draw::StorageArrayBuffer<MaterialRecord, 1> material_buf_{"PathTracingMaterialBuf"};
+  draw::StorageArrayBuffer<LightRecord, 1> light_buf_{"PathTracingLightBuf"};
+  draw::StorageArrayBuffer<PathTracingAux, 1> aux_buf_{"PathTracingAuxBuf"};
+  size_t aux_buf_gpu_size_ = 0;
+
+  draw::StorageArrayBuffer<TriAuxRecord, 1> tri_aux_buf_{"PathTracingTriAuxBuf"};
+  Vector<TriAuxRecord> tri_aux_;
+
+  /* 原生分辨率 Mipmap 材质纹理缓存（binding 31 Bindless 数组，最多 256 张）。 */
+  struct MatTexEntry {
+    gpu::Texture *gpu_tx = nullptr;
+    int64_t changeset_id = -1;
+  };
+  Map<const blender::Image *, MatTexEntry> mat_tex_cache_;
+  Map<const blender::Image *, int> mat_tex_slices_;
+  Vector<const blender::Image *> mat_tex_list_;
+  Vector<gpu::Texture *> active_mat_textures_;
+
+  /* SHaRC 世界空间辐射缓存 */
+  draw::StorageArrayBuffer<SharcSlot, 1> sharc_buf_{"PathTracingSharcBuf"};
+  bool sharc_buf_initialized_ = false;
+  bool sharc_reset_pending_ = false;
+  bool sharc_decay_pending_ = false;
+  draw::PassSimple sharc_resolve_pass_{"PathTracing.SharcResolve"};
+  draw::StorageArrayBuffer<SharcScratchNode, 1> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
+  size_t sharc_scratch_gpu_size_ = 0;
+
+  /* NEE-AT 屏幕空间 16x16 瓦片反馈蓄水池与集群 LOD */
+  draw::StorageArrayBuffer<NEEATTileSlot, 1> neeat_tile_buf_{"PathTracingNEEATTileBuf"};
+  size_t neeat_tile_gpu_size_ = 0;
+  draw::PassSimple neeat_resolve_pass_{"PathTracing.NEEATResolve"};
+
+  /* SER (RayGen + HitObject + ReorderThread) 后端；不支持时走同一套 Slang 源码编译的 Compute RayQuery。 */
+  gpu::RTPipeline *rt_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_compute_pipeline_ = nullptr;
+  gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
+  /* 延迟释放队列：保证 WorkInFlight(3) 在途命令执行完毕后再销毁旧 TLAS 与纹理 */
+  struct RetiredTlas {
+    gpu::TopLevelASPtr tlas;
+    int frames_left = 4;
+  };
+  struct RetiredTexture {
+    gpu::Texture *tex = nullptr;
+    int frames_left = 4;
+  };
+  struct RetiredGeometry {
+    gpu::BottomLevelASPtr blas;
+    gpu::VertBufPtr vertex_buffer;
+    gpu::IndexBufPtr index_buffer;
+    int frames_left = 4;
+  };
+  Vector<RetiredTlas> retired_tlas_;
+  Vector<RetiredTexture> retired_textures_;
+  Vector<RetiredGeometry> retired_geometry_;
+  /* BSL Prepass 解包的 7 张标准 float4 纹理，供 VKRTPipeline(Slang) 直接读取。 */
+  draw::Texture gbuf_pos_t_tx_ = {"PathTracingGbufPosT"};
+  draw::Texture gbuf_norm_rough_tx_ = {"PathTracingGbufNormRough"};
+  draw::Texture gbuf_diff_tx_ = {"PathTracingGbufDiff"};
+  draw::Texture gbuf_spec_tx_ = {"PathTracingGbufSpec"};
+  draw::Texture gbuf_emis_trans_tx_ = {"PathTracingGbufEmisTrans"};
+  draw::Texture gbuf_motion_tx_ = {"PathTracingGbufMotion"};
+  draw::Texture gbuf_trans_tx_ = {"PathTracingGbufTrans"};
+  draw::PassSimple unpack_pass_{"PathTracing.GbufUnpack"};
+
+  draw::StorageArrayBuffer<LightBVHNode, 1> light_bvh_buf_{"PathTracingLightBVHBuf"};
+  draw::StorageArrayBuffer<uint, 4> light_bvh_indices_buf_{"PathTracingLightBVHIdxBuf"};
+  draw::StorageArrayBuffer<uint, 4> sun_light_indices_buf_{"PathTracingSunIdxBuf"};
+  Vector<LightBVHNode> light_bvh_nodes_;
+  Vector<uint> light_bvh_indices_;
+  Vector<uint> sun_light_indices_;
+  struct LocalLightBounds {
+    float3 bmin;
+    float3 bmax;
+    float3 centroid;
+    float3 axis;
+    float flux;
+    uint light_index;
+  };
+  Vector<LocalLightBounds> local_light_bounds_;
+
+  Vector<InstanceRecord> instances_;
+  Vector<PrimitiveRecord> primitives_;
+  Vector<MaterialRecord> materials_;
+  Vector<LightRecord> lights_;
+  /* 自发光三角形与 64-三角形 LightCluster LOD 分别收集，end_sync 时统一编入 LightBVH。 */
+  Vector<LightRecord> emissive_lights_;
+  Vector<LocalLightBounds> emissive_light_bounds_;
+  Vector<LightRecord> emissive_clusters_;
+  Vector<LocalLightBounds> emissive_cluster_bounds_;
+  /* Debug metadata for the material dump (EEVEE_PT_DUMP_MATERIALS). */
+  Vector<std::string> material_names_;
+  Vector<int> material_is_fallback_;
+
+  float4x4 prev_world_to_view_;
+  float4x4 prev_view_to_clip_;
+  /* Monotonically increasing frame counter for the path tracing RNG, independent of
+   * EEVEE's TAA sample index (which loops over a short sequence in interactive mode). */
+  uint frame_counter_ = 0;
+  bool has_prev_ = false;
+  float denoising_range_ = 1.0e6f;
+
+  /* Object transforms keyed by draw::ObjectKey — the same key EEVEE's VelocityModule uses,
+   * so CoW objects, linked duplicates, collection instances and dynamic GN instances all line
+   * up exactly with the native motion vectors. `current_` is filled during sync and becomes
+   * `prev_` after the frame is submitted. */
+  Map<draw::ObjectKey, float4x4> prev_object_to_world_;
+  Map<draw::ObjectKey, float4x4> current_object_to_world_;
+  uint64_t sync_id_ = 0;
+
+  /* NRD history is preserved across object edits. It is reset for a new session, a
+   * resolution change, a non-sequential still render, or a viewport sampling reset. The
+   * last case covers camera navigation: EEVEE clears its sampling state before the draw
+   * pass, so `end_sync()` records it here for the following `render()`. */
+  bool nrd_session_started_ = false;
+  uint64_t last_lighting_hash_ = 0;
+  uint32_t last_light_count_ = 0;
+  uint64_t last_sharc_light_hash_ = 0;
+  bool lighting_reset_pending_ = false;
+  int2 nrd_extent_ = int2(0);
+  int last_render_frame_ = -1;
+  bool history_reset_pending_ = false;
+  float2 prev_jitter_ = float2(0.0f);
+
+  /* Static-scene caching: the TLAS and the scene SSBOs only need rebuilding when the
+   * dependency graph actually changes. Pure camera navigation leaves the depsgraph update
+   * count untouched, so we can skip the whole sync (mesh traversal, BLAS build, TLAS build,
+   * buffer uploads) and make viewport orbiting essentially free. Any object transform,
+   * geometry, material or light edit bumps the depsgraph count and triggers a full re-sync. */
+  uint64_t last_depsgraph_update_ = 0;
+  bool skip_sync_ = false;
+  bool has_moving_instance_ = false;
+  /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
+  bool has_transparent_shadows_ = false;
+
+  draw::StorageArrayBuffer<uint4, 1> caustic_buf_{"PathTracingCausticBuf"};
+  bool caustic_buf_initialized_ = false;
+  float3 caustic_bounds_min_ = float3(1e30f);
+  float3 caustic_bounds_max_ = float3(-1e30f);
+  bool has_caustic_glass_ = false;
+
+  draw::StorageArrayBuffer<VolumeRecord, 1> volume_buf_{"PathTracingVolumeBuf"};
+  Vector<VolumeRecord> volumes_;
+
+  draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
+
+  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_curr_buf_{"PathTracingRestirCurrBuf"};
+  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_hist_buf_[2] = {
+      {"PathTracingRestirHist0Buf"}, {"PathTracingRestirHist1Buf"}};
+  size_t restir_buf_gpu_size_ = 0;
+  int restir_ping_ = 0;
+  bool prev_use_restir_gi_ = false;
+  bool restir_reset_pending_ = true;
+  draw::PassSimple restir_gi_pass_{"PathTracing.RestirGI"};
+
+  bool prev_composed_valid_ = false;
+
+  /* 仅当网格几何变更/增删时重建并上传 primitive_buf_；纯变换编辑时为 false。 */
+  bool primitives_dirty_ = true;
+  bool prim_buf_valid_ = false;
+  /* 存 Mesh* 而不是 ObjectGeometry*，防止 geometry_ Map 扩容 rehash 后指针悬空。 */
+  Vector<const Mesh *> active_meshes_;
+  Vector<const Mesh *> instance_meshes_;
+
+  /* 动画渲染会话跨帧持久化标记：避免 F12/Ctrl+F12 帧间重建 Instance 时丢失 NRD 历史。 */
+  bool anim_state_restored_ = false;
+  bool was_final_render_ = false;
+  uint32_t scene_uid_ = 0;
+
+  /* Final temporal accumulation, following the NRD-Sample TAA pass. The composite writes its
+   * result to `taa_composed_tx_`, and TAA resolves it into the render result while storing the
+   * history in one of two ping-pong textures. */
+  /* Copy of combined_tx (G-Buffer emission) for sampling without a depth read/write hazard. */
+  draw::Texture primary_emission_tx_ = {"PathTracingPrimaryEmission"};
+
+  /* HDRI world environment used for indirect bounces. Parsed from the World node tree and
+   * uploaded to a small GPU texture; cached by image pointer + change-set id. */
+  /* 图片均色按 changeset_id 持久缓存，不再每次重同步清空。 */
+  Map<const blender::Image *, ImageAvgEntry> image_avg_cache_;
+  struct SyncedMaterialEntry {
+    MaterialRecord record;
+    std::string name;
+    bool is_fallback = false;
+  };
+  Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
+  gpu::Texture *world_env_gpu_tx_ = nullptr;
+  draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
+  const blender::Image *world_env_image_ = nullptr;
+  int64_t world_env_changeset_ = -1;
+  float3 world_caustic_local_dir_ = float3(0.0f, 0.0f, 1.0f);
+  float3 world_caustic_local_flux_ = float3(0.0f);
+  draw::Texture taa_composed_tx_ = {"PathTracingTAAComposed"};
+  bool taa_history_valid_ = false;
+  bool prev_use_dlss_rr_ = false;
+  bool has_denoiser_prev_ = false;
+  int prev_dlss_preset_ = 0;
+  bool dlss_rr_runtime_failed_ = false;
+  float debug_view_ = 0.0f;
+  bool debug_view_was_active_ = false;
+  bool camera_moved_ = false;
+
+  draw::PassSimple composite_pass_{"PathTracing.Composite"};
+
+  draw::PassSimple validation_pass_{"PathTracing.Validation"};
+
+ public:
+  PathTracingModule(Instance &inst) : inst_(inst) {}
+
+  ~PathTracingModule();
+
+  void init();
+  void begin_sync();
+  void object_sync(draw::ObjectRef &ob_ref);
+  void end_sync();
+  void render(draw::View &view,
+              draw::View &main_view,
+              draw::Framebuffer &combined_fb,
+              const float2 &camera_jitter);
+
+  bool enabled() const
+  {
+    return enabled_;
+  }
+
+  bool realtime_1spp() const;
+  bool camera_moved() const
+  {
+    return enabled_ && camera_moved_;
+  }
+
+  /* True while a Debug View is selected, so callers can skip temporal accumulation of the
+   * raw single-frame signal. */
+  bool debug_view_active() const
+  {
+    return enabled_ && debug_view_ > 0.5f;
+  }
+
+  int2 trace_extent_get(const int2 &full_extent) const;
+  bool use_dlss_rr_get() const;
+  uint frame_counter_get() const
+  {
+    return frame_counter_;
+  }
+
+ private:
+  void retire_gpu_resources_tick();
+  void light_sync(draw::ObjectRef &ob_ref);
+  void curves_sync(draw::ObjectRef &ob_ref);
+  void build_light_bvh();
+  uint build_light_bvh_recursive(int start, int end);
+  void dump_materials() const;
+};
+
+}  // namespace blender::eevee

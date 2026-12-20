@@ -16,6 +16,7 @@
 #include "DNA_collection_types.h"
 #include "DNA_curves_types.h"
 #include "DNA_grease_pencil_types.h"
+#include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_tree_interface_types.h"
@@ -27,6 +28,11 @@
 #include "DNA_sequence_types.h"
 #include "DNA_view3d_types.h"
 #include "DNA_windowmanager_types.h"
+
+/* Define the file-DNA helpers used for initializing fields added after 5.3. */
+#define DNA_GENFILE_VERSIONING_MACROS
+#include "DNA_genfile.h"
+#undef DNA_GENFILE_VERSIONING_MACROS
 
 #include "BLI_listbase_iterator.hh"
 #include "BLI_math_vector_c.hh"
@@ -355,7 +361,7 @@ void do_versions_after_linking_503(FileData * /*fd*/, Main *bmain)
    */
 }
 
-void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
 {
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 1)) {
     for (Scene &scene : bmain->scenes) {
@@ -748,6 +754,140 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
       }
     }
     FOREACH_NODETREE_END;
+  }
+
+  if (!DNA_struct_member_exists(fd->filesdna, "Material", "char", "pt_nested_priority")) {
+    const Material defaults;
+    for (Material &material : bmain->materials) {
+      material.pt_dominant_bounce = defaults.pt_dominant_bounce;
+      material.pt_nested_priority = defaults.pt_nested_priority;
+      material.pt_flags = defaults.pt_flags;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 37)) {
+    /* Fields added to SceneEEVEE are zero-filled when loading an older DNA layout. Keep values
+     * from partial PT branches when they are present, and initialize only missing fields. */
+    const bool has_pt_max_bounces = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_max_bounces");
+    const bool has_pt_channels = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_channels");
+    const bool has_pt_channels_initialized = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_channels_initialized");
+    const bool has_pt_debug_view = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_debug_view");
+    const bool has_pt_preset = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_preset");
+    const bool has_pt_tracing_backend = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_tracing_backend");
+    const bool has_pt_denoiser_backend = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_denoiser_backend");
+    const bool has_pt_res_scale_mode = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_res_scale_mode");
+    const bool has_pt_feature_flags = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_feature_flags");
+    const bool has_pt_feature_initialized = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_feature_initialized");
+    const bool has_pt_dlss_preset = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_dlss_preset");
+    const bool has_pt_dlss_spec_reproj = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_dlss_spec_reproj");
+    const bool has_pt_dlss_jitter_sign = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_dlss_jitter_sign");
+    const bool has_pt_dlss_rcas = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_dlss_rcas");
+    const bool has_pt_dlss_mv_sign = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_dlss_mv_sign");
+    const bool has_pt_light_sampling = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "char", "pathtracing_light_sampling");
+    const bool has_pt_diffuse_bounces = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_diffuse_bounces");
+    const bool has_pt_neeat_candidates = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_neeat_candidates");
+    const bool has_pt_caustic_grid = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_caustic_grid");
+    const bool has_pt_volume_steps = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "int", "pathtracing_volume_steps");
+    const bool has_pt_sharc_scale = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "float", "pathtracing_sharc_scale");
+    const bool has_pt_sharc_roughness = DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "float", "pathtracing_sharc_roughness");
+
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
+      if (!has_pt_max_bounces || scene.eevee.pathtracing_max_bounces <= 0) {
+        scene.eevee.pathtracing_max_bounces = defaults.pathtracing_max_bounces;
+      }
+      if (!has_pt_channels) {
+        scene.eevee.pathtracing_channels = defaults.pathtracing_channels;
+      }
+      if (!has_pt_channels_initialized || !scene.eevee.pathtracing_channels_initialized) {
+        if (!has_pt_channels) {
+          scene.eevee.pathtracing_channels = defaults.pathtracing_channels;
+        }
+        scene.eevee.pathtracing_channels_initialized = 1;
+      }
+      if (!has_pt_debug_view) {
+        scene.eevee.pathtracing_debug_view = defaults.pathtracing_debug_view;
+      }
+      if (!has_pt_preset) {
+        scene.eevee.pathtracing_preset = defaults.pathtracing_preset;
+      }
+      if (!has_pt_tracing_backend) {
+        scene.eevee.pathtracing_tracing_backend = defaults.pathtracing_tracing_backend;
+      }
+      if (!has_pt_denoiser_backend) {
+        scene.eevee.pathtracing_denoiser_backend = defaults.pathtracing_denoiser_backend;
+      }
+      if (!has_pt_res_scale_mode) {
+        scene.eevee.pathtracing_res_scale_mode = defaults.pathtracing_res_scale_mode;
+      }
+      if (!has_pt_feature_flags) {
+        scene.eevee.pathtracing_feature_flags = defaults.pathtracing_feature_flags;
+      }
+      if (!has_pt_feature_initialized || !scene.eevee.pathtracing_feature_initialized) {
+        if (!has_pt_feature_flags) {
+          scene.eevee.pathtracing_feature_flags = defaults.pathtracing_feature_flags;
+        }
+        scene.eevee.pathtracing_feature_initialized = 1;
+      }
+      if (!has_pt_dlss_preset) {
+        scene.eevee.pathtracing_dlss_preset = defaults.pathtracing_dlss_preset;
+      }
+      if (!has_pt_dlss_spec_reproj) {
+        scene.eevee.pathtracing_dlss_spec_reproj = defaults.pathtracing_dlss_spec_reproj;
+      }
+      if (!has_pt_dlss_jitter_sign) {
+        scene.eevee.pathtracing_dlss_jitter_sign = defaults.pathtracing_dlss_jitter_sign;
+      }
+      if (!has_pt_dlss_rcas) {
+        scene.eevee.pathtracing_dlss_rcas = defaults.pathtracing_dlss_rcas;
+      }
+      if (!has_pt_dlss_mv_sign) {
+        scene.eevee.pathtracing_dlss_mv_sign = defaults.pathtracing_dlss_mv_sign;
+      }
+      if (!has_pt_light_sampling) {
+        scene.eevee.pathtracing_light_sampling = defaults.pathtracing_light_sampling;
+      }
+      if (!has_pt_diffuse_bounces || scene.eevee.pathtracing_diffuse_bounces <= 0) {
+        scene.eevee.pathtracing_diffuse_bounces = defaults.pathtracing_diffuse_bounces;
+      }
+      if (!has_pt_neeat_candidates || scene.eevee.pathtracing_neeat_candidates <= 0) {
+        scene.eevee.pathtracing_neeat_candidates = defaults.pathtracing_neeat_candidates;
+      }
+      if (!has_pt_caustic_grid || scene.eevee.pathtracing_caustic_grid <= 0) {
+        scene.eevee.pathtracing_caustic_grid = defaults.pathtracing_caustic_grid;
+      }
+      if (!has_pt_volume_steps || scene.eevee.pathtracing_volume_steps <= 0) {
+        scene.eevee.pathtracing_volume_steps = defaults.pathtracing_volume_steps;
+      }
+      if (!has_pt_sharc_scale || scene.eevee.pathtracing_sharc_scale <= 0.0f) {
+        scene.eevee.pathtracing_sharc_scale = defaults.pathtracing_sharc_scale;
+      }
+      if (!has_pt_sharc_roughness) {
+        scene.eevee.pathtracing_sharc_roughness = defaults.pathtracing_sharc_roughness;
+      }
+    }
   }
 
   /**

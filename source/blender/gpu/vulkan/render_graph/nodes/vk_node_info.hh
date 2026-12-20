@@ -41,6 +41,9 @@ enum class VKNodeType {
   END_QUERY,
   END_RENDERING,
   FILL_BUFFER,
+  NRD_DENOISE,
+  DLSS_DENOISE,
+  RT_DISPATCH,
   RESET_QUERY_POOL,
   WRITE_TIMESTAMP,
   SYNCHRONIZATION,
@@ -80,6 +83,15 @@ BLI_INLINE std::ostream &operator<<(std::ostream &os, const VKNodeType node_type
       break;
     case VKNodeType::FILL_BUFFER:
       os << "FILL_BUFFER";
+      break;
+    case VKNodeType::NRD_DENOISE:
+      os << "NRD_DENOISE";
+      break;
+    case VKNodeType::DLSS_DENOISE:
+      os << "DLSS_DENOISE";
+      break;
+    case VKNodeType::RT_DISPATCH:
+      os << "RT_DISPATCH";
       break;
     case VKNodeType::COPY_BUFFER:
       os << "COPY_BUFFER";

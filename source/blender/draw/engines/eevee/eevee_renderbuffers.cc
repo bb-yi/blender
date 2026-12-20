@@ -18,6 +18,7 @@
 
 #include "eevee_film.hh"
 #include "eevee_instance.hh"
+#include "eevee_pathtracing.hh"
 
 namespace blender::eevee {
 
@@ -193,6 +194,29 @@ int RenderBuffers::acquire(int2 extent)
                                                  GPU_TEXTURE_USAGE_SHADER_READ |
                                                  GPU_TEXTURE_USAGE_SHADER_WRITE;
 
+  const bool pt_on = inst_.path_tracing.enabled();
+  const int2 nrd_extent = pt_on ? inst_.path_tracing.trace_extent_get(extent) : int2(1);
+  const int2 pt_output_extent = pt_on && inst_.path_tracing.use_dlss_rr_get() ? extent : nrd_extent;
+  nrd_normal_roughness_tx.acquire_2d(
+      nrd_extent, nrd_normal_roughness_format, usage_attachment_read_write);
+  dlss_normal_roughness_tx.acquire_2d(
+      nrd_extent, color_format, usage_attachment_read_write);
+  nrd_viewz_tx.acquire_2d(nrd_extent, nrd_viewz_format, usage_attachment_read_write);
+  nrd_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_motion_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_output_tx.acquire_2d(pt_output_extent, color_format, usage_attachment_read_write);
+  nrd_output_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_validation_tx.acquire_2d(nrd_extent, nrd_validation_format, usage_attachment_read_write);
+  nrd_direct_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_direct_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_direct_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_indirect_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_indirect_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  nrd_shadow_tx.acquire_2d(nrd_extent, float_format, usage_attachment_read_write);
+  nrd_shadow_output_tx.acquire_2d(
+      nrd_extent, gpu::TextureFormat::UNORM_8, usage_attachment_read_write);
+
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
   const bool use_prepass_normal = inst_.pipelines.needs_npr_normal || inst_.pipelines.has_raycast ||
@@ -308,6 +332,22 @@ void RenderBuffers::release()
 
   /* Persistent depth owns stencil views and is reused by the next acquire(). */
   combined_tx.release();
+  nrd_normal_roughness_tx.release();
+  dlss_normal_roughness_tx.release();
+  nrd_viewz_tx.release();
+  nrd_diffuse_tx.release();
+  nrd_specular_tx.release();
+  nrd_motion_tx.release();
+  nrd_output_tx.release();
+  nrd_output_specular_tx.release();
+  nrd_validation_tx.release();
+  nrd_direct_tx.release();
+  nrd_direct_diffuse_tx.release();
+  nrd_direct_specular_tx.release();
+  nrd_indirect_diffuse_tx.release();
+  nrd_indirect_specular_tx.release();
+  nrd_shadow_tx.release();
+  nrd_shadow_output_tx.release();
   stencil_value_tx.release();
   stencil_surface_value_tx.release();
   stencil_surface_depth_tx.release();

@@ -28,6 +28,9 @@
 #include "nodes/vk_end_query_node.hh"
 #include "nodes/vk_end_rendering_node.hh"
 #include "nodes/vk_fill_buffer_node.hh"
+#include "nodes/vk_nrd_denoise_node.hh"
+#include "nodes/vk_dlss_denoise_node.hh"
+#include "nodes/vk_rt_dispatch_node.hh"
 #include "nodes/vk_reset_query_pool_node.hh"
 #include "nodes/vk_write_timestamp_node.hh"
 #include "nodes/vk_synchronization_node.hh"
@@ -146,6 +149,9 @@ struct VKRenderGraphNode {
     VKEndQueryNode::Data end_query;
     VKEndRenderingNode::Data end_rendering;
     VKFillBufferNode::Data fill_buffer;
+    VKNrdDenoiseNode::Data nrd_denoise;
+    VKDlssDenoiseNode::Data dlss_denoise;
+    VKRTDispatchNode::Data rt_dispatch;
     VKResetQueryPoolNode::Data reset_query_pool;
     VKWriteTimestampNode::Data write_timestamp;
     VKSynchronizationNode::Data synchronization;
@@ -267,6 +273,12 @@ struct VKRenderGraphNode {
         return VKEndRenderingNode::pipeline_stage;
       case VKNodeType::FILL_BUFFER:
         return VKFillBufferNode::pipeline_stage;
+      case VKNodeType::NRD_DENOISE:
+        return VKNrdDenoiseNode::pipeline_stage;
+      case VKNodeType::DLSS_DENOISE:
+        return VKDlssDenoiseNode::pipeline_stage;
+      case VKNodeType::RT_DISPATCH:
+        return VKRTDispatchNode::pipeline_stage;
       case VKNodeType::COPY_BUFFER:
         return VKCopyBufferNode::pipeline_stage;
       case VKNodeType::COPY_IMAGE:
@@ -350,6 +362,9 @@ struct VKRenderGraphNode {
         BUILD_COMMANDS(VKNodeType::END_QUERY, VKEndQueryNode, end_query)
         BUILD_COMMANDS(VKNodeType::END_RENDERING, VKEndRenderingNode, end_rendering)
         BUILD_COMMANDS(VKNodeType::FILL_BUFFER, VKFillBufferNode, fill_buffer)
+        BUILD_COMMANDS(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
+        BUILD_COMMANDS(VKNodeType::DLSS_DENOISE, VKDlssDenoiseNode, dlss_denoise)
+        BUILD_COMMANDS(VKNodeType::RT_DISPATCH, VKRTDispatchNode, rt_dispatch)
         BUILD_COMMANDS(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
         BUILD_COMMANDS(VKNodeType::COPY_BUFFER, VKCopyBufferNode, copy_buffer)
         BUILD_COMMANDS_STORAGE(
@@ -389,6 +404,9 @@ struct VKRenderGraphNode {
   }
 
       FREE_DATA(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
+      FREE_DATA(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
+      FREE_DATA(VKNodeType::DLSS_DENOISE, VKDlssDenoiseNode, dlss_denoise)
+      FREE_DATA(VKNodeType::RT_DISPATCH, VKRTDispatchNode, rt_dispatch)
 
 #undef FREE_DATA
 

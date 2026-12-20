@@ -6,6 +6,7 @@
  * \ingroup RNA
  */
 
+#include <algorithm>
 #include <cfloat>
 #include <climits>
 #include <cstdlib>
@@ -439,6 +440,19 @@ static void rna_Material_transparent_shadow_set(PointerRNA *ptr, bool new_value)
   SET_FLAG_FROM_TEST(material->blend_flag, new_value, MA_BL_TRANSPARENT_SHADOW);
   /* Still sets the legacy property for forward compatibility. */
   material->blend_shadow = new_value ? MA_BS_HASHED : MA_BS_SOLID;
+}
+
+static int rna_Material_pt_nested_priority_get(PointerRNA *ptr)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  return (material->pt_flags & MA_PT_PRIORITY_INIT) ? int(material->pt_nested_priority) : 14;
+}
+
+static void rna_Material_pt_nested_priority_set(PointerRNA *ptr, int value)
+{
+  Material *material = id_cast<Material *>(ptr->owner_id);
+  material->pt_nested_priority = char(std::clamp(value, 0, 14));
+  material->pt_flags |= MA_PT_PRIORITY_INIT;
 }
 
 static bool rna_Material_use_nodes_get(PointerRNA * /*ptr*/)
@@ -1859,6 +1873,57 @@ void RNA_def_material(BlenderRNA *brna)
       prop,
       "Volume Intersection Method",
       "Determines which inner part of the mesh will produce volumetric effect");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  static const EnumPropertyItem prop_pt_dominant_bounce_items[] = {
+      {MA_PT_DOMINANT_AUTO, "AUTO", 0, "Auto", "Automatically select dominant bounce"},
+      {MA_PT_DOMINANT_SURFACE, "SURFACE", 0, "None (Surface)", "Keep guides on primary surface"},
+      {MA_PT_DOMINANT_TRANSMISSION,
+       "TRANSMISSION",
+       0,
+       "Transparency",
+       "Follow refracted/transmitted surface for depth and motion vectors"},
+      {MA_PT_DOMINANT_REFLECTION,
+       "REFLECTION",
+       0,
+       "Reflection",
+       "Follow reflected surface for depth and motion vectors"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "pt_dominant_bounce", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pt_dominant_bounce");
+  RNA_def_property_enum_items(prop, prop_pt_dominant_bounce_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Dominant Bounce",
+      "Select which path branch provides depth and motion vectors for DLSS-RR denoising");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "pt_nested_priority", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, 14);
+  RNA_def_property_int_funcs(
+      prop, "rna_Material_pt_nested_priority_get", "rna_Material_pt_nested_priority_set", nullptr);
+  RNA_def_property_ui_text(
+      prop,
+      "Nested Dielectric Priority",
+      "Higher priority carves out lower priority overlapping volumes (0 = highest override)");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "pt_psd_exclude", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pt_flags", MA_PT_PSD_EXCLUDE);
+  RNA_def_property_ui_text(
+      prop,
+      "Exclude Path Decomposition",
+      "Disable delta-lobe path decomposition and mirror PSR on this material");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
+  prop = RNA_def_property(srna, "pt_block_mv", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pt_flags", MA_PT_BLOCK_MV);
+  RNA_def_property_ui_text(
+      prop,
+      "Block Virtual Motion Vectors",
+      "Keep motion vectors on this surface instead of projecting through curved reflection/refraction");
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
 
   prop = RNA_def_property(srna, "max_vertex_displacement", PROP_FLOAT, PROP_DISTANCE);

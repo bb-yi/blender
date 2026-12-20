@@ -228,6 +228,10 @@ class GHOST_DeviceVK {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
   VkPhysicalDeviceAccelerationStructureFeaturesKHR features_acceleration_structure = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+  VkPhysicalDeviceDescriptorIndexingFeatures features_descriptor_indexing = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+  VkPhysicalDeviceSynchronization2Features features_synchronization2 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
 
   int users = 0;
 
@@ -252,6 +256,8 @@ class GHOST_DeviceVK {
     features_timeline_semaphore.pNext = &features_buffer_device_address;
     features_buffer_device_address.pNext = &features_robustness2;
     features_robustness2.pNext = &features_acceleration_structure;
+    features_acceleration_structure.pNext = &features_descriptor_indexing;
+    features_descriptor_indexing.pNext = &features_synchronization2;
 
     volk::vkGetPhysicalDeviceFeatures2(vk_physical_device, &features);
     init_extensions();
@@ -593,6 +599,9 @@ struct GHOST_InstanceVK {
     if (no_hw_rt) {
       device.extensions.disable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
       device.extensions.disable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+      device.extensions.disable(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+      device.extensions.disable("VK_NV_ray_tracing_invocation_reorder");
+      device.extensions.disable("VK_EXT_ray_tracing_invocation_reorder");
     }
 
     VkPhysicalDeviceScalarBlockLayoutFeatures scalar_layout = {
@@ -718,6 +727,29 @@ struct GHOST_InstanceVK {
     dynamic_rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     dynamic_rendering.dynamicRendering = VK_TRUE;
     feature_struct_ptr.push_back(&dynamic_rendering);
+
+    /* Enable descriptor indexing for partially bound descriptor ranges and non-uniform bindless
+     * sampling used by the PT material texture table. */
+    VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing = {};
+    descriptor_indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    descriptor_indexing.descriptorBindingPartiallyBound =
+        device.features_descriptor_indexing.descriptorBindingPartiallyBound;
+    descriptor_indexing.runtimeDescriptorArray = device.features_descriptor_indexing.runtimeDescriptorArray;
+    descriptor_indexing.shaderSampledImageArrayNonUniformIndexing =
+        device.features_descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
+    descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind =
+        device.features_descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind;
+    if (device.extensions.is_enabled(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
+      feature_struct_ptr.push_back(&descriptor_indexing);
+    }
+
+    /* NRD/NRI uses synchronization2 command barriers. */
+    VkPhysicalDeviceSynchronization2Features synchronization2 = {};
+    synchronization2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    synchronization2.synchronization2 = device.features_synchronization2.synchronization2;
+    if (device.extensions.is_enabled(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+      feature_struct_ptr.push_back(&synchronization2);
+    }
 
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
         dynamic_rendering_unused_attachments = {};
@@ -856,6 +888,48 @@ struct GHOST_InstanceVK {
     if (device.extensions.is_enabled(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
       feature_struct_ptr.push_back(&ray_query);
     }
+
+    /* VK_KHR_ray_tracing_pipeline. The feature bit is queried before device creation so a device
+     * exposing the extension without the feature remains usable by the ray-query path. */
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipeline_features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    if (device.extensions.is_enabled(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
+      VkPhysicalDeviceFeatures2 rt_pipeline_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                                     &rt_pipeline_features};
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &rt_pipeline_query);
+      if (rt_pipeline_features.rayTracingPipeline) {
+        rt_pipeline_features.pNext = nullptr;
+        feature_struct_ptr.push_back(&rt_pipeline_features);
+      }
+    }
+
+    /* VK_NV_ray_tracing_invocation_reorder / VK_EXT_ray_tracing_invocation_reorder. */
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV ser_nv_query = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
+    if (device.extensions.is_enabled("VK_NV_ray_tracing_invocation_reorder")) {
+      VkPhysicalDeviceFeatures2 ser_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                             &ser_nv_query};
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &ser_query);
+      if (ser_nv_query.rayTracingInvocationReorder) {
+        ser_nv_query.pNext = nullptr;
+        feature_struct_ptr.push_back(&ser_nv_query);
+      }
+    }
+#endif
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT ser_ext_query = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT};
+    if (device.extensions.is_enabled("VK_EXT_ray_tracing_invocation_reorder")) {
+      VkPhysicalDeviceFeatures2 ser_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                             &ser_ext_query};
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &ser_query);
+      if (ser_ext_query.rayTracingInvocationReorder) {
+        ser_ext_query.pNext = nullptr;
+        feature_struct_ptr.push_back(&ser_ext_query);
+      }
+    }
+#endif
 
     /* Link all registered feature structs. */
     for (int i = 1; i < feature_struct_ptr.size(); i++) {
@@ -2059,6 +2133,9 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+    optional_device_extensions.append(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    optional_device_extensions.append("VK_NV_ray_tracing_invocation_reorder");
+    optional_device_extensions.append("VK_EXT_ray_tracing_invocation_reorder");
     optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
 

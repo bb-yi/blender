@@ -71,6 +71,9 @@ class ShadingView {
   /** Render size of the view. Can change between scene sample eval. */
   int2 extent_ = {-1, -1};
 
+  /** Sub-pixel jitter used by the jittered views this frame, in render pixels. */
+  float2 render_jitter_ = float2(0.0f);
+
   bool is_enabled_ = false;
 
  public:

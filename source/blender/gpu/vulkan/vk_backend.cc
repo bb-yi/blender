@@ -522,6 +522,9 @@ void VKBackend::detect_workarounds(VKDevice &device)
     extensions.provoking_vertex = false;
     extensions.spirv_1_4 = false;
     GCaps.ray_query_support = false;
+    GCaps.rt_pipeline_support = false;
+    GCaps.ser_nv_support = false;
+    GCaps.ser_ext_support = false;
     GCaps.stencil_export_support = false;
     GCaps.fragment_shader_interlock_support = false;
     GCaps.texture_pool_workaround = true;
@@ -927,6 +930,15 @@ void VKBackend::capabilities_init(VKDevice &device)
   if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
     GCaps.ray_query_support = false;
   }
+  GCaps.rt_pipeline_support =
+      GCaps.ray_query_support &&
+      device.supports_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+  GCaps.ser_nv_support =
+      GCaps.rt_pipeline_support &&
+      device.supports_extension("VK_NV_ray_tracing_invocation_reorder");
+  GCaps.ser_ext_support =
+      GCaps.rt_pipeline_support &&
+      device.supports_extension("VK_EXT_ray_tracing_invocation_reorder");
 
   GCaps.multi_viewport_support = device.physical_device_features_get().multiViewport &&
                                  limits.maxViewports >= GPU_MAX_VIEWPORTS;

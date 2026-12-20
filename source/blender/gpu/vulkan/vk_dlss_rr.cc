@@ -1,0 +1,418 @@
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "GPU_dlss_rr.hh"
+#include "vk_backend.hh"
+#include "vk_context.hh"
+#include "vk_device.hh"
+#include "vk_texture.hh"
+#include "render_graph/nodes/vk_dlss_denoise_node.hh"
+
+#ifdef WITH_EEVEE_PT_DLSS
+#  include <nvsdk_ngx.h>
+#  include <nvsdk_ngx_vk.h>
+#  include <nvsdk_ngx_helpers_vk.h>
+#  include <nvsdk_ngx_defs.h>
+#  include <nvsdk_ngx_defs_dlssd.h>
+#endif
+
+namespace blender::gpu {
+
+#ifndef WITH_EEVEE_PT_DLSS
+bool dlss_rr_is_supported() { return false; }
+bool dlss_rr_denoise(const DlssRrInput &) { return false; }
+void dlss_rr_destroy_viewport(const void *) {}
+void dlss_rr_shutdown() {}
+#else
+
+namespace {
+static constexpr int kNgxBlenderAppId = 100334311;
+
+struct DlssState {
+  const void *key = nullptr;
+  NVSDK_NGX_Handle *handle = nullptr;
+  int trace_w = 0, trace_h = 0;
+  int out_w = 0, out_h = 0;
+  int preset = -1;
+  bool create_failed = false;
+};
+
+static bool g_ngx_inited = false;
+static std::vector<DlssState *> *g_dlss_states = new std::vector<DlssState *>();
+
+static bool ensure_ngx_init(VKDevice &device)
+{
+  if (g_ngx_inited) {
+    return true;
+  }
+  const wchar_t *app_data = L".";
+  NVSDK_NGX_FeatureCommonInfo info = {};
+  NVSDK_NGX_Result res = NVSDK_NGX_VULKAN_Init(
+      kNgxBlenderAppId, app_data,
+      device.instance_get(), device.physical_device_get(), device.vk_handle(),
+      vkGetInstanceProcAddr, vkGetDeviceProcAddr, &info);
+  g_ngx_inited = NVSDK_NGX_SUCCEED(res);
+  return g_ngx_inited;
+}
+
+static NVSDK_NGX_Resource_VK wrap_vk_tex(Texture *tex, bool rw)
+{
+  VKTexture *vk_tex = static_cast<VKTexture *>(tex);
+  const VKImageView &view = vk_tex->image_view_get(
+      VKImageViewArrayed(0),
+      rw ? VKImageViewFlags::FOR_STORAGE_IMAGE : VKImageViewFlags::DEFAULT);
+  VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  return NVSDK_NGX_Create_ImageView_Resource_VK(
+      view.vk_handle(),
+      vk_tex->vk_image_handle(),
+      range,
+      to_vk_format(vk_tex->device_format_get()),
+      uint(vk_tex->width_get()),
+      uint(vk_tex->height_get()),
+      rw);
+}
+
+struct DlssPayload {
+  DlssState *state = nullptr;
+  int trace_w, trace_h, out_w, out_h;
+  int preset = 0;
+  int spec_reproj_mode = 0;
+  float mv_scale[2] = {1.0f, 1.0f};
+  float jitter[2];
+  bool reset;
+  bool has_spec_hitt;
+  bool has_matrices = false;
+  float world_to_view[16] = {};
+  float view_to_clip[16] = {};
+  NVSDK_NGX_Resource_VK color, depth, diff_alb, spec_alb, norm_rough, motion, spec_hitt, output;
+};
+
+static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
+{
+  const DlssPayload *p = static_cast<const DlssPayload *>(user_data);
+  DlssState *st = p->state;
+  const bool need_create = (st->handle == nullptr || st->trace_w != p->trace_w ||
+                            st->trace_h != p->trace_h || st->out_w != p->out_w ||
+                            st->out_h != p->out_h || st->preset != p->preset);
+  NVSDK_NGX_Parameter *params = nullptr;
+  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
+    st->create_failed = true;
+    st->trace_w = p->trace_w;
+    st->trace_h = p->trace_h;
+    st->out_w = p->out_w;
+    st->out_h = p->out_h;
+    return;
+  }
+  if (need_create) {
+    if (st->handle != nullptr) {
+      NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
+      st->handle = nullptr;
+    }
+    params->Set(NVSDK_NGX_Parameter_Width, p->trace_w);
+    params->Set(NVSDK_NGX_Parameter_Height, p->trace_h);
+    params->Set(NVSDK_NGX_Parameter_OutWidth, p->out_w);
+    params->Set(NVSDK_NGX_Parameter_OutHeight, p->out_h);
+    NVSDK_NGX_PerfQuality_Value pq = NVSDK_NGX_PerfQuality_Value_DLAA;
+    if (p->out_w > p->trace_w) {
+      const float ratio = float(p->trace_w) / float(std::max(p->out_w, 1));
+      if (ratio < 0.55f) {
+        pq = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+      }
+      else if (ratio < 0.69f) {
+        pq = NVSDK_NGX_PerfQuality_Value_Balanced;
+      }
+      else {
+        pq = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+      }
+    }
+    int rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
+    if (p->preset == 1) {
+      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
+    }
+    else if (p->preset == 2) {
+      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
+    }
+    else if (p->preset == 3) {
+      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
+    }
+    const char *preset_env = std::getenv("EEVEE_PT_DLSS_PRESET");
+    if (preset_env != nullptr) {
+      if (preset_env[0] == 'D' || preset_env[0] == 'd') {
+        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
+      }
+      else if (preset_env[0] == 'E' || preset_env[0] == 'e') {
+        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
+      }
+      else if (preset_env[0] == '0') {
+        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
+      }
+    }
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+                rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality, rr_preset);
+
+    params->Set(NVSDK_NGX_Parameter_PerfQualityValue, pq);
+    params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
+    /* AutoExposure 仅在神经网络内部对暗场景做归一化、输出时自动还原物理亮度，防止极暗室内掉进量化死区产生云絮斑块 */
+    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+                    NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
+    params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
+    params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
+    params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_CreateFeature(
+            vk_cmd, NVSDK_NGX_Feature_RayReconstruction, params, &st->handle)))
+    {
+      st->create_failed = false;
+      st->trace_w = p->trace_w;
+      st->trace_h = p->trace_h;
+      st->out_w = p->out_w;
+      st->out_h = p->out_h;
+      st->preset = p->preset;
+    }
+    else {
+      st->handle = nullptr;
+      st->create_failed = true;
+      st->trace_w = p->trace_w;
+      st->trace_h = p->trace_h;
+      st->out_w = p->out_w;
+      st->out_h = p->out_h;
+      st->preset = p->preset;
+    }
+  }
+  if (st->handle != nullptr) {
+    params->Set(NVSDK_NGX_Parameter_Reset, p->reset ? 1 : 0);
+    // 固定 1.0 预曝光，保证输入输出 HDR 亮度比例严格 1:1
+    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
+    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, p->jitter[0]);
+    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, p->jitter[1]);
+    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, p->mv_scale[0]);
+    params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, p->mv_scale[1]);
+    params->Set(NVSDK_NGX_Parameter_Color, const_cast<NVSDK_NGX_Resource_VK *>(&p->color));
+    params->Set(NVSDK_NGX_Parameter_Depth, const_cast<NVSDK_NGX_Resource_VK *>(&p->depth));
+    params->Set(NVSDK_NGX_Parameter_DiffuseAlbedo, const_cast<NVSDK_NGX_Resource_VK *>(&p->diff_alb));
+    params->Set(NVSDK_NGX_Parameter_SpecularAlbedo, const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_alb));
+    params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
+    params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
+    params->Set(NVSDK_NGX_Parameter_MotionVectors, const_cast<NVSDK_NGX_Resource_VK *>(&p->motion));
+    // 0=+Z Col-Major, 1=Off, 2=+Z Row-Major, 3=+Z Row-Major FlipY
+    const int spec_mode = p->spec_reproj_mode;
+    float w2v_fixed[16];
+    float v2c_fixed[16];
+    if (spec_mode != 1) {
+      if (p->has_spec_hitt) {
+        params->Set(NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance,
+                    const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_hitt));
+      }
+      if (p->has_matrices) {
+        std::memcpy(w2v_fixed, p->world_to_view, sizeof(w2v_fixed));
+        std::memcpy(v2c_fixed, p->view_to_clip, sizeof(v2c_fixed));
+        // 将 Blender 相机空间 -Z 朝前翻成 +Z 朝前，匹配输入正数线性深度 abs(guide_vz)
+        for (int col = 0; col < 4; col++) {
+          w2v_fixed[col * 4 + 2] = -w2v_fixed[col * 4 + 2];
+        }
+        for (int row = 0; row < 4; row++) {
+          v2c_fixed[2 * 4 + row] = -v2c_fixed[2 * 4 + row];
+        }
+        if (spec_mode == 3) {
+          for (int col = 0; col < 4; col++) {
+            v2c_fixed[col * 4 + 1] = -v2c_fixed[col * 4 + 1];
+          }
+        }
+        if (spec_mode == 2 || spec_mode == 3) {
+          float w2v_t[16], v2c_t[16];
+          for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+              w2v_t[r * 4 + c] = w2v_fixed[c * 4 + r];
+              v2c_t[r * 4 + c] = v2c_fixed[c * 4 + r];
+            }
+          }
+          std::memcpy(w2v_fixed, w2v_t, sizeof(w2v_fixed));
+          std::memcpy(v2c_fixed, v2c_t, sizeof(v2c_fixed));
+        }
+        NVSDK_NGX_Parameter_SetVoidPointer(
+            params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, w2v_fixed);
+        NVSDK_NGX_Parameter_SetVoidPointer(
+            params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, v2c_fixed);
+      }
+    }
+    params->Set(NVSDK_NGX_Parameter_Output, const_cast<NVSDK_NGX_Resource_VK *>(&p->output));
+    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, p->trace_w);
+    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, p->trace_h);
+    /* pt_compute_motion_and_viewz 里已将 Y 映射为 Top-Down，此处严禁再反转，否则垂直拖影 */
+    params->Set(NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 0);
+
+    const VolkDeviceTable &funcs = VKBackend::get().device.functions;
+    VkMemoryBarrier2 pre_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    pre_b.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    pre_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    pre_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    pre_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep_pre.memoryBarrierCount = 1;
+    dep_pre.pMemoryBarriers = &pre_b;
+    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
+
+    NVSDK_NGX_VULKAN_EvaluateFeature(vk_cmd, st->handle, params, nullptr);
+
+    VkMemoryBarrier2 post_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    post_b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    post_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    post_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    post_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep_post.memoryBarrierCount = 1;
+    dep_post.pMemoryBarriers = &post_b;
+    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
+  }
+  NVSDK_NGX_VULKAN_DestroyParameters(params);
+}
+
+static void dlss_free_payload(void *user_data) { delete static_cast<DlssPayload *>(user_data); }
+}  // namespace
+
+bool dlss_rr_is_supported()
+{
+  VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
+  return (vk_backend != nullptr) && ensure_ngx_init(vk_backend->device);
+}
+
+bool dlss_rr_denoise(const DlssRrInput &input)
+{
+  VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
+  VKContext *context = VKContext::get();
+  if (!vk_backend || !context || !ensure_ngx_init(vk_backend->device)) {
+    return false;
+  }
+  DlssState *st = nullptr;
+  for (DlssState *s : *g_dlss_states) {
+    if (s->key == input.viewport_id) {
+      st = s;
+      break;
+    }
+  }
+  if (!st) {
+    st = new DlssState();
+    st->key = input.viewport_id;
+    g_dlss_states->push_back(st);
+  }
+  if (st->trace_w == input.trace_width && st->trace_h == input.trace_height &&
+      st->out_w == input.out_width && st->out_h == input.out_height &&
+      st->preset == input.preset && st->create_failed)
+  {
+    return false;
+  }
+  if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
+      st->out_w != input.out_width || st->out_h != input.out_height ||
+      st->preset != input.preset)
+  {
+    st->create_failed = false;
+    if (st->handle) {
+      GPU_finish(); // 宽高或 Preset 变化时等待在途命令完成后再重建特征
+    }
+  }
+  DlssPayload *p = new DlssPayload();
+  p->state = st;
+  p->trace_w = input.trace_width;
+  p->trace_h = input.trace_height;
+  p->out_w = input.out_width;
+  p->out_h = input.out_height;
+  p->preset = input.preset;
+  p->spec_reproj_mode = input.spec_reproj_mode;
+  p->mv_scale[0] = input.mv_scale[0];
+  p->mv_scale[1] = input.mv_scale[1];
+  p->jitter[0] = input.camera_jitter[0];
+  p->jitter[1] = input.camera_jitter[1];
+  p->reset = input.reset_history;
+  p->has_matrices = (input.world_to_view != nullptr && input.view_to_clip != nullptr);
+  if (p->has_matrices) {
+    std::memcpy(p->world_to_view, input.world_to_view, sizeof(p->world_to_view));
+    std::memcpy(p->view_to_clip, input.view_to_clip, sizeof(p->view_to_clip));
+  }
+  p->color = wrap_vk_tex(input.color, false);
+  p->depth = wrap_vk_tex(input.depth, false);
+  p->diff_alb = wrap_vk_tex(input.diffuse_albedo, false);
+  p->spec_alb = wrap_vk_tex(input.specular_albedo, false);
+  p->norm_rough = wrap_vk_tex(input.normal_roughness, false);
+  p->motion = wrap_vk_tex(input.motion, false);
+  p->has_spec_hitt = (input.specular_hit_distance != nullptr);
+  if (p->has_spec_hitt) {
+    p->spec_hitt = wrap_vk_tex(input.specular_hit_distance, false);
+  }
+  p->output = wrap_vk_tex(input.output, true);
+
+  render_graph::VKResourceAccessInfo access_info;
+  auto add_img = [&](Texture *t, bool rw) {
+    access_info.images.append({
+        static_cast<VKTexture *>(t)->vk_image_handle(),
+        VkAccessFlags(rw ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) :
+                          VK_ACCESS_SHADER_READ_BIT),
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        {},
+    });
+  };
+  add_img(input.color, false);
+  add_img(input.depth, false);
+  add_img(input.diffuse_albedo, false);
+  add_img(input.specular_albedo, false);
+  add_img(input.normal_roughness, false);
+  add_img(input.motion, false);
+  if (input.specular_hit_distance != nullptr) {
+    add_img(input.specular_hit_distance, false);
+  }
+  add_img(input.output, true);
+
+  render_graph::VKDlssDenoiseNode::CreateInfo ci(access_info);
+  ci.dlss_node.record_fn = dlss_record_commands;
+  ci.dlss_node.free_fn = dlss_free_payload;
+  ci.dlss_node.user_data = p;
+  context->render_graph().add_node(ci);
+  return true;
+}
+
+void dlss_rr_destroy_viewport(const void *viewport_id)
+{
+  for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
+    if ((*it)->key == viewport_id) {
+      if ((*it)->handle) {
+        GPU_finish();
+        NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
+      }
+      delete *it;
+      g_dlss_states->erase(it);
+      return;
+    }
+  }
+}
+
+void dlss_rr_shutdown()
+{
+  if (g_dlss_states && !g_dlss_states->empty()) {
+    for (DlssState *st : *g_dlss_states) {
+      if (st->handle) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
+      }
+      delete st;
+    }
+    g_dlss_states->clear();
+  }
+  if (g_ngx_inited) {
+    if (VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get())) {
+      NVSDK_NGX_VULKAN_Shutdown1(vk_backend->device.vk_handle());
+    }
+    g_ngx_inited = false;
+  }
+}
+#endif
+
+}  // namespace blender::gpu
