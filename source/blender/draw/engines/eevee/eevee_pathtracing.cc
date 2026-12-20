@@ -3393,6 +3393,7 @@ void PathTracingModule::end_sync()
   composite_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_COMPOSITE));
   composite_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
   composite_pass_.bind_ubo("pathtracing_data", &data_buf_);
+  composite_pass_.bind_texture("primary_tx", &primary_emission_tx_);
   composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
   composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
   composite_pass_.bind_image("in_denoised_img", &inst_.render_buffers.nrd_output_tx);

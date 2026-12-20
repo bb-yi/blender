@@ -20,6 +20,7 @@ struct CompositeFragOut {
 };
 
 struct CompositeResources {
+  [[sampler(0)]] const sampler2D primary_tx;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
@@ -196,6 +197,9 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
     return;
   }
 
+  /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
+   * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
+  const float transmittance = texelFetch(srt.primary_tx, texel, 0).a;
   if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u) {
     float3 dlss_rgb;
     if (force_raw) {
@@ -214,7 +218,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
       dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
     }
     imageStore(srt.out_composed_img, texel, float4(dlss_rgb, abs(viewz)));
-    frag_out.color = float4(dlss_rgb, 0.0f);
+    frag_out.color = float4(dlss_rgb, transmittance);
     return;
   }
 
@@ -317,7 +321,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   }
 
   imageStore(srt.out_composed_img, texel, float4(radiance, abs(viewz)));
-  frag_out.color = float4(radiance, 0.0f);
+  frag_out.color = float4(radiance, transmittance);
 }
 
 PipelineGraphic composite(composite_vert, composite_frag);
