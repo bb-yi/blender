@@ -1682,6 +1682,7 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
       return OUTLINE_INFO_TEX_SLOT;
     case MAT_PIPE_HARDWARE_SHELL_GEOMETRY:
     case MAT_PIPE_RAY_SHADOW_TINT:
+    case MAT_PIPE_PT_SURFACE:
     case MAT_PIPE_SHADOW_TINT:
     case MAT_PIPE_PREPASS_FORWARD_VELOCITY:
     case MAT_PIPE_PREPASS_DEFERRED_VELOCITY:
@@ -1737,7 +1738,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   if (pipeline_type == MAT_PIPE_CAPTURE) {
     info.define("MAT_CAPTURE");
   }
-  if (pipeline_type == MAT_PIPE_BAKE_COLOR) {
+  if (ELEM(pipeline_type, MAT_PIPE_BAKE_COLOR, MAT_PIPE_PT_SURFACE)) {
     info.define("MAT_BAKE_COLOR");
   }
   if (pipeline_type == MAT_PIPE_VOLUME_MATERIAL) {
@@ -1981,6 +1982,13 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_hit_eval.bsl.hh");
           info.fragment_function("eevee_surf_hit_eval");
           break;
+        case MAT_PIPE_PT_SURFACE:
+          pipeline_info_name = "eevee_surf_pt_surface_infos_";
+          info.name_ += "_pt_surface";
+          info.compilation_constant(gpu::shader::Type::bool_t, "use_velocity", false);
+          info.fragment_source("eevee_surf_hit_eval.bsl.hh");
+          info.fragment_function("eevee_surf_pt_surface");
+          break;
         case MAT_PIPE_SHADOW_TINT:
           pipeline_info_name = "eevee_surf_shadow_tint_infos_";
           info.name_ += "_shadow_tint";
@@ -2093,6 +2101,12 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
         info.vertex_source("eevee_geom_ortho_decal.bsl.hh");
         info.vertex_function("eevee_geom_ortho_decal");
       }
+      else if (pipeline_type == MAT_PIPE_PT_SURFACE) {
+        geometry_info_name = "eevee_geom_pt_surface_infos_";
+        info.name_ += "_hit_mesh";
+        info.vertex_source("eevee_geom_hit_eval.bsl.hh");
+        info.vertex_function("eevee_geom_pt_surface");
+      }
       else if (pipeline_type == MAT_PIPE_SHADOW_TINT) {
         geometry_info_name = "eevee_geom_shadow_tint_infos_";
         info.name_ += "_hit_mesh";
@@ -2161,7 +2175,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   if (!geometry_info_name.is_empty()) {
     add_create_info_and_reserve(info, available_slots, geometry_info_name);
   }
-  if (ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
+  if (ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT, MAT_PIPE_PT_SURFACE) &&
       geometry_type == MAT_GEOM_MESH)
   {
     add_create_info_and_reserve(info, available_slots, "eevee_geom_hit_mesh");
@@ -2270,8 +2284,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
-  const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT) &&
-                                geometry_type == MAT_GEOM_MESH;
+  const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT,
+                                     MAT_PIPE_PT_SURFACE) && geometry_type == MAT_GEOM_MESH;
   /* Ray hits and projected mesh decals both reconstruct corner attributes in the fragment. */
   const bool fetch_triangle = is_hit_eval_mesh || pipeline_type == MAT_PIPE_ORTHO_DECAL;
   Map<std::string, int> hit_eval_attr_slots;
@@ -4471,8 +4485,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                uint32_t npr_capture_stage,
                                                int extra_inputs)
 {
-  const bool ray_surface = pipeline_type == MAT_PIPE_RAY_SHADOW_TINT;
-  if (ray_surface) {
+  const bool ray_surface = ELEM(pipeline_type, MAT_PIPE_RAY_SHADOW_TINT, MAT_PIPE_PT_SURFACE);
+  if (pipeline_type == MAT_PIPE_RAY_SHADOW_TINT) {
     pipeline_type = MAT_PIPE_SHADOW_TINT;
   }
   const bool supports_gbuffer = !outline_shell && probe_capture == MAT_PROBE_NONE &&
@@ -4997,6 +5011,7 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
     case MAT_PIPE_MESH_DECAL:
     case MAT_PIPE_ORTHO_DECAL:
     case MAT_PIPE_HIT_EVAL:
+    case MAT_PIPE_PT_SURFACE:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()
           .primitive(GPU_PRIM_TRIS)

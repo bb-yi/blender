@@ -43,6 +43,34 @@ struct HitEvalVertexResources {
   out_position = float4((texel + corner_offset) * (2.0f / extent) - 1.0f, 0.0f, 1.0f);
 }
 
+struct PTSurfaceInterp {
+  [[flat]] uint triangle;
+  [[flat]] uint side;
+};
+
+struct PTSurfaceVertexResources {
+  [[push_constant]] uint pt_surface_side;
+  [[push_constant]] uint pt_surface_columns;
+  [[push_constant]] float2 pt_surface_pixel_size;
+};
+
+/* Two triangles cover a tile in barycentric space. No mesh UV unwrap is required. */
+[[vertex]] void geom_pt_surface([[resource_table]] const PTSurfaceVertexResources &srt,
+                                [[vertex_id]] const int vertex_id,
+                                [[out]] PTSurfaceInterp &interp,
+                                [[position]] float4 &out_position)
+{
+  const uint index = uint(vertex_id) / 6u;
+  const uint corner = uint(vertex_id) % 6u;
+  const uint2 cell = uint2(index % srt.pt_surface_columns, index / srt.pt_surface_columns);
+  const uint2 offset = uint2(corner == 1u || corner == 3u || corner == 4u ? 1u : 0u,
+                             corner == 2u || corner == 4u || corner == 5u ? 1u : 0u);
+  interp.triangle = index;
+  interp.side = srt.pt_surface_side;
+  out_position = float4(float2((cell + offset) * interp.side) * srt.pt_surface_pixel_size - 1.0f,
+                        0.0f, 1.0f);
+}
+
 struct ShadowTintInterp {
   [[flat]] uint hit_index;
   [[smooth]] float2 footprint;

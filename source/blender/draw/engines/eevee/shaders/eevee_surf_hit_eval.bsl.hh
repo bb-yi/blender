@@ -9,6 +9,7 @@
 
 void hit_eval_material(KernelGlobals &kg, ShadingData &sd, int2 texel, ThicknessMode mode);
 void hit_eval_shadow_tint(KernelGlobals &kg, ShadingData &sd, uint hit_index, float2 footprint);
+void hit_eval_pt_surface(KernelGlobals &kg, ShadingData &sd, uint triangle, uint side);
 
 namespace eevee {
 
@@ -30,6 +31,20 @@ struct HitEvalResources {
                     sd,
                     int2(unpackUvec2x16(hit_interp.packed_texel)),
                     ThicknessMode(kg.nt.node_tree.thickness_mode));
+}
+
+struct PTSurfaceResources {
+  [[legacy_info]] ShaderCreateInfo eevee_surf_pt_surface;
+};
+
+[[fragment]] void surf_pt_surface([[resource_table]] KernelGlobals &kg,
+                                  [[resource_table]] const PTSurfaceResources & /*srt*/,
+                                  [[in]] const PTSurfaceInterp &interp,
+                                  [[frag_coord]] const float4 frag_co)
+{
+  ShadingData sd = {};
+  sd.frag_co = frag_co;
+  hit_eval_pt_surface(kg, sd, interp.triangle, interp.side);
 }
 
 struct ShadowTintResources {

@@ -52,6 +52,7 @@ static void append_npr_and_probe_materials(Vector<GPUMaterial *> &materials,
   for (const Material *material : npr_materials) {
     for (GPUMaterial *gpumat : {material->npr.gpumat,
                                 material->ray_shadow,
+                                material->pt_surface,
                                 material->planar_probe_npr.gpumat,
                                 material->lightprobe_sphere_npr.gpumat,
                                 material->outline_shell_prepass.gpumat,
@@ -548,6 +549,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     if (material.ray_shadow) {
       attribute_materials.add(material.ray_shadow);
     }
+    if (material.pt_surface) {
+      attribute_materials.add(material.pt_surface);
+    }
     if (material.outline_shell_self_depth.gpumat != nullptr) {
       attribute_materials.add(material.outline_shell_self_depth.gpumat);
     }
@@ -585,6 +589,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     }
 
     Material &material = material_array.materials[i];
+    if (material.pt_surface) {
+      inst_.path_tracing.sync_surface(ob_handle, i, geom, material.pt_surface);
+    }
     inst_.outline.sync_object(
         ob_handle.object, ob_handle.res_handle, material.outline_freestyle.sub_pass, i);
     material.tessellation_level = material_tessellation_budget(inst_, ob_handle, material);

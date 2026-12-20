@@ -34,6 +34,7 @@ struct Mesh;
 namespace blender::eevee {
 
 class Instance;
+struct ObjectHandle;
 
 struct ImageAvgEntry {
   float4 avg = float4(0.8f, 0.8f, 0.8f, 1.0f);
@@ -79,6 +80,7 @@ class PathTracingModule {
     /* 缓存每网格的局部三角形表与偏移，拖动/旋转物体时完全跳过全场景三角形遍历与上传。 */
     Vector<PrimitiveRecord> local_primitives;
     Vector<TriAuxRecord> local_tri_aux;
+    Vector<uint> material_triangles;
     int cached_totcol = -1;
     uint primitive_offset = 0;
     uint64_t last_used_sync = 0;
@@ -117,6 +119,20 @@ class PathTracingModule {
   Map<const blender::Image *, int> mat_tex_slices_;
   Vector<const blender::Image *> mat_tex_list_;
   Vector<gpu::Texture *> active_mat_textures_;
+
+  /* The PT BLAS is in mesh order. The draw batches are sorted by material. */
+  struct SurfaceBatch {
+    gpu::Batch *batch;
+    GPUMaterial *material;
+    uint resource;
+    uint material_index;
+    uint triangles;
+  };
+  Vector<SurfaceBatch> surface_batches_;
+  int sync_mesh_instance_ = -1;
+  draw::StorageArrayBuffer<uint4, 1, true> surface_samples_{"PathTracingSurfaceSamples"};
+  draw::Framebuffer surface_fb_{"PathTracingSurface"};
+  draw::PassSimple surface_pass_{"PathTracing.Surface"};
 
   /* SHaRC 世界空间辐射缓存 */
   draw::StorageArrayBuffer<SharcSlot, 1> sharc_buf_{"PathTracingSharcBuf"};
@@ -332,6 +348,8 @@ class PathTracingModule {
 
   bool realtime_1spp() const;
   const MaterialRecord *ray_surface_get(const blender::Material *material) const;
+  bool needs_surface_samples(const blender::Material *material) const;
+  void sync_surface(const ObjectHandle &handle, int slot, gpu::Batch *batch, GPUMaterial *material);
   bool camera_moved() const
   {
     return enabled_ && camera_moved_;
@@ -358,6 +376,8 @@ class PathTracingModule {
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
   void resolve_components(draw::View &view, bool temporal);
+  void allocate_surfaces();
+  void evaluate_surfaces(draw::View &view);
   void light_sync(draw::ObjectRef &ob_ref);
   void curves_sync(draw::ObjectRef &ob_ref);
   void build_light_bvh();

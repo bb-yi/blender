@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -697,6 +698,7 @@ struct ExtractedMaterial {
   bool is_fallback = true;
   bool is_translucent = false;
   bool base_color_resolved = true;
+  uint surface_channels = 0;
 
   TexSlotInfo base_color_tex;
   TexSlotInfo roughness_tex;
@@ -837,6 +839,28 @@ void extract_surface_node(const bNode *node,
   }
   /* Principled NPR shares the physical inputs. Ramps, light loops and the NPR Tree belong
    * to the camera material, so secondary rays only use the physical lobe parameters. */
+  for (const bNodeSocket &socket : node->inputs) {
+    if (!socket.link || !socket.link->is_used() || !socket.link->fromnode) {
+      continue;
+    }
+    const bool emission = STREQ(socket.name, "Emission Color") ||
+                          STREQ(socket.name, "Emission Strength") ||
+                          (node->type_legacy == SH_NODE_EMISSION &&
+                           ELEM(socket.type, SOCK_RGBA, SOCK_FLOAT));
+    const bool base = STREQ(socket.name, "Base Color") || STREQ(socket.name, "Color");
+    const bNode &source = *socket.link->fromnode;
+    if ((!base && !emission) || ELEM(source.type_legacy, SH_NODE_RGB, SH_NODE_VALUE)) {
+      continue;
+    }
+    /* Direct image links are already sampled at the actual hit, including their mip level. */
+    if (socket.type == SOCK_RGBA && source.type_legacy == SH_NODE_TEX_IMAGE) {
+      const bNodeSocket *vector = bke::node_find_socket(source, SOCK_IN, UString("Vector"));
+      if (vector && !vector->link && STREQ(socket.link->fromsock->identifier, "Color")) {
+        continue;
+      }
+    }
+    out.surface_channels |= emission ? 2u : 1u;
+  }
   if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
     out.base_color = eval_color_socket(
         *node, "Base Color", out.base_color, cache, 0, &out.base_color_resolved);
@@ -894,6 +918,10 @@ void extract_surface_node(const bNode *node,
     const float em_str = eval_float_socket(*node, "Emission Strength", 0.0f, cache);
     out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
     out.emission_tex = find_socket_image(*node, "Emission Color", SOCK_RGBA, cache);
+    const bNodeSocket *strength = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
+    if (strength && !strength->link && em_str == 0.0f) {
+      out.surface_channels &= ~2u;
+    }
 
     const float disp_scale = std::clamp(
         eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
@@ -995,6 +1023,7 @@ void extract_surface_node(const bNode *node,
     ExtractedMaterial m2 = out;
     extract_surface_node(n1, m1, cache, depth + 1);
     extract_surface_node(n2, m2, cache, depth + 1);
+    out.surface_channels |= m1.surface_channels | m2.surface_channels;
     if (is_add) {
       out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
       out.emission = m1.emission + m2.emission;
@@ -1698,6 +1727,7 @@ void PathTracingModule::begin_sync()
   current_object_to_world_.clear();
   instances_.clear();
   active_meshes_.clear();
+  surface_batches_.clear();
   instance_meshes_.clear();
   primitives_dirty_ = !prim_buf_valid_;
   primitives_.clear();
@@ -1876,6 +1906,7 @@ const MaterialRecord *PathTracingModule::ray_surface_get(const blender::Material
 
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
+  sync_mesh_instance_ = -1;
   if (!enabled_ || skip_sync_) {
     return;
   }
@@ -2236,6 +2267,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.base_color = em.base_color;
       material_record.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
       material_record.emission = float4(em.emission, em.diffuse_roughness);
+      material_record.surface_grid.z = em.surface_channels;
       material_record.extra_params = float4(
           em.coat_weight, em.coat_roughness, em.specular_ior_level, em.alpha);
       material_record.specular_tint = float4(em.specular_tint, em.anisotropic);
@@ -2362,7 +2394,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     geometry.local_primitives.resize(triangle_count);
     PrimitiveRecord primitive = {};
     primitive.object_id = 0;
-    primitive.geometry_index = 0;
+    geometry.material_triangles.clear();
+    geometry.material_triangles.resize(std::max(material_slot_count, 1), 0u);
     for (const int tri_index : corner_tris.index_range()) {
       const int3 &tri = corner_tris[tri_index];
       const int face_index = tri_faces[tri_index];
@@ -2371,6 +2404,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                            std::max(material_slot_count - 1, 0));
       /* 仅存局部槽位索引，实际材质通过 instance.material_offset + primitive.material_id 寻址。 */
       primitive.material_id = (material_slot_count > 0) ? uint(material_slot) : 0u;
+      primitive.material_triangle = geometry.material_triangles[primitive.material_id]++;
       const float3 v0 = positions[corner_verts[tri.x]];
       const float3 v1 = positions[corner_verts[tri.y]];
       const float3 v2 = positions[corner_verts[tri.z]];
@@ -2418,6 +2452,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     primitives_dirty_ = true;
   }
 
+  sync_mesh_instance_ = int(instances_.size());
   for (int i = 0; i < ob_ref.instances_count(); i++) {
     const uint instance_id = instances_.size();
     if (instance_id >= (1u << 24u)) {
@@ -2472,7 +2507,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 
     /* 收集自发光三角形；超过 64 面的高面数自发光网格按 64 面一组聚合为 LightCluster (Light LOD)，
      * 既不丢弃万面自发光灯具，又保证 LightBVH 树高始终紧凑。 */
-    /* NEE-AT 与 BSDF 发光能量守恒：有效自发光 = 材质 emission × 贴图线性均值 */
+    /* Both MIS techniques must use the proposal flux, never the color of a random texel. */
     auto effective_emissive_rgb = [&](const MaterialRecord &mrec) -> float3 {
       float3 em = mrec.emission.xyz();
       if (mrec.tex_indices1.x >= 0 && mrec.tex_indices1.x < mat_tex_list_.size()) {
@@ -2480,17 +2515,20 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
             const_cast<blender::Image *>(mat_tex_list_[mrec.tex_indices1.x]), image_avg_cache_);
         em *= float3(eavg.x, eavg.y, eavg.z);
       }
+      if ((mrec.surface_grid.z & 2u) && math::reduce_max(em) <= 0.01f) {
+        /* An unevaluated strength graph still requires a non-zero sampling probability. */
+        return float3(1.0f);
+      }
       return em;
     };
-    const bool has_emissive_slot = [&]() {
-      for (int s = 0; s < material_slot_count; s++) {
-        const float3 em = effective_emissive_rgb(materials_[material_base + s]);
-        if ((0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z) > 1e-2f) {
-          return true;
-        }
-      }
-      return false;
-    }();
+    bool has_emissive_slot = false;
+    for (int s = 0; s < material_slot_count; s++) {
+      MaterialRecord &material = materials_[material_base + s];
+      const float3 em = effective_emissive_rgb(material);
+      const float luma = math::dot(em, float3(0.2126f, 0.7152f, 0.0722f));
+      material.surface_grid.w = std::bit_cast<uint>(luma);
+      has_emissive_slot |= luma > 1e-2f;
+    }
     if (has_emissive_slot && emissive_lights_.size() < 262144) {
       const uint inst_em_start = uint(emissive_lights_.size());
       for (const int tri_index : corner_tris.index_range()) {
@@ -2523,6 +2561,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         lrec.color_radius = float4(em, area);
         lrec.spot_flags = float4(e2, 0.0f);
         lrec.area_right = float4(wnorm, 0.0f);
+        /* Sampling needs the selected point on the actual emitting triangle. */
+        lrec.area_up = float4(float(instance_id), float(tri_index), 0.0f, 0.0f);
         lrec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
         emissive_lights_.append(lrec);
       }
@@ -3033,6 +3073,7 @@ void PathTracingModule::end_sync()
     }
     instance_buf_.push_update();
 
+    allocate_surfaces();
     material_buf_.resize(std::max<size_t>(1, materials_.size()));
     for (int i = 0; i < materials_.size(); i++) {
       material_buf_[i] = materials_[i];
@@ -3562,7 +3603,7 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
              aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
              light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
              neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_};
+             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_, surface_samples_};
   b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                 gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                 world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
@@ -3659,6 +3700,8 @@ void PathTracingModule::render(draw::View &view,
   if (!enabled_ || !tlas_) {
     return;
   }
+
+  evaluate_surfaces(view);
 
   /* NRD requires non-jittered projection matrices. The main view is the unjittered one.
    * Blender's winmat uses OpenGL [-1,1] depth; NRD expects DirectX/Vulkan [0,1]. Convert

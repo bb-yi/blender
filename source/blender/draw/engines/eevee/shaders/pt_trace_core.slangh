@@ -84,7 +84,7 @@ struct PrimitiveRecord {
   float4 normal2;
   uint material_id;
   uint object_id;
-  uint geometry_index;
+  uint material_triangle;
   uint flags;
   float area;
   uint uv_layer_offset;
@@ -119,6 +119,7 @@ struct MaterialRecord {
   float dispersion_inv_abbe;
   float tex_uv_rot;
   float sss_anisotropy;
+  uint4 surface_grid;
 };
 
 struct LightRecord {
@@ -245,6 +246,7 @@ struct ReGIRGISlot {
   float4 rad_w;
 };
 [[vk::binding(35)]] RWStructuredBuffer<ReGIRGISlot> regir_gi_buf;
+[[vk::binding(37)]] StructuredBuffer<uint4> surface_samples;
 
 [[vk::binding(24)]] RWTexture2D<float4> out_normal_roughness_img;
 [[vk::binding(25)]] RWTexture2D<float4> out_viewz_img;
@@ -1602,6 +1604,25 @@ bool pt_valid_radiance(float3 r)
   return !any(isnan(r)) && !any(isinf(r)) && all(abs(r) < float3(1.0e30f, 1.0e30f, 1.0e30f));
 }
 
+/* Mesh lights and surface hits must read the same radiance at the same barycentrics.
+ * The CPU average is used only to build the sampling distribution. */
+void pt_surface_color(MaterialRecord mat, uint triangle, float2 bary,
+                      inout float3 color, inout float3 emission)
+{
+  uint side = mat.surface_grid.y;
+  if (side == 0u) {
+    return;
+  }
+  uint2 p = min(uint2(saturate(bary) * float(side)), uint2(side - 1u));
+  uint4 s = surface_samples[mat.surface_grid.x + (triangle * side + p.y) * side + p.x];
+  if ((mat.surface_grid.z & 1u) != 0u) {
+    color = saturate(float3(f16tof32(s.x), f16tof32(s.x >> 16), f16tof32(s.y)));
+  }
+  if ((mat.surface_grid.z & 2u) != 0u) {
+    emission = float3(f16tof32(s.y >> 16), f16tof32(s.z), f16tof32(s.z >> 16));
+  }
+}
+
 float pt_light_custom_att(float dist, float inv_sqr_inf)
 {
   if (inv_sqr_inf <= 0.0f) {
@@ -2517,7 +2538,21 @@ bool pt_eval_light_unshadowed(uint lid,
     if (cos_e <= 0.0f) {
       return false;
     }
-    out_irrad = l.color_radius.rgb * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
+    InstanceRecord inst = instance_buf[uint(l.area_up.x)];
+    uint pid = inst.primitive_offset + uint(l.area_up.y);
+    PrimitiveRecord prim = primitive_buf[pid];
+    MaterialRecord mat = material_buf[inst.material_offset + prim.material_id];
+    float2 bary = float2(1.0f - su, su * sv);
+    float3 radiance = mat.emission.rgb;
+    if (mat.tex_indices1.x >= 0) {
+      TriAuxRecord ta = tri_aux_buf[pid];
+      float2 uv = ta.uv0 * (1.0f - bary.x - bary.y) + ta.uv1 * bary.x + ta.uv2 * bary.y;
+      uv = pt_transform_uv(uv, mat.tex_uv_st, mat.tex_uv_rot);
+      radiance *= mat_textures[NonUniformResourceIndex(mat.tex_indices1.x)].SampleLevel(uv, 0.0f).rgb;
+    }
+    float3 unused = float3(0.0f);
+    pt_surface_color(mat, prim.material_triangle, bary, unused, radiance);
+    out_irrad = radiance * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
   }
   else if (ltype == 1u) {
     float3 sun_c = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
@@ -3266,6 +3301,7 @@ bool pt_decode_hit_surface(PtHit h,
     }
   }
 
+  pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis);
   float coat_w = full_shade ? clamp(s.mat.extra_params.x, 0.0f, 1.0f) : 0.0f;
   float3 coat_tint = max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 coat_atten = full_shade ? lerp(float3(1.0f, 1.0f, 1.0f), coat_tint, coat_w) :
@@ -3655,7 +3691,7 @@ float3 pt_trace_path(float3 orig,
     }
 
     float emis_mis = 1.0f;
-    float em_luma = pt_luma(s.mat_emis);
+    float em_luma = asfloat(s.mat.surface_grid.w);
     if (prev_bsdf_pdf > 0.0f && em_luma > 1e-2f &&
         (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u &&
         pt.light_bvh_node_count > 0u && pt.light_count > pt.analytical_light_count)
@@ -5233,7 +5269,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     }
 
     float emis_mis = 1.0f;
-    float em_luma = pt_luma(s.mat_emis);
+    float em_luma = asfloat(s.mat.surface_grid.w);
     if (prev_bsdf_pdf > 0.0f && em_luma > 1e-2f &&
         (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u &&
         pt.light_bvh_node_count > 0u && pt.light_count > pt.analytical_light_count)

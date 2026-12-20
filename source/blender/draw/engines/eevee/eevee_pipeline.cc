@@ -3598,6 +3598,7 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
     case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_HARDWARE_SHELL_GEOMETRY:
     case MAT_PIPE_RAY_SHADOW_TINT:
+    case MAT_PIPE_PT_SURFACE:
     case MAT_PIPE_SHADOW_TINT:
       BLI_assert_msg(0, "Hardware hit shaders are submitted by sparse material replay.");
       return nullptr;

@@ -146,7 +146,7 @@ struct [[host_shared]] PrimitiveRecord {
   float4 normal2;
   uint material_id;
   uint object_id;
-  uint geometry_index;
+  uint material_triangle;
   uint flags;
   float area;
   uint uv_layer_offset;
@@ -181,6 +181,7 @@ struct [[host_shared]] MaterialRecord {
   float dispersion_inv_abbe;
   float tex_uv_rot;
   float sss_anisotropy;
+  uint4 surface_grid; /* Offset, samples per edge, evaluated channels, proposal luminance bits. */
 };
 
 struct [[host_shared]] SharcSlot {

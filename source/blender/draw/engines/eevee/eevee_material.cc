@@ -1207,6 +1207,18 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
     }
 
+    if (geometry_type == MAT_GEOM_MESH && inst_.path_tracing.needs_surface_samples(blender_mat)) {
+      mat.pt_surface = inst_.shaders.material_shader_get(
+          blender_mat, blender_mat->nodetree, MAT_PIPE_PT_SURFACE, MAT_GEOM_MESH,
+          MAT_PROBE_NONE, false, nullptr, false);
+      if (mat.pt_surface && GPU_material_status(mat.pt_surface) == GPU_MAT_SUCCESS) {
+        inst_.manager->register_material_resources(mat.pt_surface);
+      }
+      else {
+        mat.pt_surface = nullptr;
+        inst_.info_append_i18n("PT surface evaluation failed for material %s", blender_mat->id.name + 2);
+      }
+    }
     if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_tracing() &&
         mat.shading.gpumat && GPU_material_has_surface_output(mat.shading.gpumat))
     {
