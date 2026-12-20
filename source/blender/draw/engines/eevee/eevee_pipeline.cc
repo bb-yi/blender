@@ -2215,6 +2215,14 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   }
 
   this->gbuffer_pass_sync(inst_);
+  if (inst_.path_tracing.enabled() &&
+      dummy_black_array.ensure_2d_array(
+          gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT, int2(1), 3, GPU_TEXTURE_USAGE_GENERAL))
+  {
+    /* The direct radiance array stores packed integers. The texture constructor's optional
+     * initial pixels are floats, which are invalid for an integer OpenGL texture. */
+    dummy_black_array.clear(uint4(0));
+  }
   this->npr_pass_sync(inst_, [&]() {
     npr_ps_.bind_texture(NPR_RADIANCE_TEX_SLOT, &npr_radiance_input_tx_);
     if (inst_.path_tracing.enabled()) {

@@ -766,11 +766,6 @@ class DeferredLayer : DeferredLayerBase {
                           int2(1),
                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE,
                           data);
-    dummy_black_array.ensure_2d_array(gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT,
-                                      int2(1),
-                                      3,
-                                      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE,
-                                      data);
   }
 
   void begin_sync(bool refraction_layer = false);
