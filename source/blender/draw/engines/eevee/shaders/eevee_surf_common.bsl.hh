@@ -359,6 +359,13 @@ float nodetree_gbuffer_coverage(KernelGlobals &kg, ShadingData &sd);
 #  endif
 #endif
 
+bool pt_component_view(uint context)
+{
+  constexpr uint mask = DRAW_CONTEXT_PT_COMPONENTS | DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE |
+                        DRAW_CONTEXT_SPHERE_PROBE_CAPTURE | DRAW_CONTEXT_PLANAR_PROBE_CAPTURE;
+  return (context & mask) == DRAW_CONTEXT_PT_COMPONENTS;
+}
+
 #if defined(GPU_FRAGMENT_SHADER) && defined(MAT_GBUFFER_OUTPUT)
 #  if defined(MAT_GBUFFER_WORLD_SURFACE) && !defined(MAT_DEPTH)
 struct GBufferWorldSurface {

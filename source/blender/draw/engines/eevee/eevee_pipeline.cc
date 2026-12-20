@@ -2722,6 +2722,9 @@ bool DeferredLayerBase::bind_shader_info_hardware_shadow(Instance &inst,
 PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMaterial *gpumat)
 {
   BLI_assert(GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR));
+  inst_.pipelines.needs_pt_components |= inst_.path_tracing.enabled() &&
+                                         (GPU_material_npr_features_get(gpumat) &
+                                          GPU_MAT_NPR_DEFERRED_LIGHT);
   use_depth_offset_lighting_data_ |= material_uses_depth_offset_lighting_data(blender_mat, gpumat);
   has_outline_ = has_outline_ || inst_.materials.material_uses_outline_control(blender_mat);
   has_npr_aov_access_ |= GPU_material_flag_get(gpumat, GPU_MATFLAG_AOV);
@@ -2742,7 +2745,7 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   gpu::Shader *shader = GPU_pass_shader_get(gpupass);
   material_pass->shader_set(shader);
-  material_pass->push_constant("use_pt_npr_channels", inst_.path_tracing.enabled());
+  material_pass->push_constant("use_pt_npr_channels", &inst_.pipelines.needs_pt_components);
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST)) {
     RenderBuffers &buffers = inst_.render_buffers;
     material_pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &buffers.raycast_depth_tx);
@@ -3298,9 +3301,24 @@ void DeferredPipeline::render_early_stencil(View &view, Framebuffer &prepass_fb)
 void DeferredPipeline::bind_local_lighting(PassSimple &pass)
 {
   pass.bind_resources(inst_.gbuffer);
-  pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.direct_radiance_txs_);
-  for (const int i : IndexRange(3)) {
-    pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.indirect_result_.closures[i]);
+  const bool pt = inst_.pipelines.needs_pt_components;
+  pass.push_constant("use_pt_npr_channels", pt);
+  if (pt) {
+    RenderBuffers &rb = inst_.render_buffers;
+    pass.bind_texture(PT_NPR_DIFFUSE_DIRECT_TEX_SLOT, &rb.nrd_direct_diffuse_tx);
+    pass.bind_texture(PT_NPR_SPECULAR_DIRECT_TEX_SLOT, &rb.nrd_direct_specular_tx);
+    pass.bind_texture(PT_NPR_DIFFUSE_INDIRECT_TEX_SLOT, &rb.nrd_indirect_diffuse_tx);
+    pass.bind_texture(PT_NPR_SPECULAR_INDIRECT_TEX_SLOT, &rb.nrd_indirect_specular_tx);
+    pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.dummy_black_array);
+    for (const int i : IndexRange(3)) {
+      pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.dummy_black);
+    }
+  }
+  else {
+    pass.bind_texture(DIRECT_RADIANCE_NPR_TX_SLOT_1, &opaque_layer_.direct_radiance_txs_);
+    for (const int i : IndexRange(3)) {
+      pass.bind_texture(INDIRECT_RADIANCE_NPR_TX_SLOT_1 + i, &opaque_layer_.indirect_result_.closures[i]);
+    }
   }
   pass.push_constant("use_split_radiance", opaque_layer_.use_split_radiance_);
 }

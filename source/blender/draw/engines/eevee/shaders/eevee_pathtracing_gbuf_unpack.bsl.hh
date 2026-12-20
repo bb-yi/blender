@@ -150,9 +150,15 @@ struct UnpackResources {
   float w_best = -1.0f;
 
   const uchar cnt = gbuf.header.closure_len();
+  const uint3 bins = gbuf.header.bin_index_per_layer();
   for (int i = 0; i < 3; i++) {
     if (i < int(cnt)) {
-      const ClosureUndetermined cl = gbuf.layer[i];
+      ClosureUndetermined cl = gbuf.layer[i];
+      if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u &&
+          !gbuf.header.has_npr_payload() && cl.type != CLOSURE_NONE_ID)
+      {
+        cl.color = gbuf_reader.read_npr_radiance(src_px, GBUF_NPR_COLOR_LAYER + bins[i]);
+      }
       const float w = max(cl.color.x, max(cl.color.y, cl.color.z));
       if (w > w_best) {
         w_best = w;

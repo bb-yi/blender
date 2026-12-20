@@ -43,6 +43,9 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
   sample_count_ = (inst_.is_viewport() && scene_ref != nullptr) ? scene_ref->eevee.taa_samples :
                                                                   render_sample_count;
   time_limit_ = scene->eevee.time_limit;
+  if (inst_.is_viewport() && !inst_.is_image_render && inst_.path_tracing.enabled()) {
+    sample_count_ = infinite_sample_count_;
+  }
 
   if (inst_.is_image_render) {
     sample_count_ = math::max(uint64_t(1), sample_count_);

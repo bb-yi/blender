@@ -1289,6 +1289,15 @@ void Film::accumulate(View &view,
   display_only_ = false;
   inst_.geometry_lines.accumulate(view);
   gpu::Texture *dlss_display_tx = nullptr;
+  /* PT already resolves its temporal history. Keep Film's normal swap, alpha and pass handling. */
+  const bool pt_current_frame = inst_.path_tracing.debug_view_active() ||
+                                inst_.path_tracing.realtime_1spp() ||
+                                inst_.path_tracing.use_dlss_rr_get() ||
+                                inst_.path_tracing.camera_moved();
+  if (pt_current_frame && data_.use_history) {
+    data_.use_history = false;
+    inst_.uniform_data.push_update();
+  }
   inst_.manager->submit(accumulate_ps_, view);
   const bool dlss_live_viewport = inst_.is_viewport() && !inst_.is_image_render;
   /* Viewport image renders have no offline RenderEngine. Keep their single-frame path,
@@ -1331,7 +1340,7 @@ void Film::accumulate(View &view,
   inst_.manager->submit(copy_ps_, view);
 
   /* Use history after first sample. */
-  if (data_.use_history == 0) {
+  if (!pt_current_frame && data_.use_history == 0) {
     data_.use_history = 1;
   }
 }

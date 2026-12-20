@@ -209,10 +209,13 @@ int RenderBuffers::acquire(int2 extent)
   nrd_output_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_validation_tx.acquire_2d(nrd_extent, nrd_validation_format, usage_attachment_read_write);
   nrd_direct_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
-  nrd_direct_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
-  nrd_direct_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
-  nrd_indirect_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
-  nrd_indirect_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
+  /* Keep the descriptor layout fixed. The PT shader skips every component store on ordinary
+   * materials, so only valid placeholder descriptors are needed there. */
+  const int2 component_extent = inst_.pipelines.needs_pt_components ? nrd_extent : int2(1);
+  nrd_direct_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
+  nrd_direct_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
+  nrd_indirect_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
+  nrd_indirect_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   nrd_shadow_tx.acquire_2d(nrd_extent, float_format, usage_attachment_read_write);
   nrd_shadow_output_tx.acquire_2d(
       nrd_extent, gpu::TextureFormat::UNORM_8, usage_attachment_read_write);

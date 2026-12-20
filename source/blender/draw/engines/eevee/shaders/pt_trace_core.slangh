@@ -236,6 +236,7 @@ static const uint PT_DATA_FLAG_DENOISE_OFF = (1u << 18u);
 static const uint PT_DATA_FLAG_RAW_ONLY = (1u << 19u);
 static const uint PT_DATA_FLAG_USE_RESTIR_GI = (1u << 20u);
 static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
+static const uint PT_DATA_FLAG_NPR_COMPONENTS = (1u << 23u);
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -3143,6 +3144,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float4 em_trans = gbuf_emis_trans.Load(int3(px, 0));
   const float4 motion = gbuf_motion.Load(int3(px, 0));
   const float4 trans_buf = gbuf_trans.Load(int3(px, 0));
+  const bool npr_components = (pt.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u;
 
   const bool dlss_rr_mode = (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
 
@@ -3228,10 +3230,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     out_motion_img[nrd_px] = float4(motion.xy, 0.0f, 0.0f);
     out_shadow_img[nrd_px] = float4(0.0f);
-    out_pt_npr_diffuse_direct_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    out_pt_npr_specular_direct_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    out_pt_npr_diffuse_indirect_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    out_pt_npr_specular_indirect_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (npr_components) {
+      out_pt_npr_diffuse_direct_img[px] = float4(0.0f);
+      out_pt_npr_specular_direct_img[px] = float4(0.0f);
+      out_pt_npr_diffuse_indirect_img[px] = float4(0.0f);
+      out_pt_npr_specular_indirect_img[px] = float4(0.0f);
+    }
     return;
   }
 
@@ -3341,7 +3345,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
 
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
-  const bool eval_sun_shadow = dlss_rr_mode || ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u);
+  const bool eval_sun_shadow = npr_components || dlss_rr_mode ||
+                               ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u);
   const bool fold_local_into_nrd = !dlss_rr_mode && ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
   float3 psr_hit_p = hit_p;
   float3 psr_n = n;
@@ -3506,6 +3511,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
   d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
   d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
+  d_res.sun_diff = float3(0.0f);
+  d_res.sun_spec = float3(0.0f);
   d_res.local_min_dist = 1.0e20f;
   d_res.has_sun = false;
   d_res.sun_dir = float3(0.0f, 0.0f, 1.0f);
@@ -3770,12 +3777,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
   else if (!psr_replaced) {
     /* 2. 常规不透明表面：DLSS-RR 在粗糙面 (>=0.15) 上做单射线无偏能量二选一，大幅降低光线数与 Warp 分歧 */
-    bool want_diff = (pt_max3(diff_col) > 1e-5f);
-    bool want_spec = (pt_max3(spec_col) > 1e-4f) &&
-                     !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f);
+    bool want_diff = pt_max3(diff_col) > (npr_components ? 0.0f : 1e-5f);
+    bool want_spec = npr_components ? pt_max3(spec_col) > 0.0f :
+                                      (pt_max3(spec_col) > 1e-4f &&
+                                       !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
     float diff_lobe_w = 1.0f;
     float spec_lobe_w = 1.0f;
-    if (dlss_rr_mode && want_diff && want_spec && roughness >= 0.15f) {
+    if (!npr_components && dlss_rr_mode && want_diff && want_spec && roughness >= 0.15f) {
       float ndotv_l = max(dot(n, wo), 1e-4f);
       float a_l = max(roughness, 0.02f);
       a_l *= a_l;
@@ -3857,7 +3865,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
-  uint sub_q = dlss_rr_mode ? clamp(pt.pt_pad3, 1u, 4u) : 4u;
+  uint sub_q = dlss_rr_mode && !npr_components ? clamp(pt.pt_pad3, 1u, 4u) : 4u;
   float sub_inv_rate = 1.0f;
   bool sobol_active = true;
   if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u) {
@@ -4004,6 +4012,23 @@ void pt_trace_pixel(uint2 px, uint2 res)
     indir_diff += caustic_diff;
   }
 
+  /* Capture the camera lobes before NRD moves direct light into indirect, or delta glass
+   * into emission. A PSR hit belongs to the camera mirror, never to its reflected material. */
+  if (npr_components) {
+    float3 direct_diff = d_res.local_diff + d_res.sun_diff;
+    float3 direct_spec = d_res.local_spec + d_res.sun_spec;
+    float3 indirect_diff = indir_diff;
+    float3 indirect_spec = indir_spec;
+    if (psr_replaced) {
+      direct_diff = direct_spec = indirect_diff = float3(0.0f);
+      indirect_spec = max(emission - em_trans.rgb, float3(0.0f)) + indir_diff + indir_spec;
+    }
+    out_pt_npr_diffuse_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_diff), 1.0f);
+    out_pt_npr_specular_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_spec), 1.0f);
+    out_pt_npr_diffuse_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_diff), 1.0f);
+    out_pt_npr_specular_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_spec), 1.0f);
+  }
+
   const bool is_delta_glass = (trans_w > 0.5f) && (roughness < 0.15f);
   const bool bypass_nrd_spec = !dlss_rr_mode && !psr_replaced && is_delta_glass;
   if (bypass_nrd_spec) {
@@ -4052,26 +4077,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
   indir_diff = pt_clamp_luma(indir_diff, pt.clamp_indirect);
   indir_spec = pt_clamp_luma(indir_spec, pt.clamp_indirect);
 
-  /* Keep the NPR Tree contract in physical direct/indirect space even when NRD folds local
-   * direct light into its diffuse/specular input for denoising. */
-  float3 npr_direct_diff = psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
-                                          (d_res.local_diff + d_res.sun_diff) * prim_vol_tr;
-  float3 npr_direct_spec = psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
-                                          (d_res.local_spec + d_res.sun_spec) * prim_vol_tr;
-  float3 npr_indirect_diff = indir_diff;
-  float3 npr_indirect_spec = indir_spec;
-  if (fold_local_into_nrd && !psr_replaced && !is_delta_glass) {
-    npr_indirect_diff = max(npr_indirect_diff - d_res.local_diff * prim_vol_tr,
-                            float3(0.0f, 0.0f, 0.0f));
-    npr_indirect_spec = max(npr_indirect_spec - d_res.local_spec * prim_vol_tr,
-                            float3(0.0f, 0.0f, 0.0f));
-  }
-  out_pt_npr_diffuse_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(npr_direct_diff), 1.0f);
-  out_pt_npr_specular_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(npr_direct_spec), 1.0f);
-  out_pt_npr_diffuse_indirect_img[px] =
-      float4(pt_clamp_fp16_preserving_hue(npr_indirect_diff), 1.0f);
-  out_pt_npr_specular_indirect_img[px] =
-      float4(pt_clamp_fp16_preserving_hue(npr_indirect_spec), 1.0f);
 
   /* 4. 输出 Aux 与 NRD / DLSS-RR 引导通道 */
   // 提高漫反解调下限到 0.05，避免暗像素除以 0.02 放大 50 倍诱发 NRD YCoCg 溢出色偏；
@@ -4090,7 +4095,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   PathTracingAux aux;
   aux.diff_factor = float4(
       diff_factor,
-      d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
+      !eval_sun_shadow && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
   aux.emission = float4(emission, 0.0f);

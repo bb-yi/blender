@@ -354,6 +354,17 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
       out_texel, GBUF_NPR_SHADOW_STRENGTH_LAYER, rgb9e5_encode(npr_shadow_strengths));
   srt.write_header_data(out_texel, GBUF_NPR_DIRECT_GAIN_LAYER, rgb9e5_encode(npr_direct_gains));
   gbuf.header = npr_header.raw();
+#else
+  /* Preserve sub-UNORM closure weights for the camera's NPR Input. Probe and capture
+   * targets use their own header layout. */
+  if (pt_component_view(uni.pipeline_buf.draw_context)) {
+    for (uint i = 0u; i < 3u; i++) [[unroll]] {
+      if (pipe.closure_bin_count > i) [[static_branch]] {
+        srt.write_header_data(
+            out_texel, GBUF_NPR_COLOR_LAYER + int(i), rgb9e5_encode(gbuf_data.closure[i].color));
+      }
+    }
+  }
 #endif
 
   if (has_light_passes) {

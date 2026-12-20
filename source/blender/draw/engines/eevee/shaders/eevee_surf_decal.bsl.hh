@@ -242,7 +242,11 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
     DecalLobes base = {};
     DecalLobes paint = {};
     for (int i = 0; i < 3; i++) [[unroll]] {
-      base.insert(surface.read_bin(header, texel, uchar(i)));
+      ClosureUndetermined cl = surface.read_bin(header, texel, uchar(i));
+      if (pt_component_view(uni.pipeline_buf.draw_context) && cl.type != CLOSURE_NONE_ID) {
+        cl.color = rgb9e5_decode(imageLoad(surface.header_img, int3(texel, GBUF_NPR_COLOR_LAYER + i)).r);
+      }
+      base.insert(cl);
       paint.insert(result.closure[i]);
     }
     if (complete) {
@@ -276,6 +280,13 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   output_header.decal_response_set(header.decal_response());
   data.header = output_header.raw();
   surface.store(texel, data);
+  if (pt_component_view(uni.pipeline_buf.draw_context)) {
+    for (int i = 0; i < 3; i++) [[unroll]] {
+      imageStore(surface.header_img,
+                 int3(texel, GBUF_NPR_COLOR_LAYER + i),
+                 uint4(rgb9e5_encode(result.closure[i].color)));
+    }
+  }
 }
 
 [[fragment]] void surf_decal([[resource_table]] KernelGlobals &kg,

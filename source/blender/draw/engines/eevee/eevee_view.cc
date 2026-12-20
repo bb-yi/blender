@@ -229,8 +229,12 @@ void ShadingView::render()
   GBuffer &gbuf = inst_.gbuffer;
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainGBufferAcquire);
+    int header_layers = inst_.pipelines.deferred.header_layer_count();
+    if (inst_.pipelines.needs_pt_components) {
+      header_layers = max_ii(header_layers, GBUF_NPR_COLOR_LAYER + 3);
+    }
     gbuf.acquire(extent_,
-                 inst_.pipelines.deferred.header_layer_count(),
+                 header_layers,
                  inst_.pipelines.deferred.closure_layer_count(),
                  inst_.pipelines.deferred.normal_layer_count());
   }

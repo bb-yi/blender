@@ -46,6 +46,7 @@
 #define PT_DATA_FLAG_USE_RESTIR_GI (1u << 20u)
 #define PT_DATA_FLAG_RESET_RESTIR_GI (1u << 21u)
 #define PT_DATA_FLAG_USE_REGIR (1u << 22u)
+#define PT_DATA_FLAG_NPR_COMPONENTS (1u << 23u)
 
 #define PT_SHARC_CAPACITY (1u << 18u) /* 262,144 slots (~12MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 14u) /* 16,384 3D ReGIR cells (~1.75MB VRAM) */

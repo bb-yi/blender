@@ -345,6 +345,7 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, needs_lightprobe_sphere_passes(), DEFERRED_CAPTURE_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, motion_blur.postfx_enabled(), MOTION_BLUR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi(), FAST_GI_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, path_tracing.enabled(), PATH_TRACING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing(), RAYTRACING_SHADERS);
   SET_FLAG_FROM_TEST(
       shader_request, raytracing.use_hardware_tracing(), HARDWARE_RAYTRACING_SHADERS);
@@ -766,6 +767,7 @@ void Instance::end_sync()
     SET_FLAG_FROM_TEST(draw_context, is_image_render, DRAW_CONTEXT_IMAGE_RENDER);
     SET_FLAG_FROM_TEST(draw_context, is_playback, DRAW_CONTEXT_PLAYBACK);
     SET_FLAG_FROM_TEST(draw_context, is_navigating, DRAW_CONTEXT_NAVIGATING);
+    SET_FLAG_FROM_TEST(draw_context, pipelines.needs_pt_components, DRAW_CONTEXT_PT_COMPONENTS);
     if (assign_if_different(pipelines.data.draw_context, draw_context) && is_viewport()) {
       sampling.reset();
     }

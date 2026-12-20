@@ -3474,6 +3474,7 @@ void PathTracingModule::render(draw::View &view,
                    (use_sharc ? PT_DATA_FLAG_USE_SHARC : 0u) |
                    (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
                    (use_regir ? PT_DATA_FLAG_USE_REGIR : 0u) |
+                   (inst_.pipelines.needs_pt_components ? PT_DATA_FLAG_NPR_COMPONENTS : 0u) |
                    (use_dlss_rr ? PT_DATA_FLAG_DLSS_RR_MODE : 0u) |
                    ((new_session || sharc_reset_pending_) ? PT_DATA_FLAG_RESET_SHARC : 0u) |
                    ((lighting_reset || sharc_decay_pending_) ? PT_DATA_FLAG_DECAY_SHARC : 0u) |
@@ -3839,10 +3840,11 @@ void PathTracingModule::render(draw::View &view,
     }
     const bool force_raw_fallback = !denoised && !disable_nrd;
     if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
-      printf("PTDBG dispatch=%s trace=%dx%d denoiser=%s\n",
+      printf("PTDBG dispatch=%s trace=%dx%d components=%d denoiser=%s\n",
              active_rt == rt_pipeline_ ? "SER" : "Compute",
              trace_extent.x,
              trace_extent.y,
+             int(inst_.pipelines.needs_pt_components),
              denoised ? (use_dlss_rr ? "DLSS-RR" : "NRD") :
                         (force_raw_fallback ? "failed" : "off"));
       fflush(stdout);
