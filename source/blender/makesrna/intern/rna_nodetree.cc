@@ -2682,6 +2682,12 @@ static void rna_NodeTree_interface_update(bNodeTree *ntree, bContext *C)
 
 /* ******** NodeLink ******** */
 
+static void rna_NodeLink_is_muted_set(PointerRNA *ptr, bool value)
+{
+  auto &tree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bke::node_link_set_mute(tree, *ptr->data_as<bNodeLink>(), value);
+}
+
 static bool rna_NodeLink_is_hidden_get(PointerRNA *ptr)
 {
   bNodeLink *link = static_cast<bNodeLink *>(ptr->data);
@@ -15538,8 +15544,9 @@ static void rna_def_node_link(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "is_muted", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", NODE_LINK_MUTED);
+  RNA_def_property_boolean_funcs(prop, nullptr, "rna_NodeLink_is_muted_set");
   RNA_def_property_ui_text(prop, "Muted", "Link is muted and can be ignored");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, nullptr);
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_NodeTree_update");
 
   prop = RNA_def_property(srna, "from_node", PROP_POINTER, PROP_NONE);
   RNA_def_property_pointer_sdna(prop, nullptr, "fromnode");
