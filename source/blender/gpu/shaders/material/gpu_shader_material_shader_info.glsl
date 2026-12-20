@@ -4,6 +4,9 @@
 
 #include "gpu_shader_material_shader_info_shared.glsl"
 
+/* Surface samples hold unlit reflectance and emission. PT evaluates light at the ray hit,
+ * where the camera's light lists and shadow maps are not valid. */
+#ifndef MAT_PT_SURFACE
 bool shader_info_is_world_sun_light(uint light_index, LightData light, bool is_local)
 {
   if (is_local || !is_sun_light(light.type)) {
@@ -146,6 +149,7 @@ float4 shader_info_cached_shadow(uint light_index, float cache_eligible, int qua
 #endif
   return float4(-1.0f);
 }
+#endif
 
 [[node]]
 void node_shader_info_hardware_shadow(float primary_receiver, out float use_hardware_shadow)
@@ -166,6 +170,7 @@ void node_shader_info_hardware_shadow(float primary_receiver, out float use_hard
 #endif
 }
 
+#ifndef MAT_PT_SURFACE
 void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                             bool is_local,
                             float3 position,
@@ -426,6 +431,7 @@ float4 shader_info_ambient_lighting(KernelGlobals &kg, ShadingData &sd, float3 p
   return float4(max(ambient, float3(0.0f)), 1.0f);
 }
 #endif
+#endif /* !MAT_PT_SURFACE */
 
 [[node]]
 void node_shader_info(float3 position,
@@ -448,7 +454,7 @@ void node_shader_info(float3 position,
                       out float self_shadow,
                       out float cast_shadow)
 {
-#if defined(GPU_FRAGMENT_SHADER) && \
+#if defined(GPU_FRAGMENT_SHADER) && !defined(MAT_PT_SURFACE) && \
     (defined(MAT_DEFERRED) || defined(MAT_FORWARD) || defined(NPR_SHADER) || \
      defined(MAT_BAKE_COLOR) || (defined(MAT_DEPTH) && defined(MAT_MATERIAL_HW_SHADOW)))
 #  if defined(MAT_DEPTH)

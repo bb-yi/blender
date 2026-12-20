@@ -4,6 +4,7 @@
 
 #pragma once
 
+#ifndef MAT_PT_SURFACE
 float3 shader_info_decode_hardware_shadow(float4 result)
 {
   float visibility = saturate(dot(result.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
@@ -425,3 +426,4 @@ ShaderInfoShadowClassification shader_info_shadow_classified_visibility(KernelGl
                                                   stable_shadow_samples);
 }
 #endif
+#endif /* !MAT_PT_SURFACE */

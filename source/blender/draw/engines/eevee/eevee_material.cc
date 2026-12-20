@@ -1216,7 +1216,8 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
       else {
         mat.pt_surface = nullptr;
-        inst_.info_append_i18n("PT surface evaluation failed for material %s", blender_mat->id.name + 2);
+        inst_.info_append_i18n("PT surface evaluation failed for material {}",
+                               blender_mat->id.name + 2);
       }
     }
     if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_tracing() &&
