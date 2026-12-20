@@ -1,6 +1,7 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
 // SPDX-FileCopyrightText: 2026 Blender Authors
 //
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
@@ -13,15 +14,53 @@ struct PtDiffuseEvent {
   float3 color;
 };
 
-/* Isotropic random walk with a spectral mixture for free-flight sampling. The reduced
- * scattering length accounts for anisotropy. Use the van de Hulst albedo mapping from
- * Cycles' subsurface_random_walk_remap; apply surface albedo only once. */
+/* RGB adaptation of Cycles' subsurface_random_walk_remap in
+ * intern/cycles/kernel/integrator/subsurface_random_walk.h. The legacy fit by
+ * Wrenninge, Villemin and Hery is defined only for nonnegative anisotropy. */
+float3 pt_legacy_scatter_albedo(float3 albedo, float g)
+{
+  const float g2 = g * g;
+  const float g3 = g2 * g;
+  const float g4 = g3 * g;
+  const float g5 = g4 * g;
+  const float g6 = g5 * g;
+  const float g7 = g6 * g;
+
+  const float A = 1.8260523782f + -1.28451056436f * g + -1.79904629312f * g2 +
+                  9.19393289202f * g3 + -22.8215585862f * g4 + 32.0234874259f * g5 +
+                  -23.6264803333f * g6 + 7.21067002658f * g7;
+  const float B = 4.98511194385f +
+                  0.127355959438f *
+                      exp(31.1491581433f * g + -201.847017512f * g2 + 841.576016723f * g3 +
+                           -2018.09288505f * g4 + 2731.71560286f * g5 + -1935.41424244f * g6 +
+                           559.009054474f * g7);
+  const float C = 1.09686102424f + -0.394704063468f * g + 1.05258115941f * g2 +
+                  -8.83963712726f * g3 + 28.8643230661f * g4 + -46.8802913581f * g5 +
+                  38.5402837518f * g6 + -12.7181042538f * g7;
+  const float D = 0.496310210422f + 0.360146581622f * g + -2.15139309747f * g2 +
+                  17.8896899217f * g3 + -55.2984010333f * g4 + 82.065982243f * g5 +
+                  -58.5106008578f * g6 + 15.8478295021f * g7;
+  const float E = 4.23190299701f +
+                  0.00310603949088f *
+                      exp(76.7316253952f * g + -594.356773233f * g2 + 2448.8834203f * g3 +
+                           -5576.68528998f * g4 + 7116.60171912f * g5 + -4763.54467887f * g6 +
+                           1303.5318055f * g7);
+  const float F = 2.40602999408f + -2.51814844609f * g + 9.18494908356f * g2 +
+                  -79.2191708682f * g3 + 259.082868209f * g4 + -403.613804597f * g5 +
+                  302.85712436f * g6 + -87.4370473567f * g7;
+  float3 blend = sqrt(sqrt(albedo));
+  return lerp(A * pow(atan(B * albedo), C), D * pow(atan(E * albedo), F), blend);
+}
+
+/* Spectral free flight with a Henyey-Greenstein phase function. */
 PtDiffuseEvent pt_subsurface_walk(uint instance_id,
                                   float3 position,
                                   float3 normal,
                                   float3 geometric,
                                   float3 color,
                                   float3 radius,
+                                  float anisotropy,
+                                  bool legacy,
                                   float eps,
                                   inout PtRng rng)
 {
@@ -31,10 +70,23 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
   }
   const InstanceRecord inst = instance_buf[instance_id];
   const float3 albedo = saturate(color);
-  float3 s = 4.20863f * albedo - sqrt(9.59217f + 41.6808f * albedo + 17.7126f * albedo * albedo) + 4.09712f;
-  float3 alpha = saturate(1.0f - s * s);
+  float g = clamp(anisotropy, -0.99f, 0.99f);
+  float3 alpha;
   float3 sigma = 1.0f / max(radius, eps);
+  if (legacy && g >= 0.0f) {
+    alpha = pt_legacy_scatter_albedo(albedo, g);
+    sigma /= 1.0f - g;
+  }
+  else {
+    /* Van de Hulst mapping used by Cycles' current random walk. */
+    float3 s = 4.20863f * albedo - sqrt(9.59217f + 41.6808f * albedo +
+                                       17.7126f * albedo * albedo) + 4.09712f;
+    alpha = (1.0f - s * s) / (1.0f - g * s * s);
+  }
+  alpha = clamp(alpha, 0.0f, 0.999999f);
   float3 weight = color / max(albedo, 1e-5f);
+  weight *= min(alpha / 0.2f, 1.0f);
+  alpha = max(alpha, 0.2f);
   float3 dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -geometric);
   float3 origin = position - geometric * eps;
   result.color = float3(0.0f);
@@ -79,14 +131,14 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
       return result;
     }
     weight *= alpha;
-    float survival = min(pt_max3(weight), 0.95f);
-    if (survival <= 0.0f || rng.next() >= survival) {
-      break;
+    if (step >= 3u) {
+      float survival = min(pt_max3(weight), 0.99f);
+      if (survival <= 0.0f || rng.next() >= survival) {
+        break;
+      }
+      weight /= survival;
     }
-    weight /= survival;
-    float z = 1.0f - 2.0f * rng.next();
-    float phi = 2.0f * PT_PI * rng.next();
-    dir = float3(sqrt(saturate(1.0f - z * z)) * float2(cos(phi), sin(phi)), z);
+    dir = pt_sample_dual_hg(dir, g, g, 0.0f, rng);
   }
   return result;
 }

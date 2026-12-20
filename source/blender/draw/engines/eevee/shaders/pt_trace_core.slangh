@@ -277,6 +277,7 @@ static const uint PT_MAT_DOMINANT_SHIFT = 8u;
 static const uint PT_MAT_NESTED_SHIFT = 12u;
 static const uint PT_MAT_FLAG_PSD_EXCLUDE = (1u << 16u);
 static const uint PT_MAT_FLAG_BLOCK_MV = (1u << 17u);
+static const uint PT_MAT_FLAG_SSS_LEGACY = (1u << 18u);
 static const float PT_PI = 3.14159265358979323846f;
 static const float PT_INV_PI = 0.3183098861837907f;
 
@@ -3359,14 +3360,37 @@ float3 pt_trace_path(float3 orig,
       }
     }
 
+    /* A bounce has a single continuation. Select the surface or subsurface event once
+     * for both NEE and the next ray. Only the diffuse event can change position. */
+    bool at_exit = false;
     if (scatter) {
-      PtDiffuseEvent event = pt_subsurface_walk(h.inst_id, s.hp, s.n, s.off_n, s.diff_col,
-                                                s.mat.sss_params.rgb, s.eps, rng);
-      s.hp = event.position;
-      s.n = event.normal;
-      s.off_n = event.geometric;
-      s.diff_col = event.color;
-      wo = event.normal;
+      float surface = pt_luma(pt_approx_spec_integral_ggx(
+          s.f0, s.rough * s.rough, saturate(dot(wo, s.n)))) + s.mat.extra_params.x + s.trans;
+      float diffuse = pt_luma(s.diff_col);
+      float probability = clamp(diffuse / max(diffuse + surface, 1e-6f), 0.05f, 0.95f);
+      at_exit = rng.next() < probability;
+      if (at_exit) {
+        PtDiffuseEvent event = pt_subsurface_walk(h.inst_id, s.hp, s.n, s.off_n, s.diff_col,
+                                                  s.mat.sss_params.rgb, s.mat.sss_anisotropy,
+                                                  (s.mat.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u,
+                                                  s.eps, rng);
+        if (pt_max3(event.color) <= 0.0f) {
+          break;
+        }
+        throughput /= probability;
+        s.hp = event.position;
+        s.n = event.normal;
+        s.off_n = event.geometric;
+        s.diff_col = event.color;
+        s.f0 = float3(0.0f);
+        s.mat.extra_params.x = 0.0f;
+        s.rough = 1.0f;
+        wo = event.normal;
+      }
+      else {
+        throughput /= 1.0f - probability;
+        s.diff_col = float3(0.0f);
+      }
     }
     bool multi_light_nee = path_is_delta && (s.trans < 0.5f) && (s.rough >= 0.04f);
     bool allow_trans_shadow = (b <= 1u) || path_is_delta;
@@ -3389,7 +3413,16 @@ float3 pt_trace_path(float3 orig,
     accum += pt_clamp_luma(throughput * direct_b, path_b_cap);
 
     PtBsdfSample bs;
-    pt_sample_surface_bsdf(s, wo, dir, true, hero_wl, interior_list, rng, bs);
+    if (at_exit) {
+      bs = (PtBsdfSample)0;
+      bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), s.n);
+      bs.scatter_pdf = saturate(dot(s.n, bs.next_dir)) * PT_INV_PI;
+      bs.step_w = s.diff_col;
+      bs.alpha2 = bs.lobe_alpha2 = 1.0f;
+    }
+    else {
+      pt_sample_surface_bsdf(s, wo, dir, true, hero_wl, interior_list, rng, bs);
+    }
     cone.expand_from_pdf(bs.scatter_pdf);
 
     throughput = min(throughput * bs.step_w, float3(100.0f, 100.0f, 100.0f));
@@ -3419,9 +3452,9 @@ float3 pt_trace_path(float3 orig,
     }
     orig = bs.did_refract ? (s.hp - s.off_n * s.eps) : (s.hp + s.off_n * s.eps);
     dir = pt_safe_normalize(bs.next_dir, bs.did_refract ? -s.n : s.n);
-    prev_bsdf_pdf = bs.step_is_delta ?
-                        0.0f :
-                        pt_eval_bsdf_pdf(s.n, wo, dir, s.diff_col, s.f0, bs.alpha2);
+    prev_bsdf_pdf = at_exit ? bs.scatter_pdf :
+                    bs.step_is_delta ? 0.0f :
+                    pt_eval_bsdf_pdf(s.n, wo, dir, s.diff_col, s.f0, bs.alpha2);
     prev_alpha2 = bs.step_is_delta ? 0.0f : clamp(bs.lobe_alpha2, 0.0f, 0.9606f);
   }
   return accum;
@@ -3674,6 +3707,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float tracked_hist_age = 0.0f;
   uint p_inst_id = 0xFFFFFFFFu;
   float4 sss_params = float4(0.0f);
+  float sss_anisotropy = 0.0f;
+  bool sss_legacy = false;
   {
     PathTracingAux pre_aux = out_aux_buf[aux_index];
     prev_disoccluded = (pre_aux.diff_factor.x > 0.5f);
@@ -3717,6 +3752,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
         prim_mid = p_inst.material_offset + p_prim.material_id;
         if (prim_mid < pt.material_count) {
           MaterialRecord pm = material_buf[prim_mid];
+          sss_anisotropy = pm.sss_anisotropy;
+          sss_legacy = (pm.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u;
           prim_thin = prim_thin || ((pm.flags & PT_MAT_FLAG_THIN_WALLED) != 0u);
           prim_disp = pm.dispersion_inv_abbe;
           prim_prio = (pm.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
@@ -3910,7 +3947,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   PtDiffuseEvent diffuse_event = {hit_p, n, prim_off_n, diff_col};
   if (scatter) {
     diffuse_event = pt_subsurface_walk(p_inst_id, hit_p, n, prim_off_n, diff_col,
-                                       sss_params.rgb, eps, rng);
+                                       sss_params.rgb, sss_anisotropy, sss_legacy, eps, rng);
     eval_sun_shadow = true;
   }
 

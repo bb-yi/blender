@@ -668,6 +668,7 @@ struct ExtractedMaterial {
   float3 subsurface_radius = float3(1.0f, 0.2f, 0.1f);
   float subsurface_scale = 0.005f;
   float subsurface_anisotropy = 0.0f;
+  bool subsurface_legacy = false;
   float thin_film_thickness = 0.0f;
   float thin_film_ior = 1.33f;
   float alpha = 1.0f;
@@ -889,6 +890,8 @@ void extract_surface_node(const bNode *node,
     }
     out.subsurface_anisotropy = std::clamp(
         eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), -1.0f, 1.0f);
+    out.subsurface_legacy = node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
+                            node->custom2 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY;
 
     out.thin_film_thickness = std::max(
         eval_float_socket(*node, "Thin Film Thickness", 0.0f, cache), 0.0f);
@@ -1033,11 +1036,23 @@ void extract_surface_node(const bNode *node,
       out.sheen_weight = m1.sheen_weight * (1.0f - fac) + m2.sheen_weight * fac;
       out.sheen_roughness = m1.sheen_roughness * (1.0f - fac) + m2.sheen_roughness * fac;
       out.sheen_tint = m1.sheen_tint * (1.0f - fac) + m2.sheen_tint * fac;
-      out.subsurface_weight = m1.subsurface_weight * (1.0f - fac) + m2.subsurface_weight * fac;
       out.alpha = m1.alpha * (1.0f - fac) + m2.alpha * fac;
       out.emission = m1.emission * (1.0f - fac) + m2.emission * fac;
       out.dispersion_inv_abbe = m1.dispersion_inv_abbe * (1.0f - fac) +
                                 m2.dispersion_inv_abbe * fac;
+    }
+    const float scatter1 = m1.subsurface_weight * (is_add ? 1.0f : 1.0f - fac);
+    const float scatter2 = m2.subsurface_weight * (is_add ? 1.0f : fac);
+    out.subsurface_weight = std::min(scatter1 + scatter2, 1.0f);
+    if (out.subsurface_weight > 0.0f) {
+      const float blend = scatter2 / (scatter1 + scatter2);
+      out.subsurface_radius = math::interpolate(m1.subsurface_radius * m1.subsurface_scale,
+                                                m2.subsurface_radius * m2.subsurface_scale,
+                                                blend);
+      out.subsurface_scale = 1.0f;
+      out.subsurface_anisotropy = math::interpolate(
+          m1.subsurface_anisotropy, m2.subsurface_anisotropy, blend);
+      out.subsurface_legacy = blend < 0.5f ? m1.subsurface_legacy : m2.subsurface_legacy;
     }
     const bool pick_m1 = (fac < 0.5f);
     out.base_color_tex = (pick_m1 && m1.base_color_tex.image) ?
@@ -2271,6 +2286,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
       if (em.subsurface_weight * (1.0f - em.transmission) * (1.0f - em.metallic) > 0.01f) {
         mat_flags |= PT_MAT_FLAG_HAS_SSS;
+        if (em.subsurface_legacy) {
+          mat_flags |= PT_MAT_FLAG_SSS_LEGACY;
+        }
       }
       if (em.alpha_tex.image != nullptr) {
         mat_flags |= PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSPARENT_SHADOW;

@@ -28,6 +28,7 @@
 #define PT_MAT_NESTED_SHIFT 12u
 #define PT_MAT_FLAG_PSD_EXCLUDE (1u << 16u)
 #define PT_MAT_FLAG_BLOCK_MV (1u << 17u)
+#define PT_MAT_FLAG_SSS_LEGACY (1u << 18u)
 
 /* PathTracingData::pad0 标志位（低位保留给 debug_flags）。 */
 #define PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW (1u << 6u)
