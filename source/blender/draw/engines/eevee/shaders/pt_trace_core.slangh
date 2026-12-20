@@ -2868,7 +2868,8 @@ bool pt_decode_hit_surface(PtHit h,
   s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
   s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
 
-  bool need_uv = full_shade || (s.mat.tex_indices0.x >= 0) || (s.mat.tex_indices1.y >= 0) ||
+  bool need_uv = full_shade || (s.mat.tex_indices0.x >= 0) || (s.mat.tex_indices1.x >= 0) ||
+                 (s.mat.tex_indices1.y >= 0) ||
                  ((s.mat.flags & PT_MAT_FLAG_IS_HAIR) != 0u);
   float2 hit_uv = float2(0.0f, 0.0f);
   float tri_lod = 0.0f;
@@ -2941,12 +2942,12 @@ bool pt_decode_hit_surface(PtHit h,
       float4 ttex = pt_sample_mat_tex(s.mat.tex_indices1.z, hit_uv, tri_lod, cone_width, ndotd);
       s.trans = saturate(pt_pick_channel(ttex, (ch_pack >> 12) & 0xF));
     }
-    if (s.mat.tex_indices1.x >= 0) {
-      s.mat_emis *=
-          pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
-    }
   }
 
+  /* Reduced PSR hits still contribute radiance, including off-camera emitters. */
+  if (s.mat.tex_indices1.x >= 0) {
+    s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
+  }
   pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis);
   float coat_w = full_shade ? clamp(s.mat.extra_params.x, 0.0f, 1.0f) : 0.0f;
   float3 coat_tint = max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f));

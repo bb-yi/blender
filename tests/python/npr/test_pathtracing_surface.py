@@ -132,6 +132,12 @@ def run(path):
     tree.links.new(texture.outputs['Color'], shader.inputs['Emission Color'])
     image_contrast = contrast(render(scene, path, 4))
     assert image_contrast > 1.2, image_contrast
+    # Mirror replacement uses the reduced hit decoder and must preserve emission UVs.
+    eevee.pathtracing_use_psr = True
+    replaced = contrast(render(scene, path, 4))
+    print('PT_MIRROR_PSR', image_contrast, replaced, flush=True)
+    np.testing.assert_allclose(replaced, image_contrast, rtol=0.05)
+    eevee.pathtracing_use_psr = False
     tree.links.remove(shader.inputs['Emission Color'].links[0])
     shader.inputs['Emission Color'].default_value = (1, 1, 1, 1)
     tree.links.new(checker.outputs['Fac'], shader.inputs['Emission Strength'])
