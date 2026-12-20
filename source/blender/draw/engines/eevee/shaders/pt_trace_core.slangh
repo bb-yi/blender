@@ -1520,11 +1520,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       float3 diff_col,
                                       float3 spec_col,
                                       float roughness,
-                                      float3 cam_pos,
                                       uint2 px,
                                       float eps,
                                       bool eval_sun_shadow,
-                                      bool boost_disoccluded,
                                       inout PtRng rng)
 {
   PtDirectResult res;
@@ -1872,8 +1870,11 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float vdoth_n = saturate(dot(wo, hv));
         float3 spec_f = pt_multi_scatter_specular(a, ndotv, spec_col) * pt_fresnel_schlick(spec_col, vdoth_n);
         float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
-        float mis_nee = pt_direct_mis(wl, win_wi, win_sdist,
-                                      pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2));
+        /* A direct-only render has no competing continuation from the camera hit. */
+        float mis_nee = pt.max_bounces > 1u ?
+                            pt_direct_mis(wl, win_wi, win_sdist,
+                                          pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2)) :
+                            1.0f;
         float3 w_base = str * win_irrad * ndotl * mis_nee;
         pt_accumulate_visibility(res, win_irrad * ndotl * mis_nee *
                                      (diff_col * PT_INV_PI * wl.influence_shadow.x +
@@ -2353,8 +2354,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
                              float coat_roughness,
                              bool multi_light_nee,
                              bool allow_trans_shadow,
-                             float3 cam_pos,
-                             uint2 px,
+                             bool can_reach_emitter,
                              float eps,
                              inout PtRng rng)
 {
@@ -2398,8 +2398,12 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     uint win_lid;
     float3 win_wi, win_irrad;
     float win_sdist;
-    if (pt_resample_lights(hit_p, n, false, eps, rng,
-                           win_lid, win_wi, win_irrad, win_sdist)) {
+    /* A connection to an emissive triangle consumes the same segment as a BSDF hit.
+     * Analytic lights have no intersectable geometry and remain direct at the last hit. */
+    if ((can_reach_emitter || nlights > pt.sun_light_count) &&
+        pt_resample_lights(hit_p, n, false, eps, rng,
+                           win_lid, win_wi, win_irrad, win_sdist) &&
+        (can_reach_emitter || win_lid < nlights)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
                        pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
@@ -3323,12 +3327,12 @@ float3 pt_trace_path(float3 orig,
     /* 保护玻璃后表面（glass_bonus > 0）与锐利镜面路径（path_is_delta）不误读粗体素，其余 b>=1 全部开放 */
     const bool scatter = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u && s.mat.sss_params.w > 0.0f &&
                          pt_max3(s.diff_col) > 0.0f && rng.next() < s.mat.sss_params.w;
+    const bool is_last_b = (b + 1u >= max_bounces) || (diff_bounces + 1u >= max_diff_b);
     bool sharc_path_ok = !scatter && !path_is_delta && (glass_bonus == 0u);
     if (use_sharc && sharc_diff && sharc_path_ok) {
       float eff_scale = pt_sharc_eff_scale();
       int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
       float q_vsz = pt_sharc_voxel_size(q_lvl, eff_scale);
-      bool is_last_b = (b + 1u >= max_bounces) || (diff_bounces + 1u >= max_diff_b);
 
       /* 对齐 NVIDIA-RTX/SHARC AGENTS.md：步长 > 体素对角线 (sqrt(3)) 且扩散 footprint > 体素；
        * 对高速转镜头新露出暗部放宽 b==1 门槛，优先接入世界空间已收敛的高置信体素（req_samp>=12） */
@@ -3406,8 +3410,7 @@ float3 pt_trace_path(float3 orig,
                                             coat_r,
                                             multi_light_nee,
                                             allow_trans_shadow,
-                                            cam_pos,
-                                            px,
+                                            !is_last_b,
                                             s.eps,
                                             rng);
     accum += pt_clamp_luma(throughput * direct_b, path_b_cap);
@@ -3977,7 +3980,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           exit_lobe ? diffuse_event.color : (scatter ? float3(0.0f) : psr_diff),
           exit_lobe ? float3(0.0f) : psr_spec,
           exit_lobe ? 1.0f : psr_rough,
-          cam_pos, px, psr_eps, psr_replaced || eval_sun_shadow, is_disoccluded, rng);
+          px, psr_eps, psr_replaced || eval_sun_shadow, rng);
       if (!exit_lobe) {
         d_res = light;
       }
@@ -4951,7 +4954,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     }
 
     float3 direct_b = pt_eval_bounce_direct(
-        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), cam_pos, px, s.eps, rng);
+        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), b < 4u, s.eps, rng);
 
     /* 官方 SHaRC 自举（Bootstrapping）：b>=2 且步长足够时直接读取上帧已收敛缓存截断，大幅压低训练方差 */
     if (b >= 2u && sharc_diff) {
@@ -5044,7 +5047,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     if (rough0 >= 0.35f && pt_max3(diff0) > 0.05f) {
       float r0_sh = max(rough0, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
       float3 direct_0 = pt_eval_bounce_direct(
-          hit_p, n0, wo0, diff0, float3(0.0f, 0.0f, 0.0f), r0_sh, 0.0f, 0.03f, false, true, cam_pos, px, eps0, rng);
+          hit_p, n0, wo0, diff0, float3(0.0f), r0_sh, 0.0f, 0.03f, false, true, true, eps0, rng);
       float3 demod_0 = max(diff0, float3(0.05f, 0.05f, 0.05f));
       float3 rad_0 = pt_clamp_luma(direct_0 + diff0 * accum_out, sharc_b_cap2);
       float3 demod_out_0 = pt_clamp_luma(rad_0 / demod_0, sharc_lim);
