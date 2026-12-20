@@ -904,7 +904,7 @@ struct GHOST_InstanceVK {
     }
 
     /* VK_NV_ray_tracing_invocation_reorder / VK_EXT_ray_tracing_invocation_reorder. */
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV
+#ifdef VK_NV_ray_tracing_invocation_reorder
     VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV ser_nv_query = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
     if (device.extensions.is_enabled("VK_NV_ray_tracing_invocation_reorder")) {
@@ -917,7 +917,7 @@ struct GHOST_InstanceVK {
       }
     }
 #endif
-#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT
+#ifdef VK_EXT_ray_tracing_invocation_reorder
     VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT ser_ext_query = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT};
     if (device.extensions.is_enabled("VK_EXT_ray_tracing_invocation_reorder")) {
@@ -2122,13 +2122,15 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
         /* Vulkan 1.3 promoted device extensions, enabled for OpenXR usage. */
         VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
 
-        /* Vulkan 1.4 promoted device extensions, enabled for OpenXR usage. */
-        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
-
         /* Has been promoted to VK_EXT_debug_utils */
         VK_EXT_DEBUG_MARKER_EXTENSION_NAME});
 #endif
 
+    /* Push descriptors are also used by OpenXR. NGX needs the NVX extensions at device
+     * creation, before the first per-view DLSS Ray Reconstruction feature is allocated. */
+    optional_device_extensions.append(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    optional_device_extensions.append(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
+    optional_device_extensions.append(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);

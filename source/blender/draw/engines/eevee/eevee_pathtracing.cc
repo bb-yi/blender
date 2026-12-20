@@ -3463,14 +3463,8 @@ bool PathTracingModule::use_dlss_rr_get() const
   const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
                                 inst_.scene->eevee.pathtracing_denoiser_backend :
                                 PATHTRACING_EEVEE_DENOISER_AUTO;
-  const bool dlss_supported = gpu::dlss_rr_is_supported();
-  if (denoiser_pref == PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
-    return dlss_supported;
-  }
-  if (denoiser_pref == PATHTRACING_EEVEE_DENOISER_AUTO) {
-    return dlss_supported;
-  }
-  return false;
+  return ELEM(denoiser_pref, PATHTRACING_EEVEE_DENOISER_DLSS_RR, PATHTRACING_EEVEE_DENOISER_AUTO) &&
+         gpu::dlss_rr_is_supported();
 }
 
 int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
@@ -4008,7 +4002,8 @@ void PathTracingModule::render(draw::View &view,
 
   gpu::RTPipeline *active_rt = nullptr;
 #ifdef WITH_EEVEE_PT_SER
-  const bool use_ser = want_ser && GPU_rt_pipeline_support();
+  /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
+  const bool use_ser = want_ser && GPU_ser_nv_support();
   if (use_ser) {
     if (rt_pipeline_ == nullptr) {
       rt_pipeline_ = gpu::GPU_rt_pipeline_create(

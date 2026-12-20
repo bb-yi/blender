@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -37,7 +39,7 @@ struct DlssState {
   int out_w = 0, out_h = 0;
   int preset = -1;
   bool auto_exp = true;
-  bool create_failed = false;
+  std::atomic<bool> failed = false;
 };
 
 static bool g_ngx_inited = false;
@@ -95,24 +97,15 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 {
   const DlssPayload *p = static_cast<const DlssPayload *>(user_data);
   DlssState *st = p->state;
-  const bool need_create = (st->handle == nullptr || st->trace_w != p->trace_w ||
-                            st->trace_h != p->trace_h || st->out_w != p->out_w ||
-                            st->out_h != p->out_h || st->preset != p->preset ||
-                            st->auto_exp != p->auto_exp);
+  const bool need_create = st->handle == nullptr;
   NVSDK_NGX_Parameter *params = nullptr;
-  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
-    st->create_failed = true;
-    st->trace_w = p->trace_w;
-    st->trace_h = p->trace_h;
-    st->out_w = p->out_w;
-    st->out_h = p->out_h;
+  const NVSDK_NGX_Result allocation = NVSDK_NGX_VULKAN_AllocateParameters(&params);
+  if (NVSDK_NGX_FAILED(allocation)) {
+    fprintf(stderr, "DLSS-RR parameter allocation failed: 0x%08x\n", unsigned(allocation));
+    st->failed = true;
     return;
   }
   if (need_create) {
-    if (st->handle != nullptr) {
-      NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
-      st->handle = nullptr;
-    }
     params->Set(NVSDK_NGX_Parameter_Width, p->trace_w);
     params->Set(NVSDK_NGX_Parameter_Height, p->trace_h);
     params->Set(NVSDK_NGX_Parameter_OutWidth, p->out_w);
@@ -171,26 +164,12 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
     params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
     params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
-    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_CreateFeature(
-            vk_cmd, NVSDK_NGX_Feature_RayReconstruction, params, &st->handle)))
-    {
-      st->create_failed = false;
-      st->trace_w = p->trace_w;
-      st->trace_h = p->trace_h;
-      st->out_w = p->out_w;
-      st->out_h = p->out_h;
-      st->preset = p->preset;
-      st->auto_exp = p->auto_exp;
-    }
-    else {
+    const NVSDK_NGX_Result creation = NVSDK_NGX_VULKAN_CreateFeature(
+        vk_cmd, NVSDK_NGX_Feature_RayReconstruction, params, &st->handle);
+    if (NVSDK_NGX_FAILED(creation)) {
+      fprintf(stderr, "DLSS-RR feature creation failed: 0x%08x\n", unsigned(creation));
       st->handle = nullptr;
-      st->create_failed = true;
-      st->trace_w = p->trace_w;
-      st->trace_h = p->trace_h;
-      st->out_w = p->out_w;
-      st->out_h = p->out_h;
-      st->preset = p->preset;
-      st->auto_exp = p->auto_exp;
+      st->failed = true;
     }
   }
   if (st->handle != nullptr) {
@@ -268,7 +247,16 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     dep_pre.pMemoryBarriers = &pre_b;
     funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
 
-    NVSDK_NGX_VULKAN_EvaluateFeature(vk_cmd, st->handle, params, nullptr);
+    const NVSDK_NGX_Result evaluation = NVSDK_NGX_VULKAN_EvaluateFeature(
+        vk_cmd, st->handle, params, nullptr);
+    if (NVSDK_NGX_FAILED(evaluation)) {
+      fprintf(stderr, "DLSS-RR evaluation failed: 0x%08x\n", unsigned(evaluation));
+      st->failed = true;
+    }
+    else if (need_create && std::getenv("EEVEE_PT_DEBUG_RESET")) {
+      printf("PTDBG NGX DLSS-RR evaluated %dx%d -> %dx%d\n",
+             p->trace_w, p->trace_h, p->out_w, p->out_h);
+    }
 
     VkMemoryBarrier2 post_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     post_b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
@@ -313,20 +301,29 @@ bool dlss_rr_denoise(const DlssRrInput &input)
     st->key = input.viewport_id;
     g_dlss_states->push_back(st);
   }
-  if (st->trace_w == input.trace_width && st->trace_h == input.trace_height &&
-      st->out_w == input.out_width && st->out_h == input.out_height &&
-      st->preset == input.preset && st->auto_exp == input.auto_exposure && st->create_failed)
-  {
-    return false;
-  }
   if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
       st->out_w != input.out_width || st->out_h != input.out_height ||
       st->preset != input.preset || st->auto_exp != input.auto_exposure)
   {
-    st->create_failed = false;
-    if (st->handle) {
-      GPU_finish(); // 宽高、Preset 或 AutoExp 切换时等待在途命令完成后再重建特征
+    /* Only the submitting thread owns the configuration. Wait for any pending creation
+     * before replacing the handle, including when its first callback has yet to run. */
+    if (st->trace_w != 0) {
+      GPU_finish();
+      if (st->handle) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
+        st->handle = nullptr;
+      }
     }
+    st->failed = false;
+    st->trace_w = input.trace_width;
+    st->trace_h = input.trace_height;
+    st->out_w = input.out_width;
+    st->out_h = input.out_height;
+    st->preset = input.preset;
+    st->auto_exp = input.auto_exposure;
+  }
+  if (st->failed) {
+    return false;
   }
   DlssPayload *p = new DlssPayload();
   p->state = st;
@@ -392,8 +389,8 @@ void dlss_rr_destroy_viewport(const void *viewport_id)
 {
   for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
     if ((*it)->key == viewport_id) {
+      GPU_finish();
       if ((*it)->handle) {
-        GPU_finish();
         NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
       }
       delete *it;
