@@ -1106,11 +1106,20 @@ static bool npr_tree_reads_background(const bNodeTree *tree,
   return false;
 }
 
+bool ForwardPipeline::reads_background(blender::Material *material)
+{
+  return background_readers_.lookup_or_add_cb(material, [&]() {
+    Set<const bNodeTree *> visited;
+    return npr_tree_reads_background(npr_tree_get_from_mat(material), visited);
+  });
+}
+
 void ForwardPipeline::sync()
 {
   profile_enabled_ = std::getenv("BLENDER_NPR_FORWARD_REFRACTION_DEBUG") != nullptr;
   layers_.clear();
   max_consumer_layer_ = -32769;
+  background_readers_.clear();
   layered_active_ = false;
   volume_resolved_ = background_resolved_ = coverage_enabled_ = false;
   coverage_ref_ = nullptr;
@@ -1139,8 +1148,7 @@ void ForwardPipeline::sync()
       {
         continue;
       }
-      Set<const bNodeTree *> visited;
-      if (npr_tree_reads_background(npr_tree_get_from_mat(mat), visited)) {
+      if (reads_background(mat)) {
         max_consumer_layer_ = std::max(max_consumer_layer_, int(ob->refraction_layer_index));
       }
     }
@@ -1319,7 +1327,7 @@ void ForwardPipeline::snapshot_background()
   background_depth_ = inst_.hiz_buffer.front.ref_tx_;
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
                      GPU_BARRIER_FRAMEBUFFER);
-  background_resolved_ = true;
+  background_resolved_ = volume_resolved_;
   profile_snapshots_++;
   profile_memory();
 }
@@ -2913,7 +2921,11 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   }
   if (inst_.path_tracing.enabled()) {
     /* Keep the camera GBuffer alive until PT has evaluated lighting and transmission. */
-    inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
+    npr_background_depth_tx_ = inst_.pipelines.forward.background_depth();
+    if (!npr_background_depth_tx_) {
+      npr_background_depth_tx_ = inst_.hiz_buffer.back.ref_tx_;
+    }
+    radiance_back_tx_ = radiance_behind_tx_;
     return nullptr;
   }
   inst_.lights.eval_light_shaders(render_view, extent);
@@ -3079,10 +3091,6 @@ gpu::Texture *DeferredLayer::render(View &main_view,
 void DeferredLayer::render_npr(View &render_view, Framebuffer &combined_fb, int2 extent)
 {
   RenderBuffers &rb = inst_.render_buffers;
-  if (inst_.path_tracing.enabled()) {
-    npr_background_depth_tx_ = inst_.hiz_buffer.back.ref_tx_;
-    radiance_back_tx_ = dummy_black;
-  }
   if (!npr_ps_.is_empty() || !local_images_.is_empty()) {
     shader_info_hardware_shadow_layers_ = *inst_.raytracing.hardware_shadow_ready() ?
                                              inst_.lights.hardware_shadow_layer_count() : 0;
@@ -3328,8 +3336,6 @@ void DeferredPipeline::begin_sync()
                          inst_.v3d->shading.stencil_preview_source == V3D_STENCIL_PREVIEW_SNAPSHOT;
   early_stencil_ps_.init();
   stencil_snapshot_ps_.init();
-  use_combined_lightprobe_eval = !inst_.raytracing.use_raytracing() ||
-                                 inst_.path_tracing.enabled();
   opaque_layer_.begin_sync();
   refraction_layers_.clear();
 }
@@ -3601,6 +3607,28 @@ PassMain::Sub *PipelineModule::material_add(Object *ob,
   return nullptr;
 }
 
+int DeferredPipeline::header_layer_count() const
+{
+  int count = opaque_layer_.header_layer_count();
+  for (const auto &[index, layer] : refraction_layers_) {
+    count = max_ii(count, layer->header_layer_count());
+  }
+  /* Render Texture captures and the main view share the same camera material shaders. */
+  return inst_.pipelines.needs_pt_components ? max_ii(count, GBUF_NPR_COLOR_LAYER + 3) : count;
+}
+
+DeferredLayer &DeferredPipeline::layer_for(blender::Material *material, const short index)
+{
+  /* PT traces physical glass in the main GBuffer. Only an explicit NPR background read
+   * requires a separate ordered draw. Depth, stencil, shell and shading must agree. */
+  if ((material->blend_flag & MA_BL_SS_REFRACTION) && inst_.raytracing.use_raytracing() &&
+      (!inst_.path_tracing.enabled() || inst_.pipelines.forward.reads_background(material)))
+  {
+    return get_refraction_layer(index);
+  }
+  return opaque_layer_;
+}
+
 PassMain::Sub *DeferredPipeline::prepass_add(blender::Material *blender_mat,
                                              const SurfaceDrawState &draw_state,
                                              GPUMaterial *gpumat,
@@ -3609,14 +3637,8 @@ PassMain::Sub *DeferredPipeline::prepass_add(blender::Material *blender_mat,
                                              bool hide_from_raycast,
                                              bool force_write_id)
 {
-  /* Shell depth and shading belong to the same refraction layer as their owner. */
-  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
-      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
-    return get_refraction_layer(refraction_layer)
-        .prepass_add(draw_state, gpumat, has_motion, hide_from_raycast, force_write_id);
-  }
-  return opaque_layer_.prepass_add(
-      draw_state, gpumat, has_motion, hide_from_raycast, force_write_id);
+  return layer_for(blender_mat, refraction_layer)
+      .prepass_add(draw_state, gpumat, has_motion, hide_from_raycast, force_write_id);
 }
 
 PassMain::Sub *DeferredPipeline::material_add(blender::Material *blender_mat,
@@ -3624,11 +3646,7 @@ PassMain::Sub *DeferredPipeline::material_add(blender::Material *blender_mat,
                                               GPUMaterial *gpumat,
                                               short refraction_layer)
 {
-  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
-      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
-    return get_refraction_layer(refraction_layer).material_add(blender_mat, draw_state, gpumat);
-  }
-  return opaque_layer_.material_add(blender_mat, draw_state, gpumat);
+  return layer_for(blender_mat, refraction_layer).material_add(blender_mat, draw_state, gpumat);
 }
 
 PassMain::Sub *DeferredPipeline::stencil_add(blender::Material *blender_mat,
@@ -3637,25 +3655,18 @@ PassMain::Sub *DeferredPipeline::stencil_add(blender::Material *blender_mat,
                                              bool has_motion,
                                              bool force_write_id)
 {
-  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
-      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
-    return get_refraction_layer(refraction_layer).stencil_add(
-        blender_mat, gpumat, has_motion, force_write_id);
-  }
-  return opaque_layer_.stencil_add(blender_mat, gpumat, has_motion, force_write_id);
+  return layer_for(blender_mat, refraction_layer)
+      .stencil_add(blender_mat, gpumat, has_motion, force_write_id);
 }
 
 PassMain::Sub *DeferredPipeline::npr_add(blender::Material *blender_mat,
                                          GPUMaterial *gpumat,
                                          short refraction_layer)
 {
-  if (!inst_.path_tracing.enabled() && !use_combined_lightprobe_eval &&
-      (blender_mat->blend_flag & MA_BL_SS_REFRACTION)) {
-    return get_refraction_layer(refraction_layer).npr_add(blender_mat, gpumat);
-  }
-  opaque_layer_.has_screen_displace_ |= bool(GPU_material_npr_features_get(gpumat) &
-                                             GPU_MAT_NPR_SCREEN_DISPLACE);
-  return opaque_layer_.npr_add(blender_mat, gpumat);
+  DeferredLayer &layer = layer_for(blender_mat, refraction_layer);
+  layer.has_screen_displace_ |= bool(GPU_material_npr_features_get(gpumat) &
+                                     GPU_MAT_NPR_SCREEN_DISPLACE);
+  return layer.npr_add(blender_mat, gpumat);
 }
 
 bool DeferredPipeline::use_scene_final_hardware_specular() const
@@ -3763,11 +3774,6 @@ void DeferredPipeline::render_dlss_guides(View &view, Framebuffer &framebuffer)
   }
 }
 
-void DeferredPipeline::render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent)
-{
-  opaque_layer_.render_npr(render_view, combined_fb, extent);
-}
-
 void DeferredPipeline::render(View &main_view,
                               View &render_view,
                               Framebuffer &prepass_fb,
@@ -3777,12 +3783,19 @@ void DeferredPipeline::render(View &main_view,
                               RayTraceBuffer &rt_buffer_opaque_layer,
                               RayTraceBuffer &rt_buffer_refract_layer,
                               bool &volume_compute_done,
-                              bool scene_final_hardware_specular)
+                              bool scene_final_hardware_specular,
+                              const float2 camera_jitter)
 {
   inst_.render_buffers.raycast_use_prepass();
   inst_.pipelines.forward.begin_view();
   inst_.outline_shell.render(render_view, extent);
   gpu::Texture *feedback_tx = nullptr;
+  const bool pt = inst_.path_tracing.enabled();
+  const bool capture = inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE;
+  if (pt && opaque_layer_.closure_count_ == 0) {
+    /* No GBuffer draw to clear pooled headers before tracing the world. */
+    inst_.gbuffer.header_tx.clear(uint4(0));
+  }
 
   GPU_debug_group_begin("Deferred.Opaque");
   {
@@ -3798,10 +3811,19 @@ void DeferredPipeline::render(View &main_view,
                                        volume_compute_done,
                                        true,
                                        scene_final_hardware_specular);
+    if (pt) {
+      /* Freeze the traced camera result, including NPR rewrites, before drawing backgrounds
+       * and refractors. A Render Texture must never advance the main camera's history. */
+      if (!capture) {
+        inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter);
+      }
+      opaque_layer_.render_npr(render_view, combined_fb, extent);
+      inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
+    }
   }
   GPU_debug_group_end();
 
-  if (feedback_tx == nullptr && !refraction_layers_.empty()) {
+  if (!pt && feedback_tx == nullptr && !refraction_layers_.empty()) {
     /* An empty opaque layer has no feedback output, but NPR Refraction still needs the actual
      * background that precedes the first refraction layer. Seed the existing opaque feedback only
      * after rendering the opaque layer so its ray-tracing inputs keep their original semantics. */
@@ -3823,7 +3845,14 @@ void DeferredPipeline::render(View &main_view,
                                             transparent,
                                             combined_fb,
                                             extent);
+    }
+    if (pt || inst_.pipelines.forward.layered_active()) {
+      /* Legacy mode excludes Forward draws, but still needs the previous Deferred color and
+       * its matching depth, including for the first layer over an empty world. */
       inst_.pipelines.forward.snapshot_background();
+    }
+    if (pt) {
+      feedback_tx = inst_.pipelines.forward.background_color();
     }
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredRefract);
     feedback_tx = layer->render(main_view,
@@ -3835,6 +3864,14 @@ void DeferredPipeline::render(View &main_view,
                                 rt_buffer_refract_layer,
                                 feedback_tx,
                                 volume_compute_done);
+    if (pt) {
+      if (!capture && layer->closure_count_ > 0) {
+        inst_.path_tracing.render_refraction_layer(
+            render_view, combined_fb, layer->use_raytracing_);
+      }
+      layer->render_npr(render_view, combined_fb, extent);
+      inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
+    }
   }
   GPU_debug_group_end();
 }

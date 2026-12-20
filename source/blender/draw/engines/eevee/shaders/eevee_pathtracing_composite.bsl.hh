@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "eevee_gbuffer_types.bsl.hh"
 #include "eevee_pathtracing_shared.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
@@ -21,6 +22,7 @@ struct CompositeFragOut {
 
 struct CompositeResources {
   [[sampler(0)]] const sampler2D primary_tx;
+  [[sampler(1)]] const usampler2DArray header_tx;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
@@ -105,6 +107,13 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
                                  [[out]] CompositeFragOut &frag_out)
 {
   const int2 texel = int2(frag_co.xy);
+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+    const uint header = texelFetch(srt.header_tx, int3(texel, 0), 0).r;
+    if (gbuffer::Header::from_data(header).is_empty()) {
+      frag_out.color = texelFetch(srt.primary_tx, texel, 0);
+      return;
+    }
+  }
   const int2 extent = imageSize(srt.out_composed_img).xy;
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
   const int2 denoise_extent = imageSize(srt.in_denoised_img).xy;
@@ -128,7 +137,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
   const bool is_sky = abs(viewz) >= srt.denoising_range;
   const bool force_raw = (srt.raw_only != 0.0f) ||
-                         ((srt.pathtracing_data.pad0 & (1u << 19u)) != 0u);
+                         ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RAW_ONLY) != 0u);
 
   /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
   const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);

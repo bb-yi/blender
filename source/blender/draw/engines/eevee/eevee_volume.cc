@@ -164,8 +164,21 @@ void VolumeModule::object_sync(const ObjectHandle &ob_handle,
   }
 }
 
+bool VolumeModule::use_raster_volume() const
+{
+  return !inst_.path_tracing.enabled() || inst_.pipelines.forward.has_surface_draws() ||
+         inst_.pipelines.deferred.has_refraction_layers() ||
+         (inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
+}
+
 bool VolumeModule::will_enable() const
 {
+  const SceneEEVEE &eevee = inst_.scene->eevee;
+  if (inst_.path_tracing.enabled() && eevee.pathtracing_feature_initialized &&
+      !(eevee.pathtracing_feature_flags & PATHTRACING_EEVEE_FEATURE_VOLUME))
+  {
+    return false;
+  }
   return inst_.world.has_volume() || !current_objects_.is_empty() ||
          inst_.film.get_data().volume_light_id != -1;
 }
@@ -760,7 +773,9 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
       inst_.hiz_buffer.update();
       inst_.volume_probes.set_view(main_view);
       inst_.sphere_probes.set_view(main_view);
-      inst_.shadows.render(main_view, extent);
+      if (!inst_.path_tracing.enabled()) {
+        inst_.shadows.render(main_view, extent);
+      }
     }
     inst_.lights.eval_uniform_light_shaders(main_view);
 

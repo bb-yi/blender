@@ -272,6 +272,7 @@ static const uint PT_DATA_FLAG_USE_RESTIR_GI = (1u << 20u);
 static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
 static const uint PT_DATA_FLAG_NPR_COMPONENTS = (1u << 24u);
 static const uint PT_DATA_FLAG_SHADOW_PASS = (1u << 25u);
+static const uint PT_DATA_FLAG_RASTER_VOLUME = (1u << 26u);
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -3879,6 +3880,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     const bool has_world_v = pt_max3(pt.world_vol_scatter_g.rgb + pt.world_vol_absorb_em.rgb +
                                      pt.world_vol_emission.rgb) > 1e-6f;
     const bool has_sky_vol = ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u) &&
+                             ((pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) &&
                              (has_world_v || pt.volume_count > 0u || pt.vol_lpv_dims_count.w > 0u);
     float sky_vz = 1.0e10f;
     float2 sky_mv = motion.xy;
@@ -4899,7 +4901,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
   float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
   float3 rgi_6spp_diff = indir_diff;
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u) {
+  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u &&
+      (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
     int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
     pt_integrate_segment_volumes(
         cam_pos, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);

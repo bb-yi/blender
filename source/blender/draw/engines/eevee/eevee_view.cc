@@ -229,12 +229,8 @@ void ShadingView::render()
   GBuffer &gbuf = inst_.gbuffer;
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainGBufferAcquire);
-    int header_layers = inst_.pipelines.deferred.header_layer_count();
-    if (inst_.pipelines.needs_pt_components) {
-      header_layers = max_ii(header_layers, GBUF_NPR_COLOR_LAYER + 3);
-    }
     gbuf.acquire(extent_,
-                 header_layers,
+                 inst_.pipelines.deferred.header_layer_count(),
                  inst_.pipelines.deferred.closure_layer_count(),
                  inst_.pipelines.deferred.normal_layer_count());
   }
@@ -276,7 +272,7 @@ void ShadingView::render()
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(render_view_, extent_, TelemetryShadowContext::MainView);
 
-  if (!pt_enabled) {
+  if (inst_.volume.use_raster_volume()) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumePrepass);
     inst_.volume.draw_prepass(main_view_);
   }
@@ -303,16 +299,8 @@ void ShadingView::render()
                                     rt_buffer_opaque_,
                                     rt_buffer_refract_,
                                     volume_compute_done,
-                                    scene_final_hardware_specular);
-  }
-
-  if (pt_enabled) {
-    /* PT consumes the camera GBuffer and writes the final traced radiance into combined_tx.
-     * This must happen before GBuffer release and before NPR/post effects read the result. */
-    inst_.path_tracing.render(render_view_, main_view_, combined_fb_, render_jitter_);
-    /* NPR Tree remains a camera-hit postprocess. It consumes PT's independent linear direct and
-     * indirect channels while all secondary transport stays in the PT module. */
-    inst_.pipelines.deferred.render_pathtracing_npr(render_view_, combined_fb_, extent_);
+                                    scene_final_hardware_specular,
+                                    render_jitter_);
   }
 
   /* NPR: the outline detect pass reads the deferred GBuffer (surface normals for raytrace
@@ -346,7 +334,7 @@ void ShadingView::render()
     inst_.pipelines.forward.filter_volume_end(render_view_, combined_fb_);
   }
 
-  if (!pt_enabled) {
+  if (inst_.volume.use_raster_volume()) {
     if (!volume_compute_done) {
       inst_.volume.draw_compute(main_view_, extent_);
     }
@@ -354,12 +342,10 @@ void ShadingView::render()
     if (!inst_.pipelines.forward.volume_resolved()) {
       inst_.volume.draw_resolve(main_view_);
     }
-
-    {
-      ScopedTelemetrySample telemetry_sample(inst_.telemetry,
-                                             TelemetryStageId::MainAmbientOcclusion);
-      inst_.ambient_occlusion.render_pass(render_view_);
-    }
+  }
+  if (!pt_enabled) {
+    ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainAmbientOcclusion);
+    inst_.ambient_occlusion.render_pass(render_view_);
   }
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainForward);

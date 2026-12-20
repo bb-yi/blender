@@ -3318,6 +3318,7 @@ void PathTracingModule::end_sync()
   composite_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
   composite_pass_.bind_ubo("pathtracing_data", &data_buf_);
   composite_pass_.bind_texture("primary_tx", &primary_emission_tx_);
+  composite_pass_.bind_texture("header_tx", &inst_.gbuffer.header_tx);
   composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
   composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
   composite_pass_.bind_image("in_denoised_img", &inst_.render_buffers.nrd_output_tx);
@@ -3457,6 +3458,143 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
               std::max(1, int(std::round(float(full_extent.y) * scale))));
 }
 
+gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
+{
+  const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
+                             inst_.scene->eevee.pathtracing_tracing_backend :
+                             PATHTRACING_EEVEE_TRACE_AUTO;
+  const bool want_ser = (trace_pref == PATHTRACING_EEVEE_TRACE_RAYGEN_SER);
+  gpu::RTPipeline *active_rt = nullptr;
+#ifdef WITH_EEVEE_PT_SER
+  /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
+  const bool use_ser = want_ser && GPU_ser_nv_support();
+  if (use_ser) {
+    if (rt_pipeline_ == nullptr) {
+      rt_pipeline_ = gpu::GPU_rt_pipeline_create(
+          "EEVEE_PT_SER",
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_raygen_ser_spv),
+                         datatoc_pt_raygen_ser_spv_size / 4),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_miss_spv),
+                         datatoc_pt_miss_spv_size / 4),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_closesthit_spv),
+                         datatoc_pt_closesthit_spv_size / 4));
+    }
+    if (rt_pipeline_ != nullptr && rt_pipeline_->is_valid()) {
+      active_rt = rt_pipeline_;
+    }
+  }
+  if (active_rt == nullptr && GPU_ray_query_support()) {
+    if (rt_compute_pipeline_ == nullptr) {
+      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
+          "EEVEE_PT_COMPUTE",
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
+                         datatoc_pt_trace_compute_spv_size / 4));
+    }
+    if (rt_compute_pipeline_ != nullptr && rt_compute_pipeline_->is_valid()) {
+      active_rt = rt_compute_pipeline_;
+    }
+  }
+#endif
+  return active_rt;
+}
+
+void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent)
+{
+  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
+  const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
+      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  gbuf_pos_t_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, trace_extent, unpack_usage);
+  gbuf_norm_rough_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+  gbuf_diff_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+  gbuf_spec_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+  gbuf_emis_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+  /* motion 纹理需跨帧拷贝，额外带 GENERAL usage */
+  const eGPUTextureUsage motion_usage = eGPUTextureUsage(unpack_usage | GPU_TEXTURE_USAGE_GENERAL);
+  gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
+  prev_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
+  hist_age_tx_[0].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
+  hist_age_tx_[1].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
+  gbuf_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+
+  const int prev_age_slot = hist_age_ping_;
+  const int curr_age_slot = 1 - hist_age_ping_;
+
+  unpack_pass_.init();
+  unpack_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_GBUF_UNPACK));
+  unpack_pass_.bind_resources(inst_.gbuffer);
+  unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
+  unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
+  unpack_pass_.bind_tlas("scene_as", tlas_.get());
+  unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
+  unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
+  unpack_pass_.bind_texture("in_emission_tx", &primary_emission_tx_);
+  unpack_pass_.bind_texture("in_prev_motion_tx", &prev_motion_tx_);
+  unpack_pass_.bind_texture("in_prev_hist_age_tx", &hist_age_tx_[prev_age_slot]);
+  unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
+  unpack_pass_.bind_image("out_norm_rough_img", &gbuf_norm_rough_tx_);
+  unpack_pass_.bind_image("out_diff_img", &gbuf_diff_tx_);
+  unpack_pass_.bind_image("out_spec_img", &gbuf_spec_tx_);
+  unpack_pass_.bind_image("out_emis_trans_img", &gbuf_emis_trans_tx_);
+  unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
+  unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
+  unpack_pass_.bind_image("out_hist_age_img", &hist_age_tx_[curr_age_slot]);
+  unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
+  unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
+  unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
+                       GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  inst_.manager->submit(unpack_pass_, view);
+  /* Auxiliary layers may reuse the other age slot, never publish it for the next frame. */
+  if (!(data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER)) {
+    GPU_texture_copy(prev_motion_tx_, gbuf_motion_tx_);
+    hist_age_ping_ = curr_age_slot;
+    prev_motion_valid_ = true;
+    prev_motion_extent_ = trace_extent;
+  }
+}
+
+gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr)
+{
+  const bool has_vdb = data_buf_.vol_lpv_dims_count.w != 0u;
+  gpu::RTDispatchBindings b;
+  b.tlas = tlas_.get();
+  b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
+  b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
+             aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
+             light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
+             neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
+             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_};
+  b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
+                gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
+                world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
+                gbuf_trans_tx_};
+  b.bindless_textures = active_mat_textures_;
+  b.dummy_texture = dummy_world_env_tx_.gpu_texture();
+  b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
+  b.volume_samplers = {
+      has_vdb ? pt_volume_.brick_atlas_tx_.gpu_texture() : b.dummy_3d_texture,
+      has_vdb ? pt_volume_.indirection_tx_.gpu_texture() : b.dummy_3d_texture,
+      b.dummy_3d_texture,
+      b.dummy_3d_texture,
+      b.dummy_3d_texture,
+      (has_vdb && pt_volume_.has_vel_atlas_) ? pt_volume_.vel_atlas_tx_.gpu_texture() :
+                                               b.dummy_3d_texture};
+  /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
+  b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
+                                     inst_.render_buffers.nrd_normal_roughness_tx)
+                          .gpu_texture(),
+                      inst_.render_buffers.nrd_viewz_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_diffuse_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_specular_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_motion_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_direct_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_shadow_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_direct_diffuse_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_direct_specular_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_indirect_diffuse_tx.gpu_texture(),
+                      inst_.render_buffers.nrd_indirect_specular_tx.gpu_texture()};
+  return b;
+}
+
 void PathTracingModule::resolve_components(draw::View &view, const bool temporal)
 {
   RenderBuffers &rb = inst_.render_buffers;
@@ -3470,7 +3608,8 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   }
 
   const int2 extent = rb.extent_get();
-  const bool resized = prev_components_tx_.ensure_2d_array(
+  const bool refractor = (data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
+  const bool resized = !refractor && prev_components_tx_.ensure_2d_array(
       gpu::TextureFormat::UINT_32_32_32_32,
       temporal ? extent : int2(1),
       2,
@@ -3499,6 +3638,7 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.bind_texture("transmission_tx", &gbuf_trans_tx_);
   pass.bind_texture("history_tx", &prev_components_tx_);
   pass.push_constant("use_lighting", lighting);
+  pass.push_constant("refraction_layer", refractor);
   pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
   pass.push_constant("weight_albedo",
                      (inst_.view_layer->eevee.denoising_pass_flags &
@@ -3506,7 +3646,9 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
   pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   inst_.manager->submit(pass, view);
-  components_history_valid_ = temporal;
+  if (!refractor) {
+    components_history_valid_ = temporal;
+  }
 }
 
 void PathTracingModule::render(draw::View &view,
@@ -3918,6 +4060,9 @@ void PathTracingModule::render(draw::View &view,
                         PT_DATA_FLAG_RESET_NEEAT :
                         0u) |
                    (has_volumes ? PT_DATA_FLAG_HAS_VOLUMES : 0u) |
+                   (has_volumes && inst_.volume.enabled() && inst_.volume.use_raster_volume() ?
+                        PT_DATA_FLAG_RASTER_VOLUME :
+                        0u) |
                    (use_sss ? PT_DATA_FLAG_USE_SSS : 0u) |
                    (use_psr ? PT_DATA_FLAG_USE_PSR : 0u) |
                    (disable_rr_ui ? PT_DATA_FLAG_DISABLE_RR : 0u) |
@@ -3974,7 +4119,6 @@ void PathTracingModule::render(draw::View &view,
 
   const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
   primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
-  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
 
   data_buf_.pt_pad3 = (use_dlss_rr && !is_ref_preset) ? 3u : 4u;
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
@@ -3986,10 +4130,6 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.prev_jitter = history_.prev_jitter;
   data_buf_.push_update();
 
-  const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
-                             inst_.scene->eevee.pathtracing_tracing_backend :
-                             PATHTRACING_EEVEE_TRACE_AUTO;
-  const bool want_ser = (trace_pref == PATHTRACING_EEVEE_TRACE_RAYGEN_SER);
   const bool use_caustics = !is_ref_preset &&
                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
 
@@ -3997,37 +4137,7 @@ void PathTracingModule::render(draw::View &view,
     inst_.manager->submit(caustic_pass_, view);
   }
 
-  gpu::RTPipeline *active_rt = nullptr;
-#ifdef WITH_EEVEE_PT_SER
-  /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
-  const bool use_ser = want_ser && GPU_ser_nv_support();
-  if (use_ser) {
-    if (rt_pipeline_ == nullptr) {
-      rt_pipeline_ = gpu::GPU_rt_pipeline_create(
-          "EEVEE_PT_SER",
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_raygen_ser_spv),
-                         datatoc_pt_raygen_ser_spv_size / 4),
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_miss_spv),
-                         datatoc_pt_miss_spv_size / 4),
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_closesthit_spv),
-                         datatoc_pt_closesthit_spv_size / 4));
-    }
-    if (rt_pipeline_ != nullptr && rt_pipeline_->is_valid()) {
-      active_rt = rt_pipeline_;
-    }
-  }
-  if (active_rt == nullptr && GPU_ray_query_support()) {
-    if (rt_compute_pipeline_ == nullptr) {
-      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
-          "EEVEE_PT_COMPUTE",
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
-                         datatoc_pt_trace_compute_spv_size / 4));
-    }
-    if (rt_compute_pipeline_ != nullptr && rt_compute_pipeline_->is_valid()) {
-      active_rt = rt_compute_pipeline_;
-    }
-  }
-#endif
+  gpu::RTPipeline *active_rt = trace_pipeline_get();
 
   if (use_sharc) {
     sharc_resolve_pass_.init();
@@ -4043,59 +4153,12 @@ void PathTracingModule::render(draw::View &view,
     inst_.manager->submit(sharc_resolve_pass_, view);
   }
 
-
   if (active_rt == nullptr) {
     inst_.raytracing.report_hardware_shadow_error("failed to create the PT ray tracing pipeline");
     return;
   }
   {
-    /* 1. 使用当前帧真实 extent 确保 6 张解包纹理（必须带 SHADER_WRITE） */
-    const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
-        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-    gbuf_pos_t_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, trace_extent, unpack_usage);
-    gbuf_norm_rough_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-    gbuf_diff_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-    gbuf_spec_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-    gbuf_emis_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-    /* motion 纹理需跨帧拷贝，额外带 GENERAL usage */
-    const eGPUTextureUsage motion_usage = eGPUTextureUsage(unpack_usage | GPU_TEXTURE_USAGE_GENERAL);
-    gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
-    prev_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
-    hist_age_tx_[0].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
-    hist_age_tx_[1].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
-    gbuf_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-
-    const int prev_age_slot = hist_age_ping_;
-    const int curr_age_slot = 1 - hist_age_ping_;
-
-    unpack_pass_.init();
-    unpack_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_GBUF_UNPACK));
-    unpack_pass_.bind_resources(inst_.gbuffer);
-    unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
-    unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
-    unpack_pass_.bind_tlas("scene_as", tlas_.get());
-    unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
-    unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
-    unpack_pass_.bind_texture("in_emission_tx", &primary_emission_tx_);
-    unpack_pass_.bind_texture("in_prev_motion_tx", &prev_motion_tx_);
-    unpack_pass_.bind_texture("in_prev_hist_age_tx", &hist_age_tx_[prev_age_slot]);
-    unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
-    unpack_pass_.bind_image("out_norm_rough_img", &gbuf_norm_rough_tx_);
-    unpack_pass_.bind_image("out_diff_img", &gbuf_diff_tx_);
-    unpack_pass_.bind_image("out_spec_img", &gbuf_spec_tx_);
-    unpack_pass_.bind_image("out_emis_trans_img", &gbuf_emis_trans_tx_);
-    unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
-    unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
-    unpack_pass_.bind_image("out_hist_age_img", &hist_age_tx_[curr_age_slot]);
-    unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
-    unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
-    unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
-                         GPU_BARRIER_SHADER_IMAGE_ACCESS);
-    inst_.manager->submit(unpack_pass_, view);
-    GPU_texture_copy(prev_motion_tx_, gbuf_motion_tx_);
-    hist_age_ping_ = curr_age_slot;
-    prev_motion_valid_ = true;
-    prev_motion_extent_ = trace_extent;
+    unpack_gbuffer(view, trace_extent);
     /* 2. 在主光追之前全量重建 360° ReGIR 1.3 Onion 格子（屏幕上/外/背后全就绪） */
     if (use_regir) {
       neeat_resolve_pass_.init();
@@ -4115,43 +4178,7 @@ void PathTracingModule::render(draw::View &view,
     }
 
     /* 2. 独立 W/4 x H/4 SHaRC + ReGIR GI 训练 Pass（完全脱离主渲染 Warp） */
-    gpu::RTDispatchBindings b;
-    b.tlas = tlas_.get();
-    b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
-    b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
-               aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
-               light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
-               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-               world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_};
-    b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
-                  gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
-                  world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
-                  gbuf_trans_tx_};
-    b.bindless_textures = active_mat_textures_;
-    b.dummy_texture = dummy_world_env_tx_.gpu_texture();
-    b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
-    b.volume_samplers = {
-        has_vdb ? pt_volume_.brick_atlas_tx_.gpu_texture() : b.dummy_3d_texture,
-        has_vdb ? pt_volume_.indirection_tx_.gpu_texture() : b.dummy_3d_texture,
-        b.dummy_3d_texture,
-        b.dummy_3d_texture,
-        b.dummy_3d_texture,
-        (has_vdb && pt_volume_.has_vel_atlas_) ? pt_volume_.vel_atlas_tx_.gpu_texture() :
-                                                 b.dummy_3d_texture};
-    /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
-    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
-                                       inst_.render_buffers.nrd_normal_roughness_tx)
-                            .gpu_texture(),
-                        inst_.render_buffers.nrd_viewz_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_diffuse_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_specular_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_motion_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_direct_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_shadow_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_direct_diffuse_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_direct_specular_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_indirect_diffuse_tx.gpu_texture(),
-                        inst_.render_buffers.nrd_indirect_specular_tx.gpu_texture()};
+    gpu::RTDispatchBindings b = trace_bindings(use_dlss_rr);
 
 #ifdef WITH_EEVEE_PT_SER
     if (use_sharc && GPU_ray_query_support()) {
@@ -4318,7 +4345,7 @@ void PathTracingModule::render(draw::View &view,
       fflush(stdout);
     }
     if (force_raw_fallback) {
-      data_buf_.pad0 |= (1u << 19u); /* PT_DATA_FLAG_RAW_ONLY */
+      data_buf_.pad0 |= PT_DATA_FLAG_RAW_ONLY;
       data_buf_.push_update();
     }
     /* 无论降噪是否成功都必须执行合成，避免静默失败时画面黑屏或冻结 */
@@ -4347,6 +4374,41 @@ void PathTracingModule::render(draw::View &view,
   if (!skip_sync_) {
     history_.prev_object_to_world = current_object_to_world_;
   }
+}
+
+void PathTracingModule::render_refraction_layer(draw::View &view,
+                                                draw::Framebuffer &combined_fb,
+                                                const bool trace_lighting)
+{
+  if (!enabled_ || !tlas_ || !primary_emission_tx_.is_valid()) {
+    return;
+  }
+  /* Keep camera jitter and sample index. Never train caches, advance the denoiser or
+   * reproject an opaque surface onto the refractor in front of it. */
+  data_buf_.pad0 &= ~(PT_DATA_FLAG_PREV_MOTION_VALID | PT_DATA_FLAG_PREV_COMPOSED_VALID |
+                      PT_DATA_FLAG_USE_RESTIR_GI | PT_DATA_FLAG_RESET_RESTIR_GI |
+                      PT_DATA_FLAG_RESET_SHARC | PT_DATA_FLAG_DECAY_SHARC |
+                      PT_DATA_FLAG_RESET_NEEAT | PT_DATA_FLAG_DLSS_RR_MODE);
+  data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
+                    PT_DATA_FLAG_REFRACTION_LAYER;
+  data_buf_.caustic_bounds_min.w = 0.0f;
+  if (trace_lighting) {
+    gpu::RTPipeline *pipeline = trace_pipeline_get();
+    if (pipeline == nullptr) {
+      return;
+    }
+    data_buf_.push_update();
+    const int2 extent = trace_extent_get(inst_.render_buffers.extent_get());
+    unpack_gbuffer(view, extent);
+    gpu::RTDispatchBindings bindings = trace_bindings(false);
+    bindings.width = uint32_t(extent.x);
+    bindings.height = uint32_t(extent.y);
+    pipeline->dispatch(bindings);
+    combined_fb.bind();
+    inst_.manager->submit(composite_pass_, view);
+  }
+  /* Emission-only materials still need zero light channels and their own pass values. */
+  resolve_components(view, false);
 }
 
 void PathTracingModule::dump_materials() const

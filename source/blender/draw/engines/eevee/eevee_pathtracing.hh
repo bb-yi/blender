@@ -321,6 +321,9 @@ class PathTracingModule {
               draw::View &main_view,
               draw::Framebuffer &combined_fb,
               const float2 &camera_jitter);
+  void render_refraction_layer(draw::View &view,
+                               draw::Framebuffer &combined_fb,
+                               bool trace_lighting);
 
   bool enabled() const
   {
@@ -351,6 +354,9 @@ class PathTracingModule {
  private:
   void retire_gpu_resources_tick();
   bool sync_acceleration_structure();
+  gpu::RTPipeline *trace_pipeline_get();
+  void unpack_gbuffer(draw::View &view, int2 trace_extent);
+  gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
   void resolve_components(draw::View &view, bool temporal);
   void light_sync(draw::ObjectRef &ob_ref);
   void curves_sync(draw::ObjectRef &ob_ref);

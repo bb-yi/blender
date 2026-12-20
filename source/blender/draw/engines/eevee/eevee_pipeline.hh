@@ -412,6 +412,7 @@ class ForwardPipeline {
   ForwardLayer final_;
   std::map<short, std::unique_ptr<ForwardLayer>> layers_;
   int max_consumer_layer_ = -32769;
+  Map<blender::Material *, bool> background_readers_;
   bool layered_active_ = false;
   bool volume_resolved_ = false;
   bool background_resolved_ = false;
@@ -436,6 +437,7 @@ class ForwardPipeline {
  public:
   ForwardPipeline(Instance &inst) : inst_(inst), final_(inst, shared_) {}
   ForwardLayer &layer_for(const Object *ob);
+  bool reads_background(blender::Material *material);
   void sync();
   void end_sync();
   bool layered_active() const
@@ -857,7 +859,7 @@ class DeferredPipeline {
   bool has_early_stencil_ = false;
   bool has_stencil_readers_ = false;
 
-  bool use_combined_lightprobe_eval = false;
+  DeferredLayer &layer_for(blender::Material *material, short index);
 
  public:
   DeferredPipeline(Instance &inst)
@@ -879,6 +881,11 @@ class DeferredPipeline {
   }
   bool uses_screen_displace() const
   {
+    for (const auto &[index, layer] : refraction_layers_) {
+      if (layer->has_screen_displace_) {
+        return true;
+      }
+    }
     return opaque_layer_.has_screen_displace_;
   }
   bool has_world_surface() const
@@ -924,9 +931,13 @@ class DeferredPipeline {
               RayTraceBuffer &rt_buffer_opaque_layer,
               RayTraceBuffer &rt_buffer_refract_layer,
               bool &volume_compute_done,
-              bool scene_final_hardware_specular = false);
+              bool scene_final_hardware_specular = false,
+              float2 camera_jitter = float2(0.0f));
 
-  void render_pathtracing_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
+  bool has_refraction_layers() const
+  {
+    return !refraction_layers_.empty();
+  }
 
   /** Whether the main view can retain this GBuffer for Nuru's whole-frame specular phase. */
   bool use_scene_final_hardware_specular() const;
@@ -937,14 +948,7 @@ class DeferredPipeline {
   void render_dlss_guides(View &view, Framebuffer &framebuffer);
 
   /* Return the maximum amount of gbuffer layer needed. */
-  int header_layer_count() const
-  {
-    int max_count = opaque_layer_.header_layer_count();
-    for (const auto &[index, layer] : refraction_layers_) {
-      max_count = max_ii(max_count, layer->header_layer_count());
-    }
-    return max_count;
-  }
+  int header_layer_count() const;
 
   /* Return the maximum amount of gbuffer layer needed. */
   int closure_layer_count() const

@@ -43,12 +43,15 @@
 #define PT_DATA_FLAG_USE_PSR (1u << 16u)
 #define PT_DATA_FLAG_DISABLE_RR (1u << 17u)
 #define PT_DATA_FLAG_DENOISE_OFF (1u << 18u)
+#define PT_DATA_FLAG_RAW_ONLY (1u << 19u)
 #define PT_DATA_FLAG_USE_RESTIR_GI (1u << 20u)
 #define PT_DATA_FLAG_RESET_RESTIR_GI (1u << 21u)
 #define PT_DATA_FLAG_USE_REGIR (1u << 22u)
 #define PT_DATA_FLAG_PREV_MOTION_VALID (1u << 23u)
 #define PT_DATA_FLAG_NPR_COMPONENTS (1u << 24u)
 #define PT_DATA_FLAG_SHADOW_PASS (1u << 25u)
+#define PT_DATA_FLAG_RASTER_VOLUME (1u << 26u)
+#define PT_DATA_FLAG_REFRACTION_LAYER (1u << 27u)
 
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */

@@ -64,8 +64,10 @@ def fog(scene, strong=False):
 
 
 class ForwardRefractionTest(unittest.TestCase):
+    setup_scene = staticmethod(setup_scene)
+
     def setUp(self):
-        self.scene, self.back = setup_scene()
+        self.scene, self.back = self.setup_scene()
         self.scene.eevee.npr_forward_refraction_mode = 'LAYERED'
 
     def same(self, a, b, tolerance=.02):
@@ -336,7 +338,7 @@ class ForwardRefractionTest(unittest.TestCase):
         from test_outline_shell_refraction_layers import sphere, shell_node
         for mode, alpha in (('CLIP', .25), ('CLIP', .75), ('DITHERED', .45)):
             with self.subTest(mode=mode, alpha=alpha):
-                self.scene, self.back = setup_scene()
+                self.scene, self.back = self.setup_scene()
                 self.scene.eevee.npr_forward_refraction_mode = 'LAYERED'
                 # Activate layering away from the checked shell, isolating Deferred fog coverage.
                 forward_plane('Coverage producer', (.8, .2, .1), .5, x=10)

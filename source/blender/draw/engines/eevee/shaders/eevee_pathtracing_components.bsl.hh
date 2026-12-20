@@ -29,6 +29,7 @@ struct ComponentResources {
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
   [[push_constant]] const bool use_lighting;
   [[push_constant]] const bool use_history;
+  [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
 };
 
@@ -70,7 +71,7 @@ float lobe_difference(float3 a, float3 b)
   }
   const gbuffer::Layers gbuf = reader.read_layers(px);
   if (gbuf.header.is_empty()) {
-    if (srt.use_lighting) {
+    if (srt.use_lighting && !srt.refraction_layer) {
       imageStore(srt.components_img, int3(px, 0), uint4(0u));
       imageStore(srt.components_img, int3(px, 1), uint4(0u));
     }
@@ -200,7 +201,7 @@ float lobe_difference(float3 a, float3 b)
 
   /* Reproject the split signal, never the final HDR result. Invalid history is explicitly
    * marked by zero age, including sky, emission-only pixels and missing trace samples. */
-  float age = weight > 0.0f ? 1.0f : 0.0f;
+  float age = weight > 0.0f && !srt.refraction_layer ? 1.0f : 0.0f;
   const int2 prev = int2(floor((uv + float2(motion.x, -motion.y) / float2(trace_size)) *
                               float2(size)));
   if (srt.use_history && age > 0.0f && all(greaterThanEqual(prev, int2(0))) &&

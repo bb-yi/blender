@@ -179,6 +179,9 @@ class VolumeModule {
   /* Return the future value of enabled() that will only be available after end_sync(). */
   bool will_enable() const;
 
+  /** Forward and NPR refraction sample the camera segment at multiple depths. */
+  bool use_raster_volume() const;
+
   /* Returns the state of the module. */
   bool enabled() const
   {
