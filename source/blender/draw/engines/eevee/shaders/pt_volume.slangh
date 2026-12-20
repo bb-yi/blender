@@ -75,13 +75,13 @@ float3 pt_eval_vdb_direct_nee(
       continue;
     }
     LightRecord l = light_buf[sid];
-    float vol_fac = max(l.extra_influence.x, 0.0f);
+    float vol_fac = max(l.volume_factor, 0.0f);
     if (vol_fac <= 0.0f) {
       continue;
     }
     float3 wi = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
     float3 str = (l.influence_shadow.z > 0.5f) ?
-                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false) :
+                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false, l.excluded_shadow_sets) :
                      float3(1.0f, 1.0f, 1.0f);
     if (pt_max3(str) > 0.0f) {
       float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
@@ -96,12 +96,13 @@ float3 pt_eval_vdb_direct_nee(
     float w_sum = 0.0f, win_w = 0.0f, win_sd = 0.0f;
     float3 win_c = float3(0.0f, 0.0f, 0.0f), win_wi = float3(0.0f, 0.0f, 1.0f);
     bool win_shadow = false;
+    uint2 win_excluded = uint2(0u);
 
     for (uint i = 0u; i < loop_cnt; i++) {
       uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
       LightRecord l = light_buf[lid];
       uint lt = uint(l.position_type.w);
-      if (lt == 1u || lt == 5u || lt == 6u || l.extra_influence.x <= 0.0f) {
+      if (lt == 1u || lt == 5u || lt == 6u || l.volume_factor <= 0.0f) {
         continue;
       }
       float3 to_l = l.position_type.xyz - x_vol;
@@ -132,10 +133,10 @@ float3 pt_eval_vdb_direct_nee(
         irrad *= smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
       }
       float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
-      float3 c_unsh = irrad * (phase * max(l.extra_influence.x, 0.0f));
+      float3 c_unsh = irrad * (phase * max(l.volume_factor, 0.0f));
       bool cast_sh = (l.influence_shadow.z > 0.5f);
       if (eval_all) {
-        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
+        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false, l.excluded_shadow_sets) : float3(1.0f, 1.0f, 1.0f);
         if (pt_max3(str) > 0.0f) {
           total += c_unsh * str * pt_volume_media_transmittance(x_vol, wi, sd);
         }
@@ -146,12 +147,13 @@ float3 pt_eval_vdb_direct_nee(
           w_sum += cw;
           if (rng.next() * w_sum <= cw) {
             win_w = cw; win_c = c_unsh; win_wi = wi; win_sd = sd; win_shadow = cast_sh;
+            win_excluded = l.excluded_shadow_sets;
           }
         }
       }
     }
     if (!eval_all && win_w > 0.0f) {
-      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
+      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false, win_excluded) : float3(1.0f, 1.0f, 1.0f);
       if (pt_max3(str) > 0.0f) {
         float scale = (nlights <= 64u) ? 1.0f : (float(nlights) / 64.0f);
         total += win_c * str * pt_volume_media_transmittance(x_vol, win_wi, win_sd) * (w_sum / win_w) * scale;

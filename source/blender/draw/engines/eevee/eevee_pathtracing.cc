@@ -1883,10 +1883,10 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
                                    light->spec_fac * float(glossy_vis),
                                    (light->mode & LA_SHADOW) ? 1.0f : 0.0f,
                                    light->transmission_fac * float(transmission_vis));
-  record.extra_influence = float4(std::max(light->volume_fac, 0.0f) * float(volume_vis),
-                                  0.0f,
-                                  0.0f,
-                                  0.0f);
+  record.volume_factor = std::max(light->volume_fac, 0.0f) * float(volume_vis);
+  /* Zero-initialized emission and volume lights affect all blocker sets. */
+  const uint64_t excluded = ~ob_ref.get_shadow_set_membership();
+  record.excluded_shadow_sets = uint2(uint(excluded), uint(excluded >> 32));
   lights_.append(record);
 
   const uint lidx = uint(lights_.size() - 1);
@@ -2535,6 +2535,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.object_id = ob->index + 1;
     /* 0x01 bit = 阻挡阴影（不透明物体）；玻璃/透射物体用 0x02u，让阴影射线（mask 0x01u）直接穿透。 */
     instance.visibility_mask = vis_mask;
+    instance.blocker_shadow_set = ob_ref.get_blocker_shadow_set();
     instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
     instances_.append(instance);
 
@@ -2867,6 +2868,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     irec.primitive_count = tri_count;
     irec.object_id = ob->index + 1;
     irec.visibility_mask = vis_mask;
+    irec.blocker_shadow_set = ob_ref.get_blocker_shadow_set();
     irec.material_offset = mat_base;
     instances_.append(irec);
   }
@@ -3342,6 +3344,13 @@ void PathTracingModule::end_sync()
       /* 功率变化必须进 hash，否则调亮/调暗后 SHaRC/NRD 留旧亮度残影几十帧。 */
       lighting_hash = hash_bytes(lighting_hash, &l.direction_power.w, sizeof(float));
       lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
+      lighting_hash = hash_bytes(lighting_hash, &l.influence_shadow, sizeof(l.influence_shadow));
+      lighting_hash = hash_bytes(
+          lighting_hash, &l.excluded_shadow_sets, sizeof(l.excluded_shadow_sets));
+    }
+    for (const InstanceRecord &instance : instances_) {
+      lighting_hash = hash_bytes(lighting_hash, &instance.visibility_mask, sizeof(uint));
+      lighting_hash = hash_bytes(lighting_hash, &instance.blocker_shadow_set, sizeof(uint));
     }
     if (!materials_.is_empty()) {
       lighting_hash = hash_bytes(

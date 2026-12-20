@@ -37,5 +37,54 @@ def run(directory):
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
 
 
+def check_direct(directory, kind):
+    scene = fixture(96, mode='NATIVE_BSDF', kind=kind)
+    eevee = scene.eevee
+    eevee.use_raytracing = True
+    eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_res_scale_mode = '100'
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_use_diffuse = False
+    eevee.pathtracing_use_specular = False
+    eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_neeat = False
+    light = bpy.data.objects['TestLight0']
+    receiver = bpy.data.objects['Receiver']
+    blocker = bpy.data.objects['Blocker']
+    # Camera-transparent shell with an explicitly opaque transport material.
+    tree = blocker.active_material.node_tree
+    opaque = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    tree.links.new(opaque.outputs[0], output.inputs['Ray Surface'])
+
+    def check(label, expected):
+        pixels, _ = render_mask(scene, directory / 'direct.exr')
+        lit = pixels[48, 24, :3]
+        shadow = pixels[48, 72, :3]
+        print('PT_DIRECT', kind, label, lit, shadow, flush=True)
+        assert lit.min() > 0.05, lit
+        np.testing.assert_allclose(shadow / lit, expected, atol=0.05)
+
+    blockers = bpy.data.collections.new('PT shadow linking')
+    blockers.objects.link(blocker)
+    light.light_linking.blocker_collection = blockers
+    check('included', 0)
+    blockers.objects.link(receiver)
+    blockers.objects.unlink(blocker)
+    check('excluded', 1)
+    light.light_linking.blocker_collection = None
+    check('unlinked', 0)
+    blocker.visible_shadow = False
+    check('hidden', 1)
+    blocker.visible_shadow = True
+    transparent = tree.nodes.new('ShaderNodeBsdfTransparent')
+    transparent.inputs['Color'].default_value = (1, 0.5, 0.25, 1)
+    tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
+    check('colored transmission', [1, 0.5, 0.25])
+    print('PT_DIRECT_SHADOWS_OK', kind, flush=True)
+
+
 with tempfile.TemporaryDirectory() as temp:
     run(Path(temp))
+    for kind in ('SUN', 'POINT'):
+        check_direct(Path(temp), kind)

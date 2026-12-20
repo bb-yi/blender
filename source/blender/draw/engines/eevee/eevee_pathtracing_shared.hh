@@ -131,7 +131,7 @@ struct [[host_shared]] InstanceRecord {
   uint object_id;
   uint visibility_mask;
   uint flags;
-  uint pad0;
+  uint blocker_shadow_set;
   uint pad1;
 };
 
@@ -219,7 +219,9 @@ struct [[host_shared]] LightRecord {
   float4 area_right;
   float4 area_up;
   float4 influence_shadow;
-  float4 extra_influence; /* x = volume_fac (可 > 1.0), yzw 保留 */
+  float volume_factor;
+  uint pad;
+  uint2 excluded_shadow_sets;
 };
 
 struct [[host_shared]] LightBVHNode {

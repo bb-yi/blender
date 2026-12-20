@@ -73,7 +73,7 @@ struct InstanceRecord {
   uint object_id;
   uint visibility_mask;
   uint flags;
-  uint pad0;
+  uint blocker_shadow_set;
   uint pad1;
 };
 
@@ -129,7 +129,9 @@ struct LightRecord {
   float4 area_right;
   float4 area_up;
   float4 influence_shadow;
-  float4 extra_influence;
+  float volume_factor;
+  uint pad;
+  uint2 excluded_shadow_sets;
 };
 
 struct PathTracingAux {
@@ -890,8 +892,47 @@ struct PtRng {
 
 float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, inout PtRng rng);
 
-float3 pt_trace_shadow_trans(
-    float3 origin, float3 dir, float max_dist, float eps, bool allow_transparent)
+/* Only linked lights need candidate filtering. Skipping excluded hits during traversal keeps
+ * them out of the transparent layer budget, even when many shells overlap. */
+PtHit pt_shadow_hit(float3 origin, float3 dir, float t_min, float t_max, uint2 excluded, bool any_hit)
+{
+  uint flags = any_hit ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0u;
+  uint mask = any_hit ? 0x01u : 0x03u;
+  if (!any(excluded)) {
+    return pt_trace_ray_ser(scene_as, flags, mask, origin, t_min, dir, t_max, false, 0u);
+  }
+  RayDesc ray;
+  ray.Origin = origin;
+  ray.Direction = dir;
+  ray.TMin = t_min;
+  ray.TMax = t_max;
+  RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+  query.TraceRayInline(scene_as, flags, mask, ray);
+  while (query.Proceed()) {
+    if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+      uint set_id = instance_buf[query.CandidateInstanceID()].blocker_shadow_set;
+      if ((excluded[set_id >> 5u] & (1u << (set_id & 31u))) == 0u) {
+        query.CommitNonOpaqueTriangleHit();
+      }
+    }
+  }
+  PtHit result = (PtHit)0;
+  result.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+  if (result.hit) {
+    result.t = query.CommittedRayT();
+    result.inst_id = query.CommittedInstanceID();
+    result.prim_idx = query.CommittedPrimitiveIndex();
+    result.bary = query.CommittedTriangleBarycentrics();
+  }
+  return result;
+}
+
+float3 pt_trace_shadow_trans(float3 origin,
+                             float3 dir,
+                             float max_dist,
+                             float eps,
+                             bool allow_transparent,
+                             uint2 excluded = uint2(0u))
 {
   if (max_dist <= eps) {
     return float3(1.0f, 1.0f, 1.0f);
@@ -910,22 +951,12 @@ float3 pt_trace_shadow_trans(
    * 4. 只要进入下方 0x03u 循环，普通不透明面（0x01u 或 0x02u 物体内的实心槽位）在 step=0
    *    就会立刻 return 0.0f 退出，不会多打射线；保留 4 步也能避免双层玻璃（4 个面）在
    *    b >= 2 时被强行算成全黑实体遮挡。
-   * 5. 【同类隐患备忘】：
-   *    - pt_trace_sun_opaque_distance（NRD SIGMA 太阳半影）目前只读 CPU 均值 alpha，未采样
-   *      alpha_tex，若以后 NRD 模式下遇到 Alpha 图集地形漏太阳影，也需要同样补采样；
+   * 5. SIGMA only processes a single opaque, unlinked sun.
    *    - eevee_pathtracing_caustics.bsl.hh 里的太阳遮挡射线(oq)也用了 0x01u，遇多材质地形
    *      屋顶挡光时同理可能穿透产生虚假焦散。
    * ============================================================================ */
   if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
-    PtHit opq = pt_trace_ray_ser(scene_as,
-                                 RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-                                 0x01u,
-                                 origin,
-                                 min(eps * 0.25f, 5e-4f),
-                                 dir,
-                                 shadow_max_d,
-                                 false,
-                                 0u);
+    PtHit opq = pt_shadow_hit(origin, dir, min(eps * 0.25f, 5e-4f), shadow_max_d, excluded, true);
     if (opq.hit) {
       return float3(0.0f, 0.0f, 0.0f);
     }
@@ -950,8 +981,7 @@ float3 pt_trace_shadow_trans(
       }
       return trans;
     }
-    PtHit th = pt_trace_ray_ser(
-        scene_as, 0u, 0x03u, origin, t_cur, dir, max(shadow_max_d, t_cur), false, 0u);
+    PtHit th = pt_shadow_hit(origin, dir, t_cur, shadow_max_d, excluded, false);
     if (!th.hit) {
       if (pt.vol_lpv_dims_count.w > 0u) {
         PtRng vsh_rng;
@@ -1666,42 +1696,8 @@ float pt_eval_bsdf_pdf(float3 n, float3 wo, float3 wi, float3 diff_col, float3 f
 
 float pt_trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
 {
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
-    PtHit opq = pt_trace_ray_ser(scene_as, 0u, 0x01u, origin, ray_eps, dir, 1.0e30f, false, 0u);
-    return opq.hit ? opq.t : 1.0e30f;
-  }
-  float t_cur = ray_eps;
-  for (int step = 0; step < 4; step++) {
-    PtHit th = pt_trace_ray_ser(scene_as, 0u, 0x03u, origin, t_cur, dir, 1.0e30f, false, 0u);
-    if (!th.hit) {
-      return 1.0e30f;
-    }
-    if (th.inst_id >= pt.instance_count) {
-      return th.t;
-    }
-    InstanceRecord inst = instance_buf[th.inst_id];
-    if ((inst.visibility_mask & 0x01u) != 0u) {
-      return th.t;
-    }
-    uint pid = inst.primitive_offset + th.prim_idx;
-    if (pid >= pt.primitive_count) {
-      return th.t;
-    }
-    uint mid = inst.material_offset + primitive_buf[pid].material_id;
-    if (mid >= pt.material_count) {
-      return th.t;
-    }
-    MaterialRecord mat = material_buf[mid];
-    float mt = clamp(mat.params.z, 0.0f, 1.0f);
-    float ma = clamp(mat.extra_params.w, 0.0f, 1.0f);
-    bool is_thin_or_alpha = ((mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u) ||
-                            (mt <= 0.25f && ma < 0.75f);
-    if (!is_thin_or_alpha) {
-      return th.t;
-    }
-    t_cur = th.t + max(5e-4f, th.t * 5e-5f);
-  }
-  return t_cur;
+  PtHit blocker = pt_trace_ray_ser(scene_as, 0u, 0x01u, origin, ray_eps, dir, 1.0e30f, false, 0u);
+  return blocker.hit ? blocker.t : 1.0e30f;
 }
 
 struct PtDirectResult {
@@ -1772,7 +1768,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         continue;
       }
       float3 str = (eval_sun_shadow && cast_shadow) ?
-                       pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, true) :
+                       pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, true, sl.excluded_shadow_sets) :
                        float3(1.0f, 1.0f, 1.0f);
       if (pt_max3(str) <= 0.0f) {
         continue;
@@ -1927,7 +1923,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
 
       float3 shadow_tr = float3(1.0f, 1.0f, 1.0f);
       if ((ltype != 1u || eval_sun_shadow) && cast_shadow) {
-        shadow_tr = pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, true);
+        shadow_tr = pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, true, l.excluded_shadow_sets);
         if (pt_max3(shadow_tr) <= 0.0f) {
           continue;
         }
@@ -2016,7 +2012,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           continue;
         }
         float3 str = (l.influence_shadow.z > 0.5f) ?
-                         pt_trace_shadow_trans(hit_p + n * eps, wi_b, ldist, eps, true) :
+                         pt_trace_shadow_trans(hit_p + n * eps, wi_b, ldist, eps, true, l.excluded_shadow_sets) :
                          float3(1.0f, 1.0f, 1.0f);
         if (pt_max3(str) <= 0.0f) {
           continue;
@@ -2104,7 +2100,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
     if (win_lid < pt.light_count && win_target > 0.0f) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
-                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, true) :
+                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, true, wl.excluded_shadow_sets) :
                        float3(1.0f, 1.0f, 1.0f);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
@@ -2244,13 +2240,13 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
       continue;
     }
     LightRecord l = light_buf[sid];
-    float vol_fac = max(l.extra_influence.x, 0.0f);
+    float vol_fac = max(l.volume_factor, 0.0f);
     if (vol_fac <= 0.0f || (l.influence_shadow.z < 0.5f && pt_max3(l.color_radius.rgb) <= 0.0f)) {
       continue;
     }
     float3 wi = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
     float3 str = (l.influence_shadow.z > 0.5f) ?
-                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false) :
+                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false, l.excluded_shadow_sets) :
                      float3(1.0f, 1.0f, 1.0f);
     if (pt_max3(str) > 0.0f) {
       float phase = pt_hg_phase(dot(ray_dir, wi), g_aniso);
@@ -2269,6 +2265,7 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
     float3 win_wi = float3(0.0f, 0.0f, 1.0f);
     float win_sd = 0.0f;
     bool win_shadow = false;
+    uint2 win_excluded = uint2(0u);
 
     for (uint i = 0u; i < loop_cnt; i++) {
       uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
@@ -2277,7 +2274,7 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
       if (lt == 1u || lt == 5u || lt == 6u) {
         continue;
       }
-      float vol_fac = max(l.extra_influence.x, 0.0f);
+      float vol_fac = max(l.volume_factor, 0.0f);
       if (vol_fac <= 0.0f) {
         continue;
       }
@@ -2322,7 +2319,7 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
       bool cast_sh = (l.influence_shadow.z > 0.5f);
 
       if (eval_all) {
-        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false) :
+        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false, l.excluded_shadow_sets) :
                                float3(1.0f, 1.0f, 1.0f);
         if (pt_max3(str) > 0.0f) {
           float3 vtr = pt_volume_media_transmittance(x_vol, wi, sd);
@@ -2339,13 +2336,14 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
             win_wi = wi;
             win_sd = sd;
             win_shadow = cast_sh;
+            win_excluded = l.excluded_shadow_sets;
           }
         }
       }
     }
 
     if (!eval_all && win_w > 0.0f) {
-      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false) :
+      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false, win_excluded) :
                                 float3(1.0f, 1.0f, 1.0f);
       if (pt_max3(str) > 0.0f) {
         float3 vtr = pt_volume_media_transmittance(x_vol, win_wi, win_sd);
@@ -2617,7 +2615,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
       if (pt_eval_light_unshadowed(sid, hit_p, n, rng, swi, sirrad, sdist) && sdist > eps) {
         LightRecord sl = light_buf[sid];
         float3 str = (sl.influence_shadow.z > 0.5f) ?
-                         pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, allow_trans_shadow) :
+                         pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, allow_trans_shadow, sl.excluded_shadow_sets) :
                          float3(1.0f, 1.0f, 1.0f);
         if (pt_max3(str) > 0.0f) {
           float ndotl = max(dot(n, swi), 0.0f);
@@ -2687,7 +2685,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     if (win_lid < pt.light_count && win_target > 0.0f) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
-                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow) :
+                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
                        float3(1.0f, 1.0f, 1.0f);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
@@ -2739,7 +2737,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     }
     LightRecord l = light_buf[lid];
     float3 str = (l.influence_shadow.z > 0.5f) ?
-                     pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, allow_trans_shadow) :
+                     pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, allow_trans_shadow, l.excluded_shadow_sets) :
                      float3(1.0f, 1.0f, 1.0f);
     if (pt_max3(str) <= 0.0f) {
       continue;
@@ -4051,8 +4049,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
   is_disoccluded = is_disoccluded || prev_disoccluded;
 
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
-  const bool eval_sun_shadow = npr_components || dlss_rr_mode ||
-                               ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u);
+  /* SIGMA can reconstruct one scalar penumbra. Use per-light color visibility for multiple
+   * suns, linked casters, alpha, transmission, and a hard sun with no angular radius. */
+  bool eval_sun_shadow = npr_components || dlss_rr_mode || pt.sun_light_count != 1u ||
+                         (pt.pad0 & (PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW)) != 0u;
+  if (!eval_sun_shadow) {
+    LightRecord sun = light_buf[sun_light_indices_buf[0]];
+    eval_sun_shadow = sun.spot_flags.z <= 0.0f || any(sun.excluded_shadow_sets);
+  }
   const bool fold_local_into_nrd = !dlss_rr_mode && ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
   float3 psr_hit_p = hit_p;
   float3 psr_n = n;
@@ -4252,7 +4256,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       d_res.has_sun = false;
     }
     else {
-      direct_lit = fold_local_into_nrd ? d_res.sun_direct : d_res.total;
+      direct_lit = fold_local_into_nrd ? d_res.sun_diff + d_res.sun_spec : d_res.total;
       if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
         float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
                                                       float3(1.0f, 0.0f, 0.0f);

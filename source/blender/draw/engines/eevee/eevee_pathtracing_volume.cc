@@ -695,7 +695,6 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
             vvl.direction_power = float4(0.0f, 0.0f, -1.0f, sum_flame * 0.15f);
             vvl.color_radius = float4(1.0f, 0.42f, 0.12f, g.voxel_size * 4.0f);
             vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
-            vvl.extra_influence = float4(0.0f);
             out_vvl_lights.append(vvl);
           }
         }
