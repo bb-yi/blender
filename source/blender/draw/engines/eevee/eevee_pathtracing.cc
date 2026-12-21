@@ -33,6 +33,8 @@
 #include "BLI_bounds.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_task.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "DNA_color_types.h"
@@ -2371,6 +2373,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     }
   }
 
+  const bool debug_mesh = std::getenv("EEVEE_PT_DEBUG_RESET") != nullptr;
+  const double mesh_start = debug_mesh ? BLI_time_now_seconds() : 0.0;
   const Span<int3> corner_tris = mesh->corner_tris();
   const int triangle_count = corner_tris.size();
   if (triangle_count <= 0) {
@@ -2391,6 +2395,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   const bool update_geometry = geometry_dirty || geometry.positions != positions.data() ||
                                geometry.corner_tris != corner_tris.data() ||
                                geometry.cached_tri_count != triangle_count || !geometry.blas;
+  double vertices_end = mesh_start;
   if (update_geometry) {
     if (geometry.cached_tri_count != triangle_count || geometry.mesh != mesh) {
       if (geometry.blas) {
@@ -2409,20 +2414,33 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
     vertices->allocate(vertex_count);
     MutableSpan<float3> verts = vertices->data<float3>();
-    float3 lmin(1e30f), lmax(-1e30f);
-    for (const int tri_index : corner_tris.index_range()) {
-      const int3 &tri = corner_tris[tri_index];
-      for (int k = 0; k < 3; k++) {
-        const float3 &p = positions[corner_verts[tri[k]]];
-        verts[tri_index * 3 + k] = p;
-        lmin = math::min(lmin, p);
-        lmax = math::max(lmax, p);
-      }
+    /* Only bound vertices referenced by triangles. Each worker fills the same BLAS indices as
+     * the primitive table below, regardless of the order in which the ranges finish. */
+    const Bounds<float3> local_bounds = threading::parallel_reduce(
+        corner_tris.index_range(),
+        4096,
+        Bounds<float3>(float3(1e30f), float3(-1e30f)),
+        [&](const IndexRange range, Bounds<float3> local) {
+          for (const int tri_index : range) {
+            const int3 &tri = corner_tris[tri_index];
+            for (int k = 0; k < 3; k++) {
+              const float3 &p = positions[corner_verts[tri[k]]];
+              verts[tri_index * 3 + k] = p;
+              local.min = math::min(local.min, p);
+              local.max = math::max(local.max, p);
+            }
+          }
+          return local;
+        },
+        [](const Bounds<float3> &a, const Bounds<float3> &b) { return bounds::merge(a, b); });
+    geometry.local_min = local_bounds.min;
+    geometry.local_max = local_bounds.max;
+    if (debug_mesh) {
+      vertices_end = BLI_time_now_seconds();
     }
-    geometry.local_min = lmin;
-    geometry.local_max = lmax;
     geometry.upload_triangles(*vertices, triangle_count);
   }
+  const double geometry_end = debug_mesh ? BLI_time_now_seconds() : 0.0;
   /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
   geometry.last_used_sync = sync_id_;
   if (first_use_this_sync) {
@@ -2687,11 +2705,13 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   const bool rebuild_local_primitives = update_geometry ||
                                         (geometry.cached_totcol != material_slot_count) ||
                                         geometry.local_primitives.is_empty();
+  const double materials_end = debug_mesh ? BLI_time_now_seconds() : 0.0;
   if (rebuild_local_primitives) {
     const VArray<int> material_indices = *mesh->attributes().lookup_or_default<int>(
         "material_index", bke::AttrDomain::Face, 0);
     const Span<float3> corner_normals = mesh->corner_normals();
-    const Span<int> tri_faces = mesh->corner_tri_faces();
+    const bool single_slot = material_slot_count <= 1;
+    const Span<int> tri_faces = single_slot ? Span<int>() : mesh->corner_tri_faces();
 
     const StringRef uv_name = mesh->default_uv_map_name().is_empty() ?
                                   mesh->active_uv_map_name() :
@@ -2700,64 +2720,88 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         uv_name.is_empty() ? "UVMap" : uv_name, bke::AttrDomain::Corner, float2(0.0f));
     geometry.local_tri_aux.resize(triangle_count);
     geometry.local_primitives.resize(triangle_count);
-    PrimitiveRecord primitive = {};
+    threading::parallel_for(corner_tris.index_range(), 4096, [&](const IndexRange range) {
+      for (const int tri_index : range) {
+        const int3 &tri = corner_tris[tri_index];
+        PrimitiveRecord primitive = {};
+        if (single_slot) {
+          primitive.material_triangle = uint(tri_index);
+        }
+        else {
+          primitive.material_id = uint(
+              std::clamp(material_indices[tri_faces[tri_index]], 0, material_slot_count - 1));
+        }
+        const float3 v0 = positions[corner_verts[tri.x]];
+        const float3 v1 = positions[corner_verts[tri.y]];
+        const float3 v2 = positions[corner_verts[tri.z]];
+        const float3 face_normal = math::cross(v1 - v0, v2 - v0);
+        primitive.normal = math::length_squared(face_normal) > 1e-20f ?
+                               math::normalize(face_normal) :
+                               float3(0.0f, 0.0f, 1.0f);
+        primitive.normal0 = corner_normals[tri.x];
+        primitive.normal1 = corner_normals[tri.y];
+        primitive.normal2 = corner_normals[tri.z];
+        primitive.area = 0.5f * math::length(face_normal);
+        geometry.local_primitives[tri_index] = primitive;
+
+        TriAuxRecord aux_tri = {};
+        aux_tri.uv0 = uv_attr[tri.x];
+        aux_tri.uv1 = uv_attr[tri.y];
+        aux_tri.uv2 = uv_attr[tri.z];
+        const float3 fn = primitive.normal;
+        const float3 e1 = v1 - v0;
+        const float3 e2 = v2 - v0;
+        const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
+        const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
+        const float det = duv1.x * duv2.y - duv1.y * duv2.x;
+        float3 tang(1.0f, 0.0f, 0.0f);
+        float handedness = 1.0f;
+        if (fabsf(det) > 1e-10f) {
+          const float inv_det = 1.0f / det;
+          const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+          const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+          const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
+          if (math::length_squared(t_orth) > 1e-12f) {
+            tang = math::normalize(t_orth);
+            handedness = (math::dot(math::cross(fn, tang), b_raw) < 0.0f) ? -1.0f : 1.0f;
+          }
+        }
+        else {
+          const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
+                                                   float3(1.0f, 0.0f, 0.0f);
+          tang = math::normalize(math::cross(up, fn));
+        }
+        aux_tri.tangent = float4(tang, handedness);
+        geometry.local_tri_aux[tri_index] = aux_tri;
+      }
+    });
+
+    /* The surface atlas uses the original order within each material. Never assign these IDs
+     * using a shared counter in the parallel loop. */
     geometry.material_triangles.clear();
     geometry.material_triangles.resize(std::max(material_slot_count, 1), 0u);
-    for (const int tri_index : corner_tris.index_range()) {
-      const int3 &tri = corner_tris[tri_index];
-      const int face_index = tri_faces[tri_index];
-      const int material_slot = std::clamp(int(material_indices[face_index]),
-                                           0,
-                                           std::max(material_slot_count - 1, 0));
-      /* 仅存局部槽位索引，实际材质通过 instance.material_offset + primitive.material_id 寻址。 */
-      primitive.material_id = (material_slot_count > 0) ? uint(material_slot) : 0u;
-      primitive.material_triangle = geometry.material_triangles[primitive.material_id]++;
-      const float3 v0 = positions[corner_verts[tri.x]];
-      const float3 v1 = positions[corner_verts[tri.y]];
-      const float3 v2 = positions[corner_verts[tri.z]];
-      const float3 face_normal = math::cross(v1 - v0, v2 - v0);
-      primitive.normal = math::length_squared(face_normal) > 1e-20f ?
-                             math::normalize(face_normal) :
-                             float3(0.0f, 0.0f, 1.0f);
-      primitive.normal0 = corner_normals[tri.x];
-      primitive.normal1 = corner_normals[tri.y];
-      primitive.normal2 = corner_normals[tri.z];
-      primitive.area = 0.5f * math::length(face_normal);
-      geometry.local_primitives[tri_index] = primitive;
-
-      TriAuxRecord aux_tri = {};
-      aux_tri.uv0 = uv_attr[tri.x];
-      aux_tri.uv1 = uv_attr[tri.y];
-      aux_tri.uv2 = uv_attr[tri.z];
-      const float3 fn = primitive.normal;
-      const float3 e1 = v1 - v0;
-      const float3 e2 = v2 - v0;
-      const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
-      const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
-      const float det = duv1.x * duv2.y - duv1.y * duv2.x;
-      float3 tang(1.0f, 0.0f, 0.0f);
-      float handedness = 1.0f;
-      if (fabsf(det) > 1e-10f) {
-        const float inv_det = 1.0f / det;
-        const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
-        const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
-        const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
-        if (math::length_squared(t_orth) > 1e-12f) {
-          tang = math::normalize(t_orth);
-          handedness = (math::dot(math::cross(fn, tang), b_raw) < 0.0f) ? -1.0f : 1.0f;
-        }
+    if (single_slot) {
+      geometry.material_triangles[0] = uint(triangle_count);
+    }
+    else {
+      for (PrimitiveRecord &primitive : geometry.local_primitives) {
+        primitive.material_triangle = geometry.material_triangles[primitive.material_id]++;
       }
-      else {
-        const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
-                                                 float3(1.0f, 0.0f, 0.0f);
-        tang = math::normalize(math::cross(up, fn));
-      }
-      aux_tri.tangent = float4(tang, handedness);
-      geometry.local_tri_aux[tri_index] = aux_tri;
     }
     geometry.light_triangles.clear();
     geometry.cached_totcol = material_slot_count;
     primitives_dirty_ = true;
+  }
+
+  if (debug_mesh && update_geometry) {
+    printf(
+        "PTDBG mesh_triangles=%d vertices_ms=%.3f blas_enqueue_ms=%.3f materials_ms=%.3f "
+        "primitives_ms=%.3f\n",
+        triangle_count,
+        (vertices_end - mesh_start) * 1000.0,
+        (geometry_end - vertices_end) * 1000.0,
+        (materials_end - geometry_end) * 1000.0,
+        (BLI_time_now_seconds() - materials_end) * 1000.0);
   }
 
   sync_mesh_instance_ = int(instances_.size());
