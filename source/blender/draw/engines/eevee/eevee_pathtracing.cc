@@ -2038,15 +2038,31 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
     light_power *= BKE_light_area(*light, object_to_world);
   }
 
-  float inverse_range = 0.0f;
-  if (light->use_nodes && light->nodetree != nullptr) {
+  LightRecord record = {};
+  /* New lights always use nodes. The deprecated DNA use_nodes flag is set on file write. */
+  if (light->nodetree != nullptr) {
     if (const bNode *surface = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
-      if (const bNode *lnode = light_emission_node(*surface, inverse_range)) {
+      if (const bNode *lnode = light_emission_node(*surface, record.fade_inverse_range)) {
         const float4 em_col = eval_color_socket(
             *lnode, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), image_avg_cache_);
-        const float em_str = eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);
         light_color *= float3(em_col.x, em_col.y, em_col.z);
-        light_power *= em_str;
+        /* Preserve the output socket through reroutes. The Light Falloff strength is
+         * independent of distance and belongs in both the light tree and radiance. */
+        const bNodeSocket *strength = find_input_socket_typed(*lnode, "Strength", SOCK_FLOAT);
+        const bNodeLink *link = strength ? strength->link : nullptr;
+        for (int i = 0; i < 16 && link && link->fromnode->type_legacy == NODE_REROUTE; i++) {
+          link = link->fromnode->inputs.first()->link;
+        }
+        if (link && link->is_used() && link->fromnode->type_legacy == SH_NODE_LIGHT_FALLOFF) {
+          lnode = link->fromnode;
+          if (light->type != LA_SUN) {
+            const char *output = link->fromsock->identifier;
+            record.falloff_exponent = STREQ(output, "Constant") ? 2u :
+                                      STREQ(output, "Linear")   ? 1u : 0u;
+            record.falloff_smooth = eval_float_socket(*lnode, "Smooth", 0.0f, image_avg_cache_);
+          }
+        }
+        light_power *= eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);
       }
     }
   }
@@ -2082,7 +2098,6 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   const bool transmission_vis = (ob_ref.object->visibility_flag & OB_HIDE_TRANSMISSION) == 0;
   const bool volume_vis = (ob_ref.object->visibility_flag & OB_HIDE_VOLUME_SCATTER) == 0;
 
-  LightRecord record = {};
   record.position_type = float4(position, float(light->type));
   record.direction_power = float4(forward, light_power);
   record.color_radius = float4(light_color, radius);
@@ -2092,7 +2107,6 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
                              area_size_y);
   record.area_right = float4(area_right, float(light->area_shape));
   record.area_up = float4(area_up, custom_att_inv_sqr);
-  record.fade_inverse_range = inverse_range;
   record.influence_shadow = float4(light->diff_fac * float(diffuse_vis),
                                    light->spec_fac * float(glossy_vis),
                                    (light->mode & LA_SHADOW) ? 1.0f : 0.0f,
@@ -3364,6 +3378,8 @@ void PathTracingModule::end_sync()
       /* 功率变化必须进 hash，否则调亮/调暗后 SHaRC/NRD 留旧亮度残影几十帧。 */
       lighting_hash = hash_bytes(lighting_hash, &l.direction_power.w, sizeof(float));
       lighting_hash = hash_bytes(lighting_hash, &l.fade_inverse_range, sizeof(float));
+      lighting_hash = hash_bytes(lighting_hash, &l.falloff_exponent, sizeof(l.falloff_exponent));
+      lighting_hash = hash_bytes(lighting_hash, &l.falloff_smooth, sizeof(l.falloff_smooth));
       lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
       lighting_hash = hash_bytes(lighting_hash, &l.influence_shadow, sizeof(l.influence_shadow));
       lighting_hash = hash_bytes(

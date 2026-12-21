@@ -229,6 +229,9 @@ struct [[host_shared]] LightRecord {
   float volume_factor;
   float fade_inverse_range;
   uint2 excluded_shadow_sets;
+  uint falloff_exponent; /* Distance multiplier of Light Falloff: 0 quadratic, 1 linear, 2 constant. */
+  float falloff_smooth;
+  uint2 pad0;
 };
 
 struct [[host_shared]] LightBVHNode {

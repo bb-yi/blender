@@ -225,6 +225,33 @@ def run(path):
         pt.pathtracing_light_sampling = sampler
         pt.pathtracing_max_bounces = bounces
         np.testing.assert_allclose(measure('shell-' + sampler, check_uniform=True), 2, rtol=0.1)
+
+    # A small orthographic patch is two units from the light. Compare with the same
+    # emitter and EEVEE influence radius to isolate the node's distance multiplier.
+    bpy.data.objects.remove(panel, do_unlink=True)
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 0.1
+    pt.pathtracing_max_bounces = 1
+    pt.taa_render_samples = 4
+    bpy.ops.object.light_add(type='AREA', location=(0, 0, 2))
+    lamp = bpy.context.object.data
+    lamp.energy = 4
+    lamp.size = 0.05
+    lamp.use_custom_distance = True
+    lamp.cutoff_distance = 3
+    tree = lamp.node_tree
+    emission = next(node for node in tree.nodes if node.type == 'EMISSION')
+    emission.inputs['Strength'].default_value = 1
+    base = measure('area-reference')
+    assert base > 0.01
+    falloff = tree.nodes.new('ShaderNodeLightFalloff')
+    falloff.inputs['Strength'].default_value = 3
+    falloff.inputs['Smooth'].default_value = 4
+    for output, factor in (('Quadratic', 1.5), ('Linear', 3), ('Constant', 6)):
+        tree.links.new(falloff.outputs[output], emission.inputs['Strength'])
+        np.testing.assert_allclose(measure('area-' + output), factor * base, rtol=0.02)
+    falloff.inputs['Smooth'].default_value = 0
+    np.testing.assert_allclose(measure('area-no-smoothing'), 12 * base, rtol=0.02)
     print('PT_EMISSION_OK', flush=True)
 
 

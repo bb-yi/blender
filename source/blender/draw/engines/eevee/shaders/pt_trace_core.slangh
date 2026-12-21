@@ -130,6 +130,9 @@ struct LightRecord {
   float volume_factor;
   float fade_inverse_range;
   uint2 excluded_shadow_sets;
+  uint falloff_exponent;
+  float falloff_smooth;
+  uint2 pad0;
 };
 
 struct PathTracingAux {
@@ -1430,15 +1433,8 @@ PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle, float2 bary
 
 float pt_light_custom_att(float dist, LightRecord light)
 {
-  float factor = dist * dist * light.area_up.w;
-  float fac = saturate(1.0f - factor * factor);
-  float att = fac * fac;
-  if (light.fade_inverse_range != 0.0f) {
-    float t = saturate(dist * abs(light.fade_inverse_range));
-    float fade = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-    att *= light.fade_inverse_range > 0.0f ? 1.0f - fade : fade;
-  }
-  return att;
+  return pt_distance_attenuation(dist, light.area_up.w, light.fade_inverse_range,
+                                 light.falloff_exponent, light.falloff_smooth);
 }
 
 float pt_area_light_area(const LightRecord l)

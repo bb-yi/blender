@@ -12,6 +12,7 @@
 
 #include "draw_view.bsl.hh"
 #include "eevee_bxdf_types.bsl.hh"
+#include "eevee_pathtracing_light_lib.bsl.hh"
 #include "eevee_pathtracing_shared.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
@@ -69,16 +70,6 @@ float c_luma(float3 c)
   return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-float c_custom_att(float dist, float inv_sqr_inf)
-{
-  if (inv_sqr_inf <= 0.0f) {
-    return 1.0f;
-  }
-  const float f = dist * dist * inv_sqr_inf;
-  const float fac = saturate(1.0f - f * f);
-  return fac * fac;
-}
-
 float3 c_sample_ggx_n(float u1, float u2, float3 n, float roughness)
 {
   if (roughness < 0.015f) {
@@ -122,7 +113,9 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
   const float d = max(length(to_c), 1e-3f);
   const float sin_r = min(bradius / d, 1.0f);
   const float cos_m = (d > bradius) ? sqrt(max(0.0f, 1.0f - sin_r * sin_r)) : -1.0f;
-  float w = lp * 0.5f * (1.0f - cos_m) * c_custom_att(d, l.area_up.w);
+  const float attenuation = pt_distance_attenuation(
+      d, l.area_up.w, l.fade_inverse_range, l.falloff_exponent, l.falloff_smooth);
+  float w = lp * 0.5f * (1.0f - cos_m) * attenuation;
   if (lt == 2u) {
     const float half_cone = l.spot_flags.x * 0.5f;
     const float cos_c = dot(to_c / d, l.direction_power.xyz);
@@ -349,7 +342,11 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
           ax * (sin_t * cos(phi)) + ay * (sin_t * sin(phi)) + c_dir * cos_t, c_dir);
       const float omega = 2.0f * 3.14159265f * (1.0f - cos_max);
 
-      float att = c_custom_att(dist_c, light.area_up.w);
+      float att = pt_distance_attenuation(dist_c,
+                                         light.area_up.w,
+                                         light.fade_inverse_range,
+                                         light.falloff_exponent,
+                                         light.falloff_smooth);
       if (ltype == 2u) {
         const float cos_a = dot(p_dir, light.direction_power.xyz);
         const float outer_a = light.spot_flags.x * 0.5f;

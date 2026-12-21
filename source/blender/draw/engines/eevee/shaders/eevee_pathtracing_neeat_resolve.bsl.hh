@@ -43,16 +43,6 @@ float regir_luma(float3 c)
   return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-float regir_custom_att(float dist, float inv_sqr_inf)
-{
-  if (inv_sqr_inf <= 0.0f) {
-    return 1.0f;
-  }
-  const float f = dist * dist * inv_sqr_inf;
-  const float fac = saturate(1.0f - f * f);
-  return fac * fac;
-}
-
 /* 严格移植自 NVIDIA RTXDI-Library ReGIRSampling.hlsli + MathFunctions.hlsli (适配 BSL sin/cos) */
 float3 regir_spherical_to_cartesian(float r, float azimuth, float elevation)
 {
@@ -287,14 +277,16 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
       }
       else if (lt == 4u) {
         const float cos_l = saturate(dot(-wi, l.direction_power.xyz));
-        const float cust = regir_custom_att(d_eff, l.area_up.w);
+        const float cust = pt_distance_attenuation(
+            d_eff, l.area_up.w, l.fade_inverse_range, l.falloff_exponent, l.falloff_smooth);
         if (cos_l > 0.0f && cust > 0.0f) {
           target = regir_luma(l.color_radius.rgb) * l.direction_power.w * cos_l * cust /
                    max(3.14159265f * d2_eff, 1e-3f);
         }
       }
       else {
-        const float cust = regir_custom_att(d_eff, l.area_up.w);
+        const float cust = pt_distance_attenuation(
+            d_eff, l.area_up.w, l.fade_inverse_range, l.falloff_exponent, l.falloff_smooth);
         if (cust > 0.0f) {
           const float r2 = l.color_radius.a * l.color_radius.a;
           const float falloff = 2.0f / max(d2_eff + r2 + d_eff * sqrt(d2_eff + r2), 1e-4f);
