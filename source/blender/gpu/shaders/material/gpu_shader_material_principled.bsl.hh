@@ -164,6 +164,9 @@ void node_bsdf_principled(float4 base_color,
   ClosureReflection reflection_data;
 
   weight = openpbr_eval_transparency(kg, sd, weight, alpha);
+#ifdef MAT_PT_SURFACE
+  sd.pt_surface_params += float3(specular.roughness, metallic, transmission.weight) * float_weight;
+#endif
 #ifdef MAT_BAKE_COLOR
   bake_color_principled_begin(sd, base_color.rgb, float_weight);
 #endif

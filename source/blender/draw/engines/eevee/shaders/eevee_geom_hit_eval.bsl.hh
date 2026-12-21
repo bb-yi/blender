@@ -20,20 +20,21 @@ struct PTSurfaceVertexResources {
   [[push_constant]] float2 pt_surface_pixel_size;
 };
 
-/* Two triangles cover a tile in barycentric space. No mesh UV unwrap is required. */
+/* Rasterize just the triangular domain. The half-pixel margin puts the last row
+ * of sample centers strictly inside the hypotenuse on every backend. */
 [[vertex]] void geom_pt_surface([[resource_table]] const PTSurfaceVertexResources &srt,
                                 [[vertex_id]] const int vertex_id,
                                 [[out]] PTSurfaceInterp &interp,
                                 [[position]] float4 &out_position)
 {
-  const uint index = uint(vertex_id) / 6u;
-  const uint corner = uint(vertex_id) % 6u;
+  const uint index = uint(vertex_id) / 3u;
+  const uint corner = uint(vertex_id) % 3u;
   const uint2 cell = uint2(index % srt.pt_surface_columns, index / srt.pt_surface_columns);
-  const uint2 offset = uint2(corner == 1u || corner == 3u || corner == 4u ? 1u : 0u,
-                             corner == 2u || corner == 4u || corner == 5u ? 1u : 0u);
+  const float edge = float(srt.pt_surface_side) + 0.5f;
+  const float2 offset = float2(corner == 1u ? edge : 0.0f, corner == 2u ? edge : 0.0f);
   interp.triangle = index;
   interp.side = srt.pt_surface_side;
-  out_position = float4(float2((cell + offset) * interp.side) * srt.pt_surface_pixel_size - 1.0f,
+  out_position = float4((float2(cell * interp.side) + offset) * srt.pt_surface_pixel_size - 1.0f,
                         0.0f, 1.0f);
 }
 

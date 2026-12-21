@@ -103,6 +103,9 @@ struct ShadingData {
   bool is_strand;
   /** Fragment front_facing value or true for other stages. */
   bool front_facing;
+#ifdef MAT_PT_SURFACE
+  packed_float3 pt_surface_params;
+#endif
 
   /* TODO(fclem): Supposed to be an implementation detail. */
   float holdout;

@@ -258,6 +258,9 @@ void node_principled_npr_v2(float4 base_color,
 
 #ifdef MAT_BAKE_COLOR
   if (emit_shader) {
+#ifdef MAT_PT_SURFACE
+    sd.pt_surface_params += float3(roughness, metallic, transmission) * execution.x;
+#endif
     /* Match native albedo baking: do not accumulate coat/metal/SSS lobe weights
      * or artistic direct radiance as a replacement for the material's Base Color. */
     bake_color_principled_begin(sd, base, execution.x);

@@ -162,6 +162,9 @@ struct ShadingData {
   packed_float4 npr_screen_displace;
 #endif
   packed_float3 bake_color;
+#ifdef MAT_PT_SURFACE
+  packed_float3 pt_surface_params;
+#endif
   float bake_color_weight;
   int bake_principled_depth;
   packed_float3 displacement_base;

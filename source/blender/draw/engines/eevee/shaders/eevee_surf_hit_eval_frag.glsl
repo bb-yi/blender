@@ -161,24 +161,22 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
 void hit_eval_pt_surface(KernelGlobals kg, ShadingData &sd, uint triangle, uint side)
 {
   const uint2 coord = uint2(sd.frag_co.xy) % side;
-  const uint index = pt_surface_offset + (triangle * side + coord.y) * side + coord.x;
-  float2 bary = (float2(coord) + 0.5f) / float(side);
-  if (side == 1u) {
-    bary = float2(1.0f / 3.0f);
-  }
-  else if (bary.x + bary.y > 1.0f) {
-    bary = 1.0f - bary.yx;
-  }
+  const uint stride = side * (side + 1u) / 2u;
+  const uint row = coord.y * (2u * side + 1u - coord.y) / 2u;
+  const uint index = pt_surface_offset + triangle * stride + row + coord.x;
+  const float2 bary = side > 1u ? float2(coord) / float(side - 1u) : float2(1.0f / 3.0f);
   sd.resource_id_raw = pt_surface_resource;
   sd.front_facing = true;
   sd.hit_view_origin = kg.view_matrices_get(sd).point_view_to_world(float3(0.0f));
+  sd.pt_surface_params = float3(0.0f);
   hit_eval_surface_at_triangle(kg, sd, triangle, bary, float3(0.0f), float3(0.0f), true, float2(0.0f));
   const float3 color = clamp(bake_color_resolve(sd), float3(0.0f), float3(65504.0f));
   const float3 emission = clamp(float3(sd.emission), float3(0.0f), float3(65504.0f));
+  const uint3 params = uint3(saturate(float3(sd.pt_surface_params)) * 1023.0f + 0.5f);
   pt_surface_samples[index] = uint4(packHalf2x16(color.xy),
                                     packHalf2x16(float2(color.z, emission.x)),
                                     packHalf2x16(emission.yz),
-                                    0u);
+                                    params.x | (params.y << 10u) | (params.z << 20u));
 }
 #elif defined(MAT_SHADOW_TINT)
 void hit_eval_shadow_tint(KernelGlobals kg, ShadingData &sd, uint hit_index, float2 footprint)

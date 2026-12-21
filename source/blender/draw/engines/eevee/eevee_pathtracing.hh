@@ -139,8 +139,6 @@ class PathTracingModule {
     uint triangles;
   };
   Vector<SurfaceBatch> surface_batches_;
-  /* Per-mesh generated coordinates and colors at the start of the surface sample buffer. */
-  Vector<float4> checker_params_;
   int sync_mesh_instance_ = -1;
   draw::StorageArrayBuffer<uint4, 1, true> surface_samples_{"PathTracingSurfaceSamples"};
   draw::Framebuffer surface_fb_{"PathTracingSurface"};
@@ -322,7 +320,6 @@ class PathTracingModule {
     std::string name;
     bool is_fallback = false;
     bool has_ray_surface = false;
-    const bNode *generated_checker = nullptr;
   };
   Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
   gpu::Texture *world_env_gpu_tx_ = nullptr;

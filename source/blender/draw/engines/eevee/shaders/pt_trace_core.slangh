@@ -1365,23 +1365,64 @@ bool pt_valid_radiance(float3 r)
   return !any(isnan(r)) && !any(isinf(r)) && all(abs(r) < float3(1.0e30f, 1.0e30f, 1.0e30f));
 }
 
-/* Mesh lights and surface hits must read the same radiance at the same barycentrics.
- * The CPU average is used only to build the sampling distribution. */
+struct PtSurfaceSample {
+  float3 color;
+  float3 emission;
+  float3 params;
+};
+
+PtSurfaceSample pt_surface_fetch(uint index)
+{
+  uint4 s = surface_samples[index];
+  PtSurfaceSample v;
+  v.color = float3(f16tof32(s.x), f16tof32(s.x >> 16), f16tof32(s.y));
+  v.emission = float3(f16tof32(s.y >> 16), f16tof32(s.z), f16tof32(s.z >> 16));
+  v.params = float3(uint3(s.w, s.w >> 10, s.w >> 20) & 1023u) * (1.0f / 1023.0f);
+  return v;
+}
+
+/* A row loses one point at each step towards the third vertex. Interpolate the
+ * three corners of the containing microtriangle without ever crossing a UV seam. */
+PtSurfaceSample pt_surface_interpolate(uint offset, uint side, float2 bary)
+{
+  if (side == 1u) {
+    return pt_surface_fetch(offset);
+  }
+  float2 xy = saturate(bary) * float(side - 1u);
+  uint2 p = uint2(xy);
+  uint row_width = side - p.y;
+  uint index = offset + p.y * (side + row_width + 1u) / 2u + min(p.x, row_width - 1u);
+  if (p.x + 1u >= row_width) {
+    return pt_surface_fetch(index);
+  }
+  float2 f = xy - float2(p);
+  bool upper = f.x + f.y > 1.0f && p.x + 2u < row_width;
+  float3 w = float3(abs(1.0f - f.x - f.y), upper ? 1.0f - f.yx : f);
+  PtSurfaceSample a = pt_surface_fetch(upper ? index + row_width + 1u : index);
+  PtSurfaceSample b = pt_surface_fetch(index + 1u);
+  PtSurfaceSample c = pt_surface_fetch(index + row_width);
+  a.color = w.x * a.color + w.y * b.color + w.z * c.color;
+  a.emission = w.x * a.emission + w.y * b.emission + w.z * c.emission;
+  a.params = w.x * a.params + w.y * b.params + w.z * c.params;
+  return a;
+}
+
+/* Mesh lights and surface hits must read the same radiance at the same barycentrics. */
 void pt_surface_color(MaterialRecord mat, uint triangle, float2 bary,
-                      inout float3 color, inout float3 emission)
+                      inout float3 color, inout float3 emission, inout float3 params)
 {
   uint side = mat.surface_grid.y;
   if (side == 0u) {
     return;
   }
-  uint2 p = min(uint2(saturate(bary) * float(side)), uint2(side - 1u));
-  uint4 s = surface_samples[mat.surface_grid.x + (triangle * side + p.y) * side + p.x];
-  if ((mat.surface_grid.z & 1u) != 0u) {
-    color = saturate(float3(f16tof32(s.x), f16tof32(s.x >> 16), f16tof32(s.y)));
-  }
-  if ((mat.surface_grid.z & 2u) != 0u) {
-    emission = float3(f16tof32(s.y >> 16), f16tof32(s.z), f16tof32(s.z >> 16));
-  }
+  uint offset = mat.surface_grid.x + triangle * (side * (side + 1u) / 2u);
+  PtSurfaceSample s = pt_surface_interpolate(offset, side, bary);
+  uint channels = mat.surface_grid.z;
+  if (channels & 1u) color = saturate(s.color);
+  if (channels & 2u) emission = s.emission;
+  if (channels & 4u) params.x = s.params.x;
+  if (channels & 8u) params.y = s.params.y;
+  if (channels & 16u) params.z = s.params.z;
 }
 
 float pt_light_custom_att(float dist, LightRecord light)
@@ -2238,7 +2279,8 @@ bool pt_eval_light_unshadowed(uint lid,
       radiance *= mat_textures[NonUniformResourceIndex(mat.tex_indices1.x)].SampleLevel(uv, 0.0f).rgb;
     }
     float3 unused = float3(0.0f);
-    pt_surface_color(mat, prim.material_triangle, bary, unused, radiance);
+    float3 unused_params = float3(0.0f);
+    pt_surface_color(mat, prim.material_triangle, bary, unused, radiance, unused_params);
     out_irrad = radiance * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
   }
   else if (ltype == 1u) {
@@ -2809,47 +2851,6 @@ struct PtHitSurface {
 };
 
 /* 全管线唯一的几何/TBN/UV/材质解包入口（改贴图或材质参数只改这里） */
-/* Integral of a unit-width alternating +1/-1 stripe. Differencing two endpoints
- * gives box coverage even if a cone spans many periods of the checker. */
-float3 pt_stripe_integral(float3 x)
-{
-  return 1.0f - abs(2.0f * frac(0.5f * x) - 1.0f);
-}
-
-float3 pt_checker_color(uint offset, InstanceRecord inst, float3 hit, float3 normal,
-                        float3 direction, float cone_width)
-{
-  float3 scale = asfloat(surface_samples[offset]).xyz;
-  float3 bias = asfloat(surface_samples[offset + 1u]).xyz;
-  float3 c0 = inst.o2w_c0.xyz, c1 = inst.o2w_c1.xyz, c2 = inst.o2w_c2.xyz;
-  float3 r0 = cross(c1, c2), r1 = cross(c2, c0), r2 = cross(c0, c1);
-  float det = dot(c0, r0);
-  float3 factor = scale * ((det != 0.0f) ? rcp(det) : 0.0f);
-  r0 *= factor.x;
-  r1 *= factor.y;
-  r2 *= factor.z;
-  float3 local = hit - inst.o2w_c3.xyz;
-  float3 p = float3(dot(r0, local), dot(r1, local), dot(r2, local)) + bias;
-  /* Match node_tex_checker at integral coordinates. */
-  p = (p + 0.000001f) * 0.999999f;
-
-  /* Project each coordinate gradient through the ray cone onto the hit plane.
-   * The constant axis on a flat floor must have zero width, even at grazing angles. */
-  float nd = dot(normal, direction);
-  float3 projected = normal * ((nd < 0.0f ? -1.0f : 1.0f) / max(abs(nd), 1.0e-6f));
-  r0 -= projected * dot(r0, direction);
-  r1 -= projected * dot(r1, direction);
-  r2 -= projected * dot(r2, direction);
-  float3 width = cone_width * float3(length(r0), length(r1), length(r2));
-  float3 average = (pt_stripe_integral(p + 0.5f * width) -
-                    pt_stripe_integral(p - 0.5f * width)) / max(width, 1.0e-4f);
-  float3 point = 1.0f - 4.0f * frac(0.5f * floor(p));
-  float3 stripe = select(width > 1.0e-4f, clamp(average, -1.0f, 1.0f), point);
-  float coverage = 0.5f - 0.5f * stripe.x * stripe.y * stripe.z;
-  return saturate(lerp(asfloat(surface_samples[offset + 3u]).rgb,
-                       asfloat(surface_samples[offset + 2u]).rgb, coverage));
-}
-
 bool pt_decode_hit_surface(PtHit h,
                            float3 ray_orig,
                            float3 ray_dir,
@@ -2895,7 +2896,8 @@ bool pt_decode_hit_surface(PtHit h,
   s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
   s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
 
-  bool need_uv = full_shade || (s.mat.tex_indices0.x >= 0) || (s.mat.tex_indices1.x >= 0) ||
+  bool need_uv = full_shade || any(s.mat.tex_indices0 >= 0) || (s.mat.tex_indices1.x >= 0) ||
+                 (s.mat.tex_indices1.z >= 0) ||
                  (s.mat.tex_indices1.y >= 0) ||
                  ((s.mat.flags & PT_MAT_FLAG_IS_HAIR) != 0u);
   float2 hit_uv = float2(0.0f, 0.0f);
@@ -2919,7 +2921,7 @@ bool pt_decode_hit_surface(PtHit h,
                                                       float3(0.0f, 1.0f, 0.0f));
     s.bitan_w = cross(s.n, s.tan_w) * (ta.tangent.w < 0.0f ? -1.0f : 1.0f);
 
-    if (full_shade && s.mat.tex_indices0.w >= 0) {
+    if (s.mat.tex_indices0.w >= 0) {
       float3 nm_rgb =
           pt_sample_mat_tex(s.mat.tex_indices0.w, hit_uv, tri_lod, cone_width, ndotd).xyz;
       float3 nm_ts = nm_rgb * 2.0f - 1.0f;
@@ -2956,31 +2958,28 @@ bool pt_decode_hit_surface(PtHit h,
         s.mat.tex_indices1.y, hit_uv, tri_lod, min(cone_width, 0.02f), ndotd);
     s.alpha_op = saturate(pt_pick_channel(atex, (ch_pack >> 8) & 0xF));
   }
-  if (full_shade) {
-    if (s.mat.tex_indices0.y >= 0) {
-      float4 rtex = pt_sample_mat_tex(s.mat.tex_indices0.y, hit_uv, tri_lod, cone_width, ndotd);
-      s.rough = saturate(pt_pick_channel(rtex, ch_pack & 0xF));
-    }
-    if (s.mat.tex_indices0.z >= 0) {
-      float4 mtex = pt_sample_mat_tex(s.mat.tex_indices0.z, hit_uv, tri_lod, cone_width, ndotd);
-      s.metal = saturate(pt_pick_channel(mtex, (ch_pack >> 4) & 0xF));
-    }
-    if (s.mat.tex_indices1.z >= 0) {
-      float4 ttex = pt_sample_mat_tex(s.mat.tex_indices1.z, hit_uv, tri_lod, cone_width, ndotd);
-      s.trans = saturate(pt_pick_channel(ttex, (ch_pack >> 12) & 0xF));
-    }
+  if (s.mat.tex_indices0.y >= 0) {
+    float4 rtex = pt_sample_mat_tex(s.mat.tex_indices0.y, hit_uv, tri_lod, cone_width, ndotd);
+    s.rough = saturate(pt_pick_channel(rtex, ch_pack & 0xF));
+  }
+  if (s.mat.tex_indices0.z >= 0) {
+    float4 mtex = pt_sample_mat_tex(s.mat.tex_indices0.z, hit_uv, tri_lod, cone_width, ndotd);
+    s.metal = saturate(pt_pick_channel(mtex, (ch_pack >> 4) & 0xF));
+  }
+  if (s.mat.tex_indices1.z >= 0) {
+    float4 ttex = pt_sample_mat_tex(s.mat.tex_indices1.z, hit_uv, tri_lod, cone_width, ndotd);
+    s.trans = saturate(pt_pick_channel(ttex, (ch_pack >> 12) & 0xF));
   }
 
   /* Reduced PSR hits still contribute radiance, including off-camera emitters. */
   if (s.mat.tex_indices1.x >= 0) {
     s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
   }
-  if ((s.mat.surface_grid.z & 4u) != 0u) {
-    s.base_col = pt_checker_color(s.mat.surface_grid.x, s.inst, s.hp, s.gn, ray_dir, cone_width);
-  }
-  else {
-    pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis);
-  }
+  float3 surface_params = float3(s.rough, s.metal, s.trans);
+  pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis, surface_params);
+  s.rough = surface_params.x;
+  s.metal = surface_params.y;
+  s.trans = surface_params.z;
   float coat_w = full_shade ? clamp(s.mat.extra_params.x, 0.0f, 1.0f) : 0.0f;
   float3 coat_tint = max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 coat_atten = full_shade ? lerp(float3(1.0f, 1.0f, 1.0f), coat_tint, coat_w) :

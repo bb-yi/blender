@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <cmath>
+
 #include "GPU_batch.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_material.hh"
@@ -14,11 +16,11 @@ namespace blender::eevee {
 
 bool PathTracingModule::needs_surface_samples(const blender::Material *material) const
 {
-  if (!enabled_) {
+  if (!enabled_ || skip_sync_) {
     return false;
   }
   const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
-  return entry && (entry->record.surface_grid.z & 3u) != 0u;
+  return entry && entry->record.surface_grid.z != 0u;
 }
 
 void PathTracingModule::sync_surface(const ObjectHandle &handle,
@@ -38,19 +40,22 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
     return;
   }
   const uint index = instances_[sync_mesh_instance_].material_offset + slot;
-  if (index >= materials_.size() || (materials_[index].surface_grid.z & 3u) == 0u) {
+  if (index >= materials_.size() || !materials_[index].surface_grid.z) {
     return;
   }
   surface_batches_.append({batch, material, handle.res_handle.sub_handle(0).index(), index, count});
 }
 
-static constexpr uint surface_extent = 2048;
+/* A triangular lattice stores N(N+1)/2 texels. Keep the 64 MiB SSBO budget and
+ * use an attachmentless viewport large enough for the bounding squares. */
+static constexpr uint surface_capacity = (64u << 20) / sizeof(uint4);
+static constexpr uint surface_extent = 4096;
 
 void PathTracingModule::allocate_surfaces()
 {
   /* Reserve one sample for every triangle before distributing the rest. Small objects at
    * the start of the sync must not starve all later materials of their texture data. */
-  uint remaining = surface_extent * surface_extent;
+  uint remaining = surface_capacity;
   for (const SurfaceBatch &entry : surface_batches_) {
     if (entry.triangles > remaining) {
       inst_.info_append_i18n("PT surface sample budget exceeded");
@@ -60,29 +65,23 @@ void PathTracingModule::allocate_surfaces()
     materials_[entry.material_index].surface_grid.y = 1u;
   }
   const uint extra = remaining / std::max(uint(surface_batches_.size()), 1u);
-  uint offset = uint(checker_params_.size());
+  uint offset = 0;
   for (const SurfaceBatch &entry : surface_batches_) {
     uint4 &grid = materials_[entry.material_index].surface_grid;
     if (!grid.y) {
       continue;
     }
-    const uint budget = entry.triangles + std::min(extra, 256u << 10);
-    while (grid.y < 256u && entry.triangles * grid.y * grid.y * 4u <= budget) {
-      grid.y *= 2u;
-    }
+    /* Invert the triangular number. A large plane can spend its share on fine
+     * detail, without allocating a full-size tile for every mesh triangle. */
+    const uint texels = 1u + extra / entry.triangles;
+    const uint side = uint(std::sqrt(2.0 * double(texels) + 0.25) - 0.5);
+    const uint columns = uint(std::ceil(std::sqrt(double(entry.triangles))));
+    grid.y = std::min(side, surface_extent / columns);
     grid.x = offset;
-    offset += entry.triangles * grid.y * grid.y;
+    offset += entry.triangles * (grid.y * (grid.y + 1u) / 2u);
   }
+  BLI_assert(offset <= surface_capacity);
   surface_samples_.resize(std::max(1u, offset));
-  if (!checker_params_.is_empty() &&
-      !GPU_storagebuf_update_sub(surface_samples_, 0, checker_params_.size() * sizeof(float4),
-                                 checker_params_.data()))
-  {
-    inst_.info_append_i18n("PT checker parameter upload failed");
-    for (MaterialRecord &material : materials_) {
-      material.surface_grid.z &= ~4u;
-    }
-  }
 }
 
 void PathTracingModule::evaluate_surfaces(draw::View &view)
@@ -123,7 +122,7 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
     surface_pass_.push_constant("pt_surface_columns", extent / int(grid.y));
     surface_pass_.push_constant("pt_surface_pixel_size", float2(2.0f / float(extent)));
     surface_pass_.push_constant("hit_eval_index_start", int(entry.batch->elem->index_start_get()));
-    surface_pass_.draw_expand(entry.batch, GPU_PRIM_TRIS, 2, 1, entry.triangles * 3u, 0);
+    surface_pass_.draw_expand(entry.batch, GPU_PRIM_TRIS, 1, 1, entry.triangles * 3u, 0);
   }
   if (topology_changed) {
     material_buf_.push_update();
