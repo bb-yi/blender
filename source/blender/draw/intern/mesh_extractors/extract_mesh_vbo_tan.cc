@@ -7,6 +7,7 @@
  */
 
 #include <climits>
+#include <variant>
 
 #include "BLI_string.hh"
 #include "BLI_task_c.hh"
@@ -51,7 +52,24 @@ static Array<Array<float4>> mesh_uv_tangents(const Mesh &mesh,
                                      uv_map_spans);
 }
 
-static void pack_tangents(gpu::VertBuf &vbo, Span<Array<float4>> tangents, bool use_hq);
+template<typename T>
+static void pack_tangents(MutableSpan<T> output, Span<Array<float4>> tangents)
+{
+  int64_t index = 0;
+  for (const Array<float4> &layer : tangents) {
+    for (const float4 &tangent : layer) {
+      T packed = gpu::convert_normal<T>(float3(tangent));
+      if constexpr (std::is_same_v<T, short4>) {
+        packed.w = tangent.w > 0.0f ? SHRT_MAX : SHRT_MIN;
+      }
+      else {
+        packed.w = tangent.w > 0.0f ? 1 : -2;
+      }
+      output[index++] = packed;
+    }
+  }
+  BLI_assert(index == output.size());
+}
 
 static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
                                                     const MeshBatchCache &cache,
@@ -151,7 +169,11 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
         mr.bm, mr.edit_bmesh->looptris, mr.bm_face_normals, mr.bm_loop_normals, uv_names);
   }
   else {
-    const size_t result_bytes = size_t(mr.corners_num) * uv_names.size() * sizeof(float4);
+    /* Only retain the final packed result until the draw thread can publish it. Each worker
+     * releases its temporary float layers as soon as the tangent calculation finishes. */
+    const bool use_hq = gpu_attr_type == gpu::VertAttrType::SNORM_16_16_16_16;
+    const size_t result_count = size_t(mr.corners_num) * uv_names.size();
+    const size_t result_bytes = result_count * (use_hq ? sizeof(short4) : sizeof(int1010102_norm));
     if (task_graph && mr.corners_num >= 2048 &&
         DRWContext::get_active().reserve_deferred_tangent_result(result_bytes))
     {
@@ -160,7 +182,7 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
         Span<float3> face_normals;
         Span<float3> corner_normals;
         Vector<std::string> uv_names;
-        Array<Array<float4>> tangents;
+        std::variant<Array<short4>, Array<int1010102_norm>> packed;
         gpu::VertBuf *output;
         bool use_hq;
       };
@@ -173,7 +195,7 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
                           {},
                           {},
                           output,
-                          gpu_attr_type == gpu::VertAttrType::SNORM_16_16_16_16};
+                          use_hq};
       for (const StringRef name : uv_names) {
         job->uv_names.append(std::string(name));
       }
@@ -188,8 +210,16 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
             }
             const VArraySpan<bool> sharp_faces = *job.mesh.attributes().lookup<bool>(
                 "sharp_face", bke::AttrDomain::Face);
-            job.tangents = mesh_uv_tangents(
+            const Array<Array<float4>> tangents = mesh_uv_tangents(
                 job.mesh, sharp_faces, job.face_normals, job.corner_normals, names);
+            const int64_t count = int64_t(job.mesh.corners_num) * names.size();
+            if (job.use_hq) {
+              pack_tangents(job.packed.emplace<Array<short4>>(count).as_mutable_span(), tangents);
+            }
+            else {
+              pack_tangents(job.packed.emplace<Array<int1010102_norm>>(count).as_mutable_span(),
+                            tangents);
+            }
           },
           job,
           [](void *data) {
@@ -197,7 +227,11 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
             /* Publish on the draw thread after joining. A later request for the same mesh may
              * have cleared this VBO while the CPU job ran. */
             if (job->output->flag != GPU_VERTBUF_INVALID) {
-              pack_tangents(*job->output, job->tangents.as_span(), job->use_hq);
+              std::visit(
+                  [&]<typename T>(const Array<T> &packed) {
+                    job->output->data<T>().copy_from(packed);
+                  },
+                  job->packed);
             }
             GPU_vertbuf_handle_ref_remove(job->output);
             delete job;
@@ -216,36 +250,6 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
   return results;
 }
 
-static void pack_tangents(gpu::VertBuf &vbo, Span<Array<float4>> tangents, const bool use_hq)
-{
-  if (use_hq) {
-    MutableSpan tan_data = vbo.data<short4>();
-    int vbo_index = 0;
-    for (const int i : tangents.index_range()) {
-      const Span<float4> layer_data = tangents[i];
-      for (const int corner : layer_data.index_range()) {
-        tan_data[vbo_index] = gpu::convert_normal<short4>(float3(layer_data[corner]));
-        tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? SHRT_MAX : SHRT_MIN;
-        vbo_index++;
-      }
-    }
-    BLI_assert(vbo_index == tan_data.size());
-  }
-  else {
-    MutableSpan tan_data = vbo.data<int1010102_norm>();
-    int vbo_index = 0;
-    for (const int i : tangents.index_range()) {
-      const Span<float4> layer_data = tangents[i];
-      for (const int corner : layer_data.index_range()) {
-        tan_data[vbo_index] = gpu::convert_normal<int1010102_norm>(float3(layer_data[corner]));
-        tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? 1 : -2;
-        vbo_index++;
-      }
-    }
-    BLI_assert(vbo_index == tan_data.size());
-  }
-}
-
 gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
                                  const MeshBatchCache &cache,
                                  const bool use_hq,
@@ -260,7 +264,12 @@ gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
   if (!vbo) {
     vbo.reset(GPU_vertbuf_create_with_format(format));
     GPU_vertbuf_data_alloc(*vbo, mr.corners_num);
-    pack_tangents(*vbo, tangents.as_span(), use_hq);
+    if (use_hq) {
+      pack_tangents(vbo->data<short4>(), tangents);
+    }
+    else {
+      pack_tangents(vbo->data<int1010102_norm>(), tangents);
+    }
   }
   return vbo;
 }
