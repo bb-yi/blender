@@ -1176,6 +1176,41 @@ struct PtRayCone {
   }
 };
 
+/* The cache center is shared by all pixels. Only perspective rays originate there.
+ * For orthographic hits the G-buffer stores distance from the pixel's near-plane origin. */
+bool pt_is_ortho()
+{
+  return pt.curr_v2c_c3.w != 0.0f;
+}
+
+float3 pt_view_forward()
+{
+  return float3(pt.curr_w2v_c0.z, pt.curr_w2v_c1.z, pt.curr_w2v_c2.z);
+}
+
+struct PtCameraHit {
+  float3 wo;
+  float3 origin;
+  float distance;
+  float epsilon;
+  PtRayCone cone;
+};
+
+PtCameraHit pt_camera_hit(float4 pos_t, float3 normal)
+{
+  PtCameraHit hit;
+  const float3 to_center = pt.regir_center_cell.xyz - pos_t.xyz;
+  const float dist = length(to_center);
+  hit.wo = pt_is_ortho() ? pt_view_forward() : pt_safe_normalize(to_center, normal);
+  hit.distance = pt_is_ortho() ? pos_t.w : dist;
+  hit.origin = pt_is_ortho() ? pos_t.xyz + hit.wo * hit.distance : pt.regir_center_cell.xyz;
+  hit.epsilon = max(1e-4f, max(dist, pt_max3(abs(pos_t.xyz))) * 1e-5f);
+  const float footprint = 2.0f / max(float(pt.pt_pad2) * abs(pt.curr_v2c_c1.y), 1e-6f);
+  hit.cone.width = pt_is_ortho() ? footprint : footprint * dist;
+  hit.cone.spread_angle = pt_is_ortho() ? 0.0f : footprint;
+  return hit;
+}
+
 float2 pt_transform_uv(float2 uv, float4 uv_st, float uv_rot)
 {
   if (abs(uv_rot) > 1e-5f) {
@@ -3576,10 +3611,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* 主视线体积步进抖动同样改用蓝噪，消除丁达尔光束的 45° 斜向条纹 */
   const float vol_jitter = pt_stbn_2d(px, pt.sample_index, 20u).x;
 
-  const float3 t_v = pt.curr_w2v_c3.xyz;
-  const float3 cam_pos = -float3(dot(pt.curr_w2v_c0.xyz, t_v),
-                                 dot(pt.curr_w2v_c1.xyz, t_v),
-                                 dot(pt.curr_w2v_c2.xyz, t_v));
+  const float3 cam_pos = pt.regir_center_cell.xyz;
 
   if (pos_t.w < 0.0f) {
     float3 sky = pt_clamp_luma(max(em_trans.rgb, float3(0.0f, 0.0f, 0.0f)), pt.clamp_direct);
@@ -3596,27 +3628,21 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float sky_mv_z = 0.0f;
     float3 sky_alb = float3(0.0f, 0.0f, 0.0f);
     if (has_sky_vol) {
-      /* 天空像素反算射线方向：支持相机 Shift 且使用 transpose(W2V) 正确逆变换到世界空间 */
-      float2 ndc_xy = ((float2(px) + 0.5f) / float2(res)) * 2.0f - 1.0f;
-      float3 v_dir = pt_safe_normalize(
-          float3((ndc_xy.x + pt.curr_v2c_c2.x) / max(abs(pt.curr_v2c_c0.x), 1e-4f),
-                 (ndc_xy.y + pt.curr_v2c_c2.y) / max(abs(pt.curr_v2c_c1.y), 1e-4f),
-                 -1.0f),
-          float3(0.0f, 0.0f, -1.0f));
-      sky_w_dir = pt_safe_normalize(
-          float3(dot(pt.curr_w2v_c0.xyz, v_dir),
-                 dot(pt.curr_w2v_c1.xyz, v_dir),
-                 dot(pt.curr_w2v_c2.xyz, v_dir)),
-          float3(0.0f, 0.0f, -1.0f));
+      const float3 sky_origin = pt_is_ortho() ? pos_t.xyz : cam_pos;
+      sky_w_dir = pt_is_ortho() ? -pt_view_forward() : pos_t.xyz;
+      /* The orthographic near plane can be hundreds of units in front of the subject.
+       * The projection maps the complete visible interval to [0, 1]. */
+      const float sky_length = pt_is_ortho() ? 1.0f / abs(pt.curr_v2c_c2.z) : 120.0f;
       int sky_vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
       pt_integrate_segment_volumes(
-          cam_pos, sky_w_dir, 120.0f, sky_vsteps, vol_jitter, rng, sky_v_insc, sky_v_tr);
+          sky_origin, sky_w_dir, sky_length, sky_vsteps, vol_jitter, rng, sky_v_insc, sky_v_tr);
       if (pt.vol_lpv_dims_count.w > 0u) {
-        PtVolumeOut sky_pv = pt_integrate_vdb_segment(cam_pos, sky_w_dir, 120.0f, true, true, rng);
+        PtVolumeOut sky_pv = pt_integrate_vdb_segment(
+            sky_origin, sky_w_dir, sky_length, true, true, rng);
         sky_v_insc += sky_v_tr * sky_pv.inscatter;
         sky_v_tr *= sky_pv.transmittance;
         if (sky_pv.has_guide && sky_pv.opacity_w > 0.25f) {
-          float3 v_wp = cam_pos + sky_w_dir * sky_pv.expected_t;
+          float3 v_wp = sky_origin + sky_w_dir * sky_pv.expected_t;
           pt_compute_motion_and_viewz(v_wp, sky_pv.prev_world_pt, res, sky_mv, sky_mv_z, sky_vz);
           sky_alb = sky_pv.guide_albedo;
         }
@@ -3687,9 +3713,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float3 spec_col = max(spec.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 emission = max(em_trans.rgb, float3(0.0f, 0.0f, 0.0f));
   const float viewz = motion.w;
-  const float cam_hit_t = length(hit_p - cam_pos);
-  const float pos_scale = max(abs(hit_p.x), max(abs(hit_p.y), abs(hit_p.z)));
-  const float eps = max(1e-4f, max(cam_hit_t, pos_scale) * 1e-5f);
+  const PtCameraHit camera = pt_camera_hit(pos_t, n);
+  const float cam_hit_t = camera.distance;
+  const float eps = camera.epsilon;
   const uint max_b = clamp(pt.max_bounces, 1u, 16u);
   /* motion.xy 是 Top-Down 像素偏移(prev - curr)，而 px.y 是 Bottom-Up，因此反推上帧坐标需对 Y 取负 */
   const float2 prev_px_f = float2(px) + float2(motion.x, -motion.y);
@@ -3710,7 +3736,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool is_disoccluded = out_of_prev_screen || is_sil_disoccluded;
   bool prev_disoccluded = false;
 
-  const float3 wo = pt_safe_normalize(cam_pos - hit_p, n);
+  const float3 wo = camera.wo;
   const float3 ray_in = -wo;
 
   /* 统一探测主表面几何法线与材质元数据（有 pre_aux 时零光线开销，保护强 Bump 不自相交死黑） */
@@ -3743,7 +3769,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       PtHit prim_h = pt_trace_ray_ser(scene_as,
                                       0u,
                                       0xFFu,
-                                      cam_pos,
+                                      camera.origin,
                                       max(cam_hit_t - 0.05f, 0.0f),
                                       ray_in,
                                       cam_hit_t + 0.05f,
@@ -3816,11 +3842,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* 严禁默认为 0.0f！未击中或无高光时，必须传入负值或极大值，告知 DLSS-RR 此处为天空/无接触反射 */
   float spec_hitdist = -1.0f;
 
-  const float full_h = float((pt.pt_pad2 > 0u) ? pt.pt_pad2 : res.y);
-  const float pixel_spread = 2.0f / max(full_h * abs(pt.curr_v2c_c1.y), 1.0f);
-  PtRayCone base_cone;
-  base_cone.width = pixel_spread * cam_hit_t;
-  base_cone.spread_angle = pixel_spread;
+  PtRayCone base_cone = camera.cone;
 
   /* 引导层状态（默认取主命中；PSR 或玻璃路径分解后按 RTXPT PrepareDLSSRRGuides 更新） */
   float3 guide_n = n;
@@ -3865,7 +3887,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float3 psr_o = hit_p + prim_off_n * eps;
     float3 psr_d = reflect(ray_in, n);
     float3 psr_thp = spec_col;
-    float psr_dist = cam_hit_t;
+    float psr_dist = 0.0f;
     float3x3 img_xform = pt_householder_reflect(n);
     PtRayCone psr_c = base_cone;
 
@@ -3898,7 +3920,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       /* 抵达虚像非镜面表面：替换引导并把直接光参数交给统一求值点 */
       psr_replaced = true;
       psr_thp_out = psr_thp;
-      float3 x_virt = cam_pos + ray_in * psr_dist;
+      float3 x_virt = hit_p + ray_in * psr_dist;
       float3 prev_php = pt_to_prev_world(ps.inst, ps.hp);
       float3 virt_world_mv = mul(transpose(img_xform), prev_php - ps.hp);
       pt_compute_motion_and_viewz(
@@ -4125,7 +4147,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (dlss_rr_mode) {
       float3 probe_o = next_o;
       float3 probe_d = refr_dir_n;
-      float probe_dist = cam_hit_t;
+      float probe_dist = 0.0f;
       PtInteriorList probe_il = t_ilist;
       float3x3 xform_t = pt_rotate_from_to(probe_d, ray_in);
       for (int step = 0; step < 6; step++) {
@@ -4138,7 +4160,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           t_r = 1.0f;
           t_diff = sqrt(sky_bg / (1.0f + pt_max3(sky_bg)));
           t_spec = float3(0.0f, 0.0f, 0.0f);
-          t_virt_wp = cam_pos + ray_in * (probe_dist + 1.0e4f);
+          t_virt_wp = hit_p + ray_in * (probe_dist + 1.0e4f);
           t_prev_virt_wp = t_virt_wp;
           break;
         }
@@ -4179,7 +4201,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         t_r = ts.rough;
         t_diff = ts.base_col * (1.0f - ts.metal) * trans_col;
         t_spec = lerp(float3(0.04f, 0.04f, 0.04f), ts.base_col, ts.metal) * trans_col;
-        t_virt_wp = cam_pos + ray_in * probe_dist;
+        t_virt_wp = hit_p + ray_in * probe_dist;
         float3 prev_thp = pt_to_prev_world(ts.inst, ts.hp);
         t_prev_virt_wp = t_virt_wp + mul(xform_t, prev_thp - ts.hp);
         break;
@@ -4634,14 +4656,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
     int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
     pt_integrate_segment_volumes(
-        cam_pos, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);
+        camera.origin, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);
     if (pt.vol_lpv_dims_count.w > 0u) {
-      PtVolumeOut pv = pt_integrate_vdb_segment(cam_pos, ray_in, cam_hit_t, true, true, rng);
+      PtVolumeOut pv = pt_integrate_vdb_segment(camera.origin, ray_in, cam_hit_t, true, true, rng);
       prim_vol_insc += prim_vol_tr * pv.inscatter;
       prim_vol_tr *= pv.transmittance;
       if (pv.has_guide && pv.opacity_w > 0.30f) {
         float gw = smoothstep(0.30f, 0.75f, pv.opacity_w);
-        float3 v_wp = cam_pos + ray_in * pv.expected_t;
+        float3 v_wp = camera.origin + ray_in * pv.expected_t;
         float2 v_mv;
         float v_mvz, v_vz;
         pt_compute_motion_and_viewz(v_wp, pv.prev_world_pt, res, v_mv, v_mvz, v_vz);
@@ -4878,10 +4900,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   rng.state = pt_hash_u32(
       pt_hash_u32(px.x * 1973u + px.y * 9277u) ^ (pt.sample_index * 2654435761u) ^ 0x53484152u);
 
-  float3 t_v = pt.curr_w2v_c3.xyz;
-  float3 cam_pos = -float3(dot(pt.curr_w2v_c0.xyz, t_v),
-                           dot(pt.curr_w2v_c1.xyz, t_v),
-                           dot(pt.curr_w2v_c2.xyz, t_v));
+  const float3 cam_pos = pt.regir_center_cell.xyz;
   float3 hit_p = pos_t.xyz;
   float3 n0 = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
   float rough0 = clamp(nr.w, 0.0f, 1.0f);
@@ -4890,9 +4909,9 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   if (saturate(em_trans.w) > 0.5f) {
     return;
   }
-  float3 wo0 = pt_safe_normalize(cam_pos - hit_p, n0);
-  float cam_hit_t = length(hit_p - cam_pos);
-  float eps0 = max(1e-4f, max(cam_hit_t, pt_max3(abs(hit_p))) * 1e-5f);
+  const PtCameraHit camera = pt_camera_hit(pos_t, n0);
+  const float3 wo0 = camera.wo;
+  const float eps0 = camera.epsilon;
 
   float3 orig = hit_p + n0 * eps0;
   float3 dir;
@@ -4921,10 +4940,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   float3 dir0 = dir;
   uint ray_mask = train_diff_guide ? PT_RAY_DIFFUSE : PT_RAY_GLOSSY;
 
-  float full_h = float((pt.pt_pad2 > 0u) ? pt.pt_pad2 : res.y);
-  PtRayCone cone;
-  cone.spread_angle = 2.0f / max(full_h * abs(pt.curr_v2c_c1.y), 1.0f);
-  cone.width = cone.spread_angle * cam_hit_t;
+  PtRayCone cone = camera.cone;
 
   PtSharcTrainNode nodes[6];
   int sharc_len = 0;

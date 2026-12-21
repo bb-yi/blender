@@ -465,7 +465,7 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
                                     3.0f) :
                                    float3(1.0f);
 
-  const float3 cam_pos = views.get(0).position();
+  const ViewMatrices view = views.get(0);
   const float2 res = float2(srt.pathtracing_data.resolution);
   const float photon_clamp = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
                                  (srt.pathtracing_data.clamp_indirect * 4.0f) :
@@ -558,8 +558,9 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     return;
   }
 
-  const float3 to_cam = cam_pos - x_caustic;
-  const float cam_dist = length(to_cam);
+  const float3 to_cam = view.world_incident_vector(x_caustic);
+  const float cam_dist = view.is_perspective() ? length(view.position() - x_caustic) :
+                                                 view.near() + view.z_distance(x_caustic);
   rayQuery vq;
   rayQueryInitialize(vq,
                      srt.scene_as,
@@ -567,7 +568,7 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
                      0xFFu,
                      x_caustic + n_caustic * 5e-4f,
                      0.0f,
-                     to_cam / max(cam_dist, 1e-5f),
+                     to_cam,
                      max(cam_dist - 1e-3f, 0.0f));
   while (rayQueryProceed(vq)) {
   }
@@ -594,11 +595,10 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     return;
   }
 
-  const float z_v = abs(vp.z);
+  const float z_v = abs(cp.w);
   const float pw = (2.0f * z_v) / max(res.x * srt.pathtracing_data.curr_view_to_clip[0][0], 1e-5f);
   const float ph = (2.0f * z_v) / max(res.y * srt.pathtracing_data.curr_view_to_clip[1][1], 1e-5f);
-  const float surf_area = (pw * ph) /
-                          max(abs(dot(n_caustic, to_cam / max(cam_dist, 1e-5f))), 0.25f);
+  const float surf_area = (pw * ph) / max(abs(dot(n_caustic, to_cam)), 0.25f);
   float3 irrad = throughput / max(surf_area, 1e-6f);
   const float ilum = c_luma(irrad);
   if (ilum > photon_clamp) {

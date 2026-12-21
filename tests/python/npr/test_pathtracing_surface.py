@@ -123,6 +123,19 @@ def run(path):
     emission = contrast(render(scene, path, 4))
     assert emission > 1.4, emission
 
+    # Translating an orthographic camera along its axis must not change which part
+    # of the off-camera checker a flat mirror sees. Keep the panel behind both cameras.
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 4
+    far = render(scene, path, 4)
+    scene.camera.location.z = 1
+    near = render(scene, path, 4)
+    mirror_error = np.abs(near - far).mean()
+    print('PT_ORTHO_MIRROR', contrast(far), contrast(near), mirror_error, flush=True)
+    assert min(contrast(far), contrast(near)) > 1.4 and mirror_error < 0.02
+    scene.camera.location.z = 4
+    scene.camera.data.type = 'PERSP'
+
     # A direct image uses the hit UV, while a linked strength uses the material graph.
     image = bpy.data.images.new('Red and green', width=8, height=8, float_buffer=True)
     image.pixels[:] = ([1, 0, 0, 1] * 4 + [0, 1, 0, 1] * 4) * 8

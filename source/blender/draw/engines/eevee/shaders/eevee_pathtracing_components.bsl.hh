@@ -83,7 +83,8 @@ float lobe_difference(float3 a, float3 b)
   const float2 uv = (float2(px) + 0.5f) / float2(size);
   const float depth = reverse_z::read(texelFetch(srt.depth_tx, px, 0).r);
   const float3 position = view.point_screen_to_world(float3(uv, depth));
-  const float z = abs(view.point_world_to_view(position).z);
+  const float z = abs(view.point_world_to_view(position).z -
+                      (view.is_perspective() ? 0.0f : view.near()));
   const uint3 bins = gbuf.header.bin_index_per_layer();
   float3 diffuse = float3(0.0f);
   float3 specular = float3(0.0f);

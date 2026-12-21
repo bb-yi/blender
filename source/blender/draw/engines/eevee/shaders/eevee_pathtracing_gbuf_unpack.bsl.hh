@@ -81,7 +81,8 @@ struct UnpackResources {
       const float2 cuv = curr_c.xy / curr_c.w * 0.5f + 0.5f;
       sky_mv = float2((puv.x - cuv.x) * float(res.x), -(puv.y - cuv.y) * float(res.y));
     }
-    imageStore(srt.out_pos_t_img, px, float4(0.0f, 0.0f, 0.0f, -1.0f));
+    /* On a miss keep the varying part of the primary ray for volume integration. */
+    imageStore(srt.out_pos_t_img, px, float4(view.is_perspective() ? sky_dir : ro, -1.0f));
     imageStore(srt.out_norm_rough_img, px, float4(0.0f, 0.0f, 1.0f, 1.0f));
     imageStore(srt.out_diff_img, px, float4(0.0f));
     imageStore(srt.out_spec_img, px, float4(0.0f));
@@ -117,8 +118,10 @@ struct UnpackResources {
     const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
                                normalize(ray_dir_raw) :
                                float3(0.0f, 0.0f, -1.0f);
-    /* 容差再收紧：减少误吸附前景透明树叶 */
-    const float tol = max(0.015f, t_approx * 0.005f);
+    /* Orthographic depth is linear. Distance from the near plane depends on the
+     * viewport clip range, not on distance to the subject. */
+    const float tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
+                                              max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
     const float t_cur = max(0.0f, t_approx - tol);
     const float t_max_q = t_approx + tol;
     if (t_cur < t_max_q) {
@@ -136,7 +139,7 @@ struct UnpackResources {
       }
     }
   }
-  const float vz = view.point_world_to_view(wp).z;
+  const float vz = (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f)).z;
 
   float3 diff_col = float3(0.0f);
   float3 sss_radius = float3(0.0f);

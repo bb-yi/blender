@@ -3725,8 +3725,16 @@ void PathTracingModule::render(draw::View &view,
    * Blender's winmat uses OpenGL [-1,1] depth; NRD expects DirectX/Vulkan [0,1]. Convert
    * only the Z row (column-major: row 2 = [col][2]); X/Y/W are unchanged, so the shader's
    * clip.xy/clip.w projection stays identical. */
-  const float4x4 nrd_world_to_view = main_view.viewmat();
+  float4x4 nrd_world_to_view = main_view.viewmat();
   float4x4 nrd_view_to_clip = main_view.winmat();
+  if (!main_view.is_persp()) {
+    /* Orthographic navigation puts the view origin inside the scene. Measure depth
+     * from the near plane so abs(viewZ) cannot fold the two halves onto each other.
+     * Keep the product of both matrices unchanged. */
+    const float near_z = main_view.near_clip();
+    nrd_world_to_view[3][2] -= near_z;
+    nrd_view_to_clip[3] += nrd_view_to_clip[2] * near_z;
+  }
   for (int col = 0; col < 4; col++) {
     nrd_view_to_clip[col][2] = 0.5f * nrd_view_to_clip[col][2] + 0.5f * nrd_view_to_clip[col][3];
   }
@@ -3817,9 +3825,7 @@ void PathTracingModule::render(draw::View &view,
                                     0);
   const bool use_rr = std::getenv("EEVEE_PT_USE_RR") &&
                       std::atoi(std::getenv("EEVEE_PT_USE_RR")) != 0;
-  /* Preserve NRD history through object edits and camera navigation, like NRD-Sample. The
-   * denoiser rejects stale history through motion vectors and normal/depth tests. Only a new
-   * session, a resolution change or a non-sequential still render starts a new session. */
+  /* The denoiser can reproject camera motion and object edits within a projection type. */
   const bool resolution_changed = trace_extent != history_.nrd_extent;
   /* Sampling-state resets are tracked from EEVEE's own sample index, not the RNG counter. */
   const uint eevee_sample_index = uint(inst_.sampling.sample_index());
@@ -3838,9 +3844,9 @@ void PathTracingModule::render(draw::View &view,
   const bool sampling_reset = eevee_sample_index == 1 || pending_reset;
   history_reset_pending_ = false;
   lighting_reset_pending_ = false;
-  /* NRD session reset: only a genuine new session, resolution change, or non-sequential still
-   * render. Camera navigation and sampling restarts are deliberately excluded here. */
-  const bool new_session = !history_.nrd_session_started || resolution_changed;
+  /* Changing projection type also changes the depth convention and ray footprint. */
+  const bool projection_changed = history_.prev_view_to_clip[3][3] != nrd_view_to_clip[3][3];
+  const bool new_session = !history_.nrd_session_started || resolution_changed || projection_changed;
   if (new_session || lighting_reset) {
     prev_composed_valid_ = false;
   }
@@ -4035,8 +4041,8 @@ void PathTracingModule::render(draw::View &view,
     prev_onion_cell_size_ = regir_cell_sz;
   }
 
-  const float3 onion_cam_pos = math::invert(nrd_world_to_view).location();
-  data_buf_.regir_center_cell = float4(onion_cam_pos, regir_cell_sz);
+  /* Cache distances are local to the viewer, independent of the ortho near plane. */
+  data_buf_.regir_center_cell = float4(main_view.location(), regir_cell_sz);
   data_buf_.regir_onion_factors = float4(
       float(onion_num_layer_groups_), onion_cubic_root_factor_, onion_linear_factor_, 0.5f);
 
