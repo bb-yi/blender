@@ -1405,7 +1405,21 @@ static bool supports_handle_ranges(const DupliObject *dupli,
 
   Object *ob = dupli->ob;
   if (eDrawType(min(int(ob->dt), int(parent->dt))) == OB_BOUNDBOX) {
-    return false;
+    /* Bounds overlays read a single object matrix. In a rendered EEVEE viewport with
+     * overlays hidden, only the mesh is drawn and it supports per-instance matrices.
+     * Restrict this to the regular viewport so picking and depth passes keep single objects. */
+    const View3D *v3d = draw_ctx.v3d;
+    const bool rendered_viewport = draw_ctx.mode == DRWContext::VIEWPORT && v3d != nullptr &&
+                                   v3d->shading.type == OB_RENDER &&
+                                   (v3d->flag2 & V3D_HIDE_OVERLAYS) &&
+                                   draw_ctx.view_data_active->eevee.instance != nullptr &&
+                                   draw_ctx.view_data_active->eevee.instance->used;
+    if (!rendered_viewport || draw_ctx.object_mode != OB_MODE_OBJECT || ob_type != OB_MESH ||
+        ob->type != OB_MESH || ob->mode != OB_MODE_OBJECT || parent->mode != OB_MODE_OBJECT ||
+        dupli->preview_base_geometry != nullptr)
+    {
+      return false;
+    }
   }
 
   if (BKE_sculptsession_use_pbvh_draw(ob, draw_ctx.rv3d)) {
