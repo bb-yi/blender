@@ -285,6 +285,13 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
 #  else
       const bool classify = false;
 #  endif
+      /* Below the shading horizon the smooth self-shadow term forces visibility to zero.
+       * Cast classification still needs the actual blockers, even on the unlit side. */
+      if (!classify && horizon_shadow > 0.0f && light.hwrt_shadow_layer >= 0) {
+        shadow_weight_sum += diffuse_weight;
+        self_shadow_sum += surface_attenuation * diffuse_weight;
+        return;
+      }
       float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
           eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
               shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,

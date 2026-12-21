@@ -120,6 +120,22 @@ def test_smooth_self_shadow(output, hardware):
     unshadowed_light, _ = render_mask(scene, output / f"smooth-self-{label}-no-shadow-light.exr")
     np.testing.assert_allclose(unshadowed_light[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
 
+    if hardware:
+        # A forward receiver using only Shadow must keep both lights in the denominator,
+        # even if one light's visibility is already fixed by the shading horizon.
+        receiver.active_material.surface_render_method = "BLENDED"
+        info.shadow_mode = "SOFT_FILTERED"
+        for name in ("Self Shadow", "Cast Shadow"):
+            tree.links.remove(info.outputs[name].links[0])
+        for enabled, expected in ((True, 0.5), (False, 1.0)):
+            second.data.use_shadow = enabled
+            mask, _ = render_mask(scene, output / f"forward-horizon-{enabled}.exr")
+            np.testing.assert_allclose(mask[32, 32, 0], expected, atol=0.004)
+        second.data.use_shadow = True
+        info.use_smooth_self_shadow = False
+        mask, _ = render_mask(scene, output / "forward-ignore-horizon.exr")
+        np.testing.assert_allclose(mask[32, 32, 0], 1.0, atol=0.004)
+
 
 def test_hardware_soft_terminator(output):
     option = "BLENDER_EEVEE_HWRT_SOFT_TERMINATOR"
