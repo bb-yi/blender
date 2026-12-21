@@ -77,6 +77,14 @@ extern const int datatoc_pt_sharc_train_spv_size;
 
 namespace blender::eevee {
 
+static_assert(sizeof(PrimitiveRecord) == 64);
+static_assert(offsetof(PrimitiveRecord, area) == 12);
+static_assert(offsetof(PrimitiveRecord, material_id) == 28);
+static_assert(offsetof(PrimitiveRecord, material_triangle) == 44);
+static_assert(offsetof(PrimitiveRecord, normal2) == 48);
+static_assert(sizeof(TriAuxRecord) == 48);
+static_assert(offsetof(TriAuxRecord, tangent) == 32);
+
 namespace {
 
 /* NodeReroute 只是转接点，穿透后才能真正拿到上游着色/数值节点。 */
@@ -2635,7 +2643,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     geometry.local_tri_aux.resize(triangle_count);
     geometry.local_primitives.resize(triangle_count);
     PrimitiveRecord primitive = {};
-    primitive.object_id = 0;
     geometry.material_triangles.clear();
     geometry.material_triangles.resize(std::max(material_slot_count, 1), 0u);
     for (const int tri_index : corner_tris.index_range()) {
@@ -2652,11 +2659,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       const float3 v2 = positions[corner_verts[tri.z]];
       const float3 face_normal = math::cross(v1 - v0, v2 - v0);
       primitive.normal = math::length_squared(face_normal) > 1e-20f ?
-                             float4(math::normalize(face_normal), 0.0f) :
-                             float4(0.0f, 0.0f, 1.0f, 0.0f);
-      primitive.normal0 = float4(corner_normals[tri.x], 0.0f);
-      primitive.normal1 = float4(corner_normals[tri.y], 0.0f);
-      primitive.normal2 = float4(corner_normals[tri.z], 0.0f);
+                             math::normalize(face_normal) :
+                             float3(0.0f, 0.0f, 1.0f);
+      primitive.normal0 = corner_normals[tri.x];
+      primitive.normal1 = corner_normals[tri.y];
+      primitive.normal2 = corner_normals[tri.z];
       primitive.area = 0.5f * math::length(face_normal);
       geometry.local_primitives[tri_index] = primitive;
 
@@ -2664,7 +2671,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       aux_tri.uv0 = uv_attr[tri.x];
       aux_tri.uv1 = uv_attr[tri.y];
       aux_tri.uv2 = uv_attr[tri.z];
-      const float3 fn = primitive.normal.xyz();
+      const float3 fn = primitive.normal;
       const float3 e1 = v1 - v0;
       const float3 e2 = v2 - v0;
       const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
@@ -2861,10 +2868,10 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
             lmax = math::max(lmax, math::max(a, math::max(b, c)));
             PrimitiveRecord &pr = geometry.local_primitives[t_idx];
             pr = {};
-            pr.normal = float4(fn, 0.0f);
-            pr.normal0 = float4(fn, 0.0f);
-            pr.normal1 = float4(fn, 0.0f);
-            pr.normal2 = float4(fn, 0.0f);
+            pr.normal = fn;
+            pr.normal0 = fn;
+            pr.normal1 = fn;
+            pr.normal2 = fn;
             pr.area = 0.5f * math::length(math::cross(b - a, c - a));
             TriAuxRecord &ta = geometry.local_tri_aux[t_idx];
             ta = {};

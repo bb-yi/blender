@@ -497,13 +497,13 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     const float3x3 om = float3x3(
         inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
     const float3x3 nm = transpose(inverse(om));
-    const float3 gn = c_safe_norm(nm * prim.normal.xyz, float3(0.0f, 0.0f, 1.0f));
+    const float3 gn = c_safe_norm(nm * prim.normal, float3(0.0f, 0.0f, 1.0f));
     const bool front = dot(gn, cur_dir) < 0.0f;
     const float3 off_n = front ? gn : -gn;
     const float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
     const float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
-    float3 sn = c_safe_norm((nm * prim.normal0.xyz) * b3.x + (nm * prim.normal1.xyz) * b3.y +
-                                (nm * prim.normal2.xyz) * b3.z,
+    float3 sn = c_safe_norm((nm * prim.normal0) * b3.x + (nm * prim.normal1) * b3.y +
+                                (nm * prim.normal2) * b3.z,
                             gn);
     if (dot(sn, gn) < 0.0f) {
       sn = -sn;

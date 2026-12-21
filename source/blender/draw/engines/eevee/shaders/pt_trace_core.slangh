@@ -77,18 +77,15 @@ struct InstanceRecord {
   uint emissive_end;
 };
 
+// Matches PrimitiveRecord in eevee_pathtracing_shared.hh (four 16-byte rows).
 struct PrimitiveRecord {
-  float4 normal;
-  float4 normal0;
-  float4 normal1;
-  float4 normal2;
-  uint material_id;
-  uint object_id;
-  uint material_triangle;
-  uint flags;
+  float3 normal;
   float area;
-  uint uv_layer_offset;
-  uint attribute_offset;
+  float3 normal0;
+  uint material_id;
+  float3 normal1;
+  uint material_triangle;
+  float3 normal2;
   uint pad0;
 };
 
@@ -311,7 +308,7 @@ float pt_tri_lod_const(uint pid, InstanceRecord inst, MaterialRecord mat)
                   max(abs(mat.tex_uv_st.x * mat.tex_uv_st.y), 1e-6f);
   PrimitiveRecord prim = primitive_buf[pid];
   float3 area_normal = pt_transform_normal(
-      inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal.xyz);
+      inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
   float world_pa = max(2.0f * prim.area * length(area_normal), 1e-12f);
   return 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
 }
@@ -2884,7 +2881,7 @@ bool pt_decode_hit_surface(PtHit h,
   s.mat = material_buf[s.mid];
 
   float3 area_normal = pt_transform_normal(
-      s.inst.o2w_c0.xyz, s.inst.o2w_c1.xyz, s.inst.o2w_c2.xyz, prim.normal.xyz);
+      s.inst.o2w_c0.xyz, s.inst.o2w_c1.xyz, s.inst.o2w_c2.xyz, prim.normal);
   s.gn = pt_safe_normalize(area_normal, -ray_dir);
   s.front_face = dot(s.gn, ray_dir) < 0.0f;
   s.off_n = s.front_face ? s.gn : -s.gn;
@@ -2893,8 +2890,7 @@ bool pt_decode_hit_surface(PtHit h,
       pt_transform_normal(s.inst.o2w_c0.xyz,
                           s.inst.o2w_c1.xyz,
                           s.inst.o2w_c2.xyz,
-                          prim.normal0.xyz * b3.x + prim.normal1.xyz * b3.y +
-                              prim.normal2.xyz * b3.z),
+                          prim.normal0 * b3.x + prim.normal1 * b3.y + prim.normal2 * b3.z),
       s.gn);
   if (dot(sn, s.gn) < 0.0f) {
     sn = -sn;
@@ -3796,7 +3792,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         PrimitiveRecord p_prim = primitive_buf[p_pid];
         float3 p_gn = pt_safe_normalize(
             pt_transform_normal(
-                p_inst.o2w_c0.xyz, p_inst.o2w_c1.xyz, p_inst.o2w_c2.xyz, p_prim.normal.xyz),
+                p_inst.o2w_c0.xyz, p_inst.o2w_c1.xyz, p_inst.o2w_c2.xyz, p_prim.normal),
             n);
         prim_off_n = (dot(p_gn, ray_in) < 0.0f) ? p_gn : -p_gn;
         /* 把像素级 Bump 尖刺法线温和夹在几何法线正面，保留凹凸感同时杜绝自遮挡死黑 */

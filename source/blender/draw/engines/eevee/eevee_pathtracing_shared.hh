@@ -143,18 +143,16 @@ struct [[host_shared]] InstanceRecord {
   uint emissive_end; /* Exclusive primitive limit for the mesh light sampler. */
 };
 
+/* Keep the four full-precision normals and their scalar neighbors in four 16-byte rows.
+ * Match the StructuredBuffer layout in pt_trace_core.slangh. */
 struct [[host_shared]] PrimitiveRecord {
-  float4 normal;
-  float4 normal0;
-  float4 normal1;
-  float4 normal2;
-  uint material_id;
-  uint object_id;
-  uint material_triangle;
-  uint flags;
+  packed_float3 normal;
   float area;
-  uint uv_layer_offset;
-  uint attribute_offset;
+  packed_float3 normal0;
+  uint material_id;
+  packed_float3 normal1;
+  uint material_triangle;
+  packed_float3 normal2;
   uint pad0;
 };
 

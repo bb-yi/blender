@@ -119,10 +119,10 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     if (exit_hit) {
       uint pid = inst.primitive_offset + q.CommittedPrimitiveIndex();
       PrimitiveRecord prim = primitive_buf[pid];
-      float3 gn = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal.xyz);
+      float3 gn = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
       gn = pt_safe_normalize(gn, dir);
       float2 uv = q.CommittedTriangleBarycentrics();
-      float3 sn = prim.normal0.xyz * (1.0f - uv.x - uv.y) + prim.normal1.xyz * uv.x + prim.normal2.xyz * uv.y;
+      float3 sn = prim.normal0 * (1.0f - uv.x - uv.y) + prim.normal1 * uv.x + prim.normal2 * uv.y;
       sn = pt_safe_normalize(pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, sn), gn);
       result.position = origin;
       result.geometric = dot(gn, dir) < 0.0f ? -gn : gn;
