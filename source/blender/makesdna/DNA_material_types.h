@@ -299,6 +299,13 @@ enum eMaterial_ThicknessMode : char {
   MA_THICKNESS_SLAB = 1,
 };
 
+/** #Material::pt_emission_mode */
+enum eMaterial_PtEmissionMode : char {
+  MA_PT_EMISSION_AUTO = 0,
+  MA_PT_EMISSION_APPEARANCE = 1,
+  MA_PT_EMISSION_PHYSICAL = 2,
+};
+
 /** #Material::pt_dominant_bounce */
 enum eMaterial_PTDominantBounce : char {
   MA_PT_DOMINANT_AUTO = 0,
@@ -542,7 +549,8 @@ struct Material {
   char pt_dominant_bounce = MA_PT_DOMINANT_AUTO;
   char pt_nested_priority = 14;
   char pt_flags = 0;
-  char pt_pad[5] = {};
+  eMaterial_PtEmissionMode pt_emission_mode = MA_PT_EMISSION_AUTO;
+  char pt_pad[4] = {};
 
   char surface_cull_method = MA_SURFACE_CULL_NONE;
   char depth_offset_affect_lighting = false;

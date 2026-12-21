@@ -1875,6 +1875,26 @@ void RNA_def_material(BlenderRNA *brna)
       "Determines which inner part of the mesh will produce volumetric effect");
   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
 
+  static const EnumPropertyItem prop_pt_emission_items[] = {
+      {MA_PT_EMISSION_AUTO,
+       "AUTO",
+       0,
+       "Auto",
+       "Use appearance only for NPR trees and Principled NPR, unless Ray Surface is connected"},
+      {MA_PT_EMISSION_APPEARANCE,
+       "APPEARANCE",
+       0,
+       "Appearance Only",
+       "Show emission to the camera and in reflections and transmission, without lighting "
+       "diffuse surfaces"},
+      {MA_PT_EMISSION_PHYSICAL, "PHYSICAL", 0, "Physical", "Allow emission to illuminate the scene"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "pt_emission_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, prop_pt_emission_items);
+  RNA_def_property_ui_text(prop, "Ray Emission", "How surface emission contributes to path tracing");
+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+
   static const EnumPropertyItem prop_pt_dominant_bounce_items[] = {
       {MA_PT_DOMINANT_AUTO, "AUTO", 0, "Auto", "Automatically select dominant bounce"},
       {MA_PT_DOMINANT_SURFACE, "SURFACE", 0, "None (Surface)", "Keep guides on primary surface"},

@@ -4,7 +4,7 @@
 
 import bpy
 from bpy.types import Menu, Panel, UIList
-from bpy.app.translations import contexts as i18n_contexts
+from bpy.app.translations import contexts as i18n_contexts, pgettext_rpt as rpt_
 from rna_prop_ui import PropertyPanel
 from bpy_extras.node_utils import find_node_input
 
@@ -515,6 +515,27 @@ class EEVEE_MATERIAL_PT_settings(MaterialButtonsPanel, Panel):
         layout.prop(mat, "pass_index")
 
 
+class MATERIAL_OT_copy_ray_emission(bpy.types.Operator):
+    """Copy the active material's Ray Emission mode to all editable materials on selected objects"""
+
+    bl_idname = "material.copy_ray_emission"
+    bl_label = "Copy Ray Emission to Selected Materials"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.object and context.object.active_material and context.selected_objects)
+
+    def execute(self, context):
+        mode = context.object.active_material.pt_emission_mode
+        materials = {slot.material for ob in context.selected_objects for slot in ob.material_slots
+                     if slot.material and slot.material.is_editable}
+        for mat in materials:
+            mat.pt_emission_mode = mode
+        self.report({'INFO'}, rpt_("Updated {:d} materials").format(len(materials)))
+        return {'FINISHED'}
+
+
 class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
     bl_label = "Surface"
     bl_context = "material"
@@ -533,6 +554,9 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
         eevee = context.scene.eevee
         if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
             col = layout.column(heading="Path Tracing")
+            row = col.row(align=True)
+            row.prop(mat, "pt_emission_mode")
+            row.operator("material.copy_ray_emission", text="", icon='COPYDOWN')
             col.prop(mat, "pt_dominant_bounce", text="Dominant Bounce")
             col.prop(mat, "pt_nested_priority", text="Nested Priority")
             col.prop(mat, "pt_psd_exclude", text="Disable Path Decomp")
@@ -729,6 +753,7 @@ class MATERIAL_PT_animation(MaterialButtonsPanel, Panel, PropertiesAnimationMixi
 
 
 classes = (
+    MATERIAL_OT_copy_ray_emission,
     MATERIAL_OT_decal_solo,
     MATERIAL_MT_context_menu,
     MATERIAL_UL_matslots,

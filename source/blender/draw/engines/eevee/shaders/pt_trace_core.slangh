@@ -278,6 +278,7 @@ static const uint PT_MAT_NESTED_SHIFT = 12u;
 static const uint PT_MAT_FLAG_PSD_EXCLUDE = (1u << 16u);
 static const uint PT_MAT_FLAG_BLOCK_MV = (1u << 17u);
 static const uint PT_MAT_FLAG_SSS_LEGACY = (1u << 18u);
+static const uint PT_MAT_FLAG_APPEARANCE_ONLY = (1u << 19u);
 static const float PT_PI = 3.14159265358979323846f;
 static const float PT_INV_PI = 0.3183098861837907f;
 
@@ -2974,6 +2975,7 @@ bool pt_decode_hit_surface(PtHit h,
 #include "pt_subsurface.slangh"
 
 struct PtBsdfSample {
+  bool diffuse;
   float3 next_dir;
   float3 step_w;
   float scatter_pdf;
@@ -3091,6 +3093,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
   }
 
   if (enable_extended_lobes && ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) != 0u) && rng.next() < 0.5f) {
+    bs.diffuse = true;
     bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -s.n);
     bs.did_refract = true;
     bs.step_w = s.base_col * 2.0f;
@@ -3194,6 +3197,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
   else {
     bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), s.n);
     float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
+    bs.diffuse = true;
     float3 diff_e = s.diff_col;
     float diff_rough = enable_extended_lobes ? clamp(s.mat.emission.w, 0.0f, 1.0f) : 0.0f;
     if (diff_rough > 1e-3f) {
@@ -3248,6 +3252,8 @@ float3 pt_trace_path(float3 orig,
   const float default_path_cap = boost_disocc ? 4.0f : 12.0f;
   const float path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : default_path_cap;
   bool path_is_delta = start_is_delta;
+  /* A later mirror or refractive segment must not turn a GI path back into a camera path. */
+  bool diffuse_path = mat_hint == 0u;
   float prev_bsdf_pdf = start_bsdf_pdf;
   float start_r = clamp(start_rough, 0.0f, 0.99f);
   float prev_alpha = start_r * start_r;
@@ -3318,8 +3324,10 @@ float3 pt_trace_path(float3 orig,
       out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
     }
 
-    float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
-    accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
+    if (!diffuse_path || (s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) == 0u) {
+      float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
+      accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
+    }
     float3 wo = -dir;
     bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
     bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
@@ -3419,6 +3427,7 @@ float3 pt_trace_path(float3 orig,
     PtBsdfSample bs;
     if (at_exit) {
       bs = (PtBsdfSample)0;
+      bs.diffuse = true;
       bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), s.n);
       bs.scatter_pdf = saturate(dot(s.n, bs.next_dir)) * PT_INV_PI;
       bs.step_w = s.diff_col;
@@ -3442,6 +3451,7 @@ float3 pt_trace_path(float3 orig,
     }
 
     path_is_delta = path_is_delta && bs.step_is_delta;
+    diffuse_path = diffuse_path || bs.diffuse;
     if (!bs.step_is_delta && !bs.did_refract) {
       diff_bounces++;
       if (diff_bounces >= max_diff_b) {
@@ -4944,6 +4954,10 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
       continue;
     }
 
+    /* All SHaRC training paths feed indirect illumination, including glossy starts. */
+    if ((s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) != 0u) {
+      s.mat_emis = float3(0.0f);
+    }
     float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
 
     float3 wo = -dir;

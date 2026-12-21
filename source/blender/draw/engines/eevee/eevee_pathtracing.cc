@@ -677,6 +677,7 @@ struct ExtractedMaterial {
   bool thin_walled = false;
   bool is_fallback = true;
   bool is_translucent = false;
+  bool uses_principled_npr = false;
   bool base_color_resolved = true;
   uint surface_channels = 0;
 
@@ -808,6 +809,16 @@ void extract_volume_node(const bNode *node,
   }
 }
 
+static bool appearance_only(const blender::Material &material,
+                            const ExtractedMaterial &surface,
+                            const bool has_ray_surface)
+{
+  if (material.pt_emission_mode != MA_PT_EMISSION_AUTO) {
+    return material.pt_emission_mode == MA_PT_EMISSION_APPEARANCE;
+  }
+  return !has_ray_surface && (surface.uses_principled_npr || npr_tree_get(material.nodetree));
+}
+
 void extract_surface_node(const bNode *node,
                           ExtractedMaterial &out,
                           Map<const blender::Image *, ImageAvgEntry> &cache,
@@ -842,6 +853,7 @@ void extract_surface_node(const bNode *node,
     out.surface_channels |= emission ? 2u : 1u;
   }
   if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
+    out.uses_principled_npr = node->type_legacy == SH_NODE_PRINCIPLED_NPR;
     out.base_color = eval_color_socket(
         *node, "Base Color", out.base_color, cache, 0, &out.base_color_resolved);
     out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
@@ -1011,6 +1023,7 @@ void extract_surface_node(const bNode *node,
     extract_surface_node(n1, m1, cache, depth + 1);
     extract_surface_node(n2, m2, cache, depth + 1);
     out.surface_channels |= m1.surface_channels | m2.surface_channels;
+    out.uses_principled_npr = m1.uses_principled_npr || m2.uses_principled_npr;
     if (is_add) {
       out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
       out.emission = m1.emission + m2.emission;
@@ -2253,6 +2266,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
       }
       uint mat_flags = 0u;
+      if (appearance_only(*material, em, has_ray_surface)) {
+        mat_flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
+      }
       if (em.transmission > 0.05f) {
         mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
       }
@@ -2561,6 +2577,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
      * 既不丢弃万面自发光灯具，又保证 LightBVH 树高始终紧凑。 */
     /* Both MIS techniques must use the proposal flux, never the color of a random texel. */
     auto effective_emissive_rgb = [&](const MaterialRecord &mrec) -> float3 {
+      if (mrec.flags & PT_MAT_FLAG_APPEARANCE_ONLY) {
+        return float3(0.0f);
+      }
       float3 em = mrec.emission.xyz();
       if (mrec.tex_indices1.x >= 0 && mrec.tex_indices1.x < mat_tex_list_.size()) {
         const float4 eavg = image_average_linear_color(
@@ -2830,10 +2849,16 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     ExtractedMaterial em;
     em.base_color = float4(mat->r, mat->g, mat->b, 1.0f);
     em.roughness = mat->roughness;
+    bool has_ray_surface = false;
     if (mat->nodetree) {
-      if (const bNode *sn = surface_shader_node(*mat->nodetree, SH_NODE_OUTPUT_MATERIAL)) {
+      if (const bNode *sn = surface_shader_node(
+              *mat->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
+      {
         extract_surface_node(sn, em, image_avg_cache_);
       }
+    }
+    if (appearance_only(*mat, em, has_ray_surface)) {
+      mrec.flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
     }
     mrec.base_color = em.base_color;
     mrec.params = float4(em.roughness, 0.0f, 0.0f, 1.5f);
@@ -2851,7 +2876,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
   mrec.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
   mrec.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
   mrec.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
-  mrec.flags = PT_MAT_FLAG_IS_HAIR | (14u << PT_MAT_NESTED_SHIFT);
+  mrec.flags |= PT_MAT_FLAG_IS_HAIR | (14u << PT_MAT_NESTED_SHIFT);
   mrec.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
   mrec.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
   mrec.tex_indices0 = int4(-1, -1, -1, -1);
