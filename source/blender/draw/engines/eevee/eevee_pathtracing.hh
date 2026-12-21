@@ -58,6 +58,7 @@ struct PathTracingHistory {
   int2 nrd_extent = int2(0);
   bool nrd_session_started = false;
   uint64_t last_lighting_hash = 0;
+  uint64_t last_visibility_hash = 0;
   uint32_t last_light_count = 0;
   bool shadows_enabled = true;
   uint64_t last_sharc_light_hash = 0;
@@ -81,6 +82,12 @@ class PathTracingModule {
     Vector<PrimitiveRecord> local_primitives;
     Vector<TriAuxRecord> local_tri_aux;
     Vector<uint> material_triangles;
+    /* Local area distributions shared by all instances, independent of object material overrides. */
+    struct LightTriangle {
+      double cumulative_area;
+      int index;
+    };
+    Vector<Vector<LightTriangle, 0>, 0> light_triangles;
     int cached_totcol = -1;
     uint primitive_offset = 0;
     uint64_t last_used_sync = 0;
@@ -218,6 +225,21 @@ class PathTracingModule {
   Vector<MaterialRecord> materials_;
   Vector<LightRecord> lights_;
   /* 自发光三角形与 64-三角形 LightCluster LOD 分别收集，end_sync 时统一编入 LightBVH。 */
+  struct MeshLightSlot {
+    int slot;
+    float3 color;
+    float luminance;
+    double cumulative_flux;
+  };
+  struct MeshLightInstance {
+    uint instance_id;
+    Vector<MeshLightSlot, 1> slots;
+    uint count = 0;
+    uint start = 0;
+    uint draws = 0;
+  };
+  Vector<MeshLightInstance> mesh_light_instances_;
+  int mesh_light_budget_ = 0;
   Vector<LightRecord> emissive_lights_;
   Vector<LocalLightBounds> emissive_light_bounds_;
   Vector<LightRecord> emissive_clusters_;
@@ -291,6 +313,7 @@ class PathTracingModule {
   Map<const blender::Image *, ImageAvgEntry> image_avg_cache_;
   struct SyncedMaterialEntry {
     MaterialRecord record;
+    float3 proposal_color;
     std::string name;
     bool is_fallback = false;
     bool has_ray_surface = false;
@@ -372,6 +395,9 @@ class PathTracingModule {
  private:
   void retire_gpu_resources_tick();
   bool sync_acceleration_structure();
+  void sync_mesh_lights();
+  void build_mesh_light_records(MeshLightInstance &light);
+  void cluster_mesh_lights(uint inst_em_start, uint inst_em_count);
   gpu::RTPipeline *trace_pipeline_get();
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);

@@ -576,6 +576,7 @@ class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
         sub.active = props.pathtracing_use_neeat
         sub.prop(props, "pathtracing_light_sampling", text="Reservoir")
         sub.prop(props, "pathtracing_neeat_candidates", text="Candidates")
+        sub.prop(props, "pathtracing_max_emissive_triangles")
 
         col.separator()
         col.prop(props, "pathtracing_use_caustics")

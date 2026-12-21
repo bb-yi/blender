@@ -1406,7 +1406,10 @@ void PathTracingModule::begin_sync()
     lighting_reset_pending_ = true;
     sharc_reset_pending_ = true;
   }
-  skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
+  const int budget = inst_.scene->eevee.pathtracing_max_emissive_triangles;
+  const bool budget_changed = mesh_light_budget_ != budget;
+  mesh_light_budget_ = budget;
+  skip_sync_ = !budget_changed && (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
                !has_moving_instance_ && !vol_mode_changed && !shadows_changed;
 
   /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
@@ -1454,6 +1457,9 @@ void PathTracingModule::begin_sync()
   data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 
   if (skip_sync_) {
+    if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+      printf("PTDBG mesh_lights=reuse\n");
+    }
     /* 视角纯旋转/平移时跳过 World 节点树与 HDRI 查询，确保 0 CPU 同步开销。 */
     return;
   }
@@ -1755,6 +1761,7 @@ void PathTracingModule::begin_sync()
   cpu_vdb_grids_.clear();
   vdb_meta_records_.clear();
   vvl_lights_.clear();
+  mesh_light_instances_.clear();
   emissive_lights_.clear();
   emissive_light_bounds_.clear();
   emissive_clusters_.clear();
@@ -2239,14 +2246,17 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   /* 只有实心折射玻璃才参与焦散包围盒，薄壁窗片/纯 Alpha 面不算，否则 65536 颗光子
    * 会被摊到整扇窗户上，真正产生聚焦亮斑的玻璃物体反而分不到光子。 */
   bool has_solid_refractive = false;
+  Vector<MeshLightSlot, 1> light_slots;
   for (int slot = 0; slot < material_slot_count; slot++) {
     MaterialRecord material_record = {};
+    float3 proposal_color(0.0f);
     const blender::Material *material = mat_override ? mat_override :
                                                        BKE_object_material_get_eval(ob, slot + 1);
     bool is_fallback = true;
     if (material) {
       if (const SyncedMaterialEntry *cached = synced_material_cache_.lookup_ptr(material)) {
         material_record = cached->record;
+        proposal_color = cached->proposal_color;
         is_fallback = cached->is_fallback;
         if ((material_record.flags &
              (PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSLUCENT)) !=
@@ -2352,6 +2362,16 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
       material_record.emission = float4(em.emission, em.diffuse_roughness);
       material_record.surface_grid.z = em.surface_channels;
+      /* Both MIS directions use the same linear proposal before undoing the texture average. */
+      if (!(mat_flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
+        proposal_color = em.emission;
+        if ((em.surface_channels & 2u) && math::reduce_max(proposal_color) <= 0.01f) {
+          /* An unevaluated strength graph still requires non-zero sampling probability. */
+          proposal_color = float3(1.0f);
+        }
+        material_record.surface_grid.w = std::bit_cast<uint>(
+            math::dot(proposal_color, float3(0.2126f, 0.7152f, 0.0722f)));
+      }
       material_record.extra_params = float4(
           em.coat_weight, em.coat_roughness, em.specular_ior_level, em.alpha);
       material_record.specular_tint = float4(em.specular_tint, em.anisotropic);
@@ -2433,7 +2453,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.tex_tint = tex_tint;
       std::string mname(material->id.name + 2);
       synced_material_cache_.add_new(
-          material, SyncedMaterialEntry{material_record, mname, is_fallback, has_ray_surface});
+          material,
+          SyncedMaterialEntry{material_record, proposal_color, mname, is_fallback, has_ray_surface});
       material_names_.append(mname);
       }
     }
@@ -2453,6 +2474,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.tex_indices0 = int4(-1, -1, -1, -1);
       material_record.tex_indices1 = int4(-1, -1, -1, 0);
       material_names_.append("<none>");
+    }
+    const float luma = std::bit_cast<float>(material_record.surface_grid.w);
+    if (luma > 1e-2f) {
+      light_slots.append({slot, proposal_color, luma, 0.0});
     }
     material_is_fallback_.append(is_fallback ? 1 : 0);
     materials_.append(material_record);
@@ -2532,6 +2557,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       aux_tri.tangent = float4(tang, handedness);
       geometry.local_tri_aux[tri_index] = aux_tri;
     }
+    geometry.light_triangles.clear();
     geometry.cached_totcol = material_slot_count;
     primitives_dirty_ = true;
   }
@@ -2586,129 +2612,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
     instances_.append(instance);
 
-    /* 收集自发光三角形；超过 64 面的高面数自发光网格按 64 面一组聚合为 LightCluster (Light LOD)，
-     * 既不丢弃万面自发光灯具，又保证 LightBVH 树高始终紧凑。 */
-    /* Both MIS techniques must use the proposal flux, never the color of a random texel. */
-    auto effective_emissive_rgb = [&](const MaterialRecord &mrec) -> float3 {
-      if (mrec.flags & PT_MAT_FLAG_APPEARANCE_ONLY) {
-        return float3(0.0f);
-      }
-      float3 em = mrec.emission.xyz();
-      if (mrec.tex_indices1.x >= 0 && mrec.tex_indices1.x < mat_tex_list_.size()) {
-        const float4 eavg = image_average_linear_color(
-            const_cast<blender::Image *>(mat_tex_list_[mrec.tex_indices1.x]), image_avg_cache_);
-        em *= float3(eavg.x, eavg.y, eavg.z);
-      }
-      if ((mrec.surface_grid.z & 2u) && math::reduce_max(em) <= 0.01f) {
-        /* An unevaluated strength graph still requires a non-zero sampling probability. */
-        return float3(1.0f);
-      }
-      return em;
-    };
-    bool has_emissive_slot = false;
-    for (int s = 0; s < material_slot_count; s++) {
-      MaterialRecord &material = materials_[material_base + s];
-      const float3 em = effective_emissive_rgb(material);
-      const float luma = math::dot(em, float3(0.2126f, 0.7152f, 0.0722f));
-      material.surface_grid.w = std::bit_cast<uint>(luma);
-      has_emissive_slot |= luma > 1e-2f;
-    }
-    if (has_emissive_slot && emissive_lights_.size() < 262144) {
-      const uint inst_em_start = uint(emissive_lights_.size());
-      for (const int tri_index : corner_tris.index_range()) {
-        if (emissive_lights_.size() >= 262144) {
-          break;
-        }
-        const uint slot = geometry.local_primitives[tri_index].material_id;
-        const MaterialRecord &mrec = materials_[material_base + slot];
-        const float3 em = effective_emissive_rgb(mrec);
-        const float em_luma = 0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z;
-        if (em_luma <= 1e-2f) {
-          continue;
-        }
-        const int3 &tri = corner_tris[tri_index];
-        const float3 v0 = math::transform_point(object_to_world, positions[corner_verts[tri.x]]);
-        const float3 v1 = math::transform_point(object_to_world, positions[corner_verts[tri.y]]);
-        const float3 v2 = math::transform_point(object_to_world, positions[corner_verts[tri.z]]);
-        const float3 e1 = v1 - v0;
-        const float3 e2 = v2 - v0;
-        const float3 cr = math::cross(e1, e2);
-        const float area = 0.5f * math::length(cr);
-        if (area <= 1e-7f) {
-          continue;
-        }
-        const float3 wnorm = cr / (2.0f * area);
-        const float flux = area * float(M_PI) * em_luma;
-        LightRecord lrec = {};
-        lrec.position_type = float4(v0, 5.0f); /* type 5 = Emissive Triangle */
-        lrec.direction_power = float4(e1, flux);
-        lrec.color_radius = float4(em, area);
-        lrec.spot_flags = float4(e2, 0.0f);
-        lrec.area_right = float4(wnorm, 0.0f);
-        /* Sampling needs the selected point on the actual emitting triangle. */
-        lrec.area_up = float4(float(instance_id), float(tri_index), 0.0f, 0.0f);
-        lrec.influence_shadow = float4(float((vis_mask & PT_RAY_DIFFUSE) != 0),
-                                       float((vis_mask & PT_RAY_GLOSSY) != 0),
-                                       1.0f,
-                                       float((vis_mask & PT_RAY_TRANSMISSION) != 0));
-        emissive_lights_.append(lrec);
-        instances_[instance_id].emissive_end = uint(tri_index) + 1;
-      }
-
-      const uint inst_em_count = uint(emissive_lights_.size()) - inst_em_start;
-      if (inst_em_count > 0u && inst_em_count <= 64u) {
-        for (uint k = 0u; k < inst_em_count; k++) {
-          const LightRecord &tr = emissive_lights_[inst_em_start + k];
-          const float3 v0 = tr.position_type.xyz();
-          const float3 v1 = v0 + tr.direction_power.xyz();
-          const float3 v2 = v0 + tr.spot_flags.xyz();
-          emissive_light_bounds_.append(LocalLightBounds{
-              math::min(v0, math::min(v1, v2)),
-              math::max(v0, math::max(v1, v2)),
-              (v0 + v1 + v2) * (1.0f / 3.0f),
-              tr.area_right.xyz(),
-              tr.direction_power.w,
-              inst_em_start + k,
-          });
-        }
-      }
-      else if (inst_em_count > 64u) {
-        constexpr uint kClusterSize = 64u;
-        for (uint c_off = 0u; c_off < inst_em_count; c_off += kClusterSize) {
-          const uint cnt = std::min(kClusterSize, inst_em_count - c_off);
-          float3 bmin(1e30f), bmax(-1e30f), axis_sum(0.0f), em_area_sum(0.0f);
-          float flux_sum = 0.0f, area_sum = 0.0f;
-          for (uint k = 0u; k < cnt; k++) {
-            const LightRecord &tr = emissive_lights_[inst_em_start + c_off + k];
-            const float3 v0 = tr.position_type.xyz();
-            const float3 v1 = v0 + tr.direction_power.xyz();
-            const float3 v2 = v0 + tr.spot_flags.xyz();
-            bmin = math::min(bmin, math::min(v0, math::min(v1, v2)));
-            bmax = math::max(bmax, math::max(v0, math::max(v1, v2)));
-            flux_sum += tr.direction_power.w;
-            area_sum += tr.color_radius.w;
-            em_area_sum += tr.color_radius.xyz() * tr.color_radius.w;
-            axis_sum += tr.area_right.xyz() * tr.direction_power.w;
-          }
-          const float3 center = 0.5f * (bmin + bmax);
-          const float radius = std::max(0.5f * math::length(bmax - bmin), 1e-3f);
-          const float axis_len = math::length(axis_sum);
-          const float3 cone_axis = (axis_len > 1e-6f) ? (axis_sum / axis_len) : float3(0.0f, 0.0f, 1.0f);
-          const float dir_strength = std::clamp(axis_len / std::max(flux_sum, 1e-6f), 0.0f, 1.0f);
-          const float3 avg_em = em_area_sum / std::max(area_sum, 1e-6f);
-
-          LightRecord crec = {};
-          crec.position_type = float4(center, 6.0f); /* type 6 = LightCluster LOD */
-          crec.direction_power = float4(cone_axis, flux_sum);
-          crec.color_radius = float4(avg_em, radius);
-          /* x = 起始三角形偏移 (end_sync 加上 analytical_light_count), y = 成员数, z = 总面积, w = 方向一致性 */
-          crec.spot_flags = float4(float(inst_em_start + c_off), float(cnt), area_sum, dir_strength);
-          crec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
-          emissive_clusters_.append(crec);
-          emissive_cluster_bounds_.append(LocalLightBounds{
-              bmin, bmax, center, cone_axis, flux_sum, uint(emissive_clusters_.size() - 1)});
-        }
-      }
+    if (!light_slots.is_empty() && (vis_mask & (PT_RAY_DIFFUSE | PT_RAY_GLOSSY))) {
+      mesh_light_instances_.append(MeshLightInstance{instance_id, light_slots});
     }
   }
 }
@@ -3141,6 +3046,7 @@ void PathTracingModule::end_sync()
     data_buf_.primitive_count = prim_buf_valid_ ? uint(primitive_buf_.size()) : 0u;
     data_buf_.material_count = materials_.size();
     /* 布局: [0, analytical) 解析灯 | [analytical, cluster_base) 自发光三角形 | [cluster_base, light_count) LightCluster */
+    sync_mesh_lights();
     const uint analytical_light_count = uint(lights_.size());
     data_buf_.analytical_light_count = analytical_light_count;
     for (const LightRecord &el : emissive_lights_) {
@@ -3205,10 +3111,6 @@ void PathTracingModule::end_sync()
     build_light_bvh();
     data_buf_.light_bvh_node_count = uint(light_bvh_nodes_.size());
     data_buf_.sun_light_count = uint(sun_light_indices_.size());
-    emissive_lights_.clear_and_shrink();
-    emissive_light_bounds_.clear_and_shrink();
-    emissive_clusters_.clear_and_shrink();
-    emissive_cluster_bounds_.clear_and_shrink();
     local_light_bounds_.clear_and_shrink();
     light_bvh_nodes_.clear_and_shrink();
     light_bvh_indices_.clear_and_shrink();
@@ -3422,10 +3324,22 @@ void PathTracingModule::end_sync()
       lighting_hash = hash_bytes(
           lighting_hash, &l.excluded_shadow_sets, sizeof(l.excluded_shadow_sets));
     }
+    /* A mode switch must invalidate cached indirect light even when the number of sampled
+     * lights does not change (e.g. saturated budgets or swapping two material modes). */
+    uint64_t visibility_hash = 14695981039346656037ULL;
+    for (const MaterialRecord &material : materials_) {
+      const uint mode = material.flags & PT_MAT_FLAG_APPEARANCE_ONLY;
+      visibility_hash = hash_bytes(visibility_hash, &mode, sizeof(mode));
+    }
     for (const InstanceRecord &instance : instances_) {
-      lighting_hash = hash_bytes(lighting_hash, &instance.visibility_mask, sizeof(uint));
+      visibility_hash = hash_bytes(visibility_hash, &instance.visibility_mask, sizeof(uint));
       lighting_hash = hash_bytes(lighting_hash, &instance.blocker_shadow_set, sizeof(uint));
     }
+    if (history_.nrd_session_started && history_.last_visibility_hash != visibility_hash) {
+      lighting_reset_pending_ = true;
+      sharc_reset_pending_ = true;
+    }
+    history_.last_visibility_hash = visibility_hash;
     instances_.clear_and_shrink();
     if (!materials_.is_empty()) {
       lighting_hash = hash_bytes(

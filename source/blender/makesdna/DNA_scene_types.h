@@ -2987,7 +2987,7 @@ struct SceneEEVEE {
   float dlss_sr_render_percentage = 80.0f;
 
   float time_limit = 0.0f;
-  char _pad_time_limit[4] = {};
+  int pathtracing_max_emissive_triangles = 4096;
 
   /** Total path length in the unified hardware path tracing mode. */
   int pathtracing_max_bounces = 8;

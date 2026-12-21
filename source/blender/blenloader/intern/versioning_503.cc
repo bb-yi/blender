@@ -765,6 +765,16 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  /* Earlier NPR builds wrote the same file version with padding in place of this field. */
+  if (!DNA_struct_member_exists(
+          fd->filesdna, "SceneEEVEE", "int", "pathtracing_max_emissive_triangles"))
+  {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.pathtracing_max_emissive_triangles =
+          SceneEEVEE{}.pathtracing_max_emissive_triangles;
+    }
+  }
+
   /* The stand-alone Eevee PT branch used method 2 for path tracing. NPR already used that
    * value for hardware ray tracing. Both branches wrote 5.3 files, so identify the schema. */
   const bool has_pt_max_bounces = DNA_struct_member_exists(

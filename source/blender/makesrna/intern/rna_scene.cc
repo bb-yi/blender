@@ -10627,6 +10627,14 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_range(prop, 1, 32);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "pathtracing_max_emissive_triangles", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop,
+                           "Mesh Light Budget",
+                           "Maximum number of directly sampled emitting triangles per instance. "
+                           "Other triangles remain visible to BSDF rays");
+  RNA_def_property_range(prop, 1, 65536);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "pathtracing_neeat_candidates", PROP_INT, PROP_NONE);
   RNA_def_property_ui_text(prop, "NEE-AT Candidates", "Candidate light samples per bounce");
   RNA_def_property_int_sdna(prop, nullptr, "pathtracing_neeat_candidates");

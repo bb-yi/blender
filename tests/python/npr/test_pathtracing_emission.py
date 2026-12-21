@@ -31,14 +31,19 @@ def run(path):
     pt.pathtracing_max_bounces = 4
     pt.taa_render_samples = 8
 
-    def measure(label):
+    def measure(label, *, check_pattern=False):
         assert bpy.ops.render.render() == {'FINISHED'}
         bpy.data.images['Render Result'].save_render(str(path), scene=scene)
         image = bpy.data.images.load(str(path), check_existing=False)
         try:
             rgb = np.array(image.pixels[:]).reshape(64, 64, 4)[12:52, 12:52, :3]
             assert np.isfinite(rgb).all()
-            print('PT_EMISSION', label, rgb.mean((0, 1)), flush=True)
+            mean = rgb.mean((0, 1))
+            if check_pattern:
+                contrast = np.std(rgb[:, :, 0] - rgb[:, :, 2])
+                print('PT_TEXTURE_RED_BLUE_STD', contrast, flush=True)
+                assert contrast > 0.24, contrast
+            print('PT_EMISSION', label, mean, flush=True)
             return rgb[:, :, 0].mean()
         finally:
             bpy.data.images.remove(image)
@@ -107,6 +112,88 @@ def run(path):
     wall.select_set(True)
     assert bpy.ops.material.copy_ray_emission() == {'FINISHED'}
     assert wall.active_material.pt_emission_mode == 'APPEARANCE'
+    wall.hide_render = False
+    bsdf.inputs['Transmission Weight'].default_value = 0
+    bsdf.inputs['Roughness'].default_value = 1
+    panel.location.z = 3
+    panel.rotation_euler.x = np.pi
+    output.nprtree = None
+    tree.links.remove(output.inputs['Ray Surface'].links[0])
+    principled = tree.nodes.new('ShaderNodePrincipledNPR')
+    principled.inputs['Emission Color'].default_value = (1, 0.25, 0.125, 1)
+    principled.inputs['Emission Strength'].default_value = 2
+    tree.links.new(principled.outputs[0], output.inputs['Surface'])
+    mat.pt_emission_mode = 'AUTO'
+    assert measure('principled-npr-auto') < 1e-5
+    mat.pt_emission_mode = 'PHYSICAL'
+    assert measure('principled-npr-physical') > 0.4
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
+    mat.pt_emission_mode = 'AUTO'
+    assert measure('unused-principled-npr') > 0.4
+
+    # A packed image input must preserve its spatial RGB pattern on primary rays.
+    image = bpy.data.images.new('Packed emission checker', width=8, height=8)
+    colors = np.array([(1.0, 0.02, 0.01, 1.0), (0.01, 0.05, 1.0, 1.0)], dtype=np.float32)
+    pixels = colors[np.indices((8, 8)).sum(axis=0) % 2]
+    image.pixels[:] = pixels.reshape(-1)
+    image.pack()
+    coord = tree.nodes.new('ShaderNodeTexCoord')
+    tex = tree.nodes.new('ShaderNodeTexImage')
+    tex.image = image
+    tree.links.new(coord.outputs['Generated'], tex.inputs['Vector'])
+    tree.links.new(tex.outputs['Color'], shader.inputs['Color'])
+    mat.pt_emission_mode = 'PHYSICAL'
+    wall.hide_render = True
+    pt.pathtracing_use_neeat = False
+    panel.location.z = -4
+    panel.rotation_euler.x = 0
+    assert measure('emission-texture', check_pattern=True) > 0.4
+    panel.location.z = 3
+    panel.rotation_euler.x = np.pi
+    wall.hide_render = False
+    tree.nodes.remove(tex)
+    tree.nodes.remove(coord)
+    bpy.data.images.remove(image)
+
+    # A transmission event after a diffuse event must not turn appearance emission back on.
+    pt.pathtracing_use_sharc = False
+    bpy.ops.mesh.primitive_plane_add(size=40, location=(0, 0, 2.5))
+    window = bpy.context.object
+    window.data.materials.append(bpy.data.materials.new('Window'))
+    glass = window.active_material.node_tree.nodes['Principled BSDF']
+    glass.inputs['Transmission Weight'].default_value = 1
+    glass.inputs['Roughness'].default_value = 0
+    assert measure('diffuse-glass-physical') > 0.1
+    mat.pt_emission_mode = 'APPEARANCE'
+    assert measure('diffuse-glass-appearance') < 1e-5
+    bpy.data.objects.remove(window, do_unlink=True)
+    pt.pathtracing_use_neeat = True
+
+    # A budget of 256 must still cover the far half of a dense light. Comparing
+    # a direct-only render prevents a missing light from being masked by BSDF hits.
+    mat.pt_emission_mode = 'PHYSICAL'
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=80, y_subdivisions=80, size=8)
+    grid = bpy.context.object
+    panel.data = grid.data
+    bpy.data.objects.remove(grid, do_unlink=True)
+    panel.data.materials.append(mat)
+    pt.pathtracing_max_bounces = 1
+    pt.taa_render_samples = 32
+    assert pt.pathtracing_max_emissive_triangles == 4096
+    pt.pathtracing_max_emissive_triangles = 65536
+    full = measure('dense-direct')
+    assert full > 0.4
+    pt.pathtracing_max_emissive_triangles = 256
+    np.testing.assert_allclose(measure('dense-budget'), full, rtol=0.09)
+    pt.pathtracing_max_bounces = 3
+    pt.pathtracing_use_neeat = False
+    indirect = measure('dense-bsdf')
+    pt.pathtracing_use_neeat = True
+    for sampler in ('LIGHT_BVH', 'REGIR'):
+        pt.pathtracing_light_sampling = sampler
+        np.testing.assert_allclose(measure('dense-' + sampler), indirect, rtol=0.09)
+    mat.pt_emission_mode = 'APPEARANCE'
+    assert measure('dense-appearance') < 1e-5
     print('PT_EMISSION_OK', flush=True)
 
 
