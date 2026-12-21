@@ -241,6 +241,22 @@ def main():
     require(np.mean(transparent_blurred[32:64, 44:48, 0] -
                     transparent_original[32:64, 44:48, 0]) > .015,
             'Transparent surface color did not diffuse')
+    if args.path_tracing:
+        # RR reconstructs light at a different resolution. Film still has to accumulate
+        # the raster coverage of all 64 samples, including on pre-shaded hair cards.
+        ee = scene.eevee
+        backend = ee.pathtracing_denoiser_backend
+        ee.pathtracing_denoiser_backend = 'DLSS_RR'
+        ee.pathtracing_res_scale_mode = '67'
+        ee.pathtracing_use_denoise = True
+        denoised = render('alpha_denoised')
+        ee.pathtracing_use_denoise = False
+        ee.pathtracing_res_scale_mode = '100'
+        ee.pathtracing_denoiser_backend = backend
+        coverage = denoised[20:76, 20:76, 3]
+        require(abs(float(coverage.mean()) - .6) < .03, 'Denoising changed mean opacity')
+        require(np.mean(np.abs(coverage - transparent_original[20:76, 20:76, 3])) < .08,
+                'Denoising discarded the accumulated raster coverage')
 
     npr = tree.nodes.new('ShaderNodePrincipledNPR')
     for name, value in {'ambient_strength': 0, 'reflection_strength': 0,

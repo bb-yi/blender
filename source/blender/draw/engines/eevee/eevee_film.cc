@@ -1001,11 +1001,10 @@ void Film::end_sync()
     aovs_info.push_update();
     return;
   }
-  /* NRD filters lighting, but coverage and direct shading still need temporal AA at
-   * one sample per redraw. Use bounded reprojection even after navigation stops. */
+  /* Both denoisers leave full-resolution raster coverage, strokes and NPR layers to Film.
+   * At one sample per redraw use bounded reprojection even after navigation stops. */
   const bool pt_reproject = inst_.is_viewport() && !inst_.is_image_render &&
                             inst_.path_tracing.realtime_1spp() &&
-                            !inst_.path_tracing.use_dlss_rr_get() &&
                             (inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
   use_reprojection_ = (inst_.sampling.interactive_mode() || pt_reproject) &&
                       !inst_.camera.is_panoramic();
@@ -1325,10 +1324,11 @@ void Film::accumulate(View &view,
   display_only_ = false;
   inst_.geometry_lines.accumulate(view);
   gpu::Texture *dlss_display_tx = nullptr;
-  /* RR already reconstructs the full image. Never accumulate its output a second time. */
+  /* RR reconstructs the traced plate, not the final composite. Discarding every preceding
+   * sample here leaves stochastic coverage and subpixel outlines at one sample even in F12. */
   const bool pt_current_frame = inst_.path_tracing.debug_view_active() ||
-                                (inst_.path_tracing.realtime_1spp() && !use_reprojection_) ||
-                                inst_.path_tracing.use_dlss_rr_get() ||
+                                (!inst_.is_image_render && inst_.path_tracing.realtime_1spp() &&
+                                 !use_reprojection_) ||
                                 inst_.path_tracing.camera_moved();
   if (pt_current_frame && data_.use_history) {
     data_.use_history = false;
