@@ -12155,7 +12155,13 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         const GLSLToken& token = call_tokens[i];
         const GLSLToken& name = call_tokens[i - 1];
         if (token.kind != GLSLToken::Kind::Punctuation || token.punctuation != '(' ||
-            name.kind != GLSLToken::Kind::Identifier || !context_functions.contains(name.text))
+            name.kind != GLSLToken::Kind::Identifier)
+        {
+          continue;
+        }
+        const bool context_function = context_functions.contains(name.text);
+        if (!context_function && name.text != "texture_lod_bias_get" &&
+            name.text != "drw_depth_screen_to_view")
         {
           continue;
         }
@@ -12191,6 +12197,20 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
           }
         }
         const bool empty = argument_start < source.size() && source[argument_start] == ')';
+        if (!context_function) {
+          /* Material GLSL bypasses BSL member-call lowering. Resolve engine helpers against
+           * the current pass, leaving user-defined functions and explicit arguments alone. */
+          if (name.text == "texture_lod_bias_get" && empty) {
+            edits.append({token.source_end, 0, kg_name});
+          }
+          else if (name.text == "drw_depth_screen_to_view" && !empty) {
+            edits.append({name.source_start, name.source_end - name.source_start,
+                          "_depth_screen_to_view"});
+            edits.append({token.source_end, 0, "_view_matrices_get(" + kg_name + ", " +
+                                                sd_name + "), "});
+          }
+          continue;
+        }
         const bool void_parameter = declaration && call_tokens[i + 1].text == "void" &&
                                     i + 2 < call_tokens.size() &&
                                     call_tokens[i + 2].punctuation == ')';

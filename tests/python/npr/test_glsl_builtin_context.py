@@ -29,6 +29,11 @@ CASES = [
     ('lights', 'SURFACE', 'return vec3(0.2, 0.4, 0.6) * float(glsl_light_count() == 0);', [0.2, 0.4, 0.6]),
     ('view_matrix', 'SURFACE', 'return vec3(0.2, 0.4, 0.6) * float(glsl_view_matrix()[3].z < -4.9);', [0.2, 0.4, 0.6]),
     ('projection_matrix', 'SURFACE', 'return vec3(0.2, 0.4, 0.6) * float(glsl_projection_matrix()[0][0] > 0.0);', [0.2, 0.4, 0.6]),
+    ('texture_gradients_and_depth', 'SURFACE', '''
+        float bias = texture_lod_bias_get(/* native gradients */);
+        float depth = -drw_depth_screen_to_view(mix(0.0, 1.0, 0.5));
+        return vec3(bias, float(depth > 490.0 && depth < 510.0), 0.3);
+    ''', [2 / 3, 1, 0.3]),
     ('model_matrix', 'SURFACE', 'return vec3(0.2, 0.4, 0.6) * float(glsl_model_matrix()[0][0] == 1.0);', [0.2, 0.4, 0.6]),
     ('normal_matrix', 'SURFACE', 'return vec3(0.2, 0.4, 0.6) * float(glsl_normal_matrix()[2][2] == 1.0);', [0.2, 0.4, 0.6]),
     ('stencil_uv', 'SURFACE', 'return vec3(glsl_stencil_uv(vec2(0.25, 0.75)), 0.5);', [0.25, 0.75, 0.5]),
@@ -54,6 +59,8 @@ for name, domain, body, expected in CASES:
         camera_data = bpy.data.cameras.new('Camera')
         camera_data.type = 'ORTHO'
         camera_data.ortho_scale = 4
+        camera_data.clip_start = 0.1
+        camera_data.clip_end = 1000.0
         camera = bpy.data.objects.new('Camera', camera_data)
         camera.location.z = 5
         s.collection.objects.link(camera)
