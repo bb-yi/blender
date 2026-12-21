@@ -25,6 +25,7 @@
 #include "vk_shader_compiler.hh"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -214,24 +215,31 @@ static void write_spirv_to_disk(VKShaderModule &shader_module)
 
 void VKShaderCompiler::cache_dir_clear_old()
 {
-  if (!cache_dir_get().has_value()) {
+  const std::optional<std::string> dir = cache_dir_get();
+  if (!dir) {
     return;
   }
 
-  direntry *entries = nullptr;
-  uint32_t dir_len = BLI_filelist_dir_contents(cache_dir_get()->c_str(), &entries);
-  for (int i : IndexRange(dir_len)) {
-    direntry entry = entries[i];
-    if (S_ISDIR(entry.s.st_mode)) {
+  /* A shader cache can contain hundreds of thousands of files. Expiry needs neither a
+   * sorted file browser list nor a separate stat per path on platforms that return the
+   * modification time with the directory entry. Other Blender instances may evict files. */
+  namespace fs = std::filesystem;
+  const auto cutoff = fs::file_time_type::clock::now() - std::chrono::days(30);
+  const fs::path path = std::u8string(dir->begin(), dir->end());
+  std::error_code error;
+  for (fs::directory_iterator it(path, error), end; !error && it != end; it.increment(error)) {
+    std::error_code entry_error;
+    if (!fs::is_regular_file(it->symlink_status(entry_error))) {
       continue;
     }
-    const time_t ts_now = time(nullptr);
-    const time_t delete_threshold = 60 /*seconds*/ * 60 /*minutes*/ * 24 /*hours*/ * 30 /*days*/;
-    if (entry.s.st_mtime + delete_threshold < ts_now) {
-      BLI_delete(entry.path, false, false);
+    const auto modified = it->last_write_time(entry_error);
+    if (!entry_error && modified < cutoff) {
+      fs::remove(it->path(), entry_error);
     }
   }
-  BLI_filelist_free(entries, dir_len);
+  if (error) {
+    CLOG_DEBUG(&LOG, "Cannot enumerate SPIR-V cache: %s", error.message().c_str());
+  }
 }
 
 /** \} */
