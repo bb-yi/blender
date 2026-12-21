@@ -10564,8 +10564,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_denoiser_backend_items[] = {
-      {PATHTRACING_EEVEE_DENOISER_AUTO, "AUTO", 0, "Auto", "Use DLSS-RR or NRD when available"},
-      {PATHTRACING_EEVEE_DENOISER_DLSS_RR, "DLSS_RR", 0, "DLSS Ray Reconstruction", "NVIDIA AI denoising and upscaling"},
+      {PATHTRACING_EEVEE_DENOISER_AUTO, "AUTO", 0, "Auto", "Share NRD with separate lighting passes, otherwise prefer DLSS-RR when available"},
+      {PATHTRACING_EEVEE_DENOISER_DLSS_RR, "DLSS_RR", 0, "DLSS Ray Reconstruction", "Reconstruct Combined with DLSS-RR and filter separate lighting passes independently"},
       {PATHTRACING_EEVEE_DENOISER_NRD_SH, "NRD_SH", 0, "NRD", "NVIDIA Real-Time Denoisers"},
       {PATHTRACING_EEVEE_DENOISER_NONE, "NONE", 0, "Off", "No denoiser"},
       {0, nullptr, 0, nullptr, nullptr},

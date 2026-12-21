@@ -2730,12 +2730,19 @@ bool DeferredLayerBase::bind_shader_info_hardware_shadow(Instance &inst,
   return true;
 }
 
+void PipelineModule::register_pt_npr_inputs(const GPUMaterial *material)
+{
+  if (inst_.path_tracing.enabled()) {
+    const eGPUMaterialNPRFeature features = GPU_material_npr_features_get(material);
+    needs_pt_colors |= bool(features & GPU_MAT_NPR_LOBE_COLOR);
+    needs_pt_components |= bool(features & GPU_MAT_NPR_SPLIT_LIGHT);
+  }
+}
+
 PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMaterial *gpumat)
 {
   BLI_assert(GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR));
-  inst_.pipelines.needs_pt_components |= inst_.path_tracing.enabled() &&
-                                         (GPU_material_npr_features_get(gpumat) &
-                                          GPU_MAT_NPR_DEFERRED_LIGHT);
+  inst_.pipelines.register_pt_npr_inputs(gpumat);
   use_depth_offset_lighting_data_ |= material_uses_depth_offset_lighting_data(blender_mat, gpumat);
   has_outline_ = has_outline_ || inst_.materials.material_uses_outline_control(blender_mat);
   has_npr_aov_access_ |= GPU_material_flag_get(gpumat, GPU_MATFLAG_AOV);
@@ -2756,7 +2763,7 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
   GPUPass *gpupass = GPU_material_get_pass(gpumat);
   gpu::Shader *shader = GPU_pass_shader_get(gpupass);
   material_pass->shader_set(shader);
-  material_pass->push_constant("use_pt_npr_channels", &inst_.pipelines.needs_pt_components);
+  material_pass->push_constant("use_pt_npr_channels", &inst_.pipelines.needs_pt_colors);
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST)) {
     RenderBuffers &buffers = inst_.render_buffers;
     material_pass->bind_texture(RAYCAST_DEPTH_TEX_SLOT, &buffers.raycast_depth_tx);
@@ -3313,7 +3320,7 @@ void DeferredPipeline::render_early_stencil(View &view, Framebuffer &prepass_fb)
 void DeferredPipeline::bind_local_lighting(PassSimple &pass)
 {
   pass.bind_resources(inst_.gbuffer);
-  const bool pt = inst_.pipelines.needs_pt_components;
+  const bool pt = inst_.pipelines.needs_pt_colors;
   pass.push_constant("use_pt_npr_channels", pt);
   if (pt) {
     RenderBuffers &rb = inst_.render_buffers;
@@ -3623,7 +3630,7 @@ int DeferredPipeline::header_layer_count() const
     count = max_ii(count, layer->header_layer_count());
   }
   /* Render Texture captures and the main view share the same camera material shaders. */
-  return inst_.pipelines.needs_pt_components ? max_ii(count, GBUF_NPR_COLOR_LAYER + 3) : count;
+  return inst_.pipelines.needs_pt_colors ? max_ii(count, GBUF_NPR_COLOR_LAYER + 3) : count;
 }
 
 DeferredLayer &DeferredPipeline::layer_for(blender::Material *material, const short index)

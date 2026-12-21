@@ -214,8 +214,14 @@ int RenderBuffers::acquire(int2 extent)
   const int2 component_extent = inst_.pipelines.needs_pt_components ? nrd_extent : int2(1);
   nrd_direct_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   nrd_direct_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
-  nrd_indirect_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
-  nrd_indirect_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
+  /* Shared REBLUR already owns both indirect signals. Raw refractors and explicit RR still
+   * require linear, camera-space samples in the auxiliary descriptors. */
+  const int2 indirect_extent = inst_.path_tracing.use_shared_lighting() &&
+                                       !inst_.pipelines.deferred.has_refraction_layers() ?
+                                   int2(1) :
+                                   component_extent;
+  nrd_indirect_diffuse_tx.acquire_2d(indirect_extent, color_format, usage_attachment_read_write);
+  nrd_indirect_specular_tx.acquire_2d(indirect_extent, color_format, usage_attachment_read_write);
   pt_components_tx.ensure_2d_array(gpu::TextureFormat::UINT_32_32_32_32,
                                    inst_.pipelines.needs_pt_components ? extent : int2(1),
                                    2,

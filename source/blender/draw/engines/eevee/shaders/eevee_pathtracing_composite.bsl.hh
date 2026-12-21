@@ -11,7 +11,8 @@
 #pragma once
 
 #include "eevee_gbuffer_types.bsl.hh"
-#include "eevee_pathtracing_shared.hh"
+#include "eevee_pathtracing_common.bsl.hh"
+#include "gpu_shader_shared_exponent.bsl.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
 namespace eevee::pathtracing {
@@ -24,6 +25,7 @@ struct CompositeResources {
   [[sampler(0)]] const sampler2D primary_tx;
   [[sampler(1)]] const usampler2DArray header_tx;
   [[sampler(2)]] const sampler2D denoised_tx;
+  [[sampler(3)]] const usampler2DArray components_tx;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
@@ -41,24 +43,6 @@ struct CompositeResources {
   [[push_constant]] const float dlss_rcas;
   [[image(7, write, SFLOAT_16_16_16_16)]] image2D out_composed_img;
 };
-
-float3 ycocg_to_linear(float3 color)
-{
-  // 当 NRD 滤波单独钳制 Y 而导致 Co/Cg 越界产生负 RGB 时，按比例向灰度轴回拉 (Co, Cg)，
-  // 保持亮度 Y 和原始色相不变，彻底杜绝暖光边缘炸出纯红 #FF0000 伪影
-  const float y = max(color.x, 0.0f);
-  const float t = y - color.z;
-  const float3 rgb = float3(t + color.y, y + color.z, t - color.y);
-  const float c_min = min(rgb.r, min(rgb.g, rgb.b));
-  if (c_min < 0.0f) {
-    if (y <= 1e-6f) {
-      return float3(0.0f);
-    }
-    const float scale = clamp(y / max(y - c_min, 1e-6f), 0.0f, 1.0f);
-    return max(float3(y) + (rgb - float3(y)) * scale, float3(0.0f));
-  }
-  return rgb;
-}
 
 float3 pt_rcas_tonemap(float3 c)
 {
@@ -128,6 +112,33 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
+  /* The camera plate and NPR consume precisely the same four reconstructed radiances.
+   * Keep full-resolution emission, holdouts and sky even at half trace resolution. */
+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u && srt.debug_view < 0.5f) {
+    const float4 primary = texelFetch(srt.primary_tx, texel, 0);
+    const uint header = texelFetch(srt.header_tx, int3(texel, 0), 0).r;
+    const bool surface = !gbuffer::Header::from_data(header).is_empty();
+    const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
+                                                     PT_DATA_FLAG_RASTER_VOLUME)) ==
+                        PT_DATA_FLAG_HAS_VOLUMES;
+    if (surface || !volume) {
+      float3 radiance = primary.rgb;
+      if (surface) {
+        const uint4 light = texelFetch(srt.components_tx, int3(texel, 0), 0);
+        radiance = (primary.rgb + rgb9e5_decode(light.x) + rgb9e5_decode(light.z)) * srt.use_direct +
+                   rgb9e5_decode(light.y) * srt.use_diffuse +
+                   rgb9e5_decode(light.w) * srt.use_specular;
+        if (volume) {
+          radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
+                     srt.in_aux_buf[aux_index].emission.rgb;
+        }
+      }
+      const float z = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
+      imageStore(srt.out_composed_img, texel, float4(radiance, abs(z)));
+      frag_out.color = float4(radiance, primary.a);
+      return;
+    }
+  }
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);

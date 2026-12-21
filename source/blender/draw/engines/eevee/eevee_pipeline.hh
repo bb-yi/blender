@@ -1363,7 +1363,8 @@ class PipelineModule {
   bool has_raycast = false;
   bool needs_npr_emission = false;
   /* Late-bound push constant. PassBase accepts a 32-bit integer pointer for GLSL bool. */
-  bool32_t needs_pt_components = false;
+  bool32_t needs_pt_colors = false;
+  bool needs_pt_components = false;
   bool needs_npr_normal = false;
   bool has_hardware_shadow_classification = false;
   bool has_hardware_receiver_depth = false;
@@ -1403,6 +1404,7 @@ class PipelineModule {
 
     has_raycast = false;
     needs_npr_emission = false;
+    needs_pt_colors = false;
     needs_pt_components = false;
     needs_npr_normal = false;
     has_hardware_shadow_classification = false;
@@ -1410,6 +1412,7 @@ class PipelineModule {
     has_hardware_cast_shadow_overlap = false;
   }
 
+  void register_pt_npr_inputs(const GPUMaterial *material);
   bool hardware_shadow_classifies_receivers() const;
   bool needs_hardware_receiver_data() const;
   bool needs_prepass_instance_id() const

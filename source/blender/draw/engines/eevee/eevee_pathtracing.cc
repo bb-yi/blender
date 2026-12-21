@@ -1872,10 +1872,9 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   const float area_size_y = max_ff((is_irregular ? light->area_sizey : light->area_size) *
                                        scale_y,
                                    0.003f);
-  const float radius = is_area ? 0.0f : max_ff(light->radius, 0.001f);
-  const float sun_angle = (light->type == LA_SUN && light->sun_angle > 0.0f) ?
-                              light->sun_angle :
-                              DEG2RADF(0.526f);
+  /* A zero radius is a delta light. Do not jitter its visibility or run SIGMA. */
+  const float radius = is_area ? 0.0f : max_ff(light->radius, 0.0f);
+  const float sun_angle = light->type == LA_SUN ? max_ff(light->sun_angle, 0.0f) : 0.0f;
   const float tan_sun_radius = tanf(sun_angle * 0.5f);
 
   float3 light_color = BKE_light_color(*light);
@@ -2945,11 +2944,6 @@ void PathTracingModule::end_sync()
     return;
   }
 
-  /* Render Layers and Filter Graph can request lighting even without an NPR Tree. */
-  const RenderBuffersInfoData &passes = inst_.render_buffers.data;
-  inst_.pipelines.needs_pt_components |= passes.shadow_id >= 0 || passes.diffuse_light_id >= 0 ||
-                                         passes.specular_light_id >= 0 ||
-                                         passes.filter_light != int4(-1);
   if (!inst_.pipelines.needs_pt_components) {
     prev_components_tx_.free();
     components_history_valid_ = false;
@@ -3376,6 +3370,7 @@ void PathTracingModule::end_sync()
   composite_pass_.bind_ubo("pathtracing_data", &data_buf_);
   composite_pass_.bind_texture("primary_tx", &primary_emission_tx_);
   composite_pass_.bind_texture("header_tx", &inst_.gbuffer.header_tx);
+  composite_pass_.bind_texture("components_tx", &inst_.render_buffers.pt_components_tx);
   composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
   composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
   const GPUSamplerState linear = {GPU_SAMPLER_FILTERING_LINEAR};
@@ -3391,16 +3386,7 @@ void PathTracingModule::end_sync()
   const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
                            inst_.scene->eevee.pathtracing_channels :
                            15;
-  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
-                                inst_.scene->eevee.pathtracing_denoiser_backend :
-                                PATHTRACING_EEVEE_DENOISER_AUTO;
-  const bool use_denoise = ((channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) != 0) &&
-                           (denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE) &&
-                           (inst_.scene->eevee.pathtracing_preset !=
-                            PATHTRACING_EEVEE_PRESET_REFERENCE);
-  composite_pass_.push_constant(
-      "raw_only",
-      (!use_denoise || std::getenv("EEVEE_PT_NO_NRD")) ? 1.0f : 0.0f);
+  composite_pass_.push_constant("raw_only", denoise_enabled() ? 0.0f : 1.0f);
   const char *debug_view_env = std::getenv("EEVEE_PT_DEBUG_VIEW");
   const float debug_view = debug_view_env ? float(std::atoi(debug_view_env)) :
                                             float(inst_.scene->eevee.pathtracing_debug_view);
@@ -3449,9 +3435,9 @@ bool PathTracingModule::realtime_1spp() const
           PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP) != 0;
 }
 
-bool PathTracingModule::use_dlss_rr_get() const
+bool PathTracingModule::denoise_enabled() const
 {
-  if (!enabled_ || dlss_rr_runtime_failed_) {
+  if (!enabled_) {
     return false;
   }
   const bool is_ref_preset =
@@ -3467,8 +3453,26 @@ bool PathTracingModule::use_dlss_rr_get() const
   const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
                                 inst_.scene->eevee.pathtracing_denoiser_backend :
                                 PATHTRACING_EEVEE_DENOISER_AUTO;
-  return ELEM(denoiser_pref, PATHTRACING_EEVEE_DENOISER_DLSS_RR, PATHTRACING_EEVEE_DENOISER_AUTO) &&
+  return denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE;
+}
+
+bool PathTracingModule::use_dlss_rr_get() const
+{
+  if (!denoise_enabled() || dlss_rr_runtime_failed_) {
+    return false;
+  }
+  const int backend = inst_.scene->eevee.pathtracing_feature_initialized ?
+                          inst_.scene->eevee.pathtracing_denoiser_backend :
+                          PATHTRACING_EEVEE_DENOISER_AUTO;
+  /* RR produces only a complete HDR image. Auto chooses one reconstruction for the view. */
+  return (backend == PATHTRACING_EEVEE_DENOISER_DLSS_RR ||
+          (backend == PATHTRACING_EEVEE_DENOISER_AUTO && !inst_.pipelines.needs_pt_components)) &&
          gpu::dlss_rr_is_supported();
+}
+
+bool PathTracingModule::use_shared_lighting() const
+{
+  return inst_.pipelines.needs_pt_components && denoise_enabled() && !use_dlss_rr_get();
 }
 
 int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
@@ -3667,6 +3671,8 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
 
   const int2 extent = rb.extent_get();
   const bool refractor = (data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
+  const bool shared = (data_buf_.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
+  const bool filtered = shared && (data_buf_.pad0 & PT_DATA_FLAG_RAW_ONLY) == 0u;
   const bool resized = !refractor && prev_components_tx_.ensure_2d_array(
       gpu::TextureFormat::UINT_32_32_32_32,
       temporal ? extent : int2(1),
@@ -3686,9 +3692,15 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.bind_image("components_img", &rb.pt_components_tx);
   pass.bind_texture("depth_tx", &rb.depth_tx);
   pass.bind_texture("diffuse_direct_tx", &rb.nrd_direct_diffuse_tx);
-  pass.bind_texture("diffuse_indirect_tx", &rb.nrd_indirect_diffuse_tx);
+  pass.bind_ssbo("in_aux_buf", &aux_buf_);
+  pass.bind_texture("shadow_tx", &rb.nrd_shadow_output_tx);
+  pass.bind_texture("diffuse_indirect_tx",
+                    filtered ? &rb.nrd_output_tx :
+                    shared ? &rb.nrd_diffuse_tx : &rb.nrd_indirect_diffuse_tx);
   pass.bind_texture("specular_direct_tx", &rb.nrd_direct_specular_tx);
-  pass.bind_texture("specular_indirect_tx", &rb.nrd_indirect_specular_tx);
+  pass.bind_texture("specular_indirect_tx",
+                    filtered ? &rb.nrd_output_specular_tx :
+                    shared ? &rb.nrd_specular_tx : &rb.nrd_indirect_specular_tx);
   pass.bind_texture("motion_tx", &gbuf_motion_tx_);
   pass.bind_texture("normal_tx", &gbuf_norm_rough_tx_);
   pass.bind_texture("diffuse_tx", &gbuf_diff_tx_);
@@ -3697,6 +3709,10 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.bind_texture("history_tx", &prev_components_tx_);
   pass.push_constant("use_lighting", lighting);
   pass.push_constant("denoise", temporal);
+  pass.push_constant("shared_lighting", shared);
+  pass.push_constant("filter_direct", temporal && (data_buf_.pad0 & PT_DATA_FLAG_FILTER_DIRECT));
+  pass.push_constant("sigma_sun", filtered && (data_buf_.pad0 & PT_DATA_FLAG_SIGMA_SUN));
+  pass.push_constant("jitter_delta", float2(data_buf_.prev_jitter - data_buf_.curr_jitter));
   pass.push_constant("refraction_layer", refractor);
   pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
   pass.push_constant("weight_albedo",
@@ -3862,9 +3878,12 @@ void PathTracingModule::render(draw::View &view,
                            inst_.scene->eevee.pathtracing_channels :
                            15;
   const bool use_dlss_rr = use_dlss_rr_get();
+  const bool shared_lighting = use_shared_lighting();
   const bool denoiser_switched = history_.has_denoiser_prev &&
-                                 (history_.prev_use_dlss_rr != use_dlss_rr);
+                                 (history_.prev_use_dlss_rr != use_dlss_rr ||
+                                  history_.prev_shared_lighting != shared_lighting);
   history_.prev_use_dlss_rr = use_dlss_rr;
+  history_.prev_shared_lighting = shared_lighting;
   history_.has_denoiser_prev = true;
 
   const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
@@ -4099,13 +4118,27 @@ void PathTracingModule::render(draw::View &view,
     data_buf_.vol_lpv_params = uint4(0u);
   }
 
-  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
-                                inst_.scene->eevee.pathtracing_denoiser_backend :
-                                PATHTRACING_EEVEE_DENOISER_AUTO;
-  const bool disable_nrd = ((channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) == 0) ||
-                           (denoiser_pref == PATHTRACING_EEVEE_DENOISER_NONE) ||
-                           is_ref_preset ||
-                           (std::getenv("EEVEE_PT_NO_NRD") != nullptr);
+  const bool disable_nrd = !denoise_enabled();
+  /* SIGMA can modulate both lobes with the same visibility only for a single sun.
+   * Never apply a scalar shadow to unrelated local lights or colored transmission. */
+  const bool sigma_sun = shared_lighting && lights_.size() == 1 &&
+                         sun_light_indices_.size() == 1 && !has_transparent_shadows_ &&
+                         lights_[0].influence_shadow.z > 0.5f && lights_[0].spot_flags.z > 0.0f &&
+                         lights_[0].excluded_shadow_sets == uint2(0u);
+  bool filter_direct = false;
+  if (inst_.pipelines.needs_pt_components && !disable_nrd && !sigma_sun) {
+    filter_direct = data_buf_.light_count > data_buf_.analytical_light_count ||
+                    (use_neeat && data_buf_.analytical_light_count - data_buf_.sun_light_count > 16);
+    for (const LightRecord &light : lights_) {
+      const int type = int(light.position_type.w);
+      if (filter_direct || type == LA_AREA ||
+          (type == LA_SUN ? light.spot_flags.z : light.color_radius.w) > 0.0f)
+      {
+        filter_direct = true;
+        break;
+      }
+    }
+  }
 
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
                              !new_session;
@@ -4119,6 +4152,9 @@ void PathTracingModule::render(draw::View &view,
                    (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
                    (use_regir ? PT_DATA_FLAG_USE_REGIR : 0u) |
                    (inst_.pipelines.needs_pt_components ? PT_DATA_FLAG_NPR_COMPONENTS : 0u) |
+                   (shared_lighting ? PT_DATA_FLAG_SHARED_LIGHTING : 0u) |
+                   (filter_direct ? PT_DATA_FLAG_FILTER_DIRECT : 0u) |
+                   (sigma_sun ? PT_DATA_FLAG_SIGMA_SUN : 0u) |
                    (inst_.render_buffers.data.shadow_id >= 0 ? PT_DATA_FLAG_SHADOW_PASS : 0u) |
                    (use_dlss_rr ? PT_DATA_FLAG_DLSS_RR_MODE : 0u) |
                    ((new_session || sharc_reset_pending_) ? PT_DATA_FLAG_RESET_SHARC : 0u) |
@@ -4296,7 +4332,6 @@ void PathTracingModule::render(draw::View &view,
       inst_.manager->submit(restir_gi_pass_, view);
       restir_ping_ = out_slot;
     }
-    resolve_components(view, inst_.pipelines.needs_pt_components && (use_dlss_rr || !disable_nrd));
   }
   /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
   history_.prev_world_to_view = nrd_world_to_view;
@@ -4333,6 +4368,9 @@ void PathTracingModule::render(draw::View &view,
           break;
         }
       }
+    }
+    if (shared_lighting) {
+      nrd_input.has_sun = sigma_sun;
     }
     nrd_input.validation = nullptr;
     if (validation_enabled) {
@@ -4402,20 +4440,25 @@ void PathTracingModule::render(draw::View &view,
     }
     const bool force_raw_fallback = !denoised && !disable_nrd;
     if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
-      printf("PTDBG dispatch=%s trace=%dx%d components=%d denoiser=%s\n",
+      printf("PTDBG dispatch=%s trace=%dx%d components=%d denoiser=%s shared=%d direct=%s\n",
              active_rt == rt_pipeline_ ? "SER" : "Compute",
              trace_extent.x,
              trace_extent.y,
              int(inst_.pipelines.needs_pt_components),
              denoised ? (use_dlss_rr ? "DLSS-RR" : "NRD") :
-                        (force_raw_fallback ? "failed" : "off"));
+                        (force_raw_fallback ? "failed" : "off"),
+             int(shared_lighting),
+             sigma_sun ? "SIGMA" : (filter_direct ? "filtered" : "raw"));
       fflush(stdout);
     }
     if (force_raw_fallback) {
       data_buf_.pad0 |= PT_DATA_FLAG_RAW_ONLY;
       data_buf_.push_update();
     }
-    /* 无论降噪是否成功都必须执行合成，避免静默失败时画面黑屏或冻结 */
+    /* REBLUR and ReSTIR must finish before any reader consumes the camera lighting. */
+    const bool component_history = filter_direct ||
+                                   (use_dlss_rr && inst_.pipelines.needs_pt_components);
+    resolve_components(view, denoised && component_history);
     combined_fb.bind();
     inst_.manager->submit(composite_pass_, view);
     prev_composed_valid_ = true;
@@ -4455,7 +4498,9 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
   data_buf_.pad0 &= ~(PT_DATA_FLAG_PREV_MOTION_VALID | PT_DATA_FLAG_PREV_COMPOSED_VALID |
                       PT_DATA_FLAG_USE_RESTIR_GI | PT_DATA_FLAG_RESET_RESTIR_GI |
                       PT_DATA_FLAG_RESET_SHARC | PT_DATA_FLAG_DECAY_SHARC |
-                      PT_DATA_FLAG_RESET_NEEAT | PT_DATA_FLAG_DLSS_RR_MODE);
+                      PT_DATA_FLAG_RESET_NEEAT | PT_DATA_FLAG_DLSS_RR_MODE |
+                      PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_SIGMA_SUN |
+                      PT_DATA_FLAG_FILTER_DIRECT);
   data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
                     PT_DATA_FLAG_REFRACTION_LAYER;
   data_buf_.caustic_bounds_min.w = 0.0f;

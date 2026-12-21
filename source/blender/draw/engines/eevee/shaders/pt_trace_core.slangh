@@ -267,6 +267,8 @@ static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
 static const uint PT_DATA_FLAG_NPR_COMPONENTS = (1u << 24u);
 static const uint PT_DATA_FLAG_SHADOW_PASS = (1u << 25u);
 static const uint PT_DATA_FLAG_RASTER_VOLUME = (1u << 26u);
+static const uint PT_DATA_FLAG_SHARED_LIGHTING = (1u << 28u);
+static const uint PT_DATA_FLAG_SIGMA_SUN = (1u << 30u);
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -3602,6 +3604,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float4 motion = gbuf_motion.Load(int3(px, 0));
   const float4 trans_buf = gbuf_trans.Load(int3(px, 0));
   const bool npr_components = (pt.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u;
+  const bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
+  const bool sigma_sun = (pt.pad0 & PT_DATA_FLAG_SIGMA_SUN) != 0u;
 
   const bool dlss_rr_mode = (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
 
@@ -3695,8 +3699,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (npr_components) {
       out_pt_npr_diffuse_direct_img[px] = float4(0.0f);
       out_pt_npr_specular_direct_img[px] = float4(0.0f);
-      out_pt_npr_diffuse_indirect_img[px] = float4(0.0f);
-      out_pt_npr_specular_indirect_img[px] = float4(0.0f);
+      if (!shared_lighting) {
+        out_pt_npr_diffuse_indirect_img[px] = float4(0.0f);
+        out_pt_npr_specular_indirect_img[px] = float4(0.0f);
+      }
     }
     return;
   }
@@ -3820,13 +3826,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
   /* SIGMA can reconstruct one scalar penumbra. Use per-light color visibility for multiple
    * suns, linked casters, alpha, transmission, and a hard sun with no angular radius. */
-  bool eval_sun_shadow = npr_components || dlss_rr_mode || pt.sun_light_count != 1u ||
+  bool eval_sun_shadow = (npr_components && !sigma_sun) || dlss_rr_mode || pt.sun_light_count != 1u ||
                          (pt.pad0 & (PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW)) != 0u;
   if (!eval_sun_shadow) {
     LightRecord sun = light_buf[sun_light_indices_buf[0]];
     eval_sun_shadow = sun.spot_flags.z <= 0.0f || any(sun.excluded_shadow_sets);
   }
-  const bool fold_local_into_nrd = !dlss_rr_mode && ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
+  const bool fold_local_into_nrd = !npr_components && !dlss_rr_mode &&
+                                   ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
   float3 psr_hit_p = hit_p;
   float3 psr_n = n;
   float3 psr_wo = wo;
@@ -4604,16 +4611,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
     indir_diff += caustic_diff;
   }
 
-  /* Capture the camera lobes before NRD combines local lighting with indirect radiance.
-   * A PSR hit belongs to the camera mirror, never to its reflected material. */
+  /* A PSR hit belongs to the camera mirror. Put the virtual surface, including its
+   * direct light and emission, into camera specular before shared reconstruction. */
   if (npr_components) {
     float3 direct_diff = d_res.local_diff + d_res.sun_diff;
     float3 direct_spec = d_res.local_spec + d_res.sun_spec;
-    float3 indirect_diff = indir_diff;
-    float3 indirect_spec = indir_spec;
     if (psr_replaced) {
-      direct_diff = direct_spec = indirect_diff = float3(0.0f);
-      indirect_spec = max(emission - em_trans.rgb, float3(0.0f)) + indir_diff + indir_spec;
+      direct_diff = direct_spec = float3(0.0f);
     }
     float visibility = 1.0f;
     if ((pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u && !psr_replaced) {
@@ -4622,10 +4626,28 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float channels = active.x + active.y + active.z;
       visibility = channels > 0.0f ? dot(ratio, active) / channels : 1.0f;
     }
+    const bool sun_receiver = sigma_sun && d_res.has_sun;
+    if (sun_receiver) {
+      visibility = sun_penumbra >= 1.0e5f ? 1.0f : 0.0f;
+    }
     out_pt_npr_diffuse_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_diff), visibility);
-    out_pt_npr_specular_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_spec), 1.0f);
-    out_pt_npr_diffuse_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_diff), 1.0f);
-    out_pt_npr_specular_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indirect_spec), 1.0f);
+    out_pt_npr_specular_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(direct_spec),
+                                                sun_receiver ? 1.0f : 0.0f);
+    const float3 reflected = psr_replaced ? max(emission - em_trans.rgb, float3(0.0f)) + indir_diff :
+                                           float3(0.0f);
+    if (shared_lighting) {
+      if (psr_replaced) {
+        indir_diff = float3(0.0f);
+        indir_spec += reflected;
+        emission = em_trans.rgb;
+        spec_hitdist = max(spec_hitdist, diff_hitdist);
+      }
+    }
+    else {
+      out_pt_npr_diffuse_indirect_img[px] = float4(
+          pt_clamp_fp16_preserving_hue(psr_replaced ? float3(0.0f) : indir_diff), 1.0f);
+      out_pt_npr_specular_indirect_img[px] = float4(pt_clamp_fp16_preserving_hue(indir_spec + reflected), 1.0f);
+    }
   }
 
   if (fold_local_into_nrd) {
@@ -4675,10 +4697,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
         guide_diff_alb = lerp(guide_diff_alb, pv.guide_albedo, gw);
       }
     }
-    rgi_6spp_diff = indir_diff * prim_vol_tr;
-    indir_diff = rgi_6spp_diff + prim_vol_insc;
-    indir_spec *= prim_vol_tr;
-    emission *= prim_vol_tr;
+    if (!shared_lighting) {
+      rgi_6spp_diff = indir_diff * prim_vol_tr;
+      indir_diff = rgi_6spp_diff + prim_vol_insc;
+      indir_spec *= prim_vol_tr;
+      emission *= prim_vol_tr;
+    }
   }
 
   rgi_6spp_diff = pt_clamp_luma(rgi_6spp_diff, pt.clamp_indirect);
@@ -4687,9 +4711,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
 
   /* 4. 输出 Aux 与 NRD / DLSS-RR 引导通道 */
-  // 提高漫反解调下限到 0.05，避免暗像素除以 0.02 放大 50 倍诱发 NRD YCoCg 溢出色偏；
-  // 合成阶段会乘回完全相同的 diff_factor，最终能量零偏差。
-  const float3 diff_factor = lerp(float3(0.05f), float3(1.0f), saturate(guide_diff_alb));
+  /* REBLUR must see the same illumination on both sides of an albedo edge. An additive
+   * albedo bias survives spatial filtering and becomes a color cast after NPR demodulation.
+   * Only the mixed, non-component signal needs a floor for unmodulated local light. */
+  const float3 diff_factor = shared_lighting ? max(guide_diff_alb, float3(1e-6f)) :
+                                              lerp(float3(0.05f), float3(1.0f), saturate(guide_diff_alb));
   const float3 spec_alb_eff = max(
       pt_approx_spec_integral_ggx(
           saturate(guide_spec_alb), max(guide_r * guide_r, 4e-4f), saturate(dot(guide_n, wo))),
@@ -4706,7 +4732,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
       !eval_sun_shadow && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
-  aux.emission = float4(emission, 0.0f);
+  /* Shared composition takes emission from the full-resolution raster. Keep the camera
+   * segment outside the surface signals so neither NPR nor ReSTIR applies it twice. */
+  aux.emission = float4(shared_lighting ? prim_vol_insc : emission, 0.0f);
   if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
     if (use_restir_gi && sobol_active && diff_ris_cnt > 0.5f) {
       /* 提升至 32.0 匹配 PI/0.10 掠射角范围，防止掠射角 ReSTIR 能量截断偏暗 */
@@ -4720,7 +4748,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       rc.meta = uint4(pt_pack_unorm10x3(n * 0.5f + 0.5f),
                       pt_pack_unorm10x3(pt_safe_normalize(diff_b1_norm.xyz, n) * 0.5f + 0.5f),
                       asuint(diff_ris_cnt),
-                      pt_pack_unorm10x3(clamp(prim_vol_tr, 0.0f, 1.0f)));
+                      pt_pack_unorm10x3(shared_lighting ? float3(1.0f) : clamp(prim_vol_tr, 0.0f, 1.0f)));
       restir_curr_buf[aux_index] = rc;
     }
     else {
@@ -4745,7 +4773,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     else {
       float3 nrd_local_d = fold_local_into_nrd ? d_res.local_diff : float3(0.0f, 0.0f, 0.0f);
       float3 nrd_extra_diff = use_restir_gi ?
-                                  ((nrd_local_d + caustic_diff) * prim_vol_tr + prim_vol_insc) :
+                                  (shared_lighting ? caustic_diff :
+                                   (nrd_local_d + caustic_diff) * prim_vol_tr + prim_vol_insc) :
                                   psr_thp_out;
       aux.psr_throughput = float4(nrd_extra_diff,
                                   pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
@@ -4853,7 +4882,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     out_specular_img[nrd_px] = float4(
         pt_linear_to_ycocg(spec_in), pt_reblur_norm_hitdist(spec_hitdist, guide_vz, guide_r));
     out_direct_img[px] = float4(
-        has_dbg_guide ? dbg_col :
+        has_dbg_guide ? dbg_col : shared_lighting && dbg_m < 0.5f ? prim_vol_tr :
                         (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)),
         guide_vz);
     out_viewz_img[nrd_px] = float4(guide_vz);

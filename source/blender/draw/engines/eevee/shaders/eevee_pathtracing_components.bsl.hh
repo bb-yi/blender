@@ -8,6 +8,7 @@
 #include "eevee_closure.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
 #include "eevee_gbuffer_read.bsl.hh"
+#include "eevee_pathtracing_common.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "gpu_shader_shared_exponent.bsl.hh"
@@ -26,9 +27,15 @@ struct ComponentResources {
   [[sampler(8)]] const sampler2D specular_tx;
   [[sampler(9)]] const sampler2D transmission_tx;
   [[sampler(10)]] const usampler2DArray history_tx;
+  [[sampler(11)]] const sampler2D shadow_tx;
+  [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
   [[push_constant]] const bool use_lighting;
   [[push_constant]] const bool denoise;
+  [[push_constant]] const bool shared_lighting;
+  [[push_constant]] const bool filter_direct;
+  [[push_constant]] const bool sigma_sun;
+  [[push_constant]] const float2 jitter_delta;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
@@ -74,7 +81,9 @@ float lobe_difference(float3 a, float3 b)
   if (gbuf.header.is_empty()) {
     if (srt.use_lighting && !srt.refraction_layer) {
       imageStore(srt.components_img, int3(px, 0), uint4(0u));
-      imageStore(srt.components_img, int3(px, 1), uint4(0u));
+      if (srt.denoise) {
+        imageStore(srt.components_img, int3(px, 1), uint4(0u));
+      }
     }
     return;
   }
@@ -149,111 +158,190 @@ float lobe_difference(float3 a, float3 b)
   light.specular_indirect = float3(0.0f);
   const int2 trace_size = textureSize(srt.motion_tx, 0);
   const float2 coord = uv * float2(trace_size) - 0.5f;
-  const int2 base = srt.denoise ? int2(floor(coord + 0.5f)) : int2(floor(coord));
-  const float2 f = fract(coord);
   const bool scaled = any(notEqual(size, trace_size));
-  float weight = 0.0f;
-  float spec_weight = 0.0f;
+  const bool filter_indirect = srt.denoise && !srt.shared_lighting;
+  const bool gather = srt.filter_direct || filter_indirect;
+  const int2 base = gather ? int2(floor(coord + 0.5f)) : int2(floor(coord));
+  const uint object_id = gbuf.header.use_object_id() ? reader.read_object_id(px) : 0u;
   spec_roughness /= max(reduce_add(specular), 1e-8f);
+  const float sharp = 1.0f - smoothstep(0.04f, 0.65f, spec_roughness);
   float visibility = 0.0f;
   float3 motion = float3(0.0f);
   float best_weight = 0.0f;
-  /* Reconstruct split lighting in a single gather. Filter illumination, not the albedo
-   * that the NPR graph uses to remodulate it. Glossy reflections need a narrower kernel. */
+  float4 weights = float4(0.0f);
+  float2 direct_moment = float2(0.0f);
+  /* Reconstruct noisy local lights over a small footprint. REBLUR and deterministic light
+   * only need the bilinear footprint. Test the actual raster texel used by gbuf_unpack. */
+  /* RR has no per-lobe output. Keep the larger footprint for its raw indirect samples. */
+  const int width = filter_indirect ? 5 : 3;
   const int count = reduce_max(diffuse + specular) > 0.0f ?
-                        (srt.denoise ? 25 : (scaled ? 4 : 1)) : 0;
+                        (gather ? width * width : (scaled ? 4 : 1)) : 0;
   for (int i = 0; i < count; i++) {
-    const int2 offset = srt.denoise ? int2(i % 5, i / 5) - 2 : int2(i & 1, i >> 1);
-    const int2 p = (scaled || srt.denoise) ? clamp(base + offset, int2(0), trace_size - 1) : px;
+    const int2 offset = gather ? int2(i % width, i / width) - width / 2 : int2(i & 1, i >> 1);
+    const int2 p = (scaled || gather) ? clamp(base + offset, int2(0), trace_size - 1) : px;
+    const float2 step_px = float2(p) - coord;
+    const float2 bilinear = max(1.0f - abs(step_px), float2(0.0f));
+    const float bil = scaled ? bilinear.x * bilinear.y : (all(equal(px, p)) ? 1.0f : 0.0f);
     const float4 mv = texelFetch(srt.motion_tx, p, 0);
-    float w = 1.0f;
-    float spec_kernel = 1.0f;
+    float edge = 1.0f;
+    float kernel = 1.0f;
+    float glossy = 1.0f;
     float3 diff_scale = float3(1.0f);
     float3 spec_scale = float3(1.0f);
-    if (scaled || srt.denoise) {
+    if (scaled || gather) {
+      const int2 source = int2((float2(p) + 0.5f) / float2(trace_size) * float2(size));
+      if (gbuf.header.use_object_id() && reader.read_object_id(source) != object_id) {
+        continue;
+      }
       const float dz = abs(abs(mv.w) - z) / max(z, 0.1f);
       const float4 nr = texelFetch(srt.normal_tx, p, 0);
       const float ndot = saturate(dot(normal, nr.xyz));
-      if (dz > 0.02f || ndot < 0.7f) {
+      /* A sampled texel already belongs to the current surface, even if its coat and
+       * base normals differ. Never reject it on the basis of the aggregate normal. */
+      const bool own = all(equal(source, px));
+      if (!own && (dz > 0.025f || ndot < 0.7f)) {
         continue;
       }
       const float3 trans = texelFetch(srt.transmission_tx, p, 0).rgb;
       const float3 d = texelFetch(srt.diffuse_tx, p, 0).rgb + (translucent ? trans : float3(0.0f));
       const float3 s = texelFetch(srt.specular_tx, p, 0).rgb + (translucent ? float3(0.0f) : trans);
       const float delta = max(lobe_difference(d, diffuse), lobe_difference(s, specular));
-      if (delta > 0.8f) {
+      if (!own && delta > 0.8f) {
         continue;
       }
       diff_scale = min(diffuse / max(d, float3(1e-8f)), float3(4.0f));
       spec_scale = min(specular / max(s, float3(1e-8f)), float3(4.0f));
-      if (srt.denoise) {
-        const float2 step_px = float2(p) - coord;
+      edge = own ? 1.0f : exp(-80.0f * dz - 6.0f * delta - 18.0f * (1.0f - ndot));
+      if (gather) {
         const float d2 = dot(step_px, step_px);
-        w = exp(-0.30f * d2 - 90.0f * dz - 6.0f * delta - 20.0f * (1.0f - ndot));
-        const float sharp = 1.0f - smoothstep(0.04f, 0.65f, spec_roughness);
-        spec_kernel = exp(-sharp * (3.0f * d2 + 96.0f * (1.0f - ndot)) -
-                          8.0f * abs(nr.w - spec_roughness));
+        kernel = exp((filter_indirect ? -0.30f : -0.40f) * d2);
+        glossy = exp(-sharp * (3.0f * d2 + 96.0f * (1.0f - ndot)) -
+                     8.0f * abs(nr.w - spec_roughness));
+      }
+    }
+    const float dw = edge * (srt.filter_direct ? kernel : bil);
+    const float sw = dw * (srt.filter_direct ? glossy : 1.0f);
+    const float iw = edge * (filter_indirect ? kernel : bil);
+    const float rw = iw * (filter_indirect ? glossy : 1.0f);
+    weights += float4(dw, iw, sw, rw);
+    const int2 nrd_px = int2(p.x, trace_size.y - 1 - p.y);
+    const float4 direct = texelFetch(srt.diffuse_direct_tx, p, 0);
+    const float4 highlight = texelFetch(srt.specular_direct_tx, p, 0);
+    float shadow = 1.0f;
+    if (srt.shared_lighting && highlight.a > 0.5f) {
+      const float sigma = srt.sigma_sun ? texelFetch(srt.shadow_tx, nrd_px, 0).r : 0.0f;
+      shadow = srt.sigma_sun ? sigma * sigma : direct.a;
+    }
+    visibility += (highlight.a > 0.5f ? shadow : direct.a) * dw;
+    const float3 dd = direct.rgb * diff_scale * shadow;
+    const float3 sd = highlight.rgb * spec_scale * shadow;
+    light.diffuse_direct += dd * dw;
+    light.specular_direct += sd * sw;
+    const float2 energy = float2(reduce_add(dd), reduce_add(sd));
+    direct_moment += energy * energy * float2(dw, sw);
+    if (iw > 0.0f) {
+      float3 di;
+      float3 si;
+      if (srt.shared_lighting) {
+        const PathTracingAux aux = srt.in_aux_buf[uint(p.y * trace_size.x + p.x)];
+        di = ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) * aux.diff_factor.rgb;
+        si = ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) * aux.spec_factor.rgb;
       }
       else {
-        const float2 bilinear = 1.0f - abs(f - float2(offset));
-        w = bilinear.x * bilinear.y * exp(-80.0f * dz - 4.0f * delta) * ndot;
+        di = texelFetch(srt.diffuse_indirect_tx, p, 0).rgb;
+        si = texelFetch(srt.specular_indirect_tx, p, 0).rgb;
       }
+      light.diffuse_indirect += di * diff_scale * iw;
+      light.specular_indirect += si * spec_scale * rw;
     }
-    const float4 direct = texelFetch(srt.diffuse_direct_tx, p, 0);
-    visibility += direct.a * w;
-    light.diffuse_direct += direct.rgb * diff_scale * w;
-    light.diffuse_indirect += texelFetch(srt.diffuse_indirect_tx, p, 0).rgb * diff_scale * w;
-    const float sw = w * spec_kernel;
-    light.specular_direct += texelFetch(srt.specular_direct_tx, p, 0).rgb * spec_scale * sw;
-    light.specular_indirect += texelFetch(srt.specular_indirect_tx, p, 0).rgb * spec_scale * sw;
-    spec_weight += sw;
-    weight += w;
-    if (w > best_weight) {
+    if (dw > best_weight) {
       motion = mv.xyz;
-      best_weight = w;
+      best_weight = dw;
     }
   }
-  float inv = 1.0f / max(weight, 1e-8f);
-  passes.store_value(px, rp.shadow_id, weight > 0.0f ? visibility * inv : 1.0f);
-  light.diffuse_direct *= inv;
-  light.diffuse_indirect *= inv;
-  light.specular_direct /= max(spec_weight, 1e-8f);
-  light.specular_indirect /= max(spec_weight, 1e-8f);
+  const float4 inv = 1.0f / max(weights, float4(1e-8f));
+  passes.store_value(px, rp.shadow_id, weights.x > 0.0f ? visibility * inv.x : 1.0f);
+  light.diffuse_direct *= inv.x;
+  light.diffuse_indirect *= inv.y;
+  light.specular_direct *= inv.z;
+  light.specular_indirect *= inv.w;
 
-  /* Reproject the split signal, never the final HDR result. Invalid history is explicitly
-   * marked by zero age, including sky, emission-only pixels and missing trace samples. */
-  float age = weight > 0.0f && !srt.refraction_layer ? 1.0f : 0.0f;
-  const int2 prev = int2(floor((uv + float2(motion.x, -motion.y) / float2(trace_size)) *
-                              float2(size)));
-  if (srt.use_history && age > 0.0f && all(greaterThanEqual(prev, int2(0))) &&
-      all(lessThan(prev, size)))
-  {
-    const uint4 guide = texelFetch(srt.history_tx, int3(prev, 1), 0);
-    const float4 n_age = unpackUnorm4x8(guide.y);
+  /* Motion is unjittered and top-down. Reproject into the previous raster grid, rejecting
+   * disocclusions and material boundaries before interpolating history. Only explicit RR
+   * needs a separate indirect history. REBLUR already owns the indirect timeline. */
+  float age = weights.x > 0.0f && gather ? 1.0f : 0.0f;
+  const float2 response = float2(reduce_add(diffuse), reduce_add(specular));
+  if (srt.use_history && age > 0.0f) {
+    const float2 prev = float2(px) + srt.jitter_delta +
+                        float2(motion.x, -motion.y) * float2(size) / float2(trace_size);
     const float expected_z = z + motion.z;
-    if (n_age.w > 0.0f && abs(uintBitsToFloat(guide.x) - expected_z) < 0.01f * max(expected_z, 0.1f) &&
-        dot(n_age.xyz * 2.0f - 1.0f, normal) > 0.95f &&
-        lobe_difference(rgb9e5_decode(guide.z), diffuse) < 0.05f &&
-        lobe_difference(rgb9e5_decode(guide.w), specular) < 0.05f)
-    {
-      const uint4 old = texelFetch(srt.history_tx, int3(prev, 0), 0);
-      age = min(n_age.w * 255.0f + 1.0f, 24.0f);
-      const float direct_rate = 1.0f / min(age, 12.0f);
+    float hist_weight = 0.0f;
+    float hist_age = 0.0f;
+    float3 old_dd = float3(0.0f);
+    float3 old_sd = float3(0.0f);
+    float3 old_di = float3(0.0f);
+    float3 old_si = float3(0.0f);
+    for (int i = 0; i < 4; i++) {
+      const int2 q = int2(floor(prev)) + int2(i & 1, i >> 1);
+      if (any(lessThan(q, int2(0))) || any(greaterThanEqual(q, size))) {
+        continue;
+      }
+      const uint4 guide = texelFetch(srt.history_tx, int3(q, 1), 0);
+      const float4 n_age = unpackUnorm4x8(guide.y);
+      const float2 old_response = unpackHalf2x16(guide.w);
+      if (guide.z != object_id || n_age.w <= 0.0f ||
+          abs(uintBitsToFloat(guide.x) - expected_z) >= 0.01f * max(expected_z, 0.1f) ||
+          dot(n_age.xyz * 2.0f - 1.0f, normal) < 0.96f ||
+          any(greaterThan(abs(old_response - response), max(response * 0.05f, float2(1e-7f)))))
+      {
+        continue;
+      }
+      const float2 f = 1.0f - abs(float2(q) - prev);
+      const float w = f.x * f.y;
+      const uint4 old = texelFetch(srt.history_tx, int3(q, 0), 0);
+      hist_weight += w;
+      hist_age += w * n_age.w * 255.0f;
+      old_dd += rgb9e5_decode(old.x) * w;
+      old_sd += rgb9e5_decode(old.z) * w;
+      if (filter_indirect) {
+        old_di += rgb9e5_decode(old.y) * w;
+        old_si += rgb9e5_decode(old.w) * w;
+      }
+    }
+    if (hist_weight > 0.25f) {
+      age = min(hist_age / hist_weight + 1.0f, 24.0f);
       const float spec_rate = 1.0f / min(age, 3.0f + 15.0f * spec_roughness);
-      light.diffuse_direct = mix(rgb9e5_decode(old.x), light.diffuse_direct, direct_rate);
-      light.diffuse_indirect = mix(rgb9e5_decode(old.y), light.diffuse_indirect, 1.0f / age);
-      light.specular_direct = mix(rgb9e5_decode(old.z), light.specular_direct, max(spec_rate, direct_rate));
-      light.specular_indirect = mix(rgb9e5_decode(old.w), light.specular_indirect, spec_rate);
+      if (srt.filter_direct) {
+        const float2 mean = float2(reduce_add(light.diffuse_direct), reduce_add(light.specular_direct));
+        const float2 deviation = sqrt(max(direct_moment * inv.xz - mean * mean, float2(0.0f)));
+        const float2 old_mean = float2(reduce_add(old_dd), reduce_add(old_sd)) / hist_weight;
+        const float2 error = abs(old_mean - mean);
+        /* An entirely occluded Monte Carlo footprint is common inside a penumbra.
+         * Clipping a static history to zero in that case biases the shadow darker.
+         * Only shorten accumulation during motion. Lighting changes reset history. */
+        const float2 confidence = saturate((2.5f * deviation + 0.1f * mean) /
+                                           max(error, float2(1e-7f)));
+        const float2 trust = mix(float2(1.0f), confidence, 0.25f * saturate(length(motion.xy)));
+        const float rate = 1.0f / min(age, 16.0f);
+        light.diffuse_direct = mix(light.diffuse_direct, old_dd / hist_weight, trust.x * (1.0f - rate));
+        light.specular_direct = mix(light.specular_direct, old_sd / hist_weight,
+                                    trust.y * (1.0f - max(spec_rate, rate)));
+      }
+      if (filter_indirect) {
+        light.diffuse_indirect = mix(old_di / hist_weight, light.diffuse_indirect, 1.0f / age);
+        light.specular_indirect = mix(old_si / hist_weight, light.specular_indirect, spec_rate);
+      }
     }
   }
   imageStore(srt.components_img, int3(px, 0), light.pack());
-  imageStore(srt.components_img,
-             int3(px, 1),
-             uint4(floatBitsToUint(z),
-                   packUnorm4x8(float4(normal * 0.5f + 0.5f, age / 255.0f)),
-                   rgb9e5_encode(diffuse),
-                   rgb9e5_encode(specular)));
-
+  if (gather) {
+    imageStore(srt.components_img,
+               int3(px, 1),
+               uint4(floatBitsToUint(z),
+                     packUnorm4x8(float4(normal * 0.5f + 0.5f, age / 255.0f)),
+                     object_id,
+                     packHalf2x16(response)));
+  }
   /* Film divides the lighting passes by the respective color once, after accumulation. */
   light.diffuse_direct += diffuse_add;
   light.specular_direct += specular_add;

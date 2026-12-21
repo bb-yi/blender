@@ -87,9 +87,7 @@ struct DeferredLayer::LocalPlan {
         return false;
       }
       inst.pipelines.needs_npr_emission |= GPU_material_flag_get(step.shader, GPU_MATFLAG_NPR_EMISSION);
-      inst.pipelines.needs_pt_components |= inst.path_tracing.enabled() &&
-                                            (GPU_material_npr_features_get(step.shader) &
-                                             GPU_MAT_NPR_DEFERRED_LIGHT);
+      inst.pipelines.register_pt_npr_inputs(step.shader);
       inst.pipelines.needs_npr_normal |= bool(GPU_material_npr_features_get(step.shader) &
                                                GPU_MAT_NPR_SURFACE_NORMAL);
       int index = 0;

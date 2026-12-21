@@ -53,6 +53,9 @@
 #define PT_DATA_FLAG_SHADOW_PASS (1u << 25u)
 #define PT_DATA_FLAG_RASTER_VOLUME (1u << 26u)
 #define PT_DATA_FLAG_REFRACTION_LAYER (1u << 27u)
+#define PT_DATA_FLAG_SHARED_LIGHTING (1u << 28u)
+#define PT_DATA_FLAG_FILTER_DIRECT (1u << 29u)
+#define PT_DATA_FLAG_SIGMA_SUN (1u << 30u)
 
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */

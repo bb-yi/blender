@@ -213,7 +213,8 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
-  bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+  bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset ||
+                       pt_component_view(uni.pipeline_buf.draw_context);
   if (srt.decal_response_mask != 0) [[static_branch]] {
     use_object_id = use_object_id || object_infos.decal_link.x != 0u;
   }

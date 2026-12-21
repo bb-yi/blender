@@ -205,6 +205,8 @@ enum eGPUMaterialNPRFeature : uint32_t {
   GPU_MAT_NPR_SCREEN_DISPLACE = (1 << 12),
   GPU_MAT_NPR_SURFACE_NORMAL = (1 << 13),
   GPU_MAT_NPR_DEFERRED_LIGHT = (1 << 14),
+  GPU_MAT_NPR_LOBE_COLOR = (1 << 15),
+  GPU_MAT_NPR_SPLIT_LIGHT = (1 << 16),
 };
 ENUM_OPERATORS(eGPUMaterialNPRFeature);
 

@@ -63,6 +63,7 @@ struct PathTracingHistory {
   bool shadows_enabled = true;
   uint64_t last_sharc_light_hash = 0;
   bool prev_use_dlss_rr = false;
+  bool prev_shared_lighting = false;
   bool has_denoiser_prev = false;
   int prev_dlss_preset = 0;
 };
@@ -387,12 +388,14 @@ class PathTracingModule {
 
   int2 trace_extent_get(const int2 &full_extent) const;
   bool use_dlss_rr_get() const;
+  bool use_shared_lighting() const;
   uint frame_counter_get() const
   {
     return history_.frame_counter;
   }
 
  private:
+  bool denoise_enabled() const;
   void retire_gpu_resources_tick();
   bool sync_acceleration_structure();
   void sync_mesh_lights();

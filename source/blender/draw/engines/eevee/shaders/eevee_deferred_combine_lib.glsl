@@ -229,6 +229,7 @@ DeferredCombine deferred_combine(int2 texel)
         }
       }
     }
+#  ifdef MAT_NPR_SPLIT_LIGHT
     uint4 components = texelFetch(pt_npr_components_tx, int3(texel, 0), 0);
     float3 diff_direct = rgb9e5_decode(components.x);
     float3 diff_indirect = rgb9e5_decode(components.y);
@@ -247,6 +248,7 @@ DeferredCombine deferred_combine(int2 texel)
       dc.specular_indirect *= specular_weight;
       dc.out_direct = dc.diffuse_direct + dc.specular_direct;
     }
+#  endif
   }
 #else
   const bool use_pt_npr_channels = false;

@@ -3136,6 +3136,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   }
 
   const eGPUMaterialNPRFeature npr_features = GPU_material_npr_features_get(gpumat);
+  if (npr_features & GPU_MAT_NPR_SPLIT_LIGHT) {
+    info.define("MAT_NPR_SPLIT_LIGHT");
+  }
   if (GPU_material_npr_capture_stage(gpumat)) {
     add_create_info_and_reserve(info, slots, "eevee_filter_npr_capture");
     if (npr_features & GPU_MAT_NPR_DEFERRED_LIGHT) {

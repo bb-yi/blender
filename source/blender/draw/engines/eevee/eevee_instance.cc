@@ -746,6 +746,13 @@ void Instance::end_sync()
       last_viewport_scene_time_valid_ = true;
     }
 
+    /* Film, jitter, render buffers and the trace must agree on the denoiser for this view. */
+    if (path_tracing.enabled()) {
+      const RenderBuffersInfoData &passes = render_buffers.data;
+      pipelines.needs_pt_components |= passes.shadow_id >= 0 || passes.diffuse_light_id >= 0 ||
+                                       passes.specular_light_id >= 0 || passes.filter_light != int4(-1);
+      pipelines.needs_pt_colors |= pipelines.needs_pt_components;
+    }
     sampling.end_sync();
     subsurface.end_sync();
     film.end_sync();
@@ -772,7 +779,7 @@ void Instance::end_sync()
     SET_FLAG_FROM_TEST(draw_context, is_image_render, DRAW_CONTEXT_IMAGE_RENDER);
     SET_FLAG_FROM_TEST(draw_context, is_playback, DRAW_CONTEXT_PLAYBACK);
     SET_FLAG_FROM_TEST(draw_context, is_navigating, DRAW_CONTEXT_NAVIGATING);
-    SET_FLAG_FROM_TEST(draw_context, pipelines.needs_pt_components, DRAW_CONTEXT_PT_COMPONENTS);
+    SET_FLAG_FROM_TEST(draw_context, pipelines.needs_pt_colors, DRAW_CONTEXT_PT_COMPONENTS);
     if (assign_if_different(pipelines.data.draw_context, draw_context) && is_viewport()) {
       sampling.reset();
     }

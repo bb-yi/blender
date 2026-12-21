@@ -525,7 +525,9 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
                                     (max(diff.rgb, float3(0.0f)) * gi_in * vol_tr);
 
   const int2 nrd_px = int2(px.x, res.y - 1 - px.y);
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u) {
+  if ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_SHARED_LIGHTING)) ==
+      PT_DATA_FLAG_NPR_COMPONENTS)
+  {
     imageStore(srt.out_indirect_diffuse_img, px, float4(rgi_clamp_fp16(new_indir_diff), 1.0f));
   }
 
@@ -547,7 +549,7 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     const float nrd_lim = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
                               max(srt.pathtracing_data.clamp_indirect * 4.0f, 64.0f) :
                               256.0f;
-    const float3 diff_factor = max(aux.diff_factor.rgb, float3(0.05f));
+    const float3 diff_factor = aux.diff_factor.rgb;
     const float3 diff_tot = new_indir_diff + max(aux.psr_throughput.rgb, float3(0.0f));
     const float3 diff_in = rgi_clamp_fp16(rgi_clamp_luma(diff_tot / diff_factor, nrd_lim));
     imageStore(srt.out_diffuse_img,
