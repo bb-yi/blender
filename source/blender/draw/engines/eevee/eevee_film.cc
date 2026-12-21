@@ -1001,7 +1001,14 @@ void Film::end_sync()
     aovs_info.push_update();
     return;
   }
-  use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic();
+  /* NRD filters lighting, but coverage and direct shading still need temporal AA at
+   * one sample per redraw. Use bounded reprojection even after navigation stops. */
+  const bool pt_reproject = inst_.is_viewport() && !inst_.is_image_render &&
+                            inst_.path_tracing.realtime_1spp() &&
+                            !inst_.path_tracing.use_dlss_rr_get() &&
+                            (inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  use_reprojection_ = (inst_.sampling.interactive_mode() || pt_reproject) &&
+                      !inst_.camera.is_panoramic();
 
   if (inst_.is_viewport()) {
     /* Bypass history for scene-content updates even during interactive reprojection. */
@@ -1030,11 +1037,14 @@ void Film::end_sync()
   inst_.manager->warm_shader_specialization(cryptomatte_post_ps_);
 }
 
+static bool use_trace_jitter(const PathTracingModule &pt)
+{
+  return pt.realtime_1spp() || pt.use_dlss_rr_get();
+}
+
 float2 Film::pixel_jitter_get() const
 {
-  if (inst_.path_tracing.enabled() &&
-      (inst_.path_tracing.use_dlss_rr_get() || inst_.path_tracing.realtime_1spp()))
-  {
+  if (use_trace_jitter(inst_.path_tracing)) {
     const uint2 primes(2, 3);
     double2 offset(0.0), sample;
     BLI_halton_2d(primes, offset, (inst_.path_tracing.frame_counter_get() % 64u) + 1u, sample);
@@ -1127,7 +1137,6 @@ void Film::update_sample_table()
 {
   /* PT uses a trace-resolution sequence. The final gather must match the projection that
    * produced the plate, its coverage and the NPR layers, including fractional trace scales. */
-  const bool reconstructed = inst_.path_tracing.use_dlss_rr_get();
   data_.subpixel_offset = pixel_jitter_get();
 
   int filter_radius_ceil = ceilf(data_.filter_radius);
@@ -1164,7 +1173,7 @@ void Film::update_sample_table()
     }
     data_.samples_weight_total = -1.0f; /* Computed on GPU. */
   }
-  else if (reconstructed) {
+  else if (use_trace_jitter(inst_.path_tracing)) {
     const float2 offset = data_.subpixel_offset;
     const int2 base = int2(math::floor(offset));
     const float2 f = offset - float2(base);
@@ -1316,9 +1325,9 @@ void Film::accumulate(View &view,
   display_only_ = false;
   inst_.geometry_lines.accumulate(view);
   gpu::Texture *dlss_display_tx = nullptr;
-  /* PT already resolves its temporal history. Keep Film's normal swap, alpha and pass handling. */
+  /* RR already reconstructs the full image. Never accumulate its output a second time. */
   const bool pt_current_frame = inst_.path_tracing.debug_view_active() ||
-                                inst_.path_tracing.realtime_1spp() ||
+                                (inst_.path_tracing.realtime_1spp() && !use_reprojection_) ||
                                 inst_.path_tracing.use_dlss_rr_get() ||
                                 inst_.path_tracing.camera_moved();
   if (pt_current_frame && data_.use_history) {
