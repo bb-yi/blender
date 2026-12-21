@@ -1369,6 +1369,8 @@ struct PtSurfaceSample {
   float3 color;
   float3 emission;
   float3 params;
+  float3 transmittance;
+  bool unlit;
 };
 
 PtSurfaceSample pt_surface_fetch(uint index)
@@ -1377,7 +1379,16 @@ PtSurfaceSample pt_surface_fetch(uint index)
   PtSurfaceSample v;
   v.color = float3(f16tof32(s.x), f16tof32(s.x >> 16), f16tof32(s.y));
   v.emission = float3(f16tof32(s.y >> 16), f16tof32(s.z), f16tof32(s.z >> 16));
-  v.params = float3(uint3(s.w, s.w >> 10, s.w >> 20) & 1023u) * (1.0f / 1023.0f);
+  v.unlit = s.w == 0x40000000u;
+  v.transmittance = v.unlit ? v.color : float3(0.0f);
+  if (v.unlit) v.color = float3(0.0f);
+  if (s.w & 0x80000000u) {
+    v.params = float3(uint3(s.w, s.w >> 8, s.w >> 16) & 255u) * (1.0f / 255.0f);
+    v.transmittance = float3(float((s.w >> 24) & 127u) * (1.0f / 127.0f));
+  }
+  else {
+    v.params = float3(uint3(s.w, s.w >> 10, s.w >> 20) & 1023u) * (1.0f / 1023.0f);
+  }
   return v;
 }
 
@@ -1404,25 +1415,20 @@ PtSurfaceSample pt_surface_interpolate(uint offset, uint side, float2 bary)
   a.color = w.x * a.color + w.y * b.color + w.z * c.color;
   a.emission = w.x * a.emission + w.y * b.emission + w.z * c.emission;
   a.params = w.x * a.params + w.y * b.params + w.z * c.params;
+  a.transmittance = w.x * a.transmittance + w.y * b.transmittance + w.z * c.transmittance;
+  a.unlit = (a.unlit || w.x == 0.0f) && (b.unlit || w.y == 0.0f) && (c.unlit || w.z == 0.0f);
   return a;
 }
 
 /* Mesh lights and surface hits must read the same radiance at the same barycentrics. */
-void pt_surface_color(MaterialRecord mat, uint triangle, float2 bary,
-                      inout float3 color, inout float3 emission, inout float3 params)
+PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle, float2 bary, bool front)
 {
   uint side = mat.surface_grid.y;
-  if (side == 0u) {
-    return;
+  if (mat.surface_grid.z & PT_SURFACE_TWO_SIDED) {
+    triangle = triangle * 2u + (front ? 0u : 1u);
   }
   uint offset = mat.surface_grid.x + triangle * (side * (side + 1u) / 2u);
-  PtSurfaceSample s = pt_surface_interpolate(offset, side, bary);
-  uint channels = mat.surface_grid.z;
-  if (channels & 1u) color = saturate(s.color);
-  if (channels & 2u) emission = s.emission;
-  if (channels & 4u) params.x = s.params.x;
-  if (channels & 8u) params.y = s.params.y;
-  if (channels & 16u) params.z = s.params.z;
+  return pt_surface_interpolate(offset, side, bary);
 }
 
 float pt_light_custom_att(float dist, LightRecord light)
@@ -2278,9 +2284,10 @@ bool pt_eval_light_unshadowed(uint lid,
       uv = pt_transform_uv(uv, mat.tex_uv_st, mat.tex_uv_rot);
       radiance *= mat_textures[NonUniformResourceIndex(mat.tex_indices1.x)].SampleLevel(uv, 0.0f).rgb;
     }
-    float3 unused = float3(0.0f);
-    float3 unused_params = float3(0.0f);
-    pt_surface_color(mat, prim.material_triangle, bary, unused, radiance, unused_params);
+    if (mat.surface_grid.y && (mat.surface_grid.z & 2u)) {
+      bool front = dot(out_wi, l.area_right.xyz) < 0.0f;
+      radiance = pt_surface_sample(mat, prim.material_triangle, bary, front).emission;
+    }
     out_irrad = radiance * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
   }
   else if (ltype == 1u) {
@@ -2845,6 +2852,8 @@ struct PtHitSurface {
   float3 f0;
   float3 demod_f;
   float3 mat_emis;
+  float3 transmittance;
+  bool unlit;
   bool front_face;
   bool thin_walled;
   uint nested_prio;
@@ -2953,7 +2962,7 @@ bool pt_decode_hit_surface(PtHit h,
   s.ior = max(s.mat.params.w, 1.0f);
   s.mat_emis = s.mat.emission.rgb;
 
-  if (s.mat.tex_indices1.y >= 0 && (full_shade || s.alpha_op < 0.99f)) {
+  if (s.mat.tex_indices1.y >= 0) {
     float4 atex = pt_sample_mat_tex(
         s.mat.tex_indices1.y, hit_uv, tri_lod, min(cone_width, 0.02f), ndotd);
     s.alpha_op = saturate(pt_pick_channel(atex, (ch_pack >> 8) & 0xF));
@@ -2975,11 +2984,21 @@ bool pt_decode_hit_surface(PtHit h,
   if (s.mat.tex_indices1.x >= 0) {
     s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
   }
-  float3 surface_params = float3(s.rough, s.metal, s.trans);
-  pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis, surface_params);
-  s.rough = surface_params.x;
-  s.metal = surface_params.y;
-  s.trans = surface_params.z;
+  if (s.mat.surface_grid.y) {
+    PtSurfaceSample sample = pt_surface_sample(s.mat, prim.material_triangle, h.bary, s.front_face);
+    uint channels = s.mat.surface_grid.z;
+    if (channels & 1u) s.base_col = saturate(sample.color);
+    if (channels & 2u) s.mat_emis = sample.emission;
+    if (channels & 4u) s.rough = sample.params.x;
+    if (channels & 8u) s.metal = sample.params.y;
+    if (channels & 16u) s.trans = sample.params.z;
+    if (channels & 32u) s.alpha_op = saturate(1.0f - pt_max3(sample.transmittance));
+    s.unlit = sample.unlit;
+    s.transmittance = sample.transmittance;
+    if (s.unlit) {
+      return true;
+    }
+  }
   float coat_w = full_shade ? clamp(s.mat.extra_params.x, 0.0f, 1.0f) : 0.0f;
   float3 coat_tint = max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 coat_atten = full_shade ? lerp(float3(1.0f, 1.0f, 1.0f), coat_tint, coat_w) :
@@ -3337,6 +3356,18 @@ float3 pt_trace_path(float3 orig,
     PtHitSurface s;
     if (!pt_decode_hit_surface(h, orig, dir, cone.width, true, s)) {
       break;
+    }
+    /* Emission already carries the graph weight. Continue along the same ray with
+     * RGB transmittance without spending a scattering bounce on a transparent layer. */
+    if (s.unlit) {
+      if (!diffuse_path || !(s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
+        float mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
+        accum += pt_clamp_luma(throughput * s.mat_emis * mis, path_b_cap);
+      }
+      throughput *= s.transmittance;
+      if (pt_max3(throughput) < 1.0e-5f || ++alpha_skips >= 32u) break;
+      orig = s.hp - s.off_n * s.eps;
+      continue;
     }
     if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
       alpha_skips++;
@@ -3869,6 +3900,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float psr_dist = 0.0f;
     float3x3 img_xform = pt_householder_reflect(n);
     PtRayCone psr_c = base_cone;
+    uint psr_layers = 0u;
 
     for (int pb = 0; pb < 3; pb++) {
       PtHit ph = pt_trace_ray_ser(scene_as, 0u, PT_RAY_GLOSSY, psr_o, 1e-4f, psr_d, 1.0e20f, true, 1u);
@@ -3886,6 +3918,22 @@ void pt_trace_pixel(uint2 px, uint2 res)
       PtHitSurface ps;
       if (!pt_decode_hit_surface(ph, psr_o, psr_d, psr_c.width, false, ps)) {
         break;
+      }
+      if (ps.unlit || (ps.alpha_op < 0.999f && rng.next() >= ps.alpha_op)) {
+        if (ps.unlit) {
+          emission += psr_thp * ps.mat_emis;
+          psr_thp *= ps.transmittance;
+        }
+        if (pt_max3(psr_thp) < 1.0e-5f || ++psr_layers >= 32u) {
+          psr_replaced = true;
+          psr_hit_bg = true;
+          guide_diff_alb = sqrt(saturate(ps.mat_emis / (1.0f + pt_max3(ps.mat_emis))));
+          guide_spec_alb = float3(0.0f);
+          break;
+        }
+        psr_o = ps.hp - ps.off_n * ps.eps;
+        pb--;
+        continue;
       }
       emission += psr_thp * ps.mat_emis;
       if (ps.metal > 0.75f && ps.rough < 0.05f && pb < 2) {
@@ -4147,6 +4195,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
         PtHitSurface ts;
         if (!pt_decode_hit_surface(th, probe_o, probe_d, rc.width, false, ts)) {
           break;
+        }
+        if (ts.alpha_op < 0.5f) {
+          probe_o = ts.hp - ts.off_n * ts.eps;
+          continue;
         }
         if (ts.trans > 0.25f && ts.rough < 0.12f) {
           if (!ts.thin_walled) {
@@ -4946,6 +4998,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   PtSharcTrainNode nodes[6];
   int sharc_len = 0;
   float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
+  float3 camera_layer_emission = float3(0.0f);
+  float3 camera_layer_weight = float3(1.0f);
   uint glass_bonus = 0u;
   uint alpha_skips = 0u;
   PtInteriorList train_il = PtInteriorList::empty();
@@ -4973,18 +5027,31 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     if (!pt_decode_hit_surface(h, orig, dir, cone.width, true, s)) {
       break;
     }
-    if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-      alpha_skips++;
-      orig = s.hp + dir * s.eps;
-      continue;
-    }
-
     /* All SHaRC training paths feed indirect illumination, including glossy starts. */
     if ((s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) != 0u) {
       s.mat_emis = float3(0.0f);
     }
     float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
 
+    if (s.unlit) {
+      /* Fold each intervening layer into the preceding scattering event. */
+      if (sharc_len > 0) {
+        nodes[sharc_len - 1].local_rad += nodes[sharc_len - 1].step_w * s.mat_emis * emis_mis;
+        nodes[sharc_len - 1].step_w *= s.transmittance;
+      }
+      else {
+        camera_layer_emission += camera_layer_weight * s.mat_emis * emis_mis;
+        camera_layer_weight *= s.transmittance;
+      }
+      if (pt_max3(s.transmittance) < 1.0e-5f || ++alpha_skips >= 32u) break;
+      orig = s.hp - s.off_n * s.eps;
+      continue;
+    }
+    if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
+      alpha_skips++;
+      orig = s.hp + dir * s.eps;
+      continue;
+    }
     float3 wo = -dir;
     bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
                       (s.trans < 0.25f) &&
@@ -5072,6 +5139,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     }
     accum_out += nodes[k].emis;
   }
+  accum_out = camera_layer_emission + camera_layer_weight * accum_out;
   if (train_diff_guide && pt_valid_radiance(accum_out)) {
     pt_sharc_accumulate_guiding(hit_p, n0, cam_pos, dir0, pt_luma(accum_out));
     if ((pt.pad0 & PT_DATA_FLAG_USE_REGIR) != 0u && pt.regir_counts.z > 0u) {

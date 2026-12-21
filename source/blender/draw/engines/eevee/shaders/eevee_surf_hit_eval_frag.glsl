@@ -140,10 +140,13 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
   hit_eval_init_globals(sd, world_P, safe_normalize(obj.normal_object_to_world(object_N)));
 #ifdef MAT_SHADOW_TINT
   sd.ray_type = RAY_TYPE_SHADOW;
+#endif
+#if defined(MAT_SHADOW_TINT) || defined(MAT_PT_SURFACE)
+  [[resource_table]] const eevee::Uniform &hit_uniform = resource_table_get(eevee::Uniform);
   const float4 clip = kg.view_matrices_get(sd).point_world_to_homogenous(world_P);
   if (abs(clip.w) > 1.e-8f) {
     const float3 screen = kg.view_matrices_get(sd).point_world_to_screen(world_P);
-    sd.frag_co = float4(screen.xy * float2(shadow_uniform.uniform_buf.film.render_extent),
+    sd.frag_co = float4(screen.xy * float2(hit_uniform.uniform_buf.film.render_extent),
                         1.0f - screen.z, 1.0f / clip.w);
   }
 #endif
@@ -163,20 +166,42 @@ void hit_eval_pt_surface(KernelGlobals kg, ShadingData &sd, uint triangle, uint 
   const uint2 coord = uint2(sd.frag_co.xy) % side;
   const uint stride = side * (side + 1u) / 2u;
   const uint row = coord.y * (2u * side + 1u - coord.y) / 2u;
-  const uint index = pt_surface_offset + triangle * stride + row + coord.x;
+  const uint face = triangle * pt_surface_sides + pt_surface_face;
+  const uint index = pt_surface_offset + face * stride + row + coord.x;
   const float2 bary = side > 1u ? float2(coord) / float(side - 1u) : float2(1.0f / 3.0f);
   sd.resource_id_raw = pt_surface_resource;
-  sd.front_facing = true;
+  sd.front_facing = pt_surface_face == 0u;
+  sd.barycentric_coords = bary;
   sd.hit_view_origin = kg.view_matrices_get(sd).point_view_to_world(float3(0.0f));
+  sd.bake_color = float3(0.0f);
+  sd.bake_color_weight = 0.0f;
+  sd.bake_principled_depth = 0;
   sd.pt_surface_params = float3(0.0f);
   hit_eval_surface_at_triangle(kg, sd, triangle, bary, float3(0.0f), float3(0.0f), true, float2(0.0f));
-  const float3 color = clamp(bake_color_resolve(sd), float3(0.0f), float3(65504.0f));
+  /* An unlit layer has no albedo. Reuse its three halfs for the RGB transmittance, so
+   * additive effects, cutouts and colored filters share the same 16-byte record. */
+  const bool unlit = sd.bake_color_weight == 0.0f;
+  const float3 transmittance = saturate(float3(sd.transmittance));
+  const float3 color = unlit ? transmittance : saturate(bake_color_resolve(sd));
   const float3 emission = clamp(float3(sd.emission), float3(0.0f), float3(65504.0f));
-  const uint3 params = uint3(saturate(float3(sd.pt_surface_params)) * 1023.0f + 0.5f);
+  const float3 params = saturate(float3(sd.pt_surface_params));
+  uint encoded;
+  if (unlit) {
+    encoded = 0x40000000u;
+  }
+  else if (reduce_max(transmittance) > 0.0f) {
+    const uint3 p = uint3(params * 255.0f + 0.5f);
+    encoded = 0x80000000u | p.x | (p.y << 8u) | (p.z << 16u) |
+              (uint(average(transmittance) * 127.0f + 0.5f) << 24u);
+  }
+  else {
+    const uint3 p = uint3(params * 1023.0f + 0.5f);
+    encoded = p.x | (p.y << 10u) | (p.z << 20u);
+  }
   pt_surface_samples[index] = uint4(packHalf2x16(color.xy),
                                     packHalf2x16(float2(color.z, emission.x)),
                                     packHalf2x16(emission.yz),
-                                    params.x | (params.y << 10u) | (params.z << 20u));
+                                    encoded);
 }
 #elif defined(MAT_SHADOW_TINT)
 void hit_eval_shadow_tint(KernelGlobals kg, ShadingData &sd, uint hit_index, float2 footprint)

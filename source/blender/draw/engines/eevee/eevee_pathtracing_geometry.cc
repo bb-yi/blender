@@ -14,14 +14,17 @@
 
 namespace blender::eevee {
 
-void PathTracingModule::ObjectGeometry::upload_triangles(const int triangle_count)
+void PathTracingModule::ObjectGeometry::upload_triangles(gpu::VertBuf &vertices,
+                                                         const int triangle_count)
 {
-  GPU_vertbuf_use(vertex_buffer.get());
+  /* Geometry build nodes retain the vertex input until GPU execution completes. Only the
+   * sequential index buffer is needed again on a subsequent refit. */
+  GPU_vertbuf_use(&vertices);
   if (blas) {
     /* Mesh and hair both use a fixed, sequential index buffer. With the same number of
      * triangles, a deformation only changes their positions and their bounds. */
     BLI_assert(cached_tri_count == triangle_count);
-    blas->update(*index_buffer, *vertex_buffer);
+    blas->update(*index_buffer, vertices);
     return;
   }
 
@@ -34,7 +37,7 @@ void PathTracingModule::ObjectGeometry::upload_triangles(const int triangle_coun
       GPU_PRIM_TRIS, indices.data(), triangle_count, 0, vertex_count - 1, false));
   GPU_indexbuf_use(index_buffer.get());
   blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingObjectBLAS"));
-  blas->add_geometry(*index_buffer, *vertex_buffer, true);
+  blas->add_geometry(*index_buffer, vertices, true);
   blas->build();
   cached_tri_count = triangle_count;
 }

@@ -1880,7 +1880,8 @@ void RNA_def_material(BlenderRNA *brna)
        "AUTO",
        0,
        "Auto",
-       "Use appearance only for NPR trees and Principled NPR, unless Ray Surface is connected"},
+       "Use appearance only for NPR, pre-shaded colors and blended transparent effects, "
+       "unless Ray Surface is connected"},
       {MA_PT_EMISSION_APPEARANCE,
        "APPEARANCE",
        0,

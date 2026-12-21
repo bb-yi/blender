@@ -49,6 +49,7 @@
 #include "GPU_context.hh"
 #include "GPU_dlss_rr.hh"
 #include "GPU_nrd.hh"
+#include "GPU_pass.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
 
@@ -679,6 +680,9 @@ struct ExtractedMaterial {
   bool is_fallback = true;
   bool is_translucent = false;
   bool uses_principled_npr = false;
+  bool preshaded = false;
+  bool dynamic_emission = false;
+  bool transparent_closure = false;
   bool base_color_resolved = true;
   uint surface_channels = 0;
 
@@ -824,7 +828,9 @@ static bool appearance_only(const blender::Material &material,
   if (material.pt_emission_mode != MA_PT_EMISSION_AUTO) {
     return material.pt_emission_mode == MA_PT_EMISSION_APPEARANCE;
   }
-  return !has_ray_surface && (surface.uses_principled_npr || npr_tree_get(material.nodetree));
+  return !has_ray_surface &&
+         (surface.uses_principled_npr || surface.preshaded || npr_tree_get(material.nodetree) ||
+          (surface.transparent_closure && material.surface_render_method == MA_SURFACE_METHOD_FORWARD));
 }
 
 void extract_surface_node(const bNode *node,
@@ -853,7 +859,10 @@ void extract_surface_node(const bNode *node,
     }
     uint channel = emission ? 2u : base ? 1u : 0u;
     if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
-      if (STREQ(socket.name, "Roughness")) {
+      if (STREQ(socket.name, "Alpha")) {
+        channel = 32u;
+      }
+      else if (STREQ(socket.name, "Roughness")) {
         channel = 4u;
       }
       else if (STREQ(socket.name, "Metallic")) {
@@ -955,6 +964,7 @@ void extract_surface_node(const bNode *node,
     if (strength && !strength->link && em_str == 0.0f) {
       out.surface_channels &= ~2u;
     }
+    out.dynamic_emission = (out.surface_channels & 2u) != 0;
 
     const float disp_scale = std::clamp(
         eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
@@ -969,6 +979,16 @@ void extract_surface_node(const bNode *node,
     out.base_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
     out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
     out.emission_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.dynamic_emission = (out.surface_channels & 2u) != 0;
+    out.specular_ior_level = 0.0f;
+    out.is_fallback = false;
+  }
+  else if (node->type_legacy == SH_NODE_BSDF_METALLIC) {
+    out.base_color = eval_color_socket(*node, "Base Color", out.base_color, cache);
+    out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
+    out.roughness = eval_float_socket(*node, "Roughness", 0.5f, cache);
+    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
+    out.metallic = 1.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfDiffuse")) {
@@ -980,7 +1000,7 @@ void extract_surface_node(const bNode *node,
     out.metallic = 0.0f;
     out.is_fallback = false;
   }
-  else if (STREQ(node->idname, "ShaderNodeBsdfGlossy")) {
+  else if (node->type_legacy == SH_NODE_BSDF_GLOSSY) {
     out.base_color = eval_color_socket(
         *node, "Color", out.base_color, cache, 0, &out.base_color_resolved);
     out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
@@ -1004,6 +1024,7 @@ void extract_surface_node(const bNode *node,
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfTransparent")) {
+    out.transparent_closure = true;
     out.base_color = eval_color_socket(
         *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
     out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
@@ -1058,6 +1079,20 @@ void extract_surface_node(const bNode *node,
     extract_surface_node(n2, m2, cache, depth + 1);
     out.surface_channels |= m1.surface_channels | m2.surface_channels;
     out.uses_principled_npr = m1.uses_principled_npr || m2.uses_principled_npr;
+    out.preshaded = m1.preshaded || m2.preshaded;
+    out.dynamic_emission = m1.dynamic_emission || m2.dynamic_emission;
+    out.transparent_closure = m1.transparent_closure || m2.transparent_closure;
+    if (out.transparent_closure) {
+      /* The graph already weights emission and transmittance. A transparent closure is a
+       * straight continuation, not a dielectric interface. Keep any actual glass lobe. */
+      out.surface_channels |= 1u | 2u | 32u;
+      if (m1.alpha == 0.0f && m1.ior == 1.0f) {
+        m1.transmission = 0.0f;
+      }
+      if (m2.alpha == 0.0f && m2.ior == 1.0f) {
+        m2.transmission = 0.0f;
+      }
+    }
     if (is_add) {
       out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
       out.emission = m1.emission + m2.emission;
@@ -1128,6 +1163,12 @@ void extract_surface_node(const bNode *node,
     out.is_translucent = m1.is_translucent || m2.is_translucent;
     out.base_color_resolved = m1.base_color_resolved && m2.base_color_resolved;
     out.is_fallback = m1.is_fallback && m2.is_fallback;
+  }
+  else {
+    /* Node groups and implicit color-to-closure casts are evaluated by the GPU node
+     * compiler. The material viewport swatch contains no information about their result. */
+    out.surface_channels |= 1u | 2u | 4u | 8u | 16u | 32u;
+    out.preshaded = node->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION;
   }
 }
 /* Extract World Background (supports MixShader + LightPath IsCameraRay, Mapping rotation,
@@ -1398,8 +1439,9 @@ bool PathTracingModule::init()
     last_depsgraph_update_ = 0;
     skip_sync_ = false;
     has_moving_instance_ = false;
-    prim_buf_valid_ = false;
-    primitives_dirty_ = true;
+    /* The geometry cache and both triangle buffers survive a mode switch. Object sync
+     * validates their topology, attributes and membership when PT is selected again. */
+    surface_compile_pending_ = false;
     prev_composed_valid_ = false;
     history_.nrd_session_started = false;
     components_history_valid_ = false;
@@ -1444,6 +1486,16 @@ void PathTracingModule::begin_sync()
   mesh_light_budget_ = budget;
   skip_sync_ = !budget_changed && (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
                !has_moving_instance_ && !vol_mode_changed && !shadows_changed;
+  /* A background compilation can finish without tagging the depsgraph. Do not retain
+   * pointers to queued shaders across edits, or upload the scene on every redraw. */
+  if (surface_compile_pending_ && surface_compile_generation_ != GPU_pass_global_compilation_count()) {
+    skip_sync_ = false;
+    inst_.sampling.reset();
+  }
+  if (!skip_sync_) {
+    surface_compile_pending_ = false;
+    surface_compile_generation_ = GPU_pass_global_compilation_count();
+  }
 
   /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
 
@@ -1490,6 +1542,9 @@ void PathTracingModule::begin_sync()
   data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 
   if (skip_sync_) {
+    if (surface_compile_pending_) {
+      inst_.materials.queued_shaders_count++;
+    }
     if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
       printf("PTDBG mesh_lights=reuse\n");
     }
@@ -1782,7 +1837,6 @@ void PathTracingModule::begin_sync()
   surface_batches_.clear();
   instance_meshes_.clear();
   primitives_dirty_ = !prim_buf_valid_;
-  primitives_.clear();
   mat_tex_list_.clear();
   mat_tex_slices_.clear();
   active_mat_textures_.clear();
@@ -2275,24 +2329,20 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     if (geometry.cached_tri_count != triangle_count || geometry.mesh != mesh) {
       if (geometry.blas) {
         retired_geometry_.append({std::move(geometry.blas),
-                                  std::move(geometry.vertex_buffer),
                                   std::move(geometry.index_buffer),
                                   4});
       }
       geometry = ObjectGeometry{};
       geometry.mesh = mesh;
     }
-    else {
-      retired_geometry_.append({nullptr, std::move(geometry.vertex_buffer), nullptr, 4});
-    }
     geometry.positions = positions.data();
     geometry.corner_tris = corner_tris.data();
     const int vertex_count = triangle_count * 3;
     const GPUVertFormat format = GPU_vertformat_from_attribute(
         "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
-    geometry.vertex_buffer->allocate(vertex_count);
-    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
+    gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
+    vertices->allocate(vertex_count);
+    MutableSpan<float3> verts = vertices->data<float3>();
     float3 lmin(1e30f), lmax(-1e30f);
     for (const int tri_index : corner_tris.index_range()) {
       const int3 &tri = corner_tris[tri_index];
@@ -2305,7 +2355,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     }
     geometry.local_min = lmin;
     geometry.local_max = lmax;
-    geometry.upload_triangles(triangle_count);
+    geometry.upload_triangles(*vertices, triangle_count);
   }
   /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
   geometry.last_used_sync = sync_id_;
@@ -2361,6 +2411,12 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
         {
           extract_surface_node(surface_node, em, image_avg_cache_);
+          if (em.is_fallback) {
+            const bNode *output = ntreeShaderOutputNode(material->nodetree, SHD_OUTPUT_EEVEE);
+            const bNodeSocket *input = bke::node_find_socket(
+                *output, SOCK_IN, UString(has_ray_surface ? "Ray Surface" : "Surface"));
+            em.preshaded |= input->link->fromsock->type != SOCK_SHADER;
+          }
         }
         if (const bNode *vol_node = output_socket_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
@@ -2439,7 +2495,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       /* Both MIS directions use the same linear proposal before undoing the texture average. */
       if (!(mat_flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
         proposal_color = em.emission;
-        if ((em.surface_channels & 2u) && math::reduce_max(proposal_color) <= 0.01f) {
+        if ((em.surface_channels & 2u) && math::reduce_max(proposal_color) <= 0.01f &&
+            (em.dynamic_emission || material->pt_emission_mode == MA_PT_EMISSION_PHYSICAL ||
+             (has_ray_surface && em.is_fallback)))
+        {
           /* An unevaluated strength graph still requires non-zero sampling probability. */
           proposal_color = float3(1.0f);
         }
@@ -2749,24 +2808,20 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     if (geometry.cached_tri_count != tri_count || geometry.curve_key != curves_id) {
       if (geometry.blas) {
         retired_geometry_.append({std::move(geometry.blas),
-                                  std::move(geometry.vertex_buffer),
                                   std::move(geometry.index_buffer),
                                   4});
       }
       geometry = ObjectGeometry{};
       geometry.curve_key = curves_id;
     }
-    else {
-      retired_geometry_.append({nullptr, std::move(geometry.vertex_buffer), nullptr, 4});
-    }
     geometry.positions = pos.data();
 
     const int vert_count = tri_count * 3;
     const GPUVertFormat format = GPU_vertformat_from_attribute(
         "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
-    geometry.vertex_buffer->allocate(vert_count);
-    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
+    gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
+    vertices->allocate(vert_count);
+    MutableSpan<float3> verts = vertices->data<float3>();
     geometry.local_primitives.resize(tri_count);
     geometry.local_tri_aux.resize(tri_count);
 
@@ -2826,7 +2881,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
     geometry.local_min = lmin;
     geometry.local_max = lmax;
-    geometry.upload_triangles(tri_count);
+    geometry.upload_triangles(*vertices, tri_count);
     primitives_dirty_ = true;
   }
 
@@ -3040,9 +3095,8 @@ void PathTracingModule::end_sync()
     if (!unused_meshes.is_empty()) {
       for (const Mesh *unused_mesh : unused_meshes) {
         if (ObjectGeometry *ug = geometry_.lookup_ptr(unused_mesh)) {
-          if (ug->blas || ug->vertex_buffer || ug->index_buffer) {
+          if (ug->blas || ug->index_buffer) {
             retired_geometry_.append({std::move(ug->blas),
-                                      std::move(ug->vertex_buffer),
                                       std::move(ug->index_buffer),
                                       4});
           }
@@ -3054,12 +3108,12 @@ void PathTracingModule::end_sync()
     }
 
     if (primitives_dirty_) {
-      primitives_.clear();
+      int64_t count = 0;
       for (const Mesh *active_mesh : active_meshes_) {
-        if (ObjectGeometry *geom = geometry_.lookup_ptr(active_mesh)) {
-          geom->primitive_offset = primitives_.size();
-          primitives_.extend(geom->local_primitives);
-        }
+        ObjectGeometry &geom = geometry_.lookup(active_mesh);
+        geom.primitive_offset = uint(count);
+        BLI_assert(geom.local_primitives.size() == geom.local_tri_aux.size());
+        count += geom.local_primitives.size();
       }
       for (int i = 0; i < instances_.size(); i++) {
         if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
@@ -3067,33 +3121,21 @@ void PathTracingModule::end_sync()
         }
       }
 
-      primitive_buf_.resize(std::max<size_t>(1, primitives_.size()));
-      for (int i = 0; i < primitives_.size(); i++) {
-        primitive_buf_[i] = primitives_[i];
-      }
-      if (primitives_.is_empty()) {
-        primitive_buf_[0] = {};
-      }
-      primitive_buf_.push_update();
-      prim_buf_valid_ = true;
-
-      tri_aux_.clear();
+      primitive_buf_.resize(std::max<int64_t>(1, count));
+      tri_aux_buf_.resize(std::max<int64_t>(1, count));
       for (const Mesh *active_mesh : active_meshes_) {
-        if (ObjectGeometry *geom = geometry_.lookup_ptr(active_mesh)) {
-          tri_aux_.extend(geom->local_tri_aux);
-        }
+        const ObjectGeometry &geom = geometry_.lookup(active_mesh);
+        const IndexRange range(geom.primitive_offset, geom.local_primitives.size());
+        primitive_buf_.as_span().slice(range).copy_from(geom.local_primitives);
+        tri_aux_buf_.as_span().slice(range).copy_from(geom.local_tri_aux);
       }
-      tri_aux_buf_.resize(std::max<size_t>(1, tri_aux_.size()));
-      for (int i = 0; i < tri_aux_.size(); i++) {
-        tri_aux_buf_[i] = tri_aux_[i];
-      }
-      if (tri_aux_.is_empty()) {
+      if (!count) {
+        primitive_buf_[0] = {};
         tri_aux_buf_[0] = {};
       }
+      primitive_buf_.push_update();
       tri_aux_buf_.push_update();
-      /* 已拷入 StorageArrayBuffer 并上传 GPU，立即释放数百 MB 临时拼接数组。 */
-      primitives_.clear_and_shrink();
-      tri_aux_.clear_and_shrink();
+      prim_buf_valid_ = true;
     }
     /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
 

@@ -158,6 +158,8 @@ enum eGPUMaterialFlag : uint64_t {
   GPU_MATFLAG_VOLUME_NEEDS_REFINEMENT = (1ull << 43),
   /** Write the per-material decal response into visible GBuffer samples. */
   GPU_MATFLAG_DECAL_RECEIVER = (1ull << 44),
+  /** The generated graph uses the Backfacing output of Geometry. */
+  GPU_MATFLAG_BACKFACING = (1ull << 45),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),

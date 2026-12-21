@@ -19,7 +19,7 @@ void node_npr_surface_color(float4 color, float strength, float weight,
                             [[resource_table]] KernelGlobals &kg, ShadingData &sd,
                             Closure &result)
 {
-#if defined(MAT_CAPTURE) || defined(MAT_BAKE_COLOR)
+#if defined(MAT_CAPTURE) || (defined(MAT_BAKE_COLOR) && !defined(MAT_PT_SURFACE))
   if (sd.npr_diffusion_scope) {
     result = Closure(0);
     return;

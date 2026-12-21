@@ -74,7 +74,6 @@ class PathTracingModule {
  private:
   struct ObjectGeometry {
     gpu::BottomLevelASPtr blas;
-    gpu::VertBufPtr vertex_buffer;
     gpu::IndexBufPtr index_buffer;
     const Mesh *mesh = nullptr;
     const void *positions = nullptr;
@@ -97,7 +96,7 @@ class PathTracingModule {
     float3 local_min = float3(0.0f);
     float3 local_max = float3(0.0f);
 
-    void upload_triangles(int triangle_count);
+    void upload_triangles(gpu::VertBuf &positions, int triangle_count);
   };
 
   Instance &inst_;
@@ -118,7 +117,6 @@ class PathTracingModule {
   size_t aux_buf_gpu_size_ = 0;
 
   draw::StorageArrayBuffer<TriAuxRecord, 1> tri_aux_buf_{"PathTracingTriAuxBuf"};
-  Vector<TriAuxRecord> tri_aux_;
 
   /* 原生分辨率 Mipmap 材质纹理缓存（binding 31 Bindless 数组，最多 256 张）。 */
   struct MatTexEntry {
@@ -139,6 +137,8 @@ class PathTracingModule {
     uint triangles;
   };
   Vector<SurfaceBatch> surface_batches_;
+  uint64_t surface_compile_generation_ = 0;
+  bool surface_compile_pending_ = false;
   int sync_mesh_instance_ = -1;
   draw::StorageArrayBuffer<uint4, 1, true> surface_samples_{"PathTracingSurfaceSamples"};
   draw::Framebuffer surface_fb_{"PathTracingSurface"};
@@ -181,7 +181,6 @@ class PathTracingModule {
   };
   struct RetiredGeometry {
     gpu::BottomLevelASPtr blas;
-    gpu::VertBufPtr vertex_buffer;
     gpu::IndexBufPtr index_buffer;
     int frames_left = 4;
   };
@@ -224,7 +223,6 @@ class PathTracingModule {
   Vector<LocalLightBounds> local_light_bounds_;
 
   Vector<InstanceRecord> instances_;
-  Vector<PrimitiveRecord> primitives_;
   Vector<MaterialRecord> materials_;
   Vector<LightRecord> lights_;
   /* 自发光三角形与 64-三角形 LightCluster LOD 分别收集，end_sync 时统一编入 LightBVH。 */
@@ -377,7 +375,7 @@ class PathTracingModule {
   bool realtime_1spp() const;
   bool ray_surface_get(const blender::Material *material,
                        GPUHardwareRaytraceShadowMaterial &shadow);
-  bool needs_surface_samples(const blender::Material *material) const;
+  GPUMaterial *surface_shader_get(blender::Material *material);
   void sync_surface(const ObjectHandle &handle, int slot, gpu::Batch *batch, GPUMaterial *material);
   bool camera_moved() const
   {

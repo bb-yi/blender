@@ -36,7 +36,11 @@ void node_geometry(float3 orco_attr,
   }
 
   parametric = float3(sd.barycentric_coords, 0.0f);
+#ifdef MAT_PT_SURFACE
+  backfacing = sd.front_facing ? 0.0f : 1.0f;
+#else
   backfacing = (FrontFacing) ? 0.0f : 1.0f;
+#endif
   pointiness = 0.5f;
   random_per_island = 0.0f;
 }
