@@ -17,7 +17,7 @@ struct TriangleNormalRange {
   uint count;
 };
 
-layout(scalar, binding = 0) uniform NuruUniforms {
+struct LocalShadowUniforms {
   mat4 viewinv;
   mat4 wininv;
   ivec4 resolution_layer_type;
@@ -29,10 +29,12 @@ layout(scalar, binding = 0) uniform NuruUniforms {
   vec4 receiver_params;
   uvec4 shadow_options;
   ivec4 tint_rect;
-#ifdef NURU_SHADOW_TINT
   ivec4 tint_params;
-#endif
-} uniforms;
+};
+layout(scalar, binding = 0) uniform NuruUniforms {
+  LocalShadowUniforms lights[32];
+};
+#define uniforms lights[gl_WorkGroupID.z]
 layout(binding = 1) uniform accelerationStructureEXT scene;
 layout(scalar, binding = 2) readonly buffer B2 { HardwareMaterialProxy material_proxies[]; };
 layout(scalar, binding = 3) readonly buffer B3 { vec4 triangle_normals[]; };
@@ -212,7 +214,6 @@ void main()
   const bool hit_receiver = uniforms.receiver_params.w == 3.0f;
   const vec3 hit_normal = hit_receiver ? texelFetch(prepass_normal_tx, ivec2(tid), 0).xyz : vec3(0.0f);
   if (hit_receiver ? !(dot(hit_normal, hit_normal) > 1.0e-10f) : !depth_is_valid(depth)) {
-    imageStore(shadow_visibility_img, ivec3(ivec2(tid), int(uint(uniforms.resolution_layer_type.z))), vec4(1.0));
     return;
   }
   const vec3 P = hit_receiver ? texelFetch(depth_tx, ivec2(tid), 0).xyz : point_screen_to_world(ivec2(tid), depth);
@@ -227,7 +228,6 @@ void main()
   vec3 L = center - P;
   const float light_distance = length(L);
   if (!(light_distance > 1.0e-5)) {
-    imageStore(shadow_visibility_img, ivec3(ivec2(tid), int(uint(uniforms.resolution_layer_type.z))), vec4(1.0));
     return;
   }
   L /= light_distance;

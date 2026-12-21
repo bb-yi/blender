@@ -153,14 +153,28 @@ struct GPUHardwareRaytraceDirectionalShadowParams {
   GPUHardwareRaytraceShadowTintCapture tint;
 };
 
-struct GPUHardwareRaytraceLocalShadowParams {
+struct GPUHardwareRaytraceLocalShadowLight {
   /* Nonempty for a bounded raster receiver dispatch. Packed hit buffers use full coverage. */
   int4 receiver_rect = int4(0);
   float influence_radius = 0.0f;
+  uint2 shadow_link_mask = uint2(0xFFFFFFFFu);
+  int shadow_layer = 0;
+  uint32_t light_type = 0;
+  float3 light_position = float3(0.0f);
+  float shadow_radius = 0.0f;
+  float3 light_x_axis = float3(1.0f, 0.0f, 0.0f);
+  float area_size_x = 0.0f;
+  float3 light_y_axis = float3(0.0f, 1.0f, 0.0f);
+  float area_size_y = 0.0f;
+  float3 shadow_offset = float3(0.0f);
+  float area_shadow_scale = 1.0f;
+};
+
+struct GPUHardwareRaytraceLocalShadowParams {
+  Span<GPUHardwareRaytraceLocalShadowLight> lights;
   bool world_position_receiver = false;
   gpu::Texture *receiver_id_tx = nullptr;
   gpu::Texture *shadow_overlap_tx = nullptr;
-  uint2 shadow_link_mask = uint2(0xFFFFFFFFu);
   bool classify_shadow = false;
   bool use_receiver_surface_depth = false;
   gpu::Texture *depth_tx = nullptr;
@@ -172,17 +186,6 @@ struct GPUHardwareRaytraceLocalShadowParams {
   float4x4 viewinv = float4x4::identity();
   float4x4 wininv = float4x4::identity();
   int2 full_resolution = int2(1);
-  int shadow_layer = 0;
-  uint32_t light_type = 0;
-  float3 light_position = float3(0.0f);
-  float shadow_radius = 0.0f;
-  float3 light_x_axis = float3(1.0f, 0.0f, 0.0f);
-  float area_size_x = 0.0f;
-  float3 light_y_axis = float3(0.0f, 1.0f, 0.0f);
-  float area_size_y = 0.0f;
-  float3 shadow_offset = float3(0.0f);
-  float area_shadow_scale = 1.0f;
-  float normal_bias = 1.0e-3f;
   int sample_count = 1;
   float color_intensity = 0.5f;
   float shadow_transparency = 1.0f;

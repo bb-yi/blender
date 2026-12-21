@@ -225,16 +225,34 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
 {
   const bool restricted = shadow_link_is_restricted();
 #ifndef NURU_SHADOW_TINT
-  /* PT's first-hit shortcut is safe only when no other consumer needs the hit ID.
-   * Raster instance mask 0x02 is reserved for independent Raycast visibility. */
-  if (!restricted && (uniforms.shadow_options.z & 3u) == 0u && uniforms.shadow_options.w == 0u) {
-    rayQueryEXT opaque;
-    rayQueryInitializeEXT(opaque, scene_as, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          HWRT_SHADOW_CASTER_MASK, origin, tmin, direction, tmax);
-    while (rayQueryProceedEXT(opaque)) {
+  /* Opaque queries only need the nearest instance for self/cast classification.
+   * Continue past a self hit solely when the receiver also asks about overlap. */
+  if (!restricted && uniforms.shadow_options.w == 0u) {
+    const bool classify = receiver_id != SHADOW_UNKNOWN_RECEIVER_ID;
+    const uint flags = gl_RayFlagsOpaqueEXT | (classify ? 0u : gl_RayFlagsTerminateOnFirstHitEXT);
+    bool self = false;
+    while (tmin < tmax) {
+      rayQueryEXT opaque;
+      rayQueryInitializeEXT(opaque, scene_as, flags, HWRT_SHADOW_CASTER_MASK,
+                            origin, tmin, direction, tmax);
+      while (rayQueryProceedEXT(opaque)) {
+      }
+      if (rayQueryGetIntersectionTypeEXT(opaque, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return self ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(1.0, 1.0, 1.0, 0.0);
+      }
+      if (!classify ||
+          shadow_casters[rayQueryGetIntersectionInstanceCustomIndexEXT(opaque, true)].identity.x !=
+              receiver_id) {
+        overlap += float(self);
+        return vec4(0.0, 0.0, 0.0, float(self));
+      }
+      self = true;
+      if (!include_overlap) {
+        break;
+      }
+      tmin = shadow_ray_after_hit(rayQueryGetIntersectionTEXT(opaque, true));
     }
-    bool blocked = rayQueryGetIntersectionTypeEXT(opaque, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-    return vec4(vec3(blocked ? 0.0f : 1.0f), 0.0f);
+    return self ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(1.0, 1.0, 1.0, 0.0);
   }
 #endif
   const bool textured = (uniforms.shadow_options.w & 1u) != 0u;

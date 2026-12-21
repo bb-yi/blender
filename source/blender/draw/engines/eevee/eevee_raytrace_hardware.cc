@@ -1331,6 +1331,36 @@ void RayTraceModule::render_hardware_shadows(View &view,
 
   int4 receiver_rect(int2(0), extent);
   float influence_radius = 0.0f;
+  Vector<GPUHardwareRaytraceLocalShadowLight, 32> local_lights;
+  auto trace_locals = [&](const GPUHardwareRaytraceShadowTintCapture &tint) {
+    GPUHardwareRaytraceLocalShadowParams p;
+    p.lights = local_lights;
+    p.use_receiver_surface_depth = !hit && inst_.pipelines.has_hardware_receiver_depth;
+    p.shadow_overlap_tx = write_overlap ? overlap.gpu_texture() : nullptr;
+    p.receiver_id_tx = hit ? hit->identity.gpu_texture() :
+                             inst_.render_buffers.hwrt_receiver_id_tx.gpu_texture();
+    p.classify_shadow = hit || inst_.pipelines.hardware_shadow_classifies_receivers();
+    p.world_position_receiver = hit != nullptr;
+    p.depth_tx = hit ? hit->world_position.gpu_texture() : depth_tx;
+    p.gbuf_header_tx = hit ? forward_header_dummy_.gpu_texture() :
+                             inst_.gbuffer.header_tx.gpu_texture();
+    p.gbuf_normal_tx = hit ? forward_visibility_dummy_.gpu_texture() :
+                             inst_.gbuffer.normal_tx.gpu_texture();
+    p.prepass_normal_tx = hit ? hit->normal.gpu_texture() : prepass_normal;
+    p.use_prepass_receiver = from_prepass;
+    p.shadow_visibility_tx = visibility;
+    p.viewinv = view.viewinv();
+    p.wininv = view.wininv();
+    p.full_resolution = extent;
+    p.sample_count = sample_count;
+    p.color_intensity = saturation;
+    p.shadow_transparency = transparency;
+    p.sample_index = uint(inst_.sampling.sample_index());
+    p.tint = tint;
+    const bool success = GPU_hardware_raytrace_scene_trace_local_shadow(scene, p);
+    local_lights.clear();
+    return success;
+  };
   auto trace_light = [&](int index, const GPUHardwareRaytraceShadowTintCapture &tint) {
     const LightData &light = inst_.lights.sync_light(index);
     if (is_sun_light(light.type)) {
@@ -1366,24 +1396,10 @@ void RayTraceModule::render_hardware_shadows(View &view,
       return GPU_hardware_raytrace_scene_trace_directional_shadow(scene, p);
     }
     else {
-      GPUHardwareRaytraceLocalShadowParams p;
+      GPUHardwareRaytraceLocalShadowLight p;
       p.receiver_rect = receiver_rect;
       p.influence_radius = influence_radius;
-      p.use_receiver_surface_depth = !hit && inst_.pipelines.has_hardware_receiver_depth;
-      p.shadow_overlap_tx = write_overlap ? overlap.gpu_texture() : nullptr;
-      p.receiver_id_tx = hit ? hit->identity.gpu_texture() : inst_.render_buffers.hwrt_receiver_id_tx.gpu_texture();
       p.shadow_link_mask = light.shadow_set_membership;
-      p.classify_shadow = hit || inst_.pipelines.hardware_shadow_classifies_receivers();
-      p.world_position_receiver = hit != nullptr;
-      p.depth_tx = hit ? hit->world_position.gpu_texture() : depth_tx;
-      p.gbuf_header_tx = hit ? forward_header_dummy_.gpu_texture() : inst_.gbuffer.header_tx.gpu_texture();
-      p.gbuf_normal_tx = hit ? forward_visibility_dummy_.gpu_texture() : inst_.gbuffer.normal_tx.gpu_texture();
-      p.prepass_normal_tx = hit ? hit->normal.gpu_texture() : prepass_normal;
-      p.use_prepass_receiver = from_prepass;
-      p.shadow_visibility_tx = visibility;
-      p.viewinv = view.viewinv();
-      p.wininv = view.wininv();
-      p.full_resolution = extent;
       p.shadow_layer = light.hwrt_shadow_layer;
       p.light_type = uint32_t(light.type);
       p.light_position = light.position();
@@ -1397,13 +1413,9 @@ void RayTraceModule::render_hardware_shadows(View &view,
         p.area_size_x = light.area.hwrt_shadow_half_size.x;
         p.area_size_y = light.area.hwrt_shadow_half_size.y;
       }
-      p.normal_bias = std::max(4.0e-3f, light.filter_radius * 4.0e-3f);
-      p.sample_count = sample_count;
-      p.color_intensity = saturation;
-      p.shadow_transparency = transparency;
-      p.sample_index = uint(inst_.sampling.sample_index());
-      p.tint = tint;
-      return GPU_hardware_raytrace_scene_trace_local_shadow(scene, p);
+      local_lights.append(p);
+      /* Material hit replay owns one tile's scratch storage until it has been resolved. */
+      return !tint.hits || trace_locals(tint);
     }
   };
   bool success = true;
@@ -1608,6 +1620,9 @@ void RayTraceModule::render_hardware_shadows(View &view,
                              saturation, -1, false,
                              write_overlap ? overlap.gpu_texture() : nullptr);
     }
+  }
+  if (!local_lights.is_empty()) {
+    success &= trace_locals({});
   }
   if (batched) {
     success &= GPU_hardware_raytrace_scene_shadow_batch_end(scene);

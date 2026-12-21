@@ -178,7 +178,7 @@ def check_light_layers(directory):
         return image[image.shape[0] // 2, image.shape[1] // 2, :3]
 
     # Only the last lamp contributes red. The other lights miss the blocker.
-    for count in (1, 8, 9, 16, 17):
+    for count in (1, 8, 9, 16, 17, 31, 32, 33):
         if lights:
             lights[-1].data.color = (0, 1, 0)
             lights[-1].location.x = -1
@@ -196,12 +196,11 @@ def check_light_layers(directory):
             print("SHADOW_LAYERS", method, count, blocked, lit, flush=True)
             assert lit[0] > 0.05 and blocked[0] < 0.02 * lit[0]
             np.testing.assert_allclose(blocked[1:], lit[1:], atol=0.01, rtol=0.01)
-            if count == 17:
+            if count in (17, 33):
                 blocker.hide_render = False
                 lights[-1].data.use_shadow = False
                 np.testing.assert_allclose(center(f"{method}-disabled"), lit, atol=0.01, rtol=0.01)
                 lights[-1].data.use_shadow = True
-
 
 
 if __name__ == "__main__":

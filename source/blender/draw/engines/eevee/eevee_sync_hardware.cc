@@ -286,6 +286,40 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
   bke::ComputeContextCache compute_context_cache;
   nodes::SocketValueInferencer inferencer{
       *blender_mat->nodetree, scope, compute_context_cache};
+  /* A transparent camera branch says nothing about the shadow closure. Only bypass
+   * material replay when the active shadow path ends at a known opaque shader. */
+  const bNodeLink *surface = shadow_alpha_input_link(material_output_surface_socket(blender_mat));
+  const bNodeLink *branch = surface;
+  while (branch && branch->fromnode->type_legacy == SH_NODE_MIX_SHADER &&
+         !(branch->fromnode->flag & NODE_MUTED))
+  {
+    const auto inputs = branch->fromnode->input_sockets();
+    const bNodeLink *factor = shadow_alpha_input_link(inputs[0]);
+    if (!factor || factor->fromnode->type_legacy != SH_NODE_LIGHT_PATH ||
+        (factor->fromnode->flag & NODE_MUTED))
+    {
+      break;
+    }
+    const StringRef output = factor->fromsock->identifier;
+    if (output != "Is Camera Ray" && output != "Is Shadow Ray") {
+      break;
+    }
+    branch = shadow_alpha_input_link(inputs[output == "Is Shadow Ray" ? 2 : 1]);
+  }
+  if (branch && branch != surface && !(branch->fromnode->flag & NODE_MUTED)) {
+    const bNode &node = *branch->fromnode;
+    bool opaque = ELEM(node.type_legacy, SH_NODE_EMISSION, SH_NODE_BSDF_DIFFUSE);
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      const bNodeSocket *alpha = node.input_by_identifier("Alpha"_ustr);
+      const bNodeSocket *transmission = node.input_by_identifier("Transmission Weight"_ustr);
+      opaque = alpha && transmission && !alpha->link && !transmission->link &&
+               socket_float_value(alpha) == 1.0f && socket_float_value(transmission) == 0.0f;
+    }
+    if (opaque) {
+      proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
+      return proxy;
+    }
+  }
   const Vector<const bNode *> nodes = linked_shader_nodes_from_surface(blender_mat, inferencer);
   const bool alpha_enabled = (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0;
   if (blender_mat->thickness_mode == MA_THICKNESS_SLAB) {
@@ -309,7 +343,6 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
     };
     if (principled && alpha_enabled) {
       const bNodeSocket *alpha = input("Alpha"_ustr);
-      const bNodeLink *surface = shadow_alpha_input_link(material_output_surface_socket(blender_mat));
       const bool direct = surface && surface->fromnode == node && !(node->flag & NODE_MUTED);
       proxy.dynamic_shadow_alpha = inferred_socket_float_is_dynamic(alpha, inferencer);
       if (direct && proxy.dynamic_shadow_alpha) {

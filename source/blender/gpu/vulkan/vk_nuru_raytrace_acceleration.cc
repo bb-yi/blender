@@ -4016,37 +4016,12 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
     return false;
   }
 
-  HardwareLocalShadowUniforms uniforms = {};
-  uniforms.viewinv = params.viewinv;
-  uniforms.wininv = params.wininv;
-  uniforms.resolution_layer_type = int4(params.full_resolution.x,
-                                        params.full_resolution.y,
-                                        std::max(params.shadow_layer, 0),
-                                        int(params.light_type));
-  uniforms.light_position_radius = float4(params.light_position,
-                                          std::max(params.shadow_radius, 0.0f));
-  uniforms.light_x_axis_size_x = float4(params.light_x_axis, std::max(params.area_size_x, 0.0f));
-  uniforms.light_y_axis_size_y = float4(params.light_y_axis, std::max(params.area_size_y, 0.0f));
-  uniforms.shadow_offset_scale = float4(params.shadow_offset,
-                                        std::max(params.area_shadow_scale, 0.0f));
-  uniforms.normal_bias_pad = float4(params.influence_radius,
-                                    float(std::max(params.sample_count, 1)),
-                                    float(params.sample_index),
-                                    std::clamp(params.color_intensity, 0.0f, 1.0f));
-  const uint32_t classify_flags = uint32_t(params.classify_shadow) |
-                                  (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
-                                  (params.use_receiver_surface_depth ? 4u : 0u);
-  uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
-                                  uint32_t(scene->has_shadow_alpha) |
-                                      (scene->has_transmissive_shadow_geometry ? 2u : 0u));
-  uniforms.receiver_params = float4(0.0f,
-                                   std::clamp(params.shadow_transparency, 0.0f, 1.0f),
-                                   scene->shadow_terminator_max_cutoff,
-                                   params.world_position_receiver ? 3.0f : params.use_prepass_receiver ? (params.prepass_normal_tx ? 1.0f : 2.0f) : 0.0f);
+  const bool capture_tint = params.tint.hits != nullptr;
+  if (params.lights.is_empty() || (capture_tint && params.lights.size() != 1)) {
+    return false;
+  }
 
   KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
   args.tlas = scene->top_level_acceleration_structure;
 
   args.ssbos.push_back(rt_buffer_binding(2, scene->material_proxy_buffer));
@@ -4070,22 +4045,69 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
   args.images.push_back(storage_binding(
       44, params.shadow_overlap_tx ? params.shadow_overlap_tx : params.shadow_visibility_tx, true));
 
-  const bool capture_tint = params.tint.hits != nullptr;
-  uniforms.tint_rect = params.receiver_rect.z > 0 ? params.receiver_rect :
-                                                    int4(int2(0), params.full_resolution);
-  const int2 extent = capture_tint ? params.tint.extent : int2(uniforms.tint_rect.z, uniforms.tint_rect.w);
   if (capture_tint) {
-    uniforms.tint_rect = int4(params.tint.offset, params.tint.extent);
-    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity, 0, 0);
     if (!bind_shadow_tint_capture(args, params.tint)) {
       return false;
     }
   }
-  args.group_count = int3((std::max(extent.x, 1) + 7) / 8,
-                          (std::max(extent.y, 1) + 7) / 8, 1);
+  /* Each Z slice writes a distinct visibility layer. Keep different screen bounds
+   * separate when padding a small dispatch would more than double the work. */
   const NuruKernel kernel = capture_tint ? NuruKernel::LOCAL_SHADOW_TINT :
                                           NuruKernel::LOCAL_SHADOW;
-  return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
+  HardwareLocalShadowUniforms batch[32];
+  static_assert(sizeof(batch) <= 16384);
+  int count = 0;
+  int2 groups(0);
+  auto submit = [&]() {
+    args.uniforms_data = batch;
+    args.uniforms_size = sizeof(batch[0]) * count;
+    args.group_count = int3(groups, count);
+    return dispatch_kernel(scene, kernel, args, !capture_tint || params.tint.allow_batch);
+  };
+  for (const GPUHardwareRaytraceLocalShadowLight &light : params.lights) {
+    const int4 rect = capture_tint ? int4(params.tint.offset, params.tint.extent) :
+                      light.receiver_rect.z > 0 ? light.receiver_rect :
+                                                  int4(int2(0), params.full_resolution);
+    const int2 size = (int2(rect.z, rect.w) + 7) / 8;
+    const int2 bound = math::max(groups, size);
+    if (count && (count == ARRAY_SIZE(batch) ||
+                  bound.x * bound.y > 2 * std::min(groups.x * groups.y, size.x * size.y)))
+    {
+      if (!submit()) {
+        return false;
+      }
+      groups = int2(0);
+      count = 0;
+    }
+    groups = math::max(groups, size);
+    HardwareLocalShadowUniforms &uniforms = batch[count++];
+    uniforms.viewinv = params.viewinv;
+    uniforms.wininv = params.wininv;
+    uniforms.resolution_layer_type = int4(params.full_resolution, light.shadow_layer,
+                                          int(light.light_type));
+    uniforms.light_position_radius = float4(light.light_position, std::max(light.shadow_radius, 0.0f));
+    uniforms.light_x_axis_size_x = float4(light.light_x_axis, std::max(light.area_size_x, 0.0f));
+    uniforms.light_y_axis_size_y = float4(light.light_y_axis, std::max(light.area_size_y, 0.0f));
+    uniforms.shadow_offset_scale = float4(light.shadow_offset, std::max(light.area_shadow_scale, 0.0f));
+    uniforms.normal_bias_pad = float4(light.influence_radius,
+                                      float(std::max(params.sample_count, 1)),
+                                      float(params.sample_index),
+                                      std::clamp(params.color_intensity, 0.0f, 1.0f));
+    const uint32_t classify_flags = uint32_t(params.classify_shadow) |
+                                    (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
+                                    (params.use_receiver_surface_depth ? 4u : 0u);
+    uniforms.shadow_options = uint4(light.shadow_link_mask, classify_flags,
+                                    uint32_t(scene->has_shadow_alpha) |
+                                        (scene->has_transmissive_shadow_geometry ? 2u : 0u));
+    uniforms.receiver_params = float4(0.0f,
+                                     std::clamp(params.shadow_transparency, 0.0f, 1.0f),
+                                     scene->shadow_terminator_max_cutoff,
+                                     params.world_position_receiver ? 3.0f :
+                                     params.use_prepass_receiver ? (params.prepass_normal_tx ? 1.0f : 2.0f) : 0.0f);
+    uniforms.tint_rect = rect;
+    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity, 0, 0);
+  }
+  return submit();
 }
 
 void raytrace_scene_free(GPUHardwareRaytraceScene *scene)
