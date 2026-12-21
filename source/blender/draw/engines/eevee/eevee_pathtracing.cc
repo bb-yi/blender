@@ -693,6 +693,13 @@ struct ExtractedMaterial {
   float volume_att_dist = 1.0e6f;
 };
 
+static bool casts_transparent_shadow(const blender::Material &material, const ExtractedMaterial &em)
+{
+  return em.transmission > 0.25f || em.alpha < 0.75f ||
+         ((material.blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
+          (em.transmission > 0.05f || em.alpha < 0.95f));
+}
+
 struct ExtractedVolume {
   float3 sigma_s = float3(0.0f);
   float3 sigma_a = float3(0.0f);
@@ -1967,10 +1974,55 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   }
 }
 
-const MaterialRecord *PathTracingModule::ray_surface_get(const blender::Material *material) const
+bool PathTracingModule::ray_surface_get(const blender::Material *material,
+                                        GPUHardwareRaytraceShadowMaterial &shadow)
 {
-  const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
-  return entry && entry->has_ray_surface ? &entry->record : nullptr;
+  if (!material || !material->nodetree) {
+    return false;
+  }
+  bool dynamic_alpha, dynamic_color, thin, transparent;
+  float4 params, color_alpha;
+  if (enabled_) {
+    const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
+    if (!entry || !entry->has_ray_surface) {
+      return false;
+    }
+    const MaterialRecord &ray = entry->record;
+    params = ray.params;
+    color_alpha = float4(ray.base_color.xyz(), ray.extra_params.w);
+    thin = (ray.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
+    transparent = (ray.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u;
+    dynamic_alpha = ray.tex_indices1.y >= 0 || ray.tex_indices1.z >= 0;
+    dynamic_color = ray.tex_indices0.x >= 0 && transparent;
+  }
+  else {
+    /* Resolve only the shadow closure. Raster views never allocate a PT scene or texture atlas. */
+    const bNode *node = output_socket_node(
+        *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Ray Surface");
+    if (!node) {
+      return false;
+    }
+    ExtractedMaterial em;
+    extract_surface_node(node, em, image_avg_cache_);
+    params = float4(em.roughness, em.metallic, em.transmission, em.ior);
+    color_alpha = float4(em.base_color.xyz(), em.alpha);
+    thin = em.thin_walled || material->thickness_mode == MA_THICKNESS_SLAB;
+    transparent = casts_transparent_shadow(*material, em);
+    dynamic_alpha = em.alpha_tex.image || em.transmission_tex.image || em.is_fallback;
+    dynamic_color = transparent && (em.base_color_tex.image || (em.surface_channels & 1u));
+  }
+  if (transparent || dynamic_alpha) {
+    shadow.color_alpha = color_alpha;
+    shadow.params = params;
+    shadow.flags = thin ? GPU_HARDWARE_RAYTRACE_THIN_WALLED : 0u;
+    if (dynamic_alpha || dynamic_color) {
+      shadow.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
+    }
+    if (dynamic_alpha) {
+      shadow.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
+    }
+  }
+  return true;
 }
 
 static uint ray_visibility_mask(const Object &object, const bool transparent)
@@ -2298,10 +2350,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
       }
       /* 仅当材质具有明显透射或半透时才标为透射阴影，防止不透明贴图误差导致阳光穿透实体墙/木框。 */
-      if (em.transmission > 0.25f || em.alpha < 0.75f ||
-          ((material->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
-           (em.transmission > 0.05f || em.alpha < 0.95f)))
-      {
+      if (casts_transparent_shadow(*material, em)) {
         mat_flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;

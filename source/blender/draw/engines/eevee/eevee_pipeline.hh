@@ -721,7 +721,6 @@ class DeferredLayer : DeferredLayerBase {
   Texture tile_mask_tx_ = {"tile_mask_tx_"};
 
   RayTraceResult indirect_result_;
-  gpu::Texture *shared_indirect_tx_ = nullptr;
 
   bool use_split_radiance_ = true;
   /* Output radiance from the combine shader instead of copy. Allow passing unclamped result. */
@@ -822,8 +821,7 @@ class DeferredLayer : DeferredLayerBase {
                        RayTraceBuffer &rt_buffer,
                        gpu::Texture *radiance_behind_tx,
                        bool &volume_compute_done,
-                       bool early_stencil_stage = false,
-                       bool scene_final_hardware_specular = false);
+              bool early_stencil_stage = false);
 
   bool render_surface_diffusion(View &render_view);
   void render_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
@@ -927,16 +925,12 @@ class DeferredPipeline {
               RayTraceBuffer &rt_buffer_opaque_layer,
               RayTraceBuffer &rt_buffer_refract_layer,
               bool &volume_compute_done,
-              bool scene_final_hardware_specular = false,
               float2 camera_jitter = float2(0.0f));
 
   bool has_refraction_layers() const
   {
     return !refraction_layers_.empty();
   }
-
-  /** Whether the main view can retain this GBuffer for Nuru's whole-frame specular phase. */
-  bool use_scene_final_hardware_specular() const;
 
   void render_prepass_only(View &render_view, Framebuffer &prepass_fb);
   void render_gbuffer_only(View &render_view, Framebuffer &prepass_fb, Framebuffer &gbuffer_fb);

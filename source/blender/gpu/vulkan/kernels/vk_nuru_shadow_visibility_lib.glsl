@@ -150,14 +150,10 @@ bool shadow_link_is_restricted()
   return any(notEqual(uniforms.shadow_options.xy, uvec2(0xFFFFFFFFu)));
 }
 
-bool shadow_needs_hit_details()
+vec3 hardware_shadow_apply_color_transmission(vec3 tint, float color_intensity)
 {
-#ifdef NURU_SHADOW_TINT
-  return true;
-#else
-  return uniforms.shadow_options.z != 0u || uniforms.shadow_options.w != 0u ||
-         shadow_link_is_restricted();
-#endif
+  const float luma = dot(tint, vec3(0.2126f, 0.7152f, 0.0722f));
+  return mix(vec3(luma), tint, clamp(color_intensity, 0.0f, 1.0f));
 }
 
 bool shadow_link_includes(uint user_id)
@@ -228,7 +224,20 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
                                          inout float overlap)
 {
   const bool restricted = shadow_link_is_restricted();
-  const bool textured = uniforms.shadow_options.w != 0u;
+#ifndef NURU_SHADOW_TINT
+  /* PT's first-hit shortcut is safe only when no other consumer needs the hit ID.
+   * Raster instance mask 0x02 is reserved for independent Raycast visibility. */
+  if (!restricted && (uniforms.shadow_options.z & 3u) == 0u && uniforms.shadow_options.w == 0u) {
+    rayQueryEXT opaque;
+    rayQueryInitializeEXT(opaque, scene_as, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          HWRT_SHADOW_CASTER_MASK, origin, tmin, direction, tmax);
+    while (rayQueryProceedEXT(opaque)) {
+    }
+    bool blocked = rayQueryGetIntersectionTypeEXT(opaque, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    return vec4(vec3(blocked ? 0.0f : 1.0f), 0.0f);
+  }
+#endif
+  const bool textured = (uniforms.shadow_options.w & 1u) != 0u;
   const uint flags = restricted ? gl_RayFlagsNoOpaqueEXT :
                      textured ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
   vec3 visibility = vec3(1.0f);
@@ -264,49 +273,25 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
     const uint user_id = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
     tmin = shadow_ray_after_hit(rayQueryGetIntersectionTEXT(query, true));
     const HardwareMaterialProxy proxy = material_proxies[user_id];
-    const uint proxy_flags = uint(proxy.ior_closure_type.w);
-    bool material_alpha = (proxy_flags & (1u << 9u)) != 0u;
-    if (!material_alpha && (proxy_flags & HWRT_PROXY_FLAG_THIN_GLASS) != 0u) {
-      continue;
-    }
-
+    const uint proxy_flags = uint(proxy.flags_cutoff.x);
+    const bool material_alpha = (proxy_flags & (1u << 9u)) != 0u;
     const ShadowCasterRecord caster = shadow_casters[user_id];
-    vec3 transmission = vec3(0.0f);
-    float uncovered = 0.0f;
-    float tint_weight = 0.0f;
-    if (material_alpha) {
-      transmission = vec3(1.0f);
-    }
-    else if ((proxy_flags & (1u << 10u)) != 0u || (caster.identity.z != 0u && caster.uv_y.w < 2.0f)) {
-      const float opacity = (proxy_flags & (1u << 10u)) != 0u ? proxy.packed_thickness.y : shadow_alpha_sample(
-          caster,
-          uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)),
-          rayQueryGetIntersectionBarycentricsEXT(query, true));
-      uncovered = 1.0f - opacity;
-      transmission = vec3(uncovered);
-      if (transparency > 0.0f && uint(proxy.ior_closure_type.z) == HWRT_CLOSURE_REFRACTION) {
-        tint_weight = opacity * transparency;
-        transmission += opacity * clamp(proxy.transmission_color_roughness.rgb, 0.0f, 1.0f) *
-                        transparency;
-      }
-    }
-    else if (transparency > 0.0f) {
-      if (uint(proxy.ior_closure_type.z) == HWRT_CLOSURE_REFRACTION) {
-        transmission = clamp(proxy.transmission_color_roughness.rgb, 0.0f, 1.0f);
-        tint_weight = transmitted ? 1.0f : transparency;
-      }
-      else if ((proxy_flags & HWRT_PROXY_FLAG_ALPHA_BLEND_TRANSPARENT) != 0u) {
-        transmission = vec3(clamp(1.0f - proxy.packed_thickness.y, 0.0f, 1.0f));
-      }
-      if (!transmitted) {
-        transmission *= transparency;
-        transmitted = true;
-      }
-    }
+    const bool textured_alpha = caster.identity.z != 0u && caster.uv_y.w < 2.0f;
+    const bool cutout = textured_alpha || (proxy_flags & (1u << 10u)) != 0u;
+    const float alpha = textured_alpha ? shadow_alpha_sample(
+        caster, uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)),
+        rayQueryGetIntersectionBarycentricsEXT(query, true)) : proxy.color_alpha.a;
+    const vec2 weights = hwrt_shadow_weights(proxy.params, alpha, proxy_flags, cutout,
+                                              transmitted && !cutout ? 1.0f : transparency);
+    const float uncovered = weights.x;
+    const float tint_weight = weights.y;
+    const vec3 transmission = material_alpha ? vec3(1.0f) :
+        vec3(uncovered) + tint_weight * clamp(proxy.color_alpha.rgb, 0.0f, 1.0f);
+    transmitted = transmitted || (!cutout && !material_alpha);
     const vec3 next_visibility = visibility * transmission;
     const bool self = receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
                       caster.identity.x == receiver_id;
-    const bool opaque_eligible = uint(proxy.ior_closure_type.z) != HWRT_CLOSURE_REFRACTION;
+    const bool opaque_eligible = proxy.params.z <= 0.0f;
     const uint event = include_overlap ? hwrt_shadow_event(transmission, self, opaque_eligible) : 0u;
     events = hwrt_shadow_append(events, event);
     if (self) {
@@ -338,9 +323,9 @@ vec4 hardware_shadow_detailed_visibility(accelerationStructureEXT scene_as,
     if (include_overlap && (events == 1u || (tint_first != 0u && (events & 4u) == 0u))) {
       continue;
     }
-    if (max(upper_visibility.r, max(upper_visibility.g, upper_visibility.b)) < 1.0e-3f) {
+    if (hwrt_shadow_extinguished(upper_visibility)) {
 #else
-    if (events != 1u && max(visibility.r, max(visibility.g, visibility.b)) < 1.0e-3f) {
+    if (events != 1u && hwrt_shadow_extinguished(visibility)) {
 #endif
       break;
     }

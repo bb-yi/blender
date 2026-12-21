@@ -926,9 +926,7 @@ if(WITH_VULKAN_BACKEND)
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
     "${CMAKE_CURRENT_BINARY_DIR}/vk_hwrt_light_sample_raw.c" HWRT_KERNEL_C vk_hwrt_light_sample_raw)
   foreach(HWRT_KERNEL
-    trace_override directional_shadow directional_hit_shadow
-    environment_visibility hit_environment_visibility local_shadow local_hit_shadow
-    receiver_gi shadow_terminator_lib shadow_visibility_lib oidn_pack oidn_unpack
+      directional_shadow local_shadow shadow_terminator_lib shadow_visibility_lib
   )
     data_to_c_simple(vulkan/kernels/vk_nuru_${HWRT_KERNEL}.glsl HWRT_KERNEL_C)
   endforeach()

@@ -55,7 +55,7 @@ TerminatorReceiver terminator_receiver(vec3 P, vec3 receiver_side, uint object_i
   if (object_id == 0xFFFFFFFFu || object_id >= triangle_normal_ranges.length()) {
     return terminator_none();
   }
-  float cutoff = material_proxies[object_id].packed_thickness.w;
+  float cutoff = material_proxies[object_id].flags_cutoff.y;
   TriangleNormalRange range = triangle_normal_ranges[object_id];
   if (cutoff <= 0.0 || primitive_id >= range.count) {
     return terminator_none();

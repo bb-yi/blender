@@ -162,38 +162,21 @@ struct MaterialShadowQuery {
       minimum = uintBitsToFloat(max(floatBitsToUint(abs(distance)) + 1u, 0x00800000u));
       ForwardShadowCaster caster = hardware.scene.hardware_scene_instances[index];
       ForwardShadowProxy proxy = hardware.forward_shadow_proxies[index];
-      uint flags = uint(proxy.ior_closure_type.w);
+      uint flags = uint(proxy.flags_cutoff.x);
       bool material_alpha = (flags & (1u << 9u)) != 0u;
-      if (!material_alpha && (flags & (1u << 7u)) != 0u) {
-        continue;
-      }
-      bool refracts = uint(proxy.ior_closure_type.z) == 12u;
+      bool refracts = proxy.params.z > 0.0f;
       const bool self_hit = caster.identity.x == receiver;
-      float uncovered = 0.0f, tint = 0.0f;
-      float3 through = float3(0.0f);
-      if (material_alpha) {
-        through = float3(1.0f);
-        tint = -1.0f - strength;
-      }
-      else if ((flags & (1u << 10u)) != 0u || (caster.identity.z != 0u && caster.uv_y.w < 2.0f)) {
-        float alpha = (flags & (1u << 10u)) != 0u ?
-                          proxy.packed_thickness.y :
-                          hardware.scene.opacity(caster, primitive, bary);
-        uncovered = 1.0f - alpha;
-        tint = refracts ? alpha * strength : 0.0f;
-        through = float3(uncovered) + tint * saturate(proxy.transmission_color_roughness.rgb);
-      }
-      else if (strength > 0.0f) {
-        if (refracts) {
-          tint = transmitted ? 1.0f : strength;
-          through = tint * saturate(proxy.transmission_color_roughness.rgb);
-        }
-        else if ((flags & (1u << 2u)) != 0u) {
-          through = float3(saturate(1.0f - proxy.packed_thickness.y)) *
-                    (transmitted ? 1.0f : strength);
-        }
-        transmitted = true;
-      }
+      const bool textured_alpha = caster.identity.z != 0u && caster.uv_y.w < 2.0f;
+      const bool cutout = textured_alpha || (flags & (1u << 10u)) != 0u;
+      float alpha = textured_alpha ? hardware.scene.opacity(caster, primitive, bary) :
+                                     proxy.color_alpha.a;
+      float2 weights = hwrt_shadow_weights(proxy.params, alpha, flags, cutout,
+                                            transmitted && !cutout ? 1.0f : strength);
+      float uncovered = material_alpha ? 0.0f : weights.x;
+      float tint = material_alpha ? -1.0f - strength : weights.y;
+      float3 through = material_alpha ? float3(1.0f) :
+                                       float3(uncovered) + tint * saturate(proxy.color_alpha.rgb);
+      transmitted = transmitted || (!cutout && !material_alpha);
       if (material_alpha || (tint > 0.0f && (flags & (1u << 8u)) != 0u)) {
         through = this->hit_transmission(index,
                                          primitive,
@@ -224,7 +207,7 @@ struct MaterialShadowQuery {
         own += absorbed;
       }
       visibility = next_visibility;
-      if (depth_order != 1 && reduce_max(visibility) < 1e-4f && events != 1u)
+      if (depth_order != 1 && hwrt_shadow_extinguished(visibility) && events != 1u)
       {
         break;
       }

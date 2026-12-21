@@ -56,7 +56,7 @@ struct MaterialPass;
 
 struct HardwareRaytraceSceneEntry {
   ObjectKey object_key;
-  /* Replay-safe evaluated object used for sparse hit-eval material replay. */
+  /* Stable evaluated object for triangle attributes and shadow replay. */
   Object *hit_eval_object = nullptr;
   blender::gpu::Batch *batch = nullptr;
   int recalc = 0;
@@ -65,22 +65,8 @@ struct HardwareRaytraceSceneEntry {
   uint32_t instance_count = 1;
   int material_slot = -1;
   bool is_sculpt = false;
-  float3 emissive_radiance = float3(0.0f);
-  float3 diffuse_albedo = float3(0.8f);
-  float3 reflection_color = float3(0.8f);
-  float reflection_roughness = 1.0f;
-  float3 transmission_color = float3(0.8f);
-  float transmission_roughness = 1.0f;
-  float reflection_ior = 1.45f;
-  float refraction_ior = 1.45f;
-  float packed_thickness = 0.0f;
-  float alpha = 1.0f;
-  float reflection_layer_coverage = 0.0f;
-  uint32_t closure_type = 1u;
-  uint32_t proxy_flags = 0u;
+  GPUHardwareRaytraceShadowMaterial shadow_material;
   uint64_t material_runtime_hash = 0;
-  /* Compiled during sync, so sparse draws never re-enter material sync with a stale ObjectRef. */
-  GPUMaterial *hit_eval_material = nullptr;
   float shadow_terminator_geometry_offset = 0.1f;
   uint32_t shadow_blocker_set = 0;
   bool casts_shadow = true;
@@ -121,7 +107,7 @@ class SyncModule {
   ~SyncModule() {};
 
   void begin_sync();
-  void resolve_pt_shadow_materials();
+  void resolve_shadow_materials();
   void finalize_hardware_raytrace_scene_entries();
   bool prepare_shadow_shell_batches();
   uint64_t hardware_raytrace_sync_generation() const

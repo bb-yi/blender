@@ -284,11 +284,13 @@ static const uint PT_MAT_FLAG_SSS_LEGACY = (1u << 18u);
 static const float PT_PI = 3.14159265358979323846f;
 static const float PT_INV_PI = 0.3183098861837907f;
 
-float3 pt_safe_normalize(float3 v, float3 fb)
-{
-  float l2 = dot(v, v);
-  return (l2 > 1e-12f) ? (v * rsqrt(l2)) : fb;
-}
+#define bitfieldReverse reversebits
+#define inversesqrt rsqrt
+#define mix lerp
+#include "../../../../gpu/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
+#undef mix
+#undef inversesqrt
+#undef bitfieldReverse
 
 float pt_max3(float3 v)
 {
@@ -322,16 +324,6 @@ float3 pt_transform_normal(float3 c0, float3 c1, float3 c2, float3 n)
   float det = dot(c0, r0);
   float3 wn = r0 * n.x + r1 * n.y + r2 * n.z;
   return (det < 0.0f) ? -wn : wn;
-}
-
-uint pt_hash_u32(uint x)
-{
-  x ^= x >> 16u;
-  x *= 0x7feb352du;
-  x ^= x >> 15u;
-  x *= 0x846ca68bu;
-  x ^= x >> 16u;
-  return x;
 }
 
 float pt_sharc_eff_scale()
@@ -633,16 +625,6 @@ float pt_pdf_vmf(float3 wi, float3 mu, float kappa)
 
 #include "pt_light_sampling.slangh"
 
-/* 蓝噪序列前置到文件靠前，保证 pt_eval_primary_direct 与主表面采样都能调用且只定义一份 */
-float2 pt_stbn_2d(uint2 px, uint frame, uint salt)
-{
-  uint seed = pt_hash_u32((px.x * 1973u + px.y * 9277u) ^ (salt * 0x9e3779b9u));
-  uint idx = frame;
-  float u0 = float(pt_owen_scramble(reversebits(idx), seed)) * (1.0f / 4294967296.0f);
-  float u1 = float(pt_owen_scramble(pt_sobol_dim1(idx), pt_hash_u32(seed ^ 0x85ebca6bu))) *
-             (1.0f / 4294967296.0f);
-  return float2(u0, u1);
-}
 struct PtRng {
   uint state;
   [mutating] float next()
@@ -799,19 +781,9 @@ float3 pt_trace_shadow_trans(float3 origin,
     if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u && mt <= 0.25f && ma >= 0.75f) {
       return float3(0.0f, 0.0f, 0.0f);
     }
-    float pw = max(mt * (1.0f - clamp(mat.params.y, 0.0f, 1.0f)), 1.0f - ma);
-    float3 tint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(base_c), pw);
-    if (mt > 0.25f && (mat.flags & PT_MAT_FLAG_THIN_WALLED) == 0u) {
-      /* IOR=1.0 或高粗糙磨砂玻璃直线透射不压暗；实心清澈玻璃保留焦点阴影深度 */
-      float m_ior = max(mat.params.w, 1.0f);
-      float m_r = clamp(mat.params.x, 0.0f, 1.0f);
-      float bend = saturate((m_ior - 1.0f) * 3.0f) * (1.0f - smoothstep(0.05f, 0.35f, m_r));
-      trans *= tint * pw * lerp(1.0f, 0.55f, bend);
-    }
-    else {
-      trans *= tint * pw;
-    }
-    if (pt_max3(trans) < 0.005f) {
+    trans *= hwrt_shadow_transmission(base_c, mt, ma, mat.params.y, mat.params.w, mat.params.x,
+                                      (mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u);
+    if (hwrt_shadow_extinguished(trans)) {
       return float3(0.0f, 0.0f, 0.0f);
     }
     t_cur = th.t + max(5e-4f, th.t * 5e-5f);
@@ -1264,12 +1236,7 @@ float3 pt_sample_disk_pos(float3 center, float3 dir, float radius, float u1, flo
   if (radius <= 1e-4f) {
     return center;
   }
-  float3 up = abs(dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-  float3 t = pt_safe_normalize(cross(up, dir), float3(1.0f, 0.0f, 0.0f));
-  float3 b = cross(dir, t);
-  float r = sqrt(u1) * radius;
-  float phi = 2.0f * PT_PI * u2;
-  return center + t * (r * cos(phi)) + b * (r * sin(phi));
+  return hwrt_disk_position(center, dir, radius, float2(u1, u2));
 }
 
 float3 pt_eval_world_lod(float3 dir, float mip_lod)
@@ -1669,12 +1636,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float3 sun_c = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
         wi = sun_c;
         if (eval_sun_shadow && cast_shadow && l.spot_flags.z > 0.0f) {
-          float3 s_up = abs(sun_c.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-          float3 s_t = pt_safe_normalize(cross(s_up, sun_c), float3(1.0f, 0.0f, 0.0f));
-          float3 s_b = cross(sun_c, s_t);
-          float sr = sqrt(u_l.x) * l.spot_flags.z;
-          float sp = 2.0f * PT_PI * u_l.y;
-          wi = pt_safe_normalize(sun_c + s_t * (sr * cos(sp)) + s_b * (sr * sin(sp)), sun_c);
+          wi = hwrt_shadow_sun_direction(sun_c, l.spot_flags.z, u_l);
         }
         irrad = l.color_radius.rgb * l.direction_power.w;
         sdist = 1.0e20f;
@@ -1683,21 +1645,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         is_area = true;
         uint area_shape = uint(l.area_right.w);
         float2 hs = float2(l.spot_flags.z, l.spot_flags.w) * 0.5f;
-        float2 uv = u_l;
-        float2 loc;
-        if (area_shape == 4u) {
-          float rad = sqrt(uv.x) * hs.x;
-          float phi = 2.0f * PT_PI * uv.y;
-          loc = float2(cos(phi), sin(phi)) * rad;
-        }
-        else if (area_shape == 5u) {
-          float rad = sqrt(uv.x);
-          float phi = 2.0f * PT_PI * uv.y;
-          loc = float2(cos(phi) * hs.x, sin(phi) * hs.y) * rad;
-        }
-        else {
-          loc = (uv * 2.0f - 1.0f) * hs;
-        }
+        float2 loc = hwrt_shadow_area_offset(area_shape, hs, u_l);
         float3 lp = l.position_type.xyz + l.area_right.xyz * loc.x + l.area_up.xyz * loc.y;
         float3 to_l = lp - hit_p;
         float d2 = max(dot(to_l, to_l), 1e-4f);
@@ -3515,27 +3463,6 @@ float3 pt_trace_path(float3 orig,
     prev_alpha2 = bs.step_is_delta ? 0.0f : clamp(bs.lobe_alpha2, 0.0f, 0.9606f);
   }
   return accum;
-}
-uint pt_owen_scramble(uint v, uint seed)
-{
-  v = reversebits(v);
-  v ^= v * 0x3d20adeau;
-  v += seed;
-  v *= (seed >> 16u) | 1u;
-  v ^= v * 0x05526c56u;
-  v ^= v * 0x53a22864u;
-  return reversebits(v);
-}
-
-uint pt_sobol_dim1(uint index)
-{
-  uint result = 0u;
-  for (uint v = 1u << 31u; index != 0u; index >>= 1u, v ^= v >> 1u) {
-    if ((index & 1u) != 0u) {
-      result ^= v;
-    }
-  }
-  return result;
 }
 
 bool pt_sobol_4x4_active(uint2 px, uint frame_seed, uint quarters, out float out_inv_rate)

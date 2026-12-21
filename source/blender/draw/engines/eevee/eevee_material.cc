@@ -533,8 +533,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
                                                           default_surface->nodetree;
 
   /* We can't defer compilation in viewport image render, since we can't re-sync.(See #130235) */
-  bool use_deferred_compilation = !inst_.is_viewport_image_render &&
-                                  pipeline_type != MAT_PIPE_HIT_EVAL;
+  bool use_deferred_compilation = !inst_.is_viewport_image_render;
 
   const bool is_volume = ELEM(pipeline_type, MAT_PIPE_VOLUME_OCCUPANCY, MAT_PIPE_VOLUME_MATERIAL);
   blender::Material *default_mat = is_volume ? default_volume : default_surface;
@@ -593,7 +592,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
     case GPU_MAT_QUEUED:
       queued_shaders_count++;
       shader_queued = true;
-      if (ELEM(pipeline_type, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH, MAT_PIPE_HIT_EVAL) ||
+      if (ELEM(pipeline_type, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH) ||
           outline_shell || stencil_marker) {
         inst_.telemetry.material_sync_add(shader_queued,
                                           optimize_queued,
@@ -633,7 +632,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
           inst_.info_append("Material {}: {}", blender_mat->id.name + 2, error);
         }
       }
-      if (ELEM(pipeline_type, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH, MAT_PIPE_HIT_EVAL) ||
+      if (ELEM(pipeline_type, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH) ||
           outline_shell || stencil_marker) {
         inst_.telemetry.material_sync_add(shader_queued,
                                           optimize_queued,
@@ -706,8 +705,7 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
   const bool is_late_registered_forward = is_forward &&
                                           (is_blended ||
                                            pipeline_type == MAT_PIPE_PREPASS_OVERLAP);
-  if (!register_pass || is_volume || is_late_registered_forward ||
-      pipeline_type == MAT_PIPE_HIT_EVAL) {
+  if (!register_pass || is_volume || is_late_registered_forward) {
     /* Sub pass is generated later. */
     matpass.sub_pass = nullptr;
   }
@@ -886,25 +884,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
   const MaterialNodeTreeInfo node_tree_info = node_tree_info_get(blender_mat);
   const bool uses_outline_control = node_tree_info.uses_outline_control;
   const bool uses_custom_ztest = material_ztest_mode_get(*blender_mat) != MA_ZTEST_LESS_EQUAL;
-  /* Nuru's HWRT receiver passes require a GBuffer, also for materials saved as BLENDED.
-   * Override the ordinary mesh route at runtime, not the saved material setting. NPR draw
-   * policies without an equivalent deferred ordering retain their native compatibility path. */
-  const bool use_hardware_deferred = inst_.raytracing.use_hardware_tracing_method() &&
-                                     geometry_type == MAT_GEOM_MESH && color_write && depth_write &&
-                                     !uses_custom_ztest && !uses_outline_control &&
-                                     !material_stencil_state_get(blender_mat).enabled &&
-                                     !material_depth_offset_affects_lighting(*blender_mat) &&
-                                     npr_tree_get_from_mat(blender_mat) == nullptr;
-  bool keep_blended = false;
-  if (use_hardware_deferred && inst_.raytracing.use_hardware_shadows() &&
-      blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD && blender_mat->nodetree) {
-    GPUMaterial *forward_shader = inst_.shaders.material_shader_get(
-        blender_mat, blender_mat->nodetree, MAT_PIPE_FORWARD, geometry_type, MAT_PROBE_NONE,
-        !inst_.is_viewport_image_render, default_surface, use_outline, false, &node_tree_info);
-    keep_blended = !forward_shader || GPU_material_flag_get(forward_shader, GPU_MATFLAG_TRANSPARENT);
-  }
-  const bool use_forward_pipeline = keep_blended ||
-      (blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD && !use_hardware_deferred) ||
+  const bool use_forward_pipeline = blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD ||
       (!uses_outline_control && (!depth_write || uses_custom_ztest));
   const bool is_filter_material = blender_mat->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
   eMaterialPipeline surface_pipe, prepass_pipe;
@@ -1185,12 +1165,10 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
       /* Mesh extraction runs before end_sync. A textured Ray Surface can require UVs or
        * attributes that are completely absent from the camera material. */
-      if (geometry_type == MAT_GEOM_MESH && inst_.path_tracing.enabled() &&
-          inst_.raytracing.use_hardware_shadows())
-      {
-        const MaterialRecord *ray = inst_.path_tracing.ray_surface_get(blender_mat);
-        if (ray && (ray->tex_indices1.y >= 0 || ray->tex_indices1.z >= 0 ||
-                    (ray->tex_indices0.x >= 0 && (ray->flags & PT_MAT_FLAG_TRANSPARENT_SHADOW))))
+      if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_shadows()) {
+        mat.has_ray_surface = inst_.path_tracing.ray_surface_get(blender_mat,
+                                                                 mat.ray_shadow_material);
+        if (mat.ray_shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)
         {
           mat.ray_shadow = inst_.shaders.material_shader_get(
               blender_mat, blender_mat->nodetree, MAT_PIPE_RAY_SHADOW_TINT, MAT_GEOM_MESH,
@@ -1220,12 +1198,6 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                blender_mat->id.name + 2);
       }
     }
-    if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_tracing() &&
-        mat.shading.gpumat && GPU_material_has_surface_output(mat.shading.gpumat))
-    {
-      mat.hit_eval = material_pass_get(ob, blender_mat, MAT_PIPE_HIT_EVAL, geometry_type);
-    }
-
     mat.is_alpha_blend_transparent = color_write && use_forward_pipeline &&
                                      material_has_flag(mat.shading, GPU_MATFLAG_TRANSPARENT);
     mat.has_transparent_shadows = !disable_depth_offset_shadow &&

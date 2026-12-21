@@ -94,19 +94,6 @@ bool GPU_hardware_raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   return false;
 }
 
-bool GPU_hardware_raytrace_scene_trace(GPUHardwareRaytraceScene *scene,
-                                    const GPUHardwareRaytraceTraceParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_scene_trace(scene, params);
-  }
-#endif
-  (void)scene;
-  (void)params;
-  return false;
-}
-
 bool GPU_hardware_raytrace_scene_trace_directional_shadow(
     GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceDirectionalShadowParams &params)
 {
@@ -120,38 +107,12 @@ bool GPU_hardware_raytrace_scene_trace_directional_shadow(
   return false;
 }
 
-bool GPU_hardware_raytrace_scene_trace_directional_hit_shadow(
-    GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceDirectionalHitShadowParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_scene_trace_directional_hit_shadow(scene, params);
-  }
-#endif
-  (void)scene;
-  (void)params;
-  return false;
-}
-
 bool GPU_hardware_raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
                                                  const GPUHardwareRaytraceLocalShadowParams &params)
 {
 #ifdef WITH_VULKAN_BACKEND
   if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
     return gpu::vulkan::raytrace_scene_trace_local_shadow(scene, params);
-  }
-#endif
-  (void)scene;
-  (void)params;
-  return false;
-}
-
-bool GPU_hardware_raytrace_scene_trace_local_hit_shadow(
-    GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceLocalHitShadowParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_scene_trace_local_hit_shadow(scene, params);
   }
 #endif
   (void)scene;
@@ -178,44 +139,6 @@ bool GPU_hardware_raytrace_scene_shadow_batch_end(GPUHardwareRaytraceScene *scen
   }
 #endif
   (void)scene;
-  return false;
-}
-
-bool GPU_hardware_raytrace_scene_trace_environment_visibility(
-    GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceEnvironmentVisibilityParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_scene_trace_environment_visibility(scene, params);
-  }
-#endif
-  (void)scene;
-  (void)params;
-  return false;
-}
-
-bool GPU_hardware_raytrace_scene_trace_hit_environment_visibility(
-    GPUHardwareRaytraceScene *scene,
-    const GPUHardwareRaytraceHitEnvironmentVisibilityParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (scene != nullptr && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_scene_trace_hit_environment_visibility(scene, params);
-  }
-#endif
-  (void)scene;
-  (void)params;
-  return false;
-}
-
-bool GPU_hardware_raytrace_denoise_oidn(const GPUHardwareRaytraceOIDNDenoiseParams &params)
-{
-#ifdef WITH_VULKAN_BACKEND
-  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return gpu::vulkan::raytrace_denoise_oidn(params);
-  }
-#endif
-  (void)params;
   return false;
 }
 

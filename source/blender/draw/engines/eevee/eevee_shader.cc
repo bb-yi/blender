@@ -732,16 +732,11 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {
-        RAY_HIT_EVAL_COUNT, RAY_HIT_EVAL_PREFIX, RAY_HIT_EVAL_COMPACT, RAY_HIT_DENOISE_GUIDES,
+        RAY_HIT_EVAL_PREFIX,
         RAY_SHADOW_TINT_DISPATCH, RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT,
         RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
-        RAY_MATERIAL_SHADOW_INDEX,
-        RAY_SHARED_INDIRECT_ACCUM, RAY_SHARED_INDIRECT_RECONSTRUCT, RAY_SHARED_INDIRECT_NAVIGATION, RAY_MERGE_SPECULAR,
-        RAY_SCENE_FINAL_SPECULAR,
-        RAY_TRACE_HARDWARE_LIGHTING, RAY_HW_DIRECT_TILE_COMPACT, RAY_HW_DIRECT_VISIBILITY,
-        RAY_HW_DIRECT_ACCUM, RAY_HW_DIRECT_DENOISE, RAY_HW_NIS_TRAIN,
-        RAY_HW_NIS_TRAIN_FEEDBACK, RAY_HW_NIS_ADAM};
-    request(HARDWARE_RAYTRACING_SHADERS, AS_SPAN(shader_list));
+        RAY_MATERIAL_SHADOW_INDEX};
+    request(HARDWARE_SHADOW_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {SPHERE_PROBE_CONVOLVE,
@@ -1155,12 +1150,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_tile_classify";
     case RAY_TILE_COMPACT:
       return "eevee_ray_tile_compact";
-    case RAY_HIT_EVAL_COUNT:
-      return "eevee_ray_hit_eval_count";
     case RAY_HIT_EVAL_PREFIX:
       return "eevee_ray_hit_eval_prefix";
-    case RAY_HIT_EVAL_COMPACT:
-      return "eevee_ray_hit_eval_compact";
     case RAY_SHADOW_TINT_DISPATCH:
       return "eevee_ray_shadow_tint_dispatch";
     case RAY_SHADOW_TINT_COUNT:
@@ -1173,34 +1164,6 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_forward_receivers";
     case RAY_MATERIAL_SHADOW_INDEX:
       return "eevee_ray_material_shadow_index";
-    case RAY_HIT_DENOISE_GUIDES:
-      return "eevee_ray_hit_denoise_guides";
-    case RAY_SHARED_INDIRECT_ACCUM:
-      return "eevee_ray_shared_indirect_accum";
-    case RAY_SHARED_INDIRECT_RECONSTRUCT:
-      return "eevee_ray_shared_indirect_reconstruct";
-    case RAY_SHARED_INDIRECT_NAVIGATION:
-      return "eevee_ray_shared_indirect_navigation";
-    case RAY_MERGE_SPECULAR:
-      return "eevee_ray_merge_specular";
-    case RAY_SCENE_FINAL_SPECULAR:
-      return "eevee_ray_scene_final_specular";
-    case RAY_TRACE_HARDWARE_LIGHTING:
-      return "eevee_ray_trace_hardware_lighting";
-    case RAY_HW_DIRECT_TILE_COMPACT:
-      return "eevee_ray_hardware_direct_light_tile_compact";
-    case RAY_HW_DIRECT_VISIBILITY:
-      return "eevee_ray_hardware_direct_light_visibility";
-    case RAY_HW_DIRECT_ACCUM:
-      return "eevee_ray_hardware_direct_light_accum";
-    case RAY_HW_DIRECT_DENOISE:
-      return "eevee_ray_hardware_direct_light_denoise";
-    case RAY_HW_NIS_TRAIN:
-      return "eevee_nuru_nis_train";
-    case RAY_HW_NIS_TRAIN_FEEDBACK:
-      return "eevee_nuru_nis_train_feedback";
-    case RAY_HW_NIS_ADAM:
-      return "eevee_nuru_nis_adam";
     case RENDERPASS_CLEAR:
       return "eevee_renderpass_clear";
     case STENCIL_SNAPSHOT:
@@ -1672,8 +1635,6 @@ static int material_texture_reserved_slot_last(const eMaterialPipeline pipeline_
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_FORWARD;
     case MAT_PIPE_BAKE_COLOR:
       return MATERIAL_TEXTURE_RESERVED_SLOT_LAST_BAKE;
-    case MAT_PIPE_HIT_EVAL:
-      return 9;
     case MAT_PIPE_DECAL:
     case MAT_PIPE_MESH_DECAL:
     case MAT_PIPE_ORTHO_DECAL:
@@ -1975,13 +1936,6 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_decal.bsl.hh");
           info.fragment_function("eevee_surf_decal");
           break;
-        case MAT_PIPE_HIT_EVAL:
-          pipeline_info_name = "eevee_surf_hit_eval_infos_";
-          info.name_ += "_hit_eval";
-          info.compilation_constant(gpu::shader::Type::bool_t, "use_velocity", false);
-          info.fragment_source("eevee_surf_hit_eval.bsl.hh");
-          info.fragment_function("eevee_surf_hit_eval");
-          break;
         case MAT_PIPE_PT_SURFACE:
           pipeline_info_name = "eevee_surf_pt_surface_infos_";
           info.name_ += "_pt_surface";
@@ -2113,12 +2067,6 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
         info.vertex_source("eevee_geom_hit_eval.bsl.hh");
         info.vertex_function("eevee_geom_shadow_tint");
       }
-      else if (pipeline_type == MAT_PIPE_HIT_EVAL) {
-        geometry_info_name = "eevee_geom_hit_mesh_infos_";
-        info.name_ += "_hit_mesh";
-        info.vertex_source("eevee_geom_hit_eval.bsl.hh");
-        info.vertex_function("eevee_geom_hit_mesh");
-      }
       else if (pipeline_type == MAT_PIPE_BAKE_COLOR) {
         geometry_info_name = "eevee_geom_bake_mesh_infos_";
         info.name_ += "_bake_mesh";
@@ -2175,7 +2123,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   if (!geometry_info_name.is_empty()) {
     add_create_info_and_reserve(info, available_slots, geometry_info_name);
   }
-  if (ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT, MAT_PIPE_PT_SURFACE) &&
+  if (ELEM(pipeline_type, MAT_PIPE_SHADOW_TINT, MAT_PIPE_PT_SURFACE) &&
       geometry_type == MAT_GEOM_MESH)
   {
     add_create_info_and_reserve(info, available_slots, "eevee_geom_hit_mesh");
@@ -2284,7 +2232,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
   info.compilation_constant(gpu::shader::Type::bool_t, "write_hardware_shell_vertices", capture_shell);
   auto &codegen_info = *reinterpret_cast<GPUCodegenCreateInfo *>(codegen.create_info);
-  const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_HIT_EVAL, MAT_PIPE_SHADOW_TINT,
+  const bool is_hit_eval_mesh = ELEM(pipeline_type, MAT_PIPE_SHADOW_TINT,
                                      MAT_PIPE_PT_SURFACE) && geometry_type == MAT_GEOM_MESH;
   /* Ray hits and projected mesh decals both reconstruct corner attributes in the fragment. */
   const bool fetch_triangle = is_hit_eval_mesh || pipeline_type == MAT_PIPE_ORTHO_DECAL;
@@ -5013,7 +4961,6 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
     case MAT_PIPE_DECAL:
     case MAT_PIPE_MESH_DECAL:
     case MAT_PIPE_ORTHO_DECAL:
-    case MAT_PIPE_HIT_EVAL:
     case MAT_PIPE_PT_SURFACE:
     case MAT_PIPE_SHADOW_TINT: {
       r_info.pipeline_state()

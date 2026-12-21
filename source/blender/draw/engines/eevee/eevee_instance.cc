@@ -350,8 +350,7 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi(), FAST_GI_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, path_tracing.enabled(), PATH_TRACING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing(), RAYTRACING_SHADERS);
-  SET_FLAG_FROM_TEST(
-      shader_request, raytracing.use_hardware_tracing(), HARDWARE_RAYTRACING_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, raytracing.use_hardware_shadows(), HARDWARE_SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
   loaded_shaders = ShaderGroups::NONE;
@@ -703,7 +702,7 @@ void Instance::end_sync()
   }
 
   raytracing.resolve_hardware_material_demand();
-  sync.resolve_pt_shadow_materials();
+  sync.resolve_shadow_materials();
   if (is_viewport() && manager->has_deferred_textures()) {
     sampling.reset();
   }

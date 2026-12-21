@@ -501,7 +501,8 @@ struct Material {
   bool telemetry_uses_glsl_function;
   MaterialPass shadow;
   MaterialPass shading;
-  MaterialPass hit_eval;
+  bool has_ray_surface = false;
+  GPUHardwareRaytraceShadowMaterial ray_shadow_material;
   GPUMaterial *ray_shadow = nullptr;
   GPUMaterial *pt_surface = nullptr;
   MaterialPass npr;

@@ -225,7 +225,7 @@ struct [[host_shared]] LightData {
   float shadow_map_scale;
   /** Stable source-light layer, independent of view-dependent light culling/sorting. */
   int hwrt_shadow_layer;
-  int hwrt_cluster_id;
+  int _pad_shadow;
   /** Physical source radius for hardware shadows (angular radius for a sun). */
   float hwrt_shadow_size;
   /** One bit for each EEVEE shadow blocker set. */

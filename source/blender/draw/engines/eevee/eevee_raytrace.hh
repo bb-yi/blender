@@ -14,6 +14,7 @@
 
 #include "DNA_scene_types.h"
 #include "GPU_capabilities.hh"
+#include "GPU_capabilities.hh"
 #include "GPU_nuru_hardware_raytrace.hh"
 
 #include "DRW_gpu_wrapper.hh"
@@ -64,29 +65,6 @@ struct RayTraceBuffer {
    * One for each closure. Not to be mistaken with deferred layer type.
    */
   DenoiseBuffer closures[3];
-  /* Separate phase histories: a bin can contain diffuse at one pixel and glass at another. */
-  std::unique_ptr<RayTraceBuffer> scene_final_specular;
-  TextureFromPool shared_indirect_tx = {"shared_indirect_reconstructed_tx"};
-  struct NavigationHistory {
-    Texture previous = {"hwrt_navigation_previous"};
-    Texture next = {"hwrt_navigation_next"};
-    float4x4 persmat = float4x4::identity();
-    int2 pixel_offset = int2(0);
-    int2 full_extent = int2(0);
-    int pixel_scale = 0;
-    uint64_t scene_update = 0;
-    uint64_t sync_generation = 0;
-
-    void reset()
-    {
-      previous.free();
-      next.free();
-      pixel_scale = 0;
-    }
-  } navigation;
-  TextureFromPool merged_indirect_tx[3] = {
-      {"merged_indirect_0"}, {"merged_indirect_1"}, {"merged_indirect_2"}};
-  eHardwareTracePhase history_phase = HWRT_TRACE_PHASE_FULL;
   /** Last viewport sampling reset applied to this deferred layer's NPR history. */
   uint64_t npr_history_reset_generation = 0;
 
@@ -104,7 +82,6 @@ struct RayTraceBuffer {
   /** Invalidate temporal data when an auxiliary view changes identity or camera. */
   void invalidate_history()
   {
-    navigation.reset();
     for (DenoiseBuffer &buffer : closures) {
       buffer.valid_history = false;
       buffer.history_persmat = float4x4::identity();
@@ -172,16 +149,11 @@ class RayTraceResultTexture {
 
 struct RayTraceResult {
   RayTraceResultTexture closures[3];
-  RayTraceResultTexture shared_indirect;
-  bool use_shared_indirect = false;
 
   void release()
   {
     for (int i = 0; i < 3; i++) {
       closures[i].release();
-    }
-    if (use_shared_indirect) {
-      shared_indirect.release();
     }
   }
 };
@@ -248,14 +220,6 @@ class RayTraceModule {
   TextureFromPool ray_time_tx_ = {"ray_data_tx"};
   /** Texture containing the ray hit radiance (tracing-res). */
   TextureFromPool ray_radiance_tx_ = {"ray_radiance_tx"};
-  /** Nuru's per-closure OIDN input guides, merged across the disjoint GI/specular phases. */
-  TextureFromPool ray_oidn_albedo_tx_ = {"ray_oidn_albedo_tx"};
-  TextureFromPool ray_oidn_normal_tx_ = {"ray_oidn_normal_tx"};
-  TextureFromPool ray_radiance_oidn_tx_ = {"ray_radiance_oidn_tx"};
-  TextureFromPool shared_indirect_radiance_tx_ = {"shared_indirect_radiance_tx"};
-  TextureFromPool shared_indirect_albedo_tx_ = {"shared_indirect_albedo_tx"};
-  TextureFromPool shared_indirect_normal_tx_ = {"shared_indirect_normal_tx"};
-  bool use_shared_oidn_ = false;
   /** Texture containing the fast GI local radiance. */
   TextureFromPool fast_gi_radiance_tx_[4] = {{"fast_gi_radiance_tx_"}};
   TextureFromPool fast_gi_radiance_denoised_tx_[4] = {{"fast_gi_radiance_denoised_tx_"}};
@@ -291,8 +255,6 @@ class RayTraceModule {
   Texture radiance_dummy_black_tx_ = {"radiance_dummy_black_tx"};
   /** Dummy texture when the tracing is disabled. */
   TextureFromPool dummy_result_tx_ = {"dummy_result_tx"};
-  /** Pointer to `inst_.render_buffers.depth_tx` updated before submission. */
-  gpu::Texture *renderbuf_depth_view_ = nullptr;
 
   /** Copy of the scene options to avoid changing parameters during motion blur. */
   RaytraceEEVEE ray_tracing_options_;
@@ -306,8 +268,6 @@ class RayTraceModule {
 
   RayTraceData &data_;
 
-  uint32_t hardware_feature_mask_ = 0;
-  uint32_t current_hardware_feature_mask_ = 0;
   bool hardware_shadows_requested_ = false;
   std::string hardware_shadow_error_;
   struct HardwareMaterialPass {
@@ -338,6 +298,7 @@ class RayTraceModule {
   GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
   int hardware_forward_shadow_samples_ = 1;
+  uint hardware_forward_shadow_frame_ = 0;
   draw::StorageScratchBuffer<uint, 4> forward_receiver_words_{"Forward.ShadowReceivers"};
   draw::StorageArrayBuffer<uint, 8> forward_receiver_header_{"Forward.ShadowReceiverHeader"};
   Texture forward_visibility_dummy_{"Forward.ShadowDummy"};
@@ -364,86 +325,21 @@ class RayTraceModule {
   Texture hardware_shadow_visibility_tx_ = {"hardware_shadow_visibility_tx"};
   Texture hardware_shadow_overlap_tx_ = {"hardware_shadow_overlap_tx"};
   bool hardware_shadow_ready_ = false;
-  bool hardware_direct_ready_ = false;
-  bool hardware_direct_replace_ = false;
-  Texture hardware_direct_closures_tx_ = {"hwrt_direct_closures"};
-  Texture hardware_direct_accum_tx_ = {"hwrt_direct_accum"};
-  Texture hardware_direct_combined_tx_ = {"hwrt_direct_combined"};
-  Texture hardware_direct_depth_tx_ = {"hwrt_direct_depth"};
-  Texture hardware_direct_tilemask_tx_ = {"hwrt_direct_tilemask"};
-  DispatchIndirectBuf hardware_direct_dispatch_buf_ = {"hwrt_direct_dispatch"};
-  draw::StorageArrayBuffer<HardwareDirectLightWorkTile, 1024, true>
-      hardware_direct_tiles_buf_ = {"hwrt_direct_tiles"};
-  draw::StorageArrayBuffer<HardwareDirectLightVisibilitySample, 1024, true>
-      hardware_direct_samples_buf_ = {"hwrt_direct_samples"};
-  draw::StorageArrayBuffer<float, 32> hardware_cluster_weights_buf_ = {"hwrt_cluster_weights"};
-  draw::StorageArrayBuffer<float, 4> hardware_nis_weights_buf_ = {"hwrt_nis_weights"};
-  draw::StorageArrayBuffer<int, 4> hardware_nis_grads_buf_ = {"hwrt_nis_grads"};
-  draw::StorageArrayBuffer<uint, 4> hardware_nis_count_buf_ = {"hwrt_nis_count"};
-  draw::StorageArrayBuffer<float, 4> hardware_nis_m_buf_ = {"hwrt_nis_m"};
-  draw::StorageArrayBuffer<float, 4> hardware_nis_v_buf_ = {"hwrt_nis_v"};
-  bool hardware_nis_initialized_ = false;
-  int hardware_nis_train_offset_ = 0;
-
-  struct HardwareHitEvalPayload {
-    gpu::Texture *ray_time;
-    gpu::Texture *ray_radiance;
-    gpu::Texture *albedo;
-    gpu::Texture *throughput;
-    gpu::Texture *material;
-    gpu::Texture *normal;
-    gpu::Texture *position;
-    gpu::Texture *world_position;
-    gpu::Texture *identity;
-    gpu::Texture *barycentric;
-    gpu::Texture *emission_replay;
-  };
-  struct HardwareHitBuffers {
-    TextureFromPool time = {"hwrt_hit_time"};
-    TextureFromPool radiance = {"hwrt_hit_radiance"};
-    TextureFromPool albedo = {"hwrt_hit_albedo"};
-    TextureFromPool throughput = {"hwrt_hit_throughput"};
-    TextureFromPool material = {"hwrt_hit_material"};
+  struct ForwardShadowReceivers {
     TextureFromPool normal = {"hwrt_hit_normal"};
-    TextureFromPool position = {"hwrt_hit_position"};
     TextureFromPool world_position = {"hwrt_hit_world_position"};
     TextureFromPool identity = {"hwrt_hit_identity"};
-    TextureFromPool barycentric = {"hwrt_hit_barycentric"};
-    /* Incoming throughput and whether traversal already accumulated this hit's proxy emission. */
-    TextureFromPool emission_replay = {"hwrt_hit_emission_replay"};
     TextureFromPool shadow_visibility = {"hwrt_hit_shadow_visibility"};
-    TextureFromPool receiver_gi = {"hwrt_receiver_gi"};
     bool shadows_valid = false;
-
-    void acquire(int2 extent);
-    void release();
-    HardwareHitEvalPayload payload();
   };
-  /* The traced surface and Nuru's separate layered/transmission receiver payloads. */
-  HardwareHitBuffers hardware_hit_, hardware_layered_hit_, hardware_transmission_hit_;
-  HardwareHitBuffers forward_hit_;
-  TextureFromPool hardware_screen_continuation_tx_ = {"hardware_screen_continuation_tx"};
-  draw::StorageArrayBuffer<GPUHardwareRaytraceFastGILightRecord, 16> hardware_light_records_ = {
-      "hardware_light_records"};
-  uint64_t hardware_light_records_generation_ = 0;
-  bool hardware_light_records_valid_ = false;
-  int hardware_light_count_ = 0;
-  int hardware_local_light_count_ = 0;
-  draw::PassSimple hit_eval_count_ps_ = {"Trace.HitEvalCount"};
+  ForwardShadowReceivers forward_hit_;
   draw::PassSimple hit_eval_prefix_ps_ = {"Trace.HitEvalPrefix"};
-  draw::PassSimple hit_eval_compact_ps_ = {"Trace.HitEvalCompact"};
   draw::PassSimple hit_eval_ps_ = {"Trace.HitEval"};
   draw::StorageArrayBuffer<uint, 64, true> hit_eval_count_buf_ = {"hit_eval_count_buf"};
   draw::StorageArrayBuffer<uint, 64, true> hit_eval_offset_buf_ = {"hit_eval_offset_buf"};
   draw::StorageArrayBuffer<uint, 64, true> hit_eval_cursor_buf_ = {"hit_eval_cursor_buf"};
-  draw::StorageArrayBuffer<uint, 64> hit_eval_resource_id_buf_ = {"hit_eval_resource_id_buf"};
   draw::StorageArrayBuffer<DrawCommandArray, 16, true> hit_eval_indirect_buf_ = {
       "hit_eval_indirect_buf"};
-  draw::StorageArrayBuffer<HardwareHitEvalRecord, 1024, true> hit_eval_records_buf_ = {
-      "hit_eval_records_buf"};
-  uint64_t hit_eval_resource_ids_generation_ = 0;
-  bool hit_eval_resource_ids_valid_ = false;
-  int hit_eval_resource_ids_count_ = 0;
   draw::Framebuffer hit_eval_fb_ = {"Trace.HitEvalFB"};
 
   draw::StorageScratchBuffer<HardwareShadowTintHit, 1024> shadow_tint_hits_ = {
@@ -486,33 +382,20 @@ class RayTraceModule {
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};
   ~RayTraceModule();
 
-  bool use_hardware_tracing_method() const
-  {
-    return use_raytracing_ && tracing_method_ == RAYTRACE_EEVEE_METHOD_HARDWARE;
-  }
-  bool use_hardware_tracing() const
-  {
-    return use_hardware_tracing_method() && active_hardware_feature_mask() != 0;
-  }
-  bool use_navigation_denoise() const;
   bool use_hardware_scene() const
   {
-    return has_hardware_raycast_ || (use_raytracing_ && active_hardware_feature_mask() != 0);
+    return has_hardware_raycast_ || use_hardware_shadows();
   }
   bool use_hardware_raycast() const
   {
     return has_hardware_raycast_;
-  }
-  uint32_t active_hardware_feature_mask() const
-  {
-    return hardware_feature_mask_;
   }
   bool hardware_shadows_requested() const { return hardware_shadows_requested_; }
   const std::string &hardware_shadow_error() const { return hardware_shadow_error_; }
   void report_hardware_shadow_error(const char *reason);
   bool use_hardware_shadows() const
   {
-    return use_raytracing_ && (active_hardware_feature_mask() & RAYTRACE_EEVEE_HARDWARE_SHADOWS) != 0;
+    return use_raytracing_ && hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support();
   }
   void resolve_shadow_backend();
   void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
@@ -540,18 +423,8 @@ class RayTraceModule {
                                gpu::Texture *depth_tx,
                                int2 extent,
                                bool from_prepass = false,
-                               HardwareHitBuffers *hit = nullptr,
+                               ForwardShadowReceivers *hit = nullptr,
                                bool batch_deferred_tiles = false);
-  void render_hardware_direct_light(View &view, gpu::Texture *depth_tx, int2 extent);
-  const bool *hardware_direct_replace() const
-  {
-    return &hardware_direct_replace_;
-  }
-  gpu::Texture **hardware_direct_closures_tx()
-  {
-    return &hardware_direct_closures_tx_;
-  }
-
   void init();
 
   void sync();
@@ -578,25 +451,6 @@ class RayTraceModule {
                         gpu::Texture *screen_radiance_back_tx,
                         eClosureBits active_closures,
                         View &render_view);
-
-  RayTraceResult render_phase(RayTraceBuffer &rt_buffer,
-                              gpu::Texture *screen_radiance_front_tx,
-                              gpu::Texture *screen_radiance_back_tx,
-                              eClosureBits active_closures,
-                              View &render_view,
-                              eHardwareTracePhase phase);
-
-  /** Resolve Nuru's specular-only phase after the main scene has been composited. */
-  void render_scene_final_specular(RayTraceBuffer &rt_buffer,
-                                   gpu::Texture *scene_radiance_tx,
-                                   eClosureBits active_closures,
-                                   View &render_view);
-
-  /** Preserve GI and native families while installing the late specular result for NPR/combine. */
-  void merge_specular_result(RayTraceBuffer &rt_buffer,
-                              RayTraceResult &result,
-                              RayTraceResult &specular,
-                              View &render_view);
 
   /**
    * Only allocate the RayTraceResult results buffers to be used by other passes.
@@ -634,25 +488,6 @@ class RayTraceModule {
   const Vector<HardwareRaytraceSceneEntry> &current_sorted_hardware_scene_entries(
       uint64_t sync_generation);
   GPUHardwareRaytraceScene *acquire_hardware_rt_scene(GPUHardwareRaytraceSceneStats *r_stats);
-  bool submit_hardware_tracing(View &render_view, int trace_phase);
-  bool submit_hardware_hit_lighting(View &render_view, int trace_phase);
-  void submit_hardware_denoise_guides();
-  bool submit_hardware_denoise(bool shared = false);
-  void accumulate_hardware_shared_indirect();
-  RayTraceResultTexture resolve_hardware_shared_indirect(RayTraceBuffer &rt_buffer,
-                                                         View &render_view);
-  void render_hardware_hit_shadows(GPUHardwareRaytraceScene *scene, HardwareHitBuffers &hit);
-  void debug_hit_shadows(HardwareHitBuffers &hit);
-  void release_hardware_hit_buffers();
-  void debug_hardware_hit_payload(const HardwareHitEvalPayload &payload,
-                                  int trace_phase,
-                                  int payload_index,
-                                  const char *stage);
-  bool submit_hardware_hit_evaluation(View &render_view,
-                                      const HardwareHitEvalPayload &payload,
-                                      DispatchIndirectBuf &dispatch,
-                                      RayTraceTileBuf &tiles);
-
   RayTraceResultTexture trace(int closure_index,
                               bool active_layer,
                               RaytraceEEVEE options,

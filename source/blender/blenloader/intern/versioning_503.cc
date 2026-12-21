@@ -775,14 +775,9 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
-  /* The stand-alone Eevee PT branch used method 2 for path tracing. NPR already used that
-   * value for hardware ray tracing. Both branches wrote 5.3 files, so identify the schema. */
   const bool has_pt_max_bounces = DNA_struct_member_exists(
       fd->filesdna, "SceneEEVEE", "int", "pathtracing_max_bounces");
-  const bool standalone_pt = has_pt_max_bounces &&
-                             !DNA_struct_member_exists(
-                                 fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_features");
-  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 37) || !has_pt_max_bounces || standalone_pt) {
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 37) || !has_pt_max_bounces) {
     /* Fields added to SceneEEVEE are zero-filled when loading an older DNA layout. Keep values
      * from partial PT branches when they are present, and initialize only missing fields. */
     const bool has_pt_channels = DNA_struct_member_exists(
@@ -830,9 +825,6 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
 
     const SceneEEVEE defaults;
     for (Scene &scene : bmain->scenes) {
-      if (standalone_pt && scene.eevee.ray_tracing_method == RAYTRACE_EEVEE_METHOD_HARDWARE) {
-        scene.eevee.ray_tracing_method = RAYTRACE_EEVEE_METHOD_PATH_TRACING;
-      }
       if (!has_pt_max_bounces || scene.eevee.pathtracing_max_bounces <= 0) {
         scene.eevee.pathtracing_max_bounces = defaults.pathtracing_max_bounces;
       }
@@ -858,10 +850,7 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
       if (!has_pt_feature_flags || !has_pt_feature_initialized ||
           !scene.eevee.pathtracing_feature_initialized)
       {
-        scene.eevee.pathtracing_feature_flags = standalone_pt ?
-            PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-                PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS :
-            defaults.pathtracing_feature_flags;
+        scene.eevee.pathtracing_feature_flags = defaults.pathtracing_feature_flags;
         scene.eevee.pathtracing_feature_initialized = 1;
       }
       if (!has_pt_dlss_preset) {

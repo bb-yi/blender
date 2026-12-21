@@ -19,10 +19,9 @@ struct ForwardShadowCaster {
 };
 
 struct ForwardShadowProxy {
-  float4 reflection_color_roughness;
-  float4 transmission_color_roughness;
-  float4 ior_closure_type;
-  float4 packed_thickness;
+  float4 color_alpha;
+  float4 params;
+  float4 flags_cutoff;
 };
 
 float3 forward_shadow_origin(float3 position, float3 normal)
@@ -121,6 +120,7 @@ struct HardwareShadowScene {
   /* Ready, texture Alpha, transmission strength, color intensity. */
   [[push_constant]] float4 forward_shadow_options;
   [[push_constant]] int forward_shadow_samples;
+  [[push_constant]] uint forward_shadow_frame;
 };
 
 /* Kernels store overlapping opaque casts as a hit count and a sample count in one UNORM8. */
@@ -238,39 +238,24 @@ struct ForwardHardwareShadow {
       tmin = uintBitsToFloat(max(floatBitsToUint(abs(distance)) + 1u, 0x00800000u));
       const ForwardShadowCaster caster = traced.scene.hardware_scene_instances[hit];
       const ForwardShadowProxy proxy = traced.forward_shadow_proxies[hit];
-      const uint proxy_flags = uint(proxy.ior_closure_type.w);
-      if ((proxy_flags & (1u << 7u)) != 0u) {
-        continue;
-      }
-      float3 T = float3(0.0f);
-      const bool refracts = uint(proxy.ior_closure_type.z) == 12u;
-      if ((proxy_flags & (1u << 10u)) != 0u || (caster.identity.z != 0u && caster.uv_y.w < 2.0f)) {
-        const float a = (proxy_flags & (1u << 10u)) != 0u ? proxy.packed_thickness.y : traced.scene.opacity(caster,
-                                       rayQueryGetIntersectionPrimitiveIndex(query, true),
-                                       rayQueryGetIntersectionBarycentrics(query, true));
-        T = float3(1.0f - a);
-        if (refracts) {
-          T += a * transparency * saturate(proxy.transmission_color_roughness.rgb);
-        }
-      }
-      else if (transparency > 0.0f) {
-        if (refracts) {
-          T = saturate(proxy.transmission_color_roughness.rgb);
-        }
-        else if ((proxy_flags & (1u << 2u)) != 0u) {
-          T = float3(saturate(1.0f - proxy.packed_thickness.y));
-        }
-        if (!transmitted) {
-          T *= transparency;
-          transmitted = true;
-        }
-      }
+      const uint proxy_flags = uint(proxy.flags_cutoff.x);
+      const bool textured_alpha = caster.identity.z != 0u && caster.uv_y.w < 2.0f;
+      const bool cutout = textured_alpha || (proxy_flags & (1u << 10u)) != 0u;
+      const float alpha = textured_alpha ?
+                              traced.scene.opacity(caster,
+                                                   rayQueryGetIntersectionPrimitiveIndex(query, true),
+                                                   rayQueryGetIntersectionBarycentrics(query, true)) :
+                              proxy.color_alpha.a;
+      const float2 weights = hwrt_shadow_weights(proxy.params, alpha, proxy_flags, cutout,
+                                                  transmitted && !cutout ? 1.0f : transparency);
+      const float3 T = float3(weights.x) + weights.y * saturate(proxy.color_alpha.rgb);
+      transmitted = transmitted || !cutout;
       const float3 next_visibility = visibility * T;
       if (receiver_id != 0xFFFFFFFFu && caster.identity.x == receiver_id) {
         self_shadow += dot(visibility - next_visibility, luma_weights);
       }
       visibility = next_visibility;
-      if (max(visibility.r, max(visibility.g, visibility.b)) < 1.0e-3f) {
+      if (hwrt_shadow_extinguished(visibility)) {
         break;
       }
     }
@@ -306,13 +291,12 @@ struct ForwardHardwareShadow {
     const float2 half_size = area ? light.area.hwrt_shadow_half_size : float2(0.0f);
     const bool soft = (area ? max(half_size.x, half_size.y) : radius) > 1.0e-6f;
     const int samples = soft ? traced.forward_shadow_samples : 1;
-    [[resource_table]] const Sampling &sampling = resource_table_get(Sampling);
-    float4 seed = float4(sampling.rng_3D_get(SAMPLING_SHADOW_U), sampling.rng_1D_get(SAMPLING_SHADOW_X));
     float4 visibility = float4(0.0f);
     for (int i = 0; i < samples; i++) {
-      float2 u = hwrt_shadow_random(uint2(texel), i, light.hwrt_shadow_layer, seed);
+      float2 u = hwrt_shadow_random(
+          uint2(texel), i, light.hwrt_shadow_layer, traced.forward_shadow_frame, samples);
       if (is_directional) {
-        float3 dir = hwrt_shadow_sun_direction(lv.L, radius, u, i, samples);
+        float3 dir = hwrt_shadow_sun_direction(lv.L, tan(radius), u);
         visibility += this->visibility_ray(origin, dir, 1.0e5f, light.shadow_set_membership, receiver_id);
       }
       else {
@@ -320,7 +304,7 @@ struct ForwardHardwareShadow {
                         light.y_axis() * light.local.local.shadow_position.y +
                         light.z_axis() * light.local.local.shadow_position.z;
         float3 target = hwrt_shadow_local_target(center, P, radius, area, light.type == LIGHT_RECT,
-                                                is_sphere_light(light.type), light.x_axis(), light.y_axis(), half_size, u);
+                                                light.x_axis(), light.y_axis(), half_size, u);
         const float3 delta = target - origin;
         const float distance = length(delta);
         visibility += this->visibility_ray(origin, delta / max(distance, 1.0e-6f), distance,

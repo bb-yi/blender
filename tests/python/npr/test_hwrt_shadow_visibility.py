@@ -37,10 +37,7 @@ e.use_taa_reprojection = False
 e.use_raytracing = True
 e.use_shadows = True
 e.use_fast_gi = False
-e.use_hardware_raytracing_shadows = True
 e.ray_tracing_options.use_hardware_shadows = True
-for feature in ("gi", "reflections", "refractions", "secondary_gi"):
-    setattr(e, "use_hardware_raytracing_" + feature, False)
 e.hardware_raytracing_shadow_samples = 1
 e.hardware_raytracing_shadow_transparency = 1.0
 
@@ -126,8 +123,8 @@ def capture(name):
 try:
     e.ray_tracing_method = "PROBE"
     capture("surface_probe")
-    e.ray_tracing_method = "HARDWARE"
-    capture("surface_hardware")
+    e.ray_tracing_method = "SCREEN"
+    capture("surface_screen")
 
     tree = receiver_mat.node_tree
     output = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL")
@@ -249,7 +246,7 @@ finally:
 (out / "results.json").write_text(json.dumps(values, indent=2), encoding="utf-8")
 for name in (
     "surface_probe",
-    "surface_hardware",
+    "surface_screen",
     "cast_shadow_only",
     "caster_enabled",
     "caster_reenabled",
@@ -307,7 +304,7 @@ def test_cast_overlap():
     sun.angle = 0
     light.data = sun
     light.rotation_euler = (0, np.arctan(2.0), 0)
-    e.ray_tracing_method = "HARDWARE"
+    e.ray_tracing_method = "PROBE"
     tree = receiver_mat.node_tree
     tree.nodes.clear()
     info = tree.nodes.new("ShaderNodeShaderInfo")
@@ -348,7 +345,7 @@ def test_cast_overlap():
         receiver_mat.surface_render_method = 'BLENDED'
         check("forward_sun", expected)
         receiver_mat.surface_render_method = 'DITHERED'
-        e.ray_tracing_method = 'HARDWARE'
+        e.ray_tracing_method = "PROBE"
         link = bpy.data.collections.new("Only self blocks this light")
         link.objects.link(own)
         light.light_linking.blocker_collection = link
@@ -370,9 +367,9 @@ def test_cast_overlap():
         transparent.hide_viewport = True
         external_overlap.hide_viewport = False
 
-        e.use_hardware_raytracing_shadows = False
+        e.ray_tracing_options.use_hardware_shadows = False
         check("native")
-        e.use_hardware_raytracing_shadows = True
+        e.ray_tracing_options.use_hardware_shadows = True
 
         area_data = bpy.data.lights.new("Overlap area", "AREA")
         area_data.energy = 1500

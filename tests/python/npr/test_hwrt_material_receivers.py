@@ -218,11 +218,8 @@ def test_shadow_coverage(directory):
     mix.inputs[0].default_value = .5
     material.surface_render_method = "BLENDED"
     scene.eevee.taa_render_samples = 1
-    for feature in ("gi", "reflections", "refractions", "secondary_gi"):
-        setattr(scene.eevee, "use_hardware_raytracing_" + feature, False)
-    scene.eevee.use_hardware_raytracing_shadows = True
     bpy.data.objects["Blocker"].hide_render = True
-    for method in ("SCREEN", "PROBE", "HARDWARE"):
+    for method in ("SCREEN", "PROBE"):
         scene.eevee.ray_tracing_method = method
         pixels, _ = render_mask(scene, directory / f"fractional-blended-{method}.exr")
         assert np.max(np.abs(pixels[32:64, 24:73] - [.5, 0, .5])) < .035, method
@@ -425,13 +422,10 @@ def test_foreach_and_modes(directory):
     scene = bpy.context.scene
     scene.eevee.use_raytracing = True
     scene.eevee.ray_tracing_options.use_hardware_shadows = True
-    scene.eevee.use_hardware_raytracing_shadows = True
-    for feature in ("gi", "reflections", "refractions", "secondary_gi"):
-        setattr(scene.eevee, "use_hardware_raytracing_" + feature, False)
     add_point_light("Off-axis source", (1, 1, 1), location=(1, 0, 2), use_shadow=True)
     bpy.ops.mesh.primitive_cube_add(size=.5, location=(.5, 0, 1))
     blocker = bpy.context.object
-    for method in ("SCREEN", "PROBE", "HARDWARE"):
+    for method in ("SCREEN", "PROBE"):
         scene.eevee.ray_tracing_method = method
         blocker.hide_render = False
         dark, _ = render_mask(scene, directory / f"foreach-{method}-shadow.exr")
@@ -542,13 +536,10 @@ def test_mode_switches(directory):
     scene = fixture(64, radius=0, classify=False)
     eevee = scene.eevee
     eevee.use_raytracing = True
-    for feature in ("gi", "reflections", "refractions", "secondary_gi"):
-        setattr(eevee, "use_hardware_raytracing_" + feature, False)
-    for method in ("SCREEN", "PROBE", "HARDWARE"):
+    for method in ("SCREEN", "PROBE"):
         eevee.ray_tracing_method = method
-        for hardware in (False, True):
-            eevee.ray_tracing_options.use_hardware_shadows = hardware if method != "HARDWARE" else not hardware
-            eevee.use_hardware_raytracing_shadows = hardware if method == "HARDWARE" else not hardware
+        for hardware in (False, True, False):
+            eevee.ray_tracing_options.use_hardware_shadows = hardware
             print("SHADOW_SWITCH_BEGIN", method, "hardware" if hardware else "native", flush=True)
             pixels, _ = render_mask(scene, directory / f"switch-{method}-{hardware}.exr")
             left = pixels[24:40, 12:20, 0].mean()

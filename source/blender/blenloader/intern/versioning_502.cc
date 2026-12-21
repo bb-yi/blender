@@ -738,37 +738,14 @@ void blo_do_versions_502(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
-  if (!DNA_struct_member_exists(fd->filesdna, "RaytraceEEVEE", "int", "gi_spatial_samples")) {
-    /* Preserve the earlier port's fixed ray budget. New scenes use Nuru's 16-sample default. */
-    for (Scene &scene : bmain->scenes) {
-      scene.eevee.ray_tracing_options.gi_spatial_samples = RAYTRACE_EEVEE_GI_SPATIAL_8;
-    }
-  }
-
-  /* Presence checking also covers files from the parallel NPR feature branches. Keep the old
-   * ray-tracing method, enable flag and indirect intensity exactly as saved. */
-  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_features")) {
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_shadow_samples")) {
     const SceneEEVEE defaults;
     for (Scene &scene : bmain->scenes) {
-      scene.eevee.hardware_raytracing_features = defaults.hardware_raytracing_features;
-      scene.eevee.ray_tracing_reflection_bounces = defaults.ray_tracing_reflection_bounces;
-      scene.eevee.ray_tracing_refraction_bounces = defaults.ray_tracing_refraction_bounces;
       scene.eevee.hardware_raytracing_shadow_samples = defaults.hardware_raytracing_shadow_samples;
       scene.eevee.hardware_raytracing_shadow_color_intensity =
           defaults.hardware_raytracing_shadow_color_intensity;
       scene.eevee.hardware_raytracing_shadow_transparency =
           defaults.hardware_raytracing_shadow_transparency;
-    }
-  }
-
-  if (!DNA_struct_member_exists(
-          fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_secondary_gi_samples"))
-  {
-    const SceneEEVEE defaults;
-    for (Scene &scene : bmain->scenes) {
-      scene.eevee.hardware_raytracing_secondary_gi_samples =
-          defaults.hardware_raytracing_secondary_gi_samples;
-      scene.eevee.hardware_raytracing_features &= ~RAYTRACE_EEVEE_HARDWARE_SECONDARY_GI;
     }
   }
 

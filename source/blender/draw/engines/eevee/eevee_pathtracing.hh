@@ -18,6 +18,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
 #include "GPU_index_buffer.hh"
+#include "GPU_nuru_hardware_raytrace.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_rt_pipeline.hh"
 #include "GPU_shader.hh"
@@ -374,7 +375,8 @@ class PathTracingModule {
   }
 
   bool realtime_1spp() const;
-  const MaterialRecord *ray_surface_get(const blender::Material *material) const;
+  bool ray_surface_get(const blender::Material *material,
+                       GPUHardwareRaytraceShadowMaterial &shadow);
   bool needs_surface_samples(const blender::Material *material) const;
   void sync_surface(const ObjectHandle &handle, int slot, gpu::Batch *batch, GPUMaterial *material);
   bool camera_moved() const

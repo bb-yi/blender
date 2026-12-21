@@ -93,7 +93,6 @@ def test_smooth_self_shadow(output, hardware):
     scene.eevee.use_raytracing = True
     scene.eevee.ray_tracing_method = "SCREEN"
     scene.eevee.ray_tracing_options.use_hardware_shadows = hardware
-    scene.eevee.use_hardware_raytracing_shadows = hardware
     bpy.data.objects["Blocker"].location.x = 2.0
     receiver = bpy.data.objects["Receiver"]
     first = bpy.data.objects["TestLight0"]
@@ -128,7 +127,6 @@ def test_hardware_soft_terminator(output):
     scene = fixture(192, radius=0.28, classify=False)
     scene.eevee.use_raytracing = True
     scene.eevee.ray_tracing_method = "SCREEN"
-    scene.eevee.use_hardware_raytracing_shadows = True
     scene.eevee.ray_tracing_options.use_hardware_shadows = True
     scene.eevee.hardware_raytracing_shadow_samples = 1
     scene.eevee.taa_render_samples = 32

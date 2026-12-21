@@ -29,9 +29,6 @@
 #include "vk_index_buffer.hh"
 #include "vk_nuru_raytrace_kernels.hh"
 #include "vk_ray_tracing.hh"
-#ifdef WITH_NURU_OPTIX_DENOISER
-#  include "vk_nuru_optix_denoise.hh"
-#endif
 #include "vk_storage_buffer.hh"
 #include "vk_texture.hh"
 #include "vk_vertex_buffer.hh"
@@ -72,13 +69,6 @@
 #  include <unistd.h>
 #endif
 
-#ifdef WITH_OPENIMAGEDENOISE
-#  include <OpenImageDenoise/oidn.h>
-#  if OIDN_VERSION_MAJOR < 2
-#    define oidnExecuteFilterAsync oidnExecuteFilter
-#  endif
-#endif
-
 namespace blender {
 
 namespace nuru_vk {
@@ -88,13 +78,6 @@ namespace nuru_vk {
 struct RTBuffer {
   VkBuffer buffer = VK_NULL_HANDLE;
   VmaAllocation allocation = VK_NULL_HANDLE;
-  /* Raw exportable allocation (OIDN interop). Mutually exclusive with `allocation`. */
-  VkDeviceMemory external_memory = VK_NULL_HANDLE;
-#ifdef _WIN32
-  /* Exported NT handle for `external_memory` (OIDN zero-copy import). Kept open for the
-   * lifetime of the import; closed in `rt_buffer_free`. */
-  void *external_handle = nullptr;
-#endif
   VkDeviceAddress device_address = 0;
   void *mapped = nullptr;
   size_t size = 0;
@@ -140,9 +123,6 @@ struct TriangleNormalRangeRecord {
 struct GPUHardwareRaytraceScene {
   VkAccelerationStructureKHR top_level_acceleration_structure = VK_NULL_HANDLE;
   nuru_vk::RTBuffer top_level_buffer;
-  nuru_vk::RTBuffer emissive_radiance_buffer;
-  nuru_vk::RTBuffer emissive_light_buffer;
-  nuru_vk::RTBuffer diffuse_albedo_buffer;
   nuru_vk::RTBuffer material_proxy_buffer;
   nuru_vk::RTBuffer shadow_caster_buffer;
   nuru_vk::RTBuffer shadow_uv_buffer;
@@ -176,7 +156,6 @@ struct GPUHardwareRaytraceScene {
   std::vector<float3x3> normal_transforms;
   int geometry_count = 0;
   int instance_count = 0;
-  int emissive_light_count = 0;
   /* Shadow batch: accumulate dispatches into a single command buffer between
    * `shadow_batch_begin` and `shadow_batch_end`. */
   struct NuruVKSubmission *shadow_batch_submission = nullptr;
@@ -301,153 +280,12 @@ static void rt_buffer_free(RTBuffer &buffer)
   if (buffer.graphics_resource.vk_handle != VK_NULL_HANDLE) {
     device.resources.deref_resource(buffer.graphics_resource.resource_handle);
   }
-  else if (buffer.external_memory != VK_NULL_HANDLE) {
-#ifdef _WIN32
-    if (buffer.external_handle != nullptr) {
-      CloseHandle(buffer.external_handle);
-    }
-#endif
-    device.functions.vkDestroyBuffer(device.vk_handle(), buffer.buffer, nullptr);
-    device.functions.vkFreeMemory(device.vk_handle(), buffer.external_memory, nullptr);
-  }
   else {
     vmaDestroyBuffer(device.mem_allocator_get(), buffer.buffer, buffer.allocation);
   }
   buffer = {};
 }
 
-/* Platform handle type for exportable allocations (OIDN zero-copy interop). */
-#ifdef _WIN32
-static constexpr VkExternalMemoryHandleTypeFlagBits rt_external_handle_type =
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#else
-static constexpr VkExternalMemoryHandleTypeFlagBits rt_external_handle_type =
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#endif
-
-/* Device-local buffer backed by a dedicated exportable allocation (`OPAQUE_FD` on POSIX,
- * `OPAQUE_WIN32` on Windows), so OIDN's GPU device (CUDA on NVIDIA) can import it and denoise
- * in place without PCIe round-trips. */
-static bool rt_external_buffer_create(RTBuffer &r_buffer,
-                                      const size_t size,
-                                      const VkBufferUsageFlags usage)
-{
-  VKDevice &device = VKBackend::get().device;
-  const size_t alloc_size = std::max<size_t>(size, 16);
-
-  VkExternalMemoryBufferCreateInfo external_create_info = {};
-  external_create_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-  external_create_info.handleTypes = rt_external_handle_type;
-
-  VkBufferCreateInfo create_info = {};
-  create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  create_info.pNext = &external_create_info;
-  create_info.size = alloc_size;
-  create_info.usage = usage;
-  create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-  VkBuffer vk_buffer = VK_NULL_HANDLE;
-  if (device.functions.vkCreateBuffer(device.vk_handle(), &create_info, nullptr, &vk_buffer) != VK_SUCCESS) {
-    return false;
-  }
-
-  VkMemoryRequirements requirements = {};
-  device.functions.vkGetBufferMemoryRequirements(device.vk_handle(), vk_buffer, &requirements);
-
-  VkPhysicalDeviceMemoryProperties memory_properties = {};
-  volk::vkGetPhysicalDeviceMemoryProperties(device.physical_device_get(), &memory_properties);
-  uint32_t memory_type_index = UINT32_MAX;
-  for (uint32_t i : IndexRange(memory_properties.memoryTypeCount)) {
-    if ((requirements.memoryTypeBits & (1u << i)) &&
-        (memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-    {
-      memory_type_index = i;
-      break;
-    }
-  }
-  if (memory_type_index == UINT32_MAX) {
-    device.functions.vkDestroyBuffer(device.vk_handle(), vk_buffer, nullptr);
-    return false;
-  }
-
-  VkExportMemoryAllocateInfo export_info = {};
-  export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-  export_info.handleTypes = rt_external_handle_type;
-
-  VkMemoryDedicatedAllocateInfo dedicated_info = {};
-  dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-  dedicated_info.pNext = &export_info;
-  dedicated_info.buffer = vk_buffer;
-
-  VkMemoryAllocateInfo allocate_info = {};
-  allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  allocate_info.pNext = &dedicated_info;
-  allocate_info.allocationSize = requirements.size;
-  allocate_info.memoryTypeIndex = memory_type_index;
-
-  VkDeviceMemory vk_memory = VK_NULL_HANDLE;
-  if (device.functions.vkAllocateMemory(device.vk_handle(), &allocate_info, nullptr, &vk_memory) != VK_SUCCESS) {
-    device.functions.vkDestroyBuffer(device.vk_handle(), vk_buffer, nullptr);
-    return false;
-  }
-  if (device.functions.vkBindBufferMemory(device.vk_handle(), vk_buffer, vk_memory, 0) != VK_SUCCESS) {
-    device.functions.vkDestroyBuffer(device.vk_handle(), vk_buffer, nullptr);
-    device.functions.vkFreeMemory(device.vk_handle(), vk_memory, nullptr);
-    return false;
-  }
-
-  r_buffer = {};
-  r_buffer.buffer = vk_buffer;
-  r_buffer.external_memory = vk_memory;
-  r_buffer.size = requirements.size;
-  return true;
-}
-
-#ifdef _WIN32
-/* Returns a fresh NT handle referencing the buffer's memory, or null. The handle stays owned by
- * the caller (importing APIs reference the allocation internally); close it with `CloseHandle`. */
-static void *rt_external_buffer_export_win32(const RTBuffer &buffer)
-{
-  VKDevice &device = VKBackend::get().device;
-  if (buffer.external_memory == VK_NULL_HANDLE ||
-      device.functions.vkGetMemoryWin32HandleKHR == nullptr)
-  {
-    return nullptr;
-  }
-  VkMemoryGetWin32HandleInfoKHR get_handle_info = {};
-  get_handle_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
-  get_handle_info.memory = buffer.external_memory;
-  get_handle_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-  HANDLE handle = nullptr;
-  if (device.functions.vkGetMemoryWin32HandleKHR(device.vk_handle(), &get_handle_info, &handle) !=
-      VK_SUCCESS)
-  {
-    return nullptr;
-  }
-  return handle;
-}
-#else
-/* Returns a fresh POSIX fd referencing the buffer's memory, or -1. Ownership of the fd moves to
- * the caller (and to the importing API on successful import). */
-static int rt_external_buffer_export_fd(const RTBuffer &buffer)
-{
-  VKDevice &device = VKBackend::get().device;
-  if (buffer.external_memory == VK_NULL_HANDLE || device.functions.vkGetMemoryFdKHR == nullptr) {
-    return -1;
-  }
-  VkMemoryGetFdInfoKHR get_fd_info = {};
-  get_fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
-  get_fd_info.memory = buffer.external_memory;
-  get_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-  int fd = -1;
-  if (device.functions.vkGetMemoryFdKHR(device.vk_handle(), &get_fd_info, &fd) != VK_SUCCESS) {
-    return -1;
-  }
-  return fd;
-}
-#endif
-
-/* Host-visible storage buffer for shading data (emissive, albedo, proxies, normals). */
 static bool rt_storage_buffer_create(RTBuffer &r_buffer, const size_t size)
 {
   if (size > GPU_max_storage_buffer_size()) {
@@ -818,19 +656,7 @@ struct SceneGeometryBuild {
   float4x4 object_to_world = float4x4::identity();
   uint32_t instance_count = 1;
   uint32_t user_id = 0;
-  float3 emissive_radiance = float3(0.0f);
-  float3 diffuse_albedo = float3(0.8f);
-  float3 reflection_color = float3(0.8f);
-  float reflection_roughness = 1.0f;
-  float3 transmission_color = float3(0.8f);
-  float transmission_roughness = 1.0f;
-  float reflection_ior = 1.45f;
-  float refraction_ior = 1.45f;
-  float packed_thickness = 0.0f;
-  float alpha = 1.0f;
-  float reflection_layer_coverage = 0.0f;
-  uint32_t closure_type = 1u;
-  uint32_t proxy_flags = 0u;
+  GPUHardwareRaytraceShadowMaterial shadow_material;
   float shadow_terminator_geometry_offset = 0.1f;
   Span<float4> triangle_normals;
   Span<float4> triangle_smooth_normals;
@@ -857,38 +683,12 @@ static SceneGeometryBuild scene_geometry_for_entry(const GPUHardwareRaytraceScen
   geometry.object_to_world = entry.object_to_world;
   geometry.instance_count = std::max(entry.instance_count, uint32_t(1));
   geometry.user_id = entry.user_id;
-  geometry.emissive_radiance = entry.emissive_radiance;
-  geometry.diffuse_albedo = entry.diffuse_albedo;
-  geometry.reflection_color = entry.reflection_color;
-  geometry.reflection_roughness = entry.reflection_roughness;
-  geometry.transmission_color = entry.transmission_color;
-  geometry.transmission_roughness = entry.transmission_roughness;
-  geometry.reflection_ior = entry.reflection_ior;
-  geometry.refraction_ior = entry.refraction_ior;
-  geometry.packed_thickness = entry.packed_thickness;
-  geometry.alpha = entry.alpha;
-  geometry.reflection_layer_coverage = entry.reflection_layer_coverage;
+  geometry.shadow_material = entry.shadow_material;
   geometry.shadow_terminator_geometry_offset = entry.shadow_terminator_geometry_offset;
-  geometry.closure_type = entry.closure_type;
-  geometry.proxy_flags = entry.proxy_flags;
   geometry.has_shadow_alpha = entry.shadow_alpha.image != nullptr;
   geometry.casts_shadow = entry.casts_shadow;
   geometry.visible_raycast = entry.visible_raycast;
   return geometry;
-}
-
-static float scene_emissive_energy_sum(Span<SceneGeometryBuild> geometry)
-{
-  float energy_sum = 0.0f;
-  for (const SceneGeometryBuild &entry : geometry) {
-    const float emissive_max = std::max(
-        std::max(entry.emissive_radiance.x, entry.emissive_radiance.y), entry.emissive_radiance.z);
-    if (emissive_max <= 0.0f) {
-      continue;
-    }
-    energy_sum += emissive_max * float(std::max(entry.instance_count, 1u));
-  }
-  return energy_sum;
 }
 
 /* Collect all dirty batches before waiting. A material subrange can share an index buffer
@@ -1648,7 +1448,7 @@ static bool build_top_level_acceleration_structure(
       /* Vulkan instance custom index is 24-bit; user ids are Eevee geometry indices and stay far
        * below that limit. Mask defensively to avoid touching the visibility mask bits. */
       instance.instanceCustomIndex = entry.user_id & 0x00FFFFFFu;
-      instance.mask = ((entry.proxy_flags & GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL) ? 0u : 0xFCu) |
+      instance.mask = ((entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL) ? 0u : 0xFCu) |
                       (entry.casts_shadow ? 0x01u : 0u) |
                       (entry.visible_raycast ? 0x02u : 0u);
       instance.instanceShaderBindingTableRecordOffset = 0;
@@ -1716,130 +1516,16 @@ static bool build_top_level_acceleration_structure(
 /** \name Shading data buffers
  * \{ */
 
-struct EmissiveLightRecord {
-  float4 center_radius;
-};
-
 struct HardwareMaterialProxyRecord {
-  float4 reflection_color_roughness;
-  float4 transmission_color_roughness;
-  float4 ior_closure_type;
-  float4 packed_thickness;
+  float4 color_alpha;
+  float4 params;
+  float4 flags_cutoff;
 };
-
-static bool build_emissive_radiance_buffer(const std::vector<SceneGeometryBuild> &geometry,
-                                           RTBuffer &r_buffer)
-{
-  uint32_t max_user_id = 0;
-  for (const SceneGeometryBuild &entry : geometry) {
-    max_user_id = std::max(max_user_id, entry.user_id);
-  }
-
-  const size_t color_count = geometry.empty() ? 1 : size_t(max_user_id) + 1;
-  if (!rt_storage_buffer_create(r_buffer, color_count * sizeof(float4))) {
-    return false;
-  }
-
-  auto *emissive_radiance = static_cast<float4 *>(r_buffer.mapped);
-  for (size_t i = 0; i < color_count; i++) {
-    emissive_radiance[i] = float4(0.0f);
-  }
-  for (const SceneGeometryBuild &entry : geometry) {
-    emissive_radiance[entry.user_id] = float4(entry.emissive_radiance, 0.0f);
-  }
-  return rt_buffer_flush(r_buffer);
-}
-
-static float4 compute_world_bounding_sphere(const SceneGeometryBuild &entry)
-{
-  if (entry.triangle_local_positions.is_empty()) {
-    return float4(entry.object_to_world.location(), 1.0f);
-  }
-
-  float3 bounds_min = math::transform_point(entry.object_to_world,
-                                            float3(entry.triangle_local_positions[0].x,
-                                                   entry.triangle_local_positions[0].y,
-                                                   entry.triangle_local_positions[0].z));
-  float3 bounds_max = bounds_min;
-  for (const float4 &local_position : entry.triangle_local_positions) {
-    const float3 world_position = math::transform_point(
-        entry.object_to_world, float3(local_position.x, local_position.y, local_position.z));
-    bounds_min = math::min(bounds_min, world_position);
-    bounds_max = math::max(bounds_max, world_position);
-  }
-
-  const float3 center = (bounds_min + bounds_max) * 0.5f;
-  float radius_sq = 1.0e-6f;
-  for (const float4 &local_position : entry.triangle_local_positions) {
-    const float3 world_position = math::transform_point(
-        entry.object_to_world, float3(local_position.x, local_position.y, local_position.z));
-    radius_sq = std::max(radius_sq, math::distance_squared(center, world_position));
-  }
-  return float4(center, std::sqrt(radius_sq));
-}
-
-static bool build_emissive_light_buffer(const std::vector<SceneGeometryBuild> &geometry,
-                                        RTBuffer &r_buffer,
-                                        int &r_light_count)
-{
-  std::vector<EmissiveLightRecord> emissive_lights;
-  emissive_lights.reserve(geometry.size());
-  for (const SceneGeometryBuild &entry : geometry) {
-    const float emissive_peak = std::max(
-        entry.emissive_radiance.x, std::max(entry.emissive_radiance.y, entry.emissive_radiance.z));
-    if (!(emissive_peak > 0.0f)) {
-      continue;
-    }
-    emissive_lights.push_back({compute_world_bounding_sphere(entry)});
-  }
-
-  r_light_count = int(emissive_lights.size());
-  const size_t light_count = emissive_lights.empty() ? 1 : emissive_lights.size();
-  if (!rt_storage_buffer_create(r_buffer, light_count * sizeof(EmissiveLightRecord))) {
-    return false;
-  }
-
-  auto *lights = static_cast<EmissiveLightRecord *>(r_buffer.mapped);
-  lights[0].center_radius = float4(0.0f, 0.0f, 0.0f, 1.0f);
-  for (size_t i = 0; i < emissive_lights.size(); i++) {
-    lights[i] = emissive_lights[i];
-  }
-  return rt_buffer_flush(r_buffer);
-}
-
-static bool build_diffuse_albedo_buffer(const std::vector<SceneGeometryBuild> &geometry,
-                                        RTBuffer &r_buffer)
-{
-  /* Indirect diffuse GI intentionally consumes the lean proxy set only:
-   * emissive radiance comes from the separate emissive buffer, and diffuse transport only needs
-   * this coarse albedo field instead of the specular/direct continuation payload. */
-  uint32_t max_user_id = 0;
-  for (const SceneGeometryBuild &entry : geometry) {
-    max_user_id = std::max(max_user_id, entry.user_id);
-  }
-
-  const size_t color_count = geometry.empty() ? 1 : size_t(max_user_id) + 1;
-  if (!rt_storage_buffer_create(r_buffer, color_count * sizeof(float4))) {
-    return false;
-  }
-
-  auto *diffuse_albedo = static_cast<float4 *>(r_buffer.mapped);
-  for (size_t i = 0; i < color_count; i++) {
-    diffuse_albedo[i] = float4(0.8f, 0.8f, 0.8f, 0.0f);
-  }
-  for (const SceneGeometryBuild &entry : geometry) {
-    diffuse_albedo[entry.user_id] = float4(entry.diffuse_albedo, 0.0f);
-  }
-  return rt_buffer_flush(r_buffer);
-}
 
 static void update_shadow_geometry_metadata(GPUHardwareRaytraceScene &scene,
                                             const std::vector<SceneGeometryBuild> &geometry)
 {
-  /* Closure and flag values match the Vulkan shadow kernels. Constant alpha is opaque at 1. */
-  constexpr uint32_t refraction_closure = 12u;
-  constexpr uint32_t transmissive_flags = (1u << 2u) | (1u << 7u) |
-                                          GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
+  constexpr uint32_t transmissive_flags = GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
                                           GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
   scene.shadow_terminator_max_cutoff = 0.0f;
   scene.has_transmissive_shadow_geometry = false;
@@ -1847,9 +1533,9 @@ static void update_shadow_geometry_metadata(GPUHardwareRaytraceScene &scene,
     scene.shadow_terminator_max_cutoff = std::max(scene.shadow_terminator_max_cutoff,
                                                  entry.shadow_terminator_geometry_offset);
     scene.has_transmissive_shadow_geometry |=
-        entry.closure_type == refraction_closure || (entry.proxy_flags & transmissive_flags) != 0 ||
-        ((entry.proxy_flags & GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA) != 0 &&
-         entry.alpha < 1.0f);
+        entry.shadow_material.params.z > 0.0f ||
+        (entry.shadow_material.flags & transmissive_flags) != 0u ||
+        entry.shadow_material.color_alpha.w < 1.0f;
   }
 }
 
@@ -1870,24 +1556,16 @@ static bool build_material_proxy_buffer(const std::vector<SceneGeometryBuild> &g
 
   auto *proxies = static_cast<HardwareMaterialProxyRecord *>(r_buffer.mapped);
   for (size_t i = 0; i < proxy_count; i++) {
-    proxies[i].reflection_color_roughness = float4(0.8f, 0.8f, 0.8f, 1.0f);
-    proxies[i].transmission_color_roughness = float4(0.8f, 0.8f, 0.8f, 1.0f);
-    proxies[i].ior_closure_type = float4(1.45f, 1.45f, 1.0f, 0.0f);
-    proxies[i].packed_thickness = float4(0.0f);
+    proxies[i] = {float4(1.0f), float4(0.0f), float4(0.0f)};
   }
 
   for (const SceneGeometryBuild &entry : geometry) {
-    proxies[entry.user_id].reflection_color_roughness = float4(entry.reflection_color,
-                                                               entry.reflection_roughness);
-    proxies[entry.user_id].transmission_color_roughness = float4(entry.transmission_color,
-                                                                 entry.transmission_roughness);
-    proxies[entry.user_id].ior_closure_type = float4(entry.reflection_ior,
-                                                     entry.refraction_ior,
-                                                     float(entry.closure_type),
-                                                     float(entry.proxy_flags));
-    proxies[entry.user_id].packed_thickness = float4(
-        entry.packed_thickness, entry.alpha, entry.reflection_layer_coverage,
-        std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f));
+    const GPUHardwareRaytraceShadowMaterial &shadow = entry.shadow_material;
+    proxies[entry.user_id] = {shadow.color_alpha,
+                              shadow.params,
+                              float4(float(shadow.flags),
+                                     std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f),
+                                     0.0f, 0.0f)};
   }
   return rt_buffer_flush(r_buffer);
 }
@@ -2124,28 +1802,6 @@ static bool build_triangle_normal_range_buffer(
 /** \name Uniform structs (must match the GLSL `scalar` layout blocks)
  * \{ */
 
-struct HardwareTraceUniforms {
-  float4x4 viewinv;
-  float4x4 wininv;
-  int2 full_resolution;
-  int resolution_scale;
-  int resolution_scale_denominator;
-  int closure_index;
-  uint32_t feature_mask;
-  int hardware_trace_phase;
-  int reflection_bounces;
-  int refraction_bounces;
-  int _pad0;
-  int2 resolution_bias;
-  float clamp_indirect;
-  float4 world_probe_atlas_coord;
-  /* x: specular/refraction world probe, y: emissive count, z: GI sample count,
-   * w: diffuse GI world probe. */
-  int4 use_environment_pad;
-  int4 light_count_pad;
-  float4 sampling_rand;
-};
-
 struct HardwareShadowUniforms {
   float4x4 viewinv;
   float4x4 wininv;
@@ -2153,16 +1809,9 @@ struct HardwareShadowUniforms {
   float4 light_direction_bias;
   float4 shadow_params;
   int4 world_sun_slot_pad;
-  float4 sampling_rand;
   uint4 shadow_options;
   int4 tint_rect;
   int4 tint_params;
-};
-
-struct HardwareReceiverGIUniforms {
-  int4 samples_lights_environment_seed;
-  float4 world_probe_atlas_coord;
-  float4 sampling_rand;
 };
 
 struct HardwareLocalShadowUniforms {
@@ -2174,40 +1823,16 @@ struct HardwareLocalShadowUniforms {
   float4 light_y_axis_size_y;
   float4 shadow_offset_scale;
   float4 normal_bias_pad;
-  float4 sampling_rand;
-  /* Nuru: caustic-shadow extras. .x = Photons intensity (0..10). Remaining slots reserved. */
-  float4 caustic_params;
+  float4 receiver_params;
   uint4 shadow_options;
   int4 tint_rect;
   int4 tint_params;
 };
 
-struct HardwareEnvironmentVisibilityUniforms {
-  float4x4 viewinv;
-  float4x4 wininv;
-  int4 resolution_samples;
-  float4 normal_bias_pad;
-  float4 sampling_rand;
-};
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
-/** \name Pipelines
- * \{ */
-
 enum class NuruKernel : int {
-  TRACE = 0,
-  RECEIVER_GI,
   DIRECTIONAL_SHADOW,
   DIRECTIONAL_SHADOW_SOFT_TERMINATOR,
-  DIRECTIONAL_HIT_SHADOW,
-  ENVIRONMENT_VISIBILITY,
-  HIT_ENVIRONMENT_VISIBILITY,
   LOCAL_SHADOW,
-  LOCAL_HIT_SHADOW,
-  OIDN_PACK,
-  OIDN_UNPACK,
   DIRECTIONAL_SHADOW_TINT,
   LOCAL_SHADOW_TINT,
   KERNEL_MAX,
@@ -2244,32 +1869,16 @@ struct KernelPipeline {
 static const char *kernel_name(const NuruKernel kernel)
 {
   switch (kernel) {
-    case NuruKernel::TRACE:
-      return "eevee_hardware_trace_override";
-    case NuruKernel::RECEIVER_GI:
-      return "eevee_hardware_receiver_gi";
     case NuruKernel::DIRECTIONAL_SHADOW:
       return "eevee_hardware_trace_directional_shadow";
     case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
       return "eevee_hardware_trace_directional_soft_terminator";
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
       return "eevee_hardware_trace_directional_shadow_tint";
-    case NuruKernel::DIRECTIONAL_HIT_SHADOW:
-      return "eevee_hardware_trace_directional_hit_shadow";
-    case NuruKernel::ENVIRONMENT_VISIBILITY:
-      return "eevee_hardware_trace_environment_visibility";
-    case NuruKernel::HIT_ENVIRONMENT_VISIBILITY:
-      return "eevee_hardware_trace_hit_environment_visibility";
     case NuruKernel::LOCAL_SHADOW:
       return "eevee_hardware_trace_local_shadow";
     case NuruKernel::LOCAL_SHADOW_TINT:
       return "eevee_hardware_trace_local_shadow_tint";
-    case NuruKernel::LOCAL_HIT_SHADOW:
-      return "eevee_hardware_trace_local_hit_shadow";
-    case NuruKernel::OIDN_PACK:
-      return "eevee_oidn_pack";
-    case NuruKernel::OIDN_UNPACK:
-      return "eevee_oidn_unpack";
     default:
       return "unknown";
   }
@@ -2278,29 +1887,13 @@ static const char *kernel_name(const NuruKernel kernel)
 static const char *kernel_glsl(const NuruKernel kernel)
 {
   switch (kernel) {
-    case NuruKernel::TRACE:
-      return nuru_kernels::trace_override_glsl();
-    case NuruKernel::RECEIVER_GI:
-      return nuru_kernels::receiver_gi_glsl();
     case NuruKernel::DIRECTIONAL_SHADOW:
     case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
       return nuru_kernels::directional_shadow_glsl();
-    case NuruKernel::DIRECTIONAL_HIT_SHADOW:
-      return nuru_kernels::directional_hit_shadow_glsl();
-    case NuruKernel::ENVIRONMENT_VISIBILITY:
-      return nuru_kernels::environment_visibility_glsl();
-    case NuruKernel::HIT_ENVIRONMENT_VISIBILITY:
-      return nuru_kernels::hit_environment_visibility_glsl();
     case NuruKernel::LOCAL_SHADOW:
     case NuruKernel::LOCAL_SHADOW_TINT:
       return nuru_kernels::local_shadow_glsl();
-    case NuruKernel::LOCAL_HIT_SHADOW:
-      return nuru_kernels::local_hit_shadow_glsl();
-    case NuruKernel::OIDN_PACK:
-      return nuru_kernels::oidn_pack_glsl();
-    case NuruKernel::OIDN_UNPACK:
-      return nuru_kernels::oidn_unpack_glsl();
     default:
       return nullptr;
   }
@@ -2320,23 +1913,6 @@ static std::vector<BindingSpec> kernel_binding_specs(const NuruKernel kernel)
   };
 
   switch (kernel) {
-    case NuruKernel::RECEIVER_GI:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      add_range(2, 6, BK::SSBO);
-      add_range(16, 4, BK::SAMPLED);
-      specs.push_back({40, BK::STORAGE_IMAGE});
-      break;
-    case NuruKernel::TRACE:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      add_range(2, 10, BK::SSBO);       /* buffers 2..11. */
-      add_range(16, 5, BK::SAMPLED);    /* textures 0..4. */
-      specs.push_back({80, BK::SAMPLED}); /* world_probe_tx (16+35 collides with 40+11). */
-      /* Include all three emission-replay payloads (textures 35..37). Omitting these
-       * bindings corrupts descriptors following the hit payloads, including the world probe. */
-      add_range(40 + 5, 33, BK::STORAGE_IMAGE); /* textures 5..37. */
-      break;
     case NuruKernel::DIRECTIONAL_SHADOW:
     case NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR:
     case NuruKernel::DIRECTIONAL_SHADOW_TINT:
@@ -2348,28 +1924,6 @@ static std::vector<BindingSpec> kernel_binding_specs(const NuruKernel kernel)
       add_range(16, 5, BK::SAMPLED); /* Depth, GBuffer header/normals, prepass normal/ID. */
       add_range(43, 2, BK::STORAGE_IMAGE);
       break;
-    case NuruKernel::DIRECTIONAL_HIT_SHADOW:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      add_range(2, 6, BK::SSBO);
-      add_range(8, 2, BK::SSBO);
-      add_range(10, 3, BK::SSBO);
-      add_range(16, 3, BK::SAMPLED);
-      specs.push_back({40 + 3, BK::STORAGE_IMAGE});
-      break;
-    case NuruKernel::ENVIRONMENT_VISIBILITY:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      add_range(16, 3, BK::SAMPLED);
-      specs.push_back({40 + 3, BK::STORAGE_IMAGE});
-      break;
-    case NuruKernel::HIT_ENVIRONMENT_VISIBILITY:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      specs.push_back({2, BK::SSBO});
-      add_range(16, 2, BK::SAMPLED);
-      specs.push_back({40 + 2, BK::STORAGE_IMAGE});
-      break;
     case NuruKernel::LOCAL_SHADOW:
     case NuruKernel::LOCAL_SHADOW_TINT:
       specs.push_back({0, BK::UBO});
@@ -2379,26 +1933,6 @@ static std::vector<BindingSpec> kernel_binding_specs(const NuruKernel kernel)
       add_range(10, 3, BK::SSBO);
       add_range(16, 5, BK::SAMPLED);
       add_range(43, 2, BK::STORAGE_IMAGE);
-      break;
-    case NuruKernel::LOCAL_HIT_SHADOW:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({1, BK::ACCELERATION_STRUCTURE});
-      add_range(2, 5, BK::SSBO);
-      add_range(8, 2, BK::SSBO);
-      add_range(10, 3, BK::SSBO);
-      add_range(16, 3, BK::SAMPLED);
-      specs.push_back({40 + 3, BK::STORAGE_IMAGE});
-      break;
-    case NuruKernel::OIDN_PACK:
-      specs.push_back({0, BK::UBO});
-      add_range(2, 3, BK::SSBO);
-      add_range(16, 3, BK::SAMPLED);
-      break;
-    case NuruKernel::OIDN_UNPACK:
-      specs.push_back({0, BK::UBO});
-      specs.push_back({2, BK::SSBO});
-      specs.push_back({16, BK::SAMPLED});
-      specs.push_back({40 + 1, BK::STORAGE_IMAGE});
       break;
     default:
       break;
@@ -2692,105 +2226,6 @@ static VkSampler raytrace_sampler_get(const bool linear)
   device.functions.vkCreateSampler(device.vk_handle(), &create_info, nullptr, &sampler);
   return sampler;
 }
-
-static VkImageView g_dummy_array_view = VK_NULL_HANDLE;
-static bool g_dummy_array_failed = false;
-static VkImage g_dummy_array_image = VK_NULL_HANDLE;
-static VmaAllocation g_dummy_array_allocation = VK_NULL_HANDLE;
-
-/* 1x1 RGBA16F 2D-array texture in GENERAL layout, used as inert filler for optional sampler
- * bindings (e.g. the world probe when the environment contribution is disabled). */
-static VkImageView raytrace_dummy_array_view_get()
-{
-  VkImageView &view = g_dummy_array_view;
-  bool &failed = g_dummy_array_failed;
-  if (view != VK_NULL_HANDLE || failed) {
-    return view;
-  }
-  VKDevice &device = VKBackend::get().device;
-
-  VkImageCreateInfo image_info = {};
-  image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-  image_info.imageType = VK_IMAGE_TYPE_2D;
-  image_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-  image_info.extent = {1, 1, 1};
-  image_info.mipLevels = 1;
-  image_info.arrayLayers = 1;
-  image_info.samples = VK_SAMPLE_COUNT_1_BIT;
-  image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-  VmaAllocationCreateInfo alloc_info = {};
-  alloc_info.usage = VMA_MEMORY_USAGE_AUTO;
-
-  VkImage &image = g_dummy_array_image;
-  VmaAllocation &allocation = g_dummy_array_allocation;
-  if (vmaCreateImage(device.mem_allocator_get(),
-                     &image_info,
-                     &alloc_info,
-                     &image,
-                     &allocation,
-                     nullptr) != VK_SUCCESS)
-  {
-    failed = true;
-    return VK_NULL_HANDLE;
-  }
-
-  VkImageViewCreateInfo view_info = {};
-  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  view_info.image = image;
-  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-  view_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-  view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  if (device.functions.vkCreateImageView(device.vk_handle(), &view_info, nullptr, &view) != VK_SUCCESS) {
-    failed = true;
-    view = VK_NULL_HANDLE;
-    return VK_NULL_HANDLE;
-  }
-
-  /* One-time transition to GENERAL so descriptor layout expectations always hold. */
-  VkCommandBuffer command_buffer = raytrace_command_buffer_alloc();
-  if (command_buffer == VK_NULL_HANDLE) {
-    device.functions.vkDestroyImageView(device.vk_handle(), view, nullptr);
-    failed = true;
-    view = VK_NULL_HANDLE;
-    return VK_NULL_HANDLE;
-  }
-  VkImageMemoryBarrier barrier = {};
-  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.srcAccessMask = 0;
-  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-  barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = image;
-  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  device.functions.vkCmdPipelineBarrier(command_buffer,
-                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                       0,
-                       0,
-                       nullptr,
-                       0,
-                       nullptr,
-                       1,
-                       &barrier);
-  if (!raytrace_command_buffer_submit_and_wait(command_buffer)) {
-    device.functions.vkDestroyImageView(device.vk_handle(), view, nullptr);
-    view = VK_NULL_HANDLE;
-    failed = true;
-  }
-  return view;
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
-/** \name Dispatch infrastructure
- * \{ */
 
 struct ImageBinding {
   uint32_t binding;
@@ -3851,7 +3286,6 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
        * every frame (interactive transforms were ~400 ms/frame without this). Null AS slots
        * are skipped by the TLAS instance fill. */
       geometry.instance_count = 0;
-      geometry.emissive_radiance = float3(0);
       scene->local_geometry.emplace_back();
     }
 
@@ -3885,11 +3319,7 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
   }
 
   update_shadow_geometry_metadata(*scene, built_geometry);
-  if (!build_emissive_radiance_buffer(built_geometry, scene->emissive_radiance_buffer) ||
-      !build_shadow_object_transform_buffer(built_geometry, scene->shadow_object_transform_buffer) ||
-      !build_emissive_light_buffer(
-          built_geometry, scene->emissive_light_buffer, scene->emissive_light_count) ||
-      !build_diffuse_albedo_buffer(built_geometry, scene->diffuse_albedo_buffer) ||
+  if (!build_shadow_object_transform_buffer(built_geometry, scene->shadow_object_transform_buffer) ||
       !build_material_proxy_buffer(built_geometry, scene->material_proxy_buffer) ||
       !build_shadow_caster_buffers(entries,
                                    built_geometry,
@@ -3911,19 +3341,16 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
   }
 
   if (r_stats != nullptr) {
-    r_stats->emissive_light_count = scene->emissive_light_count;
-    r_stats->emissive_energy_sum = scene_emissive_energy_sum(built_geometry);
     r_stats->built_scene = true;
   }
   if (perf_logging_enabled) {
     const double elapsed_ms = (BLI_time_now_seconds() - build_start_time) * 1000.0;
     std::fprintf(stderr,
                  "EEVEE HWRT perf rt_scene_build geometries=%d instances=%d built_blas=%d "
-                 "emissive_lights=%d elapsed_ms=%.2f draw_buffer_blas=%d\n",
+                 "elapsed_ms=%.2f draw_buffer_blas=%d\n",
                  scene->geometry_count,
                  scene->instance_count,
                  scene->geometry_count,
-                 scene->emissive_light_count,
                  elapsed_ms,
                  draw_buffer_blas_count);
   }
@@ -3975,7 +3402,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   changes.reserve(update_params.rebuild_blas_indices.size());
   std::vector<int> dirty_normals;
   bool blas_changed = false;
-  bool blas_availability_changed = false;
   bool triangle_layout_changed = false;
   bool positions_changed = false;
   bool shadow_uvs_changed = false;
@@ -4097,7 +3523,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
         local.blas_update_layout = cached.blas_update_layout;
       }
       blas_changed |= replace_blas;
-      blas_availability_changed |= valid != had_blas;
       triangle_layout_changed |= local.triangle_normals.size() != cached.triangle_normals.size();
       positions_changed |= entry_positions_changed;
       shadow_uvs_changed |= entry_uvs_changed;
@@ -4130,7 +3555,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   for (SceneGeometryBuild &geometry : updated_geometry) {
     if (geometry.acceleration_structure == VK_NULL_HANDLE) {
       geometry.instance_count = 0;
-      geometry.emissive_radiance = float3(0);
     }
     else {
       geometry_count++;
@@ -4144,10 +3568,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   }
 
   const bool update_tlas = update_params.update_tlas || blas_changed;
-  const bool update_emission = update_params.update_emissive_data || blas_availability_changed;
-  const bool update_emissive_bounds =
-      update_emission ||
-      (scene->emissive_light_count > 0 && (update_params.update_world_geometry_data || positions_changed));
   const bool update_shadow_casters = update_params.update_material_data || shadow_uvs_changed;
   const bool update_transforms = update_params.update_world_geometry_data;
   if (update_transforms && !triangle_layout_changed) {
@@ -4173,10 +3593,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
                              (BLI_time_now_seconds() - tlas_start) * 1000.0 :
                              0.0;
 
-  int new_emissive_light_count = scene->emissive_light_count;
-  RTBuffer new_emissive;
-  RTBuffer new_emissive_lights;
-  RTBuffer new_diffuse;
   RTBuffer new_proxy;
   RTBuffer new_shadow_casters;
   RTBuffer new_shadow_uvs;
@@ -4189,9 +3605,6 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   RTBuffer new_shadow_object_transforms;
   auto cleanup_news = [&]() {
     destroy_acceleration_structure(new_tlas, new_tlas_buffer);
-    rt_buffer_free(new_emissive);
-    rt_buffer_free(new_emissive_lights);
-    rt_buffer_free(new_diffuse);
     rt_buffer_free(new_proxy);
     rt_buffer_free(new_shadow_casters);
     rt_buffer_free(new_shadow_uvs);
@@ -4204,20 +3617,8 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     free_replacements();
   };
 
-  if (update_emission && !build_emissive_radiance_buffer(updated_geometry, new_emissive)) {
-    cleanup_news();
-    return false;
-  }
-  if (update_emissive_bounds &&
-      !build_emissive_light_buffer(updated_geometry, new_emissive_lights, new_emissive_light_count))
-  {
-    cleanup_news();
-    return false;
-  }
   if (update_params.update_material_data) {
-    if (!build_diffuse_albedo_buffer(updated_geometry, new_diffuse) ||
-        !build_material_proxy_buffer(updated_geometry, new_proxy))
-    {
+    if (!build_material_proxy_buffer(updated_geometry, new_proxy)) {
       cleanup_news();
       return false;
     }
@@ -4250,7 +3651,7 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     return false;
   }
 
-  if (update_tlas || update_emission || update_emissive_bounds || update_params.update_material_data ||
+  if (update_tlas || update_params.update_material_data ||
       update_shadow_casters || update_transforms || triangle_layout_changed ||
       !dirty_normals.empty() || positions_changed)
   {
@@ -4315,19 +3716,8 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     rt_buffer_free(scene->shadow_object_transform_buffer);
     scene->shadow_object_transform_buffer = new_shadow_object_transforms;
   }
-  if (update_emission) {
-    rt_buffer_free(scene->emissive_radiance_buffer);
-    scene->emissive_radiance_buffer = new_emissive;
-  }
-  if (update_emissive_bounds) {
-    rt_buffer_free(scene->emissive_light_buffer);
-    scene->emissive_light_buffer = new_emissive_lights;
-    scene->emissive_light_count = new_emissive_light_count;
-  }
   if (update_params.update_material_data) {
-    rt_buffer_free(scene->diffuse_albedo_buffer);
     rt_buffer_free(scene->material_proxy_buffer);
-    scene->diffuse_albedo_buffer = new_diffuse;
     scene->material_proxy_buffer = new_proxy;
     update_shadow_geometry_metadata(*scene, updated_geometry);
   }
@@ -4366,19 +3756,16 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     r_stats->geometry_count = scene->geometry_count;
     r_stats->instance_count = scene->instance_count;
     r_stats->built_blas_count = built_blas_count;
-    r_stats->emissive_light_count = scene->emissive_light_count;
-    r_stats->emissive_energy_sum = scene_emissive_energy_sum(updated_geometry);
     r_stats->built_scene = true;
   }
   if (perf_logging_enabled) {
     const double elapsed_ms = (BLI_time_now_seconds() - update_start_time) * 1000.0;
     std::fprintf(stderr,
-                 "EEVEE HWRT perf rt_scene_update tlas=%d emissive=%d material=%d world_geom=%d "
+                 "EEVEE HWRT perf rt_scene_update tlas=%d material=%d world_geom=%d "
                  "geometries=%d instances=%d elapsed_ms=%.2f readback_ms=%.2f "
                  "rebuilt_blas=%d reused_blas=%d prepare_ms=%.2f blas_submit_ms=%.2f tlas_ms=%.2f "
                  "updated_normals=%d shadow_casters=%d refit_blas=%d draw_buffer_blas=%d\n",
                  update_tlas ? 1 : 0,
-                 update_emissive_bounds ? 1 : 0,
                  update_params.update_material_data ? 1 : 0,
                  update_params.update_world_geometry_data ? 1 : 0,
                  scene->geometry_count,
@@ -4451,240 +3838,6 @@ static ImageBinding storage_binding(const uint32_t binding,
   result.sampled = false;
   result.arrayed = arrayed;
   return result;
-}
-
-static ImageBinding dummy_sampled_binding(const uint32_t binding)
-{
-  ImageBinding result;
-  result.binding = binding;
-  result.raw_view = raytrace_dummy_array_view_get();
-  result.sampled = true;
-  result.linear_sampler = true;
-  return result;
-}
-
-bool raytrace_scene_trace(GPUHardwareRaytraceScene *scene,
-                          const GPUHardwareRaytraceTraceParams &params)
-{
-  if (scene == nullptr || scene->top_level_acceleration_structure == VK_NULL_HANDLE ||
-      params.ray_data_tx == nullptr || params.depth_tx == nullptr ||
-      params.gbuf_header_tx == nullptr || params.gbuf_normal_tx == nullptr ||
-      params.screen_continuation_tx == nullptr || params.ray_time_tx == nullptr ||
-      params.ray_radiance_tx == nullptr || params.hit_albedo_tx == nullptr ||
-      params.hit_throughput_tx == nullptr || params.hit_material_tx == nullptr ||
-      params.hit_normal_tx == nullptr || params.hit_position_tx == nullptr ||
-      params.hit_world_position_tx == nullptr || params.hit_identity_tx == nullptr ||
-      params.hit_barycentric_tx == nullptr || params.layered_receiver_ray_time_tx == nullptr ||
-      params.layered_receiver_ray_radiance_tx == nullptr ||
-      params.layered_receiver_albedo_tx == nullptr ||
-      params.layered_receiver_throughput_tx == nullptr ||
-      params.layered_receiver_material_tx == nullptr ||
-      params.layered_receiver_normal_tx == nullptr ||
-      params.layered_receiver_position_tx == nullptr ||
-      params.layered_receiver_world_position_tx == nullptr ||
-      params.layered_receiver_identity_tx == nullptr ||
-      params.layered_receiver_barycentric_tx == nullptr ||
-      params.transmission_receiver_ray_time_tx == nullptr ||
-      params.transmission_receiver_ray_radiance_tx == nullptr ||
-      params.transmission_receiver_albedo_tx == nullptr ||
-      params.transmission_receiver_throughput_tx == nullptr ||
-      params.transmission_receiver_material_tx == nullptr ||
-      params.transmission_receiver_normal_tx == nullptr ||
-      params.transmission_receiver_position_tx == nullptr ||
-      params.transmission_receiver_world_position_tx == nullptr ||
-      params.transmission_receiver_identity_tx == nullptr ||
-      params.transmission_receiver_barycentric_tx == nullptr || params.dispatch_buf == nullptr ||
-      params.tiles_coord_buf == nullptr || params.hit_emission_replay_tx == nullptr ||
-      params.layered_receiver_emission_replay_tx == nullptr ||
-      params.transmission_receiver_emission_replay_tx == nullptr)
-  {
-    return false;
-  }
-
-  if (!GPU_hardware_raytracing_support()) {
-    return false;
-  }
-
-  HardwareTraceUniforms uniforms = {};
-  uniforms.viewinv = params.viewinv;
-  uniforms.wininv = params.wininv;
-  uniforms.full_resolution = params.full_resolution;
-  uniforms.resolution_scale = std::max(params.resolution_scale, 1);
-  uniforms.resolution_scale_denominator = std::max(params.resolution_scale_denominator, 1);
-  uniforms.closure_index = std::max(params.closure_index, 0);
-  uniforms.feature_mask = params.feature_mask;
-  uniforms.hardware_trace_phase = params.hardware_trace_phase;
-  uniforms.reflection_bounces = std::clamp(
-      params.reflection_bounces, 1, GPU_HARDWARE_RAYTRACE_SPECULAR_MAX_BOUNCES);
-  uniforms.refraction_bounces = std::clamp(
-      params.refraction_bounces, 1, GPU_HARDWARE_RAYTRACE_SPECULAR_MAX_BOUNCES);
-  uniforms._pad0 = 0;
-  uniforms.resolution_bias = params.resolution_bias;
-  uniforms.clamp_indirect = std::max(params.clamp_indirect, 0.0f);
-  uniforms.world_probe_atlas_coord = params.world_probe_atlas_coord;
-  uniforms.use_environment_pad = int4(
-      (params.use_environment && params.world_probe_tx != nullptr) ? 1 : 0,
-      std::max(scene->emissive_light_count, 0),
-      std::max(params.gi_diffuse_sample_count, 1),
-      (params.use_diffuse_environment && params.world_probe_tx != nullptr) ? 1 : 0);
-  uniforms.light_count_pad = int4(
-      std::max(params.light_count, 0), std::max(params.light_sample_count, 0), 0, 0);
-  uniforms.sampling_rand = params.sampling_rand;
-
-  KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
-  args.tlas = scene->top_level_acceleration_structure;
-
-  args.ssbos.push_back(rt_buffer_binding(2, scene->emissive_radiance_buffer));
-  args.ssbos.push_back(rt_buffer_binding(3, scene->diffuse_albedo_buffer));
-  args.ssbos.push_back(rt_buffer_binding(4, scene->material_proxy_buffer));
-  args.ssbos.push_back(rt_buffer_binding(5, scene->triangle_normal_buffer));
-  args.ssbos.push_back(rt_buffer_binding(6, scene->triangle_normal_range_buffer));
-  BufferBinding tiles_binding;
-  if (!storage_buffer_binding(tiles_binding, 7, params.tiles_coord_buf)) {
-    return false;
-  }
-  args.ssbos.push_back(tiles_binding);
-  args.ssbos.push_back(rt_buffer_binding(8, scene->triangle_smooth_normal_buffer));
-  args.ssbos.push_back(rt_buffer_binding(9, scene->triangle_local_position_buffer));
-  args.ssbos.push_back(rt_buffer_binding(10, scene->emissive_light_buffer));
-  BufferBinding light_binding;
-  if (params.light_buf != nullptr) {
-    if (!storage_buffer_binding(light_binding, 11, params.light_buf)) {
-      return false;
-    }
-  }
-  else {
-    /* The kernel requires a bound buffer; reuse the emissive light buffer as inert filler when
-     * the caller has no light list (light_count is 0 in that case). */
-    light_binding = rt_buffer_binding(11, scene->emissive_light_buffer);
-  }
-  args.ssbos.push_back(light_binding);
-
-  args.images.push_back(sampled_binding(16 + 0, params.ray_data_tx));
-  args.images.push_back(sampled_binding(16 + 1, params.depth_tx));
-  args.images.push_back(sampled_binding(16 + 2, params.gbuf_header_tx, /*arrayed=*/true));
-  args.images.push_back(sampled_binding(16 + 3, params.gbuf_normal_tx, /*arrayed=*/true));
-  args.images.push_back(sampled_binding(16 + 4, params.screen_continuation_tx));
-  if (params.world_probe_tx != nullptr) {
-    args.images.push_back(
-        sampled_binding(80, params.world_probe_tx, /*arrayed=*/true, /*linear=*/true));
-  }
-  else {
-    /* The kernel declares sampler2DArray; bind the backend dummy as inert filler. The probe is
-     * only sampled when the use_environment flags are set, which requires a real probe. */
-    args.images.push_back(dummy_sampled_binding(80));
-  }
-
-  args.images.push_back(storage_binding(40 + 5, params.ray_time_tx));
-  args.images.push_back(storage_binding(40 + 6, params.ray_radiance_tx));
-  args.images.push_back(storage_binding(40 + 7, params.hit_albedo_tx));
-  args.images.push_back(storage_binding(40 + 8, params.hit_material_tx));
-  args.images.push_back(storage_binding(40 + 9, params.hit_normal_tx));
-  args.images.push_back(storage_binding(40 + 10, params.hit_position_tx));
-  args.images.push_back(storage_binding(40 + 11, params.hit_identity_tx));
-  args.images.push_back(storage_binding(40 + 12, params.hit_barycentric_tx));
-  args.images.push_back(storage_binding(40 + 13, params.hit_world_position_tx));
-  args.images.push_back(storage_binding(40 + 14, params.hit_throughput_tx));
-  args.images.push_back(storage_binding(40 + 15, params.layered_receiver_ray_time_tx));
-  args.images.push_back(storage_binding(40 + 16, params.layered_receiver_ray_radiance_tx));
-  args.images.push_back(storage_binding(40 + 17, params.layered_receiver_albedo_tx));
-  args.images.push_back(storage_binding(40 + 18, params.layered_receiver_material_tx));
-  args.images.push_back(storage_binding(40 + 19, params.layered_receiver_normal_tx));
-  args.images.push_back(storage_binding(40 + 20, params.layered_receiver_position_tx));
-  args.images.push_back(storage_binding(40 + 21, params.layered_receiver_identity_tx));
-  args.images.push_back(storage_binding(40 + 22, params.layered_receiver_barycentric_tx));
-  args.images.push_back(storage_binding(40 + 23, params.layered_receiver_world_position_tx));
-  args.images.push_back(storage_binding(40 + 24, params.layered_receiver_throughput_tx));
-  args.images.push_back(storage_binding(40 + 25, params.transmission_receiver_ray_time_tx));
-  args.images.push_back(storage_binding(40 + 26, params.transmission_receiver_ray_radiance_tx));
-  args.images.push_back(storage_binding(40 + 27, params.transmission_receiver_albedo_tx));
-  args.images.push_back(storage_binding(40 + 28, params.transmission_receiver_material_tx));
-  args.images.push_back(storage_binding(40 + 29, params.transmission_receiver_normal_tx));
-  args.images.push_back(storage_binding(40 + 30, params.transmission_receiver_position_tx));
-  args.images.push_back(storage_binding(40 + 31, params.transmission_receiver_identity_tx));
-  args.images.push_back(storage_binding(40 + 32, params.transmission_receiver_barycentric_tx));
-  args.images.push_back(
-      storage_binding(40 + 33, params.transmission_receiver_world_position_tx));
-  args.images.push_back(storage_binding(40 + 34, params.transmission_receiver_throughput_tx));
-  args.images.push_back(storage_binding(75, params.hit_emission_replay_tx));
-  args.images.push_back(storage_binding(76, params.layered_receiver_emission_replay_tx));
-  args.images.push_back(storage_binding(77, params.transmission_receiver_emission_replay_tx));
-
-  VKStorageBuffer *dispatch_ssbo = static_cast<VKStorageBuffer *>(params.dispatch_buf);
-  dispatch_ssbo->ensure_allocated();
-  args.indirect_buffer = dispatch_ssbo->vk_handle();
-  if (args.indirect_buffer == VK_NULL_HANDLE) {
-    return false;
-  }
-
-  /* The trace and its receiver gathers have no intervening render-graph work. Record them in
-   * one batch with GPU barriers instead of waiting for the primary trace on the CPU first. */
-  if (params.secondary_gi &&
-      (params.reflected_receiver_gi_tx == nullptr || params.layered_receiver_gi_tx == nullptr ||
-       params.transmission_receiver_gi_tx == nullptr || !raytrace_scene_shadow_batch_begin(scene)))
-  {
-    return false;
-  }
-  if (!dispatch_kernel(scene, NuruKernel::TRACE, args, /*allow_batch=*/params.secondary_gi)) {
-    if (params.secondary_gi) {
-      raytrace_scene_shadow_batch_end(scene);
-    }
-    return false;
-  }
-  if (!params.secondary_gi) {
-    return true;
-  }
-
-  HardwareReceiverGIUniforms gi_uniforms = {};
-  gi_uniforms.samples_lights_environment_seed = int4(
-      std::clamp(params.secondary_gi_samples, 1, 64),
-      params.light_buf != nullptr ? std::max(params.light_count, 0) : 0,
-      params.use_environment && params.world_probe_tx != nullptr ? 1 : 0,
-      params.closure_index);
-  gi_uniforms.world_probe_atlas_coord = params.world_probe_atlas_coord;
-  gi_uniforms.sampling_rand = params.sampling_rand;
-  KernelArgs gi_args;
-  gi_args.uniforms_data = &gi_uniforms;
-  gi_args.uniforms_size = sizeof(gi_uniforms);
-  gi_args.tlas = args.tlas;
-  gi_args.indirect_buffer = args.indirect_buffer;
-  gi_args.ssbos = {rt_buffer_binding(2, scene->emissive_radiance_buffer),
-                   rt_buffer_binding(3, scene->diffuse_albedo_buffer),
-                   rt_buffer_binding(4, scene->triangle_normal_buffer),
-                   rt_buffer_binding(5, scene->triangle_normal_range_buffer)};
-  tiles_binding.binding = 6;
-  light_binding.binding = 7;
-  gi_args.ssbos.push_back(tiles_binding);
-  gi_args.ssbos.push_back(light_binding);
-  struct Receiver {
-    gpu::Texture *position, *normal, *identity, *output;
-  };
-  const Receiver receivers[] = {
-      {params.hit_world_position_tx, params.hit_normal_tx, params.hit_identity_tx,
-       params.reflected_receiver_gi_tx},
-      {params.layered_receiver_world_position_tx, params.layered_receiver_normal_tx,
-       params.layered_receiver_identity_tx, params.layered_receiver_gi_tx},
-      {params.transmission_receiver_world_position_tx, params.transmission_receiver_normal_tx,
-       params.transmission_receiver_identity_tx, params.transmission_receiver_gi_tx}};
-  bool success = true;
-  for (const Receiver &receiver : receivers) {
-    gi_args.images = {sampled_binding(16, receiver.position),
-                     sampled_binding(17, receiver.normal),
-                     sampled_binding(18, receiver.identity),
-                     params.world_probe_tx != nullptr ?
-                         sampled_binding(19, params.world_probe_tx, true, true) :
-                         dummy_sampled_binding(19),
-                     storage_binding(40, receiver.output)};
-    if (!dispatch_kernel(scene, NuruKernel::RECEIVER_GI, gi_args, /*allow_batch=*/true)) {
-      success = false;
-      break;
-    }
-    gi_uniforms.samples_lights_environment_seed.w += 17;
-  }
-  const bool submitted = raytrace_scene_shadow_batch_end(scene);
-  return success && submitted;
 }
 
 bool raytrace_scene_shadow_batch_begin(GPUHardwareRaytraceScene *scene)
@@ -4767,23 +3920,21 @@ bool raytrace_scene_trace_directional_shadow(
       params.world_position_receiver ? 3 : params.use_prepass_receiver ? (params.prepass_normal_tx ? 1 : 2) : 0);
   uniforms.light_direction_bias = float4(params.light_direction,
                                          std::max(params.normal_bias, 0.0f));
-  /* Nuru: `shadow_params.z` = Color Intensity (0..1), `.w` = Photons intensity (0..10). */
   uniforms.shadow_params = float4(std::max(params.shadow_angle, 0.0f),
                                   float(std::max(params.sample_count, 1)),
                                   std::clamp(params.color_intensity, 0.0f, 1.0f),
-                                  std::max(params.photons_intensity, 0.0f));
-  /* Nuru: `.y` = caustic toggle, `.w` = transparent-shadow blend (float bits). */
+                                  0.0f);
   uniforms.world_sun_slot_pad = int4(
       params.world_sun_slot,
-      params.use_caustics ? 1 : 0,
+      int(params.sample_index),
       gpu_vulkan_shadow_transparency_bits(scene->shadow_terminator_max_cutoff),
       gpu_vulkan_shadow_transparency_bits(params.shadow_transparency));
-  uniforms.sampling_rand = params.sampling_rand;
   const uint32_t classify_flags = uint32_t(params.classify_shadow) |
                                   (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
                                   (params.use_receiver_surface_depth ? 4u : 0u);
   uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
-                                  uint32_t(scene->has_shadow_alpha));
+                                  uint32_t(scene->has_shadow_alpha) |
+                                      (scene->has_transmissive_shadow_geometry ? 2u : 0u));
 
   KernelArgs args;
   args.uniforms_data = &uniforms;
@@ -4800,7 +3951,8 @@ bool raytrace_scene_trace_directional_shadow(
     if (params.world_sun_slot >= 0) {
       return false;
     }
-    sunlight_binding = rt_buffer_binding(2, scene->emissive_radiance_buffer);
+    /* Slot -1 reads the light direction from the uniform. Keep the unused descriptor bound. */
+    sunlight_binding = rt_buffer_binding(2, scene->material_proxy_buffer);
   }
   args.ssbos.push_back(sunlight_binding);
   args.ssbos.push_back(rt_buffer_binding(3, scene->material_proxy_buffer));
@@ -4840,7 +3992,7 @@ bool raytrace_scene_trace_directional_shadow(
   /* Opt-in approximation for the opaque primary sun pass. Full-disk sampling is needed by
    * independent cast classification, transparent shadow transport and secondary receivers. */
   if (env_flag_enabled("BLENDER_EEVEE_HWRT_SOFT_TERMINATOR") &&
-      !capture_tint && !params.use_caustics && !params.world_position_receiver &&
+      !capture_tint && !params.world_position_receiver &&
       params.shadow_overlap_tx == nullptr && params.shadow_angle > 0.04f &&
       !scene->has_shadow_alpha && !scene->has_transmissive_shadow_geometry &&
       kernel_pipeline_get(NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR).pipeline != VK_NULL_HANDLE)
@@ -4848,181 +4000,6 @@ bool raytrace_scene_trace_directional_shadow(
     kernel = NuruKernel::DIRECTIONAL_SHADOW_SOFT_TERMINATOR;
   }
   return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
-}
-
-bool raytrace_scene_trace_directional_hit_shadow(
-    GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceDirectionalHitShadowParams &params)
-{
-  if (scene == nullptr || scene->top_level_acceleration_structure == VK_NULL_HANDLE ||
-      params.hit_normal_tx == nullptr || params.hit_world_position_tx == nullptr ||
-      params.hit_identity_tx == nullptr || params.shadow_visibility_tx == nullptr ||
-      params.dispatch_buf == nullptr || params.tiles_coord_buf == nullptr)
-  {
-    return false;
-  }
-
-  if (!GPU_hardware_raytracing_support()) {
-    return false;
-  }
-
-  HardwareShadowUniforms uniforms = {};
-  uniforms.resolution_layer = int4(params.tracing_resolution.x,
-                                   params.tracing_resolution.y,
-                                   std::max(params.shadow_layer, 0),
-                                   0);
-  uniforms.light_direction_bias = float4(params.light_direction,
-                                         std::max(params.normal_bias, 0.0f));
-  uniforms.shadow_params = float4(std::max(params.shadow_angle, 0.0f),
-                                  float(std::max(params.sample_count, 1)),
-                                  std::clamp(params.color_intensity, 0.0f, 1.0f),
-                                  std::max(params.photons_intensity, 0.0f));
-  uniforms.world_sun_slot_pad = int4(
-      params.world_sun_slot,
-      params.use_caustics ? 1 : 0,
-      0,
-      gpu_vulkan_shadow_transparency_bits(params.shadow_transparency));
-  uniforms.sampling_rand = params.sampling_rand;
-  uniforms.shadow_options = uint4(params.shadow_link_mask, 0u,
-                                  uint32_t(scene->has_shadow_alpha));
-
-  KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
-  args.tlas = scene->top_level_acceleration_structure;
-
-  BufferBinding sunlight_binding;
-  if (params.world_sunlight_direction_buf != nullptr) {
-    if (!storage_buffer_binding(sunlight_binding, 2, params.world_sunlight_direction_buf)) {
-      return false;
-    }
-  }
-  else {
-    if (params.world_sun_slot >= 0) {
-      return false;
-    }
-    sunlight_binding = rt_buffer_binding(2, scene->emissive_radiance_buffer);
-  }
-  args.ssbos.push_back(sunlight_binding);
-  BufferBinding tiles_binding;
-  if (!storage_buffer_binding(tiles_binding, 3, params.tiles_coord_buf)) {
-    return false;
-  }
-  args.ssbos.push_back(tiles_binding);
-  args.ssbos.push_back(rt_buffer_binding(4, scene->triangle_normal_buffer));
-  args.ssbos.push_back(rt_buffer_binding(5, scene->triangle_normal_range_buffer));
-  args.ssbos.push_back(rt_buffer_binding(6, scene->material_proxy_buffer));
-  args.ssbos.push_back(rt_buffer_binding(7, scene->triangle_smooth_normal_buffer));
-
-  args.ssbos.push_back(rt_buffer_binding(8, scene->triangle_local_position_buffer));
-  args.ssbos.push_back(rt_buffer_binding(9, scene->shadow_object_transform_buffer));
-  args.ssbos.push_back(rt_buffer_binding(10, scene->shadow_caster_buffer));
-  args.ssbos.push_back(rt_buffer_binding(11, scene->shadow_uv_buffer));
-  args.ssbos.push_back(rt_buffer_binding(12, scene->shadow_alpha_buffer));
-
-  args.images.push_back(sampled_binding(16 + 0, params.hit_normal_tx));
-  args.images.push_back(sampled_binding(16 + 1, params.hit_world_position_tx));
-  args.images.push_back(sampled_binding(16 + 2, params.hit_identity_tx));
-  args.images.push_back(storage_binding(40 + 3, params.shadow_visibility_tx, /*arrayed=*/true));
-
-  VKStorageBuffer *dispatch_ssbo = static_cast<VKStorageBuffer *>(params.dispatch_buf);
-  dispatch_ssbo->ensure_allocated();
-  args.indirect_buffer = dispatch_ssbo->vk_handle();
-  if (args.indirect_buffer == VK_NULL_HANDLE) {
-    return false;
-  }
-
-  return dispatch_kernel(scene, NuruKernel::DIRECTIONAL_HIT_SHADOW, args, /*allow_batch=*/true);
-}
-
-bool raytrace_scene_trace_environment_visibility(
-    GPUHardwareRaytraceScene *scene, const GPUHardwareRaytraceEnvironmentVisibilityParams &params)
-{
-  if (scene == nullptr || scene->top_level_acceleration_structure == VK_NULL_HANDLE ||
-      params.depth_tx == nullptr || params.gbuf_header_tx == nullptr ||
-      params.gbuf_normal_tx == nullptr || params.environment_visibility_tx == nullptr)
-  {
-    return false;
-  }
-
-  if (!GPU_hardware_raytracing_support()) {
-    return false;
-  }
-
-  HardwareEnvironmentVisibilityUniforms uniforms = {};
-  uniforms.viewinv = params.viewinv;
-  uniforms.wininv = params.wininv;
-  uniforms.resolution_samples = int4(
-      params.full_resolution.x, params.full_resolution.y, std::max(params.sample_count, 1), 0);
-  uniforms.normal_bias_pad = float4(
-      std::max(params.normal_bias, 0.0f), float(std::max(params.sample_count, 1)), 0.0f, 0.0f);
-  uniforms.sampling_rand = params.sampling_rand;
-
-  KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
-  args.tlas = scene->top_level_acceleration_structure;
-
-  args.images.push_back(sampled_binding(16 + 0, params.depth_tx));
-  args.images.push_back(sampled_binding(16 + 1, params.gbuf_header_tx, /*arrayed=*/true));
-  args.images.push_back(sampled_binding(16 + 2, params.gbuf_normal_tx, /*arrayed=*/true));
-  args.images.push_back(storage_binding(40 + 3, params.environment_visibility_tx));
-
-  args.group_count = int3((std::max(params.full_resolution.x, 1) + 7) / 8,
-                          (std::max(params.full_resolution.y, 1) + 7) / 8,
-                          1);
-
-  return dispatch_kernel(scene, NuruKernel::ENVIRONMENT_VISIBILITY, args, /*allow_batch=*/false);
-}
-
-bool raytrace_scene_trace_hit_environment_visibility(
-    GPUHardwareRaytraceScene *scene,
-    const GPUHardwareRaytraceHitEnvironmentVisibilityParams &params)
-{
-  if (scene == nullptr || scene->top_level_acceleration_structure == VK_NULL_HANDLE ||
-      params.hit_normal_tx == nullptr || params.hit_world_position_tx == nullptr ||
-      params.environment_visibility_tx == nullptr || params.dispatch_buf == nullptr ||
-      params.tiles_coord_buf == nullptr)
-  {
-    return false;
-  }
-
-  if (!GPU_hardware_raytracing_support()) {
-    return false;
-  }
-
-  HardwareEnvironmentVisibilityUniforms uniforms = {};
-  uniforms.resolution_samples = int4(params.tracing_resolution.x,
-                                     params.tracing_resolution.y,
-                                     std::max(params.sample_count, 1),
-                                     0);
-  uniforms.normal_bias_pad = float4(
-      std::max(params.normal_bias, 0.0f), float(std::max(params.sample_count, 1)), 0.0f, 0.0f);
-  uniforms.sampling_rand = params.sampling_rand;
-
-  KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
-  args.tlas = scene->top_level_acceleration_structure;
-
-  BufferBinding tiles_binding;
-  if (!storage_buffer_binding(tiles_binding, 2, params.tiles_coord_buf)) {
-    return false;
-  }
-  args.ssbos.push_back(tiles_binding);
-
-  args.images.push_back(sampled_binding(16 + 0, params.hit_normal_tx));
-  args.images.push_back(sampled_binding(16 + 1, params.hit_world_position_tx));
-  args.images.push_back(storage_binding(40 + 2, params.environment_visibility_tx));
-
-  VKStorageBuffer *dispatch_ssbo = static_cast<VKStorageBuffer *>(params.dispatch_buf);
-  dispatch_ssbo->ensure_allocated();
-  args.indirect_buffer = dispatch_ssbo->vk_handle();
-  if (args.indirect_buffer == VK_NULL_HANDLE) {
-    return false;
-  }
-
-  return dispatch_kernel(
-      scene, NuruKernel::HIT_ENVIRONMENT_VISIBILITY, args, /*allow_batch=*/false);
 }
 
 bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
@@ -5052,19 +4029,17 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
   uniforms.light_y_axis_size_y = float4(params.light_y_axis, std::max(params.area_size_y, 0.0f));
   uniforms.shadow_offset_scale = float4(params.shadow_offset,
                                         std::max(params.area_shadow_scale, 0.0f));
-  /* Nuru: `normal_bias_pad.z` carries the caustic-shadow toggle (0/1), `.w` the Color
-   * Intensity slider (0..1). `caustic_params.x` carries the Photons intensity (0..10). */
   uniforms.normal_bias_pad = float4(params.influence_radius,
                                     float(std::max(params.sample_count, 1)),
-                                    params.use_caustics ? 1.0f : 0.0f,
+                                    float(params.sample_index),
                                     std::clamp(params.color_intensity, 0.0f, 1.0f));
-  uniforms.sampling_rand = params.sampling_rand;
   const uint32_t classify_flags = uint32_t(params.classify_shadow) |
                                   (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
                                   (params.use_receiver_surface_depth ? 4u : 0u);
   uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
-                                  uint32_t(scene->has_shadow_alpha));
-  uniforms.caustic_params = float4(std::max(params.photons_intensity, 0.0f),
+                                  uint32_t(scene->has_shadow_alpha) |
+                                      (scene->has_transmissive_shadow_geometry ? 2u : 0u));
+  uniforms.receiver_params = float4(0.0f,
                                    std::clamp(params.shadow_transparency, 0.0f, 1.0f),
                                    scene->shadow_terminator_max_cutoff,
                                    params.world_position_receiver ? 3.0f : params.use_prepass_receiver ? (params.prepass_normal_tx ? 1.0f : 2.0f) : 0.0f);
@@ -5113,723 +4088,10 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
   return dispatch_kernel(scene, kernel, args, /*allow_batch=*/!capture_tint || params.tint.allow_batch);
 }
 
-bool raytrace_scene_trace_local_hit_shadow(GPUHardwareRaytraceScene *scene,
-                                           const GPUHardwareRaytraceLocalHitShadowParams &params)
-{
-  if (scene == nullptr || scene->top_level_acceleration_structure == VK_NULL_HANDLE ||
-      params.hit_normal_tx == nullptr || params.hit_world_position_tx == nullptr ||
-      params.hit_identity_tx == nullptr || params.shadow_visibility_tx == nullptr ||
-      params.dispatch_buf == nullptr || params.tiles_coord_buf == nullptr)
-  {
-    return false;
-  }
-
-  if (!GPU_hardware_raytracing_support()) {
-    return false;
-  }
-
-  HardwareLocalShadowUniforms uniforms = {};
-  uniforms.resolution_layer_type = int4(params.tracing_resolution.x,
-                                        params.tracing_resolution.y,
-                                        std::max(params.shadow_layer, 0),
-                                        int(params.light_type));
-  uniforms.light_position_radius = float4(params.light_position,
-                                          std::max(params.shadow_radius, 0.0f));
-  uniforms.light_x_axis_size_x = float4(params.light_x_axis, std::max(params.area_size_x, 0.0f));
-  uniforms.light_y_axis_size_y = float4(params.light_y_axis, std::max(params.area_size_y, 0.0f));
-  uniforms.shadow_offset_scale = float4(params.shadow_offset,
-                                        std::max(params.area_shadow_scale, 0.0f));
-  uniforms.normal_bias_pad = float4(std::max(params.normal_bias, 0.0f),
-                                    float(std::max(params.sample_count, 1)),
-                                    params.use_caustics ? 1.0f : 0.0f,
-                                    std::clamp(params.color_intensity, 0.0f, 1.0f));
-  uniforms.sampling_rand = params.sampling_rand;
-  uniforms.shadow_options = uint4(params.shadow_link_mask, 0u,
-                                  uint32_t(scene->has_shadow_alpha));
-  uniforms.caustic_params = float4(std::max(params.photons_intensity, 0.0f),
-                                   std::clamp(params.shadow_transparency, 0.0f, 1.0f),
-                                   0.0f,
-                                   0.0f);
-
-  KernelArgs args;
-  args.uniforms_data = &uniforms;
-  args.uniforms_size = sizeof(uniforms);
-  args.tlas = scene->top_level_acceleration_structure;
-
-  BufferBinding tiles_binding;
-  if (!storage_buffer_binding(tiles_binding, 2, params.tiles_coord_buf)) {
-    return false;
-  }
-  args.ssbos.push_back(tiles_binding);
-  args.ssbos.push_back(rt_buffer_binding(3, scene->triangle_normal_buffer));
-  args.ssbos.push_back(rt_buffer_binding(4, scene->triangle_normal_range_buffer));
-  args.ssbos.push_back(rt_buffer_binding(5, scene->material_proxy_buffer));
-  args.ssbos.push_back(rt_buffer_binding(6, scene->triangle_smooth_normal_buffer));
-
-  args.ssbos.push_back(rt_buffer_binding(8, scene->triangle_local_position_buffer));
-  args.ssbos.push_back(rt_buffer_binding(9, scene->shadow_object_transform_buffer));
-  args.ssbos.push_back(rt_buffer_binding(10, scene->shadow_caster_buffer));
-  args.ssbos.push_back(rt_buffer_binding(11, scene->shadow_uv_buffer));
-  args.ssbos.push_back(rt_buffer_binding(12, scene->shadow_alpha_buffer));
-
-  args.images.push_back(sampled_binding(16 + 0, params.hit_normal_tx));
-  args.images.push_back(sampled_binding(16 + 1, params.hit_world_position_tx));
-  args.images.push_back(sampled_binding(16 + 2, params.hit_identity_tx));
-  args.images.push_back(storage_binding(40 + 3, params.shadow_visibility_tx, /*arrayed=*/true));
-
-  VKStorageBuffer *dispatch_ssbo = static_cast<VKStorageBuffer *>(params.dispatch_buf);
-  dispatch_ssbo->ensure_allocated();
-  args.indirect_buffer = dispatch_ssbo->vk_handle();
-  if (args.indirect_buffer == VK_NULL_HANDLE) {
-    return false;
-  }
-
-  return dispatch_kernel(scene, NuruKernel::LOCAL_HIT_SHADOW, args, /*allow_batch=*/true);
-}
-
-/** \} */
-
-/* -------------------------------------------------------------------- */
-/** \name OIDN denoise
- * \{ */
-
-#ifdef WITH_OPENIMAGEDENOISE
-
-struct OIDNUniforms {
-  uint32_t extent_x;
-  uint32_t extent_y;
-  uint32_t use_albedo;
-  uint32_t use_normal;
-};
-
-struct OIDNInteropCache {
-  OIDNDevice device = nullptr;
-  OIDNFilter filter = nullptr;
-  bool filter_use_albedo = false;
-  bool filter_use_normal = false;
-  int filter_quality = -1;
-  int filter_prefilter = -1;
-  bool device_is_cpu = false;
-  RTBuffer color_buffer;
-  RTBuffer albedo_buffer;
-  RTBuffer normal_buffer;
-  RTBuffer output_buffer;
-  OIDNBuffer oidn_color = nullptr;
-  OIDNBuffer oidn_albedo = nullptr;
-  OIDNBuffer oidn_normal = nullptr;
-  OIDNBuffer oidn_output = nullptr;
-  size_t oidn_buffer_size = 0;
-  /* True when the OIDN buffers are imports of the Vulkan allocations (zero copy). False means
-   * separate OIDN staging buffers fed through mapped-memory copies. */
-  bool buffers_shared = false;
-};
-
-static OIDNInteropCache &oidn_interop_cache()
-{
-  static OIDNInteropCache cache;
-  return cache;
-}
-
-static bool oidn_report_error(OIDNDevice device, const char *context)
-{
-  const char *error_message = nullptr;
-  if (oidnGetDeviceError(device, &error_message) != OIDN_ERROR_NONE) {
-    fprintf(stderr,
-            "EEVEE OIDN %s failed: %s\n",
-            context,
-            error_message != nullptr ? error_message : "unknown error");
-    return true;
-  }
-  return false;
-}
-
-static bool oidn_perf_logging_enabled()
-{
-  return env_flag_enabled("BLENDER_EEVEE_HWRT_PERF");
-}
-
-static int oidn_quality_from_nuru(const int quality)
-{
-#  if OIDN_VERSION_MAJOR >= 2
-  /* Metal-parity mapping of `RaytraceEEVEE.denoise_quality`:
-   * HIGH = 1, BALANCED = 2 (default), FAST = 3. */
-  switch (quality) {
-    case 1:
-      return OIDN_QUALITY_HIGH;
-    case 3:
-      return OIDN_QUALITY_FAST;
-    case 2:
-    default:
-      return OIDN_QUALITY_BALANCED;
-  }
-#  else
-  (void)quality;
-  return 0;
-#  endif
-}
-
-static void free_oidn_buffers(OIDNInteropCache &cache)
-{
-  for (OIDNBuffer *oidn_buffer :
-       {&cache.oidn_color, &cache.oidn_albedo, &cache.oidn_normal, &cache.oidn_output})
-  {
-    if (*oidn_buffer != nullptr) {
-      oidnReleaseBuffer(*oidn_buffer);
-      *oidn_buffer = nullptr;
-    }
-  }
-  rt_buffer_free(cache.color_buffer);
-  rt_buffer_free(cache.albedo_buffer);
-  rt_buffer_free(cache.normal_buffer);
-  rt_buffer_free(cache.output_buffer);
-  cache.oidn_buffer_size = 0;
-}
-
-static bool ensure_oidn_device(OIDNInteropCache &cache, const bool use_gpu)
-{
-  if (cache.device != nullptr && cache.device_is_cpu == !use_gpu) {
-    return true;
-  }
-  if (cache.device != nullptr) {
-    if (cache.filter != nullptr) {
-      oidnReleaseFilter(cache.filter);
-      cache.filter = nullptr;
-    }
-    /* Buffers (including the Vulkan side of shared imports) are tied to the device. */
-    free_oidn_buffers(cache);
-    oidnReleaseDevice(cache.device);
-    cache.device = nullptr;
-  }
-  cache.device = oidnNewDevice(use_gpu ? OIDN_DEVICE_TYPE_DEFAULT : OIDN_DEVICE_TYPE_CPU);
-  if (cache.device == nullptr) {
-    return false;
-  }
-  oidnCommitDevice(cache.device);
-  if (oidn_report_error(cache.device, "device commit")) {
-    oidnReleaseDevice(cache.device);
-    cache.device = nullptr;
-    return false;
-  }
-  cache.device_is_cpu = !use_gpu;
-  cache.filter_quality = -1;
-  return true;
-}
-
-static bool ensure_oidn_filter(OIDNInteropCache &cache,
-                               const bool use_albedo,
-                               const bool use_normal,
-                               const int quality,
-                               const int prefilter)
-{
-  if (cache.filter != nullptr && cache.filter_use_albedo == use_albedo &&
-      cache.filter_use_normal == use_normal && cache.filter_quality == quality &&
-      cache.filter_prefilter == prefilter)
-  {
-    return true;
-  }
-  if (cache.filter != nullptr) {
-    oidnReleaseFilter(cache.filter);
-    cache.filter = nullptr;
-  }
-  cache.filter = oidnNewFilter(cache.device, "RT");
-  if (cache.filter == nullptr) {
-    return false;
-  }
-  oidnSetFilterBool(cache.filter, "hdr", true);
-  oidnSetFilterBool(cache.filter, "srgb", false);
-#  if OIDN_VERSION_MAJOR >= 2
-  oidnSetFilterInt(cache.filter, "quality", oidn_quality_from_nuru(quality));
-#  endif
-  /* Metal-parity: guides are treated as clean unless the FAST prefilter (= 2) is selected. */
-  oidnSetFilterBool(cache.filter, "cleanAux", prefilter != 2);
-  cache.filter_use_albedo = use_albedo;
-  cache.filter_use_normal = use_normal;
-  cache.filter_quality = quality;
-  cache.filter_prefilter = prefilter;
-  return true;
-}
-
-/* Ensure a Vulkan buffer and its zero-copy OIDN import as one unit. */
-static bool ensure_oidn_plane_shared(OIDNInteropCache &cache,
-                                     RTBuffer &rt_buffer,
-                                     OIDNBuffer &oidn_buffer,
-                                     const size_t size)
-{
-  if (rt_buffer.buffer != VK_NULL_HANDLE && rt_buffer.external_memory != VK_NULL_HANDLE &&
-      rt_buffer.size >= size && oidn_buffer != nullptr)
-  {
-    return true;
-  }
-  if (oidn_buffer != nullptr) {
-    oidnReleaseBuffer(oidn_buffer);
-    oidn_buffer = nullptr;
-  }
-  rt_buffer_free(rt_buffer);
-  if (!rt_external_buffer_create(rt_buffer, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
-    return false;
-  }
-#  ifdef _WIN32
-  void *handle = rt_external_buffer_export_win32(rt_buffer);
-  if (handle == nullptr) {
-    rt_buffer_free(rt_buffer);
-    return false;
-  }
-  oidn_buffer = oidnNewSharedBufferFromWin32Handle(cache.device,
-                                                   OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32,
-                                                   handle,
-                                                   /*name=*/nullptr,
-                                                   rt_buffer.size);
-  if (oidn_buffer == nullptr) {
-    CloseHandle(handle);
-    (void)oidn_report_error(cache.device, "shared buffer import");
-    rt_buffer_free(rt_buffer);
-    return false;
-  }
-  /* NT handles are not adopted by the importer; keep ours open for the import's lifetime and
-   * close it in `rt_buffer_free`. */
-  rt_buffer.external_handle = handle;
-#  else
-  const int fd = rt_external_buffer_export_fd(rt_buffer);
-  if (fd < 0) {
-    rt_buffer_free(rt_buffer);
-    return false;
-  }
-  oidn_buffer = oidnNewSharedBufferFromFD(
-      cache.device, OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD, fd, rt_buffer.size);
-  if (oidn_buffer == nullptr) {
-    /* Import failed: ownership of the fd was not transferred. */
-    close(fd);
-    (void)oidn_report_error(cache.device, "shared buffer import");
-    rt_buffer_free(rt_buffer);
-    return false;
-  }
-#  endif
-  return true;
-}
-
-static bool ensure_oidn_buffers(OIDNInteropCache &cache,
-                                const size_t buffer_size,
-                                const bool use_albedo,
-                                const bool use_normal)
-{
-  /* Prefer importing the Vulkan allocations straight into OIDN's GPU device (CUDA on NVIDIA).
-   * The filter then reads/writes the packed planes in place; the copy path below moves
-   * ~4 x extent x 12 bytes across mapped memory every denoise call. On Windows the staging
-   * path is doubly pathological: the pack kernel's GPU writes into snooped host-cached memory
-   * measured ~53 ms per call at 480x270 (EMERALD perf evidence), so zero-copy import is the
-   * required form on both Vulkan platforms. */
-  const VKDevice &device = VKBackend::get().device;
-  bool want_shared = !cache.device_is_cpu && device.extensions_get().external_memory;
-  if (want_shared) {
-    const int external_types = oidnGetDeviceInt(cache.device, "externalMemoryTypes");
-    (void)oidnGetDeviceError(cache.device, nullptr); /* Clear error from unknown parameter. */
-#  ifdef _WIN32
-    want_shared = (external_types & OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32) != 0;
-#  else
-    want_shared = (external_types & OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD) != 0;
-#  endif
-  }
-
-  if (want_shared != cache.buffers_shared) {
-    free_oidn_buffers(cache);
-    cache.buffers_shared = want_shared;
-  }
-
-  if (want_shared) {
-    bool ok = ensure_oidn_plane_shared(cache, cache.color_buffer, cache.oidn_color, buffer_size) &&
-              ensure_oidn_plane_shared(cache, cache.output_buffer, cache.oidn_output, buffer_size);
-    if (ok && use_albedo) {
-      ok = ensure_oidn_plane_shared(cache, cache.albedo_buffer, cache.oidn_albedo, buffer_size);
-    }
-    if (ok && use_normal) {
-      ok = ensure_oidn_plane_shared(cache, cache.normal_buffer, cache.oidn_normal, buffer_size);
-    }
-    if (ok) {
-      cache.oidn_buffer_size = buffer_size;
-      return true;
-    }
-    /* Import not available after all: fall back to staging copies. */
-    free_oidn_buffers(cache);
-    cache.buffers_shared = false;
-  }
-
-  auto ensure_vk = [](RTBuffer &buffer, const size_t size) {
-    if (buffer.buffer != VK_NULL_HANDLE && buffer.external_memory == VK_NULL_HANDLE &&
-        buffer.size >= size)
-    {
-      return true;
-    }
-    rt_buffer_free(buffer);
-    /* Host-cached: `oidnWriteBuffer` reads these mapped pointers back; write-combined memory
-     * makes those reads pathologically slow. */
-    return rt_buffer_create(buffer,
-                            size,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                            /*host_visible=*/true,
-                            /*host_cached=*/true);
-  };
-  if (!ensure_vk(cache.color_buffer, buffer_size) || !ensure_vk(cache.output_buffer, buffer_size))
-  {
-    return false;
-  }
-  if (use_albedo && !ensure_vk(cache.albedo_buffer, buffer_size)) {
-    return false;
-  }
-  if (use_normal && !ensure_vk(cache.normal_buffer, buffer_size)) {
-    return false;
-  }
-
-  if (cache.oidn_buffer_size < buffer_size || cache.oidn_color == nullptr) {
-    if (cache.oidn_color != nullptr) {
-      oidnReleaseBuffer(cache.oidn_color);
-    }
-    if (cache.oidn_output != nullptr) {
-      oidnReleaseBuffer(cache.oidn_output);
-    }
-    /* Albedo/normal must be resized together with color/output, otherwise a later
-     * `oidnWriteBuffer(..., buffer_size, ...)` targets a stale smaller buffer. */
-    if (cache.oidn_albedo != nullptr) {
-      oidnReleaseBuffer(cache.oidn_albedo);
-      cache.oidn_albedo = nullptr;
-    }
-    if (cache.oidn_normal != nullptr) {
-      oidnReleaseBuffer(cache.oidn_normal);
-      cache.oidn_normal = nullptr;
-    }
-    cache.oidn_color = oidnNewBuffer(cache.device, buffer_size);
-    cache.oidn_output = oidnNewBuffer(cache.device, buffer_size);
-    cache.oidn_buffer_size = buffer_size;
-  }
-  if (use_albedo && cache.oidn_albedo == nullptr) {
-    cache.oidn_albedo = oidnNewBuffer(cache.device, buffer_size);
-  }
-  if (use_normal && cache.oidn_normal == nullptr) {
-    cache.oidn_normal = oidnNewBuffer(cache.device, buffer_size);
-  }
-  return cache.oidn_color != nullptr && cache.oidn_output != nullptr &&
-         (!use_albedo || cache.oidn_albedo != nullptr) &&
-         (!use_normal || cache.oidn_normal != nullptr);
-}
-
-#endif /* WITH_OPENIMAGEDENOISE */
-
-bool raytrace_denoise_oidn(const GPUHardwareRaytraceOIDNDenoiseParams &params)
-{
-#ifndef WITH_OPENIMAGEDENOISE
-  (void)params;
-  return false;
-#else
-  if (params.input_radiance_tx == nullptr || params.output_radiance_tx == nullptr ||
-      params.extent.x <= 0 || params.extent.y <= 0)
-  {
-    return false;
-  }
-  VKContext *context = VKContext::get();
-  if (context == nullptr) {
-    return false;
-  }
-
-  const bool use_albedo = params.use_albedo && params.albedo_tx != nullptr;
-  const bool use_normal = params.use_normal && params.normal_tx != nullptr;
-
-  /* `BLENDER_EEVEE_HWRT_OIDN_CPU=1` forces the CPU device for diagnostics (used to isolate
-   * the June 11 CUDA/Vulkan contention wedge). */
-  const bool use_gpu_oidn = params.use_gpu && !env_flag_enabled("BLENDER_EEVEE_HWRT_OIDN_CPU");
-
-  OIDNInteropCache &cache = oidn_interop_cache();
-  if (!ensure_oidn_device(cache, use_gpu_oidn) ||
-      !ensure_oidn_filter(cache, use_albedo, use_normal, params.quality, params.prefilter))
-  {
-    return false;
-  }
-
-  const size_t buffer_size = size_t(params.extent.x) * size_t(params.extent.y) *
-                             sizeof(float) * 3;
-  if (!ensure_oidn_buffers(cache, buffer_size, use_albedo, use_normal)) {
-    return false;
-  }
-
-  const bool perf_logging_enabled = oidn_perf_logging_enabled();
-  const double pack_start_time = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
-  /* Pack-phase breakdown (perf logging only): flush, runner publish, record, fence wait. */
-  double pack_flush_ms = 0.0;
-  double pack_publish_ms = 0.0;
-  double pack_record_ms = 0.0;
-  double pack_gpu_ms = 0.0;
-
-  /* Pack: GPU compute writes the radiance (and aux) into tightly packed float3 buffers. */
-  {
-    OIDNUniforms uniforms = {};
-    uniforms.extent_x = uint32_t(params.extent.x);
-    uniforms.extent_y = uint32_t(params.extent.y);
-    uniforms.use_albedo = use_albedo ? 1u : 0u;
-    uniforms.use_normal = use_normal ? 1u : 0u;
-
-    KernelArgs args;
-    args.uniforms_data = &uniforms;
-    args.uniforms_size = sizeof(uniforms);
-    args.ssbos.push_back(rt_buffer_binding(2, cache.color_buffer));
-    args.ssbos.push_back(
-        rt_buffer_binding(3, use_albedo ? cache.albedo_buffer : cache.color_buffer));
-    args.ssbos.push_back(
-        rt_buffer_binding(4, use_normal ? cache.normal_buffer : cache.color_buffer));
-    args.images.push_back(sampled_binding(16 + 0, params.input_radiance_tx));
-    args.images.push_back(
-        sampled_binding(16 + 1, use_albedo ? params.albedo_tx : params.input_radiance_tx));
-    args.images.push_back(
-        sampled_binding(16 + 2, use_normal ? params.normal_tx : params.input_radiance_tx));
-    args.group_count = int3((params.extent.x + 7) / 8, (params.extent.y + 7) / 8, 1);
-
-    /* Pack must complete before the CPU reads the mapped buffers. The submission-timeline wait
-     * keeps our direct queue submit ordered after the graph's background-thread submits. */
-    std::scoped_lock lock(raytrace_mutex_get());
-    double t_phase = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
-    const TimelineValue pending_timeline = context->flush_render_graph(
-        RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
-    if (perf_logging_enabled) {
-      const double now = BLI_time_now_seconds();
-      pack_flush_ms = (now - t_phase) * 1000.0;
-      t_phase = now;
-    }
-    if (!VKBackend::get().device.wait_for_submission_timeline(pending_timeline)) {
-      return false;
-    }
-    if (perf_logging_enabled) {
-      const double now = BLI_time_now_seconds();
-      pack_publish_ms = (now - t_phase) * 1000.0;
-      t_phase = now;
-    }
-    NuruVKSubmission *submission = submission_begin();
-    if (submission == nullptr) {
-      return false;
-    }
-    if (!record_kernel_dispatch(submission, NuruKernel::OIDN_PACK, args)) {
-      submission_destroy(submission);
-      return false;
-    }
-    if (perf_logging_enabled) {
-      const double now = BLI_time_now_seconds();
-      pack_record_ms = (now - t_phase) * 1000.0;
-      t_phase = now;
-    }
-    if (!submission_end(submission, /*wait=*/true)) {
-      return false;
-    }
-    if (perf_logging_enabled) {
-      pack_gpu_ms = (BLI_time_now_seconds() - t_phase) * 1000.0;
-    }
-  }
-  const double pack_ms = perf_logging_enabled ?
-                             (BLI_time_now_seconds() - pack_start_time) * 1000.0 :
-                             0.0;
-
-  /* Shared (imported) buffers: the pack kernel already wrote the planes OIDN will read.
-   * Staging buffers: copy the mapped planes into the OIDN device. */
-  if (!cache.buffers_shared) {
-    oidnWriteBuffer(cache.oidn_color, 0, buffer_size, cache.color_buffer.mapped);
-    if (use_albedo) {
-      oidnWriteBuffer(cache.oidn_albedo, 0, buffer_size, cache.albedo_buffer.mapped);
-    }
-    if (use_normal) {
-      oidnWriteBuffer(cache.oidn_normal, 0, buffer_size, cache.normal_buffer.mapped);
-    }
-    if (oidn_report_error(cache.device, "buffer upload")) {
-      return false;
-    }
-  }
-
-  const size_t width = size_t(params.extent.x);
-  const size_t height = size_t(params.extent.y);
-
-  /* OptiX denoiser branch (user-selected): same packed planes, same zero-copy allocations,
-   * same pack/unpack pipeline - only the filter engine differs. Requires the shared (imported)
-   * buffers; any unavailability or failure falls through to the OIDN filter below. The CUDA
-   * burst runs under the same queue-mutex + drain contract as the GPU OIDN filter (Xid 109,
-   * see the comment on that block). */
-  bool used_optix = false;
-  const double filter_start_time_optix = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
-#  ifdef WITH_NURU_OPTIX_DENOISER
-  if (params.use_optix_denoiser && cache.buffers_shared && use_gpu_oidn) {
-    VKDevice &device = VKBackend::get().device;
-    std::scoped_lock queue_lock(device.queue_mutex_get());
-    device.wait_for_timeline(device.queue_submitted_timeline_value());
-
-    nuru_optix::DenoiseParams optix_params;
-    optix_params.color = {cache.color_buffer.external_handle, cache.color_buffer.size};
-    optix_params.output = {cache.output_buffer.external_handle, cache.output_buffer.size};
-    if (use_albedo) {
-      optix_params.albedo = {cache.albedo_buffer.external_handle, cache.albedo_buffer.size};
-    }
-    if (use_normal) {
-      optix_params.normal = {cache.normal_buffer.external_handle, cache.normal_buffer.size};
-    }
-    optix_params.width = params.extent.x;
-    optix_params.height = params.extent.y;
-    used_optix = nuru_optix::denoise(optix_params);
-  }
-#  endif
-
-  if (!used_optix) {
-    oidnSetFilterImage(
-        cache.filter, "color", cache.oidn_color, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-    oidnSetFilterImage(
-        cache.filter, "output", cache.oidn_output, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-    if (use_albedo) {
-      oidnSetFilterImage(
-          cache.filter, "albedo", cache.oidn_albedo, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-    }
-    else {
-      oidnUnsetFilterImage(cache.filter, "albedo");
-    }
-    if (use_normal) {
-      oidnSetFilterImage(
-          cache.filter, "normal", cache.oidn_normal, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-    }
-    else {
-      oidnUnsetFilterImage(cache.filter, "normal");
-    }
-
-    oidnCommitFilter(cache.filter);
-    if (oidn_report_error(cache.device, "filter commit")) {
-      return false;
-    }
-  }
-  const double filter_start_time = used_optix ?
-                                       filter_start_time_optix :
-                                       (perf_logging_enabled ? BLI_time_now_seconds() : 0.0);
-  if (used_optix) {
-    /* Filter already ran above; fall through to the unpack. */
-  }
-  else if (use_gpu_oidn) {
-    /* Hand the GPU to the CUDA filter alone. The filter's long non-preemptible kernels starve
-     * concurrently executing Vulkan channels into NVRM Xid 109 CTX SWITCH TIMEOUT (NVIDIA
-     * 595.71 / RTX 5090; June 11 isolation: async + GPU OIDN wedged within minutes while
-     * force-sync + GPU OIDN and async + CPU OIDN were both stable through heavy interactive
-     * stress). A drain alone is not enough — the submission runner can push NEW graph work
-     * onto the queue while the filter runs (wedge #7 reproduced with the plain drain). Hold
-     * the queue mutex across the filter so nothing reaches `vkQueueSubmit` until the CUDA
-     * burst has fully synced, and wait for everything already on the queue under that lock
-     * (safe: completion of submitted work needs no further submissions). */
-    VKDevice &device = VKBackend::get().device;
-    std::scoped_lock queue_lock(device.queue_mutex_get());
-    device.wait_for_timeline(device.queue_submitted_timeline_value());
-    oidnExecuteFilter(cache.filter);
-    if (oidn_report_error(cache.device, "filter execution")) {
-      return false;
-    }
-    oidnSyncDevice(cache.device);
-    if (oidn_report_error(cache.device, "filter sync")) {
-      return false;
-    }
-  }
-  else {
-    oidnExecuteFilter(cache.filter);
-    if (oidn_report_error(cache.device, "filter execution")) {
-      return false;
-    }
-    oidnSyncDevice(cache.device);
-    if (oidn_report_error(cache.device, "filter sync")) {
-      return false;
-    }
-  }
-  const double filter_ms = perf_logging_enabled ?
-                               (BLI_time_now_seconds() - filter_start_time) * 1000.0 :
-                               0.0;
-
-  if (!cache.buffers_shared) {
-    oidnReadBuffer(cache.oidn_output, 0, buffer_size, cache.output_buffer.mapped);
-    if (oidn_report_error(cache.device, "buffer readback")) {
-      return false;
-    }
-  }
-
-  /* Unpack: GPU compute writes the filtered radiance back, preserving alpha. */
-  const double unpack_start_time = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
-  bool unpack_submitted = false;
-  {
-    OIDNUniforms uniforms = {};
-    uniforms.extent_x = uint32_t(params.extent.x);
-    uniforms.extent_y = uint32_t(params.extent.y);
-
-    KernelArgs args;
-    args.uniforms_data = &uniforms;
-    args.uniforms_size = sizeof(uniforms);
-    args.ssbos.push_back(rt_buffer_binding(2, cache.output_buffer));
-    args.images.push_back(sampled_binding(16 + 0, params.input_radiance_tx));
-    args.images.push_back(storage_binding(40 + 1, params.output_radiance_tx));
-    args.group_count = int3((params.extent.x + 7) / 8, (params.extent.y + 7) / 8, 1);
-
-    std::scoped_lock lock(raytrace_mutex_get());
-    const TimelineValue pending_timeline = context->flush_render_graph(
-        RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
-    if (!VKBackend::get().device.wait_for_submission_timeline(pending_timeline)) {
-      return false;
-    }
-    NuruVKSubmission *submission = submission_begin();
-    if (submission != nullptr) {
-      if (record_kernel_dispatch(submission, NuruKernel::OIDN_UNPACK, args)) {
-        unpack_submitted = submission_end(submission, /*wait=*/true);
-      }
-      else {
-        submission_destroy(submission);
-      }
-    }
-  }
-
-  if (perf_logging_enabled) {
-    const double unpack_ms = (BLI_time_now_seconds() - unpack_start_time) * 1000.0;
-    std::fprintf(stderr,
-                 "EEVEE HWRT perf oidn_backend denoiser=%s gpu=%d shared_buffers=%d "
-                 "extent=%dx%d albedo=%d "
-                 "normal=%d pack_ms=%.2f (flush=%.2f publish=%.2f record=%.2f gpu_wait=%.2f) "
-                 "filter_submit_ms=%.2f unpack_ms=%.2f unpacked=%d\n",
-                 used_optix ? "optix" : "oidn",
-                 use_gpu_oidn ? 1 : 0,
-                 cache.buffers_shared ? 1 : 0,
-                 params.extent.x,
-                 params.extent.y,
-                 use_albedo ? 1 : 0,
-                 use_normal ? 1 : 0,
-                 pack_ms,
-                 pack_flush_ms,
-                 pack_publish_ms,
-                 pack_record_ms,
-                 pack_gpu_ms,
-                 filter_ms,
-                 unpack_ms,
-                 unpack_submitted ? 1 : 0);
-  }
-  return unpack_submitted;
-#endif
-}
-
 void raytrace_scene_free(GPUHardwareRaytraceScene *scene)
 {
   delete scene;
 }
-
-#ifdef WITH_OPENIMAGEDENOISE
-static void oidn_interop_cache_free()
-{
-  OIDNInteropCache &cache = oidn_interop_cache();
-  if (cache.filter != nullptr) {
-    oidnReleaseFilter(cache.filter);
-    cache.filter = nullptr;
-  }
-#  ifdef WITH_NURU_OPTIX_DENOISER
-  /* Before the buffers: the OptiX path holds no per-call buffer references (imports are
-   * released after every denoise), but the denoiser/context must go before device teardown. */
-  nuru_optix::free_resources();
-#  endif
-  free_oidn_buffers(cache);
-  if (cache.device != nullptr) {
-    oidnReleaseDevice(cache.device);
-    cache.device = nullptr;
-  }
-  cache.buffers_shared = false;
-  cache.filter_quality = -1;
-}
-#endif
 
 void raytrace_device_free()
 {
@@ -5843,10 +4105,6 @@ void raytrace_device_free()
    * outputs cannot still be executing while pipelines/buffers are destroyed below. */
   collect_finished_submissions(true);
   device.wait_queue_idle();
-
-#ifdef WITH_OPENIMAGEDENOISE
-  oidn_interop_cache_free();
-#endif
 
   for (KernelPipeline &pipeline : g_kernel_pipelines) {
     if (pipeline.pipeline != VK_NULL_HANDLE) {
@@ -5863,17 +4121,6 @@ void raytrace_device_free()
     }
     pipeline = {};
   }
-
-  if (g_dummy_array_view != VK_NULL_HANDLE) {
-    device.functions.vkDestroyImageView(device.vk_handle(), g_dummy_array_view, nullptr);
-    g_dummy_array_view = VK_NULL_HANDLE;
-  }
-  if (g_dummy_array_image != VK_NULL_HANDLE) {
-    vmaDestroyImage(device.mem_allocator_get(), g_dummy_array_image, g_dummy_array_allocation);
-    g_dummy_array_image = VK_NULL_HANDLE;
-    g_dummy_array_allocation = VK_NULL_HANDLE;
-  }
-  g_dummy_array_failed = false;
 
   for (VkSampler &sampler : g_raytrace_samplers) {
     if (sampler != VK_NULL_HANDLE) {
@@ -5908,9 +4155,6 @@ GPUHardwareRaytraceScene::~GPUHardwareRaytraceScene()
   }
   gpu::vulkan::collect_finished_submissions(true);
   destroy_acceleration_structure(top_level_acceleration_structure, top_level_buffer);
-  rt_buffer_free(emissive_radiance_buffer);
-  rt_buffer_free(emissive_light_buffer);
-  rt_buffer_free(diffuse_albedo_buffer);
   rt_buffer_free(material_proxy_buffer);
   rt_buffer_free(shadow_caster_buffer);
   rt_buffer_free(shadow_uv_buffer);

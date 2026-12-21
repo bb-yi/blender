@@ -573,7 +573,6 @@ def test_world_raycast_hardware_shadows(directory):
     scene.eevee.use_fast_gi = False
     scene.eevee.ray_tracing_method = 'PROBE'
     scene.eevee.use_shadows = True
-    scene.eevee.use_hardware_raytracing_shadows = True
     scene.eevee.ray_tracing_options.use_hardware_shadows = True
     scene.eevee.taa_render_samples = 4
     light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
@@ -785,7 +784,6 @@ def test_world_hardware_shadows(directory):
     scene.eevee.use_raytracing = True
     scene.eevee.use_fast_gi = False
     scene.eevee.use_shadows = True
-    scene.eevee.use_hardware_raytracing_shadows = True
     scene.eevee.ray_tracing_options.use_hardware_shadows = True
     scene.eevee.taa_render_samples = 4
     light = make_light(scene, (-1.0, 0.0, 5.0), 40.0)
@@ -815,7 +813,7 @@ def test_world_hardware_shadows(directory):
     mesh = make_plane('Adjacent mesh receiver', mesh_material, 3.05, size=0.6)
     mesh.location.x = 1.21
 
-    for method in ('PROBE', 'HARDWARE'):
+    for method in ('PROBE', 'SCREEN'):
         scene.eevee.ray_tracing_method = method
         light.use_shadow = False
         lit = render(scene, directory, f'world-{method.lower()}-unoccluded')

@@ -2619,7 +2619,6 @@ enum RaytraceEEVEE_Method : int {
   /* NOTE: Each method contains the previous one. */
   RAYTRACE_EEVEE_METHOD_PROBE = 0,
   RAYTRACE_EEVEE_METHOD_SCREEN = 1,
-  RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
   /* Unified real-time hardware path tracing backend. */
   RAYTRACE_EEVEE_METHOD_PATH_TRACING = 3,
 };
@@ -2684,21 +2683,6 @@ enum PathTracingEEVEE_FeatureFlag : int {
 };
 ENUM_OPERATORS(PathTracingEEVEE_FeatureFlag)
 
-enum RaytraceEEVEE_HardwareFeature : int {
-  RAYTRACE_EEVEE_HARDWARE_GI = (1 << 0),
-  RAYTRACE_EEVEE_HARDWARE_SHADOWS = (1 << 1),
-  RAYTRACE_EEVEE_HARDWARE_REFLECTIONS = (1 << 2),
-  RAYTRACE_EEVEE_HARDWARE_REFRACTIONS = (1 << 3),
-  RAYTRACE_EEVEE_HARDWARE_SECONDARY_GI = (1 << 4),
-};
-ENUM_OPERATORS(RaytraceEEVEE_HardwareFeature)
-
-enum RaytraceEEVEE_GISpatialSamples : int {
-  RAYTRACE_EEVEE_GI_SPATIAL_8 = 8,
-  RAYTRACE_EEVEE_GI_SPATIAL_16 = 16,
-  RAYTRACE_EEVEE_GI_SPATIAL_32 = 32,
-};
-
 /**
  * Ray-tracing parameters.
  */
@@ -2717,9 +2701,6 @@ struct RaytraceEEVEE {
                                                RAYTRACE_EEVEE_DENOISE_BILATERAL;
   /** Allow to scale radiance contribution for backface hits. */
   float backface_radiance_scale = 0.25f;
-
-  /** Diffuse hardware GI rays per low-resolution gather point. */
-  int gi_spatial_samples = RAYTRACE_EEVEE_GI_SPATIAL_16;
 };
 
 enum eSceneEEVEE_VolumeMethod : int {
@@ -2925,21 +2906,11 @@ struct SceneEEVEE {
 
   RaytraceEEVEE_Method ray_tracing_method = RAYTRACE_EEVEE_METHOD_SCREEN;
 
-  /** Explicit opt-in through ray_tracing_method; never enabled when loading older files. */
-  int hardware_raytracing_features = RAYTRACE_EEVEE_HARDWARE_GI |
-                                    RAYTRACE_EEVEE_HARDWARE_SHADOWS |
-                                    RAYTRACE_EEVEE_HARDWARE_REFLECTIONS |
-                                    RAYTRACE_EEVEE_HARDWARE_REFRACTIONS;
-  int ray_tracing_reflection_bounces = 3;
-  int ray_tracing_refraction_bounces = 3;
-  int hardware_raytracing_shadow_samples = 2;
-  /** Independent diffuse ray budget for surfaces seen in reflections/refractions. Opt-in. */
-  int hardware_raytracing_secondary_gi_samples = 8;
-  char _pad_hwrt[4] = {};
   float hardware_raytracing_shadow_color_intensity = 0.5f;
   float hardware_raytracing_shadow_transparency = 0.5f;
 
   struct RaytraceEEVEE ray_tracing_options;
+  int hardware_raytracing_shadow_samples = 2;
 
   float overscan = 3.0f;
   float light_threshold = 0.01f;

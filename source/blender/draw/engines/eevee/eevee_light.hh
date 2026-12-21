@@ -324,15 +324,6 @@ class LightModule {
     return culling_data_buf_;
   }
 
-  template<typename PassType> void bind_hardware_hit_lighting(PassType &pass)
-  {
-    /* Secondary hits can lie outside the view. Never use the camera-compacted light list. */
-    pass.bind_ssbo("hardware_light_buf", &light_buf_);
-    pass.bind_ubo(WORLD_SUNLIGHT_BUF_SLOT, world_sunlight_ubo());
-    pass.push_constant("hardware_local_lights_len", local_lights_len_);
-    pass.push_constant("hardware_lights_len", lights_len_);
-  }
-
   int64_t node_tree_info_count() const
   {
     return node_tree_info_.size();
