@@ -1091,14 +1091,10 @@ Shader *ShaderCompiler::compile_shader(const shader::ShaderCreateInfo &info)
   return compile(info, false);
 }
 
-AsyncCompilationHandle ShaderCompiler::async_compilation(const shader::ShaderCreateInfo *info,
-                                                         CompilationPriority priority)
+AsyncCompilationHandle ShaderCompiler::enqueue(AsyncCompilation *compilation,
+                                               CompilationPriority priority)
 {
   std::unique_lock lock(mutex_);
-
-  AsyncCompilation *compilation = MEM_new<AsyncCompilation>(__func__);
-  compilation->info = info;
-
   AsyncCompilationHandle handle = next_handle_++;
   async_compilations_.add(handle, compilation);
 
@@ -1108,11 +1104,33 @@ AsyncCompilationHandle ShaderCompiler::async_compilation(const shader::ShaderCre
                                                            to_work_priority(priority));
   }
   else {
-    compilation->shader = compile(*info, false);
+    compilation->shader = compile(*compilation->info, false);
     compilation->is_ready = true;
   }
 
   return handle;
+}
+
+AsyncCompilationHandle ShaderCompiler::async_compilation(const shader::ShaderCreateInfo *info,
+                                                         CompilationPriority priority)
+{
+  AsyncCompilation *compilation = MEM_new<AsyncCompilation>(__func__);
+  compilation->info = info;
+  return enqueue(compilation, priority);
+}
+
+AsyncCompilationHandle ShaderCompiler::async_pipeline(WorkCallback compile,
+                                                      void *data,
+                                                      CompilationPriority priority)
+{
+  if (!compilation_worker_) {
+    compile(data);
+    return 0;
+  }
+  AsyncCompilation *compilation = MEM_new<AsyncCompilation>(__func__);
+  compilation->pipeline_compile = compile;
+  compilation->pipeline_data = data;
+  return enqueue(compilation, priority);
 }
 
 void ShaderCompiler::async_compilation_cancel(AsyncCompilationHandle &handle)
@@ -1139,11 +1157,14 @@ void ShaderCompiler::async_compilation_cancel(AsyncCompilationHandle &handle)
   compilation_finished_notification_.notify_all();
 }
 
-bool ShaderCompiler::async_compilation_is_ready(AsyncCompilationHandle handle)
+bool ShaderCompiler::async_compilation_is_ready(AsyncCompilationHandle handle, bool wait)
 {
-  std::lock_guard lock(mutex_);
-
-  return async_compilations_.lookup(handle)->is_ready;
+  std::unique_lock lock(mutex_);
+  AsyncCompilation *compilation = async_compilations_.lookup(handle);
+  if (wait) {
+    compilation_finished_notification_.wait(lock, [&]() { return compilation->is_ready == true; });
+  }
+  return compilation->is_ready;
 }
 
 Shader *ShaderCompiler::async_compilation_finalize(AsyncCompilationHandle &handle)
@@ -1168,19 +1189,9 @@ AsyncSpecializationHandle ShaderCompiler::async_specialization(
     return 0;
   }
 
-  std::lock_guard lock(mutex_);
-
   AsyncCompilation *compilation = MEM_new<AsyncCompilation>(__func__);
   compilation->specialization = std::make_unique<ShaderSpecialization>(specialization);
-
-  AsyncCompilationHandle handle = next_handle_++;
-  async_compilations_.add(handle, compilation);
-
-  compilation->work = std::make_unique<ParallelWork>(ParallelWork{this, compilation});
-  compilation->work->id = compilation_worker_->push_work(compilation->work.get(),
-                                                         to_work_priority(priority));
-
-  return handle;
+  return enqueue(compilation, priority);
 }
 
 bool ShaderCompiler::async_specialization_is_ready(AsyncSpecializationHandle &handle)
@@ -1210,7 +1221,10 @@ void ShaderCompiler::do_work(ParallelWork &work)
   AsyncCompilation *compilation = work.compilation;
 
   /* Compile */
-  if (!compilation->is_specialization()) {
+  if (compilation->pipeline_compile) {
+    compilation->pipeline_compile(compilation->pipeline_data);
+  }
+  else if (!compilation->is_specialization()) {
     compilation->shader = compile_shader(*compilation->info);
   }
   else {

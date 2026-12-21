@@ -181,6 +181,8 @@ class ShaderCompiler {
     const shader::ShaderCreateInfo *info = nullptr;
 
     std::unique_ptr<ShaderSpecialization> specialization = nullptr;
+    WorkCallback pipeline_compile = nullptr;
+    void *pipeline_data = nullptr;
 
     std::unique_ptr<ParallelWork> work;
 
@@ -201,6 +203,7 @@ class ShaderCompiler {
 
   static void do_work_static_cb(void *payload);
   void do_work(ParallelWork &work);
+  AsyncCompilationHandle enqueue(AsyncCompilation *compilation, CompilationPriority priority);
 
   AsyncCompilationHandle next_handle_ = 1;
 
@@ -230,8 +233,12 @@ class ShaderCompiler {
 
   AsyncCompilationHandle async_compilation(const shader::ShaderCreateInfo *info,
                                            CompilationPriority priority);
+  /** Backend pipeline work. The caller owns the payload until completion or cancellation. */
+  AsyncCompilationHandle async_pipeline(WorkCallback compile,
+                                        void *data,
+                                        CompilationPriority priority);
   void async_compilation_cancel(AsyncCompilationHandle &handle);
-  bool async_compilation_is_ready(AsyncCompilationHandle handle);
+  bool async_compilation_is_ready(AsyncCompilationHandle handle, bool wait = false);
   Shader *async_compilation_finalize(AsyncCompilationHandle &handle);
 
   AsyncSpecializationHandle async_specialization(const ShaderSpecialization &specialization,

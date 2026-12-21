@@ -732,6 +732,7 @@ void VKBackend::init_resources()
 
 void VKBackend::delete_resources()
 {
+  rt_compute_pipelines.free(*compiler_);
   MEM_delete(compiler_);
 }
 

@@ -1257,6 +1257,16 @@ void Instance::draw_viewport()
     return;
   }
 
+  if (path_tracing.pipeline_pending()) {
+    /* Keep the previous frame and let material compilation and scene sync progress. Do not
+     * advance film accumulation, motion history or the viewport capture until we can trace. */
+    GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
+    info_append_i18n("Compiling EEVEE Path Tracing pipelines");
+    DRW_viewport_request_redraw();
+    velocity.geometry_map.clear();
+    return;
+  }
+
   render_sample();
   velocity.step_swap();
   if (!raytracing.hardware_shadow_error().empty()) {

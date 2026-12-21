@@ -102,6 +102,7 @@ class PathTracingModule {
   Instance &inst_;
 
   bool enabled_ = false;
+  bool pipeline_pending_ = false;
 
   gpu::TopLevelASPtr tlas_;
   Vector<const gpu::BottomLevelAS *> tlas_instances_;
@@ -370,6 +371,11 @@ class PathTracingModule {
   bool enabled() const
   {
     return enabled_;
+  }
+
+  bool pipeline_pending() const
+  {
+    return pipeline_pending_;
   }
 
   bool realtime_1spp() const;

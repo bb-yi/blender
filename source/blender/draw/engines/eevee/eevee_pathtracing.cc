@@ -1426,8 +1426,46 @@ PathTracingModule::~PathTracingModule()
   }
 }
 
+static int path_tracing_features(const SceneEEVEE &settings)
+{
+  return settings.pathtracing_feature_initialized ?
+             settings.pathtracing_feature_flags :
+             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
+              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
+              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
+              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+}
+
+static bool sharc_enabled(const SceneEEVEE &settings)
+{
+  return settings.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
+         (path_tracing_features(settings) & PATHTRACING_EEVEE_FEATURE_SHARC);
+}
+
+#ifdef WITH_EEVEE_PT_SER
+static bool use_ser_pipeline(const SceneEEVEE &settings)
+{
+  return settings.pathtracing_feature_initialized &&
+         settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER &&
+         GPU_ser_nv_support();
+}
+
+static Span<uint32_t> trace_compute_spv()
+{
+  return {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
+          datatoc_pt_trace_compute_spv_size / 4};
+}
+
+static Span<uint32_t> sharc_train_spv()
+{
+  return {reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
+          datatoc_pt_sharc_train_spv_size / 4};
+}
+#endif
+
 bool PathTracingModule::init()
 {
+  pipeline_pending_ = false;
   if (inst_.scene == nullptr) {
     enabled_ = false;
     return true;
@@ -1443,6 +1481,19 @@ bool PathTracingModule::init()
 #endif
   const bool requested = raytracing_enabled && pathtracing_selected;
   enabled_ = requested && ray_query_supported;
+#ifdef WITH_EEVEE_PT_SER
+  if (enabled_ && inst_.is_viewport() && !inst_.is_viewport_image_render) {
+    const SceneEEVEE &settings = inst_.scene->eevee;
+    if (!rt_compute_pipeline_ && !use_ser_pipeline(settings)) {
+      pipeline_pending_ = !gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_COMPUTE",
+                                                               trace_compute_spv());
+    }
+    if (!sharc_train_pipeline_ && sharc_enabled(settings)) {
+      pipeline_pending_ |= !gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN",
+                                                                sharc_train_spv());
+    }
+  }
+#endif
   if (!enabled_) {
     last_depsgraph_update_ = 0;
     skip_sync_ = false;
@@ -2760,12 +2811,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 
 void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
 {
-  const int feat_flags = inst_.scene->eevee.pathtracing_feature_initialized ?
-                             inst_.scene->eevee.pathtracing_feature_flags :
-                             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-                              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
-                              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
-                              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  const int feat_flags = path_tracing_features(inst_.scene->eevee);
   if ((feat_flags & PATHTRACING_EEVEE_FEATURE_HAIR) == 0) {
     return;
   }
@@ -3646,15 +3692,10 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
 
 gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
 {
-  const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
-                             inst_.scene->eevee.pathtracing_tracing_backend :
-                             PATHTRACING_EEVEE_TRACE_AUTO;
-  const bool want_ser = (trace_pref == PATHTRACING_EEVEE_TRACE_RAYGEN_SER);
   gpu::RTPipeline *active_rt = nullptr;
 #ifdef WITH_EEVEE_PT_SER
   /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
-  const bool use_ser = want_ser && GPU_ser_nv_support();
-  if (use_ser) {
+  if (use_ser_pipeline(inst_.scene->eevee)) {
     if (rt_pipeline_ == nullptr) {
       rt_pipeline_ = gpu::GPU_rt_pipeline_create(
           "EEVEE_PT_SER",
@@ -3671,10 +3712,8 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
   }
   if (active_rt == nullptr && GPU_ray_query_support()) {
     if (rt_compute_pipeline_ == nullptr) {
-      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
-          "EEVEE_PT_COMPUTE",
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
-                         datatoc_pt_trace_compute_spv_size / 4));
+      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_COMPUTE",
+                                                                trace_compute_spv());
     }
     if (rt_compute_pipeline_ != nullptr && rt_compute_pipeline_->is_valid()) {
       active_rt = rt_compute_pipeline_;
@@ -3913,18 +3952,12 @@ void PathTracingModule::render(draw::View &view,
     return;
   }
   const int2 trace_extent = trace_extent_get(extent);
-  const int feat_flags_pre = inst_.scene->eevee.pathtracing_feature_initialized ?
-                                 inst_.scene->eevee.pathtracing_feature_flags :
-                                 (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
-                                  PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
-                                  PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
-  const bool is_ref_pre =
+  const int feat_flags = path_tracing_features(inst_.scene->eevee);
+  const bool is_ref_preset =
       (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
-  const bool caustic_active = has_caustic_glass_ && !is_ref_pre &&
-                              ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
-  const bool sharc_active = !is_ref_pre &&
-                            ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
+  const bool caustic_active = has_caustic_glass_ && !is_ref_preset &&
+                              ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
+  const bool use_sharc = sharc_enabled(inst_.scene->eevee);
   data_buf_.caustic_bounds_min.w = caustic_active ? 1.0f : 0.0f;
 
   const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
@@ -3949,7 +3982,7 @@ void PathTracingModule::render(draw::View &view,
     caustic_buf_initialized_ = true;
   }
 
-  const size_t needed_sharc = sharc_active ? PT_SHARC_CAPACITY : 1u;
+  const size_t needed_sharc = use_sharc ? PT_SHARC_CAPACITY : 1u;
   if (!sharc_buf_initialized_ || sharc_buf_.size() != needed_sharc) {
     sharc_buf_.resize(needed_sharc);
     if (sharc_buf_.as_span().data() == nullptr) {
@@ -4006,14 +4039,6 @@ void PathTracingModule::render(draw::View &view,
   if (new_session || lighting_reset) {
     prev_composed_valid_ = false;
   }
-  const int feat_flags = inst_.scene->eevee.pathtracing_feature_initialized ?
-                             inst_.scene->eevee.pathtracing_feature_flags :
-                             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-                              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
-                              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
-                              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
-  const bool is_ref_preset =
-      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
   const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
                            inst_.scene->eevee.pathtracing_channels :
                            15;
@@ -4026,7 +4051,6 @@ void PathTracingModule::render(draw::View &view,
   history_.prev_shared_lighting = shared_lighting;
   history_.has_denoiser_prev = true;
 
-  const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
   const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
   const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
 
@@ -4426,10 +4450,8 @@ void PathTracingModule::render(draw::View &view,
 #ifdef WITH_EEVEE_PT_SER
     if (use_sharc && GPU_ray_query_support()) {
       if (sharc_train_pipeline_ == nullptr) {
-        sharc_train_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
-            "EEVEE_PT_SHARC_TRAIN",
-            Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
-                           datatoc_pt_sharc_train_spv_size / 4));
+        sharc_train_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_SHARC_TRAIN",
+                                                                  sharc_train_spv());
       }
       if (sharc_train_pipeline_ != nullptr && sharc_train_pipeline_->is_valid()) {
         b.width = sharc_tw;

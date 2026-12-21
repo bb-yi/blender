@@ -18,6 +18,7 @@
 
 #include "vk_common.hh"
 #include "vk_device.hh"
+#include "vk_rt_pipeline.hh"
 #include "vk_shader_compiler.hh"
 
 namespace blender::gpu {
@@ -35,6 +36,7 @@ class VKBackend : public GPUBackend {
  public:
   /* Global instance to device handles. */
   VKDevice device;
+  VKRTComputePipelineCache rt_compute_pipelines;
 
   VKBackend()
   {

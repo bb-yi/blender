@@ -8,20 +8,30 @@
 #include "vk_buffer.hh"
 #include "vk_common.hh"
 
+#include <memory>
+#include <mutex>
+
 namespace blender::gpu {
+
+class ShaderCompiler;
+struct VKRTProgram;
+
+/** Device-lifetime compute programs requested from static SPIR-V by the viewport. */
+class VKRTComputePipelineCache {
+  std::mutex mutex_;
+  Vector<std::shared_ptr<VKRTProgram>> programs_;
+
+ public:
+  std::shared_ptr<VKRTProgram> acquire(const char *name, Span<uint32_t> spv, bool request_only);
+  void free(ShaderCompiler &compiler);
+};
 
 class VKRTPipeline : public RTPipeline {
   static constexpr uint32_t kRingSize = 8;
-  static constexpr uint32_t kMaxMatTextures = 256;
 
-  VkPipeline vk_pipeline_ = VK_NULL_HANDLE;
-  VkPipelineCache vk_pipeline_cache_ = VK_NULL_HANDLE;
-  VkPipelineLayout vk_pipeline_layout_ = VK_NULL_HANDLE;
-  VkDescriptorSetLayout vk_desc_layout_ = VK_NULL_HANDLE;
+  std::shared_ptr<VKRTProgram> program_;
   VkDescriptorPool vk_desc_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet vk_desc_sets_[kRingSize] = {};
-  VkSampler vk_linear_sampler_ = VK_NULL_HANDLE;
-  VkSampler vk_clamp_sampler_ = VK_NULL_HANDLE;
 
   VKBuffer sbt_buffer_;
   VkStridedDeviceAddressRegionKHR raygen_region_ = {};
@@ -37,7 +47,7 @@ class VKRTPipeline : public RTPipeline {
   bool is_compute_ = false;
   bool valid_ = false;
 
-  bool init_shared_descriptors(VkShaderStageFlags stage_flags);
+  bool init_descriptors();
 
  public:
   VKRTPipeline(const char *name,
