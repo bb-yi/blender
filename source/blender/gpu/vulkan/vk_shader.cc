@@ -1504,8 +1504,7 @@ VkPipeline VKShader::ensure_and_get_graphics_pipeline(
   graphics_info.shaders.color_attachment_count = uint32_t(
       graphics_info.fragment_out.color_attachment_formats.size());
 
-  /* Pipelines with baked in viewports and scissors are unlikely to be reused, don't store them
-   * in the static pipeline cache that is written to disk. */
+  /* Keep pipelines with baked in viewports and scissors out of the static cache. */
   const bool use_static_cache = is_static_shader_ &&
                                 !device.workarounds_get().static_viewport_scissor;
   bool pipeline_created = false;

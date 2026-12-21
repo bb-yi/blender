@@ -156,11 +156,14 @@ static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_e
   return true;
 }
 
-static bool write_cache_file(const std::string &path, const char *data, std::streamsize size)
+bool VKShaderCompiler::write_cache_file(const std::string &path,
+                                        const char *data,
+                                        std::streamsize size)
 {
   static std::atomic<uint64_t> next_write_id = 0;
   const std::string tmp_path = path + ".tmp-" + std::to_string(getpid()) + "-" +
-                               std::to_string(next_write_id.fetch_add(1, std::memory_order_relaxed));
+                               std::to_string(
+                                   next_write_id.fetch_add(1, std::memory_order_relaxed));
   fstream file(tmp_path, std::ios::binary | std::ios::out);
   if (!file.is_open()) {
     return false;
@@ -189,7 +192,7 @@ static void write_spirv_to_disk(VKShaderModule &shader_module)
    * does not have to be redone every time the cache entry is read back. */
   std::string spirv_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash + ".spv";
   const uint64_t size = shader_module.spirv_binary.size() * sizeof(uint32_t);
-  if (!write_cache_file(
+  if (!VKShaderCompiler::write_cache_file(
           spirv_path, reinterpret_cast<const char *>(shader_module.spirv_binary.data()), size))
   {
     CLOG_DEBUG(&LOG, "Could not write SPIR-V cache entry %s", spirv_path.c_str());
@@ -200,7 +203,9 @@ static void write_spirv_to_disk(VKShaderModule &shader_module)
   const SPIRVSidecar sidecar = {size, spirv_target_version_get()};
   std::string sidecar_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash +
                              ".sidecar.bin";
-  if (!write_cache_file(sidecar_path, reinterpret_cast<const char *>(&sidecar), sizeof(sidecar))) {
+  if (!VKShaderCompiler::write_cache_file(
+          sidecar_path, reinterpret_cast<const char *>(&sidecar), sizeof(sidecar)))
+  {
     CLOG_DEBUG(&LOG, "Could not write SPIR-V cache metadata %s", sidecar_path.c_str());
     return;
   }

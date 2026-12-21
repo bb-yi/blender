@@ -400,6 +400,7 @@ class VKPipelinePool : public NonCopyable {
   VKPipelineMap<VKGraphicsInfo::FragmentOut> fragment_output_libs_;
 
  public:
+  /** Restore static and dynamic pipelines for this build and driver outside GPU debugging. */
   void init();
 
   /**
@@ -409,9 +410,7 @@ class VKPipelinePool : public NonCopyable {
    * pipeline creation process.
    *
    * \param compute_info:     Description of the pipeline to compile.
-   * \param is_static_shader: Pipelines from static shaders are cached between Blender sessions.
-   *                          Pipelines from dynamic shaders are only cached for the duration of a
-   *                          single Blender session.
+   * \param is_static_shader: Choose the static cache or the cache for generated materials.
    * \param vk_pipeline_base: An already existing pipeline that can be used as a base when
    *                          compiling the pipeline.
    * \param name:             Name to give as a debug label when creating a pipeline.
@@ -429,9 +428,7 @@ class VKPipelinePool : public NonCopyable {
    * pipeline creation process.
    *
    * \param graphics_info:    Description of the pipeline to compile.
-   * \param is_static_shader: Pipelines from static shaders are cached between Blender sessions.
-   *                          Pipelines from dynamic shaders are only cached for the duration of
-   *                          a single Blender session.
+   * \param is_static_shader: Choose the static cache or the cache for generated materials.
    * \param vk_pipeline_base: An already existing pipeline that can be used as a base when
    *                          compiling the pipeline.
    * \param name:             Name to give as a debug label when creating a pipeline.
@@ -483,36 +480,7 @@ class VKPipelinePool : public NonCopyable {
    */
   void free_data(const VKDevice &device);
 
-  /**
-   * Read the static pipeline cache from cache file.
-   *
-   * Pipeline caches requires blender to be build with `WITH_BUILDINFO` enabled . Between commits
-   * shader modules can change and shader module identifiers cannot be used. We use the build info
-   * to check if the identifiers can be reused.
-   *
-   * Previous stored pipeline cache will not be read when G_DEBUG_GPU is enabled. In this case the
-   * shader modules will be compiled with other settings and any cached pipeline will not be used
-   * during this session.
-   *
-   * NOTE: When developing shaders we assume that `WITH_BUILDINFO` is turned off or `G_DEBUG_GPU`
-   * flag is set.
-   */
-  void read_from_disk();
-
-  /**
-   * Store the static pipeline cache to disk.
-   *
-   * Pipeline caches requires blender to be build with `WITH_BUILDINFO` enabled . Between commits
-   * shader modules can change and shader module identifiers cannot be used. We use the build info
-   * to check if the identifiers can be reused.
-   *
-   * The cache will not be written when G_DEBUG_GPU is active. In this case the shader modules will
-   * been generated with debug information and other compiler settings are used. This will clutter
-   * the pipeline cache.
-   *
-   * NOTE: When developing shaders we assume that `WITH_BUILDINFO` is turned off or `G_DEBUG_GPU`
-   * flag is set.
-   */
+  /** Keep generated materials separate so they cannot evict static pipelines. */
   void write_to_disk();
 };
 

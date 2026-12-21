@@ -12,6 +12,7 @@
 #include "BKE_blender_version.h"
 
 #include "BLI_fileops.hh"
+#include "BLI_hash_mm3.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_time.hh"
 
@@ -81,19 +82,6 @@ static void gpu_stencil_op_to_string(std::stringstream &result, const GPUStencil
   result << op_to_string(GPU_stencil_op_stencil_fail(operation)) << ", ";
   result << op_to_string(GPU_stencil_op_depth_fail(operation)) << ", ";
   result << op_to_string(GPU_stencil_op_depth_pass(operation)) << ")";
-}
-
-void VKPipelinePool::init()
-{
-  VKDevice &device = VKBackend::get().device;
-  VkPipelineCacheCreateInfo create_info = {};
-  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  device.functions.vkCreatePipelineCache(
-      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache_static_);
-  debug::object_label(vk_pipeline_cache_static_, "VkPipelineCache.Static");
-  device.functions.vkCreatePipelineCache(
-      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache_non_static_);
-  debug::object_label(vk_pipeline_cache_non_static_, "VkPipelineCache.Dynamic");
 }
 
 /* -------------------------------------------------------------------- */
@@ -255,10 +243,14 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
       nullptr,
       uint32_t(pipeline_libraries.size()),
       pipeline_libraries.data()};
+  /* Re-running link time optimization defeats library reuse on fast-link drivers. The vertex
+   * and fragment shaders are already compiled together in the same library. */
+  const bool fast_link =
+      device.physical_device_graphics_pipeline_properties_get().graphicsPipelineLibraryFastLinking;
   VkGraphicsPipelineCreateInfo linking_pipeline_create_info = {
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       &vk_pipeline_library_create_info,
-      VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT,
+      fast_link ? VkPipelineCreateFlags(0) : VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT,
       0,
       nullptr,
       nullptr,
@@ -716,7 +708,7 @@ void VKPipelinePool::free_data(const VKDevice &device)
 #ifdef WITH_BUILDINFO
 struct VKPipelineCachePrefixHeader {
   /* `BC` stands for "Blender Cache" + 2 bytes for file versioning. */
-  uint32_t magic = 0xBC00;
+  uint32_t magic = 0xBC01;
   uint32_t blender_version = BLENDER_VERSION;
   uint32_t blender_version_patch = BLENDER_VERSION_PATCH;
   char commit_hash[8];
@@ -725,6 +717,9 @@ struct VKPipelineCachePrefixHeader {
   uint32_t device_id;
   uint32_t driver_version;
   uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
+  uint32_t checksum = 0;
+
+  bool operator==(const VKPipelineCachePrefixHeader &) const = default;
 
   VKPipelineCachePrefixHeader()
   {
@@ -741,100 +736,128 @@ struct VKPipelineCachePrefixHeader {
   }
 };
 
-static std::string pipeline_cache_filepath_get()
-{
-  static char tmp_dir_buffer[1024];
-  BKE_appdir_folder_caches(tmp_dir_buffer, sizeof(tmp_dir_buffer));
+/* Dynamic material graphs can accumulate indefinitely across projects. Let Vulkan serialize a
+ * valid subset when the cache grows beyond the disk budget. */
+static constexpr size_t pipeline_cache_limit = 256 * 1024 * 1024;
 
-  std::string cache_dir = std::string(tmp_dir_buffer) + "vk-pipeline-cache" + SEP_STR;
+static std::string pipeline_cache_filepath_get(const char *filename)
+{
+  char tmp_dir_buffer[FILE_MAX];
+  BKE_appdir_folder_caches(tmp_dir_buffer, sizeof(tmp_dir_buffer));
+  const std::string cache_dir = std::string(tmp_dir_buffer) + "vk-pipeline-cache" + SEP_STR;
   BLI_dir_create_recursive(cache_dir.c_str());
-  std::string cache_file = cache_dir + "static.bin";
-  return cache_file;
+  return cache_dir + filename;
+}
+
+static VkPipelineCache load_pipeline_cache(VKDevice &device, const char *filename)
+{
+  const std::string path = pipeline_cache_filepath_get(filename);
+  fstream file(path, std::ios::binary | std::ios::in | std::ios::ate);
+  VKPipelineCachePrefixHeader header;
+  const std::streamsize file_size = file.tellg();
+  if (file_size < std::streamsize(sizeof(header) + sizeof(VkPipelineCacheHeaderVersionOne)) ||
+      file_size > std::streamsize(sizeof(header) + pipeline_cache_limit) ||
+      !file.seekg(0).read(reinterpret_cast<char *>(&header), sizeof(header)))
+  {
+    return VK_NULL_HANDLE;
+  }
+  VKPipelineCachePrefixHeader expected;
+  expected.data_size = uint32_t(file_size - sizeof(header));
+  expected.checksum = header.checksum;
+  if (header != expected) {
+    CLOG_DEBUG(&LOG, "Ignoring incompatible pipeline cache [%s].", path.c_str());
+    return VK_NULL_HANDLE;
+  }
+  Vector<uchar> data(header.data_size);
+  if (!file.read(reinterpret_cast<char *>(data.data()), header.data_size) ||
+      BLI_hash_mm3(data.data(), header.data_size, 0) != header.checksum)
+  {
+    CLOG_DEBUG(&LOG, "Ignoring corrupt pipeline cache [%s].", path.c_str());
+    return VK_NULL_HANDLE;
+  }
+
+  VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  info.initialDataSize = header.data_size;
+  info.pInitialData = data.data();
+  VkPipelineCache cache = VK_NULL_HANDLE;
+  if (device.functions.vkCreatePipelineCache(device.vk_handle(), &info, nullptr, &cache) !=
+      VK_SUCCESS)
+  {
+    return VK_NULL_HANDLE;
+  }
+  CLOG_INFO(&LOG, "Initialized pipeline cache from disk [%s].", path.c_str());
+  return cache;
+}
+
+static void save_pipeline_cache(VKDevice &device, VkPipelineCache cache, const char *filename)
+{
+  size_t size = 0;
+  if (cache == VK_NULL_HANDLE ||
+      device.functions.vkGetPipelineCacheData(device.vk_handle(), cache, &size, nullptr) !=
+          VK_SUCCESS ||
+      size <= sizeof(VkPipelineCacheHeaderVersionOne))
+  {
+    return;
+  }
+  size = std::min(size, pipeline_cache_limit);
+  VKPipelineCachePrefixHeader header;
+  Vector<uchar> bytes(sizeof(header) + size);
+  uchar *data = bytes.data() + sizeof(header);
+  const VkResult result = device.functions.vkGetPipelineCacheData(
+      device.vk_handle(), cache, &size, data);
+  if (!ELEM(result, VK_SUCCESS, VK_INCOMPLETE) || size <= sizeof(VkPipelineCacheHeaderVersionOne))
+  {
+    return;
+  }
+  header.data_size = uint32_t(size);
+  header.checksum = BLI_hash_mm3(data, size, 0);
+  memcpy(bytes.data(), &header, sizeof(header));
+  const std::string path = pipeline_cache_filepath_get(filename);
+  if (!VKShaderCompiler::write_cache_file(
+          path, reinterpret_cast<const char *>(bytes.data()), sizeof(header) + size))
+  {
+    CLOG_DEBUG(&LOG, "Could not write pipeline cache [%s].", path.c_str());
+  }
 }
 #endif
 
-void VKPipelinePool::read_from_disk()
+void VKPipelinePool::init()
 {
-#ifdef WITH_BUILDINFO
-  /* Don't read the shader cache when GPU debugging is enabled. When enabled we use different
-   * shaders and compilation settings. Previous generated pipelines will not be used. */
-  if (bool(G.debug & G_DEBUG_GPU)) {
-    return;
-  }
-
-  std::string cache_file = pipeline_cache_filepath_get();
-  if (!BLI_exists(cache_file.c_str())) {
-    return;
-  }
-
-  /* Prevent old cache files from being deleted if they're still being used. */
-  BLI_file_touch(cache_file.c_str());
-  /* Read cached binary. */
-  fstream file(cache_file, std::ios::binary | std::ios::in | std::ios::ate);
-  std::streamsize data_size = file.tellg();
-  file.seekg(0, std::ios::beg);
-  Vector<char> buffer(data_size);
-  file.read(buffer.data(), data_size);
-  file.close();
-
-  /* Validate the prefix header. */
-  VKPipelineCachePrefixHeader prefix;
-  VKPipelineCachePrefixHeader &read_prefix = *reinterpret_cast<VKPipelineCachePrefixHeader *>(
-      buffer.data());
-  prefix.data_size = read_prefix.data_size;
-  if (memcmp(&read_prefix, &prefix, sizeof(VKPipelineCachePrefixHeader)) != 0) {
-    /* Headers are different, most likely the cache will not work and potentially crash the driver.
-     * [https://medium.com/@zeuxcg/creating-a-robust-pipeline-cache-with-vulkan-961d09416cda]
-     */
-    CLOG_INFO(&LOG,
-              "Pipeline cache on disk [%s] is ignored as it was written by a different driver or "
-              "Blender version. Cache will be overwritten when exiting.",
-              cache_file.c_str());
-    return;
-  }
-
-  CLOG_INFO(&LOG, "Initialize static pipeline cache from disk [%s].", cache_file.c_str());
   VKDevice &device = VKBackend::get().device;
-  VkPipelineCacheCreateInfo create_info = {};
-  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  create_info.initialDataSize = read_prefix.data_size;
-  create_info.pInitialData = buffer.data() + sizeof(VKPipelineCachePrefixHeader);
-  VkPipelineCache vk_pipeline_cache = VK_NULL_HANDLE;
-  device.functions.vkCreatePipelineCache(
-      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache);
-
-  device.functions.vkMergePipelineCaches(
-      device.vk_handle(), vk_pipeline_cache_static_, 1, &vk_pipeline_cache);
-  device.functions.vkDestroyPipelineCache(device.vk_handle(), vk_pipeline_cache, nullptr);
+  const auto create_cache = [&](const char *filename) -> VkPipelineCache {
+#ifdef WITH_BUILDINFO
+    if (!(G.debug & G_DEBUG_GPU)) {
+      if (VkPipelineCache cache = load_pipeline_cache(device, filename)) {
+        return cache;
+      }
+    }
+#else
+    UNUSED_VARS(filename);
 #endif
+    VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    if (device.functions.vkCreatePipelineCache(device.vk_handle(), &info, nullptr, &cache) !=
+        VK_SUCCESS)
+    {
+      CLOG_ERROR(&LOG, "Could not create Vulkan pipeline cache.");
+      return VK_NULL_HANDLE;
+    }
+    return cache;
+  };
+  vk_pipeline_cache_static_ = create_cache("static.bin");
+  vk_pipeline_cache_non_static_ = create_cache("dynamic.bin");
+  debug::object_label(vk_pipeline_cache_static_, "VkPipelineCache.Static");
+  debug::object_label(vk_pipeline_cache_non_static_, "VkPipelineCache.Dynamic");
 }
 
 void VKPipelinePool::write_to_disk()
 {
 #ifdef WITH_BUILDINFO
-  /* Don't write the pipeline cache when GPU debugging is enabled. When enabled we use different
-   * shaders and compilation settings. Writing them to disk will clutter the pipeline cache. */
-  if (bool(G.debug & G_DEBUG_GPU)) {
-    return;
+  if (!(G.debug & G_DEBUG_GPU)) {
+    VKDevice &device = VKBackend::get().device;
+    save_pipeline_cache(device, vk_pipeline_cache_static_, "static.bin");
+    save_pipeline_cache(device, vk_pipeline_cache_non_static_, "dynamic.bin");
   }
-
-  VKDevice &device = VKBackend::get().device;
-  size_t data_size;
-  device.functions.vkGetPipelineCacheData(
-      device.vk_handle(), vk_pipeline_cache_static_, &data_size, nullptr);
-  Vector<char> buffer(data_size);
-  device.functions.vkGetPipelineCacheData(
-      device.vk_handle(), vk_pipeline_cache_static_, &data_size, buffer.data());
-
-  std::string cache_file = pipeline_cache_filepath_get();
-  CLOG_INFO(&LOG, "Writing static pipeline cache to disk [%s].", cache_file.c_str());
-
-  fstream file(cache_file, std::ios::binary | std::ios::out);
-
-  VKPipelineCachePrefixHeader header;
-  header.data_size = data_size;
-  file.write(reinterpret_cast<char *>(&header), sizeof(VKPipelineCachePrefixHeader));
-  file.write(buffer.data(), data_size);
 #endif
 }
 

@@ -38,5 +38,8 @@ class VKShaderCompiler : public ShaderCompiler {
                              VKShaderModule &shader_module);
 
   static void cache_dir_clear_old();
+
+  /** Publish a complete cache entry even when several Blender processes use the same path. */
+  static bool write_cache_file(const std::string &path, const char *data, std::streamsize size);
 };
 }  // namespace blender::gpu

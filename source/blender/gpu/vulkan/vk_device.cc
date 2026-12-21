@@ -188,7 +188,6 @@ void VKDevice::init(GHOST_IContext *ghost_context)
   init_debug_callbacks();
   vma_pools.init(*this);
   pipelines.init();
-  pipelines.read_from_disk();
 
   samplers_.init();
   init_dummy_buffer();
