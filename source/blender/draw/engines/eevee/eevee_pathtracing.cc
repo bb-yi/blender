@@ -1496,7 +1496,7 @@ bool PathTracingModule::init()
 #endif
   /* Preview with the normal EEVEE pipeline while the driver compiles. Keep the requested
    * scene method intact so final renders always use the selected tracing backend. */
-  enabled_ &= !pipeline_pending_;
+  enabled_ = enabled_ && !pipeline_pending_;
   if (was_pending && enabled_) {
     inst_.sampling.reset();
   }
@@ -4365,6 +4365,10 @@ void PathTracingModule::render(draw::View &view,
         b.width = sharc_tw;
         b.height = sharc_th;
         sharc_train_pipeline_->dispatch(b);
+      }
+      else {
+        inst_.raytracing.report_hardware_shadow_error("failed to create the PT SHaRC pipeline");
+        return;
       }
     }
 #endif
