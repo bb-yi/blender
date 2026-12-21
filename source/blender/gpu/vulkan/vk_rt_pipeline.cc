@@ -120,6 +120,8 @@ struct RTLocalCacheHeader {
   uint8_t uuid[VK_UUID_SIZE] = {};
   uint64_t spv_hash = 0;
   uint32_t data_size = 0;
+
+  bool operator==(const RTLocalCacheHeader &) const = default;
 };
 
 static uint64_t hash_spv_words(Span<uint32_t> spv)
@@ -160,9 +162,11 @@ static VkPipelineCache create_rt_pipeline_cache(VKDevice &device, const char *na
       f.seekg(0, std::ios::beg);
       Vector<char> raw(sz);
       f.read(raw.data(), sz);
-      RTLocalCacheHeader read_hdr = *reinterpret_cast<const RTLocalCacheHeader *>(raw.data());
+      RTLocalCacheHeader read_hdr;
+      std::memcpy(&read_hdr, raw.data(), sizeof(read_hdr));
       expected.data_size = read_hdr.data_size;
-      if (std::memcmp(&read_hdr, &expected, sizeof(RTLocalCacheHeader)) == 0 &&
+      /* The trailing alignment padding is not part of the pipeline cache key. */
+      if (read_hdr == expected &&
           read_hdr.data_size + sizeof(RTLocalCacheHeader) <= size_t(sz))
       {
         init_blob.resize(read_hdr.data_size);
