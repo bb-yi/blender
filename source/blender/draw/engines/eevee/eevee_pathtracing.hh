@@ -119,12 +119,7 @@ class PathTracingModule {
 
   draw::StorageArrayBuffer<TriAuxRecord, 1> tri_aux_buf_{"PathTracingTriAuxBuf"};
 
-  /* 原生分辨率 Mipmap 材质纹理缓存（binding 31 Bindless 数组，最多 256 张）。 */
-  struct MatTexEntry {
-    gpu::Texture *gpu_tx = nullptr;
-    int64_t changeset_id = -1;
-  };
-  Map<const blender::Image *, MatTexEntry> mat_tex_cache_;
+  /* Keep one owned reference per bindless slot, including across navigation-only redraws. */
   Map<const blender::Image *, int> mat_tex_slices_;
   Vector<const blender::Image *> mat_tex_list_;
   Vector<gpu::Texture *> active_mat_textures_;

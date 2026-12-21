@@ -18,6 +18,7 @@
 #include "BKE_curves.hh"
 #include "BKE_geometry_set.hh"
 #include "BKE_image.hh"
+#include "BKE_image_gpu.hh"
 #include "BKE_light.h"
 #include "BKE_material.hh"
 #include "DEG_depsgraph_query.hh"
@@ -1382,7 +1383,7 @@ PathTracingModule::~PathTracingModule()
 {
   if (!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
       !retired_geometry_.is_empty() || !geometry_.is_empty() ||
-      world_env_gpu_tx_ != nullptr || !mat_tex_cache_.is_empty())
+      world_env_gpu_tx_ != nullptr || !active_mat_textures_.is_empty())
   {
     GPU_finish();
   }
@@ -1399,13 +1400,9 @@ PathTracingModule::~PathTracingModule()
     GPU_texture_free(world_env_gpu_tx_);
     world_env_gpu_tx_ = nullptr;
   }
-  for (MatTexEntry &entry : mat_tex_cache_.values()) {
-    if (entry.gpu_tx != nullptr) {
-      GPU_texture_free(entry.gpu_tx);
-      entry.gpu_tx = nullptr;
-    }
+  for (gpu::Texture *texture : active_mat_textures_) {
+    GPU_TEXTURE_FREE_SAFE(texture);
   }
-  mat_tex_cache_.clear();
 #ifdef WITH_VULKAN_BACKEND
   if (!animation_slot_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
     gpu::dlss_rr_destroy_viewport(this);
@@ -1898,6 +1895,9 @@ void PathTracingModule::begin_sync()
   primitives_dirty_ = !prim_buf_valid_;
   mat_tex_list_.clear();
   mat_tex_slices_.clear();
+  for (gpu::Texture *texture : active_mat_textures_) {
+    GPU_TEXTURE_FREE_SAFE(texture);
+  }
   active_mat_textures_.clear();
   synced_material_cache_.clear();
   materials_.clear();
@@ -3289,179 +3289,9 @@ void PathTracingModule::end_sync()
     }
     volume_buf_.push_update();
 
-  dummy_world_env_tx_.ensure_2d(
+    dummy_world_env_tx_.ensure_2d(
         gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1), GPU_TEXTURE_USAGE_SHADER_READ);
 
-    active_mat_textures_.clear();
-    active_mat_textures_.reserve(mat_tex_list_.size());
-    for (int s = 0; s < mat_tex_list_.size(); s++) {
-      blender::Image *ima = const_cast<blender::Image *>(mat_tex_list_[s]);
-      MatTexEntry &entry = mat_tex_cache_.lookup_or_add(ima, MatTexEntry{});
-      void *lock = nullptr;
-      ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
-      if (ibuf != nullptr && ibuf->x > 0 && ibuf->y > 0) {
-        const int64_t cs = ibuf->full_update_changeset_id.load();
-        if (entry.gpu_tx == nullptr || entry.changeset_id != cs) {
-          if (entry.gpu_tx != nullptr) {
-            retired_textures_.append({entry.gpu_tx, 4});
-            entry.gpu_tx = nullptr;
-          }
-          const int dst_w = std::min(ibuf->x, 2048);
-          const int dst_h = std::min(ibuf->y, 2048);
-          int mip_len = 1;
-          for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
-            mip_len++;
-          }
-          const float *fdata = ibuf->float_data();
-          const uint8_t *bdata = ibuf->byte_data();
-          const int ch = (ibuf->channels > 0) ? ibuf->channels : 4;
-          const bool is_data = ibuf->colorspace_is_data();
-
-          if (fdata == nullptr && bdata != nullptr && is_data) {
-            /* 线性数据贴图使用 UNORM_8_8_8_8，CPU 端生成 Mipmap，彻底绕开同步期 GPU_shader_bind 崩溃。 */
-            entry.gpu_tx = GPU_texture_create_2d("PathTracingMatDataTex",
-                                                 dst_w,
-                                                 dst_h,
-                                                 mip_len,
-                                                 gpu::TextureFormat::UNORM_8_8_8_8,
-                                                 GPU_TEXTURE_USAGE_SHADER_READ,
-                                                 nullptr);
-            if (entry.gpu_tx != nullptr) {
-              Vector<uint8_t> mip_cur;
-              const uint8_t *mip0_ptr = bdata;
-              if (dst_w != ibuf->x || dst_h != ibuf->y) {
-                mip_cur.resize(size_t(dst_w) * size_t(dst_h) * 4u);
-                for (int y = 0; y < dst_h; y++) {
-                  const int sy = (y * ibuf->y) / dst_h;
-                  for (int x = 0; x < dst_w; x++) {
-                    const int sx = (x * ibuf->x) / dst_w;
-                    const uint8_t *src_p = bdata + (size_t(sy) * size_t(ibuf->x) + size_t(sx)) * 4u;
-                    uint8_t *dst_p = mip_cur.data() + (size_t(y) * size_t(dst_w) + size_t(x)) * 4u;
-                    dst_p[0] = src_p[0];
-                    dst_p[1] = src_p[1];
-                    dst_p[2] = src_p[2];
-                    dst_p[3] = src_p[3];
-                  }
-                }
-                mip0_ptr = mip_cur.data();
-              }
-              GPU_texture_update(entry.gpu_tx, GPU_DATA_UBYTE, mip0_ptr);
-              if (mip_len > 1) {
-                if (mip_cur.is_empty()) {
-                  mip_cur.resize(size_t(dst_w) * size_t(dst_h) * 4u);
-                  std::copy_n(bdata, mip_cur.size(), mip_cur.data());
-                }
-                int pw = dst_w;
-                int ph = dst_h;
-                for (int mip = 1; mip < mip_len; mip++) {
-                  const int nw = std::max(1, pw >> 1);
-                  const int nh = std::max(1, ph >> 1);
-                  Vector<uint8_t> mip_next(size_t(nw) * size_t(nh) * 4u);
-                  for (int y = 0; y < nh; y++) {
-                    const int y0 = std::min(y * 2, ph - 1);
-                    const int y1 = std::min(y * 2 + 1, ph - 1);
-                    for (int x = 0; x < nw; x++) {
-                      const int x0 = std::min(x * 2, pw - 1);
-                      const int x1 = std::min(x * 2 + 1, pw - 1);
-                      const uint8_t *p00 = mip_cur.data() + (size_t(y0) * size_t(pw) + size_t(x0)) * 4u;
-                      const uint8_t *p10 = mip_cur.data() + (size_t(y0) * size_t(pw) + size_t(x1)) * 4u;
-                      const uint8_t *p01 = mip_cur.data() + (size_t(y1) * size_t(pw) + size_t(x0)) * 4u;
-                      const uint8_t *p11 = mip_cur.data() + (size_t(y1) * size_t(pw) + size_t(x1)) * 4u;
-                      uint8_t *dp = mip_next.data() + (size_t(y) * size_t(nw) + size_t(x)) * 4u;
-                      for (int c = 0; c < 4; c++) {
-                        dp[c] = uint8_t((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
-                      }
-                    }
-                  }
-                  GPU_texture_update_mipmap(entry.gpu_tx, mip, GPU_DATA_UBYTE, mip_next.data());
-                  mip_cur = std::move(mip_next);
-                  pw = nw;
-                  ph = nh;
-                }
-              }
-            }
-          }
-          else {
-            auto srgb_to_lin = [](float c) {
-              return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
-            };
-            Vector<float4> px_f(size_t(dst_w) * size_t(dst_h), float4(1.0f));
-            for (int y = 0; y < dst_h; y++) {
-              const int sy = (y * ibuf->y) / dst_h;
-              for (int x = 0; x < dst_w; x++) {
-                const int sx = (x * ibuf->x) / dst_w;
-                const size_t idx = size_t(sy) * size_t(ibuf->x) + size_t(sx);
-                float4 c(1.0f);
-                if (fdata != nullptr) {
-                  const float *p = fdata + idx * size_t(ch);
-                  c = float4(p[0],
-                             (ch >= 2) ? p[1] : p[0],
-                             (ch >= 3) ? p[2] : p[0],
-                             (ch >= 4) ? p[3] : 1.0f);
-                }
-                else if (bdata != nullptr) {
-                  const uint8_t *p = bdata + idx * 4u;
-                  float r = float(p[0]) / 255.0f;
-                  float g = float(p[1]) / 255.0f;
-                  float b = float(p[2]) / 255.0f;
-                  float a = float(p[3]) / 255.0f;
-                  if (!is_data) {
-                    r = srgb_to_lin(r);
-                    g = srgb_to_lin(g);
-                    b = srgb_to_lin(b);
-                  }
-                  c = float4(r, g, b, a);
-                }
-                px_f[size_t(y) * size_t(dst_w) + size_t(x)] = c;
-              }
-            }
-            entry.gpu_tx = GPU_texture_create_2d("PathTracingMatColorTex",
-                                                 dst_w,
-                                                 dst_h,
-                                                 mip_len,
-                                                 gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                                 GPU_TEXTURE_USAGE_SHADER_READ,
-                                                 nullptr);
-            if (entry.gpu_tx != nullptr) {
-              GPU_texture_update(entry.gpu_tx, GPU_DATA_FLOAT, px_f.data());
-              int pw = dst_w;
-              int ph = dst_h;
-              for (int mip = 1; mip < mip_len; mip++) {
-                const int nw = std::max(1, pw >> 1);
-                const int nh = std::max(1, ph >> 1);
-                Vector<float4> mip_next(size_t(nw) * size_t(nh));
-                for (int y = 0; y < nh; y++) {
-                  const int y0 = std::min(y * 2, ph - 1);
-                  const int y1 = std::min(y * 2 + 1, ph - 1);
-                  for (int x = 0; x < nw; x++) {
-                    const int x0 = std::min(x * 2, pw - 1);
-                    const int x1 = std::min(x * 2 + 1, pw - 1);
-                    const float4 c00 = px_f[size_t(y0) * size_t(pw) + size_t(x0)];
-                    const float4 c10 = px_f[size_t(y0) * size_t(pw) + size_t(x1)];
-                    const float4 c01 = px_f[size_t(y1) * size_t(pw) + size_t(x0)];
-                    const float4 c11 = px_f[size_t(y1) * size_t(pw) + size_t(x1)];
-                    mip_next[size_t(y) * size_t(nw) + size_t(x)] = (c00 + c10 + c01 + c11) * 0.25f;
-                  }
-                }
-                GPU_texture_update_mipmap(entry.gpu_tx, mip, GPU_DATA_FLOAT, mip_next.data());
-                px_f = std::move(mip_next);
-                pw = nw;
-                ph = nh;
-              }
-            }
-          }
-          if (entry.gpu_tx != nullptr) {
-            GPU_texture_mipmap_mode(entry.gpu_tx, true, true);
-            GPU_texture_extend_mode(entry.gpu_tx, GPU_SAMPLER_EXTEND_MODE_REPEAT);
-          }
-          entry.changeset_id = cs;
-        }
-      }
-      if (ibuf != nullptr) {
-        BKE_image_release_ibuf(ima, ibuf, lock);
-      }
-      active_mat_textures_.append(entry.gpu_tx ? entry.gpu_tx : dummy_world_env_tx_.gpu_texture());
-    }
     /* Distinguish lighting edits from camera movement and rigid motion. Continuous edits decay
      * the radiance cache. Changing the number of lights or toggling shadows resets history. */
     auto hash_bytes = [](uint64_t h, const void *data, size_t size) {
@@ -3912,6 +3742,17 @@ void PathTracingModule::render(draw::View &view,
 {
   if (!enabled_ || !tlas_) {
     return;
+  }
+
+  /* Reuse the raster image cache and its color management, partial updates and mip chain.
+   * Resolve after draw-manager uploads, outside sync (creating mips can bind a shader).
+   * The RT descriptor supplies its own sampler, leaving the shared texture unmodified. */
+  if (active_mat_textures_.is_empty()) {
+    active_mat_textures_.reserve(mat_tex_list_.size());
+    for (const blender::Image *image : mat_tex_list_) {
+      active_mat_textures_.append(
+          BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(image), nullptr));
+    }
   }
 
   evaluate_surfaces(view);
