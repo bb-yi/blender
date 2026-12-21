@@ -157,19 +157,32 @@ bool eval_bool_socket(const bNode &node, const char *name, const bool fallback)
   return fallback;
 }
 
-float4 image_average_linear_color(blender::Image *ima,
-                                  Map<const blender::Image *, ImageAvgEntry> &cache)
+float4 image_average_linear_color(blender::Image *ima, ImageAverageCache &cache)
 {
   if (ima == nullptr) {
     return float4(0.8f, 0.8f, 0.8f, 1.0f);
   }
   void *lock = nullptr;
-  ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
+  /* Do not serialize file decoding in object_sync just to estimate a material parameter.
+   * The draw manager loads uncached files in parallel before the following sync. No
+   * provisional material or light proposal is dispatched while images are pending. */
+  const bool try_only = cache.defer && ima->source == IMA_SRC_FILE && ima->type == IMA_TYPE_IMAGE;
+  bool load_failed = false;
+  ImBuf *ibuf = try_only ? BKE_image_acquire_ibuf_gpu(ima, nullptr, &lock, &load_failed, true) :
+                           BKE_image_acquire_ibuf(ima, nullptr, &lock);
+  if (try_only && !ibuf && !load_failed) {
+    cache.pending.add(ima);
+  }
+  if (try_only && ibuf && (ibuf->userflags & IB_HOST_BUFFER_INVALID)) {
+    /* The cache probe does not synchronize a GPU-edited image back to its CPU pixels. */
+    BKE_image_release_ibuf(ima, ibuf, lock);
+    ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
+  }
   if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
     if (ibuf != nullptr) {
       BKE_image_release_ibuf(ima, ibuf, lock);
     }
-    if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
+    if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(ima)) {
       return cached->avg;
     }
     return float4(0.8f, 0.8f, 0.8f, 1.0f);
@@ -177,7 +190,7 @@ float4 image_average_linear_color(blender::Image *ima,
 
   /* 仅当图像内容实际更新（changeset_id 变化）时重算 16x16 均值，拖拽物体时零像素读取。 */
   const int64_t cs = ibuf->full_update_changeset_id.load();
-  if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
+  if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(ima)) {
     if (cached->changeset_id == cs) {
       BKE_image_release_ibuf(ima, ibuf, lock);
       return cached->avg;
@@ -233,20 +246,20 @@ float4 image_average_linear_color(blender::Image *ima,
     }
   }
   BKE_image_release_ibuf(ima, ibuf, lock);
-  cache.add_overwrite(ima, ImageAvgEntry{avg, cs});
+  cache.entries.add_overwrite(ima, ImageAvgEntry{avg, cs});
   return avg;
 }
 
 float eval_float_socket(const bNode &node,
                         const char *name,
                         const float fallback,
-                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        ImageAverageCache &cache,
                         int depth = 0);
 
 float4 eval_color_socket(const bNode &node,
                          const char *name,
                          const float4 fallback,
-                         Map<const blender::Image *, ImageAvgEntry> &cache,
+                         ImageAverageCache &cache,
                          int depth = 0,
                          bool *out_resolved = nullptr)
 {
@@ -394,7 +407,7 @@ float4 eval_color_socket(const bNode &node,
 float eval_float_socket(const bNode &node,
                         const char *name,
                         const float fallback,
-                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        ImageAverageCache &cache,
                         int depth)
 {
   const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
@@ -575,7 +588,7 @@ void extract_uv_mapping(const bNode &tex_node, TexSlotInfo &info)
 TexSlotInfo find_socket_image(const bNode &node,
                               const char *name,
                               const int preferred_type,
-                              Map<const blender::Image *, ImageAvgEntry> &cache,
+                              ImageAverageCache &cache,
                               int depth = 0)
 {
   TexSlotInfo out;
@@ -730,7 +743,7 @@ struct ExtractedVolume {
 
 void extract_full_volume_node(const bNode *node,
                               ExtractedVolume &out,
-                              Map<const blender::Image *, ImageAvgEntry> &cache,
+                              ImageAverageCache &cache,
                               int depth = 0)
 {
   node = unwrap_reroute(node);
@@ -804,7 +817,7 @@ void extract_full_volume_node(const bNode *node,
 
 void extract_volume_node(const bNode *node,
                          ExtractedMaterial &out,
-                         Map<const blender::Image *, ImageAvgEntry> &cache,
+                         ImageAverageCache &cache,
                          int depth = 0)
 {
   node = unwrap_reroute(node);
@@ -846,7 +859,7 @@ static bool appearance_only(const blender::Material &material,
 
 void extract_surface_node(const bNode *node,
                           ExtractedMaterial &out,
-                          Map<const blender::Image *, ImageAvgEntry> &cache,
+                          ImageAverageCache &cache,
                           int depth = 0)
 {
   node = unwrap_reroute(node);
@@ -1271,7 +1284,7 @@ const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
 
 void extract_world_node(const bNode *node,
                         ExtractedWorld &out,
-                        Map<const blender::Image *, ImageAvgEntry> &cache,
+                        ImageAverageCache &cache,
                         int depth = 0)
 {
   node = unwrap_reroute(node);
@@ -1527,6 +1540,8 @@ bool PathTracingModule::init()
   }
   if (!enabled_) {
     last_depsgraph_update_ = 0;
+    image_avg_cache_.pending.clear();
+    image_avg_cache_.defer = false;
     skip_sync_ = false;
     has_moving_instance_ = false;
     /* The geometry cache and both triangle buffers survive a mode switch. Object sync
@@ -1576,6 +1591,12 @@ void PathTracingModule::begin_sync()
   mesh_light_budget_ = budget;
   skip_sync_ = !budget_changed && (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
                !has_moving_instance_ && !vol_mode_changed && !shadows_changed;
+  const bool loaded_images = images_pending();
+  if (loaded_images) {
+    skip_sync_ = false;
+    image_avg_cache_.pending.clear();
+    inst_.sampling.reset();
+  }
   /* A background compilation can finish without tagging the depsgraph. Do not retain
    * pointers to queued shaders across edits, or upload the scene on every redraw. */
   if (surface_compile_pending_ && surface_compile_generation_ != GPU_pass_global_compilation_count()) {
@@ -1920,7 +1941,8 @@ void PathTracingModule::begin_sync()
   scene_bounds_min_ = float3(1e30f);
   scene_bounds_max_ = float3(-1e30f);
   sync_id_++;
-  /* 注意：不再清空 image_avg_cache_！保留按 changeset_id 缓存的图片均值。 */
+  /* A second pass resolves any failed or evicted file synchronously, avoiding redraw loops. */
+  image_avg_cache_.defer = !loaded_images && inst_.is_viewport() && !inst_.is_viewport_image_render;
   current_object_to_world_.clear();
   instances_.clear();
   active_meshes_.clear();
@@ -3248,6 +3270,20 @@ void PathTracingModule::end_sync()
       }
       /* 有网格被删除/隐藏时重新紧凑打包 primitive_buf_，释放显存。 */
       primitives_dirty_ = true;
+    }
+
+    image_avg_cache_.defer = false;
+    if (images_pending()) {
+      /* No TLAS refit or triangle upload has consumed the deformation yet. Keep both dirty
+       * through the next sync even if the mesh pointer and triangle count stay unchanged. */
+      if (primitives_dirty_) {
+        prim_buf_valid_ = false;
+      }
+      for (blender::Image *image : image_avg_cache_.pending) {
+        inst_.manager->add_texture_deferred(image, nullptr, false);
+      }
+      inst_.materials.queued_textures_count = inst_.manager->deferred_texture_count();
+      return;
     }
 
     if (primitives_dirty_) {

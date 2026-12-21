@@ -13,6 +13,7 @@
 #include <string>
 
 #include "BLI_map.hh"
+#include "BLI_set.hh"
 #include "BLI_vector.hh"
 
 #include "DRW_gpu_wrapper.hh"
@@ -41,6 +42,12 @@ struct ObjectHandle;
 struct ImageAvgEntry {
   float4 avg = float4(0.8f, 0.8f, 0.8f, 1.0f);
   int64_t changeset_id = -1;
+};
+
+struct ImageAverageCache {
+  Map<const blender::Image *, ImageAvgEntry> entries;
+  Set<blender::Image *> pending;
+  bool defer = false;
 };
 
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
@@ -307,7 +314,7 @@ class PathTracingModule {
   /* HDRI world environment used for indirect bounces. Parsed from the World node tree and
    * uploaded to a small GPU texture; cached by image pointer + change-set id. */
   /* 图片均色按 changeset_id 持久缓存，不再每次重同步清空。 */
-  Map<const blender::Image *, ImageAvgEntry> image_avg_cache_;
+  ImageAverageCache image_avg_cache_;
   struct SyncedMaterialEntry {
     MaterialRecord record;
     float3 proposal_color;
@@ -371,6 +378,11 @@ class PathTracingModule {
   bool pipeline_pending() const
   {
     return pipeline_pending_;
+  }
+
+  bool images_pending() const
+  {
+    return enabled_ && !image_avg_cache_.pending.is_empty();
   }
 
   bool realtime_1spp() const;
