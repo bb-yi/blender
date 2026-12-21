@@ -192,6 +192,7 @@ def run(args, report):
             previous = capture(ee.performance_profiler_viewport_report, expected)[0]
             stamps.clear()
             steady = []
+            stalls = []
             count = 0
             result = report['phases'][phase] = {'sequence_before': previous, 'preview_ms': None}
             start = time.perf_counter()
@@ -249,6 +250,13 @@ def run(args, report):
                     raise TimeoutError(f'{phase} did not complete within {args.deadline}s')
                 seq, preview, rendered, ready = capture(text, expected)
                 elapsed = round((stamps[-1] - start) * 1000, 3)
+                # Keep the slow captures in memory until timing has stopped. The ready
+                # frame alone misses stalls in sync, texture uploads and pipeline creation.
+                if seq > previous and len(stamps) == count + 1:
+                    duration = round((stamps[-1] - (stamps[-2] if count else start)) * 1000, 3)
+                    if duration >= 100:
+                        stalls.append((duration, seq, text))
+                        stalls = sorted(stalls, reverse=True)[:5]
                 if seq > previous and preview and result['preview_ms'] is None:
                     result['preview_ms'] = elapsed
                 if seq > previous and rendered:
@@ -264,6 +272,11 @@ def run(args, report):
 
             result.update(first_post_pixel_ms=round((stamps[0] - start) * 1000, 3),
                           last_sequence=previous, all_draws=stats(stamps), steady=stats(steady))
+            result['stalls'] = []
+            for duration, seq, snapshot in stalls:
+                name = f'{phase}-stall-{seq}.txt'
+                (args.output / name).write_text(snapshot, encoding='utf8')
+                result['stalls'].append({'ms': duration, 'sequence': seq, 'report': name})
             (args.output / (phase + '.txt')).write_text(text, encoding='utf8')
             with bpy.context.temp_override(window=win, area=area, region=region):
                 path = args.output / (phase + '.png')
