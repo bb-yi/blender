@@ -7,6 +7,7 @@
  */
 
 #include "vk_staging_buffer.hh"
+#include "vk_backend.hh"
 #include "vk_context.hh"
 
 namespace blender::gpu {
@@ -28,19 +29,27 @@ VKStagingBuffer::VKStagingBuffer(const VKBuffer &device_buffer,
       usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   }
 
-  host_buffer_.create(region_size_,
-                      usage,
-                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                      VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                      0.4f,
-                      false,
-                      "StagingBuffer");
+  /* On discrete GPUs with a large BAR, device-local staging can duplicate an entire scene in
+   * VRAM until the upload finishes. Prefer system memory for uploads beyond the 64 KiB inline
+   * update limit. Only the temporary source moves, the destination stays device-local. */
+  const bool bulk_upload = direction == Direction::HostToDevice && region_size_ > 64 * 1024 &&
+                           VKBackend::get().device.physical_device_properties_get().deviceType ==
+                               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  host_buffer_.create(
+      region_size_,
+      usage,
+      bulk_upload ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+      VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+      0.4f,
+      false,
+      "StagingBuffer");
 }
 
 void VKStagingBuffer::copy_to_device(VKContext &context)
 {
   BLI_assert(host_buffer_.is_allocated() && host_buffer_.is_mapped());
+  /* Publish writes from non-coherent mappings. VMA skips this for coherent memory. */
+  host_buffer_.flush();
   render_graph::VKCopyBufferNode::CreateInfo copy_buffer = {};
   copy_buffer.src_buffer = host_buffer_.resource();
   copy_buffer.dst_buffer = device_buffer_.resource();

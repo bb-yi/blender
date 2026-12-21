@@ -93,7 +93,6 @@ bool VKStorageBuffer::update_sub(size_t offset, size_t size, const void *data)
     return false;
   }
   host.update_immediately(data);
-  host.flush();
   staging_buffer.copy_to_device(*VKContext::get());
   return true;
 }
