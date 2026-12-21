@@ -764,6 +764,11 @@ static VkPipelineCache load_pipeline_cache(VKDevice &device, const char *filenam
   VKPipelineCachePrefixHeader expected;
   expected.data_size = uint32_t(file_size - sizeof(header));
   expected.checksum = header.checksum;
+  /* A pipeline cache is a driver lookup table, not a serialized Blender program. Vulkan
+   * keys each entry by the actual shader modules, layout and pipeline state. Retain the
+   * producer revision for diagnostics, but do not invalidate every material after an
+   * unrelated source commit. The device, driver, UUID, format and checksum still match. */
+  memcpy(expected.commit_hash, header.commit_hash, sizeof(header.commit_hash));
   if (header != expected) {
     CLOG_DEBUG(&LOG, "Ignoring incompatible pipeline cache [%s].", path.c_str());
     return VK_NULL_HANDLE;
