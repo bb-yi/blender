@@ -278,7 +278,7 @@ static const uint PT_MAT_NESTED_SHIFT = 12u;
 static const uint PT_MAT_FLAG_PSD_EXCLUDE = (1u << 16u);
 static const uint PT_MAT_FLAG_BLOCK_MV = (1u << 17u);
 static const uint PT_MAT_FLAG_SSS_LEGACY = (1u << 18u);
-static const uint PT_MAT_FLAG_APPEARANCE_ONLY = (1u << 19u);
+#include "eevee_pathtracing_ray_flags.h"
 static const float PT_PI = 3.14159265358979323846f;
 static const float PT_INV_PI = 0.3183098861837907f;
 
@@ -3218,12 +3218,17 @@ void pt_sample_surface_bsdf(PtHitSurface s,
   }
 }
 
+uint pt_bsdf_ray_mask(PtBsdfSample bs)
+{
+  return bs.diffuse ? PT_RAY_DIFFUSE : (bs.did_refract ? PT_RAY_TRANSMISSION : PT_RAY_GLOSSY);
+}
+
 float3 pt_trace_path(float3 orig,
                      float3 dir,
                      float3 throughput,
                      uint max_bounces,
                      bool do_reorder,
-                     uint mat_hint,
+                     uint ray_mask,
                      float3 cam_pos,
                      uint2 px,
                      bool start_is_delta,
@@ -3253,7 +3258,7 @@ float3 pt_trace_path(float3 orig,
   const float path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : default_path_cap;
   bool path_is_delta = start_is_delta;
   /* A later mirror or refractive segment must not turn a GI path back into a camera path. */
-  bool diffuse_path = mat_hint == 0u;
+  bool diffuse_path = ray_mask == PT_RAY_DIFFUSE;
   float prev_bsdf_pdf = start_bsdf_pdf;
   float start_r = clamp(start_rough, 0.0f, 0.99f);
   float prev_alpha = start_r * start_r;
@@ -3261,7 +3266,7 @@ float3 pt_trace_path(float3 orig,
 
   for (uint b = 1u; b < max_bounces;) {
     PtHit h = pt_trace_ray_ser(
-        scene_as, 0u, 0xFFu, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, mat_hint);
+        scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, ray_mask >> 4u);
     if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u && b <= 2u && interior_list.is_empty()) {
       float seg_l = h.hit ? h.t : pt.world_vol_emission.w;
       float3 v_insc, v_tr;
@@ -3452,6 +3457,7 @@ float3 pt_trace_path(float3 orig,
 
     path_is_delta = path_is_delta && bs.step_is_delta;
     diffuse_path = diffuse_path || bs.diffuse;
+    ray_mask = pt_bsdf_ray_mask(bs);
     if (!bs.step_is_delta && !bs.did_refract) {
       diff_bounces++;
       if (diff_bounces >= max_diff_b) {
@@ -3843,7 +3849,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool spec_delta[2];
   float spec_pdf[2];
   float spec_rough[2];
-  uint spec_hint[2];
+  uint spec_mask[2];
   float spec_hero_wl[2];
   PtRayCone spec_cone[2];
   PtInteriorList spec_ilist0 = PtInteriorList::empty();
@@ -3864,7 +3870,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     PtRayCone psr_c = base_cone;
 
     for (int pb = 0; pb < 3; pb++) {
-      PtHit ph = pt_trace_ray_ser(scene_as, 0u, 0xFFu, psr_o, 1e-4f, psr_d, 1.0e20f, true, 1u);
+      PtHit ph = pt_trace_ray_ser(scene_as, 0u, PT_RAY_GLOSSY, psr_o, 1e-4f, psr_d, 1.0e20f, true, 1u);
       if (!ph.hit) {
         float3 psr_sky_w = pt_eval_world(psr_d);
         emission += psr_thp * psr_sky_w;
@@ -3945,7 +3951,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           spec_rough[0] = spec_delta[0] ? 0.0f : min(ps.rough, 0.99f);
           spec_pdf[0] =
               spec_delta[0] ? 0.0f : pt_eval_bsdf_pdf(ps.n, psr_wo, pwi_s, ps.diff_col, ps.f0, pa2);
-          spec_hint[0] = 1u;
+          spec_mask[0] = PT_RAY_GLOSSY;
           spec_hero_wl[0] = 0.0f;
           spec_cone[0] = psc;
           spec_ilist0 = PtInteriorList::empty();
@@ -4123,7 +4129,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
       PtInteriorList probe_il = t_ilist;
       float3x3 xform_t = pt_rotate_from_to(probe_d, ray_in);
       for (int step = 0; step < 6; step++) {
-        PtHit th = pt_trace_ray_ser(scene_as, 0u, 0xFFu, probe_o, 1e-4f, probe_d, 1.0e20f, false, 2u);
+        PtHit th = pt_trace_ray_ser(scene_as, 0u, is_prim_tir ? PT_RAY_GLOSSY : PT_RAY_TRANSMISSION,
+                                    probe_o, 1e-4f, probe_d, 1.0e20f, false, 2u);
         if (!th.hit) {
           float3 sky_bg = pt_eval_world(probe_d) * trans_col;
           t_hit_bg = true;
@@ -4185,7 +4192,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     spec_delta[0] = true;
     spec_pdf[0] = 0.0f;
     spec_rough[0] = 0.0f;
-    spec_hint[0] = 2u;
+    spec_mask[0] = is_prim_tir ? PT_RAY_GLOSSY : PT_RAY_TRANSMISSION;
     spec_hero_wl[0] = prim_hero_wl;
     spec_cone[0] = rc;
     spec_ilist0 = t_ilist;
@@ -4217,7 +4224,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       spec_delta[1] = (roughness < 0.04f);
       spec_rough[1] = spec_delta[1] ? 0.0f : min(roughness, 0.99f);
       spec_pdf[1] = spec_delta[1] ? 0.0f : pt_eval_bsdf_pdf(n, wo, wi_s, diff_col, spec_col, a2);
-      spec_hint[1] = 1u;
+      spec_mask[1] = PT_RAY_GLOSSY;
       spec_hero_wl[1] = 0.0f;
       spec_cone[1] = sc;
       spec_job_count = 2;
@@ -4321,7 +4328,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       spec_delta[0] = spec_delta_cand;
       spec_rough[0] = spec_delta_cand ? 0.0f : min(roughness, 0.99f);
       spec_pdf[0] = spec_pdf_cand;
-      spec_hint[0] = 1u;
+      spec_mask[0] = PT_RAY_GLOSSY;
       spec_hero_wl[0] = 0.0f;
       spec_cone[0] = sc_cand;
       spec_ilist0 = PtInteriorList::empty();
@@ -4403,7 +4410,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float3 cur_dir = diff_dir;
     float3 cur_thp = (use_restir_gi && is_diff_job) ? float3(1.0f, 1.0f, 1.0f) : diff_thp;
     uint cur_max_b = max_b;
-    uint cur_hint = 0u;
+    uint ray_mask = PT_RAY_DIFFUSE;
     bool cur_delta = false;
     float cur_pdf = diff_pdf;
     float cur_start_rough = 0.99f;
@@ -4464,7 +4471,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       cur_dir = spec_dir[si];
       cur_thp = spec_thp[si];
       cur_max_b = spec_max_b;
-      cur_hint = spec_hint[si];
+      ray_mask = spec_mask[si];
       cur_delta = spec_delta[si];
       cur_pdf = spec_pdf[si];
       cur_start_rough = spec_rough[si];
@@ -4486,7 +4493,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                  cur_thp,
                                  cur_max_b,
                                  true,
-                                 cur_hint,
+                                 ray_mask,
                                  cam_pos,
                                  px,
                                  cur_delta,
@@ -4530,7 +4537,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else {
       indir_spec += j_rad;
-      if (cur_hint == 1u) {
+      if (ray_mask == PT_RAY_GLOSSY) {
         spec_hitdist = j_hd;
       }
     }
@@ -4912,6 +4919,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   }
   /* 循环会改写 dir，先备份首跳方向用于体素引导累积 */
   float3 dir0 = dir;
+  uint ray_mask = train_diff_guide ? PT_RAY_DIFFUSE : PT_RAY_GLOSSY;
 
   float full_h = float((pt.pt_pad2 > 0u) ? pt.pt_pad2 : res.y);
   PtRayCone cone;
@@ -4929,7 +4937,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   const float sharc_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 32.0f;
 
   for (uint b = 1u; b <= 4u;) {
-    PtHit h = pt_trace_ray_ser(scene_as, 0u, 0xFFu, orig, 1e-4f, dir, 1.0e20f, false, 0u);
+    PtHit h = pt_trace_ray_ser(scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, false, 0u);
     if (!h.hit) {
       float env_mip = clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
       float sky_mis = 1.0f;
@@ -4999,6 +5007,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
 
     PtBsdfSample bs;
     pt_sample_surface_bsdf(s, wo, dir, false, train_wl, train_il, rng, bs);
+    ray_mask = pt_bsdf_ray_mask(bs);
 
     nodes[sharc_len].pos = s.hp;
     nodes[sharc_len].local_rad = direct_b;

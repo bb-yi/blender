@@ -73,6 +73,9 @@ def run(path):
     assert mat.pt_emission_mode == 'AUTO'
     mat.pt_emission_mode = 'PHYSICAL'
     np.testing.assert_allclose(measure('npr-physical'), physical, rtol=0.05)
+    panel.visible_diffuse = False
+    assert measure('hidden-diffuse') < 1e-5
+    panel.visible_diffuse = True
     mat.pt_emission_mode = 'AUTO'
     tree.links.new(shader.outputs[0], output.inputs['Ray Surface'])
     np.testing.assert_allclose(measure('ray-surface-auto'), physical, rtol=0.05)
@@ -88,11 +91,17 @@ def run(path):
     for psr in (False, True):
         pt.pathtracing_use_psr = psr
         assert measure(f'mirror-psr-{psr}') > 1.7
+        panel.visible_glossy = False
+        assert measure(f'hidden-mirror-psr-{psr}') < 1e-5
+        panel.visible_glossy = True
     bsdf.inputs['Metallic'].default_value = 0
     bsdf.inputs['Transmission Weight'].default_value = 1
     panel.location.z = -1
     panel.rotation_euler.x = 0
     assert measure('glass') > 1.3
+    panel.visible_transmission = False
+    assert measure('hidden-glass') < 1e-5
+    panel.visible_transmission = True
     wall.hide_render = True
     assert measure('camera') > 1.9
     wall.select_set(True)

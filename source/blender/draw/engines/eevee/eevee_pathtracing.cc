@@ -57,6 +57,7 @@
 
 #include "eevee_instance.hh"
 #include "eevee_pathtracing.hh"
+#include "eevee_pathtracing_ray_flags.h"
 
 #ifdef WITH_EEVEE_PT_SER
 extern "C" {
@@ -1966,6 +1967,21 @@ const MaterialRecord *PathTracingModule::ray_surface_get(const blender::Material
   return entry && entry->has_ray_surface ? &entry->record : nullptr;
 }
 
+static uint ray_visibility_mask(const Object &object, const bool transparent)
+{
+  const int hidden = object.visibility_flag;
+  /* The low two bits are reserved for opaque and transparent shadow queries. Keep a
+   * geometry bit for G-buffer and subsurface lookups even when every ray is hidden. */
+  uint mask = 0x04u;
+  if (!(hidden & OB_HIDE_SHADOW)) {
+    mask |= transparent ? 0x02u : 0x01u;
+  }
+  mask |= (hidden & OB_HIDE_DIFFUSE) ? 0u : PT_RAY_DIFFUSE;
+  mask |= (hidden & OB_HIDE_GLOSSY) ? 0u : PT_RAY_GLOSSY;
+  mask |= (hidden & OB_HIDE_TRANSMISSION) ? 0u : PT_RAY_TRANSMISSION;
+  return mask;
+}
+
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
   sync_mesh_instance_ = -1;
@@ -2535,10 +2551,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       has_moving_instance_ = true;
     }
     current_object_to_world_.add_overwrite(history_key, object_to_world);
-    /* Shadow rays include opaque (1) and alpha (2) casters. Transport rays also see
-     * non-casters (4), so disabling shadows leaves reflections and GI intact. */
-    const uint8_t vis_mask = (ob_ref.object->visibility_flag & OB_HIDE_SHADOW) ?
-                                 0x04u : (has_transmissive_or_alpha ? 0x02u : 0x01u);
+    const uint vis_mask = ray_visibility_mask(*ob, has_transmissive_or_alpha);
     if (has_solid_refractive) {
       has_caustic_glass_ = true;
       for (int c = 0; c < 8; c++) {
@@ -2634,7 +2647,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         lrec.area_right = float4(wnorm, 0.0f);
         /* Sampling needs the selected point on the actual emitting triangle. */
         lrec.area_up = float4(float(instance_id), float(tri_index), 0.0f, 0.0f);
-        lrec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        lrec.influence_shadow = float4(float((vis_mask & PT_RAY_DIFFUSE) != 0),
+                                       float((vis_mask & PT_RAY_GLOSSY) != 0),
+                                       1.0f,
+                                       float((vis_mask & PT_RAY_TRANSMISSION) != 0));
         emissive_lights_.append(lrec);
         instances_[instance_id].emissive_end = uint(tri_index) + 1;
       }
@@ -2898,7 +2914,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
       has_moving_instance_ = true;
     }
     current_object_to_world_.add_overwrite(hkey, o2w);
-    const uint8_t vis_mask = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0x04u : 0x01u;
+    const uint vis_mask = ray_visibility_mask(*ob, false);
     instance_meshes_.append(key_ptr);
     InstanceRecord irec = {};
     irec.object_to_world = o2w;

@@ -449,6 +449,11 @@ class OBJECT_PT_visibility(ObjectButtonsPanel, Panel):
                 layout.separator()
                 col = layout.column(heading="Ray Visibility")
                 col.prop(ob, "visible_camera", text="Camera", toggle=False)
+                eevee = context.scene.eevee
+                if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING' and ob.type in {'MESH', 'CURVES'}:
+                    col.prop(ob, "visible_diffuse", text="Diffuse", toggle=False)
+                    col.prop(ob, "visible_glossy", text="Glossy", toggle=False)
+                    col.prop(ob, "visible_transmission", text="Transmission", toggle=False)
                 col.prop(ob, "visible_shadow", text="Shadow", toggle=False)
                 col.prop(ob, "visible_raycast", text="Raycast", toggle=False)
 
