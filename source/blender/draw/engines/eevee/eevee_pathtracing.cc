@@ -3378,7 +3378,8 @@ void PathTracingModule::end_sync()
   composite_pass_.bind_texture("header_tx", &inst_.gbuffer.header_tx);
   composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
   composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
-  composite_pass_.bind_image("in_denoised_img", &inst_.render_buffers.nrd_output_tx);
+  const GPUSamplerState linear = {GPU_SAMPLER_FILTERING_LINEAR};
+  composite_pass_.bind_texture("denoised_tx", &inst_.render_buffers.nrd_output_tx, linear);
   composite_pass_.bind_image("in_denoised_spec_img", &inst_.render_buffers.nrd_output_specular_tx);
   composite_pass_.bind_image("in_direct_img", &inst_.render_buffers.nrd_direct_tx);
   composite_pass_.bind_image("in_shadow_img", &inst_.render_buffers.nrd_shadow_output_tx);

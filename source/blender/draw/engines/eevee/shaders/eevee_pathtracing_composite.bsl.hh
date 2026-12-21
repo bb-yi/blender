@@ -23,10 +23,10 @@ struct CompositeFragOut {
 struct CompositeResources {
   [[sampler(0)]] const sampler2D primary_tx;
   [[sampler(1)]] const usampler2DArray header_tx;
+  [[sampler(2)]] const sampler2D denoised_tx;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
-  [[image(1, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_img;
   [[image(2, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_spec_img;
   [[image(3, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_spec_img;
   [[image(4, read, SFLOAT_16_16_16_16)]] const image2D in_direct_img;
@@ -116,19 +116,23 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   }
   const int2 extent = imageSize(srt.out_composed_img).xy;
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
-  const int2 denoise_extent = imageSize(srt.in_denoised_img).xy;
   const float2 uv_norm = (float2(texel) + 0.5f) / float2(extent);
   const int2 trace_texel = clamp(
       int2(uv_norm * float2(trace_extent)), int2(0), trace_extent - 1);
   const int2 trace_nrd_texel = int2(trace_texel.x, trace_extent.y - 1 - trace_texel.y);
-  const int2 denoise_texel = clamp(
-      int2(uv_norm * float2(denoise_extent)), int2(0), denoise_extent - 1);
-  const int2 nrd_texel = int2(denoise_texel.x, denoise_extent.y - 1 - denoise_texel.y);
+  /* RR reconstructs at unjittered display centers. Sample that plate at the current
+   * raster position so coverage, NPR and refraction share a grid until Film resolves it.
+   * The denoiser texture is top-down, while the projection shift is bottom-up. */
+  const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
+  const float2 inv_extent = 1.0f / float2(extent);
+  const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
+  const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
-  const float4 denoised = imageLoad(srt.in_denoised_img, nrd_texel);
+  const float4 denoised = is_dlss_rr ? textureLod(srt.denoised_tx, rr_uv, 0.0f) :
+                                      texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
   const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
   const float3 diff_factor = aux.diff_factor.rgb;
   const float3 spec_factor = aux.spec_factor.rgb;
@@ -142,7 +146,6 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
   const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
   if (srt.debug_view > 0.5f) {
-    const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
     float3 debug_color = float3(0.0f);
     const float mode = srt.debug_view;
     if (is_dlss_rr) {
@@ -209,17 +212,18 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
    * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
   const float transmittance = texelFetch(srt.primary_tx, texel, 0).a;
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u) {
+  if (is_dlss_rr) {
     float3 dlss_rgb;
     if (force_raw) {
       dlss_rgb = max(raw.rgb, float3(0.0f)) * dlss_inv_exp;
     }
     else if (srt.dlss_rcas > 1e-4f) {
-      const int2 max_d = denoise_extent - 1;
-      const float3 rc_b = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, -1), int2(0), max_d)).rgb;
-      const float3 rc_d = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(-1, 0), int2(0), max_d)).rgb;
-      const float3 rc_f = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(1, 0), int2(0), max_d)).rgb;
-      const float3 rc_h = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, 1), int2(0), max_d)).rgb;
+      const float2 dx = float2(inv_extent.x, 0.0f);
+      const float2 dy = float2(0.0f, inv_extent.y);
+      const float3 rc_b = textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb;
+      const float3 rc_d = textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb;
+      const float3 rc_f = textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb;
+      const float3 rc_h = textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb;
       dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
                  dlss_inv_exp;
     }
@@ -275,7 +279,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
 
         const float3 st_diff_src = (force_raw || st_sky) ?
                                        imageLoad(srt.in_radiance_img, st_nrd).rgb :
-                                       imageLoad(srt.in_denoised_img, st_nrd).rgb;
+                                       texelFetch(srt.denoised_tx, st_nrd, 0).rgb;
         const float3 st_spec_src = (force_raw || st_sky) ?
                                        imageLoad(srt.in_radiance_spec_img, st_nrd).rgb :
                                        imageLoad(srt.in_denoised_spec_img, st_nrd).rgb;
