@@ -336,6 +336,9 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
   const int2 extent(viewport[2], viewport[3]);
   const int4 region = was_scissored ? int4(saved_scissor) : int4(viewport);
   const draw::StorageOnlyDraw selection{material_shadow_shaders_, depth_test};
+  const bool log_perf = hardware_perf_logging_enabled();
+  const double start = log_perf ? BLI_time_now_seconds() : 0.0;
+  int queries = 0, replays = 0;
   auto restore_tile = [&](const int4 tile) {
     GPU_framebuffer_viewport_set(GPU_framebuffer_active_get(), UNPACK4(viewport));
     GPU_scissor(UNPACK4(tile));
@@ -360,6 +363,7 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
         const uint count = material_shadow_count_[0];
         peak_hits = std::max(peak_hits, count);
         const uint committed = material_shadow_count_[3];
+        queries++;
         if (count == committed) {
           material_shadow_phase_ = 2;
           restore_tile(tile);
@@ -373,7 +377,7 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
           return true;
         }
         if (count > max_hits) {
-          if (hardware_perf_logging_enabled()) {
+          if (log_perf) {
             std::fprintf(stderr, "EEVEE HWRT shadow replay split pass=%s rect=%d,%d,%d,%d hits=%u limit=%u\n",
                          pass.debug_name, UNPACK4(tile), count, max_hits);
           }
@@ -390,6 +394,7 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
         }
         GPUHardwareRaytraceShadowTintCapture capture;
         capture.hit_capacity = int(count);
+        replays++;
         evaluate_shadow_tint(view, nullptr, nullptr, extent, materials, capture, 0, 0.0f);
         if (committed == 0) {
           material_shadow_heads_.clear_to_zero();
@@ -417,10 +422,9 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
     if (pixels <= 0) {
       continue;
     }
-    if (pixels <= tile_limit) {
-      if (shade_tile(tile)) {
-        continue;
-      }
+    const bool attempted = pixels <= tile_limit;
+    if (attempted && shade_tile(tile)) {
+      continue;
     }
     const int axis = tile.z >= tile.w ? 0 : 1;
     if (tile[axis + 2] <= 1) {
@@ -432,7 +436,12 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
     first[axis + 2] /= 2;
     second[axis] += first[axis + 2];
     second[axis + 2] -= first[axis + 2];
-    tile_limit = std::min(tile_limit, int64_t(second.z) * second.w);
+    /* Only a measured overflow can lower the limit. An odd split can leave a sibling
+     * one row larger than the hint. Learning from that split would halve the budget
+     * repeatedly, eventually replaying the entire pass for individual pixels. */
+    if (attempted) {
+      tile_limit = int64_t(second.z) * second.w;
+    }
     tiles.append(second);
     tiles.append(first);
   }
@@ -445,6 +454,15 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
   GPU_scissor(UNPACK4(saved_scissor));
   GPU_scissor_test(was_scissored);
   material_shadow_phase_ = 0;
+  if (log_perf) {
+    std::fprintf(stderr,
+                 "EEVEE HWRT material pass=%s queries=%d replays=%d peak_hits=%u elapsed_ms=%.3f\n",
+                 pass.debug_name,
+                 queries,
+                 replays,
+                 peak_hits,
+                 (BLI_time_now_seconds() - start) * 1000.0);
+  }
 }
 
 template void RayTraceModule::submit_material_pass(PassMain &, View &, bool);
