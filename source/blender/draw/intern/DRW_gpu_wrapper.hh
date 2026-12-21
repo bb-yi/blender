@@ -9,8 +9,7 @@
  *
  * Wrapper classes that make it easier to use GPU objects in C++.
  *
- * All Buffers need to be sent to GPU memory before being used. This is done by using the
- * `push_update()`.
+ * Send CPU buffer updates to the GPU with `push_update()`.
  *
  * A Storage[Array]Buffer can hold much more data than a Uniform[Array]Buffer
  * which can only holds 16KB of data.
@@ -31,6 +30,9 @@
  *   However, this requires the invalidation of the whole buffer and
  *   discarding all data inside it.
  *   Data can be accessed using the [] operator.
+ *
+ * `draw::StorageScratchBuffer<T, len>`
+ *   GPU scratch space with no host mirror. Pass the active range separately to shaders.
  *
  * `draw::StorageVectorBuffer<T, len>`
  *   Same as `StorageArrayBuffer` but has a length counter and act like a `Vector` you can
@@ -210,7 +212,7 @@ class UniformCommon : public DataBuffer<T, len, false>, NonMovable, NonCopyable 
 template<typename T, int64_t len, bool device_only>
 class StorageCommon : public DataBuffer<T, len, false>, NonMovable, NonCopyable {
  protected:
-  gpu::StorageBuf *ssbo_;
+  gpu::StorageBuf *ssbo_ = nullptr;
 
 #ifndef NDEBUG
   const char *name_ = typeid(T).name();
@@ -218,15 +220,23 @@ class StorageCommon : public DataBuffer<T, len, false>, NonMovable, NonCopyable 
   const char *name_ = "StorageBuffer";
 #endif
 
+  void reallocate(int64_t size)
+  {
+    if (ssbo_) {
+      GPU_storagebuf_free(ssbo_);
+    }
+    this->len_ = size;
+    constexpr GPUUsageType usage = device_only ? GPU_USAGE_DEVICE_ONLY : GPU_USAGE_DYNAMIC;
+    ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * size, nullptr, usage, name_);
+  }
+
  public:
   StorageCommon(const char *name = nullptr)
   {
     if (name) {
       name_ = name;
     }
-    this->len_ = len;
-    constexpr GPUUsageType usage = device_only ? GPU_USAGE_DEVICE_ONLY : GPU_USAGE_DYNAMIC;
-    ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * this->len_, nullptr, usage, this->name_);
+    this->reallocate(len);
   }
 
   ~StorageCommon()
@@ -356,11 +366,7 @@ class StorageArrayBuffer : public detail::StorageCommon<T, len, device_only> {
              min_uu(this->len_, new_size) * sizeof(T));
       MEM_delete(this->data_);
       this->data_ = new_data_;
-      GPU_storagebuf_free(this->ssbo_);
-
-      this->len_ = new_size;
-      constexpr GPUUsageType usage = device_only ? GPU_USAGE_DEVICE_ONLY : GPU_USAGE_DYNAMIC;
-      this->ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * this->len_, nullptr, usage, this->name_);
+      this->reallocate(new_size);
     }
   }
 
@@ -405,6 +411,37 @@ class StorageArrayBuffer : public detail::StorageCommon<T, len, device_only> {
     std::swap(a.ssbo_, b.ssbo_);
     std::swap(a.len_, b.len_);
     std::swap(a.name_, b.name_);
+  }
+};
+
+/** GPU-written workspace. Growing discards the contents. No CPU access or readback. */
+template<typename T, int64_t len>
+class StorageScratchBuffer : private detail::StorageCommon<T, len, true> {
+  using Base = detail::StorageCommon<T, len, true>;
+
+ public:
+  using Base::Base;
+  using Base::clear_to_zero;
+  using Base::operator gpu::StorageBuf *;
+  using Base::operator&;
+
+  int64_t capacity() const
+  {
+    return this->len_;
+  }
+
+  void ensure_capacity(int64_t required)
+  {
+    if (required > this->len_) {
+      this->reallocate(required);
+    }
+  }
+
+  void reset()
+  {
+    if (this->len_ != len) {
+      this->reallocate(len);
+    }
   }
 };
 

@@ -327,7 +327,8 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
   material_shadow_ray_.push_update();
   const uint max_hits = uint(std::min<size_t>(128ull << 20, GPU_max_storage_buffer_size()) /
                              sizeof(HardwareShadowTintHit));
-  uint capacity = std::min(max_hits, uint(material_shadow_hits_.size()));
+  uint capacity = std::min(max_hits, uint(material_shadow_hits_.capacity()));
+  uint peak_hits = 0;
   int viewport[4], saved_scissor[4];
   GPU_framebuffer_viewport_get(GPU_framebuffer_active_get(), viewport);
   GPU_scissor_get(saved_scissor);
@@ -343,9 +344,9 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
   auto shade_tile = [&](const int4 tile) {
     material_shadow_phase_ = 1;
     for (;;) {
-      material_shadow_hits_.resize(capacity);
+      material_shadow_hits_.ensure_capacity(capacity);
       const uint buckets = std::bit_floor(capacity);
-      material_shadow_heads_.resize(buckets);
+      material_shadow_heads_.ensure_capacity(buckets);
       material_shadow_count_[0] = 0;
       material_shadow_count_[1] = capacity;
       material_shadow_count_[2] = buckets - 1;
@@ -357,6 +358,7 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
         GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_BUFFER_UPDATE);
         material_shadow_count_.read();
         const uint count = material_shadow_count_[0];
+        peak_hits = std::max(peak_hits, count);
         const uint committed = material_shadow_count_[3];
         if (count == committed) {
           material_shadow_phase_ = 2;
@@ -386,7 +388,6 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
           capacity = std::min(max_hits, std::bit_ceil(count));
           break;
         }
-        shadow_tint_order_.resize(materials.size() > 1 ? count : 4);
         GPUHardwareRaytraceShadowTintCapture capture;
         capture.hit_capacity = int(count);
         evaluate_shadow_tint(view, nullptr, nullptr, extent, materials, capture, 0, 0.0f);
@@ -435,6 +436,11 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
     tiles.append(second);
     tiles.append(first);
   }
+  /* Reuse a safe subdivision instead of replaying oversized parents on every redraw.
+   * Gradually merge sparse tiles when the view changes. Each draw still checks for overflow. */
+  if (tile_limit < int64_t(region.z) * region.w && peak_hits < max_hits / 4) {
+    tile_limit *= 2;
+  }
   GPU_framebuffer_viewport_set(GPU_framebuffer_active_get(), UNPACK4(viewport));
   GPU_scissor(UNPACK4(saved_scissor));
   GPU_scissor_test(was_scissored);
@@ -466,9 +472,10 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
   GPU_scissor_test(true);
   hardware_forward_shadow_options_.x = 2;
   forward_header_dummy_.ensure_2d_array(gpu::TextureFormat::UINT_32, int2(1), 1);
-  uint capacity = uint(std::min(pixels, max_records)), count;
+  const int64_t previous_records = (forward_receiver_words_.capacity() - pixels) / 9;
+  uint capacity = uint(std::clamp(previous_records, pixels, max_records)), count;
   do {
-    forward_receiver_words_.resize(pixels + int64_t(capacity) * 9);
+    forward_receiver_words_.ensure_capacity(pixels + int64_t(capacity) * 9);
     forward_receiver_words_.clear_to_zero();
     forward_receiver_header_[0] = 0;
     forward_receiver_header_[1] = uint(tile.z);
@@ -1312,6 +1319,9 @@ void RayTraceModule::evaluate_shadow_tint(
   }
 
   const bool direct_order = entries.size() == 1;
+  if (!direct_order) {
+    shadow_tint_order_.ensure_capacity(capture.hit_capacity);
+  }
   shadow_tint_replay_hits_ = capture.hits;
   shadow_tint_replay_rays_ = capture.rays;
   shadow_tint_replay_count_ = capture.count;
@@ -1750,9 +1760,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
     const int tile_height = std::min(receiver_rect.w, std::max(tile_pixels / tile_width, 1));
     const int ray_capacity = tile_width * tile_height * samples;
     int hit_capacity = ray_capacity * hits_per_ray;
-    shadow_tint_hits_.resize(hit_capacity);
-    shadow_tint_rays_.resize(ray_capacity);
-    shadow_tint_order_.resize(tint_entries.size() > 1 ? hit_capacity : 4);
+    shadow_tint_hits_.ensure_capacity(hit_capacity);
+    shadow_tint_rays_.ensure_capacity(ray_capacity);
     Vector<int4> tiles;
     for (int y = 0; y < receiver_rect.w; y += tile_height) {
       for (int x = 0; x < receiver_rect.z; x += tile_width) {
@@ -1794,8 +1803,14 @@ void RayTraceModule::render_hardware_shadows(View &view,
         GPU_mem_stats_get(&total_kib, &free_kib);
         /* Keep at least four times the per-tile budget free before allocating a second capture. */
         batch_pairs = free_kib >= int(4 * (budget / 1024));
-        shadow_tint_batch_hits_.resize(batch_pairs ? hit_capacity : 1024);
-        shadow_tint_batch_rays_.resize(batch_pairs ? ray_capacity : 1024);
+        if (batch_pairs) {
+          shadow_tint_batch_hits_.ensure_capacity(hit_capacity);
+          shadow_tint_batch_rays_.ensure_capacity(ray_capacity);
+        }
+        else {
+          shadow_tint_batch_hits_.reset();
+          shadow_tint_batch_rays_.reset();
+        }
       }
       shadow_tint_tile_overflow_.resize(tiles.size());
       for (int index = int(tiles.size()) - 1; index >= 0 && success;) {
@@ -1882,8 +1897,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
           }
           else if (hit_count <= budget / record_bytes) {
             hit_capacity = int(hit_count);
-            shadow_tint_hits_.resize(hit_capacity);
-            shadow_tint_order_.resize(tint_entries.size() > 1 ? hit_capacity : 4);
+            shadow_tint_hits_.ensure_capacity(hit_capacity);
             tiles.append(tile);
           }
           else {

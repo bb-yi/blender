@@ -65,6 +65,31 @@ def run(directory):
         samples = pixels[48, [60, 84], :3]
         print('PT_TEXTURE', method, samples, flush=True)
         np.testing.assert_allclose(samples, [[0.375, 1, 0.375], [0.75, 1, 0.75]], atol=0.015)
+
+    # Mix a hard and a soft light over a stack of five textured casters. Changing which
+    # light uses two samples must preserve both transmission bands and self classification.
+    sun = bpy.data.objects['TestLight0']
+    point = sun.copy()
+    point.data = bpy.data.lights.new('Point', 'POINT')
+    point.data.energy = 1000
+    scene.collection.objects.link(point)
+    eevee.hardware_raytracing_shadow_samples = 2
+    texture.image.pixels[:] = ([0.625, 0.625, 0.625, 1] * 2 + [0.875, 0.875, 0.875, 1] * 6) * 4
+    texture.image.update()
+    for index in range(1, 5):
+        layer = blocker.copy()
+        layer.location.z += index * 0.02
+        scene.collection.objects.link(layer)
+    for method in ('DITHERED', 'BLENDED'):
+        receiver.surface_render_method = method
+        for angle, radius in ((0.02, 0.0), (0.0, 0.02)):
+            sun.data.angle = angle
+            point.data.shadow_soft_size = radius
+            pixels, _ = render_mask(scene, directory / 'stack.exr')
+            samples = pixels[48, [24, 60, 84], :3]
+            print('PT_MIXED_SHADOWS', method, sun.data.angle, samples, flush=True)
+            expected = [[value ** 5, 1, value ** 5] for value in (1.0, 0.625, 0.875)]
+            np.testing.assert_allclose(samples, expected, atol=0.015)
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
 
 

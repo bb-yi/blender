@@ -144,7 +144,6 @@ void RayTraceModule::sync()
   forward_receivers_ps_.init();
   shell_geometry_ps_.init();
   material_shadow_shaders_.clear();
-  material_shadow_tile_pixels_.clear();
   material_shadow_phase_ = 0;
   hardware_raycast_attribute_names_.clear();
   has_hardware_raycast_ = false;
@@ -153,6 +152,7 @@ void RayTraceModule::sync()
   Texture &depth_tx = inst_.render_buffers.depth_tx;
 
   if (!use_raytracing_) {
+    material_shadow_tile_pixels_.clear();
     /* Do not request raytracing shaders if not needed. */
     return;
   }

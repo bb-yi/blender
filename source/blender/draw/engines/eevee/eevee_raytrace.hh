@@ -325,19 +325,20 @@ class RayTraceModule {
   bool has_hardware_raycast_ = false;
   bool has_forward_hardware_shadows_ = false;
   Set<gpu::Shader *> material_shadow_shaders_;
+  /* Only a scheduling hint for persistent pipeline passes. Hit lists never cross draws. */
   Map<const PassMain *, int64_t> material_shadow_tile_pixels_;
   int material_shadow_phase_ = 0;
   PassMain shell_geometry_ps_{"Shadow.ShellGeometry"};
   Framebuffer shell_geometry_fb_{"Shadow.ShellGeometry"};
-  draw::StorageArrayBuffer<HardwareShadowTintHit, 4, true> material_shadow_hits_{"Shadow.MaterialHits"};
-  draw::StorageArrayBuffer<uint, 4, true> material_shadow_heads_{"Shadow.MaterialHitIndex"};
+  draw::StorageScratchBuffer<HardwareShadowTintHit, 4> material_shadow_hits_{"Shadow.MaterialHits"};
+  draw::StorageScratchBuffer<uint, 4> material_shadow_heads_{"Shadow.MaterialHitIndex"};
   draw::StorageArrayBuffer<uint, 4> material_shadow_count_{"Shadow.MaterialHitCount"};
   draw::StorageArrayBuffer<HardwareShadowTintRay, 1> material_shadow_ray_{"Shadow.MaterialHitRay"};
   GPUHardwareRaytraceScene *hardware_forward_empty_scene_ = nullptr;
   GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
   int hardware_forward_shadow_samples_ = 1;
-  draw::StorageArrayBuffer<uint, 4> forward_receiver_words_{"Forward.ShadowReceivers"};
+  draw::StorageScratchBuffer<uint, 4> forward_receiver_words_{"Forward.ShadowReceivers"};
   draw::StorageArrayBuffer<uint, 8> forward_receiver_header_{"Forward.ShadowReceiverHeader"};
   Texture forward_visibility_dummy_{"Forward.ShadowDummy"};
   Texture forward_header_dummy_{"Forward.HeaderDummy"};
@@ -445,20 +446,20 @@ class RayTraceModule {
   int hit_eval_resource_ids_count_ = 0;
   draw::Framebuffer hit_eval_fb_ = {"Trace.HitEvalFB"};
 
-  draw::StorageArrayBuffer<HardwareShadowTintHit, 1024, true> shadow_tint_hits_ = {
+  draw::StorageScratchBuffer<HardwareShadowTintHit, 1024> shadow_tint_hits_ = {
       "shadow_tint_hits"};
-  draw::StorageArrayBuffer<HardwareShadowTintRay, 1024, true> shadow_tint_rays_ = {
+  draw::StorageScratchBuffer<HardwareShadowTintRay, 1024> shadow_tint_rays_ = {
       "shadow_tint_rays"};
   draw::StorageArrayBuffer<uint, 4, true> shadow_tint_count_ = {"shadow_tint_count"};
-  draw::StorageArrayBuffer<HardwareShadowTintHit, 1024, true> shadow_tint_batch_hits_ = {
+  draw::StorageScratchBuffer<HardwareShadowTintHit, 1024> shadow_tint_batch_hits_ = {
       "shadow_tint_batch_hits"};
-  draw::StorageArrayBuffer<HardwareShadowTintRay, 1024, true> shadow_tint_batch_rays_ = {
+  draw::StorageScratchBuffer<HardwareShadowTintRay, 1024> shadow_tint_batch_rays_ = {
       "shadow_tint_batch_rays"};
   draw::StorageArrayBuffer<uint, 4, true> shadow_tint_batch_count_ = {"shadow_tint_batch_count"};
   gpu::StorageBuf *shadow_tint_replay_hits_ = nullptr;
   gpu::StorageBuf *shadow_tint_replay_rays_ = nullptr;
   gpu::StorageBuf *shadow_tint_replay_count_ = nullptr;
-  draw::StorageArrayBuffer<uint, 1024, true> shadow_tint_order_ = {"shadow_tint_order"};
+  draw::StorageScratchBuffer<uint, 1024> shadow_tint_order_ = {"shadow_tint_order"};
   draw::StorageArrayBuffer<uint2, 64> shadow_tint_entries_ = {"shadow_tint_entries"};
   DispatchIndirectBuf shadow_tint_hit_dispatch_ = {"Shadow.TintHitDispatch"};
   DispatchIndirectBuf shadow_tint_resolve_dispatch_ = {"Shadow.TintResolveDispatch"};
