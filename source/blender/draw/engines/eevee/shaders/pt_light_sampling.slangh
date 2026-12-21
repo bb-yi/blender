@@ -4,17 +4,7 @@
 
 #pragma once
 
-float pt_bvh_importance(float3 p, LightBVHNode node)
-{
-  float flux = node.bbox_min.w;
-  if (flux <= 0.0f) {
-    return 0.0f;
-  }
-  float3 center = 0.5f * (node.bbox_min.xyz + node.bbox_max.xyz);
-  float r = length(0.5f * (node.bbox_max.xyz - node.bbox_min.xyz));
-  float d = max(length(center - p) - r, 0.1f);
-  return flux / (d * d);
-}
+#include "eevee_pathtracing_light_lib.bsl.hh"
 
 void pt_unwrap_light_cluster(inout uint lid, inout float pdf, inout PtRng rng)
 {
@@ -61,20 +51,21 @@ bool pt_neeat_sample_global(
       out_sel_pdf = pdf;
       return true;
     }
-    float il = pt_bvh_importance(p, light_bvh_buf[node.left_or_first]);
-    float ir = pt_bvh_importance(p, light_bvh_buf[node.right_or_count]);
-    float isum = il + ir;
-    if (isum <= 1e-12f) {
+    LightBVHNode left = light_bvh_buf[node.left_or_first];
+    LightBVHNode right = light_bvh_buf[node.right_or_count];
+    float il = pt_bvh_importance(p, left.bbox_min, left.bbox_max);
+    float ir = pt_bvh_importance(p, right.bbox_min, right.bbox_max);
+    if (il + ir <= 0.0f) {
       return false;
     }
-    float pl = il / isum;
+    float pl = pt_bvh_left_probability(il, ir);
     if (u < pl) {
-      u = u / max(pl, 1e-6f);
+      u = u / pl;
       pdf *= pl;
       node_idx = node.left_or_first;
     }
     else {
-      u = (u - pl) / max(1.0f - pl, 1e-6f);
+      u = (u - pl) / (1.0f - pl);
       pdf *= (1.0f - pl);
       node_idx = node.right_or_count;
     }

@@ -564,6 +564,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_components.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_light_lib.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_sharc_lib.bsl.hh
@@ -946,6 +947,7 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
               -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
       DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" "${PT_SLANG_DIR}/pt_volume.slangh"
               "${PT_SLANG_DIR}/../eevee_pathtracing_ray_flags.h"
+              "${PT_SLANG_DIR}/eevee_pathtracing_light_lib.bsl.hh"
               "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
               "${PT_SLANG_DIR}/pt_subsurface.slangh" "${PT_SLANG_DIR}/pt_light_sampling.slangh" ${ARGN}
       COMMENT "Compiling Slang PT shader: ${OUT_SPV}"

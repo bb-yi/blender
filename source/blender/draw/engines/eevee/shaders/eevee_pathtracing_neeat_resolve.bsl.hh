@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "eevee_pathtracing_light_lib.bsl.hh"
 #include "eevee_pathtracing_shared.hh"
 
 namespace eevee::pathtracing {
@@ -50,18 +51,6 @@ float regir_custom_att(float dist, float inv_sqr_inf)
   const float f = dist * dist * inv_sqr_inf;
   const float fac = saturate(1.0f - f * f);
   return fac * fac;
-}
-
-float regir_bvh_importance(float3 p, const LightBVHNode node)
-{
-  const float flux = node.bbox_min.w;
-  if (flux <= 0.0f) {
-    return 0.0f;
-  }
-  const float3 center = 0.5f * (node.bbox_min.xyz + node.bbox_max.xyz);
-  const float r = length(0.5f * (node.bbox_max.xyz - node.bbox_min.xyz));
-  const float d = max(length(center - p) - r, 0.1f);
-  return flux / (d * d);
 }
 
 /* 严格移植自 NVIDIA RTXDI-Library ReGIRSampling.hlsli + MathFunctions.hlsli (适配 BSL sin/cos) */
@@ -227,20 +216,21 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
           found = true;
           break;
         }
-        const float il = regir_bvh_importance(cpos, srt.light_bvh_buf[node.left_or_first]);
-        const float ir = regir_bvh_importance(cpos, srt.light_bvh_buf[node.right_or_count]);
-        const float isum = il + ir;
-        if (isum <= 1e-12f) {
+        const LightBVHNode left = srt.light_bvh_buf[node.left_or_first];
+        const LightBVHNode right = srt.light_bvh_buf[node.right_or_count];
+        const float il = pt_bvh_importance(cpos, left.bbox_min, left.bbox_max);
+        const float ir = pt_bvh_importance(cpos, right.bbox_min, right.bbox_max);
+        if (il + ir <= 0.0f) {
           break;
         }
-        const float pl = il / isum;
+        const float pl = pt_bvh_left_probability(il, ir);
         if (u < pl) {
-          u = u / max(pl, 1e-6f);
+          u = u / pl;
           c_pdf *= pl;
           node_idx = node.left_or_first;
         }
         else {
-          u = (u - pl) / max(1.0f - pl, 1e-6f);
+          u = (u - pl) / (1.0f - pl);
           c_pdf *= (1.0f - pl);
           node_idx = node.right_or_count;
         }

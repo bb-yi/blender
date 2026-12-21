@@ -31,7 +31,7 @@ def run(path):
     pt.pathtracing_max_bounces = 4
     pt.taa_render_samples = 8
 
-    def measure(label, *, check_pattern=False):
+    def measure(label, *, check_pattern=False, check_uniform=False):
         assert bpy.ops.render.render() == {'FINISHED'}
         bpy.data.images['Render Result'].save_render(str(path), scene=scene)
         image = bpy.data.images.load(str(path), check_existing=False)
@@ -43,6 +43,10 @@ def run(path):
                 contrast = np.std(rgb[:, :, 0] - rgb[:, :, 2])
                 print('PT_TEXTURE_RED_BLUE_STD', contrast, flush=True)
                 assert contrast > 0.24, contrast
+            if check_uniform:
+                red = rgb[:, :, 0]
+                print('PT_SHELL_MEAN_STD_MAX', label, red.mean(), red.std(), red.max(), flush=True)
+                assert red.std() < 0.5 * red.mean() and red.max() < 4 * red.mean()
             print('PT_EMISSION', label, mean, flush=True)
             return rgb[:, :, 0].mean()
         finally:
@@ -194,6 +198,33 @@ def run(path):
         np.testing.assert_allclose(measure('dense-' + sampler), indirect, rtol=0.09)
     mat.pt_emission_mode = 'APPEARANCE'
     assert measure('dense-appearance') < 1e-5
+
+    # A uniform enclosing emitter illuminates a white diffuse receiver uniformly. Keep
+    # neighboring faces in latitude order so some BVH bounds enclose the receiver even
+    # though every triangle is far from it. Test both NEE alone and its split with BSDF.
+    mat.pt_emission_mode = 'PHYSICAL'
+    pt.pathtracing_max_emissive_triangles = 4096
+    pt.pathtracing_neeat_candidates = 4
+    pt.clamp_surface_direct = 0
+    latitude, longitude = np.mgrid[0:33, 0:32]
+    theta, phi = np.pi * latitude / 32, 2 * np.pi * longitude / 32
+    verts = np.stack((np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)), -1)
+    faces = []
+    for row in range(32):
+        for col in range(32):
+            a, b = row * 32 + col, row * 32 + (col + 1) % 32
+            if row:
+                faces.append((a, b, a + 32))
+            if row != 31:
+                faces.append((a + 32, b, b + 32))
+    panel.data = bpy.data.meshes.new('Emissive sphere')
+    panel.data.from_pydata((100 * verts.reshape(-1, 3)).tolist(), [], faces)
+    panel.data.materials.append(mat)
+    panel.location.z = panel.rotation_euler.x = 0
+    for sampler, bounces in (('LIGHT_BVH', 1), ('REGIR', 3)):
+        pt.pathtracing_light_sampling = sampler
+        pt.pathtracing_max_bounces = bounces
+        np.testing.assert_allclose(measure('shell-' + sampler, check_uniform=True), 2, rtol=0.1)
     print('PT_EMISSION_OK', flush=True)
 
 
