@@ -3657,7 +3657,9 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
   return b;
 }
 
-void PathTracingModule::resolve_components(draw::View &view, const bool temporal)
+void PathTracingModule::resolve_components(draw::View &view,
+                                           const bool temporal,
+                                           DeferredLayer &layer)
 {
   RenderBuffers &rb = inst_.render_buffers;
   const RenderBuffersInfoData &passes = rb.data;
@@ -3690,6 +3692,9 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.bind_image(RBUFS_COLOR_SLOT, &rb.rp_color_tx);
   pass.bind_image(RBUFS_VALUE_SLOT, &rb.rp_value_tx);
   pass.bind_image("components_img", &rb.pt_components_tx);
+  pass.bind_image("diffusion_header_img", &inst_.gbuffer.header_tx);
+  bool32_t diffusion_pass = false;
+  pass.push_constant("diffusion_pass", &diffusion_pass);
   pass.bind_texture("depth_tx", &rb.depth_tx);
   pass.bind_texture("diffuse_direct_tx", &rb.nrd_direct_diffuse_tx);
   pass.bind_ssbo("in_aux_buf", &aux_buf_);
@@ -3721,6 +3726,16 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
   pass.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
   pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   inst_.manager->submit(pass, view);
+  if (layer.render_surface_diffusion(view) &&
+      (passes.diffuse_color_id >= 0 || passes.specular_color_id >= 0 ||
+       passes.diffuse_light_id >= 0 || passes.specular_light_id >= 0 ||
+       passes.filter_light != int4(-1)))
+  {
+    /* Only Film and filter outputs need a second dispatch. Combined and NPR sample the
+     * convolved bins directly. Keep the temporal history in unscattered lighting space. */
+    diffusion_pass = true;
+    inst_.manager->submit(pass, view);
+  }
   if (!refractor) {
     components_history_valid_ = temporal;
   }
@@ -3729,7 +3744,8 @@ void PathTracingModule::resolve_components(draw::View &view, const bool temporal
 void PathTracingModule::render(draw::View &view,
                                draw::View &main_view,
                                draw::Framebuffer &combined_fb,
-                               const float2 &camera_jitter)
+                               const float2 &camera_jitter,
+                               DeferredLayer &layer)
 {
   if (!enabled_ || !tlas_) {
     return;
@@ -4458,7 +4474,7 @@ void PathTracingModule::render(draw::View &view,
     /* REBLUR and ReSTIR must finish before any reader consumes the camera lighting. */
     const bool component_history = filter_direct ||
                                    (use_dlss_rr && inst_.pipelines.needs_pt_components);
-    resolve_components(view, denoised && component_history);
+    resolve_components(view, denoised && component_history, layer);
     combined_fb.bind();
     inst_.manager->submit(composite_pass_, view);
     prev_composed_valid_ = true;
@@ -4488,7 +4504,8 @@ void PathTracingModule::render(draw::View &view,
 
 void PathTracingModule::render_refraction_layer(draw::View &view,
                                                 draw::Framebuffer &combined_fb,
-                                                const bool trace_lighting)
+                                                const bool trace_lighting,
+                                                DeferredLayer &layer)
 {
   if (!enabled_ || !tlas_ || !primary_emission_tx_.is_valid()) {
     return;
@@ -4516,11 +4533,13 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
     bindings.width = uint32_t(extent.x);
     bindings.height = uint32_t(extent.y);
     pipeline->dispatch(bindings);
+  }
+  /* Emission-only materials still need zero light channels and their own pass values. */
+  resolve_components(view, false, layer);
+  if (trace_lighting) {
     combined_fb.bind();
     inst_.manager->submit(composite_pass_, view);
   }
-  /* Emission-only materials still need zero light channels and their own pass values. */
-  resolve_components(view, false);
 }
 
 void PathTracingModule::dump_materials() const

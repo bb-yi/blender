@@ -206,7 +206,33 @@ DeferredCombine deferred_combine(int2 texel)
   dc.average_normal = float3(0.0f);
 
 #if defined(NPR_SHADER) || defined(MAT_FILTER_NPR_LIGHTING)
-  if (use_pt_npr_channels) {
+  if (use_pt_npr_channels && gbuf.header.has_surface_diffusion()) {
+    /* These bins are already colored, including additive contributions and indirect gain. */
+    for (int i = 0; i < 3; i++) [[unroll]] {
+      if (i < closure_count && gbuf.layer[i].type != CLOSURE_NONE_ID) {
+        ClosureUndetermined cl = gbuf.layer[i];
+        dc.average_normal += cl.N * reduce_add(cl.color);
+        const uint bin = bin_indices[i];
+        float3 direct = rgb9e5_decode(
+            texelFetch(gbuf_header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r);
+        float3 indirect = rgb9e5_decode(
+            texelFetch(gbuf_header_tx, int3(texel, GBUF_DIFFUSION_INDIRECT_LAYER + bin), 0).r);
+        if (gbuffer::is_diffuse_family(cl.type)) {
+          dc.diffuse_color += cl.color;
+          dc.diffuse_direct += direct;
+          dc.diffuse_indirect += indirect;
+        }
+        else {
+          dc.specular_color += cl.color;
+          dc.specular_direct += direct;
+          dc.specular_indirect += indirect;
+        }
+      }
+    }
+    dc.out_direct = dc.diffuse_direct + dc.specular_direct;
+    dc.out_indirect = dc.diffuse_indirect + dc.specular_indirect;
+  }
+  else if (use_pt_npr_channels) {
     /* PT exports one radiance per lobe family. Sum the weights before demodulating so coat
      * and glass never consume the same specular radiance twice. */
     float3 diffuse_weight = float3(0.0f);
@@ -215,9 +241,7 @@ DeferredCombine deferred_combine(int2 texel)
       if (i < closure_count) {
         ClosureUndetermined cl = gbuf.layer[i];
         dc.average_normal += cl.N * reduce_add(cl.color);
-        if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID ||
-            cl.type == CLOSURE_BSDF_TRANSLUCENT_ID)
-        {
+        if (gbuffer::is_diffuse_family(cl.type)) {
           dc.diffuse_color += cl.color;
           diffuse_weight += cl.color * cl.npr.indirect_weight;
           dc.diffuse_direct += cl.npr.additive;
@@ -237,16 +261,25 @@ DeferredCombine deferred_combine(int2 texel)
     float3 spec_indirect = rgb9e5_decode(components.w);
     float3 inv_diff = step(float3(1e-8f), dc.diffuse_color) / max(dc.diffuse_color, float3(1e-8f));
     float3 inv_spec = step(float3(1e-8f), dc.specular_color) / max(dc.specular_color, float3(1e-8f));
-    dc.diffuse_direct += diff_direct * (npr_radiance_outputs ? float3(1.0f) : inv_diff);
-    dc.specular_direct += spec_direct * (npr_radiance_outputs ? float3(1.0f) : inv_spec);
-    dc.diffuse_indirect = diff_indirect * inv_diff;
-    dc.specular_indirect = spec_indirect * inv_spec;
     dc.out_direct = diff_direct + spec_direct;
-    dc.out_indirect = dc.diffuse_indirect * diffuse_weight + dc.specular_indirect * specular_weight;
-    if (npr_radiance_outputs) {
-      dc.diffuse_indirect *= diffuse_weight;
-      dc.specular_indirect *= specular_weight;
-      dc.out_direct = dc.diffuse_direct + dc.specular_direct;
+    if (gbuf.header.has_npr_payload()) {
+      dc.diffuse_direct = diff_direct;
+      dc.specular_direct = spec_direct;
+      dc.diffuse_indirect = diff_indirect;
+      dc.specular_indirect = spec_indirect;
+      dc.out_indirect = diff_indirect + spec_indirect;
+    }
+    else {
+      dc.diffuse_direct += diff_direct * (npr_radiance_outputs ? float3(1.0f) : inv_diff);
+      dc.specular_direct += spec_direct * (npr_radiance_outputs ? float3(1.0f) : inv_spec);
+      dc.diffuse_indirect = diff_indirect * inv_diff;
+      dc.specular_indirect = spec_indirect * inv_spec;
+      dc.out_indirect = dc.diffuse_indirect * diffuse_weight + dc.specular_indirect * specular_weight;
+      if (npr_radiance_outputs) {
+        dc.diffuse_indirect *= diffuse_weight;
+        dc.specular_indirect *= specular_weight;
+        dc.out_direct = dc.diffuse_direct + dc.specular_direct;
+      }
     }
 #  endif
   }

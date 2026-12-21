@@ -166,8 +166,11 @@ void VolumeModule::object_sync(const ObjectHandle &ob_handle,
 
 bool VolumeModule::use_raster_volume() const
 {
+  /* Resolve the camera segment over the finished surface, never inside the diffusion
+   * kernel. Secondary rays still integrate the path-traced volume. */
   return !inst_.path_tracing.enabled() || inst_.pipelines.forward.has_surface_draws() ||
          inst_.pipelines.deferred.has_refraction_layers() ||
+         inst_.pipelines.deferred.has_npr_payload() ||
          (inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
 }
 

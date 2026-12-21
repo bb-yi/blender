@@ -53,6 +53,9 @@ void RayTraceModule::bind_hardware_material_scene(PassMain::Sub &pass, GPUMateri
   const bool uses_shadows = GPU_shader_get_uniform(shader, "forward_shadow_options") >= 0;
   const bool uses_queries = GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0;
   if (uses_queries) {
+    /* MaterialShadowQuery includes LightRenderData even for pre-shaded NPR surfaces.
+     * Such materials do not otherwise request a front-light evaluation pass. */
+    pass.bind_resources(inst_.lights);
     material_shadow_shaders_.add(shader);
     pass.bind_ssbo("material_shadow_hits", &material_shadow_hits_);
     pass.bind_ssbo("material_shadow_heads", &material_shadow_heads_);

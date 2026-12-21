@@ -129,6 +129,13 @@ ClosureType mode_to_closure_type(uint mode)
   }
 }
 
+/* Camera light passes group translucent transmission with diffuse, and glass with glossy. */
+bool is_diffuse_family(ClosureType type)
+{
+  return type == CLOSURE_BSDF_DIFFUSE_ID || type == CLOSURE_BSSRDF_BURLEY_ID ||
+         type == CLOSURE_BSDF_TRANSLUCENT_ID;
+}
+
 bool color_is_grayscale(float3 color)
 {
   /* This tests is R == G == B. */

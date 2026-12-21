@@ -3013,12 +3013,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredSubsurface);
     inst_.subsurface.render(
         direct_radiance_txs_, indirect_result_.closures[0], closure_bits_, render_view);
-    if (has_surface_diffusion_) {
-      for (int bin = 0; bin < to_gbuffer_bin_count(closure_bits_); bin++) {
-        inst_.subsurface.render(direct_radiance_txs_, indirect_result_.closures[bin],
-                                closure_bits_, render_view, bin);
-      }
-    }
+    render_surface_diffusion(render_view);
   }
 
   radiance_feedback_tx_ = rt_buffer.feedback_ensure(!use_feedback_output_, extent);
@@ -3060,12 +3055,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     specular.release();
     scene_radiance.release();
 
-    if (has_surface_diffusion_) {
-      for (int bin = 0; bin < to_gbuffer_bin_count(closure_bits_); bin++) {
-        inst_.subsurface.render(direct_radiance_txs_, indirect_result_.closures[bin],
-                                closure_bits_, render_view, bin);
-      }
-    }
+    render_surface_diffusion(render_view);
   }
 
   if (use_feedback_output_ && modify_radiance) {
@@ -3101,6 +3091,22 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   inst_.pipelines.deferred.debug_draw(render_view, combined_fb);
 
   return use_feedback_output_ ? radiance_feedback_tx_ : nullptr;
+}
+
+bool DeferredLayer::render_surface_diffusion(View &render_view)
+{
+  if (!has_surface_diffusion_) {
+    return false;
+  }
+  /* PT supplies precolored radiance through the GBuffer. Only the raster path acquires
+   * deferred light textures, so keep their unused descriptors valid on PT. */
+  const bool pt = inst_.path_tracing.enabled();
+  for (int bin = 0; bin < to_gbuffer_bin_count(closure_bits_); bin++) {
+    gpu::Texture *direct = pt ? dummy_black_array.gpu_texture() : direct_radiance_txs_;
+    gpu::Texture *indirect = pt ? dummy_black.gpu_texture() : indirect_result_.closures[bin];
+    inst_.subsurface.render(direct, indirect, closure_bits_, render_view, bin);
+  }
+  return true;
 }
 
 void DeferredLayer::render_npr(View &render_view, Framebuffer &combined_fb, int2 extent)
@@ -3831,7 +3837,7 @@ void DeferredPipeline::render(View &main_view,
       /* Freeze the traced camera result, including NPR rewrites, before drawing backgrounds
        * and refractors. A Render Texture must never advance the main camera's history. */
       if (!capture) {
-        inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter);
+        inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter, opaque_layer_);
       }
       opaque_layer_.render_npr(render_view, combined_fb, extent);
       inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
@@ -3883,7 +3889,7 @@ void DeferredPipeline::render(View &main_view,
     if (pt) {
       if (!capture && layer->closure_count_ > 0) {
         inst_.path_tracing.render_refraction_layer(
-            render_view, combined_fb, layer->use_raytracing_);
+            render_view, combined_fb, layer->use_raytracing_ || layer->has_principled_npr_v2(), *layer);
       }
       layer->render_npr(render_view, combined_fb, extent);
       inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);

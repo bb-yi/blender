@@ -21,6 +21,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--expected-backend', required=True)
+    parser.add_argument('--path-tracing', action='store_true',
+                        help='Exercise the PT camera and its native split-light passes')
     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:])
     args.output_dir.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -30,7 +32,14 @@ def main():
     scene.render.resolution_percentage = 100
     scene.render.film_transparent = True
     scene.eevee.taa_render_samples = 64
-    scene.eevee.use_raytracing = False
+    scene.eevee.use_raytracing = args.path_tracing
+    if args.path_tracing:
+        scene.eevee.ray_tracing_method = 'PATH_TRACING'
+        scene.eevee.pathtracing_res_scale_mode = '100'
+        scene.eevee.pathtracing_use_denoise = False
+        scene.eevee.pathtracing_use_sharc = False
+        scene.eevee.pathtracing_use_caustics = False
+        scene.eevee.pathtracing_use_neeat = False
     scene.render.image_settings.file_format = 'OPEN_EXR'
     scene.render.image_settings.color_depth = '32'
     scene.render.image_settings.color_mode = 'RGBA'
@@ -115,6 +124,22 @@ def main():
             'Diffusion changed coverage')
     require(np.max(np.abs(blurred[:, :, 0] - blurred[:, :, 1])) < .01,
             'Neutral radii introduced a tint')
+    if args.path_tracing:
+        # A pre-shaded closure has zero albedo. Its additive color must survive in
+        # Diffuse Direct, including energy transported onto the dark side of the step.
+        npr_tree = bpy.data.node_groups.new('Diffusion passes', 'ShaderNodeTree')
+        sockets = npr_tree.nodes.new('ShaderNodeNPR_Input').outputs
+        target = npr_tree.nodes.new('ShaderNodeNPR_Output').inputs['Color']
+        output.nprtree = npr_tree
+        scene.view_layers[0].use_pass_diffuse_direct = True
+        npr_tree.links.new(sockets['Diffuse Direct'], target)
+        channel = render('precolored_direct')
+        np.testing.assert_allclose(channel[:, :, :3], blurred[:, :, :3], atol=.025)
+        npr_tree.links.new(sockets['Diffuse Indirect'], target)
+        indirect = render('precolored_indirect')
+        require(np.max(indirect[:, :, :3]) < .001, 'Precolored direct leaked into indirect')
+        output.nprtree = None
+        scene.view_layers[0].use_pass_diffuse_direct = False
     diffusion.inputs['Strength'].default_value = .5
     half = render('strength_half')
     require(np.max(np.abs(half[20:76, 20:76] -

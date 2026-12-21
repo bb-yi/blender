@@ -41,6 +41,7 @@ void SubsurfaceModule::end_sync()
     pass.state_set(DRW_STATE_NO_DRAW);
     pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
     pass.specialize_constant(sh, "use_npr_radiance", use_npr_radiance_);
+    pass.specialize_constant(sh, "use_pt_radiance", inst_.path_tracing.enabled());
     pass.shader_set(sh);
     pass.bind_resources(inst_.gbuffer);
     pass.bind_texture("depth_tx", &inst_.render_buffers.depth_tx);
@@ -88,6 +89,7 @@ void SubsurfaceModule::end_sync()
     pass.bind_ssbo("tiles_coord_buf", &convolve_tile_buf_);
     pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
     pass.dispatch(convolve_dispatch_buf_);
+    pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   }
 }
 

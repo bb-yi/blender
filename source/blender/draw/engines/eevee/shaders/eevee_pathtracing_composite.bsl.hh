@@ -91,12 +91,12 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
                                  [[out]] CompositeFragOut &frag_out)
 {
   const int2 texel = int2(frag_co.xy);
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
-    const uint header = texelFetch(srt.header_tx, int3(texel, 0), 0).r;
-    if (gbuffer::Header::from_data(header).is_empty()) {
-      frag_out.color = texelFetch(srt.primary_tx, texel, 0);
-      return;
-    }
+  const gbuffer::Header header = gbuffer::Header::from_data(
+      texelFetch(srt.header_tx, int3(texel, 0), 0).r);
+  const bool surface = !header.is_empty();
+  if (!surface && (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+    frag_out.color = texelFetch(srt.primary_tx, texel, 0);
+    return;
   }
   const int2 extent = imageSize(srt.out_composed_img).xy;
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
@@ -112,32 +112,49 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
-  /* The camera plate and NPR consume precisely the same four reconstructed radiances.
-   * Keep full-resolution emission, holdouts and sky even at half trace resolution. */
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u && srt.debug_view < 0.5f) {
+  /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
+   * their color from a coarser stochastic coverage mask or a neighboring lit surface. */
+  const bool shared_lighting = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
+  const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
+                                                   PT_DATA_FLAG_RASTER_VOLUME)) ==
+                      PT_DATA_FLAG_HAS_VOLUMES;
+  const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
+  if (srt.debug_view < 0.5f && (surface || !volume) &&
+      (shared_lighting || header.has_npr_payload() || (!volume && (unlit || !surface))))
+  {
     const float4 primary = texelFetch(srt.primary_tx, texel, 0);
-    const uint header = texelFetch(srt.header_tx, int3(texel, 0), 0).r;
-    const bool surface = !gbuffer::Header::from_data(header).is_empty();
-    const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
-                                                     PT_DATA_FLAG_RASTER_VOLUME)) ==
-                        PT_DATA_FLAG_HAS_VOLUMES;
-    if (surface || !volume) {
-      float3 radiance = primary.rgb;
-      if (surface) {
-        const uint4 light = texelFetch(srt.components_tx, int3(texel, 0), 0);
-        radiance = (primary.rgb + rgb9e5_decode(light.x) + rgb9e5_decode(light.z)) * srt.use_direct +
-                   rgb9e5_decode(light.y) * srt.use_diffuse +
-                   rgb9e5_decode(light.w) * srt.use_specular;
-        if (volume) {
-          radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
-                     srt.in_aux_buf[aux_index].emission.rgb;
+    float3 radiance = surface ? primary.rgb * srt.use_direct : primary.rgb;
+    if (header.has_surface_diffusion()) {
+      for (int bin = 0; bin < 3; bin++) [[unroll]] {
+        const ClosureType type = gbuffer::mode_to_closure_type(header.bin_type(uchar(bin)));
+        if (type != CLOSURE_NONE_ID) {
+          const bool diffuse = gbuffer::is_diffuse_family(type);
+          radiance += rgb9e5_decode(texelFetch(
+              srt.header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r) * srt.use_direct;
+          radiance += rgb9e5_decode(texelFetch(
+              srt.header_tx, int3(texel, GBUF_DIFFUSION_INDIRECT_LAYER + bin), 0).r) *
+              (diffuse ? srt.use_diffuse : srt.use_specular);
         }
       }
-      const float z = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
-      imageStore(srt.out_composed_img, texel, float4(radiance, abs(z)));
-      frag_out.color = float4(radiance, primary.a);
-      return;
     }
+    else if (surface && !unlit) {
+      const uint4 light = texelFetch(srt.components_tx, int3(texel, 0), 0);
+      radiance += (rgb9e5_decode(light.x) + rgb9e5_decode(light.z)) * srt.use_direct +
+                  rgb9e5_decode(light.y) * srt.use_diffuse +
+                  rgb9e5_decode(light.w) * srt.use_specular;
+    }
+    if (header.has_npr_payload()) {
+      radiance += rgb9e5_decode(texelFetch(
+          srt.header_tx, int3(texel, GBUF_NPR_RIM_LAYER), 0).r) * srt.use_direct;
+    }
+    if (volume && shared_lighting) {
+      radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
+                 srt.in_aux_buf[aux_index].emission.rgb;
+    }
+    const float z = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
+    imageStore(srt.out_composed_img, texel, float4(radiance, abs(z)));
+    frag_out.color = float4(radiance, primary.a);
+    return;
   }
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);

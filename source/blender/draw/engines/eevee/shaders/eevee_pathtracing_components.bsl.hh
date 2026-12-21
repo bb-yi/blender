@@ -30,6 +30,8 @@ struct ComponentResources {
   [[sampler(11)]] const sampler2D shadow_tx;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
+  [[image(3, write, UINT_32)]] uimage2DArray diffusion_header_img;
+  [[push_constant]] const bool diffusion_pass;
   [[push_constant]] const bool use_lighting;
   [[push_constant]] const bool denoise;
   [[push_constant]] const bool shared_lighting;
@@ -64,6 +66,39 @@ float lobe_difference(float3 a, float3 b)
   return reduce_max(abs(a - b)) / max(reduce_max(max(a, b)), 1e-8f);
 }
 
+void store_light_passes([[resource_table]] RenderPassOutput &passes,
+                        [[resource_table]] const Uniform &uni,
+                        int2 px,
+                        bool hybrid,
+                        float3 diffuse,
+                        float3 specular,
+                        CameraLighting light)
+{
+  const RenderBuffersInfoData &rp = uni.uniform_buf.render_pass;
+  if (hybrid) {
+    diffuse += passes.load_color(px, rp.diffuse_color_id).rgb;
+    specular += passes.load_color(px, rp.specular_color_id).rgb;
+    light.diffuse_direct += passes.load_color(px, rp.diffuse_light_id).rgb;
+    light.specular_direct += passes.load_color(px, rp.specular_light_id).rgb;
+  }
+  const float cd = uni.uniform_buf.clamp.surface_direct;
+  const float ci = uni.uniform_buf.clamp.surface_indirect;
+  const float sd = uni.uniform_buf.clamp.direct_scale;
+  const float si = uni.uniform_buf.clamp.indirect_scale;
+  const float3 dd = colorspace::brightness_clamp_max(light.diffuse_direct, cd) * sd;
+  const float3 di = colorspace::brightness_clamp_max(light.diffuse_indirect, ci) * si;
+  const float3 sd_light = colorspace::brightness_clamp_max(light.specular_direct, cd) * sd;
+  const float3 si_light = colorspace::brightness_clamp_max(light.specular_indirect, ci) * si;
+  passes.store_color(px, rp.filter_light.x, float4(dd, 1.0f));
+  passes.store_color(px, rp.filter_light.y, float4(di, 1.0f));
+  passes.store_color(px, rp.filter_light.z, float4(sd_light, 1.0f));
+  passes.store_color(px, rp.filter_light.w, float4(si_light, 1.0f));
+  passes.store_color(px, rp.diffuse_color_id, float4(diffuse, 1.0f));
+  passes.store_color(px, rp.specular_color_id, float4(specular, 1.0f));
+  passes.store_color(px, rp.diffuse_light_id, float4(dd + di, 1.0f));
+  passes.store_color(px, rp.specular_light_id, float4(sd_light + si_light, 1.0f));
+}
+
 [[compute, local_size(8, 8, 1)]] void components_comp(
     [[global_invocation_id]] const uint3 gid,
     [[resource_table]] ComponentResources &srt,
@@ -77,6 +112,9 @@ float lobe_difference(float3 a, float3 b)
   if (any(greaterThanEqual(px, size))) {
     return;
   }
+  if (srt.diffusion_pass && !reader.read_header(px).has_surface_diffusion()) {
+    return;
+  }
   const gbuffer::Layers gbuf = reader.read_layers(px);
   if (gbuf.header.is_empty()) {
     if (srt.use_lighting && !srt.refraction_layer) {
@@ -88,6 +126,11 @@ float lobe_difference(float3 a, float3 b)
     return;
   }
 
+  CameraLighting light;
+  light.diffuse_direct = float3(0.0f);
+  light.diffuse_indirect = float3(0.0f);
+  light.specular_direct = float3(0.0f);
+  light.specular_indirect = float3(0.0f);
   const ViewMatrices view = views.get(0);
   const float2 uv = (float2(px) + 0.5f) / float2(size);
   const float depth = reverse_z::read(texelFetch(srt.depth_tx, px, 0).r);
@@ -100,8 +143,10 @@ float lobe_difference(float3 a, float3 b)
   float3 diffuse_add = float3(0.0f);
   float3 specular_add = float3(0.0f);
   float3 weighted_albedo = float3(0.0f);
-  float diffuse_weight = 0.0f;
-  float specular_weight = 0.0f;
+  float3 diffuse_weight = float3(0.0f);
+  float3 specular_weight = float3(0.0f);
+  float3 diffuse_physical = float3(0.0f);
+  float3 specular_physical = float3(0.0f);
   float3 normal = float3(0.0f);
   float roughness = 0.0f;
   float spec_roughness = 0.0f;
@@ -117,21 +162,43 @@ float lobe_difference(float3 a, float3 b)
       roughness += r * w;
       normal += cl.N * w;
       weighted_albedo += smoothstep(0.0f, 0.15f, r * r) * cl.color;
-      if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID ||
-          cl.type == CLOSURE_BSDF_TRANSLUCENT_ID)
-      {
+      if (gbuffer::is_diffuse_family(cl.type)) {
         translucent = translucent || cl.type == CLOSURE_BSDF_TRANSLUCENT_ID;
         diffuse += cl.color;
         diffuse_add += cl.npr.additive;
-        diffuse_weight += w * cl.npr.indirect_weight;
+        if (cl.npr.enabled) {
+          diffuse_add += cl.color * cl.npr.multiplier;
+        }
+        else {
+          diffuse_physical += cl.color;
+        }
+        diffuse_weight += cl.color * cl.npr.indirect_weight;
+        if (srt.diffusion_pass) {
+          light.diffuse_direct += reader.read_npr_radiance(px, GBUF_DIFFUSION_DIRECT_LAYER + bins[i]);
+          light.diffuse_indirect += reader.read_npr_radiance(px, GBUF_DIFFUSION_INDIRECT_LAYER + bins[i]);
+        }
       }
       else {
         specular += cl.color;
         spec_roughness += r * w;
         specular_add += cl.npr.additive;
-        specular_weight += w * cl.npr.indirect_weight;
+        if (cl.npr.enabled) {
+          specular_add += cl.color * cl.npr.multiplier;
+        }
+        else {
+          specular_physical += cl.color;
+        }
+        specular_weight += cl.color * cl.npr.indirect_weight;
+        if (srt.diffusion_pass) {
+          light.specular_direct += reader.read_npr_radiance(px, GBUF_DIFFUSION_DIRECT_LAYER + bins[i]);
+          light.specular_indirect += reader.read_npr_radiance(px, GBUF_DIFFUSION_INDIRECT_LAYER + bins[i]);
+        }
       }
     }
+  }
+  if (srt.diffusion_pass) {
+    store_light_passes(passes, uni, px, gbuf.header.has_hybrid_light_passes(), diffuse, specular, light);
+    return;
   }
   normal = length(normal) < 1e-5f ? gbuf.surface_N() : normalize(normal);
   roughness /= max(reduce_add(diffuse + specular), 1e-8f);
@@ -151,11 +218,6 @@ float lobe_difference(float3 a, float3 b)
     return;
   }
 
-  CameraLighting light;
-  light.diffuse_direct = float3(0.0f);
-  light.diffuse_indirect = float3(0.0f);
-  light.specular_direct = float3(0.0f);
-  light.specular_indirect = float3(0.0f);
   const int2 trace_size = textureSize(srt.motion_tx, 0);
   const float2 coord = uv * float2(trace_size) - 0.5f;
   const bool scaled = any(notEqual(size, trace_size));
@@ -266,6 +328,18 @@ float lobe_difference(float3 a, float3 b)
   light.specular_direct *= inv.z;
   light.specular_indirect *= inv.w;
 
+  /* For a surface without a spatial kernel the family sums are the final radiance.
+   * Replace only the share owned by NPR closures. Apply the response before temporal
+   * filtering so a previous sample can never acquire the same override twice. */
+  if (gbuf.header.has_npr_payload() && !gbuf.header.has_surface_diffusion()) {
+    const float3 inv_diffuse = 1.0f / max(diffuse, float3(1e-8f));
+    const float3 inv_specular = 1.0f / max(specular, float3(1e-8f));
+    light.diffuse_direct = light.diffuse_direct * diffuse_physical * inv_diffuse + diffuse_add;
+    light.specular_direct = light.specular_direct * specular_physical * inv_specular + specular_add;
+    light.diffuse_indirect *= diffuse_weight * inv_diffuse;
+    light.specular_indirect *= specular_weight * inv_specular;
+  }
+
   /* Motion is unjittered and top-down. Reproject into the previous raster grid, rejecting
    * disocclusions and material boundaries before interpolating history. Only explicit RR
    * needs a separate indirect history. REBLUR already owns the indirect timeline. */
@@ -342,33 +416,33 @@ float lobe_difference(float3 a, float3 b)
                      object_id,
                      packHalf2x16(response)));
   }
-  /* Film divides the lighting passes by the respective color once, after accumulation. */
-  light.diffuse_direct += diffuse_add;
-  light.specular_direct += specular_add;
-  light.diffuse_indirect *= diffuse_weight / max(reduce_add(diffuse), 1e-8f);
-  light.specular_indirect *= specular_weight / max(reduce_add(specular), 1e-8f);
-  if (gbuf.header.has_hybrid_light_passes()) {
-    diffuse += passes.load_color(px, rp.diffuse_color_id).rgb;
-    specular += passes.load_color(px, rp.specular_color_id).rgb;
-    light.diffuse_direct += passes.load_color(px, rp.diffuse_light_id).rgb;
-    light.specular_direct += passes.load_color(px, rp.specular_light_id).rgb;
+  if (gbuf.header.has_surface_diffusion()) {
+    /* PT traces a family once. Partition its colored radiance before applying per-bin
+     * overrides. Keep unwrapped siblings and subpixel radii in the same representation. */
+    for (int i = 0; i < 3; i++) [[unroll]] {
+      if (i < gbuf.header.closure_len() && gbuf.layer[i].type != CLOSURE_NONE_ID) {
+        const ClosureUndetermined cl = gbuf.layer[i];
+        const bool diff = gbuffer::is_diffuse_family(cl.type);
+        const float3 share = cl.color / max(diff ? diffuse : specular, float3(1e-8f));
+        const float3 direct = cl.npr.enabled ? cl.npr.multiplier * cl.color :
+                              (diff ? light.diffuse_direct : light.specular_direct) * share;
+        const float3 indirect = diff ? light.diffuse_indirect : light.specular_indirect;
+        imageStore(srt.diffusion_header_img,
+                   int3(px, GBUF_DIFFUSION_DIRECT_LAYER + bins[i]),
+                   uint4(rgb9e5_encode(direct + cl.npr.additive)));
+        imageStore(srt.diffusion_header_img,
+                   int3(px, GBUF_DIFFUSION_INDIRECT_LAYER + bins[i]),
+                   uint4(rgb9e5_encode(indirect * share * cl.npr.indirect_weight)));
+      }
+    }
+    return;
   }
-  const float cd = uni.uniform_buf.clamp.surface_direct;
-  const float ci = uni.uniform_buf.clamp.surface_indirect;
-  const float sd = uni.uniform_buf.clamp.direct_scale;
-  const float si = uni.uniform_buf.clamp.indirect_scale;
-  const float3 dd = colorspace::brightness_clamp_max(light.diffuse_direct, cd) * sd;
-  const float3 di = colorspace::brightness_clamp_max(light.diffuse_indirect, ci) * si;
-  const float3 sd_light = colorspace::brightness_clamp_max(light.specular_direct, cd) * sd;
-  const float3 si_light = colorspace::brightness_clamp_max(light.specular_indirect, ci) * si;
-  passes.store_color(px, rp.filter_light.x, float4(dd, 1.0f));
-  passes.store_color(px, rp.filter_light.y, float4(di, 1.0f));
-  passes.store_color(px, rp.filter_light.z, float4(sd_light, 1.0f));
-  passes.store_color(px, rp.filter_light.w, float4(si_light, 1.0f));
-  passes.store_color(px, rp.diffuse_color_id, float4(diffuse, 1.0f));
-  passes.store_color(px, rp.specular_color_id, float4(specular, 1.0f));
-  passes.store_color(px, rp.diffuse_light_id, float4(dd + di, 1.0f));
-  passes.store_color(px, rp.specular_light_id, float4(sd_light + si_light, 1.0f));
+  /* Film divides the lighting passes by the respective color once, after accumulation. */
+  if (!gbuf.header.has_npr_payload()) {
+    light.diffuse_direct += diffuse_add;
+    light.specular_direct += specular_add;
+  }
+  store_light_passes(passes, uni, px, gbuf.header.has_hybrid_light_passes(), diffuse, specular, light);
 }
 
 PipelineCompute components(components_comp);

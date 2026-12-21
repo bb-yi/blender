@@ -34,6 +34,7 @@ struct Mesh;
 namespace blender::eevee {
 
 class Instance;
+class DeferredLayer;
 struct ObjectHandle;
 
 struct ImageAvgEntry {
@@ -360,10 +361,12 @@ class PathTracingModule {
   void render(draw::View &view,
               draw::View &main_view,
               draw::Framebuffer &combined_fb,
-              const float2 &camera_jitter);
+              const float2 &camera_jitter,
+              DeferredLayer &layer);
   void render_refraction_layer(draw::View &view,
                                draw::Framebuffer &combined_fb,
-                               bool trace_lighting);
+                               bool trace_lighting,
+                               DeferredLayer &layer);
 
   bool enabled() const
   {
@@ -404,7 +407,7 @@ class PathTracingModule {
   gpu::RTPipeline *trace_pipeline_get();
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
-  void resolve_components(draw::View &view, bool temporal);
+  void resolve_components(draw::View &view, bool temporal, DeferredLayer &layer);
   void allocate_surfaces();
   void evaluate_surfaces(draw::View &view);
   void light_sync(draw::ObjectRef &ob_ref);

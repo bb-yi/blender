@@ -30,6 +30,7 @@ struct Setup {
   [[push_constant]] int diffusion_bin;
   [[specialization_constant(false)]] const bool use_split_radiance;
   [[specialization_constant(false)]] const bool use_npr_radiance;
+  [[specialization_constant(false)]] const bool use_pt_radiance;
 
   [[shared]] uint &has_visible_sss;
 
@@ -75,13 +76,23 @@ void setup_main([[resource_table]] Setup &srt,
       cl.type == CLOSURE_BSSRDF_BURLEY_ID;
   if (enabled) {
     int direct_bin = surface_diffusion ? srt.diffusion_bin : 0;
-    float3 direct = rgb9e5_decode(imageLoadFast(srt.direct_light_img, int3(texel, direct_bin)).r);
-    float3 indirect = imageLoadFast(srt.indirect_light_img, texel).rgb;
+    float3 direct;
+    float3 indirect;
+    if (srt.use_pt_radiance && surface_diffusion) {
+      direct = reader.read_npr_radiance(texel, GBUF_DIFFUSION_DIRECT_LAYER + direct_bin);
+      indirect = reader.read_npr_radiance(texel, GBUF_DIFFUSION_INDIRECT_LAYER + direct_bin);
+    }
+    else {
+      direct = rgb9e5_decode(imageLoadFast(srt.direct_light_img, int3(texel, direct_bin)).r);
+      indirect = imageLoadFast(srt.indirect_light_img, texel).rgb;
+    }
 
     ClosureSubsurface closure = to_closure_subsurface(cl);
     float max_radius = reduce_max(closure.sss_radius);
     if (surface_diffusion) {
       max_radius = reduce_max(cl.npr.diffusion.xyz);
+    }
+    if (surface_diffusion && !srt.use_pt_radiance) {
       direct = direct * cl.color + cl.npr.additive;
       indirect *= cl.color * cl.npr.indirect_weight;
       /* Also initialize sub-pixel radii, for which convolution is intentionally skipped. */

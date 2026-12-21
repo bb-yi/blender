@@ -825,6 +825,7 @@ class DeferredLayer : DeferredLayerBase {
                        bool early_stencil_stage = false,
                        bool scene_final_hardware_specular = false);
 
+  bool render_surface_diffusion(View &render_view);
   void render_npr(View &render_view, Framebuffer &combined_fb, int2 extent);
 };
 
@@ -944,6 +945,11 @@ class DeferredPipeline {
 
   /* Return the maximum amount of gbuffer layer needed. */
   int header_layer_count() const;
+
+  bool has_npr_payload() const
+  {
+    return header_layer_count() >= GBUF_NPR_HEADER_LAYER_COUNT;
+  }
 
   /* Return the maximum amount of gbuffer layer needed. */
   int closure_layer_count() const
