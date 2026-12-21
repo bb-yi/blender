@@ -81,7 +81,9 @@ class VKBottomLevelAS : public BottomLevelAS {
   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
       {};
   bool allow_update_ = false;
-  VKBuffer scratch_buffer_;
+  /** Allocate refit scratch only for geometry that actually deforms. */
+  VkDeviceSize update_scratch_size_ = 0;
+  VKBuffer update_scratch_;
 
  public:
   VKBottomLevelAS(const char *name);
