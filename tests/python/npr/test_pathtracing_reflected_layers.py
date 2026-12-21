@@ -88,6 +88,32 @@ def check(directory):
         compare('back', mix, (0, 0.5, 0))
         tree.links.remove(link)
 
+    # One draw range can represent several instances of the same off-camera card. Their
+    # object attributes must still be evaluated and addressed independently by reflected hits.
+    layer.hide_render = True
+    card.scale = (0.08, 0.08, 1)
+    vertices = bpy.data.meshes.new('Two copies')
+    vertices.from_pydata([(-1, 0, 0), (1, 0, 0)], [], [])
+    parent = bpy.data.objects.new('Instancer', vertices)
+    scene.collection.objects.link(parent)
+    parent.instance_type = 'VERTS'
+    card.parent = parent
+    tree = card.active_material.node_tree
+    tree.nodes.clear()
+    info = tree.nodes.new('ShaderNodeObjectInfo')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(info.outputs['Location'], split.inputs[0])
+    color = tree.nodes.new('ShaderNodeMixRGB')
+    color.inputs[1].default_value = (1, 0, 0, 1)
+    color.inputs[2].default_value = (0, 1, 0, 1)
+    tree.links.new(split.outputs['X'], color.inputs[0])
+    tree.links.new(color.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+    rgb = surface.render(scene, directory / 'instances.exr', 8)
+    left, right = (rgb[40:56, x - 8:x + 8].mean((0, 1)) for x in (24, 72))
+    print('PT_LAYER instances', left, right, flush=True)
+    np.testing.assert_allclose(left, (1, 0, 0), atol=0.006)
+    np.testing.assert_allclose(right, (0, 1, 0), atol=0.006)
+
 
 if __name__ == '__main__':
     gpu.init()

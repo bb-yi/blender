@@ -66,11 +66,15 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
   if (!count) {
     return;
   }
-  const uint index = instances_[sync_mesh_instance_].material_offset + slot;
-  if (index >= materials_.size() || !materials_[index].surface_grid.z) {
-    return;
+  const int count_instances = std::min<int>(handle.instances_count(),
+                                            instances_.size() - sync_mesh_instance_);
+  for (const int i : IndexRange(count_instances)) {
+    const uint index = instances_[sync_mesh_instance_ + i].material_offset + slot;
+    if (index >= materials_.size() || !materials_[index].surface_grid.z) {
+      continue;
+    }
+    surface_batches_.append({batch, material, handle.res_handle.sub_handle(i).index(), index, count});
   }
-  surface_batches_.append({batch, material, handle.res_handle.sub_handle(0).index(), index, count});
 }
 
 /* A triangular lattice stores N(N+1)/2 texels. Keep the 64 MiB SSBO budget and
@@ -83,11 +87,12 @@ void PathTracingModule::allocate_surfaces()
   /* Reserve one sample for every triangle before distributing the rest. Small objects at
    * the start of the sync must not starve all later materials of their texture data. */
   uint remaining = surface_capacity;
+  int skipped = 0;
   for (const SurfaceBatch &entry : surface_batches_) {
     uint4 &grid = materials_[entry.material_index].surface_grid;
     const uint sides = GPU_material_flag_get(entry.material, GPU_MATFLAG_BACKFACING) ? 2u : 1u;
     if (entry.triangles > remaining / sides) {
-      inst_.info_append_i18n("PT surface sample budget exceeded");
+      skipped++;
       continue;
     }
     remaining -= entry.triangles * sides;
@@ -96,7 +101,10 @@ void PathTracingModule::allocate_surfaces()
     }
     grid.y = 1u;
   }
-  const uint extra = remaining / std::max(uint(surface_batches_.size()), 1u);
+  if (skipped) {
+    inst_.info_append_i18n("PT surface sample budget exceeded for {} batches", skipped);
+  }
+  const uint extra = remaining / std::max(uint(surface_batches_.size() - skipped), 1u);
   uint offset = 0;
   for (const SurfaceBatch &entry : surface_batches_) {
     uint4 &grid = materials_[entry.material_index].surface_grid;

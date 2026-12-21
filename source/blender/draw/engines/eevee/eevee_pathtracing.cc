@@ -2518,6 +2518,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   /* 只有实心折射玻璃才参与焦散包围盒，薄壁窗片/纯 Alpha 面不算，否则 65536 颗光子
    * 会被摊到整扇窗户上，真正产生聚焦亮斑的玻璃物体反而分不到光子。 */
   bool has_solid_refractive = false;
+  bool has_surface_samples = false;
   Vector<MeshLightSlot, 1> light_slots;
   for (int slot = 0; slot < material_slot_count; slot++) {
     MaterialRecord material_record = {};
@@ -2758,6 +2759,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       light_slots.append({slot, proposal_color, luma, 0.0});
     }
     material_is_fallback_.append(is_fallback ? 1 : 0);
+    has_surface_samples |= material_record.surface_grid.z != 0;
     materials_.append(material_record);
   }
 
@@ -2866,6 +2868,14 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
 
   sync_mesh_instance_ = int(instances_.size());
+  /* Hit shaders address a contiguous slot table. Only evaluated surfaces carry per-instance
+   * offsets (e.g. Object Info, world position). Keep plain BSDF tables shared. */
+  if (has_surface_samples && ob_ref.instances_count() > 1) {
+    const int64_t total = material_base + int64_t(ob_ref.instances_count()) * material_slot_count;
+    materials_.reserve(total);
+    material_names_.reserve(total);
+    material_is_fallback_.reserve(total);
+  }
   for (int i = 0; i < ob_ref.instances_count(); i++) {
     const uint instance_id = instances_.size();
     if (instance_id >= (1u << 24u)) {
@@ -2913,6 +2923,14 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.visibility_mask = vis_mask;
     instance.blocker_shadow_set = ob_ref.get_blocker_shadow_set();
     instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
+    if (has_surface_samples && i > 0) {
+      instance.material_offset = materials_.size();
+      for (const int slot : IndexRange(material_slot_count)) {
+        materials_.append(materials_[material_base + slot]);
+        material_names_.append(material_names_[material_base + slot]);
+        material_is_fallback_.append(material_is_fallback_[material_base + slot]);
+      }
+    }
     instances_.append(instance);
 
     if (!light_slots.is_empty() && (vis_mask & (PT_RAY_DIFFUSE | PT_RAY_GLOSSY))) {
