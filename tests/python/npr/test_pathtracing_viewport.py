@@ -6,7 +6,7 @@
 blender --factory-startup --gpu-backend vulkan --python-exit-code 1 \
     --python test_pathtracing_viewport.py -- --output DIR [--blend FILE] [--camera]
 
-Passes after all five phases publish fresh rendered samples without pending or failed
+Passes after all selected phases publish fresh rendered samples without pending or failed
 materials, including at least 40 consecutive intervals while orbiting. No blend is saved.
 """
 
@@ -33,25 +33,48 @@ def arguments():
     view = parser.add_mutually_exclusive_group()
     view.add_argument('--view', type=float, nargs=8, metavar=('W', 'X', 'Y', 'Z', 'CX', 'CY', 'CZ', 'DIST'))
     view.add_argument('--camera', nargs='?', const='', help='Use active camera or a named camera')
+    parser.add_argument('--pivot-distance', type=float, help='Override camera orbit depth in scene units')
     parser.add_argument('--lens', type=float, default=50.0, help='Perspective viewport lens in mm')
     parser.add_argument('--material', help='Material to edit, default to a visible editable BSDF')
+    parser.add_argument('--skip-edit', action='store_true', help='Omit material lookup and editing')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--screen-first', action='store_true', help='Benchmark SCREEN and its orbit before PT')
+    mode.add_argument('--screen-only', action='store_true', help='Only benchmark SCREEN, including on pre-PT builds')
     parser.add_argument('--frames', type=int, default=40, help='Number of orbit intervals (minimum 40)')
     parser.add_argument('--deadline', type=float, default=300, help='Maximum seconds per phase')
     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else [])
     if not args.output or args.frames < 40 or not 0 < args.deadline < math.inf:
         parser.error('Provide --output, --frames >= 40 and a positive finite --deadline')
+    if args.view and (not all(map(math.isfinite, args.view)) or not any(args.view[:4]) or args.view[7] <= 0):
+        parser.error('Expected a nonzero quaternion, finite coordinates and positive orbit distance')
+    if args.pivot_distance is not None and (args.camera is None or not 0 < args.pivot_distance < math.inf):
+        parser.error('--pivot-distance needs --camera and a positive finite distance')
     args.output = args.output.resolve()
     return args
 
 
-def capture(text):
+def phases(args):
+    if args.screen_only:
+        return ['screen', 'screen-motion']
+    names = ['screen-first', 'screen-motion'] if args.screen_first else []
+    names.extend(['warm', 'motion', 'screen', 'pt-again'])
+    if not args.skip_edit:
+        names.append('edit')
+    return names
+
+
+def capture(text, expected):
     seq = re.search(r'^Capture Sequence: (\d+)$', text, re.M)
+    state = re.search(r'^Path Tracing: (.*)$', text, re.M)
     totals = re.search(r'Total requests=(\d+) shader_queued=(\d+) optimize_queued=(\d+) '
                        r'fallbacks=(\d+) failed=(\d+)', text)
     stages = re.findall(r'^  - (MainView|Film\.Accumulate) +[\d.]+ ms .*\| calls [1-9]\d* ', text, re.M)
-    rendered = len(set(stages)) == 2
+    drew = len(set(stages)) == 2
+    preview = drew and expected == 'Active' and bool(state and state[1] == 'Compiling')
+    # A legacy SCREEN build has no PT telemetry. Never accept an explicit mismatched state.
+    rendered = drew and (state[1] == (expected or 'Off') if state else expected is None)
     ready = bool(rendered and totals and int(totals[1]) and not any(map(int, totals.groups()[1:])))
-    return int(seq[1]) if seq else 0, rendered, ready
+    return int(seq[1]) if seq else 0, preview, rendered, ready
 
 
 def stats(times):
@@ -84,10 +107,38 @@ def edit_socket(objects, name):
     raise RuntimeError('No visible editable BSDF with an unlinked Roughness input: ' + str(name))
 
 
+def camera_pivot(scene, depsgraph, camera, transform, override):
+    if override is not None:
+        return override, 'override'
+    origin = transform.translation
+    axis = -transform.col[2].xyz
+    data = camera.data
+    # A geometric ray can hit a transparent foreground card before the actual subject.
+    # Prefer the authored focus plane when enabled, including animated focus targets.
+    dof = data.dof
+    if dof.use_dof:
+        target = dof.focus_object
+        distance = dof.focus_distance
+        if target:
+            position = target.matrix_world.translation
+            if dof.focus_subtarget and target.pose:
+                bone = target.pose.bones.get(dof.focus_subtarget)
+                if bone:
+                    position = target.matrix_world @ bone.matrix.translation
+            distance = axis.dot(position - origin)
+        if data.clip_start <= distance <= data.clip_end:
+            return distance, 'focus'
+    hit, location, _, _, obj, _ = scene.ray_cast(
+        depsgraph, origin + axis * data.clip_start, axis, distance=data.clip_end - data.clip_start)
+    if not hit:
+        raise RuntimeError('Camera center misses the scene. Specify --pivot-distance for this shot.')
+    return axis.dot(location - origin), obj.name
+
+
 def run(args, report):
     gpu.init()
     report.update(backend=gpu.platform.backend_type_get(), renderer=gpu.platform.renderer_get())
-    if report['backend'] != 'VULKAN':
+    if not args.screen_only and report['backend'] != 'VULKAN':
         raise RuntimeError('Path tracing requires Vulkan')
     win = bpy.context.window_manager.windows[0]
     area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
@@ -106,20 +157,25 @@ def run(args, report):
     space.shading.use_compositor = 'DISABLED'
     space.lens = args.lens
     view.view_perspective = 'PERSP'
+    camera = None
     if args.view:
         view.view_rotation = Quaternion(args.view[:4]).normalized()
         view.view_location, view.view_distance = args.view[4:7], args.view[7]
     if args.camera is not None:
-        camera = scene.objects[args.camera] if args.camera else scene.camera
+        camera = scene.objects.get(args.camera) if args.camera else scene.camera
         if not camera or camera.type != 'CAMERA':
-            raise RuntimeError('Expected a scene camera')
+            raise RuntimeError(f'Invalid camera: {args.camera or "<active>"}')
         scene.camera = space.camera = camera
         view.view_perspective = 'CAMERA'
-    with bpy.context.temp_override(window=win, area=area, region=region):
-        material, socket = edit_socket(bpy.context.visible_objects, args.material)
+    names = phases(args)
+    if 'edit' in names:
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            material, socket = edit_socket(bpy.context.visible_objects, args.material)
+        report.update(material=material, socket=socket.path_from_id())
     report.update(blend=bpy.data.filepath, scene=scene.name, frame=scene.frame_current,
-                  size=[region.width, region.height], material=material, socket=socket.path_from_id(),
-                  camera=space.camera.name if args.camera is not None else None)
+                  size=[region.width, region.height], camera=camera.name if camera else None)
+    rotation = None if camera else view.view_rotation.copy()
+    projection = 'PERSP'
     stamps = []
 
     def on_draw():
@@ -128,43 +184,61 @@ def run(args, report):
 
     handler = bpy.types.SpaceView3D.draw_handler_add(on_draw, (), 'WINDOW', 'POST_PIXEL')
     try:
-        for phase in ('warm', 'motion', 'screen', 'pt-again', 'edit'):
+        for phase in names:
             print('START', phase, flush=True)
-            previous = capture(ee.performance_profiler_viewport_report)[0]
+            moving = phase.endswith('motion')
+            screen = phase.startswith('screen')
+            expected = None if args.screen_only else ('Off' if screen else 'Active')
+            previous = capture(ee.performance_profiler_viewport_report, expected)[0]
             stamps.clear()
             steady = []
             count = 0
-            result = report['phases'][phase] = {'sequence_before': previous}
+            result = report['phases'][phase] = {'sequence_before': previous, 'preview_ms': None}
             start = time.perf_counter()
-            if phase == 'warm':
-                ee.ray_tracing_method = 'PATH_TRACING'
-                space.shading.type = 'RENDERED'
-            elif phase == 'motion':
-                if args.camera is not None:
-                    # Camera view updates the orientation but leaves the old orbit pivot in place.
-                    transform = view.view_matrix.inverted()
-                    view.view_location = transform.translation - transform.col[2].xyz * view.view_distance
-                rotation = view.view_rotation.copy()
+            if moving:
+                if rotation is None:
+                    # Capture the evaluated pose once. Camera mode leaves the previous orbit
+                    # pivot in place, and the viewport quaternion can still describe that view.
+                    depsgraph = bpy.context.evaluated_depsgraph_get()
+                    evaluated = camera.evaluated_get(depsgraph)
+                    projection = evaluated.data.type
+                    transform = evaluated.matrix_world.normalized()
+                    if projection not in {'PERSP', 'ORTHO'} or not transform.determinant() > 0:
+                        raise RuntimeError(f'Unsupported camera projection or transform: {camera.name}')
+                    rotation = transform.to_quaternion()
+                    # Match the displayed span using Blender's 36 mm viewport sensor and 2x zoom.
+                    scale = min(view.window_matrix[0][0], view.window_matrix[1][1])
+                    if not 0 < scale < math.inf:
+                        raise RuntimeError(f'Invalid camera projection: {camera.name}')
+                    pivot, source = camera_pivot(scene, depsgraph, evaluated, transform, args.pivot_distance)
+                    report.update(pivot_distance=pivot, pivot_source=source)
+                    if projection == 'ORTHO':
+                        # Ortho zoom uses view_distance but the pivot must still lie on the subject.
+                        view.view_distance = space.lens / (36 * scale)
+                    else:
+                        space.lens = 36 * scale
+                        view.view_distance = pivot
+                    view.view_location = transform.translation - transform.col[2].xyz * pivot
+                view.view_perspective = projection
                 report.update(rotation=list(rotation), center=list(view.view_location),
-                              distance=view.view_distance, lens=space.lens)
-                view.view_perspective = 'PERSP'
-            elif phase == 'screen':
-                view.view_rotation = rotation
-                if args.camera is not None:
-                    view.view_perspective = 'CAMERA'
-                ee.ray_tracing_method = 'SCREEN'
-            elif phase == 'pt-again':
-                ee.ray_tracing_method = 'PATH_TRACING'
-            else:
+                              distance=view.view_distance, lens=space.lens, projection=projection)
+            elif phase == 'edit':
                 old = socket.default_value
                 socket.default_value = old + (.01 if old < .5 else -.01)
                 result['edit'] = [old, socket.default_value]
                 if old == socket.default_value:
                     raise RuntimeError('Scalar edit did not change the socket')
+            else:
+                if camera:
+                    view.view_perspective = 'CAMERA'
+                else:
+                    view.view_rotation = rotation
+                ee.ray_tracing_method = 'SCREEN' if screen else 'PATH_TRACING'
+                space.shading.type = 'RENDERED'
 
-            while len(steady) <= (args.frames if phase == 'motion' else 8):
-                if phase == 'motion':
-                    view.view_rotation = Quaternion((0, 0, 1), .004 * (count + 1)) @ rotation
+            while len(steady) <= (args.frames if moving else 8):
+                if moving:
+                    view.view_rotation = Quaternion((0, 0, 1), .004 * (len(steady) + 1)) @ rotation
                 area.tag_redraw()
                 while count == len(stamps) and time.perf_counter() - start < args.deadline:
                     yield .001
@@ -173,8 +247,10 @@ def run(args, report):
                     result.update(all_draws=stats(stamps), steady=stats(steady))
                     (args.output / (phase + '.txt')).write_text(text, encoding='utf8')
                     raise TimeoutError(f'{phase} did not complete within {args.deadline}s')
-                seq, rendered, ready = capture(text)
+                seq, preview, rendered, ready = capture(text, expected)
                 elapsed = round((stamps[-1] - start) * 1000, 3)
+                if seq > previous and preview and result['preview_ms'] is None:
+                    result['preview_ms'] = elapsed
                 if seq > previous and rendered:
                     result.setdefault('first_render_ms', elapsed)
                 if not ready or seq <= previous or len(stamps) != count + 1:

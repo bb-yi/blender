@@ -124,6 +124,8 @@ namespace blender::eevee
     bool last_viewport_scene_time_valid_ = false;
     float last_viewport_scene_time_ = 0.0f;
     bool discard_viewport_history_ = false;
+    double pt_compile_start_ = 0.0;
+    bool pt_preview_ended_ = false;
     bool dlss5_reset_ = false;
     bool dlss5_settings_changed_ = false;
     SceneEEVEEDLSS5Mode dlss5_mode_ = SCE_EEVEE_DLSS5_OFF;

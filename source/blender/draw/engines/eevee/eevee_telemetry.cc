@@ -711,6 +711,8 @@ void TelemetryModule::snapshot_features()
   features.has_motion_blur = inst_.motion_blur.postfx_enabled();
   features.has_volume = inst_.volume.enabled();
   features.has_raytracing = inst_.raytracing.use_raytracing();
+  features.path_tracing = inst_.path_tracing.enabled();
+  features.path_tracing_compiling = inst_.path_tracing.pipeline_pending();
   features.filter_material_count = inst_.filter_materials.material_count();
   features.render_texture_count = BLI_listbase_count(&inst_.scene->eevee.render_textures);
   features.light_count = inst_.lights.light_count();
@@ -2099,6 +2101,7 @@ std::string TelemetryModule::viewport_report() const
       "Frame: {}\n"
       "Source ID: {}\n"
       "Capture Sequence: {}\n"
+      "Path Tracing: {}\n"
       "Sample Progress: {}\n"
       "Sampling: {}\n"
       "{}"
@@ -2113,6 +2116,9 @@ std::string TelemetryModule::viewport_report() const
       record->frame,
       record->source_id,
       record->capture_seq,
+      record->features.path_tracing_compiling ? "Compiling" :
+      record->features.path_tracing           ? "Active" :
+                                                "Off",
       sample_progress_string(*record),
       sample_status_string(*record),
       record->instance_cache_report,

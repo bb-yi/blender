@@ -173,6 +173,8 @@ struct TelemetryFeatureSnapshot {
   bool has_motion_blur = false;
   bool has_volume = false;
   bool has_raytracing = false;
+  bool path_tracing = false;
+  bool path_tracing_compiling = false;
   int filter_material_count = 0;
   int render_texture_count = 0;
   int light_count = 0;

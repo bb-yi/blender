@@ -1462,6 +1462,7 @@ static Span<uint32_t> sharc_train_spv()
 
 bool PathTracingModule::init()
 {
+  const bool was_pending = pipeline_pending_;
   pipeline_pending_ = false;
   if (inst_.scene == nullptr) {
     enabled_ = false;
@@ -1491,6 +1492,12 @@ bool PathTracingModule::init()
     }
   }
 #endif
+  /* Preview with the normal EEVEE pipeline while the driver compiles. Keep the requested
+   * scene method intact so final renders always use the selected tracing backend. */
+  enabled_ &= !pipeline_pending_;
+  if (was_pending && enabled_) {
+    inst_.sampling.reset();
+  }
   if (!enabled_) {
     last_depsgraph_update_ = 0;
     skip_sync_ = false;
@@ -1508,7 +1515,7 @@ bool PathTracingModule::init()
     taa_history_valid_ = false;
     sharc_reset_pending_ = true;
   }
-  if (requested && !enabled_) {
+  if (requested && !ray_query_supported) {
     inst_.info_append_i18n("EEVEE Path Tracing requires a Vulkan build with hardware ray queries");
     return false;
   }

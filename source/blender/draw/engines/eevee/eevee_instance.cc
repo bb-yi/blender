@@ -304,7 +304,12 @@ void Instance::init(const int2 &output_res,
 
   dlss5.init();
 
+  const bool was_compiling = path_tracing.pipeline_pending();
   const bool path_tracing_ready = path_tracing.init();
+  pt_preview_ended_ = was_compiling && path_tracing.enabled();
+  if (path_tracing.pipeline_pending() && !was_compiling) {
+    pt_compile_start_ = BLI_time_now_seconds();
+  }
   if (!path_tracing_ready && render) {
     RE_engine_report(render, RPT_ERROR, info_.c_str());
   }
@@ -348,7 +353,9 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, needs_lightprobe_sphere_passes(), DEFERRED_CAPTURE_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, motion_blur.postfx_enabled(), MOTION_BLUR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi(), FAST_GI_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request, path_tracing.enabled(), PATH_TRACING_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request,
+                     path_tracing.enabled() || path_tracing.pipeline_pending(),
+                     PATH_TRACING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing(), RAYTRACING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_hardware_shadows(), HARDWARE_SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
@@ -385,6 +392,11 @@ void Instance::init(const int2 &output_res,
     info_append_i18n("Error: Failed to compile EEVEE engine shaders");
   }
   skip_render_ = !path_tracing_ready || !is_loaded(needed_shaders) || !film.is_valid_render_extent();
+  /* A disk cache hit takes only a few redraws. Avoid building a second scene and its
+   * shadow acceleration structures for a preview that would not be presented. */
+  if (path_tracing.pipeline_pending() && BLI_time_now_seconds() - pt_compile_start_ < 0.2) {
+    skip_render_ = true;
+  }
 
   if (!samples_in_flight) {
     /** Allow up to 3 samples in flight on the GPU. */
@@ -728,7 +740,8 @@ void Instance::end_sync()
                                                 (scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
                                                 (scene->eevee.flag &
                                                  SCE_EEVEE_SHADOW_JITTERED_VIEWPORT);
-    discard_viewport_history_ = is_viewport() && (shadows.viewport_history_invalidated() ||
+    discard_viewport_history_ = is_viewport() && (pt_preview_ended_ ||
+                                                  shadows.viewport_history_invalidated() ||
                                                   viewport_soft_shadow_transform);
     if (is_viewport()) {
       const bool uses_scene_time = materials.has_time_dependent_materials() ||
@@ -1240,6 +1253,15 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
 void Instance::draw_viewport()
 {
+  if (path_tracing.pipeline_pending()) {
+    GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
+    info_append_i18n("Compiling EEVEE Path Tracing pipelines (Screen Trace preview)");
+    DRW_viewport_request_redraw();
+    if (skip_render_ && is_loaded(needed_shaders)) {
+      velocity.geometry_map.clear();
+      return;
+    }
+  }
   if (skip_render_ || !is_loaded(needed_shaders) || !raytracing.hardware_shadow_error().empty()) {
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
     DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
@@ -1253,16 +1275,6 @@ void Instance::draw_viewport()
         DRW_viewport_request_redraw();
       }
     }
-    velocity.geometry_map.clear();
-    return;
-  }
-
-  if (path_tracing.pipeline_pending()) {
-    /* Keep the previous frame and let material compilation and scene sync progress. Do not
-     * advance film accumulation, motion history or the viewport capture until we can trace. */
-    GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
-    info_append_i18n("Compiling EEVEE Path Tracing pipelines");
-    DRW_viewport_request_redraw();
     velocity.geometry_map.clear();
     return;
   }
