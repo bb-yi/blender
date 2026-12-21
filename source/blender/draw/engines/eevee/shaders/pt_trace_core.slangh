@@ -778,6 +778,27 @@ float3 pt_trace_shadow_trans(float3 origin,
         mt = saturate(pt_pick_channel(ttex, (mat.tex_indices1.w >> 12) & 0xF));
       }
     }
+    /* The coverage of a node graph, especially on the back of a card, cannot be
+     * recovered from the average texture alpha. Use the same hit sample as a reflection. */
+    uint channels = mat.surface_grid.z;
+    if (mat.surface_grid.y && (channels & (16u | 32u))) {
+      PrimitiveRecord prim = primitive_buf[pid];
+      bool front = true;
+      if (channels & PT_SURFACE_TWO_SIDED) {
+        float3 n = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
+        front = dot(n, dir) < 0.0f;
+      }
+      PtSurfaceSample sample = pt_surface_sample(mat, prim.material_triangle, th.bary, front);
+      if (sample.unlit) {
+        trans *= sample.transmittance;
+        if (hwrt_shadow_extinguished(trans)) return float3(0.0f);
+        t_cur = th.t + max(5e-4f, th.t * 5e-5f);
+        continue;
+      }
+      if (channels & 1u) base_c = sample.color;
+      if (channels & 16u) mt = sample.params.z;
+      if (channels & 32u) ma = saturate(1.0f - pt_max3(sample.transmittance));
+    }
     if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u && mt <= 0.25f && ma >= 0.75f) {
       return float3(0.0f, 0.0f, 0.0f);
     }
@@ -3301,6 +3322,7 @@ float3 pt_trace_path(float3 orig,
   /* A later mirror or refractive segment must not turn a GI path back into a camera path. */
   bool diffuse_path = ray_mask == PT_RAY_DIFFUSE;
   float prev_bsdf_pdf = start_bsdf_pdf;
+  float scatter_dist = 0.0f;
   float start_r = clamp(start_rough, 0.0f, 0.99f);
   float prev_alpha = start_r * start_r;
   float prev_alpha2 = prev_alpha * prev_alpha;
@@ -3341,8 +3363,9 @@ float3 pt_trace_path(float3 orig,
     }
     throughput *= pt_eval_volume_transmittance(interior_list, h.t);
     cone.propagate(h.t);
+    scatter_dist += h.t;
     if (b == 1u) {
-      first_hitdist = h.t;
+      first_hitdist = scatter_dist;
     }
 
     PtHitSurface s;
@@ -3353,7 +3376,7 @@ float3 pt_trace_path(float3 orig,
      * RGB transmittance without spending a scattering bounce on a transparent layer. */
     if (s.unlit) {
       if (!diffuse_path || !(s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
-        float mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
+        float mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir));
         accum += pt_clamp_luma(throughput * s.mat_emis * mis, path_b_cap);
       }
       throughput *= s.transmittance;
@@ -3378,14 +3401,15 @@ float3 pt_trace_path(float3 orig,
     if (!recorded_b1) {
       recorded_b1 = true;
       bool b1_reusable = (s.trans <= 0.25f) && ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-      out_b1_pos_dist = float4(s.hp, b1_reusable ? h.t : -1.0f);
+      out_b1_pos_dist = float4(s.hp, b1_reusable ? scatter_dist : -1.0f);
       out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
     }
 
     if (!diffuse_path || (s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) == 0u) {
-      float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
+      float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir));
       accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
     }
+    scatter_dist = 0.0f;
     float3 wo = -dir;
     bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
     bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
@@ -4992,6 +5016,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
   float3 camera_layer_emission = float3(0.0f);
   float3 camera_layer_weight = float3(1.0f);
+  float scatter_dist = 0.0f;
   uint glass_bonus = 0u;
   uint alpha_skips = 0u;
   PtInteriorList train_il = PtInteriorList::empty();
@@ -5023,7 +5048,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     if ((s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) != 0u) {
       s.mat_emis = float3(0.0f);
     }
-    float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, h.t, dot(s.gn, dir));
+    scatter_dist += h.t;
+    float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir));
 
     if (s.unlit) {
       /* Fold each intervening layer into the preceding scattering event. */
@@ -5044,6 +5070,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
       orig = s.hp + dir * s.eps;
       continue;
     }
+    scatter_dist = 0.0f;
     float3 wo = -dir;
     bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
                       (s.trans < 0.25f) &&

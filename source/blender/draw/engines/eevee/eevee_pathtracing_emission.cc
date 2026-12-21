@@ -115,6 +115,8 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
   const Span<int3> corner_tris = mesh.corner_tris();
   const Span<int> corner_verts = mesh.corner_verts();
   const uint draws = light.draws;
+  /* Match the inverse-transpose normal used by path hits, including mirrored instances. */
+  const float orientation = math::is_negative(instance.object_to_world) ? -1.0f : 1.0f;
   uint written = 0;
   auto emit = [&](const MeshLightSlot &slot, const int index, const double weight) {
     const int3 tri = corner_tris[index];
@@ -134,7 +136,7 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
     record.direction_power = float4(e1, area * float(M_PI) * slot.luminance);
     record.color_radius = float4(slot.color, area);
     record.spot_flags = float4(e2, 0.0f);
-    record.area_right = float4(normal / twice_area, 0.0f);
+    record.area_right = float4(normal * (orientation / twice_area), 0.0f);
     record.area_up = float4(float(instance_id), float(index), 0.0f, 0.0f);
     record.influence_shadow = float4(float((vis_mask & PT_RAY_DIFFUSE) != 0),
                                      float((vis_mask & PT_RAY_GLOSSY) != 0),

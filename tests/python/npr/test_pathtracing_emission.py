@@ -73,6 +73,21 @@ def run(path):
     tree.links.new(shader.outputs[0], output.inputs['Surface'])
     physical = measure('ordinary-auto')
     assert physical > 0.4
+    # A negative determinant flips triangle winding but not the emitting side of the shader.
+    facing = tree.nodes.new('ShaderNodeNewGeometry')
+    dark = tree.nodes.new('ShaderNodeEmission')
+    dark.inputs['Strength'].default_value = 0
+    sides = tree.nodes.new('ShaderNodeMixShader')
+    tree.links.new(facing.outputs['Backfacing'], sides.inputs[0])
+    tree.links.new(shader.outputs[0], sides.inputs[1])
+    tree.links.new(dark.outputs[0], sides.inputs[2])
+    tree.links.new(sides.outputs[0], output.inputs['Surface'])
+    front = measure('front-emitter')
+    np.testing.assert_allclose(front, physical, rtol=0.08)
+    panel.scale.x = -1
+    np.testing.assert_allclose(measure('mirrored-front-emitter'), front, rtol=0.08)
+    panel.scale.x = 1
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
     npr = bpy.data.node_groups.new('Show emission', 'ShaderNodeTree')
     inputs = npr.nodes.new('ShaderNodeNPR_Input').outputs
     dest = npr.nodes.new('ShaderNodeNPR_Output').inputs['Color']

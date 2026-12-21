@@ -1093,14 +1093,39 @@ void extract_surface_node(const bNode *node,
     out.preshaded = m1.preshaded || m2.preshaded;
     out.dynamic_emission = m1.dynamic_emission || m2.dynamic_emission;
     out.transparent_closure = m1.transparent_closure || m2.transparent_closure;
+    if (factor && factor->link && factor->link->is_used() &&
+        factor->link->fromnode->type_legacy != SH_NODE_VALUE)
+    {
+      /* Even two constant closures can vary across the surface or between its sides.
+       * Evaluate only the differing channels. Keep the CPU average as the NEE proposal. */
+      if (m1.emission != m2.emission || m1.emission_tex.image || m2.emission_tex.image) {
+        out.surface_channels |= 2u;
+        out.dynamic_emission = true;
+      }
+      if (m1.base_color != m2.base_color || m1.base_color_tex.image || m2.base_color_tex.image) {
+        out.surface_channels |= 1u;
+      }
+      if (m1.roughness != m2.roughness) {
+        out.surface_channels |= 4u;
+      }
+      if (m1.metallic != m2.metallic) {
+        out.surface_channels |= 8u;
+      }
+      if (m1.transmission != m2.transmission && !out.transparent_closure) {
+        out.surface_channels |= 16u;
+      }
+      if (m1.alpha != m2.alpha) {
+        out.surface_channels |= 32u;
+      }
+    }
     if (out.transparent_closure) {
       /* The graph already weights emission and transmittance. A transparent closure is a
        * straight continuation, not a dielectric interface. Keep any actual glass lobe. */
       out.surface_channels |= 1u | 2u | 32u;
-      if (m1.alpha == 0.0f && m1.ior == 1.0f) {
+      if (m1.transparent_closure && m1.alpha == 0.0f) {
         m1.transmission = 0.0f;
       }
-      if (m2.alpha == 0.0f && m2.ior == 1.0f) {
+      if (m2.transparent_closure && m2.alpha == 0.0f) {
         m2.transmission = 0.0f;
       }
     }
