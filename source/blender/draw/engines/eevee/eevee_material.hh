@@ -569,6 +569,7 @@ class MaterialModule {
  private:
   Instance &inst_;
   bool has_time_dependent_materials_ = false;
+  bool has_planar_probe_reader_ = false;
   bool guide_depth_uses_lights_ = false;
 
   Map<MaterialKey, Material> material_map_;
@@ -603,6 +604,11 @@ class MaterialModule {
   bool has_time_dependent_materials() const
   {
     return has_time_dependent_materials_;
+  }
+
+  bool has_planar_probe_reader() const
+  {
+    return has_planar_probe_reader_;
   }
 
   bool guide_depth_uses_lights() const

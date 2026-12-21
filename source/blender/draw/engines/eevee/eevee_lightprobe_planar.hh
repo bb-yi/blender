@@ -54,6 +54,7 @@ class PlanarProbeModule {
   PlanarProbeDataBuf probe_planar_buf_ = {"probe_planar_buf"};
 
   bool update_probes_ = false;
+  bool needs_viewport_passes() const;
 
   /** Viewport data display drawing. */
   bool do_display_draw_ = false;

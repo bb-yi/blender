@@ -355,6 +355,7 @@ void MaterialModule::begin_sync()
   queued_textures_count = 0;
   queued_optimize_shaders_count = 0;
   has_time_dependent_materials_ = false;
+  has_planar_probe_reader_ = false;
   guide_depth_uses_lights_ = false;
 
   material_override = DEG_get_evaluated(inst_.depsgraph, inst_.view_layer->mat_override);
@@ -565,6 +566,14 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
 
   inst_.render_textures.material_sync(matpass.gpumat, true, true);
   has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);
+  /* Read the active graph flag before substituting a queued material. Depth and shadow passes
+   * can reuse a default shader without pruning inactive branches. */
+  if (!has_planar_probe_reader_ && !(ob->visibility_flag & OB_HIDE_CAMERA) &&
+      probe_capture == MAT_PROBE_NONE &&
+      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED_NPR))
+  {
+    has_planar_probe_reader_ = GPU_material_planar_probe_used(matpass.gpumat);
+  }
 
   const GPUMaterialStatus material_status = GPU_material_status(matpass.gpumat);
   expression_diagnostics_publish(matpass.gpumat);

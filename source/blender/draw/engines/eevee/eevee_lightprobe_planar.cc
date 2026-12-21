@@ -9,6 +9,8 @@
 #include "eevee_lightprobe_planar.hh"
 #include "eevee_instance.hh"
 
+#include "BLI_memory_utils.hh"
+
 #include "draw_common.hh"
 
 namespace blender::eevee {
@@ -47,12 +49,24 @@ void PlanarProbe::set_view(const draw::View &view, int layer_id)
 /** \name Planar Probe Module
  * \{ */
 
+bool PlanarProbeModule::needs_viewport_passes() const
+{
+  /* PT replaces automatic reflections. Explicit material reads and separate Render Texture
+   * cameras still use the raster capture. Avoid compiling clipped variants for unused probes. */
+  return !inst_.light_probes.planar_map_.is_empty() &&
+         (!inst_.path_tracing.enabled() || inst_.materials.has_planar_probe_reader() ||
+          inst_.render_textures.has_enabled());
+}
+
 void PlanarProbeModule::init()
 {
   /* This triggers the compilation of clipped shader only if we can detect light-probe planes. */
   if (inst_.is_viewport() && !inst_.is_image_render) {
     /* This check needs to happen upfront before sync, so we use the previous sync result. */
-    update_probes_ = !inst_.light_probes.planar_map_.is_empty();
+    if (assign_if_different(update_probes_, needs_viewport_passes()) && update_probes_) {
+      /* Discard the first sample taken before the capture shaders were requested. */
+      inst_.sampling.reset();
+    }
   }
   else {
     /* TODO(jbakker): should we check on the subtype as well? Now it also populates even when
@@ -75,7 +89,7 @@ void PlanarProbeModule::init()
 void PlanarProbeModule::end_sync()
 {
   /* When first planar probes are enabled it can happen that the first sample is off. */
-  if (!update_probes_ && !inst_.light_probes.planar_map_.is_empty()) {
+  if (!update_probes_ && needs_viewport_passes()) {
     DRW_viewport_request_redraw();
   }
 }

@@ -197,8 +197,10 @@ void ShadingView::render()
   }
 
   /* Needs to be before anything else because it query its own gbuffer. */
-  if (pt_enabled) {
-    /* Hybrid material passes bind planar textures even when PT handles reflections. */
+  if (pt_enabled &&
+      (!inst_.planar_probes.enabled() || !inst_.materials.has_planar_probe_reader()))
+  {
+    /* Hybrid passes bind planar textures even without a live capture. */
     inst_.planar_probes.ensure_resources();
   }
   else {
