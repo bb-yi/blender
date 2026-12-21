@@ -21,6 +21,7 @@
 #include "BKE_light.h"
 #include "BKE_material.hh"
 #include "DEG_depsgraph_query.hh"
+#include "BKE_mesh.h"
 #include "BKE_mesh.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -39,6 +40,7 @@
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_world_types.h"
 
 #include "IMB_colormanagement.hh"
@@ -124,6 +126,40 @@ const bNodeSocket *find_input_socket_typed(const bNode &node, const char *name, 
     }
   }
   return bke::node_find_socket(node, SOCK_IN, UString(name));
+}
+
+/* Direct generated-coordinate checkers have exact discontinuities that a fixed number of
+ * samples per triangle cannot represent. Leave mapped and linked inputs to the node graph. */
+static const bNode *generated_base_checker(const bNode &surface)
+{
+  if (surface.type_legacy != SH_NODE_BSDF_PRINCIPLED || (surface.flag & NODE_MUTED)) {
+    return nullptr;
+  }
+  const bNodeSocket *base = find_input_socket_typed(surface, "Base Color", SOCK_RGBA);
+  if (!base || !base->link || !base->link->is_used() ||
+      !STREQ(base->link->fromsock->identifier, "Color"))
+  {
+    return nullptr;
+  }
+  const bNode &node = *base->link->fromnode;
+  if (node.type_legacy != SH_NODE_TEX_CHECKER || (node.flag & NODE_MUTED) || !node.storage) {
+    return nullptr;
+  }
+  const auto &mapping = static_cast<const NodeTexChecker *>(node.storage)->base.tex_mapping;
+  /* Newly created checker nodes have an identity matrix even before the mapping
+   * update callback sets TEXMAP_UNIT_MATRIX. */
+  if (mapping.type == TEXMAP_TYPE_NORMAL ||
+      (mapping.flag & (TEXMAP_CLIP_MIN | TEXMAP_CLIP_MAX)) ||
+      float4x4(mapping.mat) != float4x4::identity())
+  {
+    return nullptr;
+  }
+  for (const bNodeSocket &input : node.inputs) {
+    if (input.link) {
+      return nullptr;
+    }
+  }
+  return &node;
 }
 
 float3 eval_vector_socket(const bNode &node, const char *name, const float3 fallback)
@@ -1754,6 +1790,7 @@ void PathTracingModule::begin_sync()
   instances_.clear();
   active_meshes_.clear();
   surface_batches_.clear();
+  checker_params_.clear();
   instance_meshes_.clear();
   primitives_dirty_ = !prim_buf_valid_;
   primitives_.clear();
@@ -2300,6 +2337,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   Vector<MeshLightSlot, 1> light_slots;
   for (int slot = 0; slot < material_slot_count; slot++) {
     MaterialRecord material_record = {};
+    const bNode *checker = nullptr;
     float3 proposal_color(0.0f);
     const blender::Material *material = mat_override ? mat_override :
                                                        BKE_object_material_get_eval(ob, slot + 1);
@@ -2307,6 +2345,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     if (material) {
       if (const SyncedMaterialEntry *cached = synced_material_cache_.lookup_ptr(material)) {
         material_record = cached->record;
+        checker = cached->generated_checker;
         proposal_color = cached->proposal_color;
         is_fallback = cached->is_fallback;
         if ((material_record.flags &
@@ -2335,6 +2374,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
         {
           extract_surface_node(surface_node, em, image_avg_cache_);
+          if (em.surface_channels == 1u) {
+            checker = generated_base_checker(*surface_node);
+          }
         }
         if (const bNode *vol_node = output_socket_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
@@ -2409,7 +2451,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.base_color = em.base_color;
       material_record.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
       material_record.emission = float4(em.emission, em.diffuse_roughness);
-      material_record.surface_grid.z = em.surface_channels;
+      material_record.surface_grid.z = checker ? 4u : em.surface_channels;
       /* Both MIS directions use the same linear proposal before undoing the texture average. */
       if (!(mat_flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
         proposal_color = em.emission;
@@ -2502,7 +2544,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       std::string mname(material->id.name + 2);
       synced_material_cache_.add_new(
           material,
-          SyncedMaterialEntry{material_record, proposal_color, mname, is_fallback, has_ray_surface});
+          SyncedMaterialEntry{
+              material_record, proposal_color, mname, is_fallback, has_ray_surface, checker});
       material_names_.append(mname);
       }
     }
@@ -2522,6 +2565,19 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.tex_indices0 = int4(-1, -1, -1, -1);
       material_record.tex_indices1 = int4(-1, -1, -1, 0);
       material_names_.append("<none>");
+    }
+    if (checker) {
+      /* A material can be shared across meshes with different texture spaces. Match
+       * draw_resource_finalize's Generated transform, independently of instance scale. */
+      float3 center, half_size;
+      BKE_mesh_texspace_get(mesh, center, half_size);
+      const float3 mul = math::safe_rcp(2.0f * half_size);
+      const float scale = eval_float_socket(*checker, "Scale", 5.0f, image_avg_cache_);
+      material_record.surface_grid.x = uint(checker_params_.size());
+      checker_params_.append(float4(mul * scale, 0.0f));
+      checker_params_.append(float4((half_size - center) * mul * scale, 0.0f));
+      checker_params_.append(eval_color_socket(*checker, "Color1", float4(0.8f), image_avg_cache_));
+      checker_params_.append(eval_color_socket(*checker, "Color2", float4(0.2f), image_avg_cache_));
     }
     const float luma = std::bit_cast<float>(material_record.surface_grid.w);
     if (luma > 1e-2f) {

@@ -238,5 +238,6 @@ def run(path):
     print('PT_SURFACE_OK', flush=True)
 
 
-with tempfile.TemporaryDirectory() as directory:
-    run(Path(directory) / 'surface.exr')
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        run(Path(directory) / 'surface.exr')

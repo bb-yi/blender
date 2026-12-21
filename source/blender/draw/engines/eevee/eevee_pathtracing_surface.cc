@@ -18,7 +18,7 @@ bool PathTracingModule::needs_surface_samples(const blender::Material *material)
     return false;
   }
   const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
-  return entry && entry->record.surface_grid.z != 0u;
+  return entry && (entry->record.surface_grid.z & 3u) != 0u;
 }
 
 void PathTracingModule::sync_surface(const ObjectHandle &handle,
@@ -38,7 +38,7 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
     return;
   }
   const uint index = instances_[sync_mesh_instance_].material_offset + slot;
-  if (index >= materials_.size() || !materials_[index].surface_grid.z) {
+  if (index >= materials_.size() || (materials_[index].surface_grid.z & 3u) == 0u) {
     return;
   }
   surface_batches_.append({batch, material, handle.res_handle.sub_handle(0).index(), index, count});
@@ -60,7 +60,7 @@ void PathTracingModule::allocate_surfaces()
     materials_[entry.material_index].surface_grid.y = 1u;
   }
   const uint extra = remaining / std::max(uint(surface_batches_.size()), 1u);
-  uint offset = 0;
+  uint offset = uint(checker_params_.size());
   for (const SurfaceBatch &entry : surface_batches_) {
     uint4 &grid = materials_[entry.material_index].surface_grid;
     if (!grid.y) {
@@ -74,6 +74,15 @@ void PathTracingModule::allocate_surfaces()
     offset += entry.triangles * grid.y * grid.y;
   }
   surface_samples_.resize(std::max(1u, offset));
+  if (!checker_params_.is_empty() &&
+      !GPU_storagebuf_update_sub(surface_samples_, 0, checker_params_.size() * sizeof(float4),
+                                 checker_params_.data()))
+  {
+    inst_.info_append_i18n("PT checker parameter upload failed");
+    for (MaterialRecord &material : materials_) {
+      material.surface_grid.z &= ~4u;
+    }
+  }
 }
 
 void PathTracingModule::evaluate_surfaces(draw::View &view)

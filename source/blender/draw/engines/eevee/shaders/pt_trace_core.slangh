@@ -2809,6 +2809,47 @@ struct PtHitSurface {
 };
 
 /* 全管线唯一的几何/TBN/UV/材质解包入口（改贴图或材质参数只改这里） */
+/* Integral of a unit-width alternating +1/-1 stripe. Differencing two endpoints
+ * gives box coverage even if a cone spans many periods of the checker. */
+float3 pt_stripe_integral(float3 x)
+{
+  return 1.0f - abs(2.0f * frac(0.5f * x) - 1.0f);
+}
+
+float3 pt_checker_color(uint offset, InstanceRecord inst, float3 hit, float3 normal,
+                        float3 direction, float cone_width)
+{
+  float3 scale = asfloat(surface_samples[offset]).xyz;
+  float3 bias = asfloat(surface_samples[offset + 1u]).xyz;
+  float3 c0 = inst.o2w_c0.xyz, c1 = inst.o2w_c1.xyz, c2 = inst.o2w_c2.xyz;
+  float3 r0 = cross(c1, c2), r1 = cross(c2, c0), r2 = cross(c0, c1);
+  float det = dot(c0, r0);
+  float3 factor = scale * ((det != 0.0f) ? rcp(det) : 0.0f);
+  r0 *= factor.x;
+  r1 *= factor.y;
+  r2 *= factor.z;
+  float3 local = hit - inst.o2w_c3.xyz;
+  float3 p = float3(dot(r0, local), dot(r1, local), dot(r2, local)) + bias;
+  /* Match node_tex_checker at integral coordinates. */
+  p = (p + 0.000001f) * 0.999999f;
+
+  /* Project each coordinate gradient through the ray cone onto the hit plane.
+   * The constant axis on a flat floor must have zero width, even at grazing angles. */
+  float nd = dot(normal, direction);
+  float3 projected = normal * ((nd < 0.0f ? -1.0f : 1.0f) / max(abs(nd), 1.0e-6f));
+  r0 -= projected * dot(r0, direction);
+  r1 -= projected * dot(r1, direction);
+  r2 -= projected * dot(r2, direction);
+  float3 width = cone_width * float3(length(r0), length(r1), length(r2));
+  float3 average = (pt_stripe_integral(p + 0.5f * width) -
+                    pt_stripe_integral(p - 0.5f * width)) / max(width, 1.0e-4f);
+  float3 point = 1.0f - 4.0f * frac(0.5f * floor(p));
+  float3 stripe = select(width > 1.0e-4f, clamp(average, -1.0f, 1.0f), point);
+  float coverage = 0.5f - 0.5f * stripe.x * stripe.y * stripe.z;
+  return saturate(lerp(asfloat(surface_samples[offset + 3u]).rgb,
+                       asfloat(surface_samples[offset + 2u]).rgb, coverage));
+}
+
 bool pt_decode_hit_surface(PtHit h,
                            float3 ray_orig,
                            float3 ray_dir,
@@ -2934,7 +2975,12 @@ bool pt_decode_hit_surface(PtHit h,
   if (s.mat.tex_indices1.x >= 0) {
     s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
   }
-  pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis);
+  if ((s.mat.surface_grid.z & 4u) != 0u) {
+    s.base_col = pt_checker_color(s.mat.surface_grid.x, s.inst, s.hp, s.gn, ray_dir, cone_width);
+  }
+  else {
+    pt_surface_color(s.mat, prim.material_triangle, h.bary, s.base_col, s.mat_emis);
+  }
   float coat_w = full_shade ? clamp(s.mat.extra_params.x, 0.0f, 1.0f) : 0.0f;
   float3 coat_tint = max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 coat_atten = full_shade ? lerp(float3(1.0f, 1.0f, 1.0f), coat_tint, coat_w) :
