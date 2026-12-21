@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "GPU_batch.hh"
+#include "GPU_capabilities.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_material.hh"
 
@@ -77,28 +78,49 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
   }
 }
 
-/* A triangular lattice stores N(N+1)/2 texels. Keep the 64 MiB SSBO budget and
- * use an attachmentless viewport large enough for the bounding squares. */
-static constexpr uint surface_capacity = (64u << 20) / sizeof(uint4);
+/* A triangular lattice stores N(N+1)/2 texels. The attachmentless viewport must fit
+ * all bounding squares of one material slot in a single draw. */
+static constexpr uint surface_detail_budget = (64u << 20) / sizeof(uint4);
 static constexpr uint surface_extent = 4096;
 
 void PathTracingModule::allocate_surfaces()
 {
   /* Reserve one sample for every triangle before distributing the rest. Small objects at
    * the start of the sync must not starve all later materials of their texture data. */
-  uint remaining = surface_capacity;
+  uint64_t minimum = 0;
+  for (const SurfaceBatch &entry : surface_batches_) {
+    uint4 &grid = materials_[entry.material_index].surface_grid;
+    const bool two_sided = GPU_material_flag_get(entry.material, GPU_MATFLAG_BACKFACING);
+    if (two_sided) {
+      grid.z |= PT_SURFACE_TWO_SIDED;
+    }
+    minimum += uint64_t(entry.triangles) * (two_sided ? 2u : 1u);
+  }
+  /* Keep at least half the base budget for interpolation on sparse geometry. Otherwise a
+   * densely instanced mesh would collapse every low-poly surface to its triangle centroids.
+   * Bound growth by the SSBO limit, 1/16 of total memory and a quarter of free memory. */
+  const uint64_t max_samples = GPU_max_storage_buffer_size() / sizeof(uint4);
+  uint64_t capacity = std::min<uint64_t>(surface_detail_budget, max_samples);
+  const uint64_t desired = minimum + surface_detail_budget / 2;
+  if (desired > capacity && GPU_mem_stats_supported()) {
+    int total_kb, free_kb;
+    GPU_mem_stats_get(&total_kb, &free_kb);
+    const uint64_t total = uint64_t(std::max(total_kb, 0)) * 1024 / sizeof(uint4);
+    const uint64_t available = uint64_t(std::max(free_kb, 0)) * 1024 / sizeof(uint4);
+    const uint64_t reuse = surface_samples_.size();
+    const uint64_t limit = std::min({max_samples, total / 16, std::max(reuse, available / 4)});
+    capacity = std::max(capacity, std::min(desired, limit));
+  }
+  uint remaining = uint(capacity);
   int skipped = 0;
   for (const SurfaceBatch &entry : surface_batches_) {
     uint4 &grid = materials_[entry.material_index].surface_grid;
-    const uint sides = GPU_material_flag_get(entry.material, GPU_MATFLAG_BACKFACING) ? 2u : 1u;
-    if (entry.triangles > remaining / sides) {
+    const uint sides = (grid.z & PT_SURFACE_TWO_SIDED) ? 2u : 1u;
+    if (entry.triangles > remaining / sides || entry.triangles > surface_extent * surface_extent) {
       skipped++;
       continue;
     }
     remaining -= entry.triangles * sides;
-    if (sides == 2u) {
-      grid.z |= PT_SURFACE_TWO_SIDED;
-    }
     grid.y = 1u;
   }
   if (skipped) {
@@ -121,7 +143,7 @@ void PathTracingModule::allocate_surfaces()
     grid.x = offset;
     offset += entry.triangles * sides * (grid.y * (grid.y + 1u) / 2u);
   }
-  BLI_assert(offset <= surface_capacity);
+  BLI_assert(offset <= capacity);
   surface_samples_.resize(std::max(1u, offset));
 }
 
