@@ -645,6 +645,151 @@ static Vector<StringRefNull> set_to_vector_stable(Set<StringRefNull> &set)
   return source_files;
 }
 
+static void emit_source_reference(std::stringstream &eval_ss, const GPUInput *input)
+{
+  BLI_assert(ELEM(input->source, GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR, GPU_SOURCE_FUNCTION_PARAM));
+  /* These inputs can have non matching types. Do conversion. */
+  GPUType to = input->type;
+  GPUType from = (input->source == GPU_SOURCE_ATTR) ?
+                     input->attr->gputype :
+                     (input->source == GPU_SOURCE_FUNCTION_PARAM ?
+                          input->function_param.type :
+                          input->link->output->type);
+  if (from != to) {
+    /* Use defines declared inside codegen_lib (e.g. vec4_from_float). */
+    eval_ss << to << "_from_" << from << "(";
+    if (from == GPU_TEX_HANDLE) {
+      eval_ss << "kg, sd, ";
+    }
+  }
+
+  if (ELEM(input->source, GPU_SOURCE_ATTR, GPU_SOURCE_FUNCTION_PARAM)) {
+    eval_ss << input;
+  }
+  else {
+    eval_ss << input->link->output;
+  }
+
+  if (from != to) {
+    /* Special case that needs luminance coefficients as argument. */
+    if ((from == GPU_VEC4 || from == GPU_TEX_HANDLE) && ELEM(to, GPU_FLOAT, GPU_INT, GPU_BOOL)) {
+      float coefficients[3];
+      IMB_colormanagement_get_luminance_coefficients(coefficients);
+      eval_ss << ", " << Span<float>(coefficients, 3);
+    }
+    eval_ss << ")";
+  }
+}
+
+static void emit_input_arg(std::stringstream &eval_ss, const GPUInput *input)
+{
+  switch (input->source) {
+    case GPU_SOURCE_OUTPUT:
+    case GPU_SOURCE_ATTR:
+    case GPU_SOURCE_FUNCTION_PARAM: {
+      emit_source_reference(eval_ss, input);
+      break;
+    }
+    default:
+      eval_ss << input;
+      break;
+  }
+}
+
+void GPUCodegen::diffusion_scope_serialize(Set<StringRefNull> &used_libraries,
+                                           std::stringstream &eval_ss,
+                                           GPUNodeTag tree_tag,
+                                           const GPUNode *node)
+{
+  Vector<const GPUInput *> inputs;
+  inputs.reserve(5);
+  for (const GPUInput &input : node->inputs) {
+    inputs.append(&input);
+  }
+  const GPUOutput *out0 = node->outputs.first();
+  if (inputs.size() != 5 || out0 == nullptr) {
+    BLI_assert_unreachable();
+    return;
+  }
+
+  /* Emit declarations for Strength/Radius/Scale/Weight outside the lexical scope block. */
+  for (int i = 1; i < 5; i++) {
+    const GPUInput &input = *inputs[i];
+    switch (input.source) {
+      case GPU_SOURCE_FUNCTION_CALL: {
+        std::stringstream output_name_ss;
+        output_name_ss << &input;
+        eval_ss << input.type << " " << &input << "; "
+                << gpu_function_call_expand(input.function_call, output_name_ss.str()) << ";\n";
+        break;
+      }
+      case GPU_SOURCE_CONSTANT:
+        if (!input.is_duplicate) {
+          eval_ss << input.type << " " << &input << " = "
+                  << static_cast<const GPUConstant *>(&input) << ";\n";
+        }
+        break;
+      case GPU_SOURCE_STRUCT:
+        eval_ss << input.type << " " << &input << " = "
+                << (input.type == GPU_CLOSURE ? "CLOSURE_DEFAULT" : "TEXTURE_HANDLE_DEFAULT")
+                << ";\n";
+        break;
+      default:
+        break;
+    }
+  }
+
+  eval_ss << out0->type << " " << out0 << ";\n";
+  eval_ss << "{\n";
+  eval_ss << "float4 npr_diff_saved_" << out0->id << " = sd.npr_diffusion;\n";
+  eval_ss << "float npr_diff_weight_" << out0->id << " = sd.npr_diffusion_weight;\n";
+  eval_ss << "bool npr_diff_scope_" << out0->id << " = sd.npr_diffusion_scope;\n";
+  eval_ss << "sd.npr_diffusion_scope = true;\n";
+  eval_ss << "sd.npr_diffusion = float4(max(";
+  emit_input_arg(eval_ss, inputs[2]);
+  eval_ss << ", float3(0.0f)) * max(";
+  emit_input_arg(eval_ss, inputs[3]);
+  eval_ss << ", 0.0f) * 12.566370614359172f, clamp(";
+  emit_input_arg(eval_ss, inputs[1]);
+  eval_ss << ", 0.0f, 1.0f));\n";
+  eval_ss << "sd.npr_diffusion_weight *= ";
+  emit_input_arg(eval_ss, inputs[4]);
+  eval_ss << ";\n";
+
+  serialize_scope(used_libraries, eval_ss, tree_tag, node);
+
+  eval_ss << out0 << " = ";
+  emit_input_arg(eval_ss, inputs[0]);
+  eval_ss << ";\n";
+  eval_ss << "sd.npr_diffusion = npr_diff_saved_" << out0->id << ";\n";
+  eval_ss << "sd.npr_diffusion_scope = npr_diff_scope_" << out0->id << ";\n";
+  eval_ss << "sd.npr_diffusion_weight = npr_diff_weight_" << out0->id << ";\n";
+  eval_ss << "}\n\n";
+
+  nodes_total_++;
+}
+
+bool GPUCodegen::serialize_scope(Set<StringRefNull> &used_libraries,
+                                 std::stringstream &eval_ss,
+                                 GPUNodeTag tree_tag,
+                                 const GPUNode *scope_owner)
+{
+  bool has_nodes = false;
+  for (GPUNode &node : graph.nodes) {
+    if ((node.tag & tree_tag) == 0 || node.inline_scope_owner != scope_owner) {
+      continue;
+    }
+    if (node.is_diffusion_scope) {
+      diffusion_scope_serialize(used_libraries, eval_ss, tree_tag, &node);
+    }
+    else {
+      node_serialize(used_libraries, eval_ss, &node);
+    }
+    has_nodes = true;
+  }
+  return has_nodes;
+}
+
 GPUGraphOutput GPUCodegen::graph_serialize(GPUNodeTag tree_tag,
                                            GPUNodeLink *output_link,
                                            const char *output_default)
@@ -655,16 +800,9 @@ GPUGraphOutput GPUCodegen::graph_serialize(GPUNodeTag tree_tag,
 
   Set<StringRefNull> used_libraries;
   std::stringstream eval_ss;
-  bool has_nodes = false;
   /* NOTE: The node order is already top to bottom (or left to right in node editor)
    * because of the evaluation order inside ntreeExecGPUNodes(). */
-  for (GPUNode &node : graph.nodes) {
-    if ((node.tag & tree_tag) == 0) {
-      continue;
-    }
-    node_serialize(used_libraries, eval_ss, &node);
-    has_nodes = true;
-  }
+  const bool has_nodes = serialize_scope(used_libraries, eval_ss, tree_tag, nullptr);
 
   if (!has_nodes) {
     return {};
@@ -687,11 +825,7 @@ GPUGraphOutput GPUCodegen::graph_serialize(GPUNodeTag tree_tag)
 {
   std::stringstream eval_ss;
   Set<StringRefNull> used_libraries;
-  for (GPUNode &node : graph.nodes) {
-    if (node.tag & tree_tag) {
-      node_serialize(used_libraries, eval_ss, &node);
-    }
-  }
+  serialize_scope(used_libraries, eval_ss, tree_tag, nullptr);
   std::string str = eval_ss.str();
   hash_add(str.c_str(), str.size());
   return {str, set_to_vector_stable(used_libraries)};

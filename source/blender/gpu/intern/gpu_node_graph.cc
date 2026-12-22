@@ -1625,6 +1625,7 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
   }
 
   Map<const GPUOutput *, GPUNodeLink *> output_map;
+  Map<const GPUNode *, GPUNode *> node_map;
   Vector<GPUNode *> cloned_nodes;
   cloned_nodes.reserve(ordered_scope_nodes.size());
 
@@ -1637,6 +1638,8 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
     clone->zone_index = orig->zone_index;
     clone->is_zone_end = orig->is_zone_end;
     clone->skip_call = orig->skip_call;
+    clone->is_diffusion_scope = orig->is_diffusion_scope;
+    node_map.add_new(orig, clone);
 
     for (const GPUOutput &orig_out : orig->outputs) {
       GPUNodeLink *cloned_link = nullptr;
@@ -1651,10 +1654,13 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
     cloned_nodes.append(clone);
   }
 
-  /* Pass 2: wire inputs using the completed output_map (order-independent). */
+  /* Pass 2: wire inputs and remap inline scope owners using completed maps (order-independent). */
   for (const int64_t i : ordered_scope_nodes.index_range()) {
     const GPUNode *orig = ordered_scope_nodes[i];
     GPUNode *clone = cloned_nodes[i];
+    if (orig->inline_scope_owner != nullptr) {
+      clone->inline_scope_owner = node_map.lookup_default(orig->inline_scope_owner, nullptr);
+    }
 
     for (const GPUInput &orig_input : orig->inputs) {
       if (orig_input.source == GPU_SOURCE_OUTPUT && orig_input.link != nullptr &&
@@ -1726,6 +1732,189 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
     BLI_addtail(&graph->nodes, clone);
   }
   return output_map.lookup_default(root_link->output, nullptr);
+}
+
+bool GPU_material_link_diffusion_scope(GPUMaterial *material,
+                                       const bNode *bnode,
+                                       GPUNodeStack *in,
+                                       GPUNodeStack *out)
+{
+  if (material == nullptr || in == nullptr || out == nullptr || in[0].link == nullptr ||
+      in[0].link->output == nullptr || in[0].link->output->node == nullptr)
+  {
+    return false;
+  }
+
+  GPUNodeGraph *graph = gpu_material_node_graph(material);
+  GPUNodeLink *root_link = in[0].link;
+  GPUNode *root_node = root_link->output->node;
+
+  /* Collect closure-branch nodes belonging strictly to this diffusion scope.
+   * Non-closure value inputs stay outside so they are evaluated once before the scope opens. */
+  Set<const GPUNode *> scope_nodes;
+  Vector<GPUNode *> worklist;
+  worklist.append(root_node);
+  while (!worklist.is_empty()) {
+    GPUNode *cur = worklist.pop_last();
+    if (!scope_nodes.add(cur)) {
+      continue;
+    }
+    /* An inner diffusion node owns its own children; treat it as an atomic leaf here so nested
+     * scopes serialize recursively inside our block. */
+    if (cur->is_diffusion_scope) {
+      continue;
+    }
+    for (GPUInput &input : cur->inputs) {
+      if (input.source != GPU_SOURCE_OUTPUT || input.link == nullptr ||
+          input.link->output == nullptr || input.link->output->node == nullptr)
+      {
+        continue;
+      }
+      GPUNode *prod = input.link->output->node;
+      if (input.type == GPU_CLOSURE || input.link->output->type == GPU_CLOSURE ||
+          prod->is_diffusion_scope)
+      {
+        worklist.append(prod);
+      }
+    }
+  }
+
+  /* Verify zone boundaries: if any node inside scope_nodes belongs to a zone, the entire zone
+   * (from zone_start through zone_end inclusive) must be cleanly enclosed. */
+  Set<int> zone_indices;
+  for (const GPUNode *n : scope_nodes) {
+    if (n->zone_index != -1) {
+      zone_indices.add(n->zone_index);
+    }
+  }
+  for (const int z : zone_indices) {
+    GPUNode *zone_start = nullptr;
+    GPUNode *zone_end = nullptr;
+    for (GPUNode &n : graph->nodes) {
+      if (n.zone_index == z) {
+        if (n.is_zone_end) {
+          zone_end = &n;
+        }
+        else {
+          zone_start = &n;
+        }
+      }
+    }
+    if (zone_start == nullptr || zone_end == nullptr || !scope_nodes.contains(zone_end)) {
+      return false;
+    }
+    bool reached_end = false;
+    for (GPUNode *n = zone_start; n != nullptr; n = n->next) {
+      if (n->inline_scope_owner == nullptr) {
+        scope_nodes.add(n);
+      }
+      if (n == zone_end) {
+        reached_end = true;
+        break;
+      }
+    }
+    if (!reached_end) {
+      return false;
+    }
+  }
+
+  /* Detect whether any node in scope_nodes is already owned by another scope or referenced by a
+   * node outside this scope. If so, clone only the closure scope nodes (zero captured params,
+   * direct links to outside value nodes) so the other branch is unaffected. */
+  auto is_owned_within_scope = [&](const GPUNode *n) {
+    for (const GPUNode *cur = n; cur != nullptr; cur = cur->inline_scope_owner) {
+      if (scope_nodes.contains(cur)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool needs_clone = false;
+  for (const GPUNode *n : scope_nodes) {
+    if (n->inline_scope_owner != nullptr) {
+      needs_clone = true;
+      break;
+    }
+  }
+  if (!needs_clone) {
+    for (const GPUNode &other : graph->nodes) {
+      if (is_owned_within_scope(&other)) {
+        continue;
+      }
+      for (const GPUInput &input : other.inputs) {
+        if (input.source == GPU_SOURCE_OUTPUT && input.link != nullptr &&
+            input.link->output != nullptr && scope_nodes.contains(input.link->output->node))
+        {
+          needs_clone = true;
+          break;
+        }
+      }
+      if (needs_clone) {
+        break;
+      }
+    }
+  }
+
+  if (needs_clone) {
+    /* Include descendants of any nested diffusion scope in the clone set. */
+    Set<const GPUNode *> clone_set = scope_nodes;
+    bool added = true;
+    while (added) {
+      added = false;
+      for (const GPUNode &n : graph->nodes) {
+        if (n.inline_scope_owner != nullptr && clone_set.contains(n.inline_scope_owner) &&
+            clone_set.add(&n))
+        {
+          added = true;
+        }
+      }
+    }
+    const Map<const GPUOutput *, int> empty_params;
+    GPUNode *prev_tail = graph->nodes.last();
+    GPUNodeLink *cloned_root = gpu_node_graph_clone_scope_subgraph(
+        graph, clone_set, empty_params, root_link);
+    if (cloned_root == nullptr) {
+      return false;
+    }
+    /* New top-level scope nodes are those appended after prev_tail with no inner owner. */
+    scope_nodes.clear();
+    for (GPUNode *n = (prev_tail != nullptr) ? prev_tail->next : graph->nodes.first();
+         n != nullptr;
+         n = n->next)
+    {
+      if (n->inline_scope_owner == nullptr) {
+        scope_nodes.add(n);
+      }
+    }
+    root_link = cloned_root;
+  }
+
+  GPUNode *diff_node = gpu_node_create("npr_surface_diffusion_scope", false);
+  diff_node->is_diffusion_scope = true;
+
+  GPUNodeStack shader_stack = in[0];
+  shader_stack.link = root_link;
+  if (!gpu_node_input_socket(material, bnode, diff_node, &shader_stack, 0)) {
+    gpu_node_free(diff_node);
+    return false;
+  }
+  for (int i = 1; i <= 4; i++) {
+    if (in[i].end || in[i].type == GPU_NONE ||
+        !gpu_node_input_socket(material, bnode, diff_node, &in[i], i))
+    {
+      gpu_node_free(diff_node);
+      return false;
+    }
+  }
+  gpu_node_output(diff_node, GPU_CLOSURE, &out[0].link);
+
+  for (GPUNode &n : graph->nodes) {
+    if (scope_nodes.contains(&n)) {
+      n.inline_scope_owner = diff_node;
+    }
+  }
+  BLI_addtail(&graph->nodes, diff_node);
+  return true;
 }
 
 static bool gpu_text_contains_identifier(const char *text, const char *ident)

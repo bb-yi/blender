@@ -120,6 +120,14 @@ class GPUCodegen {
   void node_serialize(Set<StringRefNull> &used_libraries,
                       std::stringstream &eval_ss,
                       const GPUNode *node);
+  void diffusion_scope_serialize(Set<StringRefNull> &used_libraries,
+                                 std::stringstream &eval_ss,
+                                 GPUNodeTag tree_tag,
+                                 const GPUNode *node);
+  bool serialize_scope(Set<StringRefNull> &used_libraries,
+                       std::stringstream &eval_ss,
+                       GPUNodeTag tree_tag,
+                       const GPUNode *scope_owner);
   GPUGraphOutput graph_serialize(GPUNodeTag tree_tag,
                                  GPUNodeLink *output_link,
                                  const char *output_default = nullptr);

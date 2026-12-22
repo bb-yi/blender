@@ -57,8 +57,13 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *,
   GPU_material_principled_npr_v2_set(mat);
   GPU_material_flag_set(mat, GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SUBSURFACE);
 
-  /* Capture only the closure scope of this input branch, hoisting scope-independent value
-   * inputs into explicit arguments so upstream lighting/color graphs are evaluated once. */
+  /* Prefer native inline lexical scoping: zero sub-function, zero `.glsl` wrapper, zero capture
+   * limit, and animated uniform tracking stays enabled. */
+  if (GPU_material_link_diffusion_scope(mat, node, in, out)) {
+    return true;
+  }
+
+  /* Fallback for closure scopes that cross a split zone boundary. */
   GPUNodeLink *branch = nullptr;
   if (!GPU_link(mat, "npr_surface_diffusion_capture", in[0].link, &branch) || branch == nullptr) {
     return false;

@@ -136,6 +136,31 @@ def main():
         bpy.context.view_layer.update()
         mixed, _ = draw("script-and-parameter", (0.75, 0.75, 0.75))
         assert mixed["builds"] > 0 and mixed["uniform_updates"] == 0, mixed
+
+        # Stage 2: NPR Surface Diffusion uses inline lexical scope (no generated_sources
+        # wrapper), so editing upstream independent value uniforms reuses the compiled
+        # shader with zero rebuilds and zero pass misses. (Closure-node inputs themselves
+        # remain marked indirect by uniform_tracking when ShaderNodeNPRSurfaceDiffusion is
+        # present, because ntree_shader_copy_branch does not copy socket provenance.)
+        diff_a = material_a.node_tree.nodes.new("ShaderNodeNPRSurfaceDiffusion")
+        diff_a.inputs["Strength"].default_value = 1.0
+        diff_a.inputs["Scale"].default_value = 0.05
+        material_a.node_tree.links.new(emission_a.outputs[0], diff_a.inputs["Shader"])
+        material_a.node_tree.links.new(diff_a.outputs["Shader"],
+                                       material_a.node_tree.get_output_node("EEVEE").inputs["Surface"])
+        bpy.context.view_layer.update()
+        draw("diffusion-initial", None)
+        value.outputs[0].default_value = (0.3, 0.8, 0.4, 1.0)
+        bpy.context.view_layer.update()
+        diff_edit1, _ = draw("diffusion-upstream-parameter", None)
+        assert diff_edit1.get("uniform_updates", 0) > 0, diff_edit1
+        assert diff_edit1.get("pass_misses", 0) == 0, diff_edit1
+        hue_sat.inputs["Hue"].default_value = 0.35
+        bpy.context.view_layer.update()
+        diff_edit2, _ = draw("diffusion-upstream-hue", None)
+        assert diff_edit2.get("uniform_updates", 0) > 0, diff_edit2
+        assert diff_edit2.get("pass_misses", 0) == 0, diff_edit2
+        assert diff_edit2["builds"] == 0, diff_edit2
     finally:
         buffer.free()
     print(f"Material uniform edit reuse passed ({MODE})")

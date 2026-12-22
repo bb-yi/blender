@@ -120,6 +120,11 @@ struct GPUNode {
   int zone_index;
   bool is_zone_end;
   bool skip_call;
+
+  /* Inline lexical scope (used by NPR Surface Diffusion to bracket its closure subgraph
+   * directly inside the enclosing function without splitting a sub-function or .glsl wrapper). */
+  const GPUNode *inline_scope_owner;
+  bool is_diffusion_scope;
 };
 
 using GPUNodeLinkData = std::variant<const float *, const int *, const uint32_t *, const bool *>;

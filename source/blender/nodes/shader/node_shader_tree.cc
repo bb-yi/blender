@@ -348,6 +348,7 @@ static void ntree_shader_unlink_script_nodes(bNodeTree *ntree)
 }
 
 struct branchIterData {
+  bNode *start_node;
   bool (*node_filter)(const bNode *node);
   int node_count;
 };
@@ -355,13 +356,13 @@ struct branchIterData {
 static bool ntree_branch_count_and_tag_nodes(bNode *fromnode, bNode *tonode, void *userdata)
 {
   branchIterData *iter = static_cast<branchIterData *>(userdata);
-  if (fromnode->runtime->tmp_flag == -1 &&
+  if (fromnode != iter->start_node && fromnode->runtime->tmp_flag == -1 &&
       (iter->node_filter == nullptr || iter->node_filter(fromnode)))
   {
     fromnode->runtime->tmp_flag = iter->node_count;
     iter->node_count++;
   }
-  if (tonode->runtime->tmp_flag == -1 &&
+  if (tonode != iter->start_node && tonode->runtime->tmp_flag == -1 &&
       (iter->node_filter == nullptr || iter->node_filter(tonode)))
   {
     tonode->runtime->tmp_flag = iter->node_count;
@@ -389,6 +390,7 @@ static void ntree_shader_copy_branch(bNodeTree *ntree,
   }
   /* Count and tag all nodes inside the displacement branch of the tree. */
   branchIterData iter_data;
+  iter_data.start_node = start_node;
   iter_data.node_filter = node_filter;
   iter_data.node_count = 0;
   bke::node_chain_iterator_backwards(

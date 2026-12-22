@@ -484,6 +484,15 @@ def main():
     connect(sh_mix.outputs['Shader'])
     shared_mix = render('shared_closure_diffusion_and_mix')
     require(np.isfinite(shared_mix).all(), 'Shared closure with Mix produced non-finite output')
+    shared_center = shared_mix[20:76, 20:76, :3]
+    require(float(shared_center.mean()) > .05, 'Shared closure with Mix rendered black')
+    is_error_magenta = (
+        (shared_center[:, :, 0] > .9) &
+        (shared_center[:, :, 1] < .05) &
+        (shared_center[:, :, 2] > .9)
+    )
+    require(not bool(np.any(is_error_magenta)),
+            'Shared closure with Mix fell back to error magenta shader')
     for n in (sh_mix, sh_diff, sh_npr, sh_noise):
         tree.nodes.remove(n)
 
@@ -542,7 +551,10 @@ def main():
         tree.nodes.remove(n)
 
     tree.links.new(step.outputs[0], diffusion.inputs['Shader'])
+    connect(diffusion.outputs[0])
     saved = render('before_save')
+    require(np.max(np.abs(saved[20:76, 20:76, :3] - blurred[20:76, 20:76, :3])) < .05,
+            'before_save did not match diffused reference')
     bpy.ops.wm.save_as_mainfile(filepath=str(args.output_dir / 'surface_diffusion.blend'))
     bpy.ops.wm.open_mainfile(filepath=str(args.output_dir / 'surface_diffusion.blend'))
     scene = bpy.context.scene

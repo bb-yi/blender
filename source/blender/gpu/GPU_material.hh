@@ -1130,6 +1130,16 @@ char *GPU_material_split_closure_scope_function(GPUMaterial *material,
                                                 StringRefNull dependency_name,
                                                 Vector<GPUNodeLink *> &r_captured_inputs,
                                                 Vector<GPUType> &r_captured_types);
+/**
+ * Link an NPR Surface Diffusion node using an inline lexical scope around its closure subgraph.
+ * Avoids splitting a sub-function or generating a `.glsl` wrapper, keeping upstream value nodes
+ * evaluated once and preserving animated uniform tracking.
+ * Returns false if the closure scope cannot be cleanly bracketed inline (e.g. split zone).
+ */
+bool GPU_material_link_diffusion_scope(GPUMaterial *material,
+                                       const bNode *bnode,
+                                       GPUNodeStack *in,
+                                       GPUNodeStack *out);
 
 /**
  * Wrap a part of the material graph into a void function with typed inputs and outputs.
