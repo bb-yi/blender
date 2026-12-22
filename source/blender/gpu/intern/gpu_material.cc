@@ -1049,8 +1049,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   bNodeTree *npr_localtree = nullptr;
   bNodeTree *localtree = nullptr;
   bool owns_localtree = true;
-  const bool track_uniforms = cache_surface && GPU_backend_get_type() != GPU_BACKEND_METAL &&
-                              !npr_tree_get(ntree);
+  const bool track_uniforms = cache_surface && GPU_backend_get_type() != GPU_BACKEND_METAL;
   if (track_uniforms) {
     if (animation_owner) {
       mat->uniform_revisions = animation_owner->uniform_revisions;
@@ -1603,11 +1602,10 @@ static bool uniform_apply_changes(Material *material,
     GPUMaterial *mat = static_cast<GPUMaterial *>(link.data);
     if (!mat->uniform_tracking_supported || mat->engine != GPU_MAT_EEVEE ||
         GPU_material_status(mat) != GPU_MAT_SUCCESS || mat->optimized_pass ||
-        mat->uses_referenced_object_data ||
         (!animated && mat->uniform_revisions != first->uniform_revisions) ||
         (animated && (!mat->animation_state_valid || !mat->animation_state ||
                       mat->animation_state->as_span() != first->animation_state->as_span() ||
-                      !mat->generated_sources.is_empty())))
+                      mat->uses_referenced_object_data || !mat->generated_sources.is_empty())))
     {
       return false;
     }
