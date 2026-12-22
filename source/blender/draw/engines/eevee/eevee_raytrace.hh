@@ -397,6 +397,7 @@ class RayTraceModule {
   {
     return use_raytracing_ && hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support();
   }
+  bool material_hardware_shadows_supported() const;
   void resolve_shadow_backend();
   void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
                                  gpu::VertBuf *positions, ResourceHandle handle);

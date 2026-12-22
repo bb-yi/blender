@@ -17,6 +17,8 @@
 #include "BLI_enum_flags.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_map.hh"
+#include "BLI_set.hh"
 #include "BLI_span.hh"
 
 #include "GPU_material.hh"
@@ -42,6 +44,7 @@ enum GPUDataSource {
   GPU_SOURCE_THICKNESS_MODE,
   GPU_SOURCE_SHADING_DATA,
   GPU_SOURCE_KERNEL_GLOBALS,
+  GPU_SOURCE_FUNCTION_PARAM,
 };
 
 enum GPUNodeLinkType {
@@ -215,6 +218,11 @@ struct GPUInput {
     GPULayerAttr *layer_attr;
     /* GPU_SOURCE_FUNCTION_CALL */
     char *function_call;
+    /* GPU_SOURCE_FUNCTION_PARAM */
+    struct {
+      int index;
+      GPUType type;
+    } function_param;
   };
 
   /* True for Zone Items. */
@@ -295,6 +303,11 @@ struct GPUNodeGraph {
 /* Node Graph */
 
 void gpu_nodes_tag(GPUNodeGraph *graph, GPUNodeLink *link_start, GPUNodeTag tag);
+GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
+    GPUNodeGraph *graph,
+    const Set<const GPUNode *> &scope_nodes,
+    const Map<const GPUOutput *, int> &captured_param_indices,
+    GPUNodeLink *root_link);
 void gpu_node_link_discard(GPUNodeLink *link);
 void gpu_node_graph_prune_unused(GPUNodeGraph *graph);
 bool gpu_node_graph_capture_attributes(GPUNodeGraph &graph, Span<const GPUMaterialAttribute *> attributes);

@@ -65,14 +65,13 @@ void DecalModule::sync_object(const ObjectRef &ref)
   auto &materials = ortho ? ortho_materials_ : use_mesh ? mesh_materials_ : materials_;
   GPUMaterial *gpu_material = materials.lookup_or_add_cb(material, [&]() -> GPUMaterial * {
     bNodeTree *tree = material->nodetree;
-    GPUMaterial *mat = inst_.shaders.material_shader_get(material,
-                                                        tree,
-                                                        pipeline,
-                                                        MAT_GEOM_MESH,
-                                                        MAT_PROBE_NONE,
-                                                        false,
-                                                        inst_.materials.default_surface,
-                                                        false);
+    ShaderModule::MaterialShaderRequest request;
+    request.pipeline_type = pipeline;
+    request.geometry_type = MAT_GEOM_MESH;
+    request.probe_capture = MAT_PROBE_NONE;
+    request.default_mat = inst_.materials.default_surface;
+    request.use_outline = false;
+    GPUMaterial *mat = inst_.shaders.material_shader_get(material, tree, request);
     if (!mat || GPU_material_status(mat) != GPU_MAT_SUCCESS) {
       inst_.info_append(RPT_("Decal material failed to compile"));
       return nullptr;

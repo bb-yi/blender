@@ -450,6 +450,72 @@ def main():
             'Forward fallback changed the original surface')
     material.surface_render_method = 'DITHERED'
 
+    # Regression (C1): a diffusion sub-function registered upstream of a pruned caller
+    # (Bump.Strength ignored when Height is unconnected) must not dangle captured outputs.
+    c1_noise = tree.nodes.new('ShaderNodeTexNoise')
+    c1_emit = tree.nodes.new('ShaderNodeEmission')
+    c1_diff = tree.nodes.new('ShaderNodeNPRSurfaceDiffusion')
+    c1_s2rgb = tree.nodes.new('ShaderNodeShaderToRGB')
+    c1_bump = tree.nodes.new('ShaderNodeBump')
+    c1_bsdf = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    tree.links.new(c1_noise.outputs['Fac'], c1_emit.inputs['Color'])
+    tree.links.new(c1_emit.outputs['Emission'], c1_diff.inputs['Shader'])
+    tree.links.new(c1_diff.outputs['Shader'], c1_s2rgb.inputs['Shader'])
+    tree.links.new(c1_s2rgb.outputs['Color'], c1_bump.inputs['Strength'])
+    tree.links.new(c1_bump.outputs['Normal'], c1_bsdf.inputs['Normal'])
+    connect(c1_bsdf.outputs['BSDF'])
+    pruned_caller = render('pruned_caller_bump_no_height')
+    require(np.isfinite(pruned_caller).all(), 'Pruned diffusion caller produced non-finite output')
+    for n in (c1_bsdf, c1_bump, c1_s2rgb, c1_diff, c1_emit, c1_noise):
+        tree.nodes.remove(n)
+
+    # Regression (subgraph cloning): one closure node feeding both Diffusion and an outer Mix
+    # Shader must not let parameter conversion leak into the outer branch.
+    sh_noise = tree.nodes.new('ShaderNodeTexNoise')
+    sh_npr = tree.nodes.new('ShaderNodePrincipledNPR')
+    sh_diff = tree.nodes.new('ShaderNodeNPRSurfaceDiffusion')
+    sh_mix = tree.nodes.new('ShaderNodeMixShader')
+    sh_diff.inputs['Scale'].default_value = .15
+    sh_mix.inputs['Fac'].default_value = .5
+    tree.links.new(sh_noise.outputs['Color'], sh_npr.inputs['Base Color'])
+    tree.links.new(sh_npr.outputs[0], sh_diff.inputs['Shader'])
+    tree.links.new(sh_npr.outputs[0], sh_mix.inputs[1])
+    tree.links.new(sh_diff.outputs['Shader'], sh_mix.inputs[2])
+    connect(sh_mix.outputs['Shader'])
+    shared_mix = render('shared_closure_diffusion_and_mix')
+    require(np.isfinite(shared_mix).all(), 'Shared closure with Mix produced non-finite output')
+    for n in (sh_mix, sh_diff, sh_npr, sh_noise):
+        tree.nodes.remove(n)
+
+    # Regression (dual diffusion, one pruned): two Diffusion branches sharing an upstream value
+    # graph where one caller is pruned by Bump without Height must render cleanly and keep the
+    # active diffused branch intact.
+    dd_emit = tree.nodes.new('ShaderNodeEmission')
+    dd_active = tree.nodes.new('ShaderNodeNPRSurfaceDiffusion')
+    dd_dead = tree.nodes.new('ShaderNodeNPRSurfaceDiffusion')
+    dd_s2rgb = tree.nodes.new('ShaderNodeShaderToRGB')
+    dd_bump = tree.nodes.new('ShaderNodeBump')
+    dd_bsdf = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    dd_mix = tree.nodes.new('ShaderNodeMixShader')
+    dd_active.inputs['Scale'].default_value = .15
+    dd_dead.inputs['Scale'].default_value = .15
+    tree.links.new(step.outputs[0], dd_emit.inputs['Color'])
+    tree.links.new(dd_emit.outputs['Emission'], dd_active.inputs['Shader'])
+    tree.links.new(dd_emit.outputs['Emission'], dd_dead.inputs['Shader'])
+    tree.links.new(dd_dead.outputs['Shader'], dd_s2rgb.inputs['Shader'])
+    tree.links.new(dd_s2rgb.outputs['Color'], dd_bump.inputs['Strength'])
+    tree.links.new(dd_bump.outputs['Normal'], dd_bsdf.inputs['Normal'])
+    tree.links.new(dd_bsdf.outputs['BSDF'], dd_mix.inputs[1])
+    tree.links.new(dd_active.outputs['Shader'], dd_mix.inputs[2])
+    dd_mix.inputs['Fac'].default_value = 1.0
+    connect(dd_mix.outputs['Shader'])
+    dual_pruned = render('dual_diffusion_one_pruned')
+    require(np.isfinite(dual_pruned).all(), 'Dual diffusion one-pruned produced non-finite output')
+    require(np.mean(dual_pruned[32:64, 44:48, 0] - original[32:64, 44:48, 0]) > .025,
+            'Active branch lost diffusion when sibling branch was pruned')
+    for n in (dd_mix, dd_bsdf, dd_bump, dd_s2rgb, dd_dead, dd_active, dd_emit):
+        tree.nodes.remove(n)
+
     tree.links.new(step.outputs[0], diffusion.inputs['Shader'])
     saved = render('before_save')
     bpy.ops.wm.save_as_mainfile(filepath=str(args.output_dir / 'surface_diffusion.blend'))

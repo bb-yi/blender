@@ -405,21 +405,26 @@ class ShaderModule {
                                bool use_split_indirect,
                                bool use_lightprobe_eval);
 
+  struct MaterialShaderRequest {
+    eMaterialPipeline pipeline_type = MAT_PIPE_DEFERRED;
+    eMaterialGeometry geometry_type = MAT_GEOM_MESH;
+    eMaterialProbe probe_capture = MAT_PROBE_NONE;
+    bool deferred_compilation = false;
+    blender::Material *default_mat = nullptr;
+    bool use_outline = true;
+    bool outline_shell = false;
+    const MaterialNodeTreeInfo *node_tree_info = nullptr;
+    bool stencil_writer_surface = false;
+    bool receive_decals = false;
+    uint32_t npr_capture_stage = 0;
+    int extra_inputs = 0;
+    bool allow_hardware_shadows = false;
+  };
+
   gpu::Shader *static_shader_get(eShaderType shader_type);
   GPUMaterial *material_shader_get(blender::Material *blender_mat,
                                    bNodeTree *nodetree,
-                                   eMaterialPipeline pipeline_type,
-                                   eMaterialGeometry geometry_type,
-                                   eMaterialProbe probe_capture,
-                                   bool deferred_compilation,
-                                   blender::Material *default_mat,
-                                   bool use_outline = true,
-                                   bool outline_shell = false,
-                                   const MaterialNodeTreeInfo *node_tree_info = nullptr,
-                                   bool stencil_writer_surface = false,
-                                   bool receive_decals = false,
-                                   uint32_t npr_capture_stage = 0,
-                                   int extra_inputs = 0);
+                                   const MaterialShaderRequest &request);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
@@ -437,7 +442,8 @@ class ShaderModule {
   static gpu::TextureFormat npr_image_format(int format);
   void material_create_info_amend(GPUMaterial *mat,
                                   GPUCodegenOutput *codegen,
-                                  const NPRShaderOptions &npr);
+                                  const NPRShaderOptions &npr,
+                                  bool allow_hardware_shadows = true);
 
   /** Only to be used by Instance constructor. */
   static ShaderModule *module_get();

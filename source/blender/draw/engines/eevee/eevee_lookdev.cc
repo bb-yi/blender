@@ -420,15 +420,14 @@ void LookdevModule::sync_pass(PassSimple &pass,
 
   const DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_BACK;
 
-  GPUMaterial *gpumat = inst_.shaders.material_shader_get(
-      mat,
-      mat->nodetree,
-      MAT_PIPE_FORWARD,
-      MAT_GEOM_MESH,
-      MAT_PROBE_NONE,
-      false,
-      inst_.materials.default_surface,
-      false);
+  ShaderModule::MaterialShaderRequest request;
+  request.pipeline_type = MAT_PIPE_FORWARD;
+  request.geometry_type = MAT_GEOM_MESH;
+  request.probe_capture = MAT_PROBE_NONE;
+  request.default_mat = inst_.materials.default_surface;
+  request.use_outline = false;
+  request.allow_hardware_shadows = false;
+  GPUMaterial *gpumat = inst_.shaders.material_shader_get(mat, mat->nodetree, request);
   pass.state_set(state);
   pass.material_set(*inst_.manager, gpumat, false, inst_.anisotropic_filtering);
   pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);

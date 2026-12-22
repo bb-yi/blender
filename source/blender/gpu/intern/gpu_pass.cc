@@ -258,7 +258,7 @@ class GPUPassCache {
   static constexpr float gc_collect_rate_ = 60.0f;
   static constexpr float optimization_gc_collect_rate_ = 1.0f;
 
-  Map<uint32_t, std::unique_ptr<GPUPass>> passes_[GPU_MAT_ENGINE_MAX][2 /*is_optimization_pass*/];
+  Map<GPUPassHash, std::unique_ptr<GPUPass>> passes_[GPU_MAT_ENGINE_MAX][2 /*is_optimization_pass*/];
   std::mutex mutex_;
 
  public:
@@ -291,7 +291,7 @@ class GPUPassCache {
   };
 
   GPUPass *get(eGPUMaterialEngine engine,
-               size_t hash,
+               const GPUPassHash hash,
                bool allow_deferred,
                bool is_optimization_pass)
   {

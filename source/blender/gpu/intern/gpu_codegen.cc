@@ -41,12 +41,53 @@ using namespace blender::gpu::shader;
 /** \name Type > string conversion
  * \{ */
 
+const char *GPU_type_bsl_name(const GPUType type)
+{
+  switch (type) {
+    case GPU_FLOAT:
+      return "float";
+    case GPU_VEC2:
+      return "float2";
+    case GPU_VEC3:
+      return "float3";
+    case GPU_VEC4:
+      return "float4";
+    case GPU_INT:
+      return "int";
+    case GPU_INT2:
+      return "int2";
+    case GPU_INT3:
+      return "int3";
+    case GPU_INT4:
+      return "int4";
+    case GPU_UINT:
+      return "uint";
+    case GPU_UINT2:
+      return "uint2";
+    case GPU_UINT3:
+      return "uint3";
+    case GPU_UINT4:
+      return "uint4";
+    case GPU_BOOL:
+      return "bool";
+    case GPU_MAT3:
+      return "float3x3";
+    case GPU_MAT4:
+      return "float4x4";
+    default:
+      BLI_assert_unreachable();
+      return "float";
+  }
+}
+
 static std::ostream &operator<<(std::ostream &stream, const GPUInput *input)
 {
   switch (input->source) {
     case GPU_SOURCE_FUNCTION_CALL:
     case GPU_SOURCE_OUTPUT:
       return stream << (input->is_zone_io ? "zone" : "tmp") << input->id;
+    case GPU_SOURCE_FUNCTION_PARAM:
+      return stream << "cap" << input->function_param.index;
     case GPU_SOURCE_CONSTANT:
       return stream << (input->is_zone_io ? "zone" : "cons") << input->id;
     case GPU_SOURCE_UNIFORM:
@@ -203,15 +244,33 @@ const char *GPUCodegenCreateInfo::NameBuffer::append_sampler_name(const char nam
   return name_buffer;
 }
 
+void GPUCodegen::hash_add(const void *data, const size_t size)
+{
+  BLI_hash_mm2a_add(&hm2a_, static_cast<const uchar *>(data), size);
+  BLI_hash_mm2a_add(&hm2a_hi1_, static_cast<const uchar *>(data), size);
+  BLI_hash_mm2a_add(&hm2a_hi2_, static_cast<const uchar *>(data), size);
+}
+
+void GPUCodegen::hash_add_int(const int value)
+{
+  BLI_hash_mm2a_add_int(&hm2a_, value);
+  BLI_hash_mm2a_add_int(&hm2a_hi1_, value);
+  BLI_hash_mm2a_add_int(&hm2a_hi2_, value);
+}
+
 GPUCodegen::GPUCodegen(GPUMaterial *mat_, GPUNodeGraph *graph_, const char *debug_name)
     : mat(*mat_), graph(*graph_)
 {
   const uint64_t uuid = GPU_material_uuid_get(&mat);
+  const uint64_t graph_key = GPU_material_graph_key_get(&mat);
   const eGPUMaterialFlag flags = GPU_material_flag(&mat);
   BLI_hash_mm2a_init(&hm2a_, 0);
-  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&uuid), sizeof(uuid));
-  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(&flags), sizeof(flags));
-  BLI_hash_mm2a_add_int(&hm2a_, GPU_material_recompile_serial_get(&mat));
+  BLI_hash_mm2a_init(&hm2a_hi1_, 0x9e3779b9u);
+  BLI_hash_mm2a_init(&hm2a_hi2_, 0x85ebca6bu);
+  hash_add(&uuid, sizeof(uuid));
+  hash_add(&graph_key, sizeof(graph_key));
+  hash_add(&flags, sizeof(flags));
+  hash_add_int(GPU_material_recompile_serial_get(&mat));
   create_info = MEM_new<GPUCodegenCreateInfo>(__func__, debug_name);
   output.create_info = reinterpret_cast<GPUShaderCreateInfo *>(
       static_cast<ShaderCreateInfo *>(create_info));
@@ -422,11 +481,14 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
   }
 
   auto source_reference = [&](GPUInput *input) {
-    BLI_assert(ELEM(input->source, GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR));
+    BLI_assert(ELEM(input->source, GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR, GPU_SOURCE_FUNCTION_PARAM));
     /* These inputs can have non matching types. Do conversion. */
     GPUType to = input->type;
-    GPUType from = (input->source == GPU_SOURCE_ATTR) ? input->attr->gputype :
-                                                        input->link->output->type;
+    GPUType from = (input->source == GPU_SOURCE_ATTR) ?
+                       input->attr->gputype :
+                       (input->source == GPU_SOURCE_FUNCTION_PARAM ?
+                            input->function_param.type :
+                            input->link->output->type);
     if (from != to) {
       /* Use defines declared inside codegen_lib (e.g. vec4_from_float). */
       eval_ss << to << "_from_" << from << "(";
@@ -435,7 +497,7 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
       }
     }
 
-    if (input->source == GPU_SOURCE_ATTR) {
+    if (ELEM(input->source, GPU_SOURCE_ATTR, GPU_SOURCE_FUNCTION_PARAM)) {
       eval_ss << input;
     }
     else {
@@ -474,6 +536,7 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
       }
       case GPU_SOURCE_SHADING_DATA:
       case GPU_SOURCE_KERNEL_GLOBALS:
+      case GPU_SOURCE_FUNCTION_PARAM:
         /* Defined as inputs to the node-tree eval function. */
         break;
       case GPU_SOURCE_STRUCT:
@@ -531,7 +594,8 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
     }
     switch (input.source) {
       case GPU_SOURCE_OUTPUT:
-      case GPU_SOURCE_ATTR: {
+      case GPU_SOURCE_ATTR:
+      case GPU_SOURCE_FUNCTION_PARAM: {
         source_reference(&input);
         break;
       }
@@ -615,7 +679,7 @@ GPUGraphOutput GPUCodegen::graph_serialize(GPUNodeTag tree_tag,
   }
 
   std::string str = eval_ss.str();
-  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(str.c_str()), str.size());
+  hash_add(str.c_str(), str.size());
   return {str, set_to_vector_stable(used_libraries)};
 }
 
@@ -629,7 +693,7 @@ GPUGraphOutput GPUCodegen::graph_serialize(GPUNodeTag tree_tag)
     }
   }
   std::string str = eval_ss.str();
-  BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(str.c_str()), str.size());
+  hash_add(str.c_str(), str.size());
   return {str, set_to_vector_stable(used_libraries)};
 }
 
@@ -931,17 +995,26 @@ void GPUCodegen::generate_graphs()
         node.tag &= ~GPU_NODE_TAG_FUNCTION;
       }
       if (func_link.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
-        /* Tag only the nodes needed for the current function */
+        /* Tag only the nodes needed for the current function. */
         gpu_nodes_tag(&graph, func_link.outlink, GPU_NODE_TAG_FUNCTION);
-        GPUGraphOutput graph = graph_serialize(GPU_NODE_TAG_FUNCTION, func_link.outlink);
+        GPUGraphOutput fn_graph = graph_serialize(GPU_NODE_TAG_FUNCTION, func_link.outlink);
         if (func_link.dependency_name[0] != '\0') {
-          graph.dependencies.append_non_duplicates(func_link.dependency_name);
+          fn_graph.dependencies.append_non_duplicates(func_link.dependency_name);
         }
-        eval_ss << func_link.return_type << " " << func_link.name << "(KernelGlobals kg, "
-                << (func_link.preserve_shading_state ? "_ref(ShadingData, sd)" : "ShadingData sd")
-                << ") {\n"
-                << graph.serialized << "}\n\n";
-        output.material_functions.append({eval_ss.str(), graph.dependencies});
+        std::stringstream sig_ss;
+        sig_ss << func_link.return_type << " " << func_link.name << "(KernelGlobals kg, "
+               << (func_link.preserve_shading_state ? "_ref(ShadingData, sd)" : "ShadingData sd");
+        for (int i = 0; i < func_link.input_types_len; i++) {
+          sig_ss << ", " << func_link.input_types[i] << " cap" << i;
+        }
+        sig_ss << ")";
+        const std::string signature = sig_ss.str();
+        if (func_link.input_types_len > 0) {
+          /* Hash the signature once; fn_graph.serialized was already hashed in graph_serialize(). */
+          hash_add(signature.c_str(), signature.size());
+        }
+        eval_ss << signature << " {\n" << fn_graph.serialized << "}\n\n";
+        output.material_functions.append({eval_ss.str(), fn_graph.dependencies});
       }
       else {
         BLI_assert(func_link.mode == GPU_NODE_GRAPH_FUNCTION_MULTI_IO);
@@ -979,8 +1052,7 @@ void GPUCodegen::generate_graphs()
         eval_ss << "}\n\n";
 
         const std::string serialized = eval_ss.str();
-        BLI_hash_mm2a_add(
-            &hm2a_, reinterpret_cast<const uchar *>(serialized.c_str()), serialized.size());
+        hash_add(serialized.c_str(), serialized.size());
         output.material_functions.append({serialized, function_graph.dependencies});
       }
     }
@@ -1003,26 +1075,22 @@ void GPUCodegen::generate_graphs()
     if (generated_source == nullptr) {
       continue;
     }
-    BLI_hash_mm2a_add(
-        &hm2a_,
-        reinterpret_cast<const uchar *>(generated_source->filename.c_str()),
-        generated_source->filename.size());
-    BLI_hash_mm2a_add_int(&hm2a_, generated_source->shadow_independent);
+    hash_add(generated_source->filename.c_str(), generated_source->filename.size());
+    hash_add_int(generated_source->shadow_independent);
     for (const std::string &dependency : generated_source->dependencies) {
-      BLI_hash_mm2a_add(
-          &hm2a_, reinterpret_cast<const uchar *>(dependency.c_str()), dependency.size());
+      hash_add(dependency.c_str(), dependency.size());
     }
-    BLI_hash_mm2a_add(
-        &hm2a_,
-        reinterpret_cast<const uchar *>(generated_source->content.c_str()),
-        generated_source->content.size());
+    hash_add(generated_source->content.c_str(), generated_source->content.size());
   }
 
   for (GPUMaterialAttribute &attr : graph.attributes) {
-    BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<uchar *>(attr.name), strlen(attr.name));
+    hash_add(attr.name, strlen(attr.name));
   }
 
-  hash_ = BLI_hash_mm2a_end(&hm2a_);
+  hash_.lo = BLI_hash_mm2a_end(&hm2a_);
+  const uint32_t hi1 = BLI_hash_mm2a_end(&hm2a_hi1_);
+  const uint32_t hi2 = BLI_hash_mm2a_end(&hm2a_hi2_);
+  hash_.hi = (uint64_t(hi1) << 32u) | uint64_t(hi2);
 }
 
 /** \} */

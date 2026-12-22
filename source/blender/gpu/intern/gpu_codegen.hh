@@ -12,6 +12,7 @@
 
 #include "BLI_hash_mm2a.hh"
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_set.hh"
 #include "BLI_vector.hh"
 
@@ -51,6 +52,21 @@ struct GPUCodegenCreateInfo : ShaderCreateInfo {
   }
 };
 
+struct GPUPassHash {
+  uint32_t lo = 0;
+  uint64_t hi = 0;
+
+  bool operator==(const GPUPassHash &other) const
+  {
+    return lo == other.lo && hi == other.hi;
+  }
+
+  uint64_t hash() const
+  {
+    return hi ^ (uint64_t(lo) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
 class GPUCodegen {
  public:
   GPUMaterial &mat;
@@ -59,8 +75,10 @@ class GPUCodegen {
   GPUCodegenCreateInfo *create_info = nullptr;
 
  private:
-  uint32_t hash_ = 0;
+  GPUPassHash hash_ = {};
   BLI_HashMurmur2A hm2a_;
+  BLI_HashMurmur2A hm2a_hi1_;
+  BLI_HashMurmur2A hm2a_hi2_;
   ListBaseT<LinkData> ubo_inputs_ = {nullptr, nullptr};
   GPUInput *cryptomatte_input_ = nullptr;
   GPUInput *thickness_input_ = nullptr;
@@ -85,7 +103,7 @@ class GPUCodegen {
   /* Sorts `ubo_inputs_` but does not create a UBO. */
   void sort_uniform_inputs();
 
-  uint32_t hash_get() const
+  GPUPassHash hash_get() const
   {
     return hash_;
   }
@@ -95,6 +113,8 @@ class GPUCodegen {
   bool should_optimize_heuristic() const;
 
  private:
+  void hash_add(const void *data, size_t size);
+  void hash_add_int(int value);
   void set_unique_ids();
 
   void node_serialize(Set<StringRefNull> &used_libraries,

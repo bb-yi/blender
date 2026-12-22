@@ -755,16 +755,15 @@ bool FilterMaterialModule::sync_pass_entry(blender::Material *material, FilterPa
     GPU_material_free(&material->gpumaterial);
   }
 
-  GPUMaterial *gpumat = inst_.shaders.material_shader_get(material,
-                                                          tree,
-                                                          MAT_PIPE_FILTER,
-                                                          MAT_GEOM_WORLD,
-                                                          MAT_PROBE_NONE,
-                                                          false,
-                                                          nullptr,
-                                                          false, false,
-                                                          stage ? &inst_.materials.node_tree_info_get(material) : nullptr,
-                                                          false, false, stage, extra_inputs);
+  ShaderModule::MaterialShaderRequest request;
+  request.pipeline_type = MAT_PIPE_FILTER;
+  request.geometry_type = MAT_GEOM_WORLD;
+  request.probe_capture = MAT_PROBE_NONE;
+  request.use_outline = false;
+  request.node_tree_info = stage ? &inst_.materials.node_tree_info_get(material) : nullptr;
+  request.npr_capture_stage = stage;
+  request.extra_inputs = extra_inputs;
+  GPUMaterial *gpumat = inst_.shaders.material_shader_get(material, tree, request);
 
   bool shader_queued = false;
   bool optimize_queued = false;

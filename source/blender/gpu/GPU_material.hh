@@ -23,6 +23,7 @@
 #include "BLI_span.hh"
 #include "BLI_ustring.hh"
 #include "BLI_string_ref.hh"
+#include "BLI_vector.hh"
 
 #include "DNA_customdata_types.h" /* for eCustomDataType */
 #include "DNA_image_types.h"
@@ -295,7 +296,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     uint32_t npr_capture_stage = 0,
     Span<const GPUMaterialAttribute *> surface_attributes = {},
     const nodes::npr::Plan *capture_plan = nullptr,
-    bool use_ray_surface = false);
+    bool use_ray_surface = false,
+    uint64_t shader_graph_key = 0);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */
@@ -444,6 +446,7 @@ bool GPU_material_flag_get(const GPUMaterial *mat, eGPUMaterialFlag flag);
 bool GPU_material_has_outline_output(const GPUMaterial *mat);
 
 uint64_t GPU_material_uuid_get(GPUMaterial *mat);
+uint64_t GPU_material_graph_key_get(const GPUMaterial *mat);
 
 struct GPULayerAttr {
   GPULayerAttr *next, *prev;
@@ -1054,6 +1057,14 @@ bool GPU_stack_link_custom(GPUMaterial *material,
                            eGPUCustomNodeDependencyFlag dependency_flags,
                            GPUNodeStack *in,
                            GPUNodeStack *out);
+bool GPU_stack_link_custom_with_links(GPUMaterial *material,
+                                      const bNode *bnode,
+                                      StringRefNull name,
+                                      StringRefNull dependency_name,
+                                      eGPUCustomNodeDependencyFlag dependency_flags,
+                                      GPUNodeStack *in,
+                                      Span<GPUNodeLink *> extra_in_links,
+                                      GPUNodeStack *out);
 
 bool GPU_stack_link_zone(GPUMaterial *material,
                          const bNode *bnode,
@@ -1106,6 +1117,19 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
                                       GPUNodeLink **link,
                                       StringRefNull dependency_name,
                                       bool preserve_shading_state = false);
+
+const char *GPU_type_bsl_name(GPUType type);
+
+/**
+ * Split a closure-scope sub-function while hoisting scope-independent upstream value outputs
+ * into explicit function arguments so they are evaluated once in the caller graph.
+ */
+char *GPU_material_split_closure_scope_function(GPUMaterial *material,
+                                                GPUType return_type,
+                                                GPUNodeLink **link,
+                                                StringRefNull dependency_name,
+                                                Vector<GPUNodeLink *> &r_captured_inputs,
+                                                Vector<GPUType> &r_captured_types);
 
 /**
  * Wrap a part of the material graph into a void function with typed inputs and outputs.

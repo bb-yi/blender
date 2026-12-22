@@ -2175,7 +2175,8 @@ struct NPRShaderOptions {
 
 void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                                               GPUCodegenOutput *codegen_,
-                                              const NPRShaderOptions &npr)
+                                              const NPRShaderOptions &npr,
+                                              bool allow_hardware_shadows)
 {
   using namespace blender::gpu::shader;
 
@@ -2209,7 +2210,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   /* Match the extra-key offset in shader_uuid_from_material_type(). */
   const bool stencil_writer_surface = pipeline_type == MAT_PIPE_PREPASS_DEFERRED &&
                                       geometry_type_has_surface(geometry_type) &&
-                                      ((shader_uuid >> 25u) & 1u) != 0;
+                                      ((shader_uuid >> MAT_UUID_STENCIL_BIT) & 1u) != 0;
 
   GPUCodegenOutput &codegen = *codegen_;
   const bool world_surface = geometry_type == MAT_GEOM_WORLD_SURFACE;
@@ -2450,6 +2451,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   const bool query_depth = use_transparency && codegen.surface_coverage_uses_lighting && ELEM(pipeline_type,
       MAT_PIPE_PREPASS_DEFERRED, MAT_PIPE_PREPASS_DEFERRED_VELOCITY, MAT_PIPE_PREPASS_PLANAR);
   const bool material_shadow_query =
+      allow_hardware_shadows &&
       geometry_type == MAT_GEOM_MESH && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
       GPU_viewport_hardware_raytracing_support() &&
       ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && !gbuffer_depth &&
@@ -2489,9 +2491,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   for (const GPUGraphOutput &graph : codegen.material_functions) {
     check_shadow_dependencies(graph);
   }
-  if (pipeline_type == MAT_PIPE_FORWARD && probe_capture == MAT_PROBE_NONE && blender_mat &&
-      geometry_type == MAT_GEOM_MESH && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-      GPU_viewport_hardware_raytracing_support())
+  if (allow_hardware_shadows && pipeline_type == MAT_PIPE_FORWARD &&
+      probe_capture == MAT_PROBE_NONE && blender_mat && geometry_type == MAT_GEOM_MESH &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support())
   {
     if (forward_surface_is_shadow_independent(gpumat, codegen, depth_offset_supported)) {
       /* Omitting the Forward SRT also omits its receiver SSBO. Registration and lookup
@@ -2656,12 +2658,14 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   info.compilation_constant(
       gpuType::bool_t, "use_sss", GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE));
 
-  /* The graph key starts above the two material options in the UUID's extra key. */
+  /* The graph key starts above the three material options in the UUID's extra key. */
   const bool receive_decals = GPU_material_flag_get(gpumat, GPU_MATFLAG_DECAL_RECEIVER) &&
                               !gbuffer_color && !gbuffer_depth && !gbuffer_normal &&
                               !GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE) &&
                               !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT);
-  const int decal_mask = receive_decals ? int((shader_uuid >> 27u) & 31u) : 0;
+  const int decal_mask = receive_decals ?
+                             int((shader_uuid >> MAT_UUID_DECAL_MASK_SHIFT) & MAT_UUID_DECAL_MASK) :
+                             0;
   info.compilation_constant(
       gpuType::bool_t, "use_diffuse", GPU_material_flag_get(gpumat, GPU_MATFLAG_DIFFUSE));
   const eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
@@ -4308,6 +4312,7 @@ struct CallbackThunk {
   ShaderModule *shader_module;
   blender::Material *default_mat;
   NPRShaderOptions npr = {};
+  bool allow_hardware_shadows = true;
 };
 
 /* WATCH: This can be called from another thread! Needs to not touch the shader module in any
@@ -4315,7 +4320,8 @@ struct CallbackThunk {
 static void codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
 {
   CallbackThunk *thunk = static_cast<CallbackThunk *>(void_thunk);
-  thunk->shader_module->material_create_info_amend(mat, codegen, thunk->npr);
+  thunk->shader_module->material_create_info_amend(
+      mat, codegen, thunk->npr, thunk->allow_hardware_shadows);
 }
 
 static void light_codegen_callback(void *void_thunk, GPUMaterial *mat, GPUCodegenOutput *codegen)
@@ -4388,14 +4394,14 @@ static GPUPass *pass_replacement_cb(void *void_thunk, GPUMaterial *mat)
                                           !has_raytraced_transmission && !has_raycast &&
                                           !has_depth_offset && !writes_gbuffer_prepass)));
   if (can_use_default) {
-    GPUMaterial *mat = thunk->shader_module->material_shader_get(thunk->default_mat,
-                                                                 thunk->default_mat->nodetree,
-                                                                 pipeline_type,
-                                                                 geometry_type,
-                                                                 probe_capture,
-                                                                 false,
-                                                                 nullptr,
-                                                                 use_outline);
+    ShaderModule::MaterialShaderRequest default_req;
+    default_req.pipeline_type = pipeline_type;
+    default_req.geometry_type = geometry_type;
+    default_req.probe_capture = probe_capture;
+    default_req.use_outline = use_outline;
+    default_req.allow_hardware_shadows = thunk->allow_hardware_shadows;
+    GPUMaterial *mat = thunk->shader_module->material_shader_get(
+        thunk->default_mat, thunk->default_mat->nodetree, default_req);
     return GPU_material_get_pass(mat);
   }
 
@@ -4421,21 +4427,34 @@ static void store_node_tree_errors(GPUMaterialFromNodeTreeResult &material_from_
   }
 }
 
+static bool pipeline_supports_material_hardware_shadows(const eMaterialPipeline pipeline_type)
+{
+  return ELEM(pipeline_type,
+              MAT_PIPE_FORWARD,
+              MAT_PIPE_DEFERRED,
+              MAT_PIPE_DEFERRED_NPR,
+              MAT_PIPE_PREPASS_DEFERRED,
+              MAT_PIPE_PREPASS_DEFERRED_VELOCITY,
+              MAT_PIPE_PREPASS_PLANAR);
+}
+
 GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                bNodeTree *nodetree,
-                                               eMaterialPipeline pipeline_type,
-                                               eMaterialGeometry geometry_type,
-                                               eMaterialProbe probe_capture,
-                                               bool deferred_compilation,
-                                               blender::Material *default_mat,
-                                               bool use_outline,
-                                               bool outline_shell,
-                                               const MaterialNodeTreeInfo *node_tree_info,
-                                               bool stencil_writer_surface,
-                                               bool receive_decals,
-                                               uint32_t npr_capture_stage,
-                                               int extra_inputs)
+                                               const MaterialShaderRequest &request)
 {
+  eMaterialPipeline pipeline_type = request.pipeline_type;
+  const eMaterialGeometry geometry_type = request.geometry_type;
+  const eMaterialProbe probe_capture = request.probe_capture;
+  const bool deferred_compilation = request.deferred_compilation;
+  blender::Material *default_mat = request.default_mat;
+  const bool use_outline = request.use_outline;
+  const bool outline_shell = request.outline_shell;
+  const MaterialNodeTreeInfo *node_tree_info = request.node_tree_info;
+  const bool stencil_writer_surface = request.stencil_writer_surface;
+  const bool receive_decals = request.receive_decals;
+  const uint32_t npr_capture_stage = request.npr_capture_stage;
+  const int extra_inputs = request.extra_inputs;
+  const bool allow_hardware_shadows = request.allow_hardware_shadows;
   const bool ray_surface = ELEM(pipeline_type, MAT_PIPE_RAY_SHADOW_TINT, MAT_PIPE_PT_SURFACE);
   if (pipeline_type == MAT_PIPE_RAY_SHADOW_TINT) {
     pipeline_type = MAT_PIPE_SHADOW_TINT;
@@ -4543,6 +4562,11 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
     decal_mask = DECAL_ALL & ~blender_mat->decal_exclude;
     graph_key = uint64_t(decal_mask);
   }
+  const bool compile_hardware_shadows =
+      allow_hardware_shadows && geometry_type == MAT_GEOM_MESH &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support() &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) &&
+      pipeline_supports_material_hardware_shadows(pipeline_type);
   const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
                                            blender_mat->blend_flag;
   uint64_t shader_uuid = shader_uuid_from_material_type(
@@ -4554,15 +4578,18 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       blend_flags,
       outline_shell ? false : use_outline,
       outline_shell ? false : material_depth_offset_affects_lighting(blender_mat),
-      (graph_key << 2) | (uint64_t(use_tessellation_geometry_normal) << 1) |
-          uint64_t(stencil_writer_surface),
+      (uint64_t(decal_mask) << (MAT_UUID_DECAL_MASK_SHIFT - MAT_UUID_EXTRA_SHIFT)) |
+          (uint64_t(compile_hardware_shadows) << (MAT_UUID_HW_SHADOW_BIT - MAT_UUID_EXTRA_SHIFT)) |
+          (uint64_t(use_tessellation_geometry_normal)
+           << (MAT_UUID_TESS_NORMAL_BIT - MAT_UUID_EXTRA_SHIFT)) |
+          (uint64_t(stencil_writer_surface) << (MAT_UUID_STENCIL_BIT - MAT_UUID_EXTRA_SHIFT)),
       outline_shell);
   /* GSplats require transparency independent of the material type; default material must
    * be replaced for e.g. transmittance to be present. */
   bool is_default_material = default_mat == nullptr && geometry_type != MAT_GEOM_GSPLAT;
   BLI_assert(blender_mat != default_mat);
 
-  CallbackThunk thunk = {this, default_mat, npr};
+  CallbackThunk thunk = {this, default_mat, npr, compile_hardware_shadows};
 
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
       blender_mat,
@@ -4586,7 +4613,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       npr_capture_stage,
       capture,
       node_tree_info ? node_tree_info->capture_plan.get() : nullptr,
-      ray_surface);
+      ray_surface,
+      graph_key);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

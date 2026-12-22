@@ -8,6 +8,7 @@
  * Manages materials, lights and textures.
  */
 
+#include <algorithm>
 #include <bit>
 #include <cctype>
 #include <climits>
@@ -181,6 +182,8 @@ struct GPUMaterial {
   eGPUMaterialEngine engine;
   /* Identify shader variations (shadow, probe, world background...) */
   uint64_t uuid = 0;
+  /* Full 64-bit graph identity (NPR tree, capture stage, outline shell options, decal mask). */
+  uint64_t graph_key = 0;
   /* Number of generated function. */
   int generated_function_len = 0;
 
@@ -961,7 +964,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     const uint32_t npr_capture_stage,
     Span<const GPUMaterialAttribute *> surface_attributes,
     const nodes::npr::Plan *capture_plan,
-    const bool use_ray_surface)
+    const bool use_ray_surface,
+    const uint64_t shader_graph_key)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -981,7 +985,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (!animation_owner && mat->engine == engine && mat->source_material == ma) {
       animation_owner = mat;
     }
-    if (mat->uuid == shader_uuid && mat->engine == engine) {
+    if (mat->uuid == shader_uuid && mat->graph_key == shader_graph_key && mat->engine == engine) {
       if (mat->expression_sources.empty()) {
         mat->expression_context = existing_expression_context(*ntree);
       }
@@ -1038,6 +1042,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   mat->npr_capture_stage = npr_capture_stage;
   mat->is_outline_shell = outline_shell_root;
   mat->uuid = shader_uuid;
+  mat->graph_key = shader_graph_key;
   mat->name = name;
   bNodeTree *expression_root = ntree->id.orig_id ?
                                    reinterpret_cast<bNodeTree *>(ntree->id.orig_id) :
@@ -1778,6 +1783,11 @@ const char *GPU_material_get_name(GPUMaterial *material)
 uint64_t GPU_material_uuid_get(GPUMaterial *mat)
 {
   return mat->uuid;
+}
+
+uint64_t GPU_material_graph_key_get(const GPUMaterial *mat)
+{
+  return mat->graph_key;
 }
 
 Material *GPU_material_get_material(GPUMaterial *material)
@@ -3138,6 +3148,336 @@ char *GPU_material_split_sub_function(GPUMaterial *material,
   }
   BLI_addtail(&material->graph.material_functions, func_link);
 
+  return func_link->name;
+}
+
+char *GPU_material_split_closure_scope_function(GPUMaterial *material,
+                                                GPUType return_type,
+                                                GPUNodeLink **link,
+                                                StringRefNull dependency_name,
+                                                Vector<GPUNodeLink *> &r_captured_inputs,
+                                                Vector<GPUType> &r_captured_types)
+{
+  r_captured_inputs.clear();
+  r_captured_types.clear();
+  if (!material->closure_callback_input_frame_stack.is_empty() &&
+      gpu_node_link_uses_closure_callback_input(material->graph,
+                                                link != nullptr ? *link : nullptr))
+  {
+    GPU_material_closure_callback_input_frame_error_set(
+        material,
+        "Callback input-dependent graph cannot be captured by a legacy zero-input GPU "
+        "sub-function");
+  }
+
+  const char *set_function = GPU_material_set_function(return_type);
+  if (!set_function || !GPU_link(material, set_function, *link, link)) {
+    return nullptr;
+  }
+
+  GPUNode *root = (*link && (*link)->output) ? (*link)->output->node : nullptr;
+  GPUNodeLink *func_outlink = *link;
+  Vector<const GPUOutput *> captured_outputs;
+  Vector<GPUNodeLink *> captured_links;
+  Vector<GPUType> captured_types;
+
+  if (root != nullptr) {
+    Set<const GPUNode *> reachable;
+    Vector<const GPUNode *> worklist;
+    worklist.append(root);
+    while (!worklist.is_empty()) {
+      const GPUNode *node = worklist.pop_last();
+      if (!reachable.add(node)) {
+        continue;
+      }
+      for (const GPUInput &input : node->inputs) {
+        if (input.link && input.link->output && input.link->output->node) {
+          worklist.append(input.link->output->node);
+        }
+      }
+      if (node->is_zone_end) {
+        for (const GPUNode &node2 : material->graph.nodes) {
+          if (node2.zone_index == node->zone_index && !node2.is_zone_end) {
+            worklist.append(&node2);
+          }
+        }
+      }
+    }
+
+    auto is_ident_char = [](const unsigned char ch) {
+      return std::isalnum(ch) || ch == '_';
+    };
+    auto contains_identifier = [&](const char *text, const char *ident) {
+      if (text == nullptr || ident == nullptr || ident[0] == '\0') {
+        return false;
+      }
+      const size_t ident_len = strlen(ident);
+      const char *pos = text;
+      while ((pos = strstr(pos, ident)) != nullptr) {
+        const bool left_ok = (pos == text) || !is_ident_char(static_cast<unsigned char>(pos[-1]));
+        const bool right_ok = !is_ident_char(static_cast<unsigned char>(pos[ident_len]));
+        if (left_ok && right_ok) {
+          return true;
+        }
+        pos += ident_len;
+      }
+      return false;
+    };
+    auto calls_material_function = [&](const char *call_str) {
+      if (call_str == nullptr) {
+        return false;
+      }
+      for (const GPUNodeGraphFunctionLink &fn : material->graph.material_functions) {
+        if (contains_identifier(call_str, fn.name)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    Set<StringRef> stateful_generated_sources;
+    for (const GPUMaterialGeneratedSource &src : material->generated_sources) {
+      if (src.content.find("npr_diffusion") != std::string::npos ||
+          src.content.find("closure_") != std::string::npos)
+      {
+        stateful_generated_sources.add(src.filename);
+      }
+    }
+
+    Map<const GPUNode *, Vector<const GPUNode *>> consumers;
+    Set<const GPUNode *> scope_nodes;
+    Vector<const GPUNode *> scope_worklist;
+    for (const GPUNode *node : reachable) {
+      bool touches_scope = false;
+      if (STRPREFIX(node->name, "npr_diffusion_") ||
+          STRPREFIX(node->name, "npr_surface_diffusion") || node->zone_index != -1)
+      {
+        touches_scope = true;
+      }
+      if (!touches_scope && node->dependency_name[0] != '\0' &&
+          stateful_generated_sources.contains(StringRef(node->dependency_name)))
+      {
+        touches_scope = true;
+      }
+      if (!touches_scope) {
+        for (const GPUOutput &output : node->outputs) {
+          if (output.type == GPU_CLOSURE) {
+            touches_scope = true;
+            break;
+          }
+        }
+      }
+      for (const GPUInput &input : node->inputs) {
+        if (input.type == GPU_CLOSURE ||
+            (input.source == GPU_SOURCE_FUNCTION_CALL &&
+             calls_material_function(input.function_call)))
+        {
+          touches_scope = true;
+        }
+        if (input.source == GPU_SOURCE_OUTPUT && input.link && input.link->output &&
+            input.link->output->node)
+        {
+          const GPUNode *prod = input.link->output->node;
+          if (reachable.contains(prod)) {
+            consumers.lookup_or_add_default(prod).append(node);
+          }
+        }
+      }
+      if (node->is_zone_end) {
+        for (const GPUNode *node2 : reachable) {
+          if (node2->zone_index == node->zone_index && !node2->is_zone_end) {
+            consumers.lookup_or_add_default(node2).append(node);
+          }
+        }
+      }
+      if (touches_scope && scope_nodes.add(node)) {
+        scope_worklist.append(node);
+      }
+    }
+
+    while (!scope_worklist.is_empty()) {
+      const GPUNode *node = scope_worklist.pop_last();
+      if (const Vector<const GPUNode *> *node_consumers = consumers.lookup_ptr(node)) {
+        for (const GPUNode *consumer : *node_consumers) {
+          if (scope_nodes.add(consumer)) {
+            scope_worklist.append(consumer);
+          }
+        }
+      }
+    }
+
+    bool scope_has_zone = false;
+    for (const GPUNode *node : scope_nodes) {
+      if (node->zone_index != -1) {
+        scope_has_zone = true;
+        break;
+      }
+    }
+    if (!scope_has_zone && scope_nodes.contains(root)) {
+      auto scalar_cost_of = [](const GPUType type) {
+        switch (type) {
+          case GPU_FLOAT:
+          case GPU_INT:
+          case GPU_BOOL:
+            return 1;
+          case GPU_VEC2:
+            return 2;
+          case GPU_VEC3:
+            return 3;
+          case GPU_VEC4:
+            return 4;
+          case GPU_MAT3:
+            return 9;
+          case GPU_MAT4:
+            return 16;
+          default:
+            return 1;
+        }
+      };
+
+      struct CaptureGroup {
+        const GPUNode *producer = nullptr;
+        Vector<const GPUOutput *> outputs;
+        int scalar_cost = 0;
+        int subgraph_weight = 0;
+        int order = 0;
+      };
+
+      Map<const GPUNode *, int> group_index_map;
+      Vector<CaptureGroup> groups;
+      Set<const GPUNode *> visited;
+      Set<const GPUOutput *> captured_set;
+      worklist.append(root);
+      while (!worklist.is_empty()) {
+        const GPUNode *node = worklist.pop_last();
+        if (!visited.add(node)) {
+          continue;
+        }
+        for (const GPUInput &input : node->inputs) {
+          if (input.source != GPU_SOURCE_OUTPUT || !input.link || !input.link->output ||
+              input.is_zone_io)
+          {
+            continue;
+          }
+          const GPUOutput *out = input.link->output;
+          const GPUNode *prod = out->node;
+          if (scope_nodes.contains(prod)) {
+            worklist.append(prod);
+          }
+          else if (ELEM(out->type,
+                        GPU_FLOAT,
+                        GPU_VEC2,
+                        GPU_VEC3,
+                        GPU_VEC4,
+                        GPU_INT,
+                        GPU_BOOL,
+                        GPU_MAT3,
+                        GPU_MAT4) &&
+                   out->link != nullptr && out->link->link_type == GPU_NODE_LINK_OUTPUT &&
+                   captured_set.add(out))
+          {
+            int g_idx = -1;
+            if (const int *existing = group_index_map.lookup_ptr(prod)) {
+              g_idx = *existing;
+            }
+            else {
+              g_idx = int(groups.size());
+              group_index_map.add_new(prod, g_idx);
+              CaptureGroup group;
+              group.producer = prod;
+              group.order = g_idx;
+              groups.append(std::move(group));
+            }
+            groups[g_idx].outputs.append(out);
+            groups[g_idx].scalar_cost += scalar_cost_of(out->type);
+          }
+        }
+      }
+
+      /* Compute upstream subgraph size per candidate producer to prioritize heavy chains. */
+      for (CaptureGroup &group : groups) {
+        Set<const GPUNode *> up_visited;
+        Vector<const GPUNode *> up_stack;
+        up_stack.append(group.producer);
+        while (!up_stack.is_empty()) {
+          const GPUNode *u = up_stack.pop_last();
+          if (!up_visited.add(u)) {
+            continue;
+          }
+          for (const GPUInput &input : u->inputs) {
+            if (input.link && input.link->output && input.link->output->node) {
+              up_stack.append(input.link->output->node);
+            }
+          }
+        }
+        group.subgraph_weight = int(up_visited.size());
+      }
+
+      /* Atomically select producer groups within parameter and scalar budgets (no cliff). */
+      std::stable_sort(groups.begin(), groups.end(), [](const CaptureGroup &a, const CaptureGroup &b) {
+        if (a.subgraph_weight != b.subgraph_weight) {
+          return a.subgraph_weight > b.subgraph_weight;
+        }
+        return a.order < b.order;
+      });
+      constexpr int MAX_CAPTURE_PARAMS = 64;
+      constexpr int MAX_CAPTURE_SCALARS = 192;
+      int used_params = 0;
+      int used_scalars = 0;
+      Map<const GPUOutput *, int> captured_param_indices;
+      for (const CaptureGroup &group : groups) {
+        const int group_params = int(group.outputs.size());
+        if (used_params + group_params > MAX_CAPTURE_PARAMS ||
+            used_scalars + group.scalar_cost > MAX_CAPTURE_SCALARS)
+        {
+          continue;
+        }
+        for (const GPUOutput *out : group.outputs) {
+          captured_param_indices.add_new(out, int(captured_outputs.size()));
+          captured_outputs.append(out);
+          captured_links.append(out->link);
+          captured_types.append(out->type);
+        }
+        used_params += group_params;
+        used_scalars += group.scalar_cost;
+      }
+
+      if (!captured_outputs.is_empty()) {
+        GPUNodeLink *cloned_root = gpu_node_graph_clone_scope_subgraph(
+            &material->graph, scope_nodes, captured_param_indices, *link);
+        if (cloned_root != nullptr) {
+          func_outlink = cloned_root;
+        }
+        else {
+          captured_outputs.clear();
+          captured_links.clear();
+          captured_types.clear();
+        }
+      }
+    }
+  }
+
+  GPUNodeGraphFunctionLink *func_link = MEM_new_zeroed<GPUNodeGraphFunctionLink>(__func__);
+  func_link->mode = GPU_NODE_GRAPH_FUNCTION_LEGACY;
+  func_link->outlink = func_outlink;
+  func_link->return_type = return_type;
+  func_link->preserve_shading_state = true;
+  if (!captured_types.is_empty()) {
+    func_link->input_types = MEM_new_array_uninitialized<GPUType>(size_t(captured_types.size()),
+                                                                  __func__);
+    memcpy(func_link->input_types,
+           captured_types.data(),
+           size_t(captured_types.size()) * sizeof(GPUType));
+    func_link->input_types_len = int(captured_types.size());
+  }
+  SNPRINTF(func_link->name, "ntree_fn%d", material->generated_function_len++);
+  if (!dependency_name.is_empty()) {
+    BLI_strncpy(func_link->dependency_name, dependency_name.c_str(), sizeof(func_link->dependency_name));
+  }
+  BLI_addtail(&material->graph.material_functions, func_link);
+
+  r_captured_inputs = std::move(captured_links);
+  r_captured_types = std::move(captured_types);
   return func_link->name;
 }
 

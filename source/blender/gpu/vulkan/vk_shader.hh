@@ -139,6 +139,11 @@ class VKShader : public Shader {
     return use_ray_query_;
   }
 
+  bool is_static_shader_get() const
+  {
+    return is_static_shader_;
+  }
+
  private:
   void build_shader_module(MutableSpan<StringRefNull> sources,
                            shaderc_shader_kind stage,

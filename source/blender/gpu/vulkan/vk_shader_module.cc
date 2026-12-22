@@ -10,8 +10,12 @@
 #include "vk_backend.hh"
 #include "vk_shader.hh"
 
+#include "CLG_log.h"
+
 #include <iomanip>
 #include <sstream>
+
+static CLG_LogRef LOG = {"gpu.vulkan"};
 
 namespace blender::gpu {
 VKShaderModule::~VKShaderModule()
@@ -45,8 +49,14 @@ void VKShaderModule::finalize(StringRefNull name)
   }
 
   const VKDevice &device = VKBackend::get().device;
-  device.functions.vkCreateShaderModule(
+  const VkResult result = device.functions.vkCreateShaderModule(
       device.vk_handle(), &create_info, nullptr, &vk_shader_module);
+  if (result != VK_SUCCESS) {
+    CLOG_ERROR(&LOG, "vkCreateShaderModule failed for '%s' (VkResult=%d)", name.c_str(), int(result));
+    vk_shader_module = VK_NULL_HANDLE;
+    compilation_succeeded = false;
+    return;
+  }
   debug::object_label(vk_shader_module, name.c_str());
 }
 

@@ -1447,14 +1447,13 @@ static GPUMaterial *compile_bake_material(RenderEngine *engine,
   GPUMaterial *gpumat = nullptr;
 
   for (int attempt = 0; attempt < 2; attempt++) {
-    gpumat = inst.shaders.material_shader_get(material,
-                                              ntree,
-                                              MAT_PIPE_BAKE_COLOR,
-                                              MAT_GEOM_MESH,
-                                              MAT_PROBE_NONE,
-                                              false,
-                                              default_material,
-                                              false);
+    ShaderModule::MaterialShaderRequest request;
+    request.pipeline_type = MAT_PIPE_BAKE_COLOR;
+    request.geometry_type = MAT_GEOM_MESH;
+    request.probe_capture = MAT_PROBE_NONE;
+    request.default_mat = default_material;
+    request.use_outline = false;
+    gpumat = inst.shaders.material_shader_get(material, ntree, request);
     if (gpumat == nullptr) {
       break;
     }

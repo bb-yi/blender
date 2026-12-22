@@ -114,6 +114,17 @@ void RayTraceModule::init()
       gpu::TextureFormat::RAYTRACE_RADIANCE_FORMAT, int2(1), GPU_TEXTURE_USAGE_SHADER_READ, data);
 }
 
+bool RayTraceModule::material_hardware_shadows_supported() const
+{
+  if (use_hardware_shadows()) {
+    return true;
+  }
+  return inst_.scene != nullptr && inst_.path_tracing.enabled() &&
+         !inst_.camera.is_panoramic() &&
+         (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+         GPU_viewport_hardware_raytracing_support();
+}
+
 void RayTraceModule::sync()
 {
   /* A second sync after shader compilation replaces fallback draws with real materials.

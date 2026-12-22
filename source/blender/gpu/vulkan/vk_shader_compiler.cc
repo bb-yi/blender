@@ -24,10 +24,13 @@
 #include "vk_shader.hh"
 #include "vk_shader_compiler.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 
 #include "CLG_log.h"
@@ -392,6 +395,59 @@ static std::string patch_line_directives(std::string source)
   return source;
 }
 
+namespace {
+
+class LargeShaderOptimizeGate {
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  int active_ = 0;
+
+ public:
+  void acquire()
+  {
+    const int limit = std::clamp(BLI_system_thread_count() / 4, 1, 4);
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [&]() { return active_ < limit; });
+    active_++;
+  }
+
+  void release()
+  {
+    {
+      std::lock_guard lock(mutex_);
+      BLI_assert(active_ > 0);
+      active_--;
+    }
+    cv_.notify_one();
+  }
+};
+
+LargeShaderOptimizeGate &large_shader_optimize_gate()
+{
+  static LargeShaderOptimizeGate gate;
+  return gate;
+}
+
+class ScopedLargeOptimizeGuard {
+  bool acquired_ = false;
+
+ public:
+  explicit ScopedLargeOptimizeGuard(const bool enable) : acquired_(enable)
+  {
+    if (acquired_) {
+      large_shader_optimize_gate().acquire();
+    }
+  }
+  ~ScopedLargeOptimizeGuard()
+  {
+    if (acquired_) {
+      large_shader_optimize_gate().release();
+    }
+  }
+};
+
+}  // namespace
+
 static bool compile_ex(shaderc::Compiler &compiler,
                        VKShader &shader,
                        shaderc_shader_kind stage,
@@ -432,12 +488,12 @@ static bool compile_ex(shaderc::Compiler &compiler,
     do_optimize = false;
   }
 
-  /* SpirV optimizer (redundancy-elimination) uses a lot of memory. Upstream this has been fixed
-   * (https://github.com/KhronosGroup/SPIRV-Tools/pull/6962v). But isn't part of the SpirV version
-   * we are targeting for 5.4. For now we work around this issue by disabling optimizations for
-   * large shaders.
-   */
-  if (shader_module.combined_sources.size() > 128000) {
+  /* SPIRV-Tools includes the redundancy-elimination memory fix (PR #6962) and ID compaction in
+   * this build, so keep performance optimization enabled for large dynamic material shaders up to
+   * 1 MiB. Optimizing large un-inlined material shaders drastically cuts NVIDIA driver compile
+   * time. Keep static engine shaders on the conservative 128 KB limit. */
+  const size_t max_optimize_source_size = shader.is_static_shader_get() ? 128000 : 1048576;
+  if (shader_module.combined_sources.size() > max_optimize_source_size) {
     CLOG_INFO(&LOG,
               "Disabling shader optimization steps, source of %s source is %d bytes",
               full_name.c_str(),
@@ -448,13 +504,28 @@ static bool compile_ex(shaderc::Compiler &compiler,
   /* The cached SPIR-V binary contains an injected OpString, which depends on the shader name.
    * Include the name in the cache key so an entry is only reused for an identical result. This
    * also invalidates older caches that stored the SPIR-V without the injected OpString.
-   * Keep unoptimized results separate so an old optimized binary cannot bypass the
-   * workaround above. */
-  const std::string hash_extra = std::string("op_string:") + full_name +
-                                 (do_optimize ? "" : ":unoptimized-v1");
-
-  if (read_spirv_from_disk(shader_module, hash_extra)) {
-    return true;
+   * Keep unoptimized and fallback results separate so an unoptimized binary can never poison
+   * the optimized cache entry. */
+  const std::string optimized_hash_extra = std::string("op_string:") + full_name;
+  const std::string unoptimized_hash_extra = optimized_hash_extra + ":unoptimized-v1";
+  const std::string fallback_hash_extra = optimized_hash_extra + ":unoptimized-fallback-v1";
+  std::string fallback_sources_hash;
+  if (do_optimize) {
+    if (read_spirv_from_disk(shader_module, optimized_hash_extra)) {
+      return true;
+    }
+    if (read_spirv_from_disk(shader_module, fallback_hash_extra)) {
+      return true;
+    }
+    fallback_sources_hash = shader_module.sources_hash;
+    if (!fallback_sources_hash.empty()) {
+      shader_module.build_sources_hash(optimized_hash_extra);
+    }
+  }
+  else {
+    if (read_spirv_from_disk(shader_module, unoptimized_hash_extra)) {
+      return true;
+    }
   }
 
   shaderc::CompileOptions options;
@@ -500,18 +571,66 @@ static bool compile_ex(shaderc::Compiler &compiler,
    * floating point instructions, which would then turn denormal literals into zero. That happens
    * for example with the `1.17549435e-38` guard inside OCIO generated for the Filmic view
    * transform. */
-  const auto compile_glsl = [&]() {
+  const bool gate_large_optimize = do_optimize && shader_module.combined_sources.size() > 128000;
+  const auto compile_glsl = [&](const bool use_gate) {
+    ScopedLargeOptimizeGuard large_guard(use_gate);
     ScopedNoFlushToZero scoped_no_flush_to_zero;
     return compiler.CompileGlslToSpv(sources, stage, full_name.c_str(), options);
   };
   const auto exceeds_id_limit = [](const shaderc::SpvCompilationResult &result) {
     return result.GetCompilationStatus() == shaderc_compilation_status_success &&
-           result.begin()[3] > SPIRV_MAX_ID_BOUND;
+           (result.end() - result.begin()) > 3 && result.begin()[3] > SPIRV_MAX_ID_BOUND;
   };
-  shader_module.compilation_result = compile_glsl();
-  if (do_optimize && exceeds_id_limit(shader_module.compilation_result)) {
+  const auto is_optimizer_failure = [](const shaderc::SpvCompilationResult &result) {
+    const shaderc_compilation_status status = result.GetCompilationStatus();
+    if (ELEM(status,
+             shaderc_compilation_status_transformation_error,
+             shaderc_compilation_status_internal_error))
+    {
+      return true;
+    }
+    /* libshaderc_util/src/compiler.cc reports SpirvToolsOptimize() failures (including
+     * CompactIdsPass failure) with compilation_error status and this message prefix. */
+    return status == shaderc_compilation_status_compilation_error &&
+           result.GetErrorMessage().find("compilation succeeded but failed to optimize:") !=
+               std::string::npos;
+  };
+  bool used_unoptimized_fallback = false;
+  const auto compile_start = std::chrono::steady_clock::now();
+  shader_module.compilation_result = compile_glsl(gate_large_optimize);
+  if (gate_large_optimize) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start)
+            .count();
+    const uint32_t id_bound =
+        (shader_module.compilation_result.GetCompilationStatus() ==
+             shaderc_compilation_status_success &&
+         (shader_module.compilation_result.end() - shader_module.compilation_result.begin()) > 3) ?
+            shader_module.compilation_result.begin()[3] :
+            0;
+    CLOG_DEBUG(&LOG,
+               "Large shader optimize '%s': %zu bytes, %.1f ms, status=%d, id_bound=%u",
+               full_name.c_str(),
+               shader_module.combined_sources.size(),
+               elapsed_ms,
+               int(shader_module.compilation_result.GetCompilationStatus()),
+               id_bound);
+  }
+  if (do_optimize && (is_optimizer_failure(shader_module.compilation_result) ||
+                      exceeds_id_limit(shader_module.compilation_result)))
+  {
+    CLOG_WARN(&LOG,
+              "Optimized compilation failed for '%s' (status=%d), retrying without optimization: "
+              "%s",
+              full_name.c_str(),
+              int(shader_module.compilation_result.GetCompilationStatus()),
+              shader_module.compilation_result.GetErrorMessage().c_str());
     options.SetOptimizationLevel(shaderc_optimization_level_zero);
-    shader_module.compilation_result = compile_glsl();
+    if (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) {
+      options.SetGenerateDebugInfo();
+    }
+    shader_module.compilation_result = compile_glsl(false);
+    used_unoptimized_fallback = true;
   }
   if (exceeds_id_limit(shader_module.compilation_result)) {
     CLOG_ERROR(&LOG, "Shader '%s' exceeds the SPIR-V ID limit", full_name.c_str());
@@ -523,6 +642,12 @@ static bool compile_ex(shaderc::Compiler &compiler,
      * The function VKShaderModule::finalize prefers spirv_binary when it is not empty. */
     const uint32_t *begin = shader_module.compilation_result.begin();
     const uint32_t *end = shader_module.compilation_result.end();
+    if ((end - begin) <= SPIRV_HEADER_WORD_COUNT || begin[0] != SpvMagicNumber || begin[3] == 0 ||
+        begin[3] > SPIRV_MAX_ID_BOUND)
+    {
+      CLOG_ERROR(&LOG, "Shader '%s' produced an invalid SPIR-V header", full_name.c_str());
+      return false;
+    }
     Span<uint32_t> compilation_result_span(begin, end - begin);
     if ((G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) == 0 &&
         compilation_result_span[3] < SPIRV_MAX_ID_BOUND)
@@ -547,6 +672,9 @@ static bool compile_ex(shaderc::Compiler &compiler,
 #  endif
 #endif
 
+    if (used_unoptimized_fallback && !fallback_sources_hash.empty()) {
+      shader_module.sources_hash = fallback_sources_hash;
+    }
     write_spirv_to_disk(shader_module);
     return true;
   }

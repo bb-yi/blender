@@ -57,20 +57,39 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *,
   GPU_material_principled_npr_v2_set(mat);
   GPU_material_flag_set(mat, GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SUBSURFACE);
 
-  /* Capture only this input branch. Its locally inverted weights start at one;
-   * the outer Mix/Add weight is applied by the evaluation scope below. */
+  /* Capture only the closure scope of this input branch, hoisting scope-independent value
+   * inputs into explicit arguments so upstream lighting/color graphs are evaluated once. */
   GPUNodeLink *branch = nullptr;
-  GPU_link(mat, "npr_surface_diffusion_capture", in[0].link, &branch);
-  const char *function = GPU_material_split_sub_function(
-      mat, GPU_FLOAT, &branch, "gpu_shader_material_npr_surface_diffusion.glsl", true);
+  if (!GPU_link(mat, "npr_surface_diffusion_capture", in[0].link, &branch) || branch == nullptr) {
+    return false;
+  }
+  Vector<GPUNodeLink *> captured_links;
+  Vector<GPUType> captured_types;
+  const char *function = GPU_material_split_closure_scope_function(
+      mat,
+      GPU_FLOAT,
+      &branch,
+      "gpu_shader_material_npr_surface_diffusion.glsl",
+      captured_links,
+      captured_types);
+  if (function == nullptr) {
+    return false;
+  }
   const std::string wrapper = std::string("npr_diffusion_") + function;
   const std::string filename = wrapper + ".glsl";
   std::stringstream source;
   /* The prototype is a redeclaration inside the MSL wrapper class. */
   source << "#ifndef GPU_METAL\nfloat " << function
-         << "(KernelGlobals kg, _ref(ShadingData, sd));\n#endif\nvoid " << wrapper
-         << "(float strength, float3 radius, float scale, float weight, "
-            "KernelGlobals kg, _ref(ShadingData, sd), out Closure result) {\n"
+         << "(KernelGlobals kg, _ref(ShadingData, sd)";
+  for (const int64_t i : captured_links.index_range()) {
+    source << ", " << GPU_type_bsl_name(captured_types[i]) << " cap" << i;
+  }
+  source << ");\n#endif\nvoid " << wrapper
+         << "(float strength, float3 radius, float scale, float weight";
+  for (const int64_t i : captured_links.index_range()) {
+    source << ", " << GPU_type_bsl_name(captured_types[i]) << " cap" << i;
+  }
+  source << ", KernelGlobals kg, _ref(ShadingData, sd), out Closure result) {\n"
          << "float4 saved = sd.npr_diffusion;\n"
          << "float saved_weight = sd.npr_diffusion_weight;\n"
          << "bool saved_scope = sd.npr_diffusion_scope;\n"
@@ -78,7 +97,11 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *,
          << "sd.npr_diffusion = float4(max(radius, float3(0.0f)) * max(scale, 0.0f) * "
             "12.566370614359172f, clamp(strength, 0.0f, 1.0f));\n"
          << "sd.npr_diffusion_weight *= weight;\n"
-         << "result = " << function << "(kg, sd);\n"
+         << "result = " << function << "(kg, sd";
+  for (const int64_t i : captured_links.index_range()) {
+    source << ", cap" << i;
+  }
+  source << ");\n"
          << "sd.npr_diffusion = saved;\n"
          << "sd.npr_diffusion_scope = saved_scope;\n"
          << "sd.npr_diffusion_weight = saved_weight;\n}\n";
@@ -86,8 +109,9 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *,
       {"gpu_shader_material_npr_surface_diffusion.glsl"}, source.str().c_str());
   in[0].type = GPU_NONE;
   in[0].link = nullptr;
-  return GPU_stack_link_custom(mat, node, wrapper.c_str(), filename.c_str(),
-                               GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT, in, out);
+  return GPU_stack_link_custom_with_links(mat, node, wrapper.c_str(), filename.c_str(),
+                                          GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT, in,
+                                          captured_links, out);
 }
 
 }  // namespace nodes::node_shader_npr_surface_diffusion_cc

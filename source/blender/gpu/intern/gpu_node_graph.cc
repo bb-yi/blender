@@ -1347,6 +1347,19 @@ bool GPU_stack_link_custom(GPUMaterial *material,
                            GPUNodeStack *in,
                            GPUNodeStack *out)
 {
+  return GPU_stack_link_custom_with_links(
+      material, bnode, name, dependency_name, dependency_flags, in, {}, out);
+}
+
+bool GPU_stack_link_custom_with_links(GPUMaterial *material,
+                                      const bNode *bnode,
+                                      StringRefNull name,
+                                      StringRefNull dependency_name,
+                                      eGPUCustomNodeDependencyFlag dependency_flags,
+                                      GPUNodeStack *in,
+                                      Span<GPUNodeLink *> extra_in_links,
+                                      GPUNodeStack *out)
+{
   if (material == nullptr || name.is_empty()) {
     return false;
   }
@@ -1367,6 +1380,24 @@ bool GPU_stack_link_custom(GPUMaterial *material,
         }
       }
     }
+  }
+
+  for (GPUNodeLink *extra_link : extra_in_links) {
+    if (extra_link == nullptr || extra_link->link_type != GPU_NODE_LINK_OUTPUT ||
+        extra_link->output == nullptr)
+    {
+      gpu_node_free(node);
+      return false;
+    }
+    /* Preserve the exact GPUOutput pointer referenced by captured_outputs (avoid bypassing
+     * set_* nodes inside gpu_node_input_link). */
+    GPUInput *input = MEM_new<GPUInput>("GPUInput");
+    input->node = node;
+    input->type = extra_link->output->type;
+    input->source = GPU_SOURCE_OUTPUT;
+    input->link = extra_link;
+    extra_link->users++;
+    BLI_addtail(&node->inputs, input);
   }
 
   if (dependency_flags & GPU_CUSTOM_NODE_DEPENDENCY_SHADING_CONTEXT) {
@@ -1570,6 +1601,123 @@ void gpu_nodes_tag(GPUNodeGraph *graph, GPUNodeLink *link_start, GPUNodeTag tag)
   }
 }
 
+GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
+    GPUNodeGraph *graph,
+    const Set<const GPUNode *> &scope_nodes,
+    const Map<const GPUOutput *, int> &captured_param_indices,
+    GPUNodeLink *root_link)
+{
+  if (graph == nullptr || root_link == nullptr || root_link->output == nullptr ||
+      !scope_nodes.contains(root_link->output->node))
+  {
+    return nullptr;
+  }
+
+  /* Snapshot scope nodes in existing topological order before appending clones to graph->nodes. */
+  Vector<const GPUNode *> ordered_scope_nodes;
+  ordered_scope_nodes.reserve(scope_nodes.size());
+  for (const GPUNode &node : graph->nodes) {
+    if (scope_nodes.contains(&node)) {
+      ordered_scope_nodes.append(&node);
+    }
+  }
+
+  Map<const GPUOutput *, GPUNodeLink *> output_map;
+  Vector<GPUNode *> cloned_nodes;
+  cloned_nodes.reserve(ordered_scope_nodes.size());
+
+  for (const GPUNode *orig : ordered_scope_nodes) {
+    GPUNode *clone = gpu_node_create(orig->name, orig->use_static_function);
+    BLI_strncpy(clone->dependency_name, orig->dependency_name, sizeof(clone->dependency_name));
+    clone->dependency_flags = orig->dependency_flags;
+    clone->raycast_attribute_name = orig->raycast_attribute_name;
+    clone->zone_index = orig->zone_index;
+    clone->is_zone_end = orig->is_zone_end;
+    clone->skip_call = orig->skip_call;
+
+    for (const GPUInput &orig_input : orig->inputs) {
+      if (orig_input.source == GPU_SOURCE_OUTPUT && orig_input.link != nullptr &&
+          orig_input.link->output != nullptr)
+      {
+        const GPUOutput *src_out = orig_input.link->output;
+        GPUInput *input = MEM_new<GPUInput>("GPUInput");
+        input->node = clone;
+        input->type = orig_input.type;
+        input->is_zone_io = orig_input.is_zone_io;
+        input->is_duplicate = false;
+        if (const int *param_index = captured_param_indices.lookup_ptr(src_out)) {
+          input->source = GPU_SOURCE_FUNCTION_PARAM;
+          input->link = nullptr;
+          input->function_param.index = *param_index;
+          input->function_param.type = src_out->type;
+        }
+        else if (GPUNodeLink *const *cloned_out = output_map.lookup_ptr(src_out)) {
+          input->source = GPU_SOURCE_OUTPUT;
+          input->link = *cloned_out;
+          (*cloned_out)->users++;
+        }
+        else {
+          input->source = GPU_SOURCE_OUTPUT;
+          input->link = orig_input.link;
+          orig_input.link->users++;
+        }
+        BLI_addtail(&clone->inputs, input);
+        continue;
+      }
+
+      GPUInput *input = MEM_dupalloc(&orig_input);
+      input->next = nullptr;
+      input->prev = nullptr;
+      input->node = clone;
+      switch (input->source) {
+        case GPU_SOURCE_ATTR:
+          input->attr->users++;
+          break;
+        case GPU_SOURCE_UNIFORM_ATTR:
+          input->uniform_attr->users++;
+          break;
+        case GPU_SOURCE_LAYER_ATTR:
+          input->layer_attr->users++;
+          break;
+        case GPU_SOURCE_TEX:
+          input->texture->users++;
+          break;
+        case GPU_SOURCE_TEX_TILED_MAPPING:
+          /* Already accounted for by GPU_SOURCE_TEX. */
+          break;
+        case GPU_SOURCE_FUNCTION_CALL:
+          if (input->function_call != nullptr) {
+            input->function_call = BLI_strdup(input->function_call);
+          }
+          break;
+        default:
+          break;
+      }
+      if (input->link != nullptr) {
+        input->link->users++;
+      }
+      BLI_addtail(&clone->inputs, input);
+    }
+
+    for (const GPUOutput &orig_out : orig->outputs) {
+      GPUNodeLink *cloned_link = nullptr;
+      gpu_node_output(clone, orig_out.type, &cloned_link);
+      if (GPUOutput *cloned_out = clone->outputs.last()) {
+        cloned_out->is_zone_io = orig_out.is_zone_io;
+        cloned_out->is_duplicate = orig_out.is_duplicate;
+      }
+      output_map.add_new(&orig_out, cloned_link);
+    }
+
+    cloned_nodes.append(clone);
+  }
+
+  for (GPUNode *clone : cloned_nodes) {
+    BLI_addtail(&graph->nodes, clone);
+  }
+  return output_map.lookup_default(root_link->output, nullptr);
+}
+
 void gpu_node_graph_prune_unused(GPUNodeGraph *graph)
 {
   for (GPUNode &node : graph->nodes) {
@@ -1600,6 +1748,8 @@ void gpu_node_graph_prune_unused(GPUNodeGraph *graph)
   }
   for (GPUNodeGraphFunctionLink &funclink : graph->material_functions) {
     if (funclink.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
+      /* Keep full upstream dependencies alive during pruning so captured_outputs never dangle
+       * when a function's caller branch is later pruned (e.g. Bump without Height). */
       gpu_nodes_tag(graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
     }
     else {

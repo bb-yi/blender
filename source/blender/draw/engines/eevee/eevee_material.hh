@@ -139,6 +139,17 @@ static inline void material_type_from_shader_uuid(uint64_t shader_uuid,
   outline_shell = (shader_uuid >> 16u) & 1u;
 }
 
+/* Material shader_uuid bit layout (bits 0..32). Graph keys live in GPUMaterial::graph_key. */
+static constexpr uint32_t MAT_UUID_EXTRA_SHIFT = 25u;
+static constexpr uint32_t MAT_UUID_STENCIL_BIT = MAT_UUID_EXTRA_SHIFT + 0u;
+static constexpr uint32_t MAT_UUID_TESS_NORMAL_BIT = MAT_UUID_EXTRA_SHIFT + 1u;
+static constexpr uint32_t MAT_UUID_HW_SHADOW_BIT = MAT_UUID_EXTRA_SHIFT + 2u;
+static constexpr uint32_t MAT_UUID_DECAL_MASK_SHIFT = MAT_UUID_EXTRA_SHIFT + 3u;
+static constexpr uint32_t MAT_UUID_DECAL_MASK_BITS = 5u;
+static constexpr uint64_t MAT_UUID_DECAL_MASK = ((uint64_t(1) << MAT_UUID_DECAL_MASK_BITS) - 1u);
+static_assert(MAT_UUID_DECAL_MASK_SHIFT + MAT_UUID_DECAL_MASK_BITS <= 64u,
+              "Material shader UUID layout exceeds 64 bits");
+
 static inline uint64_t shader_uuid_from_material_type(
     eMaterialPipeline pipeline_type,
     eMaterialGeometry geometry_type,
@@ -172,9 +183,9 @@ static inline uint64_t shader_uuid_from_material_type(
   /* Keep the full blend flag in the shader key. Beyond transparent shadows, flags such as
    * raytraced transmission affect prepass replacement and auxiliary passes. */
   uuid |= blend_flag_bits << 17;
-  /* Higher bits are intentionally ignored by material_type_from_shader_uuid(). They separate
-   * graph-dependent variants such as different NPR trees attached to the same material/world. */
-  uuid |= extra_key << 25;
+  /* Higher bits are intentionally ignored by material_type_from_shader_uuid(). They hold
+   * decodable material options (stencil, tessellation normal, hardware shadows, decal mask). */
+  uuid |= extra_key << MAT_UUID_EXTRA_SHIFT;
   return uuid;
 }
 

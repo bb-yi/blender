@@ -551,18 +551,20 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
     node_tree_info.local_attributes = inst_.pipelines.deferred.prepare_capture(
         *blender_mat, *node_tree_info.capture_tree);
   }
-  matpass.gpumat = inst_.shaders.material_shader_get(blender_mat,
-                                                     ntree,
-                                                     pipeline_type,
-                                                     geometry_type,
-                                                     probe_capture,
-                                                     use_deferred_compilation,
-                                                     default_mat,
-                                                     inst_.scene->eevee.use_outline != 0,
-                                                     outline_shell,
-                                                     &node_tree_info,
-                                                     stencil_writer_surface,
-                                                     inst_.decals.enabled());
+  const bool allow_hardware_shadows = inst_.raytracing.material_hardware_shadows_supported();
+  ShaderModule::MaterialShaderRequest request;
+  request.pipeline_type = pipeline_type;
+  request.geometry_type = geometry_type;
+  request.probe_capture = probe_capture;
+  request.deferred_compilation = use_deferred_compilation;
+  request.default_mat = default_mat;
+  request.use_outline = inst_.scene->eevee.use_outline != 0;
+  request.outline_shell = outline_shell;
+  request.node_tree_info = &node_tree_info;
+  request.stencil_writer_surface = stencil_writer_surface;
+  request.receive_decals = inst_.decals.enabled();
+  request.allow_hardware_shadows = allow_hardware_shadows;
+  matpass.gpumat = inst_.shaders.material_shader_get(blender_mat, ntree, request);
 
   inst_.render_textures.material_sync(matpass.gpumat, true, true);
   has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);
@@ -611,15 +613,16 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
         return MaterialPass();
       }
       fallback_used = true;
-      matpass.gpumat = inst_.shaders.material_shader_get(
-          default_mat,
-          default_mat->nodetree,
-          pipeline_type,
-          fallback_geometry_type,
-          probe_capture,
-          false,
-          nullptr,
-          inst_.scene->eevee.use_outline != 0);
+      {
+        ShaderModule::MaterialShaderRequest fallback_req;
+        fallback_req.pipeline_type = pipeline_type;
+        fallback_req.geometry_type = fallback_geometry_type;
+        fallback_req.probe_capture = probe_capture;
+        fallback_req.use_outline = inst_.scene->eevee.use_outline != 0;
+        fallback_req.allow_hardware_shadows = allow_hardware_shadows;
+        matpass.gpumat = inst_.shaders.material_shader_get(
+            default_mat, default_mat->nodetree, fallback_req);
+      }
       break;
     case GPU_MAT_FAILED:
     default:
@@ -651,15 +654,16 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
         return MaterialPass();
       }
       fallback_used = true;
-      matpass.gpumat = inst_.shaders.material_shader_get(
-          error_mat_,
-          error_mat_->nodetree,
-          pipeline_type,
-          fallback_geometry_type,
-          probe_capture,
-          false,
-          nullptr,
-          inst_.scene->eevee.use_outline != 0);
+      {
+        ShaderModule::MaterialShaderRequest error_req;
+        error_req.pipeline_type = pipeline_type;
+        error_req.geometry_type = fallback_geometry_type;
+        error_req.probe_capture = probe_capture;
+        error_req.use_outline = inst_.scene->eevee.use_outline != 0;
+        error_req.allow_hardware_shadows = allow_hardware_shadows;
+        matpass.gpumat = inst_.shaders.material_shader_get(
+            error_mat_, error_mat_->nodetree, error_req);
+      }
       break;
   }
   inst_.telemetry.material_sync_add(shader_queued,
@@ -1455,17 +1459,17 @@ ShaderGroups MaterialModule::default_materials_load(bool block_until_ready)
 {
   bool shaders_are_ready = true;
   const bool use_outline = inst_.scene != nullptr && inst_.scene->eevee.use_outline != 0;
+  const bool allow_hardware_shadows = inst_.raytracing.material_hardware_shadows_supported();
   auto request_shader =
       [&](blender::Material *mat, eMaterialPipeline pipeline, eMaterialGeometry geom) {
-        GPUMaterial *gpu_mat = inst_.shaders.material_shader_get(
-            mat,
-            mat->nodetree,
-            pipeline,
-            geom,
-            MAT_PROBE_NONE,
-            !block_until_ready,
-            nullptr,
-            use_outline);
+        ShaderModule::MaterialShaderRequest req;
+        req.pipeline_type = pipeline;
+        req.geometry_type = geom;
+        req.probe_capture = MAT_PROBE_NONE;
+        req.deferred_compilation = !block_until_ready;
+        req.use_outline = use_outline;
+        req.allow_hardware_shadows = allow_hardware_shadows;
+        GPUMaterial *gpu_mat = inst_.shaders.material_shader_get(mat, mat->nodetree, req);
         shaders_are_ready = shaders_are_ready && GPU_material_status(gpu_mat) == GPU_MAT_SUCCESS;
       };
 

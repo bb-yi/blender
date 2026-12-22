@@ -424,15 +424,14 @@ GPUMaterial *MaterialModule::shadow_shader_get(blender::Material *material,
 {
   /* Only interactive views can resync the caster after its hit shader finishes compiling. */
   const bool deferred = inst_.is_viewport() && !inst_.is_viewport_image_render;
-  GPUMaterial *shader = inst_.shaders.material_shader_get(material,
-                                                        material->nodetree,
-                                                        pipeline,
-                                                        MAT_GEOM_MESH,
-                                                        MAT_PROBE_NONE,
-                                                        deferred,
-                                                        nullptr,
-                                                        false,
-                                                        outline_shell);
+  ShaderModule::MaterialShaderRequest request;
+  request.pipeline_type = pipeline;
+  request.geometry_type = MAT_GEOM_MESH;
+  request.probe_capture = MAT_PROBE_NONE;
+  request.deferred_compilation = deferred;
+  request.use_outline = false;
+  request.outline_shell = outline_shell;
+  GPUMaterial *shader = inst_.shaders.material_shader_get(material, material->nodetree, request);
   const GPUMaterialStatus status = shader ? GPU_material_status(shader) : GPU_MAT_FAILED;
   inst_.telemetry.material_sync_add(
       status == GPU_MAT_QUEUED, false, false, status == GPU_MAT_FAILED, material->id.name + 2);
