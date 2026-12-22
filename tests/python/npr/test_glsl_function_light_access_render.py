@@ -586,6 +586,31 @@ def assert_position_direction_fields():
         assert_close(f"{light_type} direction", direction_color, expected_direction, DIRECTION_TOLERANCE)
 
 
+def assert_mixed_light_iterator_order():
+    source = """
+vec4 iterator_order()
+{
+  GLSLLightIterator it = glsl_light_iterator_init();
+  GLSLLightIteratorSample item;
+  int count = 0;
+  while (glsl_light_iterator_next(it, item)) {
+    GLSLLight indexed = glsl_light_get(count);
+    int expected = (count == 0) ? GLSL_LIGHT_TYPE_POINT : GLSL_LIGHT_TYPE_SUN;
+    if (!item.light.valid || !indexed.valid || item.light.index != uint(count) ||
+        item.is_local != (count == 0) || item.light.type != expected || indexed.type != expected) {
+      return vec4(0.0);
+    }
+    count++;
+  }
+  return vec4(float(count == 2 && glsl_light_count() == count), 0.0, 0.0, 1.0);
+}
+"""
+    build_scene(make_glsl_probe_material("MixedLights", "mixed.glsl", "iterator_order", source))
+    make_light("SUN")
+    make_light("POINT")
+    assert_close("mixed light order", sample_center_rgb(*render_image()), Vector((1, 0, 0)), 0.02)
+
+
 def assert_type_field():
     expected_colors = {
         "POINT": Vector((0.0, 1.0, 0.0)),
@@ -729,6 +754,7 @@ def main():
     assert_specular_light_response()
     assert_shadow_response()
     assert_position_direction_fields()
+    assert_mixed_light_iterator_order()
     assert_type_field()
     assert_light_shader_output_affects_glsl_light()
     assert_light_shader_output_attenuation_affects_glsl_light()

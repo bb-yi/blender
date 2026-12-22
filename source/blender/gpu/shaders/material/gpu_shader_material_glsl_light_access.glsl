@@ -244,38 +244,53 @@ bool glsl_light_loop_accept(KernelGlobals &kg, ShadingData &sd, uint light_index
   return max(diffuse_power, specular_power) >= LIGHT_ATTENUATION_THRESHOLD;
 }
 
+GLSLLightIterator glsl_light_iterator_init()
+{
+  GLSLLightIterator iterator;
+  iterator.phase = 0u;
+  iterator.light_index = 0u;
+  iterator.public_index = 0u;
+  return iterator;
+}
+
+/* Enumerate visible local lights first, then directional lights. Keep a single call site for
+ * the light lookup and evaluation: drivers inline these inside every user iterator loop. */
+bool glsl_light_next_index(KernelGlobals &kg,
+                           ShadingData &sd,
+                           GLSLLightIterator &iterator,
+                           out uint light_index,
+                           out bool is_local)
+{
+  while (iterator.phase < 2u) {
+    if (iterator.phase == 0u && iterator.light_index >= light_cull_buf.visible_count) {
+      iterator.phase = 1u;
+      iterator.light_index = light_cull_buf.local_lights_len;
+    }
+    if (iterator.light_index >= light_cull_buf.items_count) {
+      iterator.phase = 2u;
+      break;
+    }
+    is_local = iterator.phase == 0u;
+    light_index = iterator.light_index++;
+    if (glsl_light_loop_accept(kg, sd, light_index, is_local)) {
+      return true;
+    }
+  }
+  light_index = 0u;
+  is_local = false;
+  return false;
+}
+
 bool glsl_light_find_ordinal(KernelGlobals &kg, ShadingData &sd, int light_ordinal, out uint r_light_index, out bool r_is_local)
 {
   if (light_ordinal < 0) {
     return false;
   }
-
-  int current = 0;
-  for (uint light_index = 0u; light_index < light_cull_buf.visible_count; light_index++) {
-    bool is_local = true;
-    if (!glsl_light_loop_accept(kg, sd, light_index, is_local)) {
-      continue;
-    }
-    if (current == light_ordinal) {
-      r_light_index = light_index;
-      r_is_local = is_local;
+  GLSLLightIterator iterator = glsl_light_iterator_init();
+  while (glsl_light_next_index(kg, sd, iterator, r_light_index, r_is_local)) {
+    if (iterator.public_index++ == uint(light_ordinal)) {
       return true;
     }
-    current += 1;
-  }
-  for (uint light_index = light_cull_buf.local_lights_len; light_index < light_cull_buf.items_count;
-       light_index++)
-  {
-    bool is_local = false;
-    if (!glsl_light_loop_accept(kg, sd, light_index, is_local)) {
-      continue;
-    }
-    if (current == light_ordinal) {
-      r_light_index = light_index;
-      r_is_local = is_local;
-      return true;
-    }
-    current += 1;
   }
   return false;
 }
@@ -380,70 +395,23 @@ GLSLLight glsl_light_build(KernelGlobals &kg, ShadingData &sd, uint light_index,
 
 int glsl_light_count(KernelGlobals &kg, ShadingData &sd)
 {
-  int count = 0;
-  for (uint light_index = 0u; light_index < light_cull_buf.visible_count; light_index++) {
-    bool is_local = true;
-    if (!glsl_light_loop_accept(kg, sd, light_index, is_local)) {
-      continue;
-    }
-    count += 1;
+  GLSLLightIterator iterator = glsl_light_iterator_init();
+  uint light_index;
+  bool is_local;
+  while (glsl_light_next_index(kg, sd, iterator, light_index, is_local)) {
+    iterator.public_index++;
   }
-  for (uint light_index = light_cull_buf.local_lights_len; light_index < light_cull_buf.items_count;
-       light_index++)
-  {
-    bool is_local = false;
-    if (!glsl_light_loop_accept(kg, sd, light_index, is_local)) {
-      continue;
-    }
-    count += 1;
-  }
-  return count;
-}
-
-GLSLLightIterator glsl_light_iterator_init()
-{
-  GLSLLightIterator iterator;
-  iterator.phase = 0u;
-  iterator.light_index = 0u;
-  iterator.public_index = 0u;
-  return iterator;
+  return int(iterator.public_index);
 }
 
 bool glsl_light_iterator_next(KernelGlobals &kg, ShadingData &sd, GLSLLightIterator &iterator, out GLSLLightIteratorSample light_sample)
 {
-  while (iterator.phase < 2u) {
-    if (iterator.phase == 0u) {
-      while (iterator.light_index < light_cull_buf.visible_count) {
-        uint light_index = iterator.light_index++;
-        if (!glsl_light_loop_accept(kg, sd, light_index, true)) {
-          continue;
-        }
-        light_sample.light = glsl_light_build(kg, sd, light_index, true, iterator.public_index++);
-        light_sample.light_index = light_index;
-        light_sample.is_local = true;
-        return true;
-      }
-      iterator.phase = 1u;
-      iterator.light_index = light_cull_buf.local_lights_len;
-      continue;
-    }
-
-    while (iterator.light_index < light_cull_buf.items_count) {
-      uint light_index = iterator.light_index++;
-      if (!glsl_light_loop_accept(kg, sd, light_index, false)) {
-        continue;
-      }
-      light_sample.light = glsl_light_build(kg, sd, light_index, false, iterator.public_index++);
-      light_sample.light_index = light_index;
-      light_sample.is_local = false;
-      return true;
-    }
-    iterator.phase = 2u;
+  if (glsl_light_next_index(kg, sd, iterator, light_sample.light_index, light_sample.is_local)) {
+    light_sample.light = glsl_light_build(
+        kg, sd, light_sample.light_index, light_sample.is_local, iterator.public_index++);
+    return true;
   }
-
   light_sample.light = glsl_light_default();
-  light_sample.light_index = 0u;
-  light_sample.is_local = false;
   return false;
 }
 
