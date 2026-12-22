@@ -3526,7 +3526,6 @@ void PathTracingModule::end_sync()
   composite_pass_.bind_image("in_shadow_img", &inst_.render_buffers.nrd_shadow_output_tx);
   /* R32F viewZ, so the composite's sky test matches NRD's own denoising-range test. */
   composite_pass_.bind_image("in_viewz_img", &inst_.render_buffers.nrd_viewz_tx);
-  composite_pass_.bind_image("out_composed_img", &taa_composed_tx_);
   composite_pass_.push_constant("denoising_range", denoising_range_);
   /* Newly added DNA fields read as zero in files saved before they existed. */
   const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
@@ -3709,10 +3708,8 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   gbuf_diff_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
   gbuf_spec_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
   gbuf_emis_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
-  /* motion 纹理需跨帧拷贝，额外带 GENERAL usage */
-  const eGPUTextureUsage motion_usage = eGPUTextureUsage(unpack_usage | GPU_TEXTURE_USAGE_GENERAL);
-  gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
-  prev_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, motion_usage);
+  gbuf_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
+  prev_motion_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
   hist_age_tx_[0].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
   hist_age_tx_[1].ensure_2d(gpu::TextureFormat::SFLOAT_32, trace_extent, unpack_usage);
   gbuf_trans_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, unpack_usage);
@@ -3746,7 +3743,6 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   inst_.manager->submit(unpack_pass_, view);
   /* Auxiliary layers may reuse the other age slot, never publish it for the next frame. */
   if (!(data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER)) {
-    GPU_texture_copy(prev_motion_tx_, gbuf_motion_tx_);
     hist_age_ping_ = curr_age_slot;
     prev_motion_valid_ = true;
     prev_motion_extent_ = trace_extent;
@@ -4363,14 +4359,6 @@ void PathTracingModule::render(draw::View &view,
   }
   debug_view_was_active_ = debug_view_active;
 
-  const eGPUTextureUsage taa_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_SHADER_READ |
-                                                      GPU_TEXTURE_USAGE_SHADER_WRITE |
-                                                      GPU_TEXTURE_USAGE_ATTACHMENT);
-  /* composite_pass_ writes straight to combined_fb_ for EEVEE's film.accumulate(); only the
-   * composed texture is kept, and only because the validation pass reads it as its base. The
-   * two full-resolution TAA history ping-pong textures and the TAA pass are gone. */
-  taa_composed_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, taa_usage);
-
   const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
   primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
 
@@ -4550,9 +4538,12 @@ void PathTracingModule::render(draw::View &view,
     if (use_dlss_rr) {
       gpu::DlssRrInput dlss_in;
       dlss_in.viewport_id = nrd_input.viewport_id;
-      dlss_in.color = inst_.render_buffers.nrd_diffuse_tx;            /* 完整混合HDR噪声图 */
-      dlss_in.diffuse_albedo = inst_.render_buffers.nrd_specular_tx;  /* DiffuseAlbedo */
-      dlss_in.specular_albedo = inst_.render_buffers.nrd_direct_tx;   /* SpecularAlbedo */
+      dlss_in.color = inst_.render_buffers.nrd_diffuse_tx;
+      /* In DLSS-RR mode pt_trace_core writes the prepared guides into these two dedicated
+       * targets. nrd_specular_tx carries rr_diff_alb and nrd_direct_tx carries rr_spec_alb.
+       * The names are historical and do not describe the radiance buffers used by NRD above. */
+      dlss_in.diffuse_albedo = inst_.render_buffers.nrd_specular_tx;
+      dlss_in.specular_albedo = inst_.render_buffers.nrd_direct_tx;
       dlss_in.normal_roughness = inst_.render_buffers.dlss_normal_roughness_tx;
       dlss_in.depth = inst_.render_buffers.nrd_viewz_tx;              /* 正线性viewZ */
       dlss_in.motion = inst_.render_buffers.nrd_motion_tx;
@@ -4615,14 +4606,19 @@ void PathTracingModule::render(draw::View &view,
     combined_fb.bind();
     inst_.manager->submit(composite_pass_, view);
     prev_composed_valid_ = true;
+    /* Publish motion only after all camera consumers. Refraction writes to the other slot. */
+    draw::Texture::swap(gbuf_motion_tx_, prev_motion_tx_);
 
     if (denoised && validation_enabled) {
+      /* Only the validation overlay reads the composited color. The primary snapshot is
+       * consumed and will be refreshed before the next layer. */
+      GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
       validation_pass_.init();
       validation_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
       validation_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_VALIDATION));
       validation_pass_.bind_image("in_validation_img",
                                   &inst_.render_buffers.nrd_validation_tx);
-      validation_pass_.bind_image("in_base_img", &taa_composed_tx_);
+      validation_pass_.bind_image("in_base_img", &primary_emission_tx_);
       validation_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
       combined_fb.bind();
       inst_.manager->submit(validation_pass_, view);

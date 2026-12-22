@@ -468,10 +468,13 @@ void VKBottomLevelAS::build()
   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
       build_acceleration_structure_info_.node_data;
 
-  const VkBuildAccelerationStructureFlagsKHR build_flags =
-      allow_update_ ? (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
-                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) :
-                      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  /* A deformable mesh is still traced for many samples between refits. Keep the
+   * traversal preference independent of whether the structure can be updated. */
+  VkBuildAccelerationStructureFlagsKHR build_flags =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  if (allow_update_) {
+    build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+  }
   node_data.vk_acceleration_structure_build_geometry_info.flags = build_flags;
 
   VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {

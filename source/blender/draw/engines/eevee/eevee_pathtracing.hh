@@ -305,9 +305,6 @@ class PathTracingModule {
   Vector<const Mesh *> active_meshes_;
   Vector<const Mesh *> instance_meshes_;
 
-  /* Final temporal accumulation, following the NRD-Sample TAA pass. The composite writes its
-   * result to `taa_composed_tx_`, and TAA resolves it into the render result while storing the
-   * history in one of two ping-pong textures. */
   /* Copy of combined_tx (G-Buffer emission) for sampling without a depth read/write hazard. */
   draw::Texture primary_emission_tx_ = {"PathTracingPrimaryEmission"};
 
@@ -338,7 +335,6 @@ class PathTracingModule {
   bool prev_use_sharc_ = false;
   float prev_sharc_scale_eff_ = 1.0f;
   float prev_sharc_roughness_ = 0.35f;
-  draw::Texture taa_composed_tx_ = {"PathTracingTAAComposed"};
   bool taa_history_valid_ = false;
   bool dlss_rr_runtime_failed_ = false;
   float debug_view_ = 0.0f;

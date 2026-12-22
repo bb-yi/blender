@@ -41,7 +41,6 @@ struct CompositeResources {
   [[push_constant]] const float use_diffuse;
   [[push_constant]] const float use_specular;
   [[push_constant]] const float dlss_rcas;
-  [[image(7, write, SFLOAT_16_16_16_16)]] image2D out_composed_img;
 };
 
 float3 pt_rcas_tonemap(float3 c)
@@ -98,7 +97,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
     frag_out.color = texelFetch(srt.primary_tx, texel, 0);
     return;
   }
-  const int2 extent = imageSize(srt.out_composed_img).xy;
+  const int2 extent = textureSize(srt.primary_tx, 0).xy;
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
   const float2 uv_norm = (float2(texel) + 0.5f) / float2(extent);
   const int2 trace_texel = clamp(
@@ -151,16 +150,45 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
       radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
                  srt.in_aux_buf[aux_index].emission.rgb;
     }
-    const float z = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
-    imageStore(srt.out_composed_img, texel, float4(radiance, abs(z)));
     frag_out.color = float4(radiance, primary.a);
     return;
   }
+  const bool force_raw = (srt.raw_only != 0.0f) ||
+                         ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RAW_ONLY) != 0u);
+
+  /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
+  const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
+  const float4 denoised = is_dlss_rr ? textureLod(srt.denoised_tx, rr_uv, 0.0f) :
+                                      texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
+  /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
+   * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
+  const float transmittance = texelFetch(srt.primary_tx, texel, 0).a;
+  if (is_dlss_rr && srt.debug_view < 0.5f) {
+    float3 dlss_rgb;
+    if (force_raw) {
+      const float3 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel).rgb;
+      dlss_rgb = max(raw, float3(0.0f)) * dlss_inv_exp;
+    }
+    else if (srt.dlss_rcas > 1e-4f) {
+      const float2 dx = float2(inv_extent.x, 0.0f);
+      const float2 dy = float2(0.0f, inv_extent.y);
+      const float3 rc_b = textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb;
+      const float3 rc_d = textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb;
+      const float3 rc_f = textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb;
+      const float3 rc_h = textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb;
+      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
+                 dlss_inv_exp;
+    }
+    else {
+      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
+    }
+    frag_out.color = float4(dlss_rgb, transmittance);
+    return;
+  }
+
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
-  const float4 denoised = is_dlss_rr ? textureLod(srt.denoised_tx, rr_uv, 0.0f) :
-                                      texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
   const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
   const float3 diff_factor = aux.diff_factor.rgb;
   const float3 spec_factor = aux.spec_factor.rgb;
@@ -168,11 +196,6 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
   const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
   const bool is_sky = abs(viewz) >= srt.denoising_range;
-  const bool force_raw = (srt.raw_only != 0.0f) ||
-                         ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RAW_ONLY) != 0u);
-
-  /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
-  const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
   if (srt.debug_view > 0.5f) {
     float3 debug_color = float3(0.0f);
     const float mode = srt.debug_view;
@@ -200,7 +223,6 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
       else {
         debug_color = denoised.rgb * dlss_inv_exp;
       }
-      imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
       frag_out.color = float4(debug_color, 0.0f);
       return;
     }
@@ -232,34 +254,7 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
     else {
       debug_color = direct.rgb;
     }
-    imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
     frag_out.color = float4(debug_color, 0.0f);
-    return;
-  }
-
-  /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
-   * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
-  const float transmittance = texelFetch(srt.primary_tx, texel, 0).a;
-  if (is_dlss_rr) {
-    float3 dlss_rgb;
-    if (force_raw) {
-      dlss_rgb = max(raw.rgb, float3(0.0f)) * dlss_inv_exp;
-    }
-    else if (srt.dlss_rcas > 1e-4f) {
-      const float2 dx = float2(inv_extent.x, 0.0f);
-      const float2 dy = float2(0.0f, inv_extent.y);
-      const float3 rc_b = textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb;
-      const float3 rc_d = textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb;
-      const float3 rc_f = textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb;
-      const float3 rc_h = textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb;
-      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
-                 dlss_inv_exp;
-    }
-    else {
-      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
-    }
-    imageStore(srt.out_composed_img, texel, float4(dlss_rgb, abs(viewz)));
-    frag_out.color = float4(dlss_rgb, transmittance);
     return;
   }
 
@@ -361,7 +356,6 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
     radiance += upsampled_direct + upsampled_emission;
   }
 
-  imageStore(srt.out_composed_img, texel, float4(radiance, abs(viewz)));
   frag_out.color = float4(radiance, transmittance);
 }
 
