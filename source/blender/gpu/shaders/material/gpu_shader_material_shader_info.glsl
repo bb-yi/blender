@@ -503,36 +503,14 @@ void node_shader_info(float3 position,
   float half_lambert_sum = 0.0f;
   float blinn_phong_sum = 0.0f;
 
-  for (uint l_idx = light_cull_buf.local_lights_len; l_idx < light_cull_buf.items_count; l_idx++) {
+  /* Keep the directional-first summation order. A single call site prevents the driver from
+   * inlining a second copy of the complete light, material and shadow evaluation. */
+  const uint directional_count = light_cull_buf.items_count - light_cull_buf.local_lights_len;
+  for (uint i = 0u; i < directional_count + light_cull_buf.visible_count; i++) {
+    const bool is_local = i >= directional_count;
+    const uint l_idx = is_local ? i - directional_count : light_cull_buf.local_lights_len + i;
     shader_info_eval_light(kg, sd, l_idx,
-                           false,
-                           position,
-                           shading_normal,
-                           geometry_normal,
-                           view_vector,
-                           safe_exponent,
-                           lightgroup_id,
-                           receiver_light_set,
-                           normal_offset,
-                           geometry_offset,
-                           shadow_mode,
-                           stable_shadow_samples,
-                           pcf_radius,
-                           max_penumbra,
-                           cache_eligible,
-                           use_hardware_shadow,
-                           smooth_self_shadow,
-                           diffuse_shading_sum,
-                           visibility_sum,
-                           self_shadow_sum,
-                           cast_shadow_sum,
-                           shadow_weight_sum,
-                           half_lambert_sum,
-                           blinn_phong_sum);
-  }
-  for (uint l_idx = 0u; l_idx < light_cull_buf.visible_count; l_idx++) {
-    shader_info_eval_light(kg, sd, l_idx,
-                           true,
+                           is_local,
                            position,
                            shading_normal,
                            geometry_normal,
