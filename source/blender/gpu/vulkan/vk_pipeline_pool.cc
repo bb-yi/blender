@@ -188,7 +188,7 @@ static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphic
                                                    StringRefNull name)
 {
   VKDevice &device = VKBackend::get().device;
-  VKGraphicsPipelineCreateInfoBuilder builder;
+  VKGraphicsPipelineCreateInfoBuilder builder(device);
   builder.build_full(device, graphics_info, vk_pipeline_base);
 
   /* Build pipeline. */
@@ -243,14 +243,11 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
       nullptr,
       uint32_t(pipeline_libraries.size()),
       pipeline_libraries.data()};
-  /* Re-running link time optimization defeats library reuse on fast-link drivers. The vertex
-   * and fragment shaders are already compiled together in the same library. */
-  const bool fast_link =
-      device.physical_device_graphics_pipeline_properties_get().graphicsPipelineLibraryFastLinking;
+  const bool use_lto = VKGraphicsPipelineCreateInfoBuilder::use_link_time_optimization(device);
   VkGraphicsPipelineCreateInfo linking_pipeline_create_info = {
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       &vk_pipeline_library_create_info,
-      fast_link ? VkPipelineCreateFlags(0) : VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT,
+      use_lto ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : VkPipelineCreateFlags(0),
       0,
       nullptr,
       nullptr,
@@ -572,7 +569,7 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::VertexIn>::create(
     StringRefNull name)
 {
   VKDevice &device = VKBackend::get().device;
-  VKGraphicsPipelineCreateInfoBuilder builder;
+  VKGraphicsPipelineCreateInfoBuilder builder(device);
   builder.build_vertex_input_lib(device, vertex_input_info, vk_pipeline_base);
 
   /* Build pipeline. */
@@ -613,7 +610,7 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::Shaders>::create(
   VKDevice &device = VKBackend::get().device;
   const VKExtensions &extensions = device.extensions_get();
   const VKWorkarounds &workarounds = device.workarounds_get();
-  VKGraphicsPipelineCreateInfoBuilder builder;
+  VKGraphicsPipelineCreateInfoBuilder builder(device);
   builder.build_shaders_lib(shaders_info, extensions, workarounds, vk_pipeline_base);
 
   /* Build pipeline. */
@@ -658,7 +655,7 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::FragmentOut>::create(
     StringRefNull name)
 {
   VKDevice &device = VKBackend::get().device;
-  VKGraphicsPipelineCreateInfoBuilder builder;
+  VKGraphicsPipelineCreateInfoBuilder builder(device);
   builder.build_fragment_output_lib(fragment_output_info, vk_pipeline_base);
 
   /* Build pipeline. */

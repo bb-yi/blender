@@ -24,6 +24,22 @@
 namespace blender::gpu {
 
 struct VKGraphicsPipelineCreateInfoBuilder {
+  /* The vertex and fragment stages are compiled together. A fast link never requests LTO,
+   * so its libraries do not need a second representation for link-time optimization. */
+  static bool use_link_time_optimization(VKDevice &device)
+  {
+    const auto &properties = device.physical_device_graphics_pipeline_properties_get();
+    return !properties.graphicsPipelineLibraryFastLinking;
+  }
+
+  explicit VKGraphicsPipelineCreateInfoBuilder(VKDevice &device)
+  {
+    if (use_link_time_optimization(device)) {
+      library_flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+    }
+  }
+
+  VkPipelineCreateFlags library_flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
   VkPipelineRenderingCreateInfo vk_pipeline_rendering_create_info;
   std::array<VkPipelineShaderStageCreateInfo, 3> vk_pipeline_shader_stage_create_info;
   VkSpecializationInfo vk_specialization_info;
@@ -186,8 +202,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     vk_graphics_pipeline_create_info = {
         VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         &vk_graphics_pipeline_library_create_info,
-        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
-            VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+        library_flags,
         0,
         nullptr,
         extensions.vertex_input_dynamic_state ? nullptr :
@@ -213,8 +228,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     vk_graphics_pipeline_create_info = {
         VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         &vk_graphics_pipeline_library_create_info,
-        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
-            VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+        library_flags,
         shaders_info.vk_geometry_module == VK_NULL_HANDLE ? 2u : 3u,
         vk_pipeline_shader_stage_create_info.data(),
         nullptr,
@@ -239,8 +253,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     vk_graphics_pipeline_create_info = {
         VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         &vk_graphics_pipeline_library_create_info,
-        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
-            VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+        library_flags,
         0,
         nullptr,
         nullptr,
