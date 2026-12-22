@@ -318,6 +318,8 @@ bool GPU_material_animation_state_matches(ListBaseT<LinkData> *gpumaterial,
                                           int *r_reject_reason = nullptr);
 /** Queue validated CPU-only uniform changes; actual upload occurs during material sync. */
 bool GPU_material_animation_uniform_update(Material *material, Span<double> state);
+/** Update direct material socket uniforms without rebuilding a shader graph. */
+bool GPU_material_uniform_update_from_nodetree(Material *material);
 int GPU_material_uniform_source_register(GPUMaterial *material, const bNodeSocket *socket);
 void GPU_material_uniform_capture_input(GPUMaterial *material,
                                         const GPUInput &input,

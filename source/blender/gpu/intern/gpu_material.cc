@@ -8,21 +8,24 @@
  * Manages materials, lights and textures.
  */
 
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cstring>
-#include <mutex>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "BKE_lib_id.hh"
 #include "MEM_guardedalloc.h"
 
-#include "DNA_material_types.h"
+#include "DNA_anim_types.h"
 #include "DNA_image_types.h"
 #include "DNA_light_types.h"
+#include "DNA_material_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_text_types.h"
 #include "DNA_world_types.h"
 
 #include "BLI_listbase.hh"
@@ -94,6 +97,15 @@ static std::weak_ptr<bke::ShaderNodeCompileContext> existing_expression_context(
   std::lock_guard lock(original.runtime->shader_node_errors_mutex);
   return original.runtime->shader_compile_context;
 }
+
+struct UniformTreeRevision {
+  uint64_t graph;
+  uint64_t sockets;
+};
+struct UniformTreeRevisions {
+  Map<uint32_t, UniformTreeRevision> trees;
+  Map<uint32_t, uint64_t> texts;
+};
 
 struct MaterialUniformBinding {
   nodes::ShaderUniformSource source;
@@ -182,8 +194,9 @@ struct GPUMaterial {
   bool surface_uses_ray_output = false;
   std::shared_ptr<const Vector<double>> animation_state;
   bool animation_state_valid = false;
-  /* Pointer keys exist only while this material is being compiled. */
-  std::unique_ptr<nodes::ShaderUniformTracking> uniform_tracking;
+  /* The owner keeps the socket map with the cached local tree. UBO offsets are per pass. */
+  std::shared_ptr<nodes::ShaderUniformTracking> uniform_tracking;
+  std::shared_ptr<UniformTreeRevisions> uniform_revisions;
   const bNodeTree *uniform_tracking_tree = nullptr;
   Vector<nodes::ShaderUniformSource> uniform_origins;
   Vector<nodes::ShaderUniformSource> uniform_unsafe_sources;
@@ -242,12 +255,20 @@ struct GPUMaterial {
 
   GPUMaterial(eGPUMaterialEngine engine) : engine(engine) {};
 
+  void clear_surface_tree()
+  {
+    if (surface_preprocessed_tree != nullptr) {
+      uniform_tracking.reset();
+      BKE_id_free(nullptr, &surface_preprocessed_tree->id);
+      surface_preprocessed_tree = nullptr;
+      surface_source_tree = nullptr;
+    }
+  }
+
   ~GPUMaterial()
   {
     gpu_node_graph_free(&graph);
-    if (surface_preprocessed_tree != nullptr) {
-      BKE_id_free(nullptr, &surface_preprocessed_tree->id);
-    }
+    clear_surface_tree();
 
     if (optimized_pass != nullptr) {
       GPU_pass_release(optimized_pass);
@@ -298,6 +319,102 @@ static bool gpu_material_can_cache_surface_tree(const bNodeTree &tree)
       {
         return false;
       }
+    }
+  }
+  return true;
+}
+
+struct UniformChange {
+  uint32_t tree_uid;
+  const bNodeSocket *socket;
+  int component;
+  uint32_t bits;
+};
+
+static bool uniform_has_animation(const AnimData *adt)
+{
+  return adt && (adt->action || adt->tmpact || !adt->drivers.is_empty() ||
+                 !adt->nla_tracks.is_empty() || !adt->overrides.is_empty());
+}
+
+/* The evaluated tree is replaced on edits. Compare original revisions, then read the
+ * corresponding evaluated socket. Shared groups are visited only once per material. */
+static bool uniform_collect_revisions(const bNodeTree &tree,
+                                      UniformTreeRevisions &current,
+                                      const UniformTreeRevisions *previous = nullptr,
+                                      Vector<UniformChange> *changes = nullptr)
+{
+  const bNodeTree &original = tree.id.orig_id ?
+                                  *reinterpret_cast<const bNodeTree *>(tree.id.orig_id) :
+                                  tree;
+  const uint32_t uid = original.id.session_uid;
+  const auto &runtime = *original.runtime;
+  if (!current.trees.add(
+          uid, UniformTreeRevision{runtime.shader_graph_revision, runtime.shader_socket_revision}))
+  {
+    return true;
+  }
+  if (!uid || uniform_has_animation(tree.adt)) {
+    return false;
+  }
+  if (previous) {
+    const UniformTreeRevision *old = previous->trees.lookup_ptr(uid);
+    if (!old || old->graph != runtime.shader_graph_revision ||
+        old->sockets > runtime.shader_socket_revision)
+    {
+      return false;
+    }
+    if (old->sockets != runtime.shader_socket_revision) {
+      original.ensure_topology_cache();
+      tree.ensure_topology_cache();
+      for (const bNodeSocket *socket : original.all_sockets()) {
+        if (socket->runtime->property_revision <= old->sockets) {
+          continue;
+        }
+        const bNode *evaluated = tree.node_by_id(socket->owner_node().identifier);
+        const bNodeSocket *source = evaluated ?
+                                        bke::node_find_socket(*evaluated,
+                                                              eNodeSocketInOut(socket->in_out),
+                                                              UString(socket->identifier)) :
+                                        nullptr;
+        if (!source || !source->default_value || source->type != socket->type ||
+            !ELEM(source->type, SOCK_FLOAT, SOCK_RGBA))
+        {
+          return false;
+        }
+        const bool scalar = source->type == SOCK_FLOAT;
+        const float *values = scalar ?
+                                  &source->default_value_typed<bNodeSocketValueFloat>()->value :
+                                  source->default_value_typed<bNodeSocketValueRGBA>()->value;
+        for (int i = 0; i < (scalar ? 1 : 4); i++) {
+          changes->append({uid, source, i, std::bit_cast<uint32_t>(values[i])});
+        }
+      }
+    }
+  }
+  for (const bNode &node : tree.nodes) {
+    if (!node.id) {
+      continue;
+    }
+    if (node.is_group()) {
+      if (!uniform_collect_revisions(
+              *reinterpret_cast<const bNodeTree *>(node.id), current, previous, changes))
+      {
+        return false;
+      }
+    }
+    else if (GS(node.id->name) == ID_TXT) {
+      /* Editing a Text and a socket together need not change the socket layout. */
+      const Text &text = *reinterpret_cast<const Text *>(node.id);
+      const uint32_t text_uid = text.id.orig_id ? text.id.orig_id->session_uid :
+                                                  text.id.session_uid;
+      current.texts.lookup_or_add_cb(text_uid, [&]() {
+        uint64_t hash = 0;
+        for (const TextLine &line : text.lines) {
+          hash = get_default_hash(hash, StringRef(line.line, line.len));
+        }
+        return hash;
+      });
     }
   }
   return true;
@@ -932,16 +1049,26 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   bNodeTree *npr_localtree = nullptr;
   bNodeTree *localtree = nullptr;
   bool owns_localtree = true;
-  const bool track_uniforms = !npr_capture_stage && ma != nullptr && mat->animation_state_valid &&
-                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
-                              !compile_light_shader_graph && !compile_npr_graph &&
-                              !outline_shell_root && !has_gbuffer &&
-                              (!animation_owner || animation_owner->uniform_tracking_supported) &&
-                              GPU_backend_get_type() != GPU_BACKEND_METAL;
+  const bool track_uniforms = cache_surface && GPU_backend_get_type() != GPU_BACKEND_METAL &&
+                              !npr_tree_get(ntree);
   if (track_uniforms) {
-    /* Every pass needs a source map for its own UBO; do not reuse a tree without provenance. */
-    cached_surface = nullptr;
-    mat->uniform_tracking = std::make_unique<nodes::ShaderUniformTracking>();
+    if (animation_owner) {
+      mat->uniform_revisions = animation_owner->uniform_revisions;
+    }
+    else {
+      mat->uniform_revisions = std::make_shared<UniformTreeRevisions>();
+      if (!uniform_collect_revisions(*ntree, *mat->uniform_revisions)) {
+        mat->uniform_revisions.reset();
+      }
+    }
+    if (cached_surface) {
+      mat->uniform_tracking = cached_surface_owner->uniform_tracking;
+      mat->uniform_tracking_supported = cached_surface_owner->uniform_tracking_supported;
+      mat->uniform_tracking_tree = cached_surface;
+    }
+    else {
+      mat->uniform_tracking = std::make_shared<nodes::ShaderUniformTracking>();
+    }
   }
   if (cached_surface != nullptr) {
     GPU_material_profile_count(GPUMaterialProfileCounter::SurfaceReuses);
@@ -984,22 +1111,26 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     std::string callback_inline_failure_helper;
     bool fatal_inline_error = false;
     if (track_uniforms) {
-      mat->uniform_tracking_supported = inline_success &&
-                                        inline_params.r_error_messages.is_empty() &&
-                                        !mat->uniform_tracking->unsupported_context &&
-                                        uniform_tracking_animation_safe(
-                                            *ma, mat->animation_state->as_span(),
-                                            *mat->uniform_tracking);
-      /* These consumers duplicate closure branches during preprocessing. Their copied sockets
-       * do not carry provenance, so a partially tracked branch must never be updated in place. */
+      /* Closure duplication does not copy socket provenance. Only independent, direct
+       * inputs on non-closure nodes remain eligible in these graphs. */
       for (const bNode &node : localtree->nodes) {
         if (node.is_type("ShaderNodeShaderToRGB"_ustr) ||
             node.is_type("ShaderNodeNPRSurfaceDiffusion"_ustr))
         {
-          mat->uniform_tracking_supported = false;
+          mat->uniform_tracking->has_indirect_inputs = true;
+          break;
         }
       }
-      mat->uniform_unsafe_sources = mat->uniform_tracking->unsafe_sources;
+      mat->uniform_tracking_supported = inline_success &&
+                                        inline_params.r_error_messages.is_empty() &&
+                                        !mat->uniform_tracking->unsupported_context;
+      if (mat->uniform_tracking_supported && mat->animation_state_valid) {
+        mat->uniform_tracking_supported = !mat->uniform_tracking->has_indirect_inputs &&
+                                          uniform_tracking_animation_safe(
+                                              *ma,
+                                              mat->animation_state->as_span(),
+                                              *mat->uniform_tracking);
+      }
     }
     for (nodes::InlineShaderNodeTreeParams::ErrorMessage &error : inline_params.r_error_messages) {
       fatal_inline_error |= error.fatal;
@@ -1040,9 +1171,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         mat->surface_has_ray_output = ntreeGPUMaterialNodesPreprocess(
             localtree, mat, use_ray_surface);
       }
-      if (cache_surface && !mat->uniform_tracking_supported && inline_success &&
-          result.errors.is_empty() && mat->inline_node_error.empty() &&
-          gpu_material_can_cache_surface_tree(*localtree))
+      if (cache_surface && inline_success && result.errors.is_empty() &&
+          mat->inline_node_error.empty() && gpu_material_can_cache_surface_tree(*localtree))
       {
         mat->surface_source_tree = ntree;
         mat->surface_preprocessed_tree = localtree;
@@ -1132,7 +1262,12 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
             << blender::bke::node_tree_to_dot(*localtree) << std::endl;
 #endif
 
-  mat->uniform_tracking.reset();
+  if (mat->uniform_tracking_supported) {
+    mat->uniform_unsafe_sources.extend(mat->uniform_tracking->unsafe_sources);
+  }
+  if (!mat->surface_preprocessed_tree) {
+    mat->uniform_tracking.reset();
+  }
   mat->uniform_tracking_tree = nullptr;
   mat->uniform_origins.clear();
   /* Only free after GPU_pass_shader_get where gpu::UniformBuf read data from the local
@@ -1210,7 +1345,7 @@ GPUMaterial *GPU_material_from_callbacks(eGPUMaterialEngine engine,
 
 int GPU_material_uniform_source_register(GPUMaterial *material, const bNodeSocket *socket)
 {
-  if (!material || !material->uniform_tracking || !material->uniform_tracking_supported ||
+  if (!material || !material->uniform_tracking_tree || !material->uniform_tracking_supported ||
       &socket->owner_tree() != material->uniform_tracking_tree)
   {
     return 0;
@@ -1227,6 +1362,19 @@ int GPU_material_uniform_source_register(GPUMaterial *material, const bNodeSocke
   {
     /* Preprocessing may delete/replace a socket and reuse its address. */
     return 0;
+  }
+  if (material->uniform_tracking->has_indirect_inputs && !target->independent_input) {
+    material->uniform_unsafe_sources.append(target->source);
+    return 0;
+  }
+  if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED && STREQ(socket->identifier, "Base Color")) {
+    /* A monochrome layout may omit color channels. An already colored layout can
+     * represent any later input, including grey. */
+    const float4 color(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
+    if (!GPUNodeStack{GPU_VEC4, color}.might_be_tinted()) {
+      material->uniform_unsafe_sources.append(target->source);
+      return 0;
+    }
   }
   for (const int i : material->uniform_origins.index_range()) {
     if (material->uniform_origins[i] == target->source) {
@@ -1314,14 +1462,7 @@ static const bNodeSocket *uniform_source_resolve(const Material &material,
   return nullptr;
 }
 
-struct AnimatedUniformChange {
-  uint32_t tree_uid;
-  const bNodeSocket *socket;
-  int component;
-  uint32_t bits;
-};
-
-static bool uniform_change_matches(const AnimatedUniformChange &change,
+static bool uniform_change_matches(const UniformChange &change,
                                    const nodes::ShaderUniformSource &source)
 {
   return change.tree_uid == source.tree_uid &&
@@ -1335,7 +1476,7 @@ static bool uniform_change_matches(const AnimatedUniformChange &change,
 static bool animation_uniform_changes(const Material &material,
                                       Span<double> old_state,
                                       Span<double> state,
-                                      Vector<AnimatedUniformChange> &changes,
+                                      Vector<UniformChange> &changes,
                                       bool include_unchanged = false)
 {
   if (old_state.size() != state.size() || !material.nodetree) {
@@ -1427,7 +1568,7 @@ static bool uniform_tracking_animation_safe(const Material &material,
   if (tracking.unsafe_sources.is_empty()) {
     return true;
   }
-  Vector<AnimatedUniformChange> animated;
+  Vector<UniformChange> animated;
   if (!animation_uniform_changes(material, state, state, animated, true)) {
     return false;
   }
@@ -1441,22 +1582,16 @@ static bool uniform_tracking_animation_safe(const Material &material,
   return true;
 }
 
-bool GPU_material_animation_uniform_update(Material *material, Span<double> state)
+static bool uniform_apply_changes(Material *material,
+                                  Span<UniformChange> changes,
+                                  Span<double> state)
 {
   if (!material || material->gpumaterial.is_empty()) {
     return false;
   }
   GPUMaterial *first = static_cast<GPUMaterial *>(
       material->gpumaterial.first()->data);
-  if (!first->uniform_tracking_supported || !first->animation_state_valid ||
-      !first->animation_state)
-  {
-    return false;
-  }
-  Vector<AnimatedUniformChange> changes;
-  if (!animation_uniform_changes(*material, first->animation_state->as_span(), state, changes)) {
-    return false;
-  }
+  const bool animated = !state.is_empty();
   Vector<bool> covered(changes.size(), false);
   struct Pending {
     GPUMaterial *material;
@@ -1466,11 +1601,13 @@ bool GPU_material_animation_uniform_update(Material *material, Span<double> stat
   /* Validate every pass before changing any shadow UBO. No GPU calls in this evaluation path. */
   for (LinkData &link : material->gpumaterial) {
     GPUMaterial *mat = static_cast<GPUMaterial *>(link.data);
-    if (!mat->uniform_tracking_supported || !mat->animation_state_valid || !mat->animation_state ||
-        mat->animation_state->as_span() != first->animation_state->as_span() ||
-        mat->engine != GPU_MAT_EEVEE || GPU_material_status(mat) != GPU_MAT_SUCCESS ||
-        mat->optimized_pass || mat->uses_referenced_object_data ||
-        !mat->generated_sources.is_empty())
+    if (!mat->uniform_tracking_supported || mat->engine != GPU_MAT_EEVEE ||
+        GPU_material_status(mat) != GPU_MAT_SUCCESS || mat->optimized_pass ||
+        mat->uses_referenced_object_data ||
+        (!animated && mat->uniform_revisions != first->uniform_revisions) ||
+        (animated && (!mat->animation_state_valid || !mat->animation_state ||
+                      mat->animation_state->as_span() != first->animation_state->as_span() ||
+                      !mat->generated_sources.is_empty())))
     {
       return false;
     }
@@ -1481,32 +1618,29 @@ bool GPU_material_animation_uniform_update(Material *material, Span<double> stat
         }
       }
     }
-    Pending item{mat, mat->uniform_cpu_data};
-    bool changed = false;
+    Pending item{mat, {}};
     for (const MaterialUniformBinding &binding : mat->uniform_bindings) {
-      const bNodeSocket *socket = uniform_source_resolve(*material, binding.source);
-      if (!socket || !mat->ubo ||
-          binding.byte_offset + binding.components * sizeof(float) > item.data.size())
-      {
-        return false;
-      }
       for (const int i : changes.index_range()) {
         const auto &change = changes[i];
         if (uniform_change_matches(change, binding.source)) {
-          if (change.component < 0 || change.component >= binding.components ||
-              socket != change.socket)
+          if (!mat->ubo || change.component < 0 || change.component >= binding.components ||
+              binding.byte_offset + binding.components * sizeof(float) >
+                  mat->uniform_cpu_data.size() ||
+              uniform_source_resolve(*material, binding.source) != change.socket)
           {
             return false;
+          }
+          if (item.data.is_empty()) {
+            item.data = mat->uniform_cpu_data;
           }
           memcpy(item.data.data() + binding.byte_offset + change.component * sizeof(float),
                  &change.bits,
                  sizeof(float));
           covered[i] = true;
-          changed = true;
         }
       }
     }
-    if (changed) {
+    if (!item.data.is_empty()) {
       pending.append(std::move(item));
     }
   }
@@ -1515,7 +1649,7 @@ bool GPU_material_animation_uniform_update(Material *material, Span<double> stat
       return false;
     }
   }
-  auto new_state = std::make_shared<Vector<double>>(state);
+  auto new_state = animated ? std::make_shared<Vector<double>>(state) : first->animation_state;
   for (Pending &item : pending) {
     item.material->uniform_cpu_data = std::move(item.data);
     item.material->uniform_update_pending = true;
@@ -1524,12 +1658,46 @@ bool GPU_material_animation_uniform_update(Material *material, Span<double> stat
     GPUMaterial *mat = static_cast<GPUMaterial *>(link.data);
     mat->animation_state = new_state;
     /* Never retain evaluated node pointers through another depsgraph evaluation. */
-    if (mat->surface_preprocessed_tree) {
-      BKE_id_free(nullptr, &mat->surface_preprocessed_tree->id);
-      mat->surface_preprocessed_tree = nullptr;
-      mat->surface_source_tree = nullptr;
-    }
+    mat->clear_surface_tree();
   }
+  return true;
+}
+
+bool GPU_material_animation_uniform_update(Material *material, Span<double> state)
+{
+  if (!material || material->gpumaterial.is_empty()) {
+    return false;
+  }
+  const GPUMaterial *first = static_cast<GPUMaterial *>(material->gpumaterial.first()->data);
+  Vector<UniformChange> changes;
+  return first->uniform_tracking_supported && first->animation_state_valid &&
+         first->animation_state &&
+         animation_uniform_changes(*material, first->animation_state->as_span(), state, changes) &&
+         uniform_apply_changes(material, changes, state);
+}
+
+bool GPU_material_uniform_update_from_nodetree(Material *material)
+{
+  if (!material || material->gpumaterial.is_empty() || !material->nodetree) {
+    return false;
+  }
+  if (uniform_has_animation(material->adt)) {
+    return false;
+  }
+  const GPUMaterial *first = static_cast<GPUMaterial *>(material->gpumaterial.first()->data);
+  if (!first->uniform_tracking_supported || !first->uniform_revisions) {
+    return false;
+  }
+  UniformTreeRevisions &previous = *first->uniform_revisions;
+  UniformTreeRevisions current;
+  Vector<UniformChange> changes;
+  if (!uniform_collect_revisions(*material->nodetree, current, &previous, &changes) ||
+      current.trees.size() != previous.trees.size() || current.texts != previous.texts ||
+      changes.is_empty() || !uniform_apply_changes(material, changes, {}))
+  {
+    return false;
+  }
+  previous = std::move(current);
   return true;
 }
 
@@ -1568,11 +1736,7 @@ bool GPU_material_animation_state_matches(ListBaseT<LinkData> *gpumaterial,
    * but discard preprocessing trees holding references to the previous evaluated nodes. */
   for (LinkData &link : *gpumaterial) {
     GPUMaterial *mat = static_cast<GPUMaterial *>(link.data);
-    if (mat->surface_preprocessed_tree) {
-      BKE_id_free(nullptr, &mat->surface_preprocessed_tree->id);
-      mat->surface_preprocessed_tree = nullptr;
-      mat->surface_source_tree = nullptr;
-    }
+    mat->clear_surface_tree();
   }
   return true;
 }

@@ -667,6 +667,7 @@ void id_tag_update(Main *bmain, ID *id, uint flags, eUpdateSource update_source)
   /* A material setting can invalidate generated shaders without editing its node tree. */
   if ((flags & ID_RECALC_SHADING) && ELEM(GS(id->name), ID_MA, ID_WO, ID_LA)) {
     if (bNodeTree *tree = bke::node_tree_from_id(id)) {
+      tree->runtime->shader_graph_revision++;
       bke::shader_node_compile_context_invalidate(*tree);
     }
   }

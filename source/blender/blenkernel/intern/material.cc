@@ -2267,14 +2267,18 @@ void BKE_material_eval(Depsgraph *depsgraph, Material *material)
   const bool profile = DEG_material_eval_profile_enabled(depsgraph);
   const double start = profile ? BLI_time_now_seconds() : 0.0;
   int reason = material->gpumaterial.is_empty() ? 13 : 1;
-  if (DEG_get_mode(depsgraph) == DAG_EVAL_VIEWPORT &&
-      DEG_is_evaluating_time_update(depsgraph) && !material->gpumaterial.is_empty())
-  {
-    Vector<double> state;
-    if (BKE_material_animation_state_get(*material, state, &reason) &&
-        (GPU_material_animation_state_matches(&material->gpumaterial, state, &reason) ||
-         GPU_material_animation_uniform_update(material, state)))
-    {
+  if (DEG_get_mode(depsgraph) == DAG_EVAL_VIEWPORT && !material->gpumaterial.is_empty()) {
+    bool reused;
+    if (DEG_is_evaluating_time_update(depsgraph)) {
+      Vector<double> state;
+      reused = BKE_material_animation_state_get(*material, state, &reason) &&
+               (GPU_material_animation_state_matches(&material->gpumaterial, state, &reason) ||
+                GPU_material_animation_uniform_update(material, state));
+    }
+    else {
+      reused = GPU_material_uniform_update_from_nodetree(material);
+    }
+    if (reused) {
       if (profile) {
         DEG_material_eval_profile_add(
             depsgraph, 0, uint64_t((BLI_time_now_seconds() - start) * 1e9));

@@ -70,13 +70,15 @@ struct ShaderUniformTarget {
   std::string socket_identifier;
   eNodeSocketInOut in_out = SOCK_IN;
   eNodeSocketDatatype socket_type = SOCK_FLOAT;
+  bool independent_input = false;
 };
 
-/** Compilation-local provenance; discard pointer keys after GPU bindings have been captured. */
+/** Socket keys belong to the localized tree and are never used after it is freed. */
 struct ShaderUniformTracking {
   Map<const bNodeSocket *, ShaderUniformTarget> sources;
   Vector<ShaderUniformSource> unsafe_sources;
   bool unsupported_context = false;
+  bool has_indirect_inputs = false;
 };
 
 struct InlineShaderNodeTreeParams {

@@ -93,6 +93,9 @@ enum eNodeTreeChangedFlag {
 static void add_tree_tag(bNodeTree *ntree, const eNodeTreeChangedFlag flag)
 {
   ntree->runtime->changed_flag |= flag;
+  if (!ELEM(flag, NTREE_CHANGED_SOCKET_PROPERTY, NTREE_CHANGED_NODE_OUTPUT)) {
+    ntree->runtime->shader_graph_revision++;
+  }
   ntree->runtime->topology_cache_mutex.tag_dirty();
   ntree->runtime->tree_zones_cache_mutex.tag_dirty();
   ntree->runtime->inferenced_input_socket_usage_mutex.tag_dirty();
@@ -2411,11 +2414,13 @@ void BKE_ntree_update_tag_node_type(bNodeTree *ntree, bNode *node)
 
 void BKE_ntree_update_tag_socket_property(bNodeTree *ntree, bNodeSocket *socket)
 {
+  socket->runtime->property_revision = ++ntree->runtime->shader_socket_revision;
   add_socket_tag(ntree, socket, NTREE_CHANGED_SOCKET_PROPERTY);
 }
 
 void BKE_ntree_update_tag_socket_new(bNodeTree *ntree, bNodeSocket *socket)
 {
+  ntree->runtime->shader_graph_revision++;
   add_socket_tag(ntree, socket, NTREE_CHANGED_SOCKET_PROPERTY);
 }
 
@@ -2426,11 +2431,13 @@ void BKE_ntree_update_tag_socket_removed(bNodeTree *ntree)
 
 void BKE_ntree_update_tag_socket_type(bNodeTree *ntree, bNodeSocket *socket)
 {
+  ntree->runtime->shader_graph_revision++;
   add_socket_tag(ntree, socket, NTREE_CHANGED_SOCKET_PROPERTY);
 }
 
 void BKE_ntree_update_tag_socket_availability(bNodeTree *ntree, bNodeSocket *socket)
 {
+  ntree->runtime->shader_graph_revision++;
   add_socket_tag(ntree, socket, NTREE_CHANGED_SOCKET_PROPERTY);
 }
 

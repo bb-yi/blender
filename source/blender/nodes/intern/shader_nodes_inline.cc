@@ -530,9 +530,7 @@ class ShaderNodesInliner {
       return;
     }
     if (std::optional<ShaderUniformSource> source = uniform_source_identity(*value.uniform_source)) {
-      if (!params_.r_uniform_tracking->unsafe_sources.contains(*source)) {
-        params_.r_uniform_tracking->unsafe_sources.append(std::move(*source));
-      }
+      params_.r_uniform_tracking->unsafe_sources.append(std::move(*source));
     }
   }
 
@@ -541,6 +539,35 @@ class ShaderNodesInliner {
     if (node.is_type("ShaderNodeEmission"_ustr) || node.is_type("ShaderNodeNormalMap"_ustr)) {
       return (STREQ(socket.identifier, "Strength") && socket.type == SOCK_FLOAT) ||
              (STREQ(socket.identifier, "Color") && socket.type == SOCK_RGBA);
+    }
+    if (ELEM(node.type_legacy, SH_NODE_HUE_SAT, SH_NODE_GAMMA)) {
+      return ELEM(socket.type, SOCK_FLOAT, SOCK_RGBA);
+    }
+    /* Lobe weights and alpha specialize the closure layout. Base Color also needs a
+     * tint check when registering its GPU input. */
+    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      return ELEM(StringRef(socket.identifier),
+                  "Roughness",
+                  "IOR",
+                  "Diffuse Roughness",
+                  "Specular IOR Level",
+                  "Coat Roughness",
+                  "Coat IOR",
+                  "Sheen Roughness",
+                  "Emission Color",
+                  "Emission Strength",
+                  "Base Color");
+    }
+    if (ELEM(node.type_legacy,
+             SH_NODE_BSDF_DIFFUSE,
+             SH_NODE_BSDF_GLOSSY,
+             SH_NODE_BSDF_GLASS,
+             SH_NODE_BSDF_REFRACTION,
+             SH_NODE_BSDF_METALLIC))
+    {
+      return (socket.type == SOCK_FLOAT &&
+              (STREQ(socket.identifier, "Roughness") || STREQ(socket.identifier, "IOR"))) ||
+             (node.type_legacy == SH_NODE_BSDF_DIFFUSE && STREQ(socket.identifier, "Color"));
     }
     return false;
   }
@@ -552,7 +579,10 @@ class ShaderNodesInliner {
                uniform_socket_components(target);
   }
 
-  void track_uniform_target(const bNode &node, const bNodeSocket &socket, const SocketValue &value)
+  void track_uniform_target(const bNode &node,
+                            const bNodeSocket &socket,
+                            const SocketValue &value,
+                            const bool independent_input = false)
   {
     if (!params_.r_uniform_tracking || !value.uniform_source) {
       return;
@@ -569,7 +599,8 @@ class ShaderNodesInliner {
                               node.name,
                               socket.identifier,
                               eNodeSocketInOut(socket.in_out),
-                              eNodeSocketDatatype(socket.type)});
+                              eNodeSocketDatatype(socket.type),
+                              independent_input});
     }
   }
 
@@ -1010,9 +1041,9 @@ class ShaderNodesInliner {
          node->is_type("GeometryNodeMenuSwitch"_ustr) ||
          node->is_type("FunctionNodeInputMenu"_ustr)))
     {
-      /* These control/capture paths need separate provenance rules. Keep compiling them exactly
-       * as before, but never claim that their uniforms can be updated independently. */
-      params_.r_uniform_tracking->unsupported_context = true;
+      /* A direct numeric input can still be tracked alongside a bundle or closure. Inputs
+       * routed through those contexts need their own provenance rules. */
+      params_.r_uniform_tracking->has_indirect_inputs = true;
     }
     if (node->is_reroute()) {
       this->handle_output_socket__reroute(socket);
@@ -3672,11 +3703,18 @@ class ShaderNodesInliner {
                               const SocketValue &value)
   {
     BLI_assert(dst_socket.is_input());
+    const bool own_input = value.uniform_source &&
+                           value.uniform_source->owner_node() == original_node;
     const bool track_direct_input = params_.r_uniform_tracking && value.uniform_source &&
+                                    (own_input || ELEM(dst_node.type_legacy,
+                                                       SH_NODE_EMISSION,
+                                                       SH_NODE_NORMAL_MAP,
+                                                       SH_NODE_HUE_SAT,
+                                                       SH_NODE_GAMMA)) &&
                                     uniform_input_supported(dst_node, dst_socket) &&
                                     !(dst_socket.flag & SOCK_HIDE_VALUE) &&
                                     uniform_source_matches_target(value, dst_socket);
-    if (params_.r_uniform_tracking && value.uniform_source && !track_direct_input) {
+    if (params_.r_uniform_tracking && value.uniform_source && !track_direct_input && !own_input) {
       /* A second, untracked consumer (for example Mix factor pruning) invalidates the source,
        * even if a different consumer already produced a valid uniform binding. */
       this->uniform_source_unsafe(value);
@@ -3725,7 +3763,10 @@ class ShaderNodesInliner {
       else {
         this->set_primitive_value_on_socket(dst_socket, *primitive_value);
         if (track_direct_input) {
-          this->track_uniform_target(dst_node, dst_socket, value);
+          /* Save the context now. A cached local tree can outlive the evaluated source nodes. */
+          const bool independent = own_input && value.uniform_source->socket->is_input() &&
+                                   ELEM(dst_node.type_legacy, SH_NODE_HUE_SAT, SH_NODE_GAMMA);
+          this->track_uniform_target(dst_node, dst_socket, value, independent);
         }
       }
       return;

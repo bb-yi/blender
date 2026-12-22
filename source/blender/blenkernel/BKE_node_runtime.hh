@@ -171,6 +171,11 @@ class bNodeTreeRuntime : NonCopyable, NonMovable {
    */
   uint32_t output_topology_hash = 0;
 
+  /** Original-tree edits since the last GPU material build. Group users inspect their children
+   * directly, so a propagated output notification is not a second structural change. */
+  uint64_t shader_graph_revision = 0;
+  uint64_t shader_socket_revision = 0;
+
   /**
    * Used to cache run-time information of the node tree.
    * #eNodeTreeRuntimeFlag.
@@ -327,6 +332,9 @@ class bNodeSocketRuntime : NonCopyable, NonMovable {
 
   /** #eNodeTreeChangedFlag. */
   uint32_t changed_flag = 0;
+
+  /** Last property edit in the owning tree's shader_socket_revision sequence. */
+  uint64_t property_revision = 0;
 
   /**
    * Runtime-only cache of the number of input links, for multi-input sockets,
