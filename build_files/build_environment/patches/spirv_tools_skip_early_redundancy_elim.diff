@@ -1,0 +1,11 @@
+diff --git a/source/opt/optimizer.cpp b/source/opt/optimizer.cpp
+--- a/source/opt/optimizer.cpp
++++ b/source/opt/optimizer.cpp
+@@ -200,7 +200,6 @@ Optimizer& Optimizer::RegisterPerformancePasses(bool preserve_interface) {
+       .RegisterPass(CreateAggressiveDCEPass(preserve_interface))
+       .RegisterPass(CreateLoopUnrollPass(true))
+       .RegisterPass(CreateDeadBranchElimPass())
+-      .RegisterPass(CreateRedundancyEliminationPass())
+       .RegisterPass(CreateCombineAccessChainsPass())
+       .RegisterPass(CreateSimplificationPass())
+       .RegisterPass(CreateScalarReplacementPass(0))

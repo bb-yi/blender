@@ -8,6 +8,7 @@ function(configure_npr_shaderc)
   set(spirv_patches
     "${spirv_patch_dir}/spirv_tools_6962.diff"
     "${spirv_patch_dir}/spirv_tools_compact_oversized_ids.diff"
+    "${spirv_patch_dir}/spirv_tools_skip_early_redundancy_elim.diff"
   )
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${spirv_patches})
   set(spirv_patch_hashes "")
