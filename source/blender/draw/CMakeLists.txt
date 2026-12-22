@@ -930,20 +930,22 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
   set(PT_SPV_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/pt_spv")
   file(MAKE_DIRECTORY "${PT_SPV_OUT_DIR}")
 
-  option(EEVEE_PT_FAST_SHADERS "Use -O1 for Slang PT shaders to speed up shader compilation" ON)
+  # Full medium integration makes Slang's -O2 pass expensive. The much smaller surface
+  # kernel can still use -O2 for interactive tracing in fast builds.
+  option(EEVEE_PT_FAST_SHADERS "Use -O1 for general Slang PT shaders with volume support" ON)
   if(EEVEE_PT_FAST_SHADERS)
-    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O1>")
+    set(_pt_general_opt -O1)
   else()
-    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O2>")
+    set(_pt_general_opt -O2)
   endif()
 
-  macro(compile_pt_slang OUT_SPV SRC_FILE STAGE EXTRA_ARGS)
+  macro(compile_pt_slang OUT_SPV SRC_FILE STAGE OPT_LEVEL EXTRA_ARGS)
     add_custom_command(
       OUTPUT "${PT_SPV_OUT_DIR}/${OUT_SPV}"
       COMMAND "${SLANGC_EXECUTABLE}" "${PT_SLANG_DIR}/${SRC_FILE}"
               -I "${PT_SLANG_DIR}" -I "${CMAKE_CURRENT_SOURCE_DIR}/engines/eevee"
               -target spirv -profile spirv_1_5 -stage ${STAGE}
-              ${EXTRA_ARGS} ${_PT_SLANG_OPT}
+              ${EXTRA_ARGS} "$<IF:$<CONFIG:Debug>,-O0,${OPT_LEVEL}>"
               -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
       DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" "${PT_SLANG_DIR}/pt_volume.slangh"
               "${PT_SLANG_DIR}/../eevee_pathtracing_ray_flags.h"
@@ -954,18 +956,18 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
     )
   endmacro()
 
-  compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          "")
-  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    "")
-  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
+  compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          ${_pt_general_opt} "")
+  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    ${_pt_general_opt} "")
+  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration ${_pt_general_opt}
     "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
     "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
   set(_pt_compute_args "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT")
   set(_pt_trace_deps "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
-  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
+  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute ${_pt_general_opt}
     "${_pt_compute_args}" ${_pt_trace_deps})
-  compile_pt_slang(pt_trace_compute_surface.spv pt_trace_compute.slang compute
+  compile_pt_slang(pt_trace_compute_surface.spv pt_trace_compute.slang compute -O2
     "${_pt_compute_args};-DPT_SURFACE_ONLY=1" ${_pt_trace_deps})
-  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
+  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute ${_pt_general_opt}
     "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
 
   set(PT_SPV_C "")
