@@ -33,6 +33,7 @@ enum class GPUMaterialProfileCounter {
   GLSLTokens,
   GLSLCacheBytes,
   UniformUpdates,
+  SurfaceReuses,
   Count,
 };
 struct GPUMaterialProfile {

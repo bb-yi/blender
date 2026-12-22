@@ -178,6 +178,7 @@ struct GPUMaterial {
    * material, so normal material invalidation also discards animated values and topology. */
   const bNodeTree *surface_source_tree = nullptr;
   bNodeTree *surface_preprocessed_tree = nullptr;
+  bool surface_uses_ray_output = false;
   std::shared_ptr<const Vector<double>> animation_state;
   bool animation_state_valid = false;
   /* Pointer keys exist only while this material is being compiled. */
@@ -271,14 +272,29 @@ struct GPUMaterial {
 static bool gpu_material_can_cache_surface_tree(const bNodeTree &tree)
 {
   for (const bNode *node : tree.all_nodes()) {
-    if (node->is_type("ShaderNodeGLSLFunction"_ustr) ||
-        node->is_type("GeometryNodeRepeatOutput"_ustr) ||
+    /* Plain GLSL functions rebuild their source, samplers and diagnostics during execution.
+     * Zones and callback sockets can carry execution context beyond a single node. */
+    if (node->is_type("GeometryNodeRepeatOutput"_ustr) ||
         node->is_type("ShaderNodeForeachLightOutput"_ustr))
     {
       return false;
     }
     for (const bNodeSocket &socket : node->inputs) {
+      /* Image closures supply a texture, not an executable callback. The consumer rebinds
+       * the sampler for each GPU material from the localized image node. */
+      if (socket.type == SOCK_CLOSURE && socket.link &&
+          socket.link->fromnode->is_type("ShaderNodeImageToClosure"_ustr))
+      {
+        continue;
+      }
       if (ELEM(socket.type, SOCK_CLOSURE, SOCK_BUNDLE)) {
+        return false;
+      }
+    }
+    for (const bNodeSocket &socket : node->outputs) {
+      if (socket.type == SOCK_BUNDLE ||
+          (socket.type == SOCK_CLOSURE && !node->is_type("ShaderNodeImageToClosure"_ustr)))
+      {
         return false;
       }
     }
@@ -835,10 +851,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
                                     nullptr;
   const bool has_gbuffer = gbuffer_output && ntreeShaderGBufferOutputHasInputs(*gbuffer_output);
   /* Search if this material is not already compiled. */
-  const bool cache_surface = !use_ray_surface && !npr_capture_stage && ma != nullptr &&
+  const bool cache_surface = !npr_capture_stage && ma != nullptr &&
                              ma->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
                              engine == GPU_MAT_EEVEE && compile_surface_graph &&
-                             !compile_light_shader_graph && !outline_shell_root && !has_gbuffer;
+                             !compile_light_shader_graph && !has_gbuffer;
   bNodeTree *cached_surface = nullptr;
   const GPUMaterial *cached_surface_owner = nullptr;
   const GPUMaterial *animation_owner = nullptr;
@@ -867,7 +883,11 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       gpu_material_stencil_errors_append(*mat, *ntree, cached_result);
       return cached_result;
     }
-    if (cache_surface && mat->surface_source_tree == ntree) {
+    /* Pruning and closure weights depend on the chosen output, even for the same tree. */
+    if (cache_surface && mat->surface_source_tree == ntree &&
+        mat->is_outline_shell == outline_shell_root &&
+        mat->surface_uses_ray_output == use_ray_surface)
+    {
       cached_surface = mat->surface_preprocessed_tree;
       cached_surface_owner = mat;
     }
@@ -923,6 +943,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     mat->uniform_tracking = std::make_unique<nodes::ShaderUniformTracking>();
   }
   if (cached_surface != nullptr) {
+    GPU_material_profile_count(GPUMaterialProfileCounter::SurfaceReuses);
     localtree = cached_surface;
     /* Preprocessing has inverted Mix factors into BSDF weights. Reuse the validation of the
      * original closure graph, not the rewritten weights, which no longer express coverage. */
@@ -1018,10 +1039,12 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         ntreeGPUMaterialNodesPreprocess(localtree, mat, use_ray_surface);
       }
       if (cache_surface && !mat->uniform_tracking_supported && inline_success &&
-          result.errors.is_empty() && mat->inline_node_error.empty() && gpu_material_can_cache_surface_tree(*localtree))
+          result.errors.is_empty() && mat->inline_node_error.empty() &&
+          gpu_material_can_cache_surface_tree(*localtree))
       {
         mat->surface_source_tree = ntree;
         mat->surface_preprocessed_tree = localtree;
+        mat->surface_uses_ray_output = use_ray_surface;
         owns_localtree = false;
       }
       GPUMaterialProfileTimer profile(GPUMaterialProfileStage::Execute);

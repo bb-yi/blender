@@ -1932,7 +1932,7 @@ std::string TelemetryModule::format_material_sync_report(const TelemetryFrameRec
   const auto count = [&](GPUMaterialProfileCounter key) { return prep.counts[int(key)]; };
   result += fmt::format(
       "    - material_hits={} builds={} pass_hits={} pass_misses={} glsl_hits={} glsl_misses={} "
-      "source_bytes={} tokens={} cache_bytes={} uniform_updates={}\n",
+      "source_bytes={} tokens={} cache_bytes={} uniform_updates={} surface_reuses={}\n",
       count(GPUMaterialProfileCounter::MaterialHits),
       count(GPUMaterialProfileCounter::MaterialBuilds),
       count(GPUMaterialProfileCounter::PassHits),
@@ -1942,7 +1942,8 @@ std::string TelemetryModule::format_material_sync_report(const TelemetryFrameRec
       count(GPUMaterialProfileCounter::GLSLSourceBytes),
       count(GPUMaterialProfileCounter::GLSLTokens),
       count(GPUMaterialProfileCounter::GLSLCacheBytes),
-      count(GPUMaterialProfileCounter::UniformUpdates));
+      count(GPUMaterialProfileCounter::UniformUpdates),
+      count(GPUMaterialProfileCounter::SurfaceReuses));
   result += fmt::format(
       "    - Total requests={} shader_queued={} optimize_queued={} fallbacks={} failed={}\n",
       total_requests,
