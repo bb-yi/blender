@@ -1414,7 +1414,7 @@ static void ntree_shader_setup_custom_lighting_zone(bNodeTree *ntree)
   }
 }
 
-void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, bool use_ray_surface)
+bool ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, bool use_ray_surface)
 {
   const bool is_filter_material = gpu_material_uses_filter_domain(mat);
   const bool is_outline_shell = GPU_material_is_outline_shell(mat);
@@ -1428,10 +1428,12 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, boo
 
   /* Select exactly one closure graph before pruning the localized copy. Material shadow
    * replay can evaluate varying Alpha and tint at the actual ray hit. */
+  bool has_ray_surface = false;
   if (output && output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
     bNodeSocket *ray_surface = ntree_shader_node_find_input(output, "Ray Surface");
     if (ray_surface && ray_surface->link) {
-      if (use_ray_surface && !ray_surface->link->is_muted()) {
+      has_ray_surface = !ray_surface->link->is_muted();
+      if (use_ray_surface && has_ray_surface) {
         bNodeSocket *surface = ntree_shader_node_find_input(output, "Surface");
         if (surface->link) {
           bke::node_remove_link(localtree, *surface->link);
@@ -1465,6 +1467,7 @@ void ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, boo
       ntree_shader_setup_custom_lighting_zone(localtree);
     }
   }
+  return has_ray_surface;
 }
 
 void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat, const bool preprocessed)

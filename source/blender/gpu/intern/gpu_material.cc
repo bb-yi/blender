@@ -178,6 +178,7 @@ struct GPUMaterial {
    * material, so normal material invalidation also discards animated values and topology. */
   const bNodeTree *surface_source_tree = nullptr;
   bNodeTree *surface_preprocessed_tree = nullptr;
+  bool surface_has_ray_output = false;
   bool surface_uses_ray_output = false;
   std::shared_ptr<const Vector<double>> animation_state;
   bool animation_state_valid = false;
@@ -886,7 +887,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     /* Pruning and closure weights depend on the chosen output, even for the same tree. */
     if (cache_surface && mat->surface_source_tree == ntree &&
         mat->is_outline_shell == outline_shell_root &&
-        mat->surface_uses_ray_output == use_ray_surface)
+        (!mat->surface_has_ray_output || mat->surface_uses_ray_output == use_ray_surface))
     {
       cached_surface = mat->surface_preprocessed_tree;
       cached_surface_owner = mat;
@@ -1036,7 +1037,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         if (npr_capture_stage) {
           nodes::npr::lower(*localtree, *capture_plan, npr_capture_stage);
         }
-        ntreeGPUMaterialNodesPreprocess(localtree, mat, use_ray_surface);
+        mat->surface_has_ray_output = ntreeGPUMaterialNodesPreprocess(
+            localtree, mat, use_ray_surface);
       }
       if (cache_surface && !mat->uniform_tracking_supported && inline_success &&
           result.errors.is_empty() && mat->inline_node_error.empty() &&

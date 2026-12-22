@@ -1179,16 +1179,10 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                                                  mat.ray_shadow_material);
         if (mat.ray_shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)
         {
-          mat.ray_shadow = inst_.shaders.material_shader_get(
-              blender_mat, blender_mat->nodetree, MAT_PIPE_RAY_SHADOW_TINT, MAT_GEOM_MESH,
-              MAT_PROBE_NONE, false, nullptr, false);
-          if (mat.ray_shadow && GPU_material_status(mat.ray_shadow) == GPU_MAT_SUCCESS) {
-            inst_.manager->register_material_resources(mat.ray_shadow);
-          }
-          else {
-            mat.ray_shadow = nullptr;
-            inst_.pipelines.require_native_shadows("unable to compile Ray Surface visibility",
-                                                   blender_mat->id.name + 2);
+          mat.ray_shadow = shadow_shader_get(blender_mat, MAT_PIPE_RAY_SHADOW_TINT);
+          if (!mat.ray_shadow) {
+            /* Keep native shadowing until the current or next viewport sync can install the
+             * replay shader and its alpha or tint textures together. */
           }
         }
       }

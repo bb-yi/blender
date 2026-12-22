@@ -98,9 +98,10 @@ struct bNodeTree *ntreeGPUNPRNodes(struct bNodeTree *material_tree,
 void ntreeGPULightShaderNodes(struct bNodeTree *localtree, struct GPUMaterial *mat);
 
 /**
- * This one needs to work on a local tree.
+ * This one needs to work on a local tree. Return whether an active Ray Surface link
+ * makes the pruned graph depend on the requested output.
  */
-void ntreeGPUMaterialNodesPreprocess(struct bNodeTree *localtree,
+bool ntreeGPUMaterialNodesPreprocess(struct bNodeTree *localtree,
                                      struct GPUMaterial *mat,
                                      bool use_ray_surface = false);
 void ntreeGPUMaterialNodes(struct bNodeTree *localtree,

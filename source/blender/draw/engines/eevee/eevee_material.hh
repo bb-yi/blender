@@ -601,6 +601,9 @@ class MaterialModule {
   void end_sync();
   void expression_diagnostics_begin_sync();
   void expression_diagnostics_publish(GPUMaterial *material) const;
+  GPUMaterial *shadow_shader_get(blender::Material *material,
+                                 eMaterialPipeline pipeline,
+                                 bool outline_shell = false);
   bool has_time_dependent_materials() const
   {
     return has_time_dependent_materials_;

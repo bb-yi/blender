@@ -418,26 +418,60 @@ void SyncModule::begin_sync()
   untraced_shadow_caster_ = nullptr;
 }
 
+GPUMaterial *MaterialModule::shadow_shader_get(blender::Material *material,
+                                               const eMaterialPipeline pipeline,
+                                               const bool outline_shell)
+{
+  /* Only interactive views can resync the caster after its hit shader finishes compiling. */
+  const bool deferred = inst_.is_viewport() && !inst_.is_viewport_image_render;
+  GPUMaterial *shader = inst_.shaders.material_shader_get(material,
+                                                        material->nodetree,
+                                                        pipeline,
+                                                        MAT_GEOM_MESH,
+                                                        MAT_PROBE_NONE,
+                                                        deferred,
+                                                        nullptr,
+                                                        false,
+                                                        outline_shell);
+  const GPUMaterialStatus status = shader ? GPU_material_status(shader) : GPU_MAT_FAILED;
+  inst_.telemetry.material_sync_add(
+      status == GPU_MAT_QUEUED, false, false, status == GPU_MAT_FAILED, material->id.name + 2);
+  if (status == GPU_MAT_QUEUED) {
+    queued_shaders_count++;
+    inst_.pipelines.require_native_shadows("shadow material replay is still compiling",
+                                          material->id.name + 2);
+    return nullptr;
+  }
+  if (status != GPU_MAT_SUCCESS) {
+    if (shader && std::getenv("BLENDER_EEVEE_HWRT_CACHE_LOG")) {
+      std::fprintf(stderr, "EEVEE HWRT shadow shader %s: %s\n",
+                   material->id.name + 2, std::string(GPU_material_error_message(shader)).c_str());
+    }
+    const char *reason = outline_shell ? "unable to evaluate the outline shell caster" :
+                         pipeline == MAT_PIPE_RAY_SHADOW_TINT ?
+                             "unable to compile Ray Surface visibility" :
+                             "unable to compile the shadow material";
+    inst_.pipelines.require_native_shadows(reason, material->id.name + 2);
+    return nullptr;
+  }
+  if (deferred && GPU_material_compilation_timestamp(shader) > gpu_pass_last_update_) {
+    inst_.sampling.reset();
+  }
+  inst_.manager->register_material_resources(shader);
+  return shader;
+}
+
 void SyncModule::capture_shadow_shell(const ObjectHandle &ob_handle, uint32_t blocker_set,
                                       const Material &material, gpu::Batch *batch, int material_slot)
 {
   blender::Material *blender_mat = GPU_material_get_material(material.outline_shell_shadow.gpumat);
-  GPUMaterial *geometry = inst_.shaders.material_shader_get(
-      blender_mat, blender_mat->nodetree, MAT_PIPE_HARDWARE_SHELL_GEOMETRY, MAT_GEOM_MESH,
-      MAT_PROBE_NONE, false, nullptr, false, true);
+  GPUMaterial *geometry = inst_.materials.shadow_shader_get(
+      blender_mat, MAT_PIPE_HARDWARE_SHELL_GEOMETRY, true);
   GPUMaterial *tint = material.has_outline_shell_transparent_shadows ?
-      inst_.shaders.material_shader_get(blender_mat, blender_mat->nodetree, MAT_PIPE_SHADOW_TINT,
-                                        MAT_GEOM_MESH, MAT_PROBE_NONE, false, nullptr, false, true) :
-      nullptr;
-  if (!geometry || GPU_material_status(geometry) != GPU_MAT_SUCCESS ||
-      (material.has_outline_shell_transparent_shadows && (!tint || GPU_material_status(tint) != GPU_MAT_SUCCESS)))
-  {
-    inst_.pipelines.require_native_shadows("unable to evaluate the outline shell caster", blender_mat->id.name + 2);
+                          inst_.materials.shadow_shader_get(blender_mat, MAT_PIPE_SHADOW_TINT, true) :
+                          nullptr;
+  if (!geometry || (material.has_outline_shell_transparent_shadows && !tint)) {
     return;
-  }
-  inst_.manager->register_material_resources(geometry);
-  if (tint) {
-    inst_.manager->register_material_resources(tint);
   }
   for (const int instance : IndexRange(ob_handle.instances_count())) {
     ResourceHandle handle = ob_handle.res_handle.sub_handle(instance);
@@ -532,19 +566,10 @@ static GPUMaterial *shadow_replay_material(Instance &inst,
                                           material->id.name + 2);
     return nullptr;
   }
-  GPUMaterial *replay = inst.shaders.material_shader_get(
-      material, material->nodetree, MAT_PIPE_SHADOW_TINT, MAT_GEOM_MESH, MAT_PROBE_NONE,
-      false, nullptr, false);
-  if (!replay || GPU_material_status(replay) != GPU_MAT_SUCCESS) {
-    if (replay && std::getenv("BLENDER_EEVEE_HWRT_CACHE_LOG")) {
-      std::fprintf(stderr, "EEVEE HWRT shadow tint shader %s: %s\n",
-                   material->id.name + 2, std::string(GPU_material_error_message(replay)).c_str());
-    }
-    inst.pipelines.require_native_shadows("unable to compile the shadow material",
-                                          material->id.name + 2);
+  GPUMaterial *replay = inst.materials.shadow_shader_get(material, MAT_PIPE_SHADOW_TINT);
+  if (!replay) {
     return nullptr;
   }
-  inst.manager->register_material_resources(replay);
   proxy.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
   if (alpha) {
     proxy.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
