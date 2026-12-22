@@ -959,15 +959,18 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
   compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
     "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
     "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+  set(_pt_compute_args "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT")
+  set(_pt_trace_deps "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
   compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
-    "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+    "${_pt_compute_args}" ${_pt_trace_deps})
+  compile_pt_slang(pt_trace_compute_surface.spv pt_trace_compute.slang compute
+    "${_pt_compute_args};-DPT_SURFACE_ONLY=1" ${_pt_trace_deps})
   compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
-    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+    "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
 
   set(PT_SPV_C "")
-  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv pt_sharc_train.spv)
+  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv
+                   pt_trace_compute_surface.spv pt_sharc_train.spv)
     set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
     set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
     add_custom_command(

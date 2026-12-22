@@ -123,6 +123,23 @@ def run(path):
     emission = contrast(render(scene, path, 4))
     assert emission > 1.4, emission
 
+    # A medium must attenuate the checker along the reflected ray as well as the
+    # camera segment. Removing it must restore the original surface-only result.
+    world = bpy.data.worlds.new('Absorbing medium')
+    scene.world = world
+    world_tree = world.node_tree
+    absorption = world_tree.nodes.new('ShaderNodeVolumeAbsorption')
+    absorption.inputs['Color'].default_value = (0, 0, 0, 1)
+    absorption.inputs['Density'].default_value = 0.25
+    world_tree.links.new(absorption.outputs[0], world_tree.nodes['World Output'].inputs['Volume'])
+    eevee.pathtracing_use_volume = True
+    attenuated = contrast(render(scene, path, 4))
+    scene.world = None
+    restored = contrast(render(scene, path, 4))
+    print('PT_VOLUME_MIRROR', emission, attenuated, restored, flush=True)
+    assert 0 < attenuated < emission * 0.25
+    np.testing.assert_allclose(restored, emission, rtol=0.02)
+
     # Translating an orthographic camera along its axis must not change which part
     # of the off-camera checker a flat mirror sees. Keep the panel behind both cameras.
     scene.camera.data.type = 'ORTHO'

@@ -307,9 +307,6 @@ void Instance::init(const int2 &output_res,
   const bool was_compiling = path_tracing.pipeline_pending();
   const bool path_tracing_ready = path_tracing.init();
   pt_preview_ended_ = was_compiling && path_tracing.enabled();
-  if (path_tracing.pipeline_pending() && !was_compiling) {
-    pt_compile_start_ = BLI_time_now_seconds();
-  }
   if (!path_tracing_ready && render) {
     RE_engine_report(render, RPT_ERROR, info_.c_str());
   }
@@ -774,6 +771,11 @@ void Instance::end_sync()
     decals.end_sync();
     pipelines.end_sync();
     path_tracing.end_sync();
+    if (path_tracing.enabled() && path_tracing.pipeline_pending()) {
+      /* This frame was synchronized for PT. The next sync can build the Screen Trace preview. */
+      pt_compile_start_ = BLI_time_now_seconds();
+      skip_render_ = true;
+    }
     outline.sync();
   }
 

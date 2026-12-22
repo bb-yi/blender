@@ -73,6 +73,8 @@ extern const char datatoc_pt_raygen_ser_spv[];
 extern const int datatoc_pt_raygen_ser_spv_size;
 extern const char datatoc_pt_trace_compute_spv[];
 extern const int datatoc_pt_trace_compute_spv_size;
+extern const char datatoc_pt_trace_compute_surface_spv[];
+extern const int datatoc_pt_trace_compute_surface_spv_size;
 extern const char datatoc_pt_sharc_train_spv[];
 extern const int datatoc_pt_sharc_train_spv_size;
 }
@@ -1457,6 +1459,9 @@ PathTracingModule::~PathTracingModule()
     gpu::GPU_rt_pipeline_free(rt_compute_pipeline_);
     rt_compute_pipeline_ = nullptr;
   }
+  if (rt_surface_pipeline_) {
+    gpu::GPU_rt_pipeline_free(rt_surface_pipeline_);
+  }
   if (sharc_train_pipeline_) {
     gpu::GPU_rt_pipeline_free(sharc_train_pipeline_);
     sharc_train_pipeline_ = nullptr;
@@ -1487,16 +1492,44 @@ static bool use_ser_pipeline(const SceneEEVEE &settings)
          GPU_ser_nv_support();
 }
 
-static Span<uint32_t> trace_compute_spv()
+PathTracingModule::ComputeShader PathTracingModule::trace_compute_shader()
 {
-  return {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
-          datatoc_pt_trace_compute_spv_size / 4};
+  /* VDB shadow rays test the grid count independently of the volume scattering flag. */
+  if (!has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u) {
+    return {"EEVEE_PT_COMPUTE_SURFACE",
+            {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_surface_spv),
+             datatoc_pt_trace_compute_surface_spv_size / 4},
+            rt_surface_pipeline_};
+  }
+  return {"EEVEE_PT_COMPUTE",
+          {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
+           datatoc_pt_trace_compute_spv_size / 4},
+          rt_compute_pipeline_};
 }
 
 static Span<uint32_t> sharc_train_spv()
 {
   return {reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
           datatoc_pt_sharc_train_spv_size / 4};
+}
+
+bool PathTracingModule::request_viewport_pipelines()
+{
+  if (!inst_.is_viewport() || inst_.is_viewport_image_render) {
+    return true;
+  }
+  const SceneEEVEE &settings = inst_.scene->eevee;
+  bool ready = true;
+  if (!use_ser_pipeline(settings)) {
+    const ComputeShader shader = trace_compute_shader();
+    if (!shader.pipeline) {
+      ready = gpu::GPU_rt_compute_pipeline_request(shader.name, shader.spv);
+    }
+  }
+  if (!sharc_train_pipeline_ && sharc_enabled(settings)) {
+    ready &= gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv());
+  }
+  return ready;
 }
 #endif
 
@@ -1520,17 +1553,8 @@ bool PathTracingModule::init()
   const bool requested = raytracing_enabled && pathtracing_selected;
   enabled_ = requested && ray_query_supported;
 #ifdef WITH_EEVEE_PT_SER
-  if (enabled_ && inst_.is_viewport() && !inst_.is_viewport_image_render) {
-    const SceneEEVEE &settings = inst_.scene->eevee;
-    if (!rt_compute_pipeline_ && !use_ser_pipeline(settings)) {
-      pipeline_pending_ = !gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_COMPUTE",
-                                                               trace_compute_spv());
-    }
-    if (!sharc_train_pipeline_ && sharc_enabled(settings)) {
-      pipeline_pending_ |= !gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN",
-                                                                sharc_train_spv());
-    }
-  }
+  /* Poll the variant chosen during the last complete sync while drawing the preview. */
+  pipeline_pending_ = enabled_ && was_pending && !request_viewport_pipelines();
 #endif
   /* Preview with the normal EEVEE pipeline while the driver compiles. Keep the requested
    * scene method intact so final renders always use the selected tracing backend. */
@@ -3507,6 +3531,29 @@ void PathTracingModule::end_sync()
     history_.last_sharc_light_hash = sharc_light_hash;
   }
 
+  /* Only the synchronized scene knows which compute shader to request. Re-evaluate this
+   * even when a static view reuses the TLAS, since the volume feature can be toggled. */
+  const bool has_world_vol =
+      (math::length(float3(data_buf_.world_vol_scatter_g.x,
+                           data_buf_.world_vol_scatter_g.y,
+                           data_buf_.world_vol_scatter_g.z)) +
+       math::length(float3(data_buf_.world_vol_absorb_em.x,
+                           data_buf_.world_vol_absorb_em.y,
+                           data_buf_.world_vol_absorb_em.z))) > 1e-6f;
+  const bool use_volume = (path_tracing_features(inst_.scene->eevee) &
+                           PATHTRACING_EEVEE_FEATURE_VOLUME) != 0;
+  const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==
+                        PATHTRACING_EEVEE_VOLUME_SPARSE_LPV) &&
+                       !pt_volume_.grids_.is_empty();
+  has_volumes_ = use_volume && (has_world_vol || !volumes_.is_empty() || has_vdb);
+  if (!has_vdb) {
+    data_buf_.vol_lpv_dims_count.w = 0u;
+    data_buf_.vol_lpv_params = uint4(0u);
+  }
+#ifdef WITH_EEVEE_PT_SER
+  pipeline_pending_ = !request_viewport_pipelines();
+#endif
+
   denoising_range_ = std::max(10.0f, inst_.camera.data_get().clip_far * 2.0f);
 
   composite_pass_.init();
@@ -3686,12 +3733,12 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
     }
   }
   if (active_rt == nullptr && GPU_ray_query_support()) {
-    if (rt_compute_pipeline_ == nullptr) {
-      rt_compute_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_COMPUTE",
-                                                                trace_compute_spv());
+    const ComputeShader shader = trace_compute_shader();
+    if (shader.pipeline == nullptr) {
+      shader.pipeline = gpu::GPU_rt_compute_pipeline_create(shader.name, shader.spv);
     }
-    if (rt_compute_pipeline_ != nullptr && rt_compute_pipeline_->is_valid()) {
-      active_rt = rt_compute_pipeline_;
+    if (shader.pipeline != nullptr && shader.pipeline->is_valid()) {
+      active_rt = shader.pipeline;
     }
   }
 #endif
@@ -4244,26 +4291,10 @@ void PathTracingModule::render(draw::View &view,
       0u);
   data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
-  const bool has_world_vol =
-      (math::length(float3(data_buf_.world_vol_scatter_g.x,
-                           data_buf_.world_vol_scatter_g.y,
-                           data_buf_.world_vol_scatter_g.z)) +
-       math::length(float3(data_buf_.world_vol_absorb_em.x,
-                           data_buf_.world_vol_absorb_em.y,
-                           data_buf_.world_vol_absorb_em.z))) > 1e-6f;
-  const bool use_volume = ((feat_flags & PATHTRACING_EEVEE_FEATURE_VOLUME) != 0);
   const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
   const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
   pt_volume_.ensure_dummy_3d();
-  const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==
-                        PATHTRACING_EEVEE_VOLUME_SPARSE_LPV) &&
-                       !pt_volume_.grids_.is_empty();
-  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty() || has_vdb);
-  if (!has_vdb) {
-    data_buf_.vol_lpv_dims_count.w = 0u;
-    data_buf_.vol_lpv_params = uint4(0u);
-  }
 
   const bool disable_nrd = !denoise_enabled();
   /* SIGMA can modulate both lobes with the same visibility only for a single sun.
@@ -4309,8 +4340,8 @@ void PathTracingModule::render(draw::View &view,
                    ((new_session || lighting_reset || sharc_decay_pending_ || neeat_alloc) ?
                         PT_DATA_FLAG_RESET_NEEAT :
                         0u) |
-                   (has_volumes ? PT_DATA_FLAG_HAS_VOLUMES : 0u) |
-                   (has_volumes && inst_.volume.enabled() && inst_.volume.use_raster_volume() ?
+                   (has_volumes_ ? PT_DATA_FLAG_HAS_VOLUMES : 0u) |
+                   (has_volumes_ && inst_.volume.enabled() && inst_.volume.use_raster_volume() ?
                         PT_DATA_FLAG_RASTER_VOLUME :
                         0u) |
                    (use_sss ? PT_DATA_FLAG_USE_SSS : 0u) |
@@ -4584,7 +4615,8 @@ void PathTracingModule::render(draw::View &view,
     }
     const bool force_raw_fallback = !denoised && !disable_nrd;
     if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
-      printf("PTDBG dispatch=%s trace=%dx%d components=%d denoiser=%s shared=%d direct=%s\n",
+      printf("PTDBG dispatch=%s trace=%dx%d components=%d denoiser=%s shared=%d direct=%s "
+             "surface_only=%d\n",
              active_rt == rt_pipeline_ ? "SER" : "Compute",
              trace_extent.x,
              trace_extent.y,
@@ -4592,7 +4624,8 @@ void PathTracingModule::render(draw::View &view,
              denoised ? (use_dlss_rr ? "DLSS-RR" : "NRD") :
                         (force_raw_fallback ? "failed" : "off"),
              int(shared_lighting),
-             sigma_sun ? "SIGMA" : (filter_direct ? "filtered" : "raw"));
+             sigma_sun ? "SIGMA" : (filter_direct ? "filtered" : "raw"),
+             int(active_rt == rt_surface_pipeline_));
       fflush(stdout);
     }
     if (force_raw_fallback) {

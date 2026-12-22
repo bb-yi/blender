@@ -284,6 +284,15 @@ static const uint PT_MAT_FLAG_SSS_LEGACY = (1u << 18u);
 static const float PT_PI = 3.14159265358979323846f;
 static const float PT_INV_PI = 0.3183098861837907f;
 
+/* Specialize the scene medium only. Absorption inside dielectric surfaces still applies. */
+#ifdef PT_SURFACE_ONLY
+#  define PT_SCENE_VOLUME_FLAG 0u
+#  define PT_HAS_VDB false
+#else
+#  define PT_SCENE_VOLUME_FLAG (pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES)
+#  define PT_HAS_VDB (pt.vol_lpv_dims_count.w > 0u)
+#endif
+
 #define bitfieldReverse reversebits
 #define inversesqrt rsqrt
 #define mix lerp
@@ -705,7 +714,7 @@ float3 pt_trace_shadow_trans(float3 origin,
     if (opq.hit) {
       return float3(0.0f, 0.0f, 0.0f);
     }
-    if (pt.vol_lpv_dims_count.w > 0u) {
+    if (PT_HAS_VDB) {
       PtRng vsh_rng;
       vsh_rng.state = pt_hash_u32(
           pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
@@ -718,7 +727,7 @@ float3 pt_trace_shadow_trans(float3 origin,
   int max_steps = allow_transparent ? 12 : 4;
   for (int step = 0; step < max_steps; step++) {
     if (t_cur >= shadow_max_d) {
-      if (pt.vol_lpv_dims_count.w > 0u) {
+      if (PT_HAS_VDB) {
         PtRng vsh_rng;
         vsh_rng.state = pt_hash_u32(
             pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
@@ -728,7 +737,7 @@ float3 pt_trace_shadow_trans(float3 origin,
     }
     PtHit th = pt_shadow_hit(origin, dir, t_cur, shadow_max_d, excluded, false);
     if (!th.hit) {
-      if (pt.vol_lpv_dims_count.w > 0u) {
+      if (PT_HAS_VDB) {
         PtRng vsh_rng;
         vsh_rng.state = pt_hash_u32(
             pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
@@ -2013,7 +2022,7 @@ bool pt_intersect_volume_obb(
 
 float3 pt_volume_media_transmittance(float3 o, float3 d, float max_dist)
 {
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) == 0u) {
+  if (PT_SCENE_VOLUME_FLAG == 0u) {
     return float3(1.0f, 1.0f, 1.0f);
   }
   float3 tr = float3(1.0f, 1.0f, 1.0f);
@@ -2172,7 +2181,7 @@ void pt_integrate_segment_volumes(float3 seg_o,
 {
   out_inscatter = float3(0.0f, 0.0f, 0.0f);
   out_tr = float3(1.0f, 1.0f, 1.0f);
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) == 0u || seg_len <= 1e-4f) {
+  if (PT_SCENE_VOLUME_FLAG == 0u || seg_len <= 1e-4f) {
     return;
   }
 
@@ -2238,7 +2247,7 @@ void pt_integrate_segment_volumes(float3 seg_o,
     }
     out_tr *= tr_v;
   }
-  if (pt.vol_lpv_dims_count.w > 0u) {
+  if (PT_HAS_VDB) {
     PtVolumeOut vdb_res = pt_integrate_vdb_segment(
         seg_o, seg_d, seg_len, (samples_per_seg > 0), false, rng);
     out_inscatter += out_tr * vdb_res.inscatter;
@@ -3330,7 +3339,7 @@ float3 pt_trace_path(float3 orig,
   for (uint b = 1u; b < max_bounces;) {
     PtHit h = pt_trace_ray_ser(
         scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, ray_mask >> 4u);
-    if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u && b <= 2u && interior_list.is_empty()) {
+    if (PT_SCENE_VOLUME_FLAG != 0u && b <= 2u && interior_list.is_empty()) {
       float seg_l = h.hit ? h.t : pt.world_vol_emission.w;
       float3 v_insc, v_tr;
       /* 弹射体积步进抖动改用蓝噪：原 R2 常数误乘 px 形成线性平面波，斜向线上同深度 → 45° 摩尔纹 */
@@ -3643,9 +3652,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float3 sky_w_dir = float3(0.0f, 0.0f, -1.0f);
     const bool has_world_v = pt_max3(pt.world_vol_scatter_g.rgb + pt.world_vol_absorb_em.rgb +
                                      pt.world_vol_emission.rgb) > 1e-6f;
-    const bool has_sky_vol = ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u) &&
+    const bool has_sky_vol = PT_SCENE_VOLUME_FLAG != 0u &&
                              ((pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) &&
-                             (has_world_v || pt.volume_count > 0u || pt.vol_lpv_dims_count.w > 0u);
+                             (has_world_v || pt.volume_count > 0u || PT_HAS_VDB);
     float sky_vz = 1.0e10f;
     float2 sky_mv = motion.xy;
     float sky_mv_z = 0.0f;
@@ -3659,7 +3668,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       int sky_vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
       pt_integrate_segment_volumes(
           sky_origin, sky_w_dir, sky_length, sky_vsteps, vol_jitter, rng, sky_v_insc, sky_v_tr);
-      if (pt.vol_lpv_dims_count.w > 0u) {
+      if (PT_HAS_VDB) {
         PtVolumeOut sky_pv = pt_integrate_vdb_segment(
             sky_origin, sky_w_dir, sky_length, true, true, rng);
         sky_v_insc += sky_v_tr * sky_pv.inscatter;
@@ -4714,12 +4723,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
   float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
   float3 rgi_6spp_diff = indir_diff;
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u &&
-      (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
+  if (PT_SCENE_VOLUME_FLAG != 0u && (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
     int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
     pt_integrate_segment_volumes(
         camera.origin, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);
-    if (pt.vol_lpv_dims_count.w > 0u) {
+    if (PT_HAS_VDB) {
       PtVolumeOut pv = pt_integrate_vdb_segment(camera.origin, ray_in, cam_hit_t, true, true, rng);
       prim_vol_insc += prim_vol_tr * pv.inscatter;
       prim_vol_tr *= pv.transmittance;

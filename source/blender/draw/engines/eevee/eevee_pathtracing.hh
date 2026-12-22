@@ -172,6 +172,8 @@ class PathTracingModule {
   /* SER (RayGen + HitObject + ReorderThread) 后端；不支持时走同一套 Slang 源码编译的 Compute RayQuery。 */
   gpu::RTPipeline *rt_pipeline_ = nullptr;
   gpu::RTPipeline *rt_compute_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_surface_pipeline_ = nullptr;
+  bool has_volumes_ = false;
   gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
   /* 延迟释放队列：保证 WorkInFlight(3) 在途命令执行完毕后再销毁旧 TLAS 与纹理 */
   struct RetiredTlas {
@@ -413,6 +415,13 @@ class PathTracingModule {
   void sync_mesh_lights();
   void build_mesh_light_records(MeshLightInstance &light);
   void cluster_mesh_lights(uint inst_em_start, uint inst_em_count);
+  struct ComputeShader {
+    const char *name;
+    Span<uint32_t> spv;
+    gpu::RTPipeline *&pipeline;
+  };
+  ComputeShader trace_compute_shader();
+  bool request_viewport_pipelines();
   gpu::RTPipeline *trace_pipeline_get();
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
