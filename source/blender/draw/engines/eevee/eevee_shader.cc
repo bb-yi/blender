@@ -4638,7 +4638,7 @@ GPUMaterial *ShaderModule::world_shader_get(blender::World *blender_world,
                                                         0,
                                                         true,
                                                         compile_npr_graph,
-                                                        npr_tree_key);
+                                                        0);
 
   CallbackThunk thunk = {this, nullptr};
 
@@ -4655,7 +4655,17 @@ GPUMaterial *ShaderModule::world_shader_get(blender::World *blender_world,
       compile_npr_graph,
       deferred_compilation,
       codegen_callback,
-      &thunk);
+      &thunk,
+      nullptr,
+      false,
+      false,
+      nullptr,
+      false,
+      0,
+      {},
+      nullptr,
+      false,
+      npr_tree_key);
   store_node_tree_errors(material_from_tree);
   return material_from_tree.material;
 }
@@ -4681,7 +4691,7 @@ GPUMaterial *ShaderModule::world_surface_shader_get(blender::World *world,
       0,
       true,
       true,
-      material_key << 2);
+      0);
 
   CallbackThunk thunk = {this, nullptr};
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
@@ -4701,7 +4711,13 @@ GPUMaterial *ShaderModule::world_surface_shader_get(blender::World *world,
       nullptr,
       false,
       true,
-      world_tree);
+      world_tree,
+      false,
+      0,
+      {},
+      nullptr,
+      false,
+      material_key);
   material_tag_stencil_reads(
       material_from_tree.material, pipeline_type, geometry_type, MAT_PROBE_NONE);
   store_node_tree_errors(material_from_tree);

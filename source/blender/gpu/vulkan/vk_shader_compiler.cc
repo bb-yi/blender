@@ -405,7 +405,7 @@ class LargeShaderOptimizeGate {
  public:
   void acquire()
   {
-    const int limit = std::clamp(BLI_system_thread_count() / 4, 1, 4);
+    const int limit = std::clamp(BLI_system_thread_count() / 2, 2, 8);
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&]() { return active_ < limit; });
     active_++;
@@ -583,17 +583,30 @@ static bool compile_ex(shaderc::Compiler &compiler,
   };
   const auto is_optimizer_failure = [](const shaderc::SpvCompilationResult &result) {
     const shaderc_compilation_status status = result.GetCompilationStatus();
-    if (ELEM(status,
-             shaderc_compilation_status_transformation_error,
-             shaderc_compilation_status_internal_error))
-    {
+    if (status == shaderc_compilation_status_transformation_error) {
       return true;
     }
+    if (status != shaderc_compilation_status_compilation_error) {
+      return false;
+    }
     /* libshaderc_util/src/compiler.cc reports SpirvToolsOptimize() failures (including
-     * CompactIdsPass failure) with compilation_error status and this message prefix. */
-    return status == shaderc_compilation_status_compilation_error &&
-           result.GetErrorMessage().find("compilation succeeded but failed to optimize:") !=
-               std::string::npos;
+     * pre-optimization spirv-val failures) with compilation_error status and this prefix.
+     * Only retry at O0 for genuine optimizer / ID-limit / post-pass failures so invalid
+     * unoptimized SPIR-V from glslang is never silently cached or handed to the driver. */
+    constexpr StringRef opt_prefix = "compilation succeeded but failed to optimize:";
+    const std::string error_msg = result.GetErrorMessage();
+    const size_t prefix_pos = error_msg.find(opt_prefix.data(), 0, opt_prefix.size());
+    if (prefix_pos == std::string::npos) {
+      return false;
+    }
+    const StringRef detail(error_msg.c_str() + prefix_pos + opt_prefix.size());
+    return detail.find("exceeds the universal ID limit") != StringRef::not_found ||
+           detail.find("max_id_bound") != StringRef::not_found ||
+           detail.find("id bound") != StringRef::not_found ||
+           detail.find("ID bound") != StringRef::not_found ||
+           detail.find("ID limit") != StringRef::not_found ||
+           detail.find("CompactIds") != StringRef::not_found ||
+           detail.find("Validation failed after pass ") != StringRef::not_found;
   };
   bool used_unoptimized_fallback = false;
   const auto compile_start = std::chrono::steady_clock::now();

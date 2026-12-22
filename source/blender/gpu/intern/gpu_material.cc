@@ -13,6 +13,7 @@
 #include <cctype>
 #include <climits>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -1948,7 +1949,8 @@ void GPU_material_expression_diagnostics_publish(GPUMaterial *material,
     }
   }
   const std::string variant = std::to_string(int(material->engine)) + "/" +
-                              std::to_string(material->uuid);
+                              std::to_string(material->uuid) + "/" +
+                              std::to_string(material->graph_key);
   std::lock_guard lock(context->mutex);
   if (!context->valid) {
     return;
@@ -3207,7 +3209,9 @@ char *GPU_material_split_closure_scope_function(GPUMaterial *material,
     auto is_ident_char = [](const unsigned char ch) {
       return std::isalnum(ch) || ch == '_';
     };
-    auto contains_identifier = [&](const char *text, const char *ident) {
+    auto contains_identifier_match = [&](const char *text,
+                                         const char *ident,
+                                         const bool prefix_only) {
       if (text == nullptr || ident == nullptr || ident[0] == '\0') {
         return false;
       }
@@ -3215,7 +3219,7 @@ char *GPU_material_split_closure_scope_function(GPUMaterial *material,
       const char *pos = text;
       while ((pos = strstr(pos, ident)) != nullptr) {
         const bool left_ok = (pos == text) || !is_ident_char(static_cast<unsigned char>(pos[-1]));
-        const bool right_ok = !is_ident_char(static_cast<unsigned char>(pos[ident_len]));
+        const bool right_ok = prefix_only || !is_ident_char(static_cast<unsigned char>(pos[ident_len]));
         if (left_ok && right_ok) {
           return true;
         }
@@ -3223,54 +3227,164 @@ char *GPU_material_split_closure_scope_function(GPUMaterial *material,
       }
       return false;
     };
-    auto calls_material_function = [&](const char *call_str) {
-      if (call_str == nullptr) {
-        return false;
+    auto contains_identifier = [&](const char *text, const char *ident) {
+      return contains_identifier_match(text, ident, false);
+    };
+    auto strip_glsl_comments = [](StringRef src) {
+      std::string out;
+      out.reserve(src.size());
+      for (int64_t i = 0; i < src.size(); i++) {
+        const char ch = src[i];
+        const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        if (ch == '/' && next == '/') {
+          out.push_back(' ');
+          i++;
+          while (i + 1 < src.size() && src[i + 1] != '\n') {
+            i++;
+          }
+          continue;
+        }
+        if (ch == '/' && next == '*') {
+          out.push_back(' ');
+          i += 2;
+          while (i < src.size()) {
+            if (src[i] == '\n') {
+              out.push_back('\n');
+            }
+            if (src[i] == '*' && i + 1 < src.size() && src[i + 1] == '/') {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+        out.push_back(ch);
       }
-      for (const GPUNodeGraphFunctionLink &fn : material->graph.material_functions) {
-        if (contains_identifier(call_str, fn.name)) {
+      return out;
+    };
+
+    Set<StringRef> stateful_generated_sources;
+    for (const GPUMaterialGeneratedSource &src : material->generated_sources) {
+      const std::string stripped = strip_glsl_comments(src.content);
+      const char *text = stripped.c_str();
+      if (contains_identifier(text, "npr_diffusion") ||
+          contains_identifier(text, "npr_diffusion_weight") ||
+          contains_identifier(text, "npr_diffusion_scope") ||
+          contains_identifier(text, "g_npr_diffusion") ||
+          contains_identifier(text, "g_npr_diffusion_weight") ||
+          contains_identifier(text, "g_npr_diffusion_scope") ||
+          contains_identifier(text, "sd.emission") ||
+          contains_identifier(text, "sd.transmittance") ||
+          contains_identifier(text, "sd.holdout") ||
+          contains_identifier(text, "sd.npr_rim") ||
+          contains_identifier(text, "sd.closures") ||
+          contains_identifier_match(text, "closure_", true))
+      {
+        stateful_generated_sources.add(src.filename);
+      }
+    }
+
+    auto node_directly_touches_scope = [&](const GPUNode *node) {
+      if (STRPREFIX(node->name, "npr_diffusion_") ||
+          STRPREFIX(node->name, "npr_surface_diffusion") || node->zone_index != -1)
+      {
+        return true;
+      }
+      if (node->dependency_name[0] != '\0' &&
+          stateful_generated_sources.contains(StringRef(node->dependency_name)))
+      {
+        return true;
+      }
+      for (const GPUOutput &output : node->outputs) {
+        if (output.type == GPU_CLOSURE) {
+          return true;
+        }
+      }
+      for (const GPUInput &input : node->inputs) {
+        if (input.type == GPU_CLOSURE) {
           return true;
         }
       }
       return false;
     };
 
-    Set<StringRef> stateful_generated_sources;
-    for (const GPUMaterialGeneratedSource &src : material->generated_sources) {
-      if (src.content.find("npr_diffusion") != std::string::npos ||
-          src.content.find("closure_") != std::string::npos)
-      {
-        stateful_generated_sources.add(src.filename);
+    Map<StringRef, bool> fn_touches_scope_cache;
+    Set<StringRef> fn_visiting;
+    std::function<bool(const GPUNodeGraphFunctionLink &)> function_touches_scope;
+    auto calls_scope_material_function = [&](const char *call_str) {
+      if (call_str == nullptr) {
+        return false;
       }
-    }
+      for (const GPUNodeGraphFunctionLink &fn : material->graph.material_functions) {
+        if (contains_identifier(call_str, fn.name) && function_touches_scope(fn)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    function_touches_scope = [&](const GPUNodeGraphFunctionLink &fn) -> bool {
+      if (fn.preserve_shading_state) {
+        return true;
+      }
+      const StringRef fn_name(fn.name);
+      if (const bool *cached = fn_touches_scope_cache.lookup_ptr(fn_name)) {
+        return *cached;
+      }
+      if (!fn_visiting.add(fn_name)) {
+        return false;
+      }
+      bool result = false;
+      Set<const GPUNode *> fn_visited;
+      Vector<const GPUNode *> fn_stack;
+      if (fn.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
+        if (fn.outlink && fn.outlink->output && fn.outlink->output->node) {
+          fn_stack.append(fn.outlink->output->node);
+        }
+      }
+      else {
+        for (int output_index = 0; output_index < fn.outputs_len; output_index++) {
+          if (fn.outputs[output_index].outlink && fn.outputs[output_index].outlink->output &&
+              fn.outputs[output_index].outlink->output->node)
+          {
+            fn_stack.append(fn.outputs[output_index].outlink->output->node);
+          }
+        }
+      }
+      while (!fn_stack.is_empty() && !result) {
+        const GPUNode *fn_node = fn_stack.pop_last();
+        if (!fn_visited.add(fn_node)) {
+          continue;
+        }
+        if (node_directly_touches_scope(fn_node)) {
+          result = true;
+          break;
+        }
+        for (const GPUInput &input : fn_node->inputs) {
+          if (input.source == GPU_SOURCE_FUNCTION_CALL &&
+              calls_scope_material_function(input.function_call))
+          {
+            result = true;
+            break;
+          }
+          if (input.link && input.link->output && input.link->output->node) {
+            fn_stack.append(input.link->output->node);
+          }
+        }
+      }
+      fn_visiting.remove(fn_name);
+      fn_touches_scope_cache.add_new(fn_name, result);
+      return result;
+    };
 
     Map<const GPUNode *, Vector<const GPUNode *>> consumers;
     Set<const GPUNode *> scope_nodes;
     Vector<const GPUNode *> scope_worklist;
     for (const GPUNode *node : reachable) {
-      bool touches_scope = false;
-      if (STRPREFIX(node->name, "npr_diffusion_") ||
-          STRPREFIX(node->name, "npr_surface_diffusion") || node->zone_index != -1)
-      {
-        touches_scope = true;
-      }
-      if (!touches_scope && node->dependency_name[0] != '\0' &&
-          stateful_generated_sources.contains(StringRef(node->dependency_name)))
-      {
-        touches_scope = true;
-      }
-      if (!touches_scope) {
-        for (const GPUOutput &output : node->outputs) {
-          if (output.type == GPU_CLOSURE) {
-            touches_scope = true;
-            break;
-          }
-        }
-      }
+      bool touches_scope = node_directly_touches_scope(node);
       for (const GPUInput &input : node->inputs) {
-        if (input.type == GPU_CLOSURE ||
-            (input.source == GPU_SOURCE_FUNCTION_CALL &&
-             calls_material_function(input.function_call)))
+        if (!touches_scope && input.source == GPU_SOURCE_FUNCTION_CALL &&
+            calls_scope_material_function(input.function_call))
         {
           touches_scope = true;
         }
@@ -3424,22 +3538,67 @@ char *GPU_material_split_closure_scope_function(GPUMaterial *material,
       constexpr int MAX_CAPTURE_SCALARS = 192;
       int used_params = 0;
       int used_scalars = 0;
-      Map<const GPUOutput *, int> captured_param_indices;
-      for (const CaptureGroup &group : groups) {
+      Vector<bool> selected(groups.size(), false);
+      bool any_skipped = false;
+      for (const int64_t i : groups.index_range()) {
+        const CaptureGroup &group = groups[i];
         const int group_params = int(group.outputs.size());
         if (used_params + group_params > MAX_CAPTURE_PARAMS ||
             used_scalars + group.scalar_cost > MAX_CAPTURE_SCALARS)
         {
+          any_skipped = true;
           continue;
         }
-        for (const GPUOutput *out : group.outputs) {
+        selected[i] = true;
+        used_params += group_params;
+        used_scalars += group.scalar_cost;
+      }
+      if (any_skipped) {
+        /* Avoid hoisting any producer that is still transitively required by an uncaptured
+         * skipped group, otherwise it would be evaluated both in the caller and inside the
+         * sub-function. */
+        Set<const GPUNode *> skipped_upstream;
+        Vector<const GPUNode *> skip_stack;
+        for (const int64_t i : groups.index_range()) {
+          if (!selected[i]) {
+            skip_stack.append(groups[i].producer);
+          }
+        }
+        while (!skip_stack.is_empty()) {
+          const GPUNode *u = skip_stack.pop_last();
+          if (!skipped_upstream.add(u)) {
+            continue;
+          }
+          for (const GPUInput &input : u->inputs) {
+            if (input.link && input.link->output && input.link->output->node) {
+              skip_stack.append(input.link->output->node);
+            }
+          }
+          if (u->is_zone_end) {
+            for (const GPUNode &node2 : material->graph.nodes) {
+              if (node2.zone_index == u->zone_index && !node2.is_zone_end) {
+                skip_stack.append(&node2);
+              }
+            }
+          }
+        }
+        for (const int64_t i : groups.index_range()) {
+          if (selected[i] && skipped_upstream.contains(groups[i].producer)) {
+            selected[i] = false;
+          }
+        }
+      }
+      Map<const GPUOutput *, int> captured_param_indices;
+      for (const int64_t i : groups.index_range()) {
+        if (!selected[i]) {
+          continue;
+        }
+        for (const GPUOutput *out : groups[i].outputs) {
           captured_param_indices.add_new(out, int(captured_outputs.size()));
           captured_outputs.append(out);
           captured_links.append(out->link);
           captured_types.append(out->type);
         }
-        used_params += group_params;
-        used_scalars += group.scalar_cost;
       }
 
       if (!captured_outputs.is_empty()) {

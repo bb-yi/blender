@@ -386,6 +386,7 @@ static uint64_t gpu_material_runtime_hash(GPUMaterial *gpu_material)
 
   uint64_t hash = get_default_hash(
       GPU_material_uuid_get(gpu_material),
+      GPU_material_graph_key_get(gpu_material),
       GPU_material_compilation_timestamp(gpu_material),
       uint64_t(GPU_material_flag(gpu_material)));
   for (const GPUMaterialTexture &texture : GPU_material_textures(gpu_material)) {

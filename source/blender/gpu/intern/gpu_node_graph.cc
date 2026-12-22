@@ -8,7 +8,9 @@
  * Intermediate node graph for generating GLSL shaders.
  */
 
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <variant>
 
@@ -1626,6 +1628,7 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
   Vector<GPUNode *> cloned_nodes;
   cloned_nodes.reserve(ordered_scope_nodes.size());
 
+  /* Pass 1: allocate all cloned nodes and outputs so output_map is complete before wiring. */
   for (const GPUNode *orig : ordered_scope_nodes) {
     GPUNode *clone = gpu_node_create(orig->name, orig->use_static_function);
     BLI_strncpy(clone->dependency_name, orig->dependency_name, sizeof(clone->dependency_name));
@@ -1634,6 +1637,24 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
     clone->zone_index = orig->zone_index;
     clone->is_zone_end = orig->is_zone_end;
     clone->skip_call = orig->skip_call;
+
+    for (const GPUOutput &orig_out : orig->outputs) {
+      GPUNodeLink *cloned_link = nullptr;
+      gpu_node_output(clone, orig_out.type, &cloned_link);
+      if (GPUOutput *cloned_out = clone->outputs.last()) {
+        cloned_out->is_zone_io = orig_out.is_zone_io;
+        cloned_out->is_duplicate = orig_out.is_duplicate;
+      }
+      output_map.add_new(&orig_out, cloned_link);
+    }
+
+    cloned_nodes.append(clone);
+  }
+
+  /* Pass 2: wire inputs using the completed output_map (order-independent). */
+  for (const int64_t i : ordered_scope_nodes.index_range()) {
+    const GPUNode *orig = ordered_scope_nodes[i];
+    GPUNode *clone = cloned_nodes[i];
 
     for (const GPUInput &orig_input : orig->inputs) {
       if (orig_input.source == GPU_SOURCE_OUTPUT && orig_input.link != nullptr &&
@@ -1657,6 +1678,7 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
           (*cloned_out)->users++;
         }
         else {
+          BLI_assert(!scope_nodes.contains(src_out->node));
           input->source = GPU_SOURCE_OUTPUT;
           input->link = orig_input.link;
           orig_input.link->users++;
@@ -1698,18 +1720,6 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
       }
       BLI_addtail(&clone->inputs, input);
     }
-
-    for (const GPUOutput &orig_out : orig->outputs) {
-      GPUNodeLink *cloned_link = nullptr;
-      gpu_node_output(clone, orig_out.type, &cloned_link);
-      if (GPUOutput *cloned_out = clone->outputs.last()) {
-        cloned_out->is_zone_io = orig_out.is_zone_io;
-        cloned_out->is_duplicate = orig_out.is_duplicate;
-      }
-      output_map.add_new(&orig_out, cloned_link);
-    }
-
-    cloned_nodes.append(clone);
   }
 
   for (GPUNode *clone : cloned_nodes) {
@@ -1718,7 +1728,28 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
   return output_map.lookup_default(root_link->output, nullptr);
 }
 
-void gpu_node_graph_prune_unused(GPUNodeGraph *graph)
+static bool gpu_text_contains_identifier(const char *text, const char *ident)
+{
+  if (text == nullptr || ident == nullptr || ident[0] == '\0') {
+    return false;
+  }
+  auto is_ident_char = [](const unsigned char ch) {
+    return std::isalnum(ch) || ch == '_';
+  };
+  const size_t ident_len = strlen(ident);
+  const char *pos = text;
+  while ((pos = strstr(pos, ident)) != nullptr) {
+    const bool left_ok = (pos == text) || !is_ident_char(static_cast<unsigned char>(pos[-1]));
+    const bool right_ok = !is_ident_char(static_cast<unsigned char>(pos[ident_len]));
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos += ident_len;
+  }
+  return false;
+}
+
+void gpu_node_graph_prune_unused(GPUNodeGraph *graph, const GPUMaterial *material)
 {
   for (GPUNode &node : graph->nodes) {
     node.tag = GPU_NODE_TAG_NONE;
@@ -1746,21 +1777,129 @@ void gpu_node_graph_prune_unused(GPUNodeGraph *graph)
   for (GPUNodeGraphOutputLink &outline_link : graph->outlink_outlines) {
     gpu_nodes_tag(graph, outline_link.outlink, GPU_NODE_TAG_OUTLINE);
   }
-  for (GPUNodeGraphFunctionLink &funclink : graph->material_functions) {
-    if (funclink.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
-      /* Keep full upstream dependencies alive during pruning so captured_outputs never dangle
-       * when a function's caller branch is later pruned (e.g. Bump without Height). */
-      gpu_nodes_tag(graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
-    }
-    else {
-      BLI_assert(funclink.mode == GPU_NODE_GRAPH_FUNCTION_MULTI_IO);
-      for (int output_index = 0; output_index < funclink.outputs_len; output_index++) {
-        gpu_nodes_tag(graph, funclink.outputs[output_index].outlink, GPU_NODE_TAG_FUNCTION);
-      }
-    }
-  }
   for (GPUNodeGraphOutputLink &compositor_link : graph->outlink_compositor) {
     gpu_nodes_tag(graph, compositor_link.outlink, GPU_NODE_TAG_COMPOSITOR);
+  }
+
+  /* Fixed-point liveness over material_functions so sub-functions whose callers were pruned
+   * (e.g. Bump without Height) are dropped along with their dead upstream subgraphs. */
+  if (!graph->material_functions.is_empty()) {
+    Map<StringRef, const GPUMaterialGeneratedSource *> generated_sources;
+    if (material != nullptr) {
+      const int source_count = GPU_material_generated_source_count(material);
+      for (int i = 0; i < source_count; i++) {
+        if (const GPUMaterialGeneratedSource *src = GPU_material_generated_source_get(material, i))
+        {
+          generated_sources.add(src->filename, src);
+        }
+      }
+    }
+
+    Set<const GPUNodeGraphFunctionLink *> live_functions;
+    Set<StringRef> visited_sources;
+    auto mark_live = [&](GPUNodeGraphFunctionLink &funclink) {
+      if (!live_functions.add(&funclink)) {
+        return false;
+      }
+      if (funclink.mode == GPU_NODE_GRAPH_FUNCTION_LEGACY) {
+        gpu_nodes_tag(graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
+      }
+      else {
+        BLI_assert(funclink.mode == GPU_NODE_GRAPH_FUNCTION_MULTI_IO);
+        for (int output_index = 0; output_index < funclink.outputs_len; output_index++) {
+          gpu_nodes_tag(graph, funclink.outputs[output_index].outlink, GPU_NODE_TAG_FUNCTION);
+        }
+      }
+      return true;
+    };
+
+    auto scan_source_tree = [&](const StringRef root_filename) {
+      bool local_changed = false;
+      Vector<StringRef> src_stack;
+      src_stack.append(root_filename);
+      while (!src_stack.is_empty()) {
+        const StringRef filename = src_stack.pop_last();
+        if (!visited_sources.add(filename)) {
+          continue;
+        }
+        const GPUMaterialGeneratedSource *src = generated_sources.lookup_default(filename,
+                                                                                 nullptr);
+        if (src == nullptr) {
+          continue;
+        }
+        for (GPUNodeGraphFunctionLink &funclink : graph->material_functions) {
+          if (live_functions.contains(&funclink)) {
+            continue;
+          }
+          if (gpu_text_contains_identifier(src->content.c_str(), funclink.name) &&
+              mark_live(funclink))
+          {
+            local_changed = true;
+          }
+        }
+        for (const std::string &dep : src->dependencies) {
+          src_stack.append(dep);
+        }
+      }
+      return local_changed;
+    };
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (GPUNode &node : graph->nodes) {
+        if (node.tag == GPU_NODE_TAG_NONE) {
+          continue;
+        }
+        const bool is_npr_diff_wrapper = STRPREFIX(node.name, "npr_diffusion_");
+        bool unknown_dep_source = false;
+        if (node.dependency_name[0] != '\0') {
+          if (material != nullptr) {
+            if (scan_source_tree(StringRef(node.dependency_name))) {
+              changed = true;
+            }
+          }
+          else {
+            unknown_dep_source = true;
+          }
+        }
+        for (GPUNodeGraphFunctionLink &funclink : graph->material_functions) {
+          if (live_functions.contains(&funclink)) {
+            continue;
+          }
+          bool referenced = unknown_dep_source;
+          if (!referenced && is_npr_diff_wrapper && STREQ(node.name + 14, funclink.name)) {
+            referenced = true;
+          }
+          if (!referenced) {
+            for (const GPUInput &input : node.inputs) {
+              if (input.source == GPU_SOURCE_FUNCTION_CALL &&
+                  gpu_text_contains_identifier(input.function_call, funclink.name))
+              {
+                referenced = true;
+                break;
+              }
+            }
+          }
+          if (referenced && mark_live(funclink)) {
+            changed = true;
+          }
+        }
+      }
+    }
+
+    for (GPUNodeGraphFunctionLink *func_link = graph->material_functions.first(), *next = nullptr;
+         func_link != nullptr;
+         func_link = next)
+    {
+      next = func_link->next;
+      if (!live_functions.contains(func_link)) {
+        BLI_remlink(&graph->material_functions, func_link);
+        MEM_delete(func_link->input_types);
+        MEM_delete(func_link->outputs);
+        MEM_delete(func_link);
+      }
+    }
   }
 
   for (GPUNode *node = graph->nodes.first(), *next = nullptr; node; node = next) {

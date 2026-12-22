@@ -207,6 +207,13 @@ void BKE_appdir_folder_caches(char *path, const size_t path_maxncpy)
 {
   path[0] = '\0';
 
+  if (const char *env_cache = BLI_getenv("BLENDER_USER_CACHE")) {
+    if (env_cache[0] != '\0') {
+      BLI_path_join(path, path_maxncpy, env_cache, SEP_STR);
+      return;
+    }
+  }
+
   const GHOST_ISystemPaths *ghost_system_paths = GHOST_ISystemPaths::get();
   std::optional<std::string> caches_root_path = ghost_system_paths->getUserSpecialDir(
       GHOST_kUserSpecialDirCaches);

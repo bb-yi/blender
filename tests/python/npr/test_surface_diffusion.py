@@ -516,6 +516,31 @@ def main():
     for n in (dd_mix, dd_bsdf, dd_bump, dd_s2rgb, dd_dead, dd_active, dd_emit):
         tree.nodes.remove(n)
 
+    # Regression (bump upstream of diffusion): a pure height sub-function (Bump) feeding
+    # Principled NPR before Diffusion must stay outside the closure scope and preserve diffusion.
+    bu_noise = tree.nodes.new('ShaderNodeTexNoise')
+    bu_bump = tree.nodes.new('ShaderNodeBump')
+    bu_npr = tree.nodes.new('ShaderNodePrincipledNPR')
+    bu_diff = tree.nodes.new('ShaderNodeNPRSurfaceDiffusion')
+    bu_diff.inputs['Scale'].default_value = .15
+    for name, value in {'ambient_strength': 0, 'reflection_strength': 0,
+                        'highlight_strength': 0}.items():
+        next(s for s in bu_npr.inputs if s.identifier == name).default_value = value
+    tree.links.new(bu_noise.outputs['Fac'], bu_bump.inputs['Height'])
+    tree.links.new(bu_bump.outputs['Normal'], bu_npr.inputs['Normal'])
+    tree.links.new(step.outputs[0], next(s for s in bu_npr.inputs if s.identifier == 'base_color'))
+    connect(bu_npr.outputs[0])
+    bu_orig = render('bump_upstream_original')
+    tree.links.new(bu_npr.outputs[0], bu_diff.inputs['Shader'])
+    connect(bu_diff.outputs[0])
+    bu_diffused = render('bump_upstream_of_diffusion')
+    require(np.isfinite(bu_diffused).all(), 'Bump upstream of diffusion produced non-finite output')
+    bu_edge_gain = float(np.mean(bu_diffused[32:64, 44:48, 0] - bu_orig[32:64, 44:48, 0]))
+    print('NPR_DIFFUSION_DELTAS', 'bump_upstream_of_diffusion', {'edge_gain': bu_edge_gain}, flush=True)
+    require(bu_edge_gain > .015, 'Bump upstream of diffusion lost diffusion effect')
+    for n in (bu_diff, bu_npr, bu_bump, bu_noise):
+        tree.nodes.remove(n)
+
     tree.links.new(step.outputs[0], diffusion.inputs['Shader'])
     saved = render('before_save')
     bpy.ops.wm.save_as_mainfile(filepath=str(args.output_dir / 'surface_diffusion.blend'))

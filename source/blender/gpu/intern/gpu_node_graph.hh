@@ -309,7 +309,7 @@ GPUNodeLink *gpu_node_graph_clone_scope_subgraph(
     const Map<const GPUOutput *, int> &captured_param_indices,
     GPUNodeLink *root_link);
 void gpu_node_link_discard(GPUNodeLink *link);
-void gpu_node_graph_prune_unused(GPUNodeGraph *graph);
+void gpu_node_graph_prune_unused(GPUNodeGraph *graph, const GPUMaterial *material = nullptr);
 bool gpu_node_graph_capture_attributes(GPUNodeGraph &graph, Span<const GPUMaterialAttribute *> attributes);
 void gpu_node_graph_finalize_uniform_attrs(GPUNodeGraph *graph);
 

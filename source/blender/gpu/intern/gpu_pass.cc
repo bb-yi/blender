@@ -400,7 +400,7 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
                            bool optimize_graph)
 {
   GPUMaterialProfileTimer profile_codegen(GPUMaterialProfileStage::Codegen);
-  gpu_node_graph_prune_unused(graph);
+  gpu_node_graph_prune_unused(graph, material);
   if (GPU_material_flag_get(material, GPU_MATFLAG_HARDWARE_RAYCAST) && !optimize_graph) {
     Vector<UString> names;
     for (const GPUNode &node : graph->nodes) {
