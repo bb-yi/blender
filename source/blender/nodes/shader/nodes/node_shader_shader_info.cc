@@ -120,6 +120,25 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[1].link);
   }
 
+  /* Keep the same lighting resources across outputs. The direct light evaluator shares
+   * LIGHT_SHADER_TEXTURE_EVAL and its front-layer resources with GLSLLight helpers. */
+  GPU_material_flag_set(mat,
+                        GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SHADER_INFO |
+                            GPU_MATFLAG_GLSL_LIGHT_ACCESS);
+  const bool shadow_outputs = out[1].hasoutput || out[5].hasoutput || out[6].hasoutput;
+  const bool direct_outputs = out[0].hasoutput || out[3].hasoutput || out[4].hasoutput;
+  if (out[2].hasoutput && !direct_outputs && !shadow_outputs) {
+    /* Probe irradiance depends only on position and normal. Do not pull the light loop,
+     * shadow traces or their input subgraphs into an ambient-only evaluation. */
+    return GPU_link(mat,
+                    "node_shader_info_ambient",
+                    in[0].link,
+                    in[1].link,
+                    GPU_kernel_globals(),
+                    GPU_shading_data(),
+                    &out[2].link);
+  }
+
   const float shadow_mode = float(node->custom1);
   const int shadow_sample_count = (node->custom2 > 0) ?
                                       min_ii(node->custom2, stable_shadow_sample_max) :
@@ -130,7 +149,6 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
   const float smooth_self_shadow = float(
       (out[1].hasoutput || out[5].hasoutput) &&
       (storage == nullptr || !(storage->flag & SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW)));
-  const bool shadow_outputs = out[1].hasoutput || out[5].hasoutput || out[6].hasoutput;
   const bool cache_eligible = default_surface && shadow_outputs &&
                               node->custom1 == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED;
   const float cache_eligible_value = cache_eligible ? 1.0f : 0.0f;
@@ -147,12 +165,6 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
     hardware_shadow = GPU_constant(&native_shadow);
   }
 
-  /* Shader Info evaluates the same per-light custom color/attenuation cache used by GLSL
-   * Function's GLSLLight helpers. Keep the existing light-access create-info path enabled so
-   * ordinary Deferred materials receive LIGHT_SHADER_TEXTURE_EVAL and its front-layer resources. */
-  GPU_material_flag_set(mat,
-                        GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SHADER_INFO |
-                            GPU_MATFLAG_GLSL_LIGHT_ACCESS);
   if (out[5].hasoutput || out[6].hasoutput) {
     GPU_material_shader_info_shadow_classification_set(mat);
   }

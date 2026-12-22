@@ -422,12 +422,12 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
 
 #if defined(CREATE_INFO_eevee_LightprobeRenderData)
 float4 shader_info_ambient_lighting(KernelGlobals &kg, ShadingData &sd, float3 position,
-                                    float3 probe_bias_normal,
                                     float3 view_vector,
                                     float3 shading_normal)
 {
   /* Use the interpolated surface normal for probe lookup bias so smooth-shaded meshes do not
    * inherit face-normal stepping from the volume probe receiver path. */
+  float3 probe_bias_normal = shader_info_resolve_normal(kg, sd, sd.Ni);
   [[resource_table]] const eevee::LightprobeRenderData &lightprobes = resource_table_get(
       eevee::LightprobeRenderData);
   eevee::LightProbeSample probe_sample = lightprobes.load(
@@ -439,6 +439,26 @@ float4 shader_info_ambient_lighting(KernelGlobals &kg, ShadingData &sd, float3 p
 }
 #endif
 #endif /* !MAT_PT_SURFACE */
+
+[[node]]
+void node_shader_info_ambient(float3 position,
+                              float3 normal_in,
+                              [[resource_table]] KernelGlobals &kg,
+                              ShadingData &sd,
+                              out float4 ambient_lighting)
+{
+  /* The full node returns zero in depth passes without a hardware shadow request. */
+#if defined(GPU_FRAGMENT_SHADER) && !defined(MAT_PT_SURFACE) && !defined(MAT_DEPTH) && \
+    defined(CREATE_INFO_eevee_LightprobeRenderData) && \
+    (defined(MAT_DEFERRED) || defined(MAT_FORWARD) || defined(NPR_SHADER) || defined(MAT_BAKE_COLOR))
+  float3 shading_normal = shader_info_resolve_normal(kg, sd, normal_in);
+  const ViewMatrices view = kg.view_matrices_get(sd);
+  ambient_lighting = shader_info_ambient_lighting(
+      kg, sd, position, view.world_incident_vector(position), shading_normal);
+#else
+  ambient_lighting = float4(0.0f);
+#endif
+}
 
 [[node]]
 void node_shader_info(float3 position,
@@ -479,7 +499,6 @@ void node_shader_info(float3 position,
 #  endif
   float3 shading_normal = shader_info_resolve_normal(kg, sd, normal_in);
   float3 geometry_normal = shader_info_resolve_normal(kg, sd, sd.Ng);
-  float3 probe_bias_normal = shader_info_resolve_normal(kg, sd, sd.Ni);
   const ViewMatrices view = kg.view_matrices_get(sd);
   float3 view_vector = view.world_incident_vector(position);
   float safe_exponent = max(exponent, 1.0f);
@@ -547,7 +566,7 @@ void node_shader_info(float3 position,
 
 #  if defined(CREATE_INFO_eevee_LightprobeRenderData)
   ambient_lighting = shader_info_ambient_lighting(kg, sd,
-      position, probe_bias_normal, view_vector, shading_normal);
+      position, view_vector, shading_normal);
 #  else
   ambient_lighting = float4(0.0f);
 #  endif

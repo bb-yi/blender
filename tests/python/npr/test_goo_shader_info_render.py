@@ -334,6 +334,28 @@ def build_self_shadow_scene(output_name):
     make_light()
 
 
+def assert_ambient_only_matches_combined_outputs():
+    build_scene("Ambient Lighting", with_light=False)
+    bpy.context.scene.world.color = (0.2, 0.35, 0.5)
+    tree = bpy.data.objects["ShaderInfoPlane"].active_material.node_tree
+    info = find_node(tree, "ShaderNodeShaderInfo")
+    emission = find_node(tree, "ShaderNodeEmission")
+    standalone = sample_world_point(*render_image(), 0.0, 0.0)
+
+    # Shadow is one without lights. Consuming it switches back to the full light evaluator.
+    multiply = tree.nodes.new("ShaderNodeMixRGB")
+    multiply.blend_type = "MULTIPLY"
+    multiply.inputs[0].default_value = 1.0
+    tree.links.new(info.outputs["Ambient Lighting"], multiply.inputs[1])
+    tree.links.new(info.outputs["Shadow"], multiply.inputs[2])
+    tree.links.new(multiply.outputs[0], emission.inputs["Color"])
+    combined = sample_world_point(*render_image(), 0.0, 0.0)
+    assert min(standalone[:3]) > 0.01, standalone
+    assert max(abs(a - b) for a, b in zip(standalone[:3], combined[:3])) < 0.002, (
+        standalone, combined
+    )
+
+
 def assert_diffuse_response():
     build_scene("Diffuse Shading", with_light=True, with_blocker=False)
     lit_pixels, lit_width, lit_height = render_image()
@@ -670,6 +692,7 @@ def assert_blinn_phong_point_gradient_on_plane():
 
 assert hasattr(bpy.types, "ShaderNodeShaderInfo"), "ShaderNodeShaderInfo is not registered"
 
+assert_ambient_only_matches_combined_outputs()
 assert_diffuse_response()
 assert_light_shader_output_response()
 assert_light_shader_output_texture_response()

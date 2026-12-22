@@ -798,7 +798,11 @@ static bool surface_coverage_uses_lighting(const GPUNodeGraph &graph, const GPUM
     if (!visited.add(&node)) {
       return false;
     }
-    if (STR_ELEM(node.name, "node_shader_info", "node_shadow_raycast", "FOREACH_LIGHT_BEGIN")) {
+    if (STR_ELEM(node.name,
+                 "node_shader_info",
+                 "node_shader_info_ambient",
+                 "node_shadow_raycast",
+                 "FOREACH_LIGHT_BEGIN")) {
       return true;
     }
     if (node.dependency_name[0] != '\0') {
