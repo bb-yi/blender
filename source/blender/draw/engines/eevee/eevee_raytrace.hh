@@ -425,7 +425,8 @@ class RayTraceModule {
                                int2 extent,
                                bool from_prepass = false,
                                ForwardShadowReceivers *hit = nullptr,
-                               bool batch_deferred_tiles = false);
+                               bool batch_deferred_tiles = false,
+                               PassMain *pt_receivers = nullptr);
   void init();
 
   void sync();

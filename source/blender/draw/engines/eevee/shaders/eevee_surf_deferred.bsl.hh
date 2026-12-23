@@ -98,6 +98,7 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
                         float &out_depth,
                         ShadingData &sd)
 {
+  material_shadow_receiver_bounds(kg, frag_co.xy);
 #ifdef MAT_OUTLINE_SHELL_SELF_OCCLUSION
   if (outline_shell_self_occluded(interp.resource_id_raw, frag_co)) {
     gpu_discard_fragment();

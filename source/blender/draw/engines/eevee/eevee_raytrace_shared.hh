@@ -105,6 +105,9 @@ struct [[host_shared]] RayTraceData {
   struct ScreenThicknessParameters ray_thickness;
 };
 
+/* Material shadow replay uses phases 1 and 2 for hit collection and shading. */
+#define MATERIAL_SHADOW_PHASE_RECEIVER_BOUNDS 3
+
 enum [[host_shared]] eHardwareShadowHitFlag : uint32_t {
   SHADOW_TINT_HIT_FRONT_FACING = 1u << 0,
   SHADOW_TINT_HIT_SELF = 1u << 1,

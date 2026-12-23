@@ -1232,7 +1232,8 @@ void RayTraceModule::render_hardware_shadows(View &view,
                                              int2 extent,
                                              bool from_prepass,
                                              ForwardShadowReceivers *hit,
-                                             bool batch_deferred_tiles)
+                                             bool batch_deferred_tiles,
+                                             PassMain *pt_receivers)
 {
   bool &ready = hit ? hit->shadows_valid : hardware_shadow_ready_;
   ready = false;
@@ -1352,7 +1353,32 @@ void RayTraceModule::render_hardware_shadows(View &view,
     }
   }
 
-  int4 receiver_rect(int2(0), extent);
+  int4 capture_rect(int2(0), extent);
+  const bool measure_receivers = pt_receivers && hits_per_ray > 0 &&
+                                 !material_shadow_shaders_.is_empty();
+  if (measure_receivers) {
+    /* The tinted shadow kernels already accept sub-rectangles. Rasterize the same GBuffer
+     * draws without shading to bound their receivers, including displaced outline shells.
+     * Only the four counter words are needed until material hit collection starts. */
+    material_shadow_count_[0] = extent.x;
+    material_shadow_count_[1] = extent.y;
+    material_shadow_count_[2] = 0;
+    material_shadow_count_[3] = 0;
+    material_shadow_count_.push_update();
+    material_shadow_phase_ = MATERIAL_SHADOW_PHASE_RECEIVER_BOUNDS;
+    const draw::StorageOnlyDraw selection{material_shadow_shaders_, false};
+    inst_.manager->submit(*pt_receivers, view, &selection);
+    material_shadow_phase_ = 0;
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_BUFFER_UPDATE);
+    material_shadow_count_.read();
+    /* Include adjacent helper lanes for derivatives in material shaders. */
+    const int2 begin = math::max(int2(material_shadow_count_[0], material_shadow_count_[1]) - 1,
+                                 int2(0));
+    const int2 end = math::min(int2(material_shadow_count_[2], material_shadow_count_[3]) + 2,
+                               extent);
+    capture_rect = int4(begin, math::max(end - begin, int2(0)));
+  }
+  int4 receiver_rect;
   float influence_radius = 0.0f;
   Vector<GPUHardwareRaytraceLocalShadowLight, 32> local_lights;
   auto trace_locals = [&](const GPUHardwareRaytraceShadowTintCapture &tint) {
@@ -1451,7 +1477,10 @@ void RayTraceModule::render_hardware_shadows(View &view,
     if (light.hwrt_shadow_layer < 0) {
       continue;
     }
-    receiver_rect = int4(int2(0), extent);
+    receiver_rect = capture_rect;
+    if (receiver_rect.z == 0 || receiver_rect.w == 0) {
+      continue;
+    }
     influence_radius = 0.0f;
     /* Material queries can request arbitrary light visibility. Secondary and packed
      * receivers have their own world positions, independent of this camera's frustum. */
@@ -1668,10 +1697,12 @@ void RayTraceModule::render_hardware_shadows(View &view,
   if (log_perf) {
     std::fprintf(stderr,
                  "EEVEE HWRT primary_shadows lights=%d samples=%d success=%d submit_ms=%.3f receiver=%s "
-                 "tint_tiles=%d tint_readbacks=%d tint_overflows=%d tint_batches=%d\n",
+                 "tint_tiles=%d tint_readbacks=%d tint_overflows=%d tint_batches=%d "
+                 "bounds_readback=%d capture_rect=%d,%d,%d,%d\n",
                  traced, sample_count, int(success), (BLI_time_now_seconds() - start) * 1000.0,
                  hit ? "forward" : from_prepass ? "prepass" : "gbuffer",
-                 tint_tiles, tint_readbacks, tint_overflows, tint_batches);
+                 tint_tiles, tint_readbacks, tint_overflows, tint_batches,
+                 int(measure_receivers), UNPACK4(capture_rect));
   }
 }
 

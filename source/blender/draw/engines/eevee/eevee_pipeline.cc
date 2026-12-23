@@ -2147,6 +2147,7 @@ template<typename F> void DeferredLayerBase::npr_pass_sync(Instance &inst, F cal
 void DeferredLayer::begin_sync(bool refraction_layer)
 {
   has_hardware_shadow_surface_ = false;
+  can_bound_shadow_receivers_ = true;
   has_outline_ = false;
   has_prepass_ = false;
   has_stencil_ = false;
@@ -2655,8 +2656,11 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat,
   }
   PassMain::Sub *pass = get_gbuffer_subpass(draw_state, gpumat, uses_hybrid_pipeline);
   PassMain::Sub *material_pass = &pass->sub(GPU_material_get_name(gpumat));
-  has_hardware_shadow_surface_ |= bind_shader_info_hardware_shadow(
-      inst_, *material_pass, GPU_pass_shader_get(GPU_material_get_pass(gpumat)));
+  gpu::Shader *shader = GPU_pass_shader_get(GPU_material_get_pass(gpumat));
+  if (bind_shader_info_hardware_shadow(inst_, *material_pass, shader)) {
+    has_hardware_shadow_surface_ = true;
+    can_bound_shadow_receivers_ &= GPU_shader_get_ssbo_binding(shader, "material_shadow_count") >= 0;
+  }
   bind_npr_shadow_surface(*material_pass, inst_, GPU_material_principled_npr_v2_has(gpumat));
   if (GPU_material_has_node_shadow_cache(gpumat)) {
     inst_.shadows.bind_node_cache(*material_pass, gpumat);
@@ -2766,6 +2770,8 @@ PassMain::Sub *DeferredLayer::npr_add(blender::Material *blender_mat, GPUMateria
   }
   const bool needs_shadow = bind_shader_info_hardware_shadow(inst_, *material_pass, shader);
   has_hardware_shadow_surface_ |= inst_.path_tracing.enabled() && needs_shadow;
+  /* The later NPR pass may have receivers absent from the GBuffer draw. */
+  can_bound_shadow_receivers_ &= !needs_shadow;
   if (GPU_material_flag_get(gpumat, GPU_MATFLAG_NPR_REFRACTION)) {
     material_pass->push_constant("npr_background_resolved", &npr_background_resolved_);
   }
@@ -2905,8 +2911,20 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   const bool trace_before_material = has_hardware_shadow_surface_ &&
                                      inst_.raytracing.use_hardware_shadows();
   if (trace_before_material) {
-    inst_.raytracing.render_hardware_shadows(
-        render_view, rb.depth_tx, extent, true, nullptr, /*batch_deferred_tiles=*/true);
+    const bool bound_receivers = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                                 inst_.path_tracing.enabled() && can_bound_shadow_receivers_ &&
+                                 world_surface_prepass_ps_.is_empty() &&
+                                 !(inst_.pipelines.data.draw_context & world_surface_capture_mask);
+    if (bound_receivers) {
+      GPU_framebuffer_bind(inst_.pipelines.forward.gbuffer_framebuffer(gbuffer_fb));
+    }
+    inst_.raytracing.render_hardware_shadows(render_view,
+                                             rb.depth_tx,
+                                             extent,
+                                             true,
+                                             nullptr,
+                                             /*batch_deferred_tiles=*/true,
+                                             bound_receivers ? &gbuffer_ps_ : nullptr);
     if (*inst_.raytracing.hardware_shadow_ready()) {
       shader_info_hardware_shadow_layers_ = inst_.lights.hardware_shadow_layer_count();
     }

@@ -125,6 +125,7 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
                       float &out_depth,
                       ShadingData &sd)
 {
+  material_shadow_receiver_bounds(kg, frag_co.xy);
   draw::ID id{interp.resource_id_raw};
   const uint resource_id = id.resource_id<1>();
 

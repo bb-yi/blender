@@ -685,6 +685,9 @@ class DeferredLayer : DeferredLayerBase {
  private:
   Instance &inst_;
 
+  /* Every shadow texture reader must participate in the bounds pass. */
+  bool can_bound_shadow_receivers_ = true;
+
   static constexpr int max_lighting_tile_count_ = 128 * 128;
 
   /* Evaluate all light objects contribution. */

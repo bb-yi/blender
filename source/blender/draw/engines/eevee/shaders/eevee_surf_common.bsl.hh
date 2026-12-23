@@ -36,6 +36,23 @@ void material_surface_cull_discard(bool front_face)
 
 namespace eevee {
 
+/* Bounds-only replay precedes both hit collection and material evaluation. */
+void material_shadow_receiver_bounds(KernelGlobals &kg, float2 frag_co)
+{
+#if defined(GPU_FRAGMENT_SHADER)
+  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
+    if (kg.material_shadow.material_shadow_phase == MATERIAL_SHADOW_PHASE_RECEIVER_BOUNDS) {
+      uint2 pixel = uint2(frag_co);
+      atomicMin(kg.material_shadow.material_shadow_count[0], pixel.x);
+      atomicMin(kg.material_shadow.material_shadow_count[1], pixel.y);
+      atomicMax(kg.material_shadow.material_shadow_count[2], pixel.x);
+      atomicMax(kg.material_shadow.material_shadow_count[3], pixel.y);
+      gpu_discard_fragment();
+    }
+  }
+#endif
+}
+
 /* Common interface */
 struct VertOutCommon {
   /* World Position. */
