@@ -355,7 +355,7 @@ float2 render_info_samples()
 
 float3 coordinate_incoming(KernelGlobals &kg, const ShadingData &sd, float3 P)
 {
-#ifdef MAT_HIT_EVAL
+#ifdef MAT_SHADOW_TINT
   return safe_normalize(sd.hit_view_origin - P);
 #else
   return kg.view_matrices_get(sd).world_incident_vector(P);
@@ -1531,6 +1531,23 @@ float2 gbuffer_world_camera_uv(KernelGlobals &kg, const ShadingData &sd)
 }
 #endif
 
+#ifdef MAT_HIT_EVAL
+/* Project homogeneous clip coordinates continuously onto [0, 1]^2 using the L-infinity norm of
+ * (clip.x, clip.y, clip.w). Inside the camera frustum (clip.w >= max(|clip.x|, |clip.y|)) this
+ * matches standard perspective/orthographic division (clip.xy / clip.w); outside the frustum and
+ * behind the camera (clip.w <= 0) it stays bounded, preserves camera right/up orientation, and
+ * avoids both the clip.w == 0 pole and any clip.xy == 0 step discontinuity. */
+float hit_eval_clip_denom(float4 clip)
+{
+  return max(max(abs(clip.x), abs(clip.y)), max(abs(clip.w), 1.0e-5f));
+}
+
+float2 hit_eval_clip_to_screen_xy(float4 clip)
+{
+  return (clip.xy / hit_eval_clip_denom(clip)) * 0.5f + 0.5f;
+}
+#endif
+
 Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, float3 N)
 {
   const ViewMatrices view = kg.view_matrices_get(sd);
@@ -1572,7 +1589,12 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
       }
       else {
         const ViewMatrices view = kg.view_matrices_get(sd);
+#ifdef MAT_HIT_EVAL
+        const float4 clip = view.point_world_to_homogenous(P);
+        coords.screen.xy = hit_eval_clip_to_screen_xy(clip);
+#else
         coords.screen.xy = view.point_world_to_screen(P).xy;
+#endif
         coords.screen.xy = coords.screen.xy * cam.uv_scale + cam.uv_bias;
       }
     }

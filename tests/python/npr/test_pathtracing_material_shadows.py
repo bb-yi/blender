@@ -82,14 +82,17 @@ def run(directory):
         scene.collection.objects.link(layer)
     for method in ('DITHERED', 'BLENDED'):
         receiver.surface_render_method = method
-        for angle, radius in ((0.02, 0.0), (0.0, 0.02)):
+        # The larger stack fills the shared hit list and exercises tile retries. Verify
+        # each row through the transmission bands, including splits and the final tile.
+        for angle, radius, size in ((0.02, 0.0, 768), (0.0, 0.02, 96)):
+            scene.render.resolution_x = scene.render.resolution_y = size
             sun.data.angle = angle
             point.data.shadow_soft_size = radius
             pixels, _ = render_mask(scene, directory / 'stack.exr')
-            samples = pixels[48, [24, 60, 84], :3]
-            print('PT_MIXED_SHADOWS', method, sun.data.angle, samples, flush=True)
+            samples = pixels[:, [size // 4, size * 5 // 8, size * 7 // 8], :3]
+            print('PT_MIXED_SHADOWS', method, sun.data.angle, samples[size // 2], flush=True)
             expected = [[value ** 5, 1, value ** 5] for value in (1.0, 0.625, 0.875)]
-            np.testing.assert_allclose(samples, expected, atol=0.015)
+            np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape), atol=0.015)
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
 
 

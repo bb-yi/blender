@@ -61,6 +61,7 @@ static int node_gpu(
   auto &model_view = GPU_node_get_output(*node, out, "Model View");
   auto &model_view_projection = GPU_node_get_output(*node, out, "Model View Projection");
   if (model_view.hasoutput || model_view_projection.hasoutput) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
     if (!GPU_link(mat,
                   "node_model_view_matrices",
                   forward.link,

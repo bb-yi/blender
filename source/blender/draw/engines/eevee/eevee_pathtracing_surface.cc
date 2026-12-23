@@ -18,11 +18,14 @@ namespace blender::eevee {
 
 GPUMaterial *PathTracingModule::surface_shader_get(blender::Material *material)
 {
-  if (!enabled_ || skip_sync_) {
+  if (!enabled_ || (skip_sync_ && !refresh_view_surfaces_)) {
     return nullptr;
   }
-  const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
+  SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
   if (!entry || !entry->record.surface_grid.z) {
+    return nullptr;
+  }
+  if (skip_sync_ && !entry->view_dependent) {
     return nullptr;
   }
   const bool deferred = inst_.is_viewport() && !inst_.is_viewport_image_render;
@@ -37,6 +40,9 @@ GPUMaterial *PathTracingModule::surface_shader_get(blender::Material *material)
   inst_.telemetry.material_sync_add(
       status == GPU_MAT_QUEUED, false, false, status == GPU_MAT_FAILED, material->id.name + 2);
   if (status == GPU_MAT_SUCCESS) {
+    if (!skip_sync_ && GPU_material_flag_get(shader, GPU_MATFLAG_VIEW_DEPENDENT)) {
+      entry->view_dependent = true;
+    }
     inst_.manager->register_material_resources(shader);
     return shader;
   }
@@ -55,6 +61,33 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
                                      gpu::Batch *batch,
                                      GPUMaterial *material)
 {
+  if (skip_sync_) {
+    if (!refresh_view_surfaces_ || !GPU_material_flag_get(material, GPU_MATFLAG_VIEW_DEPENDENT)) {
+      return;
+    }
+    for (const int i : IndexRange(handle.instances_count())) {
+      const SyncedSurfaceObject *obj = surface_object_map_.lookup_ptr(draw::ObjectKey(handle, i));
+      if (!obj) {
+        continue;
+      }
+      const ObjectGeometry *geometry = geometry_.lookup_ptr(obj->mesh);
+      if (!geometry || slot >= geometry->material_triangles.size()) {
+        continue;
+      }
+      const uint count = geometry->material_triangles[slot];
+      if (!count) {
+        continue;
+      }
+      const uint index = obj->material_offset + slot;
+      if (index >= materials_.size() || !materials_[index].surface_grid.y ||
+          !(materials_[index].surface_grid.z & PT_SURFACE_VIEW_DEPENDENT))
+      {
+        continue;
+      }
+      surface_batches_.append({batch, material, handle.res_handle.sub_handle(i).index(), index, count});
+    }
+    return;
+  }
   if (sync_mesh_instance_ < 0 || sync_mesh_instance_ >= instances_.size()) {
     return;
   }
@@ -92,6 +125,10 @@ void PathTracingModule::allocate_surfaces()
     const bool two_sided = GPU_material_flag_get(entry.material, GPU_MATFLAG_BACKFACING);
     if (two_sided) {
       grid.z |= PT_SURFACE_TWO_SIDED;
+    }
+    if (GPU_material_flag_get(entry.material, GPU_MATFLAG_VIEW_DEPENDENT)) {
+      grid.z |= PT_SURFACE_VIEW_DEPENDENT;
+      has_view_dependent_surfaces_ = true;
     }
     minimum += uint64_t(entry.triangles) * (two_sided ? 2u : 1u);
   }
@@ -151,7 +188,9 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
   if (surface_batches_.is_empty()) {
     return;
   }
-  constexpr int extent = surface_extent;
+  /* The framebuffer has no attachments. A 2x2 derivative quad per sample needs
+   * additional raster space, but the triangular sample storage stays unchanged. */
+  const int extent = has_view_dependent_surfaces_ ? 2 * surface_extent : surface_extent;
   bool topology_changed = false;
   gpu::FrameBuffer *previous = GPU_framebuffer_active_get();
   surface_fb_.ensure(GPU_ATTACHMENT_NONE);
@@ -181,7 +220,17 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
     surface_pass_.push_constant("pt_surface_offset", int(grid.x));
     surface_pass_.push_constant("pt_surface_resource", int(entry.resource));
     surface_pass_.push_constant("pt_surface_side", int(grid.y));
-    surface_pass_.push_constant("pt_surface_columns", extent / int(grid.y));
+    int pitch = 1;
+    if (grid.z & PT_SURFACE_VIEW_DEPENDENT) {
+      for (const GPUMaterialTexture &texture : GPU_material_textures(entry.material)) {
+        if (texture.sampler_state.filtering & GPU_SAMPLER_FILTERING_MIPMAP) {
+          pitch = 2;
+          break;
+        }
+      }
+    }
+    surface_pass_.push_constant("pt_surface_pitch", pitch);
+    surface_pass_.push_constant("pt_surface_columns", extent / (pitch * int(grid.y)));
     surface_pass_.push_constant("pt_surface_pixel_size", float2(2.0f / float(extent)));
     surface_pass_.push_constant("hit_eval_index_start", int(entry.batch->elem->index_start_get()));
     const int sides = (grid.z & PT_SURFACE_TWO_SIDED) ? 2 : 1;
@@ -201,7 +250,16 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
   if (previous) {
     GPU_framebuffer_bind(previous);
   }
-  /* Reuse the result across viewport navigation and all samples of this sync. */
+  const CameraData &cam = inst_.camera.data_get();
+  last_surface_viewmat_ = cam.viewmat;
+  last_surface_winmat_ = cam.winmat;
+  last_surface_uv_scale_ = cam.uv_scale;
+  last_surface_uv_bias_ = cam.uv_bias;
+  last_surface_film_extent_ = inst_.film.film_extent_get();
+  last_surface_render_extent_ = inst_.film.render_extent_original_get();
+  has_surface_view_ = true;
+  refresh_view_surfaces_ = false;
+  /* No batch or shader pointer may survive the draw manager's current sync. */
   surface_batches_.clear();
 }
 

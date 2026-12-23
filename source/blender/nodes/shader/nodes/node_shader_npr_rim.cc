@@ -48,6 +48,9 @@ static int node_gpu(GPUMaterial *mat, bNode *node, bNodeExecData *, GPUNodeStack
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[2].link);
   }
   const Material *material = GPU_material_get_material(mat);
+  if (node->custom1 == 0) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
+  }
   float supported = !material || material->surface_render_method != MA_SURFACE_METHOD_FORWARD;
   if (node->custom1 == 1 && supported) {
     GPU_material_hiz_data_set(mat);

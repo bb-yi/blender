@@ -56,6 +56,9 @@ static int node_shader_gpu_tex_coord(GPUMaterial *mat,
   if (out[1].hasoutput || out[6].hasoutput) {
     GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
   }
+  if (out[4].hasoutput || out[5].hasoutput || out[6].hasoutput) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
+  }
 
   GPU_stack_link(mat,
                  node,

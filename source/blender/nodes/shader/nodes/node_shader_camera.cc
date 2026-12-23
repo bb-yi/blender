@@ -51,6 +51,7 @@ static int gpu_shader_camera(GPUMaterial *mat,
                              GPUNodeStack *in,
                              GPUNodeStack *out)
 {
+  GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
   return GPU_stack_link(mat, node, "camera", in, out, GPU_kernel_globals(), GPU_shading_data());
 }
 

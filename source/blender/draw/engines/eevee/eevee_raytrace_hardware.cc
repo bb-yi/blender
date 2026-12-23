@@ -1473,14 +1473,21 @@ void RayTraceModule::render_hardware_shadows(View &view,
                              light.hwrt_shadow_size;
     const int samples = radius > 1.0e-6f ? sample_count : 1;
     const size_t record_bytes = sizeof(HardwareShadowTintHit) + sizeof(uint);
+    /* For a complex mesh, triangle count says little about the number of transparent
+     * surfaces crossed. Size the first traversal for entry and exit, sharing the hit
+     * list across all rays. This is a packing estimate, not a per-ray limit. Dense
+     * tiles still use the measured overflow count and are retraced below. */
+    const int packed_hits = replay_capacity_proven ? hits_per_ray : 2;
     const size_t bytes_per_pixel =
-        samples * (sizeof(HardwareShadowTintRay) + hits_per_ray * record_bytes);
+        samples * (sizeof(HardwareShadowTintRay) + packed_hits * record_bytes);
     const size_t budget = std::min<size_t>(128u * 1024u * 1024u, GPU_max_storage_buffer_size());
     const int tile_pixels = int(std::max<size_t>(budget / bytes_per_pixel, 1));
     const int tile_width = std::min(receiver_rect.z, tile_pixels);
     const int tile_height = std::min(receiver_rect.w, std::max(tile_pixels / tile_width, 1));
     const int ray_capacity = tile_width * tile_height * samples;
-    int hit_capacity = ray_capacity * hits_per_ray;
+    /* Give smaller views the unused space in the tile budget for deeper layers. */
+    const size_t hit_budget = budget - ray_capacity * sizeof(HardwareShadowTintRay);
+    int hit_capacity = std::min(ray_capacity * hits_per_ray, int(hit_budget / record_bytes));
     shadow_tint_hits_.ensure_capacity(hit_capacity);
     shadow_tint_rays_.ensure_capacity(ray_capacity);
     Vector<int4> tiles;
@@ -1533,7 +1540,9 @@ void RayTraceModule::render_hardware_shadows(View &view,
           shadow_tint_batch_rays_.reset();
         }
       }
-      shadow_tint_tile_overflow_.resize(tiles.size());
+      if (tiles.size() > shadow_tint_tile_overflow_.size()) {
+        shadow_tint_tile_overflow_.resize(tiles.size());
+      }
       for (int index = int(tiles.size()) - 1; index >= 0 && success;) {
         GPUHardwareRaytraceShadowTintCapture captures[2] = {prepare_tile(tiles[index])};
         int count = 1;

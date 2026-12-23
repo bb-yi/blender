@@ -230,7 +230,7 @@ int node_gpu_v2(GPUMaterial *mat, bNode *node, GPUNodeStack *in, GPUNodeStack *o
              &tangent.link);
   }
 
-  GPU_material_flag_set(mat, GPU_MATFLAG_GLSL_LIGHT_ACCESS);
+  GPU_material_flag_set(mat, GPU_MATFLAG_GLSL_LIGHT_ACCESS | GPU_MATFLAG_VIEW_DEPENDENT);
   if (storage.shadow_mode == SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY ||
       storage.shadow_mode == SHD_PRINCIPLED_NPR_SHADOW_SELF_ONLY)
   {

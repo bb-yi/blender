@@ -8,7 +8,8 @@
 #include "eevee_geom_hit_eval.bsl.hh"
 
 void hit_eval_shadow_tint(KernelGlobals &kg, ShadingData &sd, uint hit_index, float2 footprint);
-void hit_eval_pt_surface(KernelGlobals &kg, ShadingData &sd, uint triangle, uint side);
+void hit_eval_pt_surface(
+    KernelGlobals &kg, ShadingData &sd, uint triangle, uint side, int2 local, uint pitch);
 
 namespace eevee {
 
@@ -23,7 +24,8 @@ struct PTSurfaceResources {
 {
   ShadingData sd = {};
   sd.frag_co = frag_co;
-  hit_eval_pt_surface(kg, sd, interp.triangle, interp.side);
+  const int2 local = int2(floor(frag_co.xy)) - interp.origin;
+  hit_eval_pt_surface(kg, sd, interp.triangle, interp.side, local, interp.pitch);
 }
 
 struct ShadowTintResources {

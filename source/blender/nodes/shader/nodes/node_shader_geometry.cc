@@ -36,9 +36,12 @@ static int node_shader_gpu_geometry(GPUMaterial *mat,
   if (out[5].hasoutput) {
     GPU_material_flag_set(mat, GPU_MATFLAG_BARYCENTRIC);
   }
-    if (out[6].hasoutput) {
-      GPU_material_flag_set(mat, GPU_MATFLAG_BACKFACING);
-    }
+  if (out[6].hasoutput) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_BACKFACING);
+  }
+  if (out[4].hasoutput) {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
+  }
   if (out[1].hasoutput || out[2].hasoutput || out[3].hasoutput) {
     GPU_material_npr_features_add(mat, GPU_MAT_NPR_SURFACE_NORMAL);
   }

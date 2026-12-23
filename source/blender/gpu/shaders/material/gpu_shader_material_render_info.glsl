@@ -24,8 +24,8 @@ void node_render_info([[resource_table]] KernelGlobals &kg, ShadingData &sd, out
   float2 extent = max(float2(width, height), float2(1.0f));
   pixel_size = float3(1.0f / extent, 0.0f);
 #ifdef GPU_FRAGMENT_SHADER
-#  ifdef MAT_PT_SURFACE
-  /* The surface cache is rasterized in triangle space, not in camera pixels. */
+#  ifdef MAT_HIT_EVAL
+  /* Both shadow replay and PT surface evaluation rasterize proxy geometry. */
   float3 frag = sd.frag_co.xyz;
 #  else
   float3 frag = gl_FragCoord.xyz;

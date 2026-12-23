@@ -140,6 +140,20 @@ class PathTracingModule {
     uint triangles;
   };
   Vector<SurfaceBatch> surface_batches_;
+  struct SyncedSurfaceObject {
+    const Mesh *mesh = nullptr;
+    uint material_offset = 0;
+  };
+  Map<draw::ObjectKey, SyncedSurfaceObject> surface_object_map_;
+  bool has_view_dependent_surfaces_ = false;
+  bool refresh_view_surfaces_ = false;
+  bool has_surface_view_ = false;
+  float4x4 last_surface_viewmat_ = float4x4::identity();
+  float4x4 last_surface_winmat_ = float4x4::identity();
+  float2 last_surface_uv_scale_ = float2(1.0f);
+  float2 last_surface_uv_bias_ = float2(0.0f);
+  int2 last_surface_film_extent_ = int2(0);
+  int2 last_surface_render_extent_ = int2(0);
   uint64_t surface_compile_generation_ = 0;
   bool surface_compile_pending_ = false;
   int sync_mesh_instance_ = -1;
@@ -320,6 +334,7 @@ class PathTracingModule {
     std::string name;
     bool is_fallback = false;
     bool has_ray_surface = false;
+    bool view_dependent = false;
   };
   Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
   gpu::Texture *world_env_gpu_tx_ = nullptr;

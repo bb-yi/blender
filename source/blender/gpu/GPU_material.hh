@@ -161,6 +161,8 @@ enum eGPUMaterialFlag : uint64_t {
   GPU_MATFLAG_DECAL_RECEIVER = (1ull << 44),
   /** The generated graph uses the Backfacing output of Geometry. */
   GPU_MATFLAG_BACKFACING = (1ull << 45),
+  /** The generated graph depends on camera/view matrices or screen coordinates. */
+  GPU_MATFLAG_VIEW_DEPENDENT = (1ull << 46),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),

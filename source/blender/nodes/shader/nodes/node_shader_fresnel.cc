@@ -29,6 +29,7 @@ static int node_shader_gpu_fresnel(GPUMaterial *mat,
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[1].link);
   }
 
+  GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
   return GPU_stack_link(
       mat, node, "node_fresnel", in, out, GPU_kernel_globals(), GPU_shading_data());
 }

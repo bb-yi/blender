@@ -1237,7 +1237,7 @@ static int node_gpu(GPUMaterial *mat,
   if (!in[SOCK_NORMAL].link) {
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[SOCK_NORMAL].link);
   }
-  GPU_material_flag_set(mat, GPU_MATFLAG_GLSL_LIGHT_ACCESS);
+  GPU_material_flag_set(mat, GPU_MATFLAG_GLSL_LIGHT_ACCESS | GPU_MATFLAG_VIEW_DEPENDENT);
 
   const bool any_output = out[0].hasoutput || out[1].hasoutput || out[2].hasoutput;
   if (storage.shadow_mode == SHD_PRINCIPLED_NPR_SHADOW_CAST_ONLY && any_output) {

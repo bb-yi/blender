@@ -12,11 +12,14 @@ namespace eevee {
 struct PTSurfaceInterp {
   [[flat]] uint triangle;
   [[flat]] uint side;
+  [[flat]] int2 origin;
+  [[flat]] uint pitch;
 };
 
 struct PTSurfaceVertexResources {
   [[push_constant]] uint pt_surface_side;
   [[push_constant]] uint pt_surface_columns;
+  [[push_constant]] uint pt_surface_pitch;
   [[push_constant]] float2 pt_surface_pixel_size;
 };
 
@@ -30,11 +33,14 @@ struct PTSurfaceVertexResources {
   const uint index = uint(vertex_id) / 3u;
   const uint corner = uint(vertex_id) % 3u;
   const uint2 cell = uint2(index % srt.pt_surface_columns, index / srt.pt_surface_columns);
-  const float edge = float(srt.pt_surface_side) + 0.5f;
+  const uint width = srt.pt_surface_side * srt.pt_surface_pitch;
+  const float edge = float(width) + 0.5f;
   const float2 offset = float2(corner == 1u ? edge : 0.0f, corner == 2u ? edge : 0.0f);
   interp.triangle = index;
   interp.side = srt.pt_surface_side;
-  out_position = float4((float2(cell * interp.side) + offset) * srt.pt_surface_pixel_size - 1.0f,
+  interp.origin = int2(cell * width);
+  interp.pitch = srt.pt_surface_pitch;
+  out_position = float4((float2(interp.origin) + offset) * srt.pt_surface_pixel_size - 1.0f,
                         0.0f, 1.0f);
 }
 

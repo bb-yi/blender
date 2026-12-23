@@ -37,6 +37,11 @@ static int node_shader_gpu_render_info(GPUMaterial *mat,
                                        GPUNodeStack *in,
                                        GPUNodeStack *out)
 {
+  if (out[0].hasoutput || out[1].hasoutput || out[2].hasoutput || out[3].hasoutput ||
+      out[6].hasoutput || out[7].hasoutput || out[8].hasoutput)
+  {
+    GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
+  }
   return GPU_stack_link(mat, node, "node_render_info", in, out, GPU_kernel_globals(), GPU_shading_data());
 }
 

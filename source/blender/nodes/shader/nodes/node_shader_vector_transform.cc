@@ -131,6 +131,9 @@ static int gpu_shader_vect_transform(GPUMaterial *mat,
       nodeprop->convert_from, nodeprop->convert_to, nodeprop->type);
 
   if (func_name) {
+    if (ELEM(SHD_VECT_TRANSFORM_SPACE_CAMERA, nodeprop->convert_from, nodeprop->convert_to)) {
+      GPU_material_flag_set(mat, GPU_MATFLAG_VIEW_DEPENDENT);
+    }
     /* For cycles we have inverted Z */
     /* TODO: pass here the correct matrices */
     if (nodeprop->convert_from == SHD_VECT_TRANSFORM_SPACE_CAMERA &&

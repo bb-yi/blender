@@ -1571,6 +1571,10 @@ bool PathTracingModule::init()
     /* The geometry cache and both triangle buffers survive a mode switch. Object sync
      * validates their topology, attributes and membership when PT is selected again. */
     surface_compile_pending_ = false;
+    surface_object_map_.clear();
+    has_view_dependent_surfaces_ = false;
+    refresh_view_surfaces_ = false;
+    has_surface_view_ = false;
     prev_composed_valid_ = false;
     history_.nrd_session_started = false;
     components_history_valid_ = false;
@@ -1677,6 +1681,18 @@ void PathTracingModule::begin_sync()
   data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 
   if (skip_sync_) {
+    const CameraData &cam = inst_.camera.data_get();
+    refresh_view_surfaces_ = has_view_dependent_surfaces_ &&
+                             (!has_surface_view_ ||
+                              cam.viewmat != last_surface_viewmat_ ||
+                              cam.winmat != last_surface_winmat_ ||
+                              cam.uv_scale != last_surface_uv_scale_ ||
+                              cam.uv_bias != last_surface_uv_bias_ ||
+                              inst_.film.film_extent_get() != last_surface_film_extent_ ||
+                              inst_.film.render_extent_original_get() != last_surface_render_extent_);
+    if (refresh_view_surfaces_) {
+      surface_batches_.clear();
+    }
     if (surface_compile_pending_) {
       inst_.materials.queued_shaders_count++;
     }
@@ -1971,6 +1987,9 @@ void PathTracingModule::begin_sync()
   instances_.clear();
   active_meshes_.clear();
   surface_batches_.clear();
+  surface_object_map_.clear();
+  has_view_dependent_surfaces_ = false;
+  refresh_view_surfaces_ = false;
   instance_meshes_.clear();
   primitives_dirty_ = !prim_buf_valid_;
   mat_tex_list_.clear();
@@ -2226,7 +2245,9 @@ bool PathTracingModule::ray_surface_get(const blender::Material *material,
     thin = (ray.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
     transparent = (ray.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u;
     dynamic_alpha = ray.tex_indices1.y >= 0 || ray.tex_indices1.z >= 0;
-    dynamic_color = ray.tex_indices0.x >= 0 && transparent;
+    /* A procedural Ray Surface can have varying tint without a direct image.
+     * Match the raster path's decision to replay that graph at the shadow hit. */
+    dynamic_color = transparent && (ray.tex_indices0.x >= 0 || (ray.surface_grid.z & 1u));
   }
   else {
     /* Resolve only the shadow closure. Raster views never allocate a PT scene or texture atlas. */
@@ -2891,9 +2912,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         (BLI_time_now_seconds() - materials_end) * 1000.0);
   }
 
-  sync_mesh_instance_ = int(instances_.size());
   /* Hit shaders address a contiguous slot table. Only evaluated surfaces carry per-instance
    * offsets (e.g. Object Info, world position). Keep plain BSDF tables shared. */
+  sync_mesh_instance_ = int(instances_.size());
   if (has_surface_samples && ob_ref.instances_count() > 1) {
     const int64_t total = material_base + int64_t(ob_ref.instances_count()) * material_slot_count;
     materials_.reserve(total);
@@ -2956,6 +2977,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
     }
     instances_.append(instance);
+    if (has_surface_samples) {
+      surface_object_map_.add_overwrite(
+          history_key, SyncedSurfaceObject{mesh, instance.material_offset});
+    }
 
     if (!light_slots.is_empty() && (vis_mask & (PT_RAY_DIFFUSE | PT_RAY_GLOSSY))) {
       mesh_light_instances_.append(MeshLightInstance{instance_id, light_slots});
@@ -3944,7 +3969,7 @@ void PathTracingModule::render(draw::View &view,
     }
   }
 
-  evaluate_surfaces(view);
+  evaluate_surfaces(main_view);
 
   /* NRD requires non-jittered projection matrices. The main view is the unjittered one.
    * Blender's winmat uses OpenGL [-1,1] depth; NRD expects DirectX/Vulkan [0,1]. Convert

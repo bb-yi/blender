@@ -31,7 +31,8 @@ float4 closure_to_rgba(KernelGlobals /*kg*/, ShadingData & /*sd*/, Closure /*cl*
 
 float3 hit_eval_barycentric_expand(float2 barycentric_coords)
 {
-  return float3(max(0.0f, 1.0f - barycentric_coords.x - barycentric_coords.y),
+  /* Derivative helpers outside an edge must extrapolate the same affine field. */
+  return float3(1.0f - barycentric_coords.x - barycentric_coords.y,
                 barycentric_coords.x,
                 barycentric_coords.y);
 }
@@ -105,26 +106,29 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
 
   const ObjectMatrices obj = kg.object_matrices_get(sd);
   const ObjectInfos ob_infos = kg.object_infos_get(sd);
-#ifdef MAT_SHADOW_TINT
-  [[resource_table]] const eevee::Uniform &shadow_uniform = resource_table_get(eevee::Uniform);
-  const ViewMatrices view = kg.view_matrices_get(sd);
-  const float4 clip0 = view.point_world_to_homogenous(obj.point_object_to_world(pos0));
-  const float4 clip1 = view.point_world_to_homogenous(obj.point_object_to_world(pos1));
-  const float4 clip2 = view.point_world_to_homogenous(obj.point_object_to_world(pos2));
-  const float4 center = clip0 * barycentric.x + clip1 * barycentric.y + clip2 * barycentric.z;
-  if (abs(center.w) > 1.e-8f) {
-    const float2 ndc = center.xy / center.w;
-    const float2 scale = 0.5f * float2(shadow_uniform.uniform_buf.film.render_extent) / center.w;
-    const float2 edge1 = ((clip1.xy - clip0.xy) - ndc * (clip1.w - clip0.w)) * scale;
-    const float2 edge2 = ((clip2.xy - clip0.xy) - ndc * (clip2.w - clip0.w)) * scale;
+  [[resource_table]] const eevee::Uniform &hit_uniform = resource_table_get(eevee::Uniform);
+  if (any(notEqual(footprint, float2(0.0f)))) {
+    const ViewMatrices view = kg.view_matrices_get(sd);
+    const float4 clip0 = view.point_world_to_homogenous(obj.point_object_to_world(pos0));
+    const float4 clip1 = view.point_world_to_homogenous(obj.point_object_to_world(pos1));
+    const float4 clip2 = view.point_world_to_homogenous(obj.point_object_to_world(pos2));
+    const float4 center = clip0 * barycentric.x + clip1 * barycentric.y + clip2 * barycentric.z;
+    /* Invert the local camera projection for a one-pixel differential. Multiply
+     * through by w before solving so no division by w occurs at the camera plane.
+     * A point behind the eye uses the same right/up orientation as Window. */
+    const float4 h = center / hit_eval_clip_denom(center);
+    const float2 edge1 = (clip1.xy - clip0.xy) * h.w - h.xy * (clip1.w - clip0.w);
+    const float2 edge2 = (clip2.xy - clip0.xy) * h.w - h.xy * (clip2.w - clip0.w);
     const float determinant = edge1.x * edge2.y - edge1.y * edge2.x;
-    if (abs(determinant) > 1.e-8f) {
-      const float2 delta = float2(footprint.x * edge2.y - footprint.y * edge2.x,
-                                  edge1.x * footprint.y - edge1.y * footprint.x) / determinant;
+    if (abs(determinant) > 1.e-6f * length(edge1) * length(edge2)) {
+      const float2 pixel = footprint * (2.0f * abs(center.w) * h.w) /
+                           float2(hit_uniform.uniform_buf.film.render_extent);
+      const float2 delta = float2(pixel.x * edge2.y - pixel.y * edge2.x,
+                                  edge1.x * pixel.y - edge1.y * pixel.x) / determinant;
       barycentric += float3(-delta.x - delta.y, delta);
+      sd.barycentric_coords = barycentric.yz;
     }
   }
-#endif
   if (interpolate_position) {
     object_P = pos0 * barycentric.x + pos1 * barycentric.y + pos2 * barycentric.z;
   }
@@ -142,13 +146,13 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
   sd.ray_type = RAY_TYPE_SHADOW;
 #endif
 #if defined(MAT_SHADOW_TINT) || defined(MAT_PT_SURFACE)
-  [[resource_table]] const eevee::Uniform &hit_uniform = resource_table_get(eevee::Uniform);
   const float4 clip = kg.view_matrices_get(sd).point_world_to_homogenous(world_P);
-  if (abs(clip.w) > 1.e-8f) {
-    const float3 screen = kg.view_matrices_get(sd).point_world_to_screen(world_P);
-    sd.frag_co = float4(screen.xy * float2(hit_uniform.uniform_buf.film.render_extent),
-                        1.0f - screen.z, 1.0f / clip.w);
-  }
+  const float denom = hit_eval_clip_denom(clip);
+  const float2 screen_xy = hit_eval_clip_to_screen_xy(clip);
+  const float screen_z = (clip.w > 1.0e-5f) ? saturate((clip.z / clip.w) * 0.5f + 0.5f) : 0.0f;
+  sd.frag_co = float4(screen_xy * float2(hit_uniform.uniform_buf.film.render_extent),
+                      1.0f - screen_z,
+                      1.0f / denom);
 #endif
   HitMeshVertex domain = HitMeshVertex{
       MeshVertex{object_P, to_float3x3(obj.model_inverse),
@@ -161,13 +165,13 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
 }
 
 #ifdef MAT_PT_SURFACE
-void hit_eval_pt_surface(KernelGlobals kg, ShadingData &sd, uint triangle, uint side)
+void hit_eval_pt_surface(
+    KernelGlobals kg, ShadingData &sd, uint triangle, uint side, int2 local, uint pitch)
 {
-  const uint2 coord = uint2(sd.frag_co.xy) % side;
-  const uint stride = side * (side + 1u) / 2u;
-  const uint row = coord.y * (2u * side + 1u - coord.y) / 2u;
-  const uint face = triangle * pt_surface_sides + pt_surface_face;
-  const uint index = pt_surface_offset + face * stride + row + coord.x;
+  /* At pitch two, a quad evaluates one lattice point and its camera-pixel neighbors.
+   * Use signed tile coordinates so helper lanes never wrap to an unrelated edge. */
+  const int2 coord = local / int(pitch);
+  const float2 footprint = float2(local - coord * int(pitch));
   const float2 bary = side > 1u ? float2(coord) / float(side - 1u) : float2(1.0f / 3.0f);
   sd.resource_id_raw = pt_surface_resource;
   sd.front_facing = pt_surface_face == 0u;
@@ -177,7 +181,14 @@ void hit_eval_pt_surface(KernelGlobals kg, ShadingData &sd, uint triangle, uint 
   sd.bake_color_weight = 0.0f;
   sd.bake_principled_depth = 0;
   sd.pt_surface_params = float3(0.0f);
-  hit_eval_surface_at_triangle(kg, sd, triangle, bary, float3(0.0f), float3(0.0f), true, float2(0.0f));
+  hit_eval_surface_at_triangle(kg, sd, triangle, bary, float3(0.0f), float3(0.0f), true, footprint);
+  if (any(notEqual(footprint, float2(0.0f)))) {
+    return;
+  }
+  const uint stride = side * (side + 1u) / 2u;
+  const uint row = uint(coord.y) * (2u * side + 1u - uint(coord.y)) / 2u;
+  const uint face = triangle * pt_surface_sides + pt_surface_face;
+  const uint index = pt_surface_offset + face * stride + row + uint(coord.x);
   /* An unlit layer has no albedo. Reuse its three halfs for the RGB transmittance, so
    * additive effects, cutouts and colored filters share the same 16-byte record. */
   const bool unlit = sd.bake_color_weight == 0.0f;
