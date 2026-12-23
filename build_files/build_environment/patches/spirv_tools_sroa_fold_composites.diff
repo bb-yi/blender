@@ -1,0 +1,180 @@
+diff --git a/source/opt/scalar_replacement_pass.cpp b/source/opt/scalar_replacement_pass.cpp
+index cdda380..e06dbc6 100644
+--- a/source/opt/scalar_replacement_pass.cpp
++++ b/source/opt/scalar_replacement_pass.cpp
+@@ -88,8 +88,9 @@ Pass::Status ScalarReplacementPass::ReplaceVariable(
+   }
+ 
+   std::vector<Instruction*> dead;
++  std::vector<Instruction*> maybe_dead_constructs;
+   bool replaced_all_uses = get_def_use_mgr()->WhileEachUser(
+-      inst, [this, &replacements, &dead](Instruction* user) {
++      inst, [this, &replacements, &dead, &maybe_dead_constructs](Instruction* user) {
+         if (user->GetCommonDebugOpcode() == CommonDebugInfoDebugDeclare) {
+           if (ReplaceWholeDebugDeclare(user, replacements)) {
+             dead.push_back(user);
+@@ -113,13 +114,20 @@ Pass::Status ScalarReplacementPass::ReplaceVariable(
+                 return false;
+               }
+               break;
+-            case spv::Op::OpStore:
++            case spv::Op::OpStore: {
++              Instruction* input_inst =
++                  get_def_use_mgr()->GetDef(user->GetSingleWordInOperand(1u));
+               if (ReplaceWholeStore(user, replacements)) {
+                 dead.push_back(user);
++                if (input_inst != nullptr &&
++                    input_inst->opcode() == spv::Op::OpCompositeConstruct) {
++                  maybe_dead_constructs.push_back(input_inst);
++                }
+               } else {
+                 return false;
+               }
+               break;
++            }
+             case spv::Op::OpAccessChain:
+             case spv::Op::OpInBoundsAccessChain:
+               if (ReplaceAccessChain(user, replacements))
+@@ -154,6 +162,20 @@ Pass::Status ScalarReplacementPass::ReplaceVariable(
+     context()->KillInst(toKill);
+   }
+ 
++  // Clean up any OpCompositeConstruct left dead after folding whole stores.
++  if (!maybe_dead_constructs.empty()) {
++    std::sort(maybe_dead_constructs.begin(), maybe_dead_constructs.end());
++    maybe_dead_constructs.erase(
++        std::unique(maybe_dead_constructs.begin(), maybe_dead_constructs.end()),
++        maybe_dead_constructs.end());
++    for (Instruction* c : maybe_dead_constructs) {
++      if (c->opcode() == spv::Op::OpCompositeConstruct &&
++          get_def_use_mgr()->NumUsers(c) == 0) {
++        context()->KillInst(c);
++      }
++    }
++  }
++
+   // Attempt to further scalarize.
+   for (auto var : replacements) {
+     if (var->opcode() == spv::Op::OpVariable) {
+@@ -264,6 +286,48 @@ bool ScalarReplacementPass::ReplaceWholeLoad(
+     loads.push_back(&*where);
+   }
+ 
++  // Fold direct OpCompositeExtract(load, idx) users directly to loads[idx]
++  // to avoid creating and later simplifying redundant composite round-trips.
++  std::vector<Instruction*> extracts_to_fold;
++  bool has_other_users = false;
++  get_def_use_mgr()->ForEachUser(
++      load, [this, load, &loads, &extracts_to_fold, &has_other_users](
++                Instruction* user) {
++        const spv::Op op = user->opcode();
++        if (op == spv::Op::OpName || op == spv::Op::OpMemberName ||
++            IsAnnotationInst(op)) {
++          return;
++        }
++        const auto dbg_op = user->GetCommonDebugOpcode();
++        if (dbg_op == CommonDebugInfoDebugDeclare ||
++            dbg_op == CommonDebugInfoDebugValue) {
++          return;
++        }
++        if (op == spv::Op::OpCompositeExtract && user->NumInOperands() == 2 &&
++            user->GetSingleWordInOperand(0) == load->result_id()) {
++          uint32_t idx = user->GetSingleWordInOperand(1);
++          if (idx < loads.size() && loads[idx]->type_id() == user->type_id() &&
++              get_decoration_mgr()
++                  ->GetDecorationsFor(user->result_id(), false)
++                  .empty()) {
++            extracts_to_fold.push_back(user);
++            return;
++          }
++        }
++        has_other_users = true;
++      });
++
++  for (Instruction* ext : extracts_to_fold) {
++    uint32_t idx = ext->GetSingleWordInOperand(1);
++    context()->KillNamesAndDecorates(ext->result_id());
++    context()->ReplaceAllUsesWith(ext->result_id(), loads[idx]->result_id());
++    context()->KillInst(ext);
++  }
++
++  if (!has_other_users) {
++    return true;
++  }
++
+   // Construct a new composite.
+   uint32_t compositeId = TakeNextId();
+   if (compositeId == 0) {
+@@ -291,6 +355,11 @@ bool ScalarReplacementPass::ReplaceWholeStore(
+   // Replaces a store to the whole composite with a series of extract and stores
+   // to each element.
+   uint32_t storeInput = store->GetSingleWordInOperand(1u);
++  Instruction* input_inst = get_def_use_mgr()->GetDef(storeInput);
++  const bool can_extract_direct =
++      input_inst != nullptr &&
++      (input_inst->opcode() == spv::Op::OpCompositeConstruct ||
++       input_inst->opcode() == spv::Op::OpConstantComposite);
+   BasicBlock* block = context()->get_instr_block(store);
+   BasicBlock::iterator where(store);
+   uint32_t elementIndex = 0;
+@@ -302,33 +371,46 @@ bool ScalarReplacementPass::ReplaceWholeStore(
+     }
+ 
+     Instruction* type = GetStorageType(var);
+-    uint32_t extractId = TakeNextId();
+-    if (extractId == 0) {
+-      return false;
++    uint32_t valueId = 0;
++    if (can_extract_direct && elementIndex < input_inst->NumInOperands()) {
++      uint32_t elem_id = input_inst->GetSingleWordInOperand(elementIndex);
++      Instruction* elem_def = get_def_use_mgr()->GetDef(elem_id);
++      if (elem_def != nullptr && elem_def->type_id() == type->result_id()) {
++        valueId = elem_id;
++        elementIndex++;
++      }
++    }
++
++    if (valueId == 0) {
++      uint32_t extractId = TakeNextId();
++      if (extractId == 0) {
++        return false;
++      }
++      std::unique_ptr<Instruction> extract(new Instruction(
++          context(), spv::Op::OpCompositeExtract, type->result_id(), extractId,
++          std::initializer_list<Operand>{
++              {SPV_OPERAND_TYPE_ID, {storeInput}},
++              {SPV_OPERAND_TYPE_LITERAL_INTEGER, {elementIndex++}}}));
++      auto ext_iter = where.InsertBefore(std::move(extract));
++      ext_iter->UpdateDebugInfoFrom(store);
++      get_def_use_mgr()->AnalyzeInstDefUse(&*ext_iter);
++      context()->set_instr_block(&*ext_iter, block);
++      valueId = extractId;
+     }
+-    std::unique_ptr<Instruction> extract(new Instruction(
+-        context(), spv::Op::OpCompositeExtract, type->result_id(), extractId,
+-        std::initializer_list<Operand>{
+-            {SPV_OPERAND_TYPE_ID, {storeInput}},
+-            {SPV_OPERAND_TYPE_LITERAL_INTEGER, {elementIndex++}}}));
+-    auto iter = where.InsertBefore(std::move(extract));
+-    iter->UpdateDebugInfoFrom(store);
+-    get_def_use_mgr()->AnalyzeInstDefUse(&*iter);
+-    context()->set_instr_block(&*iter, block);
+ 
+     // Create the store.
+     std::unique_ptr<Instruction> newStore(
+         new Instruction(context(), spv::Op::OpStore, 0, 0,
+                         std::initializer_list<Operand>{
+                             {SPV_OPERAND_TYPE_ID, {var->result_id()}},
+-                            {SPV_OPERAND_TYPE_ID, {extractId}}}));
++                            {SPV_OPERAND_TYPE_ID, {valueId}}}));
+     // Copy memory access attributes which start at index 2. Index 0 is the
+     // pointer and index 1 is the data.
+     for (uint32_t i = 2; i < store->NumInOperands(); ++i) {
+       Operand copy(store->GetInOperand(i));
+       newStore->AddOperand(std::move(copy));
+     }
+-    iter = where.InsertBefore(std::move(newStore));
++    auto iter = where.InsertBefore(std::move(newStore));
+     iter->UpdateDebugInfoFrom(store);
+     get_def_use_mgr()->AnalyzeInstDefUse(&*iter);
+     context()->set_instr_block(&*iter, block);

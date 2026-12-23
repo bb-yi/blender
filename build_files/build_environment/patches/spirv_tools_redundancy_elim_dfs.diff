@@ -1,0 +1,86 @@
+diff --git a/source/opt/redundancy_elimination.cpp b/source/opt/redundancy_elimination.cpp
+index 9688e89..794ba51 100644
+--- a/source/opt/redundancy_elimination.cpp
++++ b/source/opt/redundancy_elimination.cpp
+@@ -14,7 +14,9 @@
+ 
+ #include "source/opt/redundancy_elimination.h"
+ 
++#include <unordered_map>
+ #include <utility>
++#include <vector>
+ 
+ #include "source/opt/value_number_table.h"
+ 
+@@ -44,27 +46,55 @@ Pass::Status RedundancyEliminationPass::Process() {
+ 
+ bool RedundancyEliminationPass::EliminateRedundanciesFrom(
+     DominatorTreeNode* bb, const ValueNumberTable& vnTable) {
+-  struct State {
++  struct Frame {
+     DominatorTreeNode* node;
+-    std::map<uint32_t, uint32_t> value_to_id_map;
++    size_t undo_pos;
++    size_t next_child;
++    bool entered;
+   };
+-  std::vector<State> todo;
+-  todo.push_back({bb, std::map<uint32_t, uint32_t>()});
++  std::unordered_map<uint32_t, uint32_t> value_to_id_map;
++  std::vector<uint32_t> undo_log;
++  std::vector<Frame> stack;
++  stack.push_back({bb, 0, 0, false});
+   bool modified = false;
+-  for (size_t next_node = 0; next_node < todo.size(); next_node++) {
+-    modified |= EliminateRedundanciesInBB(todo[next_node].node->bb_, vnTable,
+-                                          &todo[next_node].value_to_id_map);
+-    const auto& children = todo[next_node].node->children_;
+-    for (size_t child_index = 0; child_index < children.size(); ++child_index) {
+-      if (child_index + 1 == children.size()) {
+-        todo.push_back({children[child_index],
+-                        std::move(todo[next_node].value_to_id_map)});
+-      } else {
+-        todo.push_back(
+-            {children[child_index], todo[next_node].value_to_id_map});
++
++  while (!stack.empty()) {
++    Frame& frame = stack.back();
++    if (!frame.entered) {
++      frame.entered = true;
++      frame.undo_pos = undo_log.size();
++      frame.node->bb_->ForEachInst([this, &vnTable, &value_to_id_map, &undo_log,
++                                    &modified](Instruction* inst) {
++        if (inst->result_id() == 0) {
++          return;
++        }
++        uint32_t value = vnTable.GetValueNumber(inst);
++        if (value == 0) {
++          return;
++        }
++        auto candidate = value_to_id_map.emplace(value, inst->result_id());
++        if (candidate.second) {
++          undo_log.push_back(value);
++        } else {
++          context()->KillNamesAndDecorates(inst);
++          context()->ReplaceAllUsesWith(inst->result_id(),
++                                        candidate.first->second);
++          context()->KillInst(inst);
++          modified = true;
++        }
++      });
++    }
++
++    if (frame.next_child < frame.node->children_.size()) {
++      DominatorTreeNode* child = frame.node->children_[frame.next_child++];
++      stack.push_back({child, 0, 0, false});
++    } else {
++      while (undo_log.size() > frame.undo_pos) {
++        value_to_id_map.erase(undo_log.back());
++        undo_log.pop_back();
+       }
++      stack.pop_back();
+     }
+-    todo[next_node].value_to_id_map.clear();
+   }
+   return modified;
+ }
