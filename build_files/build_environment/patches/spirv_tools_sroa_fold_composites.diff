@@ -1,5 +1,5 @@
 diff --git a/source/opt/scalar_replacement_pass.cpp b/source/opt/scalar_replacement_pass.cpp
-index cdda380..e06dbc6 100644
+index cdda380..07d2d31 100644
 --- a/source/opt/scalar_replacement_pass.cpp
 +++ b/source/opt/scalar_replacement_pass.cpp
 @@ -88,8 +88,9 @@ Pass::Status ScalarReplacementPass::ReplaceVariable(
@@ -56,7 +56,7 @@ index cdda380..e06dbc6 100644
    // Attempt to further scalarize.
    for (auto var : replacements) {
      if (var->opcode() == spv::Op::OpVariable) {
-@@ -264,6 +286,48 @@ bool ScalarReplacementPass::ReplaceWholeLoad(
+@@ -264,6 +286,49 @@ bool ScalarReplacementPass::ReplaceWholeLoad(
      loads.push_back(&*where);
    }
  
@@ -75,6 +75,7 @@ index cdda380..e06dbc6 100644
 +        const auto dbg_op = user->GetCommonDebugOpcode();
 +        if (dbg_op == CommonDebugInfoDebugDeclare ||
 +            dbg_op == CommonDebugInfoDebugValue) {
++          has_other_users = true;
 +          return;
 +        }
 +        if (op == spv::Op::OpCompositeExtract && user->NumInOperands() == 2 &&
@@ -105,7 +106,7 @@ index cdda380..e06dbc6 100644
    // Construct a new composite.
    uint32_t compositeId = TakeNextId();
    if (compositeId == 0) {
-@@ -291,6 +355,11 @@ bool ScalarReplacementPass::ReplaceWholeStore(
+@@ -291,6 +356,11 @@ bool ScalarReplacementPass::ReplaceWholeStore(
    // Replaces a store to the whole composite with a series of extract and stores
    // to each element.
    uint32_t storeInput = store->GetSingleWordInOperand(1u);
@@ -117,7 +118,7 @@ index cdda380..e06dbc6 100644
    BasicBlock* block = context()->get_instr_block(store);
    BasicBlock::iterator where(store);
    uint32_t elementIndex = 0;
-@@ -302,33 +371,46 @@ bool ScalarReplacementPass::ReplaceWholeStore(
+@@ -302,33 +372,46 @@ bool ScalarReplacementPass::ReplaceWholeStore(
      }
  
      Instruction* type = GetStorageType(var);

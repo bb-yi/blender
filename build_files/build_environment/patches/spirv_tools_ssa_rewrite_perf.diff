@@ -1,5 +1,5 @@
 diff --git a/source/opt/ssa_rewrite_pass.h b/source/opt/ssa_rewrite_pass.h
-index 076d9e1..a22143e 100644
+index 076d9e1..de6ffed 100644
 --- a/source/opt/ssa_rewrite_pass.h
 +++ b/source/opt/ssa_rewrite_pass.h
 @@ -15,6 +15,8 @@
@@ -19,7 +19,20 @@ index 076d9e1..a22143e 100644
  #include "source/opt/ir_context.h"
  #include "source/opt/mem_pass.h"
  
-@@ -120,10 +123,14 @@ class SSARewriter {
+@@ -88,7 +91,11 @@ class SSARewriter {
+     std::string PrettyPrint(const CFG* cfg) const;
+ 
+     // Registers |operand_id| as a user of this Phi candidate.
+-    void AddUser(uint32_t operand_id) { users_.push_back(operand_id); }
++    void AddUser(uint32_t operand_id) {
++      if (users_.empty() || users_.back() != operand_id) {
++        users_.push_back(operand_id);
++      }
++    }
+ 
+    private:
+     // Variable ID that this Phi is merging.
+@@ -120,10 +127,14 @@ class SSARewriter {
      std::vector<uint32_t> users_;
    };
  
@@ -38,12 +51,16 @@ index 076d9e1..a22143e 100644
  
    // Generates all the SSA rewriting decisions for basic block |bb|.  This
    // populates the Phi candidate table (|phi_candidate_|) and the load
-@@ -144,9 +151,15 @@ class SSARewriter {
+@@ -144,9 +155,19 @@ class SSARewriter {
      return (it != phi_candidates_.end()) ? &it->second : nullptr;
    }
  
-+  // Follows any trivial Phi copy-of chain starting at |id|.
++  // Follows any trivial Phi copy-of chain starting at |id| with cycle detection.
 +  uint32_t ResolveCopyOf(uint32_t id);
++
++  // Returns true if a fatal error (such as ID overflow or a detected cycle)
++  // occurred while rewriting the current function.
++  bool failed() const { return failed_; }
 +
    // Replaces all the users of Phi candidate |phi_cand| to be users of
 -  // |repl_id|.
@@ -56,7 +73,7 @@ index 076d9e1..a22143e 100644
  
    // Returns the value ID that should replace the load ID in the given
    // replacement pair |repl|.  The replacement is a pair (|load_id|, |val_id|).
-@@ -186,16 +199,27 @@ class SSARewriter {
+@@ -186,16 +207,27 @@ class SSARewriter {
    // Registers a definition for variable |var_id| in basic block |bb| with
    // value |val_id|.
    void WriteVariable(uint32_t var_id, BasicBlock* bb, uint32_t val_id) {
@@ -88,7 +105,7 @@ index 076d9e1..a22143e 100644
    // Processes the store operation |inst| in basic block |bb|. This extracts
    // the variable ID being stored into, determines whether the variable is an
    // SSA-target variable, and, if it is, it stores its value in the
-@@ -215,6 +239,8 @@ class SSARewriter {
+@@ -215,6 +247,8 @@ class SSARewriter {
    // It returns the value for |var_id| from the RHS of the current reaching
    // definition for |var_id|.
    uint32_t GetReachingDef(uint32_t var_id, BasicBlock* bb);
@@ -97,7 +114,7 @@ index 076d9e1..a22143e 100644
  
    // Adds arguments to |phi_candidate| by getting the reaching definition of
    // |phi_candidate|'s variable on each of the predecessors of its basic
-@@ -260,10 +286,18 @@ class SSARewriter {
+@@ -260,10 +294,18 @@ class SSARewriter {
    void PrintReplacementTable() const;
  
    // Map holding the value of every SSA-target variable at every basic block
@@ -120,8 +137,19 @@ index 076d9e1..a22143e 100644
  
    // Map, indexed by Phi ID, holding all the Phi candidates created during SSA
    // rewriting.  |phi_candidates_[id]| returns the Phi candidate whose result
+@@ -290,6 +332,10 @@ class SSARewriter {
+ 
+   // Memory pass requesting the SSA rewriter.
+   MemPass* pass_;
++
++  // Set when ID overflow or a corrupted cycle is encountered so callers fail
++  // immediately instead of degrading to OpUndef or looping infinitely.
++  bool failed_ = false;
+ };
+ 
+ class SSARewritePass : public MemPass {
 diff --git a/source/opt/ssa_rewrite_pass.cpp b/source/opt/ssa_rewrite_pass.cpp
-index 615b129..f1e4eea 100644
+index 615b129..3057fef 100644
 --- a/source/opt/ssa_rewrite_pass.cpp
 +++ b/source/opt/ssa_rewrite_pass.cpp
 @@ -41,6 +41,7 @@
@@ -132,21 +160,46 @@ index 615b129..f1e4eea 100644
  #include <memory>
  #include <sstream>
  
-@@ -99,29 +100,67 @@ SSARewriter::PhiCandidate* SSARewriter::CreatePhiCandidate(uint32_t var_id,
+@@ -91,6 +92,7 @@ SSARewriter::PhiCandidate* SSARewriter::CreatePhiCandidate(uint32_t var_id,
+                                                            BasicBlock* bb) {
+   uint32_t phi_result_id = pass_->context()->TakeNextId();
+   if (phi_result_id == 0) {
++    failed_ = true;
+     return nullptr;
+   }
+   auto result = phi_candidates_.emplace(
+@@ -99,29 +101,84 @@ SSARewriter::PhiCandidate* SSARewriter::CreatePhiCandidate(uint32_t var_id,
    return phi_candidate;
  }
  
 -void SSARewriter::ReplacePhiUsersWith(const PhiCandidate& phi_to_remove,
 -                                      uint32_t repl_id) {
 +uint32_t SSARewriter::ResolveCopyOf(uint32_t id) {
-+  while (id != 0) {
-+    PhiCandidate* pc = GetPhiCandidate(id);
-+    if (!pc || pc->copy_of() == 0) {
-+      return id;
++  auto next_copy = [this](uint32_t cur) -> uint32_t {
++    if (cur == 0) {
++      return 0;
 +    }
-+    id = pc->copy_of();
++    PhiCandidate* pc = GetPhiCandidate(cur);
++    return pc ? pc->copy_of() : 0;
++  };
++  uint32_t slow = id;
++  uint32_t fast = id;
++  while (slow != 0) {
++    uint32_t next_slow = next_copy(slow);
++    if (next_slow == 0) {
++      return slow;
++    }
++    if (fast != 0) {
++      uint32_t step1 = next_copy(fast);
++      fast = (step1 != 0) ? next_copy(step1) : 0;
++      if (fast != 0 && fast == next_slow) {
++        failed_ = true;
++        return 0;
++      }
++    }
++    slow = next_slow;
 +  }
-+  return id;
++  return 0;
 +}
 +
 +void SSARewriter::ReplacePhiUsersWith(
@@ -213,7 +266,7 @@ index 615b129..f1e4eea 100644
          }
        }
      }
-@@ -129,39 +168,53 @@ void SSARewriter::ReplacePhiUsersWith(const PhiCandidate& phi_to_remove,
+@@ -129,39 +186,59 @@ void SSARewriter::ReplacePhiUsersWith(const PhiCandidate& phi_to_remove,
  }
  
  uint32_t SSARewriter::TryRemoveTrivialPhi(PhiCandidate* phi_candidate) {
@@ -277,11 +330,17 @@ index 615b129..f1e4eea 100644
 -  // |phi_candidate| with |same_id|.
 -  ReplacePhiUsersWith(*phi_candidate, same_id);
 +  for (size_t i = 0; i < worklist.size(); ++i) {
++    if (failed_) {
++      return 0;
++    }
 +    PhiCandidate* cand = worklist[i];
 +    if (!cand->is_complete() || cand->copy_of() != 0) {
 +      continue;
 +    }
 +    uint32_t cand_same = find_same_id(cand);
++    if (failed_) {
++      return 0;
++    }
 +    if (cand_same == 0 || cand_same == cand->result_id()) {
 +      continue;
 +    }
@@ -294,7 +353,27 @@ index 615b129..f1e4eea 100644
  }
  
  uint32_t SSARewriter::AddPhiOperands(PhiCandidate* phi_candidate) {
-@@ -244,38 +297,203 @@ uint32_t SSARewriter::AddPhiOperands(PhiCandidate* phi_candidate) {
+@@ -208,6 +285,9 @@ uint32_t SSARewriter::AddPhiOperands(PhiCandidate* phi_candidate) {
+     uint32_t arg_id = IsBlockSealed(pred_bb)
+                           ? GetReachingDef(phi_candidate->var_id(), pred_bb)
+                           : 0;
++    if (failed_) {
++      return 0;
++    }
+     phi_candidate->phi_args().push_back(arg_id);
+ 
+     if (arg_id == 0) {
+@@ -232,6 +312,9 @@ uint32_t SSARewriter::AddPhiOperands(PhiCandidate* phi_candidate) {
+ 
+   // Try to remove |phi_candidate|, if it's trivial.
+   uint32_t repl_id = TryRemoveTrivialPhi(phi_candidate);
++  if (failed_) {
++    return 0;
++  }
+   if (repl_id == phi_candidate->result_id()) {
+     // |phi_candidate| is complete and not trivial.  Add it to the
+     // list of Phi candidates to generate.
+@@ -244,50 +327,256 @@ uint32_t SSARewriter::AddPhiOperands(PhiCandidate* phi_candidate) {
  
  uint32_t SSARewriter::GetValueAtBlock(uint32_t var_id, BasicBlock* bb) {
    assert(bb != nullptr);
@@ -344,6 +423,9 @@ index 615b129..f1e4eea 100644
 +
 +uint32_t SSARewriter::GetReachingDef(uint32_t var_id, BasicBlock* bb,
 +                                     VarBlockDefsMap& bb_defs) {
++  if (failed_) {
++    return 0;
++  }
    // If |var_id| has a definition in |bb|, return it.
 -  uint32_t val_id = GetValueAtBlock(var_id, bb);
 -  if (val_id != 0) return val_id;
@@ -354,6 +436,8 @@ index 615b129..f1e4eea 100644
 +      // finished resolving. Materialize a real PhiCandidate lazily now.
 +      PhiCandidate* phi = CreatePhiCandidate(var_id, bb);
 +      if (phi == nullptr) {
++        bb_defs.erase(bb);
++        failed_ = true;
 +        return 0;
 +      }
 +      const uint32_t phi_id = phi->result_id();
@@ -374,6 +458,9 @@ index 615b129..f1e4eea 100644
 -    val_id = GetReachingDef(var_id, pass_->cfg()->block(predecessors[0]));
 +    val_id = GetReachingDef(var_id, pass_->cfg()->block(predecessors[0]),
 +                            bb_defs);
++    if (failed_) {
++      return 0;
++    }
    } else if (predecessors.size() > 1) {
 -    // If there is more than one predecessor, this is a join block which may
 -    // require a Phi instruction.  This will act as |var_id|'s current
@@ -406,9 +493,13 @@ index 615b129..f1e4eea 100644
 +            IsBlockSealed(dom_node->parent_->bb_) &&
 +            !HasStrictDominatedDef(var_id, dom_node->parent_)) {
 +          val_id = GetReachingDef(var_id, dom_node->parent_->bb_, bb_defs);
++          if (failed_) {
++            return 0;
++          }
 +          if (val_id == 0) {
 +            val_id = pass_->GetUndefVal(var_id);
 +            if (val_id == 0) {
++              failed_ = true;
 +              return 0;
 +            }
 +          }
@@ -422,10 +513,7 @@ index 615b129..f1e4eea 100644
 +          return val_id;
 +        }
 +      }
- 
--    // Set the value for |bb| to avoid an infinite recursion.
--    WriteVariable(var_id, bb, phi_candidate->result_id());
--    val_id = AddPhiOperands(phi_candidate);
++
 +      // Lazy PhiCandidate path: insert a cycle sentinel, gather predecessor
 +      // reaching defs, and only allocate a PhiCandidate if predecessors
 +      // disagree or a cycle upgraded the sentinel.
@@ -441,11 +529,12 @@ index 615b129..f1e4eea 100644
 +      for (size_t i = 0; i < num_preds; ++i) {
 +        uint32_t arg_id = GetReachingDef(
 +            var_id, pass_->cfg()->block(predecessors[i]), bb_defs);
-+        if (arg_id == 0) {
++        if (failed_ || arg_id == 0) {
 +          auto cur_it = bb_defs.find(bb);
 +          if (cur_it != bb_defs.end() && cur_it->second == kCycleSentinel) {
 +            bb_defs.erase(cur_it);
 +          }
++          failed_ = true;
 +          return 0;
 +        }
 +        args[i] = arg_id;
@@ -457,6 +546,11 @@ index 615b129..f1e4eea 100644
 +        bool trivial = true;
 +        for (size_t i = 0; i < num_preds; ++i) {
 +          uint32_t resolved = ResolveCopyOf(args[i]);
++          if (failed_ || resolved == 0) {
++            bb_defs.erase(bb);
++            failed_ = true;
++            return 0;
++          }
 +          args[i] = resolved;
 +          if (i == 0) {
 +            same_id = resolved;
@@ -470,6 +564,7 @@ index 615b129..f1e4eea 100644
 +          PhiCandidate* phi = CreatePhiCandidate(var_id, bb);
 +          if (phi == nullptr) {
 +            bb_defs.erase(bb);
++            failed_ = true;
 +            return 0;
 +          }
 +          const uint32_t phi_id = phi->result_id();
@@ -492,6 +587,9 @@ index 615b129..f1e4eea 100644
 +        phi->phi_args().assign(args, args + num_preds);
 +        for (size_t i = 0; i < num_preds; ++i) {
 +          uint32_t resolved = ResolveCopyOf(args[i]);
++          if (failed_ || resolved == 0) {
++            return 0;
++          }
 +          phi->phi_args()[i] = resolved;
 +          PhiCandidate* defining_phi = GetPhiCandidate(resolved);
 +          if (defining_phi && defining_phi != phi) {
@@ -499,6 +597,9 @@ index 615b129..f1e4eea 100644
 +          }
 +        }
 +        val_id = TryRemoveTrivialPhi(phi);
++        if (failed_) {
++          return 0;
++        }
 +        if (val_id == phi_id) {
 +          phi->MarkComplete();
 +          phis_to_generate_.push_back(phi);
@@ -507,16 +608,33 @@ index 615b129..f1e4eea 100644
 +    } else {
 +      // At least one predecessor is unsealed: keep the original path.
 +      PhiCandidate* phi_candidate = CreatePhiCandidate(var_id, bb);
-+      if (phi_candidate == nullptr) return 0;
-+
++      if (phi_candidate == nullptr) {
++        failed_ = true;
++        return 0;
++      }
+ 
+-    // Set the value for |bb| to avoid an infinite recursion.
+-    WriteVariable(var_id, bb, phi_candidate->result_id());
+-    val_id = AddPhiOperands(phi_candidate);
 +      // Set the value for |bb| to avoid an infinite recursion.
 +      WriteVariable(var_id, bb, phi_candidate->result_id());
 +      val_id = AddPhiOperands(phi_candidate);
++      if (failed_) {
++        return 0;
++      }
 +    }
    }
  
    // If we could not find a store for this variable in the path from the root
-@@ -287,7 +505,13 @@ uint32_t SSARewriter::GetReachingDef(uint32_t var_id, BasicBlock* bb) {
+   // of the CFG, the variable is not defined, so we use undef.
+   if (val_id == 0) {
++    if (failed_) {
++      return 0;
++    }
+     val_id = pass_->GetUndefVal(var_id);
+     if (val_id == 0) {
++      failed_ = true;
+       return 0;
      }
    }
  
@@ -531,24 +649,101 @@ index 615b129..f1e4eea 100644
  
    return val_id;
  }
-@@ -466,10 +690,14 @@ bool SSARewriter::GenerateSSAReplacements(BasicBlock* bb) {
+@@ -378,7 +667,8 @@ bool SSARewriter::ProcessLoad(Instruction* inst, BasicBlock* bb) {
+     }
+ 
+     val_id = GetReachingDef(var_id, bb);
+-    if (val_id == 0) {
++    if (failed_ || val_id == 0) {
++      failed_ = true;
+       return false;
+     }
+ 
+@@ -466,13 +756,47 @@ bool SSARewriter::GenerateSSAReplacements(BasicBlock* bb) {
  }
  
  uint32_t SSARewriter::GetReplacement(std::pair<uint32_t, uint32_t> repl) {
 -  uint32_t val_id = repl.second;
-+  uint32_t val_id = ResolveCopyOf(repl.second);
-   auto it = load_replacement_.find(val_id);
-   while (it != load_replacement_.end()) {
+-  auto it = load_replacement_.find(val_id);
+-  while (it != load_replacement_.end()) {
 -    val_id = it->second;
-+    uint32_t next_id = ResolveCopyOf(it->second);
-+    if (next_id == val_id) {
-+      break;
+-    it = load_replacement_.find(val_id);
++  auto next_repl = [this](uint32_t cur) -> uint32_t {
++    if (cur == 0) {
++      return 0;
 +    }
-+    val_id = next_id;
-     it = load_replacement_.find(val_id);
++    auto it = load_replacement_.find(cur);
++    if (it == load_replacement_.end()) {
++      return 0;
++    }
++    return ResolveCopyOf(it->second);
++  };
++
++  uint32_t slow = ResolveCopyOf(repl.second);
++  if (failed_ || slow == 0) {
++    failed_ = true;
++    return 0;
++  }
++  uint32_t fast = slow;
++  while (true) {
++    uint32_t next_slow = next_repl(slow);
++    if (failed_) {
++      return 0;
++    }
++    if (next_slow == 0 || next_slow == slow) {
++      return slow;
++    }
++    if (fast != 0) {
++      uint32_t step1 = next_repl(fast);
++      if (failed_) {
++        return 0;
++      }
++      fast = (step1 != 0) ? next_repl(step1) : 0;
++      if (failed_) {
++        return 0;
++      }
++      if (fast != 0 && fast == next_slow) {
++        failed_ = true;
++        return 0;
++      }
++    }
++    slow = next_slow;
    }
-   return val_id;
-@@ -510,6 +738,9 @@ bool SSARewriter::ApplyReplacements() {
+-  return val_id;
+ }
+ 
+ uint32_t SSARewriter::GetPhiArgument(const PhiCandidate* phi_candidate,
+@@ -480,20 +804,16 @@ uint32_t SSARewriter::GetPhiArgument(const PhiCandidate* phi_candidate,
+   assert(phi_candidate->IsReady() &&
+          "Tried to get the final argument from an incomplete/trivial Phi");
+ 
+-  uint32_t arg_id = phi_candidate->phi_args()[ix];
+-  while (arg_id != 0) {
+-    PhiCandidate* phi_user = GetPhiCandidate(arg_id);
+-    if (phi_user == nullptr || phi_user->IsReady()) {
+-      // If the argument is not a Phi or it's a Phi candidate ready to be
+-      // emitted, return it.
+-      return arg_id;
+-    }
+-    arg_id = phi_user->copy_of();
++  uint32_t arg_id = ResolveCopyOf(phi_candidate->phi_args()[ix]);
++  if (failed_ || arg_id == 0) {
++    failed_ = true;
++    return 0;
+   }
+-
+-  assert(false &&
+-         "No Phi candidates in the copy-of chain are ready to be generated");
+-
++  PhiCandidate* phi_user = GetPhiCandidate(arg_id);
++  if (phi_user == nullptr || phi_user->IsReady()) {
++    return arg_id;
++  }
++  failed_ = true;
+   return 0;
+ }
+ 
+@@ -510,6 +830,9 @@ bool SSARewriter::ApplyReplacements() {
    // Add Phi instructions from completed Phi candidates.
    std::vector<Instruction*> generated_phis;
    for (const PhiCandidate* phi_candidate : phis_to_generate_) {
@@ -558,7 +753,7 @@ index 615b129..f1e4eea 100644
  #if SSA_REWRITE_DEBUGGING_LEVEL > 2
      std::cerr << "Phi candidate: " << phi_candidate->PrettyPrint(pass_->cfg())
                << "\n";
-@@ -523,23 +754,26 @@ bool SSARewriter::ApplyReplacements() {
+@@ -523,23 +846,52 @@ bool SSARewriter::ApplyReplacements() {
  
      // Build the vector of operands for the new OpPhi instruction.
      uint32_t type_id = pass_->GetPointeeTypeId(local_var);
@@ -568,23 +763,12 @@ index 615b129..f1e4eea 100644
      uint32_t arg_ix = 0;
 -    std::unordered_map<uint32_t, uint32_t> already_seen;
 -    for (uint32_t pred_label : pass_->cfg()->preds(phi_candidate->bb()->id())) {
-+    for (uint32_t pred_label : preds) {
-       uint32_t op_val_id = GetPhiArgument(phi_candidate, arg_ix++);
+-      uint32_t op_val_id = GetPhiArgument(phi_candidate, arg_ix++);
 -      if (already_seen.count(pred_label) == 0) {
-+      bool seen = false;
-+      for (size_t k = 1; k < phi_operands.size(); k += 2) {
-+        if (phi_operands[k].words[0] == pred_label) {
-+          assert(phi_operands[k - 1].words[0] == op_val_id &&
-+                 "Inconsistent value for duplicate edges.");
-+          seen = true;
-+          break;
-+        }
-+      }
-+      if (!seen) {
-         phi_operands.push_back(
-             {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {op_val_id}});
-         phi_operands.push_back(
-             {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {pred_label}});
+-        phi_operands.push_back(
+-            {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {op_val_id}});
+-        phi_operands.push_back(
+-            {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {pred_label}});
 -        already_seen[pred_label] = op_val_id;
 -      } else {
 -        // It is possible that there are two edges from the same parent block.
@@ -592,10 +776,106 @@ index 615b129..f1e4eea 100644
 -        // make sure the two edges are consistent with each other.
 -        assert(already_seen[pred_label] == op_val_id &&
 -               "Inconsistent value for duplicate edges.");
++    if (preds.size() <= 8) {
++      for (uint32_t pred_label : preds) {
++        uint32_t op_val_id = GetPhiArgument(phi_candidate, arg_ix++);
++        if (failed_ || op_val_id == 0) {
++          failed_ = true;
++          return false;
++        }
++        bool seen = false;
++        for (size_t k = 1; k < phi_operands.size(); k += 2) {
++          if (phi_operands[k].words[0] == pred_label) {
++            assert(phi_operands[k - 1].words[0] == op_val_id &&
++                   "Inconsistent value for duplicate edges.");
++            seen = true;
++            break;
++          }
++        }
++        if (!seen) {
++          phi_operands.push_back(
++              {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {op_val_id}});
++          phi_operands.push_back(
++              {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {pred_label}});
++        }
++      }
++    } else {
++      std::unordered_map<uint32_t, uint32_t> already_seen;
++      already_seen.reserve(preds.size());
++      for (uint32_t pred_label : preds) {
++        uint32_t op_val_id = GetPhiArgument(phi_candidate, arg_ix++);
++        if (failed_ || op_val_id == 0) {
++          failed_ = true;
++          return false;
++        }
++        auto ins = already_seen.emplace(pred_label, op_val_id);
++        if (ins.second) {
++          phi_operands.push_back(
++              {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {op_val_id}});
++          phi_operands.push_back(
++              {spv_operand_type_t::SPV_OPERAND_TYPE_ID, {pred_label}});
++        } else {
++          assert(ins.first->second == op_val_id &&
++                 "Inconsistent value for duplicate edges.");
++        }
        }
      }
  
-@@ -659,6 +893,42 @@ Pass::Status SSARewriter::RewriteFunctionIntoSSA(Function* fp) {
+@@ -582,6 +934,10 @@ bool SSARewriter::ApplyReplacements() {
+   for (auto& repl : load_replacement_) {
+     uint32_t load_id = repl.first;
+     uint32_t val_id = GetReplacement(repl);
++    if (failed_ || val_id == 0) {
++      failed_ = true;
++      return false;
++    }
+     Instruction* load_inst =
+         pass_->context()->get_def_use_mgr()->GetDef(load_id);
+ 
+@@ -606,6 +962,9 @@ bool SSARewriter::ApplyReplacements() {
+ }
+ 
+ void SSARewriter::FinalizePhiCandidate(PhiCandidate* phi_candidate) {
++  if (failed_) {
++    return;
++  }
+   assert(phi_candidate->phi_args().size() > 0 &&
+          "Phi candidate should have arguments");
+ 
+@@ -619,6 +978,10 @@ void SSARewriter::FinalizePhiCandidate(PhiCandidate* phi_candidate) {
+       arg_id = IsBlockSealed(pred_bb)
+                    ? GetReachingDef(phi_candidate->var_id(), pred_bb)
+                    : pass_->GetUndefVal(phi_candidate->var_id());
++      if (failed_ || arg_id == 0) {
++        failed_ = true;
++        return;
++      }
+     }
+   }
+ 
+@@ -627,7 +990,11 @@ void SSARewriter::FinalizePhiCandidate(PhiCandidate* phi_candidate) {
+ 
+   // If |phi_candidate| is not trivial, add it to the list of Phis to
+   // generate.
+-  if (TryRemoveTrivialPhi(phi_candidate) == phi_candidate->result_id()) {
++  uint32_t repl_id = TryRemoveTrivialPhi(phi_candidate);
++  if (failed_) {
++    return;
++  }
++  if (repl_id == phi_candidate->result_id()) {
+     // If we could not remove |phi_candidate|, it means that it is complete
+     // and not trivial. Add it to the list of Phis to generate.
+     assert(!phi_candidate->copy_of() && "A completed Phi cannot be trivial.");
+@@ -643,7 +1010,7 @@ void SSARewriter::FinalizePhiCandidates() {
+ #endif
+ 
+   // Now, complete the collected candidates.
+-  while (incomplete_phis_.size() > 0) {
++  while (!failed_ && incomplete_phis_.size() > 0) {
+     PhiCandidate* phi_candidate = incomplete_phis_.front();
+     incomplete_phis_.pop();
+     FinalizePhiCandidate(phi_candidate);
+@@ -659,6 +1026,42 @@ Pass::Status SSARewriter::RewriteFunctionIntoSSA(Function* fp) {
    // Collect variables that can be converted into SSA IDs.
    pass_->CollectTargetVars(fp);
  
@@ -638,3 +918,43 @@ index 615b129..f1e4eea 100644
    // Generate all the SSA replacements and Phi candidates. This will
    // generate incomplete and trivial Phis.
    bool succeeded = pass_->cfg()->WhileEachBlockInReversePostOrder(
+@@ -669,15 +1072,21 @@ Pass::Status SSARewriter::RewriteFunctionIntoSSA(Function* fp) {
+         return true;
+       });
+ 
+-  if (!succeeded) {
++  if (!succeeded || failed_ || pass_->context()->id_overflow()) {
+     return Pass::Status::Failure;
+   }
+ 
+   // Remove trivial Phis and add arguments to incomplete Phis.
+   FinalizePhiCandidates();
++  if (failed_ || pass_->context()->id_overflow()) {
++    return Pass::Status::Failure;
++  }
+ 
+   // Finally, apply all the replacements in the IR.
+   bool modified = ApplyReplacements();
++  if (failed_ || pass_->context()->id_overflow()) {
++    return Pass::Status::Failure;
++  }
+ 
+ #if SSA_REWRITE_DEBUGGING_LEVEL > 0
+   std::cerr << "\n\n\nFunction after SSA rewrite:\n"
+@@ -696,13 +1105,13 @@ Pass::Status SSARewritePass::Process() {
+     }
+     status =
+         CombineStatus(status, SSARewriter(this).RewriteFunctionIntoSSA(&fn));
++    if (status == Status::Failure || context()->id_overflow()) {
++      return Status::Failure;
++    }
+     // Kill DebugDeclares for target variables.
+     for (auto var_id : seen_target_vars_) {
+       context()->get_debug_info_mgr()->KillDebugDeclares(var_id);
+     }
+-    if (status == Status::Failure) {
+-      break;
+-    }
+   }
+   return status;
+ }
