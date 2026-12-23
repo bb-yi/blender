@@ -10455,7 +10455,12 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_tracing_backend_items[] = {
-      {PATHTRACING_EEVEE_TRACE_AUTO, "AUTO", 0, "Auto", "Use RayGen + SER when supported, otherwise Compute RayQuery"},
+      {PATHTRACING_EEVEE_TRACE_AUTO,
+       "AUTO",
+       0,
+       "Auto",
+       "Use Compute RayQuery for interactive views without volumes. Otherwise prefer RayGen + "
+       "SER when supported"},
       {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "RayGen + SER", "RT pipeline with Shader Execution Reordering"},
       {PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY, "COMPUTE_RAYQUERY", 0, "Compute RayQuery", "Inline hardware ray tracing"},
       {0, nullptr, 0, nullptr, nullptr},

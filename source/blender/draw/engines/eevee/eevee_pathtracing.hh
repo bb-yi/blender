@@ -435,6 +435,8 @@ class PathTracingModule {
     Span<uint32_t> spv;
     gpu::RTPipeline *&pipeline;
   };
+  bool use_surface_shader() const;
+  bool use_ser_pipeline() const;
   ComputeShader trace_compute_shader();
   bool request_viewport_pipelines();
   gpu::RTPipeline *trace_pipeline_get();

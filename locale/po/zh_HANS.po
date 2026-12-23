@@ -172827,8 +172827,8 @@ msgstr "以 100% 分辨率追踪"
 msgid "Disable caches and denoisers"
 msgstr "禁用缓存与降噪器"
 
-msgid "Use RayGen + SER when supported, otherwise Compute RayQuery"
-msgstr "支持时使用光线生成与着色器执行重排序（SER），否则使用计算着色器光线查询"
+msgid "Use Compute RayQuery for interactive views without volumes. Otherwise prefer RayGen + SER when supported"
+msgstr "无体积的交互视图使用计算着色器光线查询。其他情况下，硬件支持时优先使用光线生成与着色器执行重排序（SER）"
 
 msgid "RayGen + SER"
 msgstr "光线生成（RayGen）+ SER"

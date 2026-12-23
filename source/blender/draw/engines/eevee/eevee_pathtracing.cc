@@ -1532,21 +1532,29 @@ static bool sharc_enabled(const SceneEEVEE &settings)
 }
 
 #ifdef WITH_EEVEE_PT_SER
-static bool use_ser_pipeline(const SceneEEVEE &settings)
+bool PathTracingModule::use_surface_shader() const
 {
-  const bool auto_backend =
-      settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_AUTO;
-  const bool explicit_ser =
-      settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
-  return settings.pathtracing_feature_initialized &&
-         (auto_backend || explicit_ser) &&
-         GPU_ser_nv_support();
+  /* VDB shadow rays test the grid count independently of the volume scattering flag. */
+  return !has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u;
+}
+
+bool PathTracingModule::use_ser_pipeline() const
+{
+  const SceneEEVEE &settings = inst_.scene->eevee;
+  if (!settings.pathtracing_feature_initialized || !GPU_ser_nv_support()) {
+    return false;
+  }
+  if (settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_AUTO) {
+    /* Only Compute has a surface-only kernel. Prefer it for interactive draws, keeping
+     * viewport image renders on the same backend as final renders. */
+    return !inst_.is_viewport() || inst_.is_viewport_image_render || !use_surface_shader();
+  }
+  return settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
 }
 
 PathTracingModule::ComputeShader PathTracingModule::trace_compute_shader()
 {
-  /* VDB shadow rays test the grid count independently of the volume scattering flag. */
-  if (!has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u) {
+  if (use_surface_shader()) {
     return {"EEVEE_PT_COMPUTE_SURFACE",
             {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_surface_spv),
              datatoc_pt_trace_compute_surface_spv_size / 4},
@@ -1571,7 +1579,7 @@ bool PathTracingModule::request_viewport_pipelines()
   }
   const SceneEEVEE &settings = inst_.scene->eevee;
   bool ready = true;
-  if (!use_ser_pipeline(settings)) {
+  if (!use_ser_pipeline()) {
     const ComputeShader shader = trace_compute_shader();
     if (!shader.pipeline) {
       ready = gpu::GPU_rt_compute_pipeline_request(shader.name, shader.spv);
@@ -3817,7 +3825,7 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
   gpu::RTPipeline *active_rt = nullptr;
 #ifdef WITH_EEVEE_PT_SER
   /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
-  if (use_ser_pipeline(inst_.scene->eevee)) {
+  if (use_ser_pipeline()) {
     if (rt_pipeline_ == nullptr) {
       rt_pipeline_ = gpu::GPU_rt_pipeline_create(
           "EEVEE_PT_SER",
