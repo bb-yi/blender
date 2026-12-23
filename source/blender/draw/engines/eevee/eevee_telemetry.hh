@@ -164,6 +164,8 @@ enum class TelemetryStageId : uint8_t {
   Decals,
   NPRGraph,
   NPRGraphWork,
+  MainDeferredHardwareShadows,
+  MainDeferredPathTracing,
   Count,
 };
 

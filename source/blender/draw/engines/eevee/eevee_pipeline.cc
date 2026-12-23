@@ -3756,6 +3756,7 @@ void DeferredPipeline::render(View &main_view,
       /* Freeze the traced camera result, including NPR rewrites, before drawing backgrounds
        * and refractors. A Render Texture must never advance the main camera's history. */
       if (!capture) {
+        ScopedTelemetrySample pt_sample(inst_.telemetry, TelemetryStageId::MainDeferredPathTracing);
         inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter, opaque_layer_);
       }
       opaque_layer_.render_npr(render_view, combined_fb, extent);
@@ -3807,6 +3808,7 @@ void DeferredPipeline::render(View &main_view,
                                 volume_compute_done);
     if (pt) {
       if (!capture && layer->closure_count_ > 0) {
+        ScopedTelemetrySample pt_sample(inst_.telemetry, TelemetryStageId::MainDeferredPathTracing);
         inst_.path_tracing.render_refraction_layer(
             render_view, combined_fb, layer->use_raytracing_ || layer->has_principled_npr_v2(), *layer);
       }

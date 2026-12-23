@@ -24,6 +24,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace blender::eevee {
 
@@ -1263,6 +1264,10 @@ void RayTraceModule::render_hardware_shadows(View &view,
     return;
   }
 
+  std::optional<ScopedTelemetrySample> shadow_sample;
+  if (batch_deferred_tiles) {
+    shadow_sample.emplace(inst_.telemetry, TelemetryStageId::MainDeferredHardwareShadows);
+  }
   GPUHardwareRaytraceSceneStats stats;
   GPUHardwareRaytraceScene *scene = acquire_hardware_rt_scene(&stats);
   if (!scene || !stats.built_scene) {

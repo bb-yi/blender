@@ -472,6 +472,12 @@ static constexpr std::array<TelemetryStageInfo, stage_count> telemetry_stage_inf
     {TelemetryStageId::Decals, "Deferred.Decals", "Main View/Deferred/Decals"},
     {TelemetryStageId::NPRGraph, "Deferred.NPRGraph", "Main View/Deferred/NPR Graph"},
     {TelemetryStageId::NPRGraphWork, "NPR.Graph", "Main View/Deferred/NPR Graph/Work"},
+    {TelemetryStageId::MainDeferredHardwareShadows,
+     "Deferred.HardwareShadows",
+     "Main View/Deferred/Hardware Shadows"},
+    {TelemetryStageId::MainDeferredPathTracing,
+     "Deferred.PathTracing",
+     "Main View/Deferred/Path Tracing"},
 }};
 
 bool TelemetryModule::enabled() const
@@ -1263,6 +1269,9 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
             TelemetryStageId::MainVolumeIntegration,
             TelemetryStageId::MainVolumeResolve) ||
        ELEM(stage,
+            TelemetryStageId::MainDeferredHardwareShadows,
+            TelemetryStageId::MainDeferredGBufferPass,
+            TelemetryStageId::MainDeferredPathTracing,
             TelemetryStageId::NPRGraphWork,
             TelemetryStageId::NPRGraph,
             TelemetryStageId::MainDeferredNPR)))
