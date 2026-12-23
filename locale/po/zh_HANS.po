@@ -172497,6 +172497,643 @@ msgstr "深度 Z"
 msgid "Only This Channel"
 msgstr "仅此通道"
 
+msgid "Path Tracing"
+msgstr "路径追踪"
+
+msgid "Trace complete light paths using hardware ray queries"
+msgstr "使用硬件光线查询追踪完整的光线路径"
+
+msgid "Hardware Ray Tracing Supported"
+msgstr "支持硬件光线追踪"
+
+msgid "The active GPU backend supports hardware ray queries"
+msgstr "当前 GPU 后端支持硬件光线查询"
+
+msgid "Rays per pixel and light for hardware shadows"
+msgstr "计算硬件阴影时，每个像素为每盏灯发射的光线数"
+
+msgid "Saturation of transmission shadows"
+msgstr "透射阴影的色彩饱和度"
+
+msgid "Blend opaque and transmission shadows"
+msgstr "混合不透明阴影与透射阴影"
+
+msgid "Path Tracing Max Bounces"
+msgstr "路径追踪最大反弹次数"
+
+msgid "Maximum number of path segments traced for each camera ray"
+msgstr "每条摄像机光线最多追踪的路径段数"
+
+msgid "Include primary-surface direct lighting"
+msgstr "包含首个命中表面的直接光照"
+
+msgid "Include diffuse indirect lighting"
+msgstr "包含漫反射间接光照"
+
+msgid "Include specular indirect lighting"
+msgstr "包含镜面反射间接光照"
+
+msgid "Enable real-time denoising (DLSS-RR or NRD)"
+msgstr "启用实时降噪（DLSS-RR 或 NRD）"
+
+msgid "NRD Validation"
+msgstr "NRD 验证"
+
+msgid "Overlay NRD history-validity debug colors on the final image"
+msgstr "在最终图像上叠加调试颜色，显示 NRD 历史数据的有效性"
+
+msgid "Debug View"
+msgstr "调试视图"
+
+msgid "Select which path tracing channel to display"
+msgstr "选择要显示的路径追踪通道"
+
+msgid "Performance and quality preset"
+msgstr "性能与画质预设"
+
+msgid "Tracing Backend"
+msgstr "追踪后端"
+
+msgid "Hardware ray tracing backend"
+msgstr "硬件光线追踪后端"
+
+msgid "Real-time denoising backend"
+msgstr "实时降噪后端"
+
+msgid "Tracing Scale"
+msgstr "追踪分辨率比例"
+
+msgid "Internal tracing resolution scale"
+msgstr "内部光线追踪分辨率相对于渲染分辨率的比例"
+
+msgid "SHaRC Cache"
+msgstr "SHaRC 缓存"
+
+msgid "World-space radiance cache for multi-bounce GI"
+msgstr "在世界空间缓存辐射亮度，用于多次反弹的全局光照"
+
+msgid "NEE-AT Light Tree"
+msgstr "NEE-AT 光源树"
+
+msgid "Adaptive light tree sampling"
+msgstr "自适应采样光源树"
+
+msgid "Forward caustic photon pass"
+msgstr "从光源发射光子，计算折射焦散"
+
+msgid "Random-walk subsurface scattering"
+msgstr "使用随机游走模拟次表面散射"
+
+msgid "Volumetric Scattering"
+msgstr "体积散射"
+
+msgid "Hardware ray-traced volume scattering"
+msgstr "使用硬件光线追踪计算体积散射"
+
+msgid "Hair / Curves"
+msgstr "毛发与曲线"
+
+msgid "Trace hair and curve geometry"
+msgstr "追踪毛发和曲线几何体"
+
+msgid "Checkerboard Tracing"
+msgstr "棋盘格追踪"
+
+msgid "Trace alternating pixels for performance"
+msgstr "交替追踪棋盘格中的像素以提高性能"
+
+msgid "Mirror PSR"
+msgstr "镜面主表面替换（PSR）"
+
+msgid "Primary Surface Replacement for stable mirror reflections"
+msgstr "通过替换光线首次命中的表面，让镜面反射更稳定"
+
+msgid "Russian Roulette"
+msgstr "俄罗斯轮盘赌"
+
+msgid "Terminate low-energy paths after bounce two"
+msgstr "第二次反弹后，按概率终止低能量路径"
+
+msgid "1-SPP Realtime"
+msgstr "实时单采样（1 SPP）"
+
+msgid "Continuous one-sample-per-pixel traced viewport"
+msgstr "视口持续进行光线追踪，每帧每像素采样一次"
+
+msgid "ReSTIR GI"
+msgstr "ReSTIR 全局光照"
+
+msgid "Spatiotemporal diffuse GI resampling"
+msgstr "在时间和空间上对漫反射全局光照重新采样"
+
+msgid "Maximum diffuse indirect bounces"
+msgstr "漫反射间接光照的最大反弹次数"
+
+msgid "Mesh Light Budget"
+msgstr "网格光源采样上限"
+
+msgid "Maximum number of directly sampled emitting triangles per instance. Other triangles remain visible to BSDF rays"
+msgstr "每个实例中可直接采样的发光三角形数量上限。BSDF 光线仍可命中其他三角形"
+
+msgid "NEE-AT Candidates"
+msgstr "NEE-AT 候选样本数"
+
+msgid "Candidate light samples per bounce"
+msgstr "每次反弹时的候选光源样本数"
+
+msgid "Light Reservoir"
+msgstr "光源样本储备池"
+
+msgid "Spatial light sampling strategy"
+msgstr "光源的空间采样策略"
+
+msgid "Caustic Photons"
+msgstr "焦散光子"
+
+msgid "Caustic photon dispatch resolution"
+msgstr "发射焦散光子的网格分辨率"
+
+msgid "Volume Mode"
+msgstr "体积模式"
+
+msgid "Volumetric rendering method"
+msgstr "体积渲染方式"
+
+msgid "Volume Steps"
+msgstr "体积步数"
+
+msgid "Volume scattering samples per ray segment"
+msgstr "每段光线的体积散射采样次数"
+
+msgid "SHaRC Voxel Scale"
+msgstr "SHaRC 体素缩放"
+
+msgid "World-space radiance cache voxel scale"
+msgstr "世界空间辐射亮度缓存的体素缩放比例"
+
+msgid "SHaRC Min Roughness"
+msgstr "SHaRC 最小粗糙度"
+
+msgid "Minimum roughness during SHaRC training"
+msgstr "训练 SHaRC 时使用的最小粗糙度"
+
+msgid "DLSS Preset"
+msgstr "DLSS 预设"
+
+msgid "DLSS Ray Reconstruction model preset"
+msgstr "DLSS 光线重建模型预设"
+
+msgid "Spec Reproj"
+msgstr "镜面反射重投影"
+
+msgid "Matrix convention for DLSS-RR specular hit-distance reprojection"
+msgstr "DLSS-RR 对镜面反射命中距离进行重投影时使用的矩阵约定"
+
+msgid "Jitter Sign"
+msgstr "抖动方向"
+
+msgid "Sign of the sub-pixel jitter offset"
+msgstr "亚像素抖动偏移量的正负号"
+
+msgid "DLSS Auto Exposure"
+msgstr "DLSS 自动曝光"
+
+msgid "Exposure mode for ray reconstruction"
+msgstr "光线重建使用的曝光模式"
+
+msgid "DLSS Pre-Exposure"
+msgstr "DLSS 预曝光"
+
+msgid "Scale HDR radiance during ray reconstruction"
+msgstr "光线重建时对 HDR 辐射亮度应用的缩放系数"
+
+msgid "DLSS RCAS"
+msgstr "DLSS RCAS 锐化"
+
+msgid "Post-DLSS RCAS sharpening intensity"
+msgstr "DLSS 处理后的 RCAS 锐化强度"
+
+msgid "MV Sign"
+msgstr "运动矢量方向"
+
+msgid "Motion-vector scale sign passed to DLSS-RR"
+msgstr "传给 DLSS-RR 的运动矢量缩放系数的正负号"
+
+msgid "Final composed path traced image"
+msgstr "路径追踪的最终合成图像"
+
+msgid "Denoised Diffuse"
+msgstr "降噪后漫反射"
+
+msgid "Denoised diffuse indirect lighting"
+msgstr "降噪后的漫反射间接光照"
+
+msgid "Denoised Specular"
+msgstr "降噪后镜面反射"
+
+msgid "Denoised specular indirect lighting"
+msgstr "降噪后的镜面反射间接光照"
+
+msgid "Raw Diffuse"
+msgstr "原始漫反射"
+
+msgid "Raw diffuse indirect lighting"
+msgstr "未经降噪的漫反射间接光照"
+
+msgid "Raw Specular"
+msgstr "原始镜面反射"
+
+msgid "Raw specular indirect lighting"
+msgstr "未经降噪的镜面反射间接光照"
+
+msgid "Diffuse Hit Distance"
+msgstr "漫反射命中距离"
+
+msgid "Diffuse path hit distance"
+msgstr "漫反射光线路径的命中距离"
+
+msgid "Specular Hit Distance"
+msgstr "镜面反射命中距离"
+
+msgid "Specular path hit distance"
+msgstr "镜面反射光线路径的命中距离"
+
+msgid "Denoised diffuse and specular indirect lighting"
+msgstr "降噪后的漫反射与镜面反射间接光照"
+
+msgid "Primary-surface direct lighting"
+msgstr "首个命中表面的直接光照"
+
+msgid "Guide: Normals"
+msgstr "引导数据 · 法线"
+
+msgid "World-space guide normals"
+msgstr "世界空间中的引导法线"
+
+msgid "Guide: Roughness"
+msgstr "引导数据 · 粗糙度"
+
+msgid "Linear guide roughness"
+msgstr "线性空间中的引导粗糙度"
+
+msgid "Guide: Diffuse Albedo"
+msgstr "引导数据 · 漫反射反照率"
+
+msgid "Guide diffuse albedo"
+msgstr "用于引导降噪的漫反射反照率"
+
+msgid "Guide: Specular Albedo"
+msgstr "引导数据 · 镜面反射反照率"
+
+msgid "Guide specular albedo"
+msgstr "用于引导降噪的镜面反射反照率"
+
+msgid "Guide: Motion Vectors"
+msgstr "引导数据 · 运动矢量"
+
+msgid "Screen-space guide motion vectors"
+msgstr "屏幕空间中的引导运动矢量"
+
+msgid "History Age"
+msgstr "历史帧数"
+
+msgid "Disoccluded, transitioning and stable regions"
+msgstr "显示刚解除遮挡的区域、过渡区域和稳定区域"
+
+msgid "SHaRC and Adaptive SPP"
+msgstr "SHaRC 与自适应采样"
+
+msgid "Adaptive sampling and cache hits"
+msgstr "显示自适应采样和缓存命中情况"
+
+msgid "Use manual settings below"
+msgstr "使用下方的手动设置"
+
+msgid "50% scale with temporal reconstruction"
+msgstr "以 50% 分辨率追踪并进行时序重建"
+
+msgid "67% scale with temporal reconstruction"
+msgstr "以 67% 分辨率追踪并进行时序重建"
+
+msgid "75% scale with full GI features"
+msgstr "以 75% 分辨率追踪并启用完整的全局光照功能"
+
+msgid "Native"
+msgstr "原生"
+
+msgid "100% tracing resolution"
+msgstr "以 100% 分辨率追踪"
+
+msgid "Disable caches and denoisers"
+msgstr "禁用缓存与降噪器"
+
+msgid "Use RayGen + SER when supported, otherwise Compute RayQuery"
+msgstr "支持时使用光线生成与着色器执行重排序（SER），否则使用计算着色器光线查询"
+
+msgid "RayGen + SER"
+msgstr "光线生成（RayGen）+ SER"
+
+msgid "RT pipeline with Shader Execution Reordering"
+msgstr "使用着色器执行重排序（SER）的光线追踪管线"
+
+msgid "Compute RayQuery"
+msgstr "计算着色器光线查询"
+
+msgid "Inline hardware ray tracing"
+msgstr "在计算着色器中执行内联硬件光线追踪"
+
+msgid "Share NRD with separate lighting passes, otherwise prefer DLSS-RR when available"
+msgstr "需要独立光照通道时共享 NRD 降噪，否则优先使用可用的 DLSS-RR"
+
+msgid "DLSS Ray Reconstruction"
+msgstr "DLSS 光线重建"
+
+msgid "Reconstruct Combined with DLSS-RR and filter separate lighting passes independently"
+msgstr "使用 DLSS-RR 重建合成图像，并单独过滤各光照通道"
+
+msgid "NRD"
+msgstr "NRD 降噪"
+
+msgid "NVIDIA Real-Time Denoisers"
+msgstr "NVIDIA 实时降噪器"
+
+msgid "No denoiser"
+msgstr "不使用降噪器"
+
+msgid "Follow preset and denoiser optimal scale"
+msgstr "根据预设和降噪器选择最佳分辨率比例"
+
+msgid "Native resolution"
+msgstr "原生分辨率"
+
+msgid "Quality tracing resolution"
+msgstr "画质优先的追踪分辨率"
+
+msgid "Balanced tracing resolution"
+msgstr "兼顾性能与画质的追踪分辨率"
+
+msgid "Performance tracing resolution"
+msgstr "性能优先的追踪分辨率"
+
+msgid "3D ReGIR Onion"
+msgstr "三维 ReGIR 同心分层网格"
+
+msgid "Camera-centered light grid and world-space GI reservoirs"
+msgstr "使用以摄像机为中心的光照网格和世界空间中的全局光照样本储备池"
+
+msgid "Global LightBVH"
+msgstr "全局光源 BVH"
+
+msgid "Global light BVH sampling"
+msgstr "使用全局光源包围盒层次结构（BVH）采样"
+
+msgid "Low (128x128)"
+msgstr "低（128×128）"
+
+msgid "Fast caustic photon pass"
+msgstr "快速计算焦散光子"
+
+msgid "Medium (256x256)"
+msgstr "中（256×256）"
+
+msgid "Balanced caustic photon pass"
+msgstr "计算焦散光子时兼顾性能与画质"
+
+msgid "High (512x512)"
+msgstr "高（512×512）"
+
+msgid "Sharp caustic photon pass"
+msgstr "使用高分辨率光子网格生成清晰的焦散"
+
+msgid "Sparse VDB"
+msgstr "稀疏 VDB"
+
+msgid "Sparse brick atlas and light propagation"
+msgstr "使用稀疏体素块图集并模拟光照传播"
+
+msgid "Homogeneous Box"
+msgstr "均匀体积盒"
+
+msgid "Uniform density inside volume bounds"
+msgstr "体积边界内的密度均匀"
+
+msgid "Preset F (4.5)"
+msgstr "预设 F（4.5）"
+
+msgid "DLSS 4.5 second-generation Transformer"
+msgstr "DLSS 4.5 第二代 Transformer 模型"
+
+msgid "Preset D (4.0)"
+msgstr "预设 D（4.0）"
+
+msgid "DLSS 4.0 Transformer"
+msgstr "DLSS 4.0 Transformer 模型"
+
+msgid "Preset E"
+msgstr "预设 E"
+
+msgid "Transformer E"
+msgstr "Transformer 模型 E"
+
+msgid "Driver Default"
+msgstr "驱动默认值"
+
+msgid "NGX default preset"
+msgstr "NGX 默认预设"
+
+msgid "+Z Col-Major"
+msgstr "+Z 列优先"
+
+msgid "Positive-Z view matrices in column-major order"
+msgstr "使用正 Z 方向、按列存储的视图矩阵"
+
+msgid "Off (Isolate)"
+msgstr "关闭（隔离测试）"
+
+msgid "Disable specular hit-distance and matrix reprojection"
+msgstr "禁用镜面反射命中距离和矩阵重投影"
+
+msgid "+Z Row-Major"
+msgstr "+Z 行优先"
+
+msgid "Positive-Z view matrices in row-major order"
+msgstr "使用正 Z 方向、按行存储的视图矩阵"
+
+msgid "+Z Row-Major FlipY"
+msgstr "+Z 行优先，翻转 Y"
+
+msgid "Positive-Z row-major with inverted clip Y"
+msgstr "使用正 Z 方向和行优先矩阵，并翻转裁剪空间的 Y 轴"
+
+msgid "+1 (Normal)"
+msgstr "+1（正常）"
+
+msgid "Standard sub-pixel jitter offset sign"
+msgstr "保留亚像素抖动偏移量的符号"
+
+msgid "-1 (Inverted)"
+msgstr "-1（反向）"
+
+msgid "Negated sub-pixel jitter offset sign"
+msgstr "反转亚像素抖动偏移量的符号"
+
+msgid "Motion-vector scale (+1, +1)"
+msgstr "运动矢量缩放（+1，+1）"
+
+msgid "Motion-vector scale (-1, -1)"
+msgstr "运动矢量缩放（-1，-1）"
+
+msgid "Motion-vector scale (+1, -1)"
+msgstr "运动矢量缩放（+1，-1）"
+
+msgid "Motion-vector scale (-1, +1)"
+msgstr "运动矢量缩放（-1，+1）"
+
+msgid "NGX Auto Exposure"
+msgstr "NGX 自动曝光"
+
+msgid "Estimate global exposure automatically"
+msgstr "自动估算全局曝光"
+
+msgid "Manual Pre-Exposure"
+msgstr "手动预曝光"
+
+msgid "Apply the configured exposure multiplier"
+msgstr "应用设置的曝光倍数"
+
+msgid "Ray Emission"
+msgstr "光追自发光"
+
+msgid "How surface emission contributes to path tracing"
+msgstr "表面自发光参与路径追踪的方式"
+
+msgid "Dominant Bounce"
+msgstr "主导反弹"
+
+msgid "Select which path branch provides depth and motion vectors for DLSS-RR denoising"
+msgstr "选择为 DLSS-RR 降噪提供深度与运动矢量的光线路径分支"
+
+msgid "Nested Dielectric Priority"
+msgstr "嵌套电介质优先级"
+
+msgid "Higher priority carves out lower priority overlapping volumes (0 = highest override)"
+msgstr "体积重叠时，高优先级的介质覆盖低优先级的介质（0 为最高优先级）"
+
+msgid "Exclude Path Decomposition"
+msgstr "禁用路径分解"
+
+msgid "Disable delta-lobe path decomposition and mirror PSR on this material"
+msgstr "对此材质禁用理想反射与折射路径分解以及镜面主表面替换（PSR）"
+
+msgid "Block Virtual Motion Vectors"
+msgstr "阻止虚拟运动矢量"
+
+msgid "Keep motion vectors on this surface instead of projecting through curved reflection/refraction"
+msgstr "使用当前表面的运动矢量，避免沿曲面的反射或折射路径投影"
+
+msgid "Use appearance only for NPR, pre-shaded colors and blended transparent effects, unless Ray Surface is connected"
+msgstr "未连接“光追表面”时，非真实感渲染（NPR）、已着色的颜色和混合透明效果仅影响外观"
+
+msgid "Appearance Only"
+msgstr "仅影响外观"
+
+msgid "Show emission to the camera and in reflections and transmission, without lighting diffuse surfaces"
+msgstr "自发光在摄像机、反射和透射中可见，但不照亮漫反射表面"
+
+msgid "Physical"
+msgstr "物理发光"
+
+msgid "Allow emission to illuminate the scene"
+msgstr "允许自发光照亮场景"
+
+msgid "Automatically select dominant bounce"
+msgstr "自动选择主导反弹"
+
+msgid "None (Surface)"
+msgstr "无（首个表面）"
+
+msgid "Keep guides on primary surface"
+msgstr "使用首个命中表面的引导数据"
+
+msgid "Follow refracted/transmitted surface for depth and motion vectors"
+msgstr "使用折射或透射光线命中表面的深度和运动矢量"
+
+msgid "Follow reflected surface for depth and motion vectors"
+msgstr "使用反射光线命中表面的深度和运动矢量"
+
+msgid "Sampling & Performance"
+msgstr "采样与性能"
+
+msgid "Guiding & Caches"
+msgstr "路径引导与缓存"
+
+msgid "Voxel Scale"
+msgstr "体素缩放"
+
+msgid "Min Roughness"
+msgstr "最小粗糙度"
+
+msgid "Reservoir"
+msgstr "样本储备池"
+
+msgid "Candidates"
+msgstr "候选样本数"
+
+msgid "Photon Grid"
+msgstr "光子网格"
+
+msgid "Ray-Traced Effects"
+msgstr "光线追踪效果"
+
+msgid "Output & Diagnostics"
+msgstr "输出与诊断"
+
+msgid "Auto Exposure"
+msgstr "自动曝光"
+
+msgid "Pre-Exp Boost"
+msgstr "预曝光增益"
+
+msgid "Nested Priority"
+msgstr "嵌套优先级"
+
+msgid "Disable Path Decomp"
+msgstr "禁用路径分解"
+
+msgid "Block Virtual MVs"
+msgstr "阻止虚拟运动矢量"
+
+msgctxt "Operator"
+msgid "Copy Ray Emission to Selected Materials"
+msgstr "将光追自发光设置复制到所选材质"
+
+msgid "Copy the active material's Ray Emission mode to all editable materials on selected objects"
+msgstr "将活动材质的光追自发光模式复制到所选物体的所有可编辑材质"
+
+msgid "Updated {:d} materials"
+msgstr "已更新 {:d} 个材质"
+
+msgid "Normalized fragment coordinates; zero outside fragment shading, including vertex displacement"
+msgstr "归一化片元坐标。在顶点置换等非片元着色阶段返回零"
+
+msgid "Ray Surface"
+msgstr "光追表面"
+
+msgid "Optional EEVEE path tracing material for reflections, refraction, indirect light and traced shadows. Uses Surface when disconnected"
+msgstr "可为 EEVEE 路径追踪单独指定反射、折射、间接光照和光追阴影使用的材质。未连接时使用“表面”输入"
+
+msgid "EEVEE Path Tracing requires a Vulkan build with hardware ray queries"
+msgstr "EEVEE 路径追踪需要使用支持硬件光线查询的 Vulkan 构建版本"
+
+msgid "PT surface evaluation failed for material {}"
+msgstr "无法计算材质 {} 的路径追踪表面"
+
+msgid "PT surface sample budget exceeded for {} batches"
+msgstr "有 {} 个批次超出路径追踪表面采样预算"
+
+msgid "PT material batch differs from traced geometry"
+msgstr "路径追踪材质批次与所追踪的几何体不匹配"
+
 msgid "Decal Mode"
 msgstr "贴花模式"
 
