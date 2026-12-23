@@ -32,7 +32,8 @@ void node_light_probe_color(float3 direction,
                             out float4 combined)
 {
 #if defined(GPU_FRAGMENT_SHADER) && \
-    (defined(MAT_DEFERRED) || defined(MAT_FORWARD) || defined(NPR_SHADER))
+    (defined(MAT_DEFERRED) || defined(MAT_FORWARD) || defined(MAT_PT_SURFACE) || \
+     defined(NPR_SHADER))
   [[resource_table]] const eevee::PipelineConstants &pipe = resource_table_get(
       eevee::PipelineConstants);
   if (pipe.use_lightprobe_data) [[static_branch]] {

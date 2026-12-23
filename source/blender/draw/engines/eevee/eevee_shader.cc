@@ -2581,7 +2581,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   const bool use_lightprobe_data =
       pipeline_type == MAT_PIPE_BAKE_COLOR ||
       (material_graph_uses_lightprobe_data &&
-       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD));
+       ELEM(pipeline_type,
+            MAT_PIPE_DEFERRED,
+            MAT_PIPE_DEFERRED_NPR,
+            MAT_PIPE_FORWARD,
+            MAT_PIPE_PT_SURFACE));
   const GPUGraphOutput &planar_graph = pipeline_type == MAT_PIPE_DEFERRED_NPR ? codegen.npr :
                                                                                 codegen.surface;
   bool planar_graph_reads_capture = material_graph_serialized_contains(planar_graph,

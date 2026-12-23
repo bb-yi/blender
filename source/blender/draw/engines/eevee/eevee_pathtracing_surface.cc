@@ -216,6 +216,11 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
     surface_pass_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     surface_pass_.bind_resources(inst_.uniform_data);
     surface_pass_.bind_resources(inst_.sampling);
+    /* PT surface capture can evaluate view-dependent Eevee nodes, including
+     * ShaderNodeLightProbeColor. Keep the same sphere and volume probe resources
+     * available as the deferred and NPR surface passes. */
+    surface_pass_.bind_resources(inst_.sphere_probes);
+    surface_pass_.bind_resources(inst_.volume_probes);
     surface_pass_.bind_ssbo("pt_surface_samples", &surface_samples_);
     surface_pass_.push_constant("pt_surface_offset", int(grid.x));
     surface_pass_.push_constant("pt_surface_resource", int(entry.resource));

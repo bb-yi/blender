@@ -80,7 +80,11 @@ def run(directory):
         samples = pixels[48, [24, 72], :3]
         print('PT_PROCEDURAL_TINT', method, samples, flush=True)
         assert np.isfinite(samples).all(), samples
-        np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.015)
+        # The fixture writes Shadow, Self Shadow, Cast Shadow to RGB.  The green
+        # channel is a classification mask and is expected to stay at one for
+        # this external caster.  Compare the two colored transmission channels.
+        np.testing.assert_allclose(samples[:, 0], samples[:, 2], atol=0.015)
+        np.testing.assert_allclose(samples[:, 1], [1.0, 1.0], atol=0.015)
         assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
     tree.links.remove(next(iter(ray_surface.inputs['Color'].links)))
     tree.links.new(texture.outputs['Color'], ray_surface.inputs['Color'])
@@ -174,7 +178,7 @@ def check_direct(directory, kind):
     samples = pixels[48, [24, 72], :3]
     print('PT_DIRECT_PROCEDURAL_COLOR', kind, samples, flush=True)
     assert np.isfinite(samples).all(), samples
-    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    np.testing.assert_allclose(samples[:, 0], samples[:, 2], atol=0.05)
     assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
 
     alpha = tree.nodes.new('ShaderNodeBsdfPrincipled')
@@ -186,7 +190,7 @@ def check_direct(directory, kind):
     samples = pixels[48, [24, 72], :3]
     print('PT_DIRECT_PROCEDURAL_ALPHA', kind, samples, flush=True)
     assert np.isfinite(samples).all(), samples
-    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    np.testing.assert_allclose(samples[:, 0], samples[:, 2], atol=0.05)
     assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
 
     tree.links.remove(next(iter(alpha.inputs['Alpha'].links)))
@@ -195,9 +199,18 @@ def check_direct(directory, kind):
     samples = pixels[48, [24, 72], :3]
     print('PT_DIRECT_PROCEDURAL_TRANSMISSION', kind, samples, flush=True)
     assert np.isfinite(samples).all(), samples
-    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    np.testing.assert_allclose(samples[:, 0], samples[:, 2], atol=0.05)
     assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
     print('PT_DIRECT_SHADOWS_OK', kind, flush=True)
+
+    # Restore the static colored proxy before the filter-graph checks. The
+    # preceding procedural transmission case deliberately leaves a dynamic link
+    # in place for its render only.
+    tree.links.remove(next(iter(alpha.inputs['Transmission Weight'].links)))
+    tree.links.remove(next(iter(transparent.inputs['Color'].links)))
+    tree.links.remove(next(iter(output.inputs['Ray Surface'].links)))
+    transparent.inputs['Color'].default_value = (1.0, 0.5, 0.25, 1.0)
+    tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
 
     graph = new_filter_graph(scene)
     source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
