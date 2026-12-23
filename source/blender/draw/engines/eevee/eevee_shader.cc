@@ -16,6 +16,8 @@
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 
+#include "DEG_depsgraph.hh"
+
 #include "DNA_light_types.h"
 #include "DNA_world_types.h"
 
@@ -4412,6 +4414,12 @@ static GPUPass *pass_replacement_cb(void *void_thunk, GPUMaterial *mat)
   return nullptr;
 }
 
+static uint64_t material_evaluation_id()
+{
+  const Depsgraph *depsgraph = DRW_context_get()->depsgraph;
+  return depsgraph ? DEG_get_update_count(depsgraph) : 0;
+}
+
 static void store_node_tree_errors(GPUMaterialFromNodeTreeResult &material_from_tree)
 {
   Depsgraph *depsgraph = DRW_context_get()->depsgraph;
@@ -4618,7 +4626,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       capture,
       node_tree_info ? node_tree_info->capture_plan.get() : nullptr,
       ray_surface,
-      graph_key);
+      graph_key,
+      material_evaluation_id());
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);
@@ -4721,7 +4730,8 @@ GPUMaterial *ShaderModule::world_surface_shader_get(blender::World *world,
       {},
       nullptr,
       false,
-      material_key);
+      material_key,
+      material_evaluation_id());
   material_tag_stencil_reads(
       material_from_tree.material, pipeline_type, geometry_type, MAT_PROBE_NONE);
   store_node_tree_errors(material_from_tree);

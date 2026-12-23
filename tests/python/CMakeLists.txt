@@ -989,6 +989,7 @@ if(WITH_GPU_RENDER_TESTS)
     tessellation_default_coordinates
     filter_stage_pool
     eevee_resource_lifetime
+    material_surface_tree_lifetime
     image_user_remap
     eevee_native_light_accumulation_animation
     eevee_native_light_accumulation_compatibility

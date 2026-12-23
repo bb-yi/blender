@@ -190,8 +190,9 @@ struct GPUMaterial {
 
   /* Source material, might be null for worlds and lights. */
   Material *source_material = nullptr;
-  /* Reuse preprocessing between passes of the same evaluated material. Owned by one GPU
-   * material, so normal material invalidation also discards animated values and topology. */
+  /* Inlined nodes borrow pointers from evaluated groups. Editing an unused group node can
+   * replace those nodes without invalidating the material or changing the root tree address. */
+  uint64_t surface_evaluation_id = 0;
   const bNodeTree *surface_source_tree = nullptr;
   bNodeTree *surface_preprocessed_tree = nullptr;
   bool surface_has_ray_output = false;
@@ -966,7 +967,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     Span<const GPUMaterialAttribute *> surface_attributes,
     const nodes::npr::Plan *capture_plan,
     const bool use_ray_surface,
-    const uint64_t shader_graph_key)
+    const uint64_t shader_graph_key,
+    const uint64_t evaluation_id)
 {
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
@@ -1005,6 +1007,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       GPUMaterialFromNodeTreeResult cached_result{mat};
       gpu_material_stencil_errors_append(*mat, *ntree, cached_result);
       return cached_result;
+    }
+    /* Only preprocessing is evaluation-local. Compiled passes remain valid across updates. */
+    if (mat->surface_preprocessed_tree && mat->surface_evaluation_id != evaluation_id) {
+      mat->clear_surface_tree();
     }
     /* Pruning and closure weights depend on the chosen output, even for the same tree. */
     if (cache_surface && mat->surface_source_tree == ntree &&
@@ -1176,9 +1182,10 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
         mat->surface_has_ray_output = ntreeGPUMaterialNodesPreprocess(
             localtree, mat, use_ray_surface);
       }
-      if (cache_surface && inline_success && result.errors.is_empty() &&
+      if (cache_surface && evaluation_id != 0 && inline_success && result.errors.is_empty() &&
           mat->inline_node_error.empty() && gpu_material_can_cache_surface_tree(*localtree))
       {
+        mat->surface_evaluation_id = evaluation_id;
         mat->surface_source_tree = ntree;
         mat->surface_preprocessed_tree = localtree;
         mat->surface_uses_ray_output = use_ray_surface;
