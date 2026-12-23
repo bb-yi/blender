@@ -525,6 +525,7 @@ static bool ntree_weight_tree_tag_nodes(bNode *fromnode, bNode *tonode, void *us
                                        SH_NODE_MIX_SHADER,
                                        SH_NODE_OUTPUT_WORLD,
                                        SH_NODE_OUTPUT_MATERIAL,
+                                       SH_NODE_OUTPUT_RAY_SURFACE,
                                        SH_NODE_SHADERTORGB);
   to_node_from_weight_tree |= tonode->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION &&
                              tonode->runtime->tmp_flag == 0;
@@ -578,7 +579,8 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
         case SH_NODE_NPR_SURFACE_DIFFUSION:
         case SH_NODE_OUTPUT_LIGHT:
         case SH_NODE_OUTPUT_WORLD:
-        case SH_NODE_OUTPUT_MATERIAL: {
+        case SH_NODE_OUTPUT_MATERIAL:
+        case SH_NODE_OUTPUT_RAY_SURFACE: {
           /* Start the tree with full weight. */
           nodes_copy[id] = bke::node_add_static_node(nullptr, *ntree, SH_NODE_VALUE);
           nodes_copy[id]->runtime->tmp_flag = -2; /* Copy */
@@ -679,6 +681,7 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
           case SH_NODE_OUTPUT_LIGHT:
           case SH_NODE_OUTPUT_WORLD:
           case SH_NODE_OUTPUT_MATERIAL:
+          case SH_NODE_OUTPUT_RAY_SURFACE:
           case SH_NODE_ADD_SHADER: {
             tonode = nodes_copy[node.runtime->tmp_flag];
             tosock = ntree_shader_node_output_get(tonode, 0);
@@ -713,7 +716,8 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
                    SH_NODE_NPR_SURFACE_DIFFUSION,
                    SH_NODE_OUTPUT_LIGHT,
                    SH_NODE_OUTPUT_WORLD,
-                   SH_NODE_OUTPUT_MATERIAL) &&
+                   SH_NODE_OUTPUT_MATERIAL,
+                   SH_NODE_OUTPUT_RAY_SURFACE) &&
               sock.type != SOCK_SHADER)
           {
             continue;
@@ -1231,6 +1235,26 @@ static bNode *ntreeShaderOutlineShellOutputNode(bNodeTree *localtree)
   return output;
 }
 
+const bNode *ntreeShaderRaySurfaceOutputNode(const bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return nullptr;
+  }
+  const bNode *first = nullptr;
+  for (const bNode &node : ntree->nodes) {
+    if (node.type_legacy != SH_NODE_OUTPUT_RAY_SURFACE) {
+      continue;
+    }
+    if (node.flag & NODE_DO_OUTPUT) {
+      return node.is_muted() ? nullptr : &node;
+    }
+    if (first == nullptr && !node.is_muted()) {
+      first = &node;
+    }
+  }
+  return first;
+}
+
 static bNode *ntreeShaderEeveeLightShaderOutputNode(bNodeTree *localtree)
 {
   bNode *output = nullptr;
@@ -1431,19 +1455,27 @@ bool ntreeGPUMaterialNodesPreprocess(bNodeTree *localtree, GPUMaterial *mat, boo
   /* Select exactly one closure graph before pruning the localized copy. Material shadow
    * replay can evaluate varying Alpha and tint at the actual ray hit. */
   bool has_ray_surface = false;
-  if (output && output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
-    bNodeSocket *ray_surface = ntree_shader_node_find_input(output, "Ray Surface");
+  if (!is_outline_shell && !GPU_material_npr_capture_stage(mat) && !is_filter_material) {
+    bNode *ray_output = const_cast<bNode *>(ntreeShaderRaySurfaceOutputNode(localtree));
+    bNodeSocket *ray_surface = ray_output ? ntree_shader_node_find_input(ray_output, "Surface") :
+                                            nullptr;
     if (ray_surface && ray_surface->link) {
       has_ray_surface = !ray_surface->link->is_muted();
       if (use_ray_surface && has_ray_surface) {
-        bNodeSocket *surface = ntree_shader_node_find_input(output, "Surface");
-        if (surface->link) {
-          bke::node_remove_link(localtree, *surface->link);
+        if (output && output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
+          bNodeSocket *surface = ntree_shader_node_find_input(output, "Surface");
+          if (surface->link) {
+            bke::node_remove_link(localtree, *surface->link);
+          }
+          surface->link = ray_surface->link;
+          surface->link->tonode = output;
+          surface->link->tosock = surface;
+          ray_surface->link = nullptr;
+          BKE_ntree_update_tag_link_changed(localtree);
         }
-        surface->link = ray_surface->link;
-        surface->link->tosock = surface;
-        ray_surface->link = nullptr;
-        BKE_ntree_update_tag_link_changed(localtree);
+        else if (output == nullptr) {
+          output = ray_output;
+        }
       }
       else {
         bke::node_remove_link(localtree, *ray_surface->link);
@@ -1483,6 +1515,11 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat, const bool pr
                   GPU_material_npr_capture_stage(mat) ? ntreeShaderNPROutputNode(localtree) :
                   is_filter_material ? ntreeShaderFilterOutputNode(localtree) :
                                        ntreeShaderOutputNode(localtree, SHD_OUTPUT_EEVEE);
+  if (!is_outline_shell && !GPU_material_npr_capture_stage(mat) && !is_filter_material &&
+      output == nullptr)
+  {
+    output = const_cast<bNode *>(ntreeShaderRaySurfaceOutputNode(localtree));
+  }
   bNodeTreeExec *exec = ntreeShaderBeginExecTree(localtree);
   if (is_filter_material) {
     if (output != nullptr) {

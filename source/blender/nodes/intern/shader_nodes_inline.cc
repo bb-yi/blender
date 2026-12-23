@@ -764,7 +764,10 @@ class ShaderNodesInliner {
           }
           /* A muted node may have dangling input values that can't be assigned to a socket. */
           if (node->is_muted() &&
-              ELEM(output_type, "ShaderNodeOutlineControl"_ustr, "ShaderNodeOutputOutlineShell"_ustr))
+              ELEM(output_type,
+                   "ShaderNodeOutlineControl"_ustr,
+                   "ShaderNodeOutputOutlineShell"_ustr,
+                   "ShaderNodeOutputRaySurface"_ustr))
           {
             continue;
           }
@@ -811,6 +814,7 @@ class ShaderNodesInliner {
           add_output_type("ShaderNodeOutputAOV"_ustr);
           add_output_type("ShaderNodeOutlineControl"_ustr);
           add_output_type("ShaderNodeOutputOutlineShell"_ustr);
+          add_output_type("ShaderNodeOutputRaySurface"_ustr);
         }
         break;
       case ID_WO:

@@ -332,8 +332,9 @@ def check_shadow_coordinates(directory):
     blocker = bpy.data.objects['Blocker']
     tree = blocker.active_material.node_tree
     output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
     ray = tree.nodes.new('ShaderNodeBsdfTransparent')
-    tree.links.new(ray.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(ray.outputs[0], ray_output.inputs['Surface'])
     texture = tree.nodes.new('ShaderNodeTexImage')
     texture.image = bpy.data.images.new('Ray coordinate ramp', 64, 4, alpha=True, float_buffer=True)
     texture.image.pixels[:] = [

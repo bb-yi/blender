@@ -581,8 +581,9 @@ class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
         is_ref = (props.pathtracing_preset == 'REFERENCE')
 
         col = layout.column()
-        col.active = not is_ref
-        col.prop(props, "pathtracing_use_psr")
+        psr = col.row()
+        psr.active = not is_ref
+        psr.prop(props, "pathtracing_use_psr")
         col.prop(props, "pathtracing_use_sss")
         col.prop(props, "pathtracing_use_hair")
         col.prop(props, "pathtracing_use_volume")

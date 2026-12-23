@@ -173119,6 +173119,15 @@ msgstr "归一化片元坐标。在顶点置换等非片元着色阶段返回零
 msgid "Ray Surface"
 msgstr "光追表面"
 
+msgid "Ray Surface Output"
+msgstr "光追表面输出"
+
+msgid "Output an EEVEE path tracing surface material for reflections, refraction, indirect light and traced shadows"
+msgstr "输出用于 EEVEE 路径追踪反射、折射、间接光照和光追阴影的表面材质"
+
+msgid "Optional EEVEE path tracing material for reflections, refraction, indirect light and traced shadows. Overrides Material Output Surface when connected"
+msgstr "可为 EEVEE 路径追踪单独指定反射、折射、间接光照和光追阴影使用的材质。连接后将覆盖材质输出的“表面”输入"
+
 msgid "Optional EEVEE path tracing material for reflections, refraction, indirect light and traced shadows. Uses Surface when disconnected"
 msgstr "可为 EEVEE 路径追踪单独指定反射、折射、间接光照和光追阴影使用的材质。未连接时使用“表面”输入"
 

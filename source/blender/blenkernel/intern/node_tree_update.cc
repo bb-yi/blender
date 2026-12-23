@@ -1540,6 +1540,7 @@ class NodeTreeMainUpdater {
     for (const bNode *node : ntree.toposort_right_to_left()) {
       if (ELEM(node->type_legacy,
                SH_NODE_OUTPUT_MATERIAL,
+               SH_NODE_OUTPUT_RAY_SURFACE,
                SH_NODE_OUTPUT_WORLD,
                SH_NODE_OUTPUT_LIGHT,
                SH_NODE_OUTPUT_AOV))
@@ -1934,7 +1935,10 @@ class NodeTreeMainUpdater {
   {
     if (node.typeinfo->nclass == NODE_CLASS_OUTPUT) {
       /* Muting these terminal nodes changes the output topology without bypass links. */
-      return !ELEM(node.type_legacy, SH_NODE_OUTLINE_CONTROL, SH_NODE_OUTPUT_GBUFFER) ||
+      return !ELEM(node.type_legacy,
+                   SH_NODE_OUTLINE_CONTROL,
+                   SH_NODE_OUTPUT_GBUFFER,
+                   SH_NODE_OUTPUT_RAY_SURFACE) ||
              !node.is_muted();
     }
     if (node.is_group_output()) {

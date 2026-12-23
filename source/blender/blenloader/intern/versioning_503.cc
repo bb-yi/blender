@@ -895,6 +895,55 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 38)) {
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      if (ntree->type != NTREE_SHADER) {
+        continue;
+      }
+      bool has_ray_output = false;
+      for (const bNode &node : ntree->nodes) {
+        if (node.type_legacy == SH_NODE_OUTPUT_RAY_SURFACE) {
+          has_ray_output = true;
+          break;
+        }
+      }
+      for (bNode &node : ntree->nodes.items_mutable()) {
+        if (node.type_legacy != SH_NODE_OUTPUT_MATERIAL) {
+          continue;
+        }
+        bNodeSocket *ray_sock = bke::node_find_socket(node, SOCK_IN, "Ray Surface"_ustr);
+        if (!ray_sock) {
+          continue;
+        }
+        bNodeLink *ray_link = nullptr;
+        for (bNodeLink &link : ntree->links) {
+          if (link.tonode == &node && link.tosock == ray_sock) {
+            ray_link = &link;
+            break;
+          }
+        }
+        if (ray_link) {
+          bNode *ray_out = bke::node_add_static_node(nullptr, *ntree, SH_NODE_OUTPUT_RAY_SURFACE);
+          ray_out->location[0] = node.location[0];
+          ray_out->location[1] = node.location[1] - 240.0f;
+          if (!has_ray_output) {
+            ray_out->flag |= NODE_DO_OUTPUT;
+            has_ray_output = true;
+          }
+          if (bNodeSocket *new_in = bke::node_find_socket(*ray_out, SOCK_IN, "Surface"_ustr)) {
+            ray_link->tonode = ray_out;
+            ray_link->tosock = new_in;
+          }
+          else {
+            bke::node_remove_link(ntree, *ray_link);
+          }
+        }
+        bke::node_remove_socket(*ntree, node, *ray_sock);
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
   /**
    * Always bump subversion in BKE_blender_version.h when adding versioning
    * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.

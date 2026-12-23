@@ -89,6 +89,7 @@ int node_shader_tessellation_expansion(const ShaderTessellationSettings &setting
 void node_shader_tessellation_settings_pack(const ShaderTessellationSettings &settings,
                                             float r_packed[4]);
 
+const struct bNode *ntreeShaderRaySurfaceOutputNode(const struct bNodeTree *ntree);
 struct bNodeTree *npr_tree_get(struct bNodeTree *ntree);
 struct bNodeTree *npr_tree_get_from_mat(struct Material *material);
 struct bNodeTree *ntreeGPUNPRNodes(struct bNodeTree *material_tree,

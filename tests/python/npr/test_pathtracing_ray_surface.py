@@ -66,8 +66,13 @@ def run(directory):
             bpy.data.images.remove(image)
 
     check('mirror uses Surface', 0)
-    link = tree.links.new(proxy.outputs[0], output.inputs['Ray Surface'])
+    assert 'Ray Surface' not in output.inputs
+    ray_out = tree.nodes.new('ShaderNodeOutputRaySurface')
+    link = tree.links.new(proxy.outputs[0], ray_out.inputs['Surface'])
     check('mirror uses Ray Surface', 1)
+    ray_out.mute = True
+    check('muted Ray Surface Output node uses Surface', 0)
+    ray_out.mute = False
     subject.location.z = 2
     check('camera uses NPR Tree', 2)
     output.nprtree = None
@@ -86,6 +91,42 @@ def run(directory):
     metal.inputs['Transmission Weight'].default_value = 1
     metal.inputs['Roughness'].default_value = 0
     check('glass uses Ray Surface', 1)
+
+    # Disconnected Material Output -> Surface (no Ray Surface Output) must be pure black
+    # both directly and in mirror reflection / diffuse bounce, NOT gray Principled.
+    tree.nodes.remove(ray_out)
+    for l in list(output.inputs['Surface'].links):
+        tree.links.remove(l)
+    output.nprtree = None
+
+    def check_black(label):
+        path = directory / 'black.exr'
+        assert bpy.ops.render.render() == {'FINISHED'}
+        bpy.data.images['Render Result'].save_render(str(path), scene=scene)
+        image = bpy.data.images.load(str(path), check_existing=False)
+        try:
+            rgb = np.array(image.pixels[:]).reshape(64, 64, 4)[24:40, 24:40, :3].mean(axis=(0, 1))
+            print('PT_UNCONNECTED_BLACK', label, rgb, flush=True)
+            assert np.max(rgb) < 0.01, (label, rgb)
+        finally:
+            bpy.data.images.remove(image)
+
+    subject.location.z = 2
+    subject.rotation_euler.x = np.pi
+    check_black('direct unconnected surface')
+    bpy.ops.object.light_add(type='SUN', location=(0, 0, 8))
+    sun = bpy.context.object
+    sun.data.energy = 5.0
+    check_black('direct unconnected surface with sun')
+    subject.location.z = 6
+    metal.inputs['Transmission Weight'].default_value = 0
+    metal.inputs['Metallic'].default_value = 1
+    metal.inputs['Roughness'].default_value = 0
+    check_black('mirror reflection of unconnected surface')
+    metal.inputs['Metallic'].default_value = 0
+    metal.inputs['Roughness'].default_value = 1
+    check_black('diffuse bounce of unconnected surface')
+    bpy.data.objects.remove(sun, do_unlink=True)
     print('PT_RAY_SURFACE_OK', flush=True)
 
 

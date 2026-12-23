@@ -37,8 +37,9 @@ def run(directory):
             np.testing.assert_allclose(occluded, [0, 1, 0] if casts else [1, 1, 1], atol=0.01)
     tree = blocker.active_material.node_tree
     output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
     ray_surface = tree.nodes.new('ShaderNodeBsdfTransparent')
-    link = tree.links.new(ray_surface.outputs[0], output.inputs['Ray Surface'])
+    link = tree.links.new(ray_surface.outputs[0], ray_output.inputs['Surface'])
     for method in ('DITHERED', 'BLENDED'):
         receiver.surface_render_method = method
         for muted, transmission in ((False, 1.0), (False, 0.25), (True, 0.0)):
@@ -136,8 +137,8 @@ def check_direct(directory, kind):
     # Camera-transparent shell with an explicitly opaque transport material.
     tree = blocker.active_material.node_tree
     opaque = tree.nodes.new('ShaderNodeBsdfDiffuse')
-    output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
-    tree.links.new(opaque.outputs[0], output.inputs['Ray Surface'])
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
+    tree.links.new(opaque.outputs[0], ray_output.inputs['Surface'])
 
     def check(label, expected):
         pixels, _ = render_mask(scene, directory / 'direct.exr')
@@ -164,7 +165,7 @@ def check_direct(directory, kind):
     blocker.visible_shadow = True
     transparent = tree.nodes.new('ShaderNodeBsdfTransparent')
     transparent.inputs['Color'].default_value = (1, 0.5, 0.25, 1)
-    tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
     check('colored transmission', [1, 0.5, 0.25])
 
     # Hardware shadow replay must evaluate procedural Ray Surface inputs instead
@@ -185,7 +186,7 @@ def check_direct(directory, kind):
     alpha.inputs['Base Color'].default_value = (1, 1, 1, 1)
     alpha.inputs['Roughness'].default_value = 1.0
     tree.links.new(split.outputs['X'], alpha.inputs['Alpha'])
-    tree.links.new(alpha.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(alpha.outputs[0], ray_output.inputs['Surface'])
     pixels, _ = render_mask(scene, directory / 'procedural_alpha.exr')
     samples = pixels[48, [24, 72], :3]
     print('PT_DIRECT_PROCEDURAL_ALPHA', kind, samples, flush=True)
@@ -201,6 +202,23 @@ def check_direct(directory, kind):
     assert np.isfinite(samples).all(), samples
     np.testing.assert_allclose(samples[:, 0], samples[:, 2], atol=0.05)
     assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
+
+    # Geometry -> Backfacing in MAT_SHADOW_TINT must reflect actual hit orientation,
+    # not the proxy triangle's FrontFacing value.
+    geom = tree.nodes.new('ShaderNodeNewGeometry')
+    bf_trans = tree.nodes.new('ShaderNodeBsdfTransparent')
+    bf_mix = tree.nodes.new('ShaderNodeMixShader')
+    tree.links.new(geom.outputs['Backfacing'], bf_mix.inputs['Fac'])
+    tree.links.new(opaque.outputs[0], bf_mix.inputs[1])
+    tree.links.new(bf_trans.outputs[0], bf_mix.inputs[2])
+    tree.links.new(bf_mix.outputs[0], ray_output.inputs['Surface'])
+    bf_front, _ = render_mask(scene, directory / 'backfacing_front.exr')
+    blocker.rotation_euler.y += np.pi
+    bf_back, _ = render_mask(scene, directory / 'backfacing_back.exr')
+    blocker.rotation_euler.y -= np.pi
+    print('PT_DIRECT_BACKFACING', kind, bf_front[48, 72, :3], bf_back[48, 72, :3], flush=True)
+    np.testing.assert_allclose(bf_front[48, 72, :3] / bf_front[48, 24, :3], [0, 0, 0], atol=0.05)
+    np.testing.assert_allclose(bf_back[48, 72, :3] / bf_back[48, 24, :3], [1, 1, 1], atol=0.05)
     print('PT_DIRECT_SHADOWS_OK', kind, flush=True)
 
     # Restore the static colored proxy before the filter-graph checks. The
@@ -208,9 +226,9 @@ def check_direct(directory, kind):
     # in place for its render only.
     tree.links.remove(next(iter(alpha.inputs['Transmission Weight'].links)))
     tree.links.remove(next(iter(transparent.inputs['Color'].links)))
-    tree.links.remove(next(iter(output.inputs['Ray Surface'].links)))
+    tree.links.remove(next(iter(ray_output.inputs['Surface'].links)))
     transparent.inputs['Color'].default_value = (1.0, 0.5, 0.25, 1.0)
-    tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
 
     graph = new_filter_graph(scene)
     source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
@@ -226,7 +244,7 @@ def check_direct(directory, kind):
         np.testing.assert_allclose(values, [1, expected], atol=0.025)
 
     check_shadow((1 + 0.5 + 0.25) / 3)
-    tree.links.new(opaque.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(opaque.outputs[0], ray_output.inputs['Surface'])
     check_shadow(0)
     blocker.visible_shadow = False
     check_shadow(1)

@@ -10480,7 +10480,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_res_scale_items[] = {
-      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Follow the performance preset scale"},
+      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Auto", "Follow the performance preset scale"},
       {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100%", "Native resolution"},
       {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality tracing resolution"},
       {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced tracing resolution"},

@@ -101,7 +101,8 @@ def run(path):
     assert measure('hidden-diffuse') < 1e-5
     panel.visible_diffuse = True
     mat.pt_emission_mode = 'AUTO'
-    tree.links.new(shader.outputs[0], output.inputs['Ray Surface'])
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
+    tree.links.new(shader.outputs[0], ray_output.inputs['Surface'])
     np.testing.assert_allclose(measure('ray-surface-auto'), physical, rtol=0.05)
     mat.pt_emission_mode = 'APPEARANCE'
     assert measure('appearance') < 1e-5
@@ -137,7 +138,7 @@ def run(path):
     panel.location.z = 3
     panel.rotation_euler.x = np.pi
     output.nprtree = None
-    tree.links.remove(output.inputs['Ray Surface'].links[0])
+    tree.links.remove(ray_output.inputs['Surface'].links[0])
     principled = tree.nodes.new('ShaderNodePrincipledNPR')
     principled.inputs['Emission Color'].default_value = (1, 0.25, 0.125, 1)
     principled.inputs['Emission Strength'].default_value = 2

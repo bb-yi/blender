@@ -3011,6 +3011,11 @@ bool pt_decode_hit_surface(PtHit h,
   if (s.mat.tex_indices1.x >= 0) {
     s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
   }
+  if ((s.mat.flags & PT_MAT_FLAG_UNLIT) != 0u) {
+    s.unlit = true;
+    s.transmittance = float3(0.0f, 0.0f, 0.0f);
+    return true;
+  }
   if (s.mat.surface_grid.y) {
     PtSurfaceSample sample = pt_surface_sample(s.mat, prim.material_triangle, h.bary, s.front_face);
     uint channels = s.mat.surface_grid.z;
@@ -3939,6 +3944,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         emission += psr_thp * psr_sky_w;
         psr_replaced = true;
         psr_hit_bg = true;
+        spec_hitdist = 1.0e4f;
         guide_diff_alb = sqrt(psr_thp * psr_sky_w / (1.0f + pt_max3(psr_thp * psr_sky_w)));
         guide_spec_alb = psr_thp;
         break;
@@ -3950,6 +3956,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         break;
       }
       if (ps.unlit || (ps.alpha_op < 0.999f && rng.next() >= ps.alpha_op)) {
+        float3 psr_thp_prev = psr_thp;
         if (ps.unlit) {
           emission += psr_thp * ps.mat_emis;
           psr_thp *= ps.transmittance;
@@ -3957,8 +3964,16 @@ void pt_trace_pixel(uint2 px, uint2 res)
         if (pt_max3(psr_thp) < 1.0e-5f || ++psr_layers >= 32u) {
           psr_replaced = true;
           psr_hit_bg = true;
+          psr_thp_out = psr_thp_prev;
+          float3 x_virt = hit_p + ray_in * psr_dist;
+          float3 prev_php = pt_to_prev_world(ps.inst, ps.hp);
+          float3 virt_world_mv = mul(transpose(img_xform), prev_php - ps.hp);
+          pt_compute_motion_and_viewz(
+              x_virt, x_virt + virt_world_mv, res, guide_mv_px, guide_mv_z, guide_vz);
+          guide_n = pt_safe_normalize(mul(transpose(img_xform), ps.n), n);
+          guide_r = 1.0f;
           guide_diff_alb = sqrt(saturate(ps.mat_emis / (1.0f + pt_max3(ps.mat_emis))));
-          guide_spec_alb = float3(0.0f);
+          guide_spec_alb = dlss_rr_mode ? float3(0.0f) : psr_thp_prev;
           break;
         }
         psr_o = ps.hp - ps.off_n * ps.eps;
@@ -4199,9 +4214,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float3 t_diff = trans_col;
     float3 t_spec = float3(0.0f, 0.0f, 0.0f);
     bool t_hit_bg = false;
+    bool t_hit_surface = false;
+    bool t_curved_bend = false;
     float3 t_virt_wp = hit_p;
     float3 t_prev_virt_wp = hit_p;
-    if (dlss_rr_mode) {
+    if (!prim_psd_exclude) {
       float3 probe_o = next_o;
       float3 probe_d = refr_dir_n;
       float probe_dist = 0.0f;
@@ -4213,6 +4230,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         if (!th.hit) {
           float3 sky_bg = pt_eval_world(probe_d) * trans_col;
           t_hit_bg = true;
+          t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
           t_n = pt_safe_normalize(mul(xform_t, -probe_d), -ray_in);
           t_r = 1.0f;
           t_diff = sqrt(sky_bg / (1.0f + pt_max3(sky_bg)));
@@ -4224,6 +4242,23 @@ void pt_trace_pixel(uint2 px, uint2 res)
         probe_dist += th.t;
         PtHitSurface ts;
         if (!pt_decode_hit_surface(th, probe_o, probe_d, rc.width, false, ts)) {
+          break;
+        }
+        if (ts.unlit) {
+          if (pt_max3(ts.transmittance) > 0.5f) {
+            probe_o = ts.hp - ts.off_n * ts.eps;
+            continue;
+          }
+          t_hit_bg = true;
+          t_hit_surface = true;
+          t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
+          t_n = pt_safe_normalize(mul(xform_t, ts.n), n);
+          t_r = 1.0f;
+          t_diff = sqrt(saturate(ts.mat_emis / (1.0f + pt_max3(ts.mat_emis)))) * trans_col;
+          t_spec = float3(0.0f, 0.0f, 0.0f);
+          t_virt_wp = hit_p + ray_in * probe_dist;
+          float3 prev_thp = pt_to_prev_world(ts.inst, ts.hp);
+          t_prev_virt_wp = t_virt_wp + mul(xform_t, prev_thp - ts.hp);
           break;
         }
         if (ts.alpha_op < 0.5f) {
@@ -4258,6 +4293,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
           continue;
         }
         t_hit_bg = true;
+        t_hit_surface = true;
+        t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
         t_n = pt_safe_normalize(mul(xform_t, ts.n), n);
         t_r = ts.rough;
         t_diff = ts.base_col * (1.0f - ts.metal) * trans_col;
@@ -4331,11 +4368,28 @@ void pt_trace_pixel(uint2 px, uint2 res)
                            float3(1e-4f, 1e-4f, 1e-4f));
       guide_spec_alb = max(w_s * spec_col + w_t * t_spec + w_r * r_spec,
                            float3(0.0f, 0.0f, 0.0f));
-      if (dlss_rr_mode && !prim_block_mv && t_hit_bg &&
+      if (!prim_block_mv && t_hit_bg &&
           (prim_dom_bounce == 0u || prim_dom_bounce == 2u))
       {
-        pt_compute_motion_and_viewz(
-            t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
+        if (dlss_rr_mode) {
+          pt_compute_motion_and_viewz(
+              t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
+        }
+        else {
+          if (t_hit_surface) {
+            pt_compute_motion_and_viewz(
+                t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
+          }
+          /* Curved solid refraction produces non-planar/inverted lens motion that REBLUR
+           * cannot reproject linearly; invalidate temporal history while moving, and
+           * accumulate normally as soon as the camera and target stop. */
+          if (t_curved_bend && roughness < 0.15f &&
+              (length(motion.xy) > 0.15f || length(guide_mv_px) > 0.15f ||
+               abs(guide_mv_z) > 1.0e-3f))
+          {
+            guide_mv_px = float2(1.0e5f, 1.0e5f);
+          }
+        }
       }
     }
   }
@@ -4620,7 +4674,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else {
       indir_spec += j_rad;
-      if (ray_mask == PT_RAY_GLOSSY) {
+      if (job == 1 || spec_hitdist < 0.0f) {
         spec_hitdist = j_hd;
       }
     }

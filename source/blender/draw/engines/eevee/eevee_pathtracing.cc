@@ -103,6 +103,16 @@ const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
   return node;
 }
 
+static const bNodeSocket *ray_surface_socket(const bNodeTree &ntree)
+{
+  const bNode *ray_out = ntreeShaderRaySurfaceOutputNode(&ntree);
+  if (!ray_out) {
+    return nullptr;
+  }
+  const bNodeSocket *socket = bke::node_find_socket(*ray_out, SOCK_IN, UString("Surface"));
+  return socket && socket->link && !socket->link->is_muted() ? socket : nullptr;
+}
+
 const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const char *socket_name)
 {
   const bNode *output = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
@@ -116,18 +126,39 @@ const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const c
 
 const bNode *surface_shader_node(bNodeTree &ntree,
                                  const int output_type,
-                                 bool *r_has_ray_surface = nullptr)
+                                 bool *r_has_ray_surface = nullptr,
+                                 const bNodeSocket **r_input_socket = nullptr)
 {
   if (output_type == SH_NODE_OUTPUT_MATERIAL) {
-    const bNode *proxy = output_socket_node(ntree, output_type, "Ray Surface");
+    const bNodeSocket *ray_sock = ray_surface_socket(ntree);
     if (r_has_ray_surface) {
-      *r_has_ray_surface = proxy != nullptr;
+      *r_has_ray_surface = ray_sock != nullptr;
     }
-    if (proxy) {
-      return proxy;
+    if (ray_sock) {
+      if (r_input_socket) {
+        *r_input_socket = ray_sock;
+      }
+      return unwrap_reroute(ray_sock->link->fromnode);
     }
   }
-  return output_socket_node(ntree, output_type, "Surface");
+  const bNode *output = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
+  if (!output || output->type_legacy != output_type) {
+    if (r_input_socket) {
+      *r_input_socket = nullptr;
+    }
+    return nullptr;
+  }
+  const bNodeSocket *socket = bke::node_find_socket(*output, SOCK_IN, UString("Surface"));
+  if (socket && socket->link && !socket->link->is_muted()) {
+    if (r_input_socket) {
+      *r_input_socket = socket;
+    }
+    return unwrap_reroute(socket->link->fromnode);
+  }
+  if (r_input_socket) {
+    *r_input_socket = nullptr;
+  }
+  return nullptr;
 }
 
 const bNodeSocket *find_input_socket_typed(const bNode &node, const char *name, const int type)
@@ -710,6 +741,7 @@ struct ExtractedMaterial {
   bool dynamic_emission = false;
   bool transparent_closure = false;
   bool base_color_resolved = true;
+  bool is_unlit = false;
   uint surface_channels = 0;
 
   TexSlotInfo base_color_tex;
@@ -722,6 +754,17 @@ struct ExtractedMaterial {
   float3 volume_att_color = float3(1.0f);
   float volume_att_dist = 1.0e6f;
 };
+
+static void set_unconnected_black(ExtractedMaterial &em)
+{
+  em.base_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  em.roughness = 1.0f;
+  em.metallic = 0.0f;
+  em.specular_ior_level = 0.0f;
+  em.emission = float3(0.0f);
+  em.is_fallback = false;
+  em.is_unlit = true;
+}
 
 static bool casts_transparent_shadow(const blender::Material &material, const ExtractedMaterial &em)
 {
@@ -2265,8 +2308,8 @@ bool PathTracingModule::ray_surface_get(const blender::Material *material,
   }
   else {
     /* Resolve only the shadow closure. Raster views never allocate a PT scene or texture atlas. */
-    const bNode *node = output_socket_node(
-        *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Ray Surface");
+    const bNodeSocket *ray_sock = ray_surface_socket(*material->nodetree);
+    const bNode *node = ray_sock ? unwrap_reroute(ray_sock->link->fromnode) : nullptr;
     if (!node) {
       return false;
     }
@@ -2615,16 +2658,19 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       em.metallic = material->metallic;
       bool has_ray_surface = false;
       if (material->nodetree != nullptr) {
+        const bNodeSocket *input_socket = nullptr;
         if (const bNode *surface_node = surface_shader_node(
-                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface, &input_socket))
         {
           extract_surface_node(surface_node, em, image_avg_cache_);
-          if (em.is_fallback) {
-            const bNode *output = ntreeShaderOutputNode(material->nodetree, SHD_OUTPUT_EEVEE);
-            const bNodeSocket *input = bke::node_find_socket(
-                *output, SOCK_IN, UString(has_ray_surface ? "Ray Surface" : "Surface"));
-            em.preshaded |= input->link->fromsock->type != SOCK_SHADER;
+          if (em.is_fallback && input_socket && input_socket->link &&
+              input_socket->link->fromsock)
+          {
+            em.preshaded |= input_socket->link->fromsock->type != SOCK_SHADER;
           }
+        }
+        else {
+          set_unconnected_black(em);
         }
         if (const bNode *vol_node = output_socket_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
@@ -2633,6 +2679,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
       }
       uint mat_flags = 0u;
+      if (em.is_unlit) {
+        mat_flags |= PT_MAT_FLAG_UNLIT;
+      }
       const bool dynamic_shadow_transport =
           (em.surface_channels & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)) != 0;
       const bool dynamic_alpha_channel = (em.surface_channels & PT_SURFACE_ALPHA) != 0;
@@ -3158,6 +3207,12 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
       {
         extract_surface_node(sn, em, image_avg_cache_);
       }
+      else {
+        set_unconnected_black(em);
+      }
+    }
+    if (em.is_unlit) {
+      mrec.flags |= PT_MAT_FLAG_UNLIT;
     }
     if (appearance_only(*mat, em, has_ray_surface)) {
       mrec.flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
@@ -3165,7 +3220,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     mrec.base_color = em.base_color;
     mrec.params = float4(em.roughness, 0.0f, 0.0f, 1.5f);
     mrec.emission = float4(em.emission, 0.0f);
-    mrec.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+    mrec.extra_params = float4(0.0f, 0.03f, em.specular_ior_level, 1.0f);
   }
   else {
     mrec.base_color = float4(0.18f, 0.12f, 0.08f, 1.0f);

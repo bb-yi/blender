@@ -115,6 +115,7 @@ void register_node_type_sh_decal_info();
 void register_node_type_sh_object_info();
 void register_node_type_sh_object_transform();
 void register_node_type_sh_output_outline_shell();
+void register_node_type_sh_output_ray_surface();
 void register_node_type_sh_output_aov();
 void register_node_type_sh_output_gbuffer();
 void register_node_type_sh_output_eevee_material();

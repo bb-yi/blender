@@ -47,9 +47,10 @@ def check_visibility(directory):
     receiver = bpy.data.objects['Receiver'].active_material
     tree = blocker.active_material.node_tree
     output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
     transparent = tree.nodes.new('ShaderNodeBsdfTransparent')
     transparent.inputs['Color'].default_value = (0.25, 0.25, 0.25, 1)
-    ray_link = tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
+    ray_link = tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
 
     def capture(name, expected):
         pixels, elapsed = render_mask(scene, directory / (name + ".exr"))
@@ -122,9 +123,10 @@ def check_optics(directory):
     material = bpy.data.objects['Blocker'].active_material
     tree = material.node_tree
     output = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL')
+    ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
     glass = tree.nodes.new('ShaderNodeBsdfGlass')
     glass.inputs['Color'].default_value = (1, 1, 1, 1)
-    tree.links.new(glass.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(glass.outputs[0], ray_output.inputs['Surface'])
 
     def verify(label, value):
         for method in ('PROBE', 'SCREEN', 'PATH_TRACING'):
@@ -149,7 +151,7 @@ def check_optics(directory):
     surface.inputs['Transmission Weight'].default_value = 0.8
     surface.inputs['Metallic'].default_value = 0.25
     surface.inputs['Base Color'].default_value = (0.5, 0.5, 0.5, 1)
-    tree.links.new(surface.outputs[0], output.inputs['Ray Surface'])
+    tree.links.new(surface.outputs[0], ray_output.inputs['Surface'])
     fraction = 0.8 * (1 - 0.25)
     verify('mixed', fraction * (1 - 0.5 * fraction))
 

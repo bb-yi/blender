@@ -36,7 +36,7 @@ void node_geometry(float3 orco_attr,
   }
 
   parametric = float3(sd.barycentric_coords, 0.0f);
-#ifdef MAT_PT_SURFACE
+#if defined(MAT_PT_SURFACE) || defined(MAT_SHADOW_TINT)
   backfacing = sd.front_facing ? 0.0f : 1.0f;
 #else
   backfacing = (FrontFacing) ? 0.0f : 1.0f;
