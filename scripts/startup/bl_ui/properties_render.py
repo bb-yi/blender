@@ -515,7 +515,9 @@ class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
         sub = col.column()
         sub.active = (props.pathtracing_preset != 'REFERENCE')
         sub.prop(props, "pathtracing_realtime_1spp")
-        sub.prop(props, "pathtracing_use_checkerboard")
+        checkerboard = sub.row()
+        checkerboard.enabled = False
+        checkerboard.prop(props, "pathtracing_use_checkerboard")
 
 
 class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
@@ -576,8 +578,10 @@ class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         props = context.scene.eevee
+        is_ref = (props.pathtracing_preset == 'REFERENCE')
 
         col = layout.column()
+        col.active = not is_ref
         col.prop(props, "pathtracing_use_psr")
         col.prop(props, "pathtracing_use_sss")
         col.prop(props, "pathtracing_use_hair")

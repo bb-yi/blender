@@ -172599,8 +172599,8 @@ msgstr "追踪毛发和曲线几何体"
 msgid "Checkerboard Tracing"
 msgstr "棋盘格追踪"
 
-msgid "Trace alternating pixels for performance"
-msgstr "交替追踪棋盘格中的像素以提高性能"
+msgid "Reserved for a future checkerboard tracing implementation"
+msgstr "为未来的棋盘格追踪实现预留"
 
 msgid "Mirror PSR"
 msgstr "镜面主表面替换（PSR）"
@@ -172815,8 +172815,8 @@ msgstr "以 50% 分辨率追踪并进行时序重建"
 msgid "67% scale with temporal reconstruction"
 msgstr "以 67% 分辨率追踪并进行时序重建"
 
-msgid "75% scale with full GI features"
-msgstr "以 75% 分辨率追踪并启用完整的全局光照功能"
+msgid "75% tracing resolution"
+msgstr "以 75% 分辨率追踪"
 
 msgid "Native"
 msgstr "原生"
@@ -172860,8 +172860,8 @@ msgstr "NVIDIA 实时降噪器"
 msgid "No denoiser"
 msgstr "不使用降噪器"
 
-msgid "Follow preset and denoiser optimal scale"
-msgstr "根据预设和降噪器选择最佳分辨率比例"
+msgid "Follow the performance preset scale"
+msgstr "跟随性能预设的分辨率比例"
 
 msgid "Native resolution"
 msgstr "原生分辨率"

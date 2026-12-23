@@ -883,19 +883,19 @@ void extract_surface_node(const bNode *node,
     if (ELEM(source.type_legacy, SH_NODE_RGB, SH_NODE_VALUE)) {
       continue;
     }
-    uint channel = emission ? 2u : base ? 1u : 0u;
+    uint channel = emission ? PT_SURFACE_EMISSION : base ? PT_SURFACE_COLOR : 0u;
     if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
       if (STREQ(socket.name, "Alpha")) {
-        channel = 32u;
+        channel = PT_SURFACE_ALPHA;
       }
       else if (STREQ(socket.name, "Roughness")) {
-        channel = 4u;
+        channel = PT_SURFACE_ROUGHNESS;
       }
       else if (STREQ(socket.name, "Metallic")) {
-        channel = 8u;
+        channel = PT_SURFACE_METALLIC;
       }
       else if (STREQ(socket.name, "Transmission Weight")) {
-        channel = 16u;
+        channel = PT_SURFACE_TRANSMISSION;
       }
     }
     if (channel == 0u) {
@@ -988,9 +988,9 @@ void extract_surface_node(const bNode *node,
     out.emission_tex = find_socket_image(*node, "Emission Color", SOCK_RGBA, cache);
     const bNodeSocket *strength = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
     if (strength && !strength->link && em_str == 0.0f) {
-      out.surface_channels &= ~2u;
+      out.surface_channels &= ~PT_SURFACE_EMISSION;
     }
-    out.dynamic_emission = (out.surface_channels & 2u) != 0;
+    out.dynamic_emission = (out.surface_channels & PT_SURFACE_EMISSION) != 0;
 
     const float disp_scale = std::clamp(
         eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
@@ -1005,7 +1005,7 @@ void extract_surface_node(const bNode *node,
     out.base_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
     out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
     out.emission_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.dynamic_emission = (out.surface_channels & 2u) != 0;
+    out.dynamic_emission = (out.surface_channels & PT_SURFACE_EMISSION) != 0;
     out.specular_ior_level = 0.0f;
     out.is_fallback = false;
   }
@@ -1114,29 +1114,29 @@ void extract_surface_node(const bNode *node,
       /* Even two constant closures can vary across the surface or between its sides.
        * Evaluate only the differing channels. Keep the CPU average as the NEE proposal. */
       if (m1.emission != m2.emission || m1.emission_tex.image || m2.emission_tex.image) {
-        out.surface_channels |= 2u;
+        out.surface_channels |= PT_SURFACE_EMISSION;
         out.dynamic_emission = true;
       }
       if (m1.base_color != m2.base_color || m1.base_color_tex.image || m2.base_color_tex.image) {
-        out.surface_channels |= 1u;
+        out.surface_channels |= PT_SURFACE_COLOR;
       }
       if (m1.roughness != m2.roughness) {
-        out.surface_channels |= 4u;
+        out.surface_channels |= PT_SURFACE_ROUGHNESS;
       }
       if (m1.metallic != m2.metallic) {
-        out.surface_channels |= 8u;
+        out.surface_channels |= PT_SURFACE_METALLIC;
       }
       if (m1.transmission != m2.transmission && !out.transparent_closure) {
-        out.surface_channels |= 16u;
+        out.surface_channels |= PT_SURFACE_TRANSMISSION;
       }
       if (m1.alpha != m2.alpha) {
-        out.surface_channels |= 32u;
+        out.surface_channels |= PT_SURFACE_ALPHA;
       }
     }
     if (out.transparent_closure) {
       /* The graph already weights emission and transmittance. A transparent closure is a
        * straight continuation, not a dielectric interface. Keep any actual glass lobe. */
-      out.surface_channels |= 1u | 2u | 32u;
+      out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION | PT_SURFACE_ALPHA;
       if (m1.transparent_closure && m1.alpha == 0.0f) {
         m1.transmission = 0.0f;
       }
@@ -1218,7 +1218,8 @@ void extract_surface_node(const bNode *node,
   else {
     /* Node groups and implicit color-to-closure casts are evaluated by the GPU node
      * compiler. The material viewport swatch contains no information about their result. */
-    out.surface_channels |= 1u | 2u | 4u | 8u | 16u | 32u;
+    out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION | PT_SURFACE_ROUGHNESS |
+                            PT_SURFACE_METALLIC | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA;
     out.preshaded = node->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION;
   }
 }
@@ -1470,12 +1471,15 @@ PathTracingModule::~PathTracingModule()
 
 static int path_tracing_features(const SceneEEVEE &settings)
 {
-  return settings.pathtracing_feature_initialized ?
+  const int features = settings.pathtracing_feature_initialized ?
              settings.pathtracing_feature_flags :
              (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
               PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
               PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
               PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  /* There is no temporal checkerboard reconstruction in this pipeline yet.
+   * Keep old DNA values readable, but never let the dormant flag affect PT. */
+  return features & ~PATHTRACING_EEVEE_FEATURE_CHECKERBOARD;
 }
 
 static bool sharc_enabled(const SceneEEVEE &settings)
@@ -1487,8 +1491,12 @@ static bool sharc_enabled(const SceneEEVEE &settings)
 #ifdef WITH_EEVEE_PT_SER
 static bool use_ser_pipeline(const SceneEEVEE &settings)
 {
+  const bool auto_backend =
+      settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_AUTO;
+  const bool explicit_ser =
+      settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
   return settings.pathtracing_feature_initialized &&
-         settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER &&
+         (auto_backend || explicit_ser) &&
          GPU_ser_nv_support();
 }
 
@@ -2244,10 +2252,16 @@ bool PathTracingModule::ray_surface_get(const blender::Material *material,
     color_alpha = float4(ray.base_color.xyz(), ray.extra_params.w);
     thin = (ray.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
     transparent = (ray.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u;
-    dynamic_alpha = ray.tex_indices1.y >= 0 || ray.tex_indices1.z >= 0;
+    /* Texture indices cover only direct image inputs. Procedural Alpha and
+     * Transmission are recorded in the evaluated surface channels and need
+     * the same replay path for hardware shadows. */
+    dynamic_alpha = ray.tex_indices1.y >= 0 || ray.tex_indices1.z >= 0 ||
+                    (transparent &&
+                     (ray.surface_grid.z & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)));
     /* A procedural Ray Surface can have varying tint without a direct image.
      * Match the raster path's decision to replay that graph at the shadow hit. */
-    dynamic_color = transparent && (ray.tex_indices0.x >= 0 || (ray.surface_grid.z & 1u));
+    dynamic_color = transparent &&
+                    (ray.tex_indices0.x >= 0 || (ray.surface_grid.z & PT_SURFACE_COLOR));
   }
   else {
     /* Resolve only the shadow closure. Raster views never allocate a PT scene or texture atlas. */
@@ -2262,8 +2276,11 @@ bool PathTracingModule::ray_surface_get(const blender::Material *material,
     color_alpha = float4(em.base_color.xyz(), em.alpha);
     thin = em.thin_walled || material->thickness_mode == MA_THICKNESS_SLAB;
     transparent = casts_transparent_shadow(*material, em);
-    dynamic_alpha = em.alpha_tex.image || em.transmission_tex.image || em.is_fallback;
-    dynamic_color = transparent && (em.base_color_tex.image || (em.surface_channels & 1u));
+    dynamic_alpha = em.alpha_tex.image || em.transmission_tex.image || em.is_fallback ||
+                    (transparent &&
+                     (em.surface_channels & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)));
+    dynamic_color = transparent &&
+                    (em.base_color_tex.image || (em.surface_channels & PT_SURFACE_COLOR));
   }
   if (transparent || dynamic_alpha) {
     shadow.color_alpha = color_alpha;
@@ -2616,6 +2633,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
       }
       uint mat_flags = 0u;
+      const bool dynamic_shadow_transport =
+          (em.surface_channels & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)) != 0;
+      const bool dynamic_alpha_channel = (em.surface_channels & PT_SURFACE_ALPHA) != 0;
       if (appearance_only(*material, em, has_ray_surface)) {
         mat_flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
       }
@@ -2623,12 +2643,12 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
       }
       /* 仅当材质具有明显透射或半透时才标为透射阴影，防止不透明贴图误差导致阳光穿透实体墙/木框。 */
-      if (casts_transparent_shadow(*material, em)) {
+      if (casts_transparent_shadow(*material, em) || dynamic_shadow_transport) {
         mat_flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;
       }
-      if (em.alpha < 0.995f) {
+      if (em.alpha < 0.995f || dynamic_alpha_channel) {
         mat_flags |= PT_MAT_FLAG_HAS_ALPHA;
         has_transmissive_or_alpha = true;
         /* alpha 在 0.75~0.995 之间既躲过 0x01u 又不触发 0x02u 步进 → 阴影消失。 */
@@ -2686,7 +2706,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       /* Both MIS directions use the same linear proposal before undoing the texture average. */
       if (!(mat_flags & PT_MAT_FLAG_APPEARANCE_ONLY)) {
         proposal_color = em.emission;
-        if ((em.surface_channels & 2u) && math::reduce_max(proposal_color) <= 0.01f &&
+        if ((em.surface_channels & PT_SURFACE_EMISSION) && math::reduce_max(proposal_color) <= 0.01f &&
             (em.dynamic_emission || material->pt_emission_mode == MA_PT_EMISSION_PHYSICAL ||
              (has_ray_surface && em.is_fallback)))
         {

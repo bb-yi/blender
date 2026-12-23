@@ -66,6 +66,25 @@ def run(directory):
         print('PT_TEXTURE', method, samples, flush=True)
         np.testing.assert_allclose(samples, [[0.375, 1, 0.375], [0.75, 1, 0.75]], atol=0.015)
 
+    # A procedural Ray Surface must take the same replay path as an image-backed
+    # tint. Window.X varies across the blocker, so a constant CPU fallback would
+    # make both shadow samples identical.
+    tree.links.remove(next(iter(ray_surface.inputs['Color'].links)))
+    coord = tree.nodes.new('ShaderNodeTexCoord')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(coord.outputs['Window'], split.inputs['Vector'])
+    tree.links.new(split.outputs['X'], ray_surface.inputs['Color'])
+    for method in ('DITHERED', 'BLENDED'):
+        receiver.surface_render_method = method
+        pixels, _ = render_mask(scene, directory / 'procedural.exr')
+        samples = pixels[48, [24, 72], :3]
+        print('PT_PROCEDURAL_TINT', method, samples, flush=True)
+        assert np.isfinite(samples).all(), samples
+        np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.015)
+        assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
+    tree.links.remove(next(iter(ray_surface.inputs['Color'].links)))
+    tree.links.new(texture.outputs['Color'], ray_surface.inputs['Color'])
+
     # Mix a hard and a soft light over a stack of five textured casters. Changing which
     # light uses two samples must preserve both transmission bands and self classification.
     sun = bpy.data.objects['TestLight0']
@@ -143,6 +162,41 @@ def check_direct(directory, kind):
     transparent.inputs['Color'].default_value = (1, 0.5, 0.25, 1)
     tree.links.new(transparent.outputs[0], output.inputs['Ray Surface'])
     check('colored transmission', [1, 0.5, 0.25])
+
+    # Hardware shadow replay must evaluate procedural Ray Surface inputs instead
+    # of falling back to the CPU average. The two receiver samples see different
+    # Window.X values and therefore must not collapse to one tint.
+    coord = tree.nodes.new('ShaderNodeTexCoord')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(coord.outputs['Window'], split.inputs['Vector'])
+    tree.links.new(split.outputs['X'], transparent.inputs['Color'])
+    pixels, _ = render_mask(scene, directory / 'procedural_color.exr')
+    samples = pixels[48, [24, 72], :3]
+    print('PT_DIRECT_PROCEDURAL_COLOR', kind, samples, flush=True)
+    assert np.isfinite(samples).all(), samples
+    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
+
+    alpha = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    alpha.inputs['Base Color'].default_value = (1, 1, 1, 1)
+    alpha.inputs['Roughness'].default_value = 1.0
+    tree.links.new(split.outputs['X'], alpha.inputs['Alpha'])
+    tree.links.new(alpha.outputs[0], output.inputs['Ray Surface'])
+    pixels, _ = render_mask(scene, directory / 'procedural_alpha.exr')
+    samples = pixels[48, [24, 72], :3]
+    print('PT_DIRECT_PROCEDURAL_ALPHA', kind, samples, flush=True)
+    assert np.isfinite(samples).all(), samples
+    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
+
+    tree.links.remove(next(iter(alpha.inputs['Alpha'].links)))
+    tree.links.new(split.outputs['X'], alpha.inputs['Transmission Weight'])
+    pixels, _ = render_mask(scene, directory / 'procedural_transmission.exr')
+    samples = pixels[48, [24, 72], :3]
+    print('PT_DIRECT_PROCEDURAL_TRANSMISSION', kind, samples, flush=True)
+    assert np.isfinite(samples).all(), samples
+    np.testing.assert_allclose(samples[:, 0], samples[:, 1], atol=0.05)
+    assert abs(float(samples[0, 0]) - float(samples[1, 0])) > 0.05, samples
     print('PT_DIRECT_SHADOWS_OK', kind, flush=True)
 
     graph = new_filter_graph(scene)

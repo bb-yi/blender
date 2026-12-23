@@ -92,6 +92,10 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
                                   float2 footprint)
 {
   float3 barycentric = hit_eval_barycentric_expand(barycentric_coords);
+  /* The shadow replay center has a zero footprint, so the derivative branch
+   * below does not write this field. Keep the actual hit barycentrics as the
+   * default for Geometry -> Parametric and any other node using them. */
+  sd.barycentric_coords = barycentric_coords;
   const uint primitive_index = primitive_id * 3u + uint(max(hit_eval_index_start, 0));
   const uint i0 = gpu_index_load(primitive_index + 0u);
   const uint i1 = gpu_index_load(primitive_index + 1u);

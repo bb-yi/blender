@@ -10443,7 +10443,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {PATHTRACING_EEVEE_PRESET_CUSTOM, "CUSTOM", 0, "Custom", "Use manual settings below"},
       {PATHTRACING_EEVEE_PRESET_ULTRA_PERF, "ULTRA_PERF", 0, "Ultra Performance", "50% scale with temporal reconstruction"},
       {PATHTRACING_EEVEE_PRESET_BALANCED, "BALANCED", 0, "Balanced", "67% scale with temporal reconstruction"},
-      {PATHTRACING_EEVEE_PRESET_QUALITY, "QUALITY", 0, "Quality", "75% scale with full GI features"},
+      {PATHTRACING_EEVEE_PRESET_QUALITY, "QUALITY", 0, "Quality", "75% tracing resolution"},
       {PATHTRACING_EEVEE_PRESET_NATIVE, "NATIVE", 0, "Native", "100% tracing resolution"},
       {PATHTRACING_EEVEE_PRESET_REFERENCE, "REFERENCE", 0, "Reference", "Disable caches and denoisers"},
       {0, nullptr, 0, nullptr, nullptr},
@@ -10480,7 +10480,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_res_scale_items[] = {
-      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Auto", "Follow preset and denoiser optimal scale"},
+      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Follow the performance preset scale"},
       {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100%", "Native resolution"},
       {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality tracing resolution"},
       {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced tracing resolution"},
@@ -10513,7 +10513,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   DEF_PT_FEATURE("pathtracing_use_hair", PATHTRACING_EEVEE_FEATURE_HAIR,
                  "Hair / Curves", "Trace hair and curve geometry");
   DEF_PT_FEATURE("pathtracing_use_checkerboard", PATHTRACING_EEVEE_FEATURE_CHECKERBOARD,
-                 "Checkerboard Tracing", "Trace alternating pixels for performance");
+                 "Checkerboard Tracing", "Reserved for a future checkerboard tracing implementation");
   DEF_PT_FEATURE("pathtracing_use_psr", PATHTRACING_EEVEE_FEATURE_PSR,
                  "Mirror PSR", "Primary Surface Replacement for stable mirror reflections");
   DEF_PT_FEATURE("pathtracing_use_rr", PATHTRACING_EEVEE_FEATURE_RR,

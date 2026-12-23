@@ -774,7 +774,9 @@ float3 pt_trace_shadow_trans(float3 origin,
         float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f);
         base_c = saturate(btex.rgb * mat.tex_tint.rgb);
         /* 只有显式开启 Alpha 才采信 BaseColor.a——否则 MC 图集 Mipmap 的透明空格子会渗进实心墙穿墙漏光 */
-        if (mat.tex_indices1.y < 0 && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
+        if (mat.tex_indices1.y < 0 &&
+            ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
+            (mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u) {
           ma *= btex.a;
         }
       }
@@ -790,7 +792,8 @@ float3 pt_trace_shadow_trans(float3 origin,
     /* The coverage of a node graph, especially on the back of a card, cannot be
      * recovered from the average texture alpha. Use the same hit sample as a reflection. */
     uint channels = mat.surface_grid.z;
-    if (mat.surface_grid.y && (channels & (16u | 32u))) {
+    if (mat.surface_grid.y &&
+        (channels & (PT_SURFACE_COLOR | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA))) {
       PrimitiveRecord prim = primitive_buf[pid];
       bool front = true;
       if (channels & PT_SURFACE_TWO_SIDED) {
@@ -804,9 +807,9 @@ float3 pt_trace_shadow_trans(float3 origin,
         t_cur = th.t + max(5e-4f, th.t * 5e-5f);
         continue;
       }
-      if (channels & 1u) base_c = sample.color;
-      if (channels & 16u) mt = sample.params.z;
-      if (channels & 32u) ma = saturate(1.0f - pt_max3(sample.transmittance));
+      if (channels & PT_SURFACE_COLOR) base_c = sample.color;
+      if (channels & PT_SURFACE_TRANSMISSION) mt = sample.params.z;
+      if (channels & PT_SURFACE_ALPHA) ma = saturate(1.0f - pt_max3(sample.transmittance));
     }
     if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u && mt <= 0.25f && ma >= 0.75f) {
       return float3(0.0f, 0.0f, 0.0f);
@@ -2307,7 +2310,7 @@ bool pt_eval_light_unshadowed(uint lid,
       uv = pt_transform_uv(uv, mat.tex_uv_st, mat.tex_uv_rot);
       radiance *= mat_textures[NonUniformResourceIndex(mat.tex_indices1.x)].SampleLevel(uv, 0.0f).rgb;
     }
-    if (mat.surface_grid.y && (mat.surface_grid.z & 2u)) {
+    if (mat.surface_grid.y && (mat.surface_grid.z & PT_SURFACE_EMISSION)) {
       bool front = dot(out_wi, l.area_right.xyz) < 0.0f;
       radiance = pt_surface_sample(mat, prim.material_triangle, bary, front).emission;
     }
@@ -2972,7 +2975,9 @@ bool pt_decode_hit_surface(PtHit h,
     s.base_col = saturate(btex.rgb * s.mat.tex_tint.rgb);
     /* 【避坑】：只有材质显式开启了 Alpha（PT_MAT_FLAG_HAS_ALPHA）才采信 BaseColor.a；
      * 否则像 MC Opaque 这种未连 Alpha 插槽的图集材质，Mipmap 会把透明空格子渗进实心墙导致穿墙透天！ */
-    if (s.mat.tex_indices1.y < 0 && ((s.mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
+    if (s.mat.tex_indices1.y < 0 &&
+        ((s.mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
+        (s.mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u) {
       s.alpha_op *= btex.a;
     }
   }
@@ -3009,12 +3014,12 @@ bool pt_decode_hit_surface(PtHit h,
   if (s.mat.surface_grid.y) {
     PtSurfaceSample sample = pt_surface_sample(s.mat, prim.material_triangle, h.bary, s.front_face);
     uint channels = s.mat.surface_grid.z;
-    if (channels & 1u) s.base_col = saturate(sample.color);
-    if (channels & 2u) s.mat_emis = sample.emission;
-    if (channels & 4u) s.rough = sample.params.x;
-    if (channels & 8u) s.metal = sample.params.y;
-    if (channels & 16u) s.trans = sample.params.z;
-    if (channels & 32u) s.alpha_op = saturate(1.0f - pt_max3(sample.transmittance));
+    if (channels & PT_SURFACE_COLOR) s.base_col = saturate(sample.color);
+    if (channels & PT_SURFACE_EMISSION) s.mat_emis = sample.emission;
+    if (channels & PT_SURFACE_ROUGHNESS) s.rough = sample.params.x;
+    if (channels & PT_SURFACE_METALLIC) s.metal = sample.params.y;
+    if (channels & PT_SURFACE_TRANSMISSION) s.trans = sample.params.z;
+    if (channels & PT_SURFACE_ALPHA) s.alpha_op = saturate(1.0f - pt_max3(sample.transmittance));
     s.unlit = sample.unlit;
     s.transmittance = sample.transmittance;
     if (s.unlit) {
