@@ -310,6 +310,23 @@ struct [[host_shared]] ReGIRGISlot {
   float4 rad_w;   /* xyz = x1 入射辐射度(预保留), w = 置信/采样计数 */
 };
 
+/* ReSTIR PT Enhanced (48B AOS Reservoir, Novum 44B 布局 + 16B 对齐尾槽) */
+#define RPTE_SHIFT_IS_NEE            (1u << 0u)
+#define RPTE_SHIFT_IS_ENV            (1u << 1u)
+#define RPTE_SHIFT_K_LESS_D_MINUS_1  (1u << 2u)
+#define RPTE_SHIFT_K_IS_D            (1u << 3u)
+#define RPTE_SHIFT_KREL_MASK         (RPTE_SHIFT_K_IS_D | RPTE_SHIFT_K_LESS_D_MINUS_1)
+#define RPTE_RC_IDX_UNFOUND          0u
+#define RPTE_RC_IDX_FULL_REPLAY      0xFFu
+#define RPTE_RC_IDX_DIR_COPY         0xFEu
+
+struct [[host_shared]] PtRestirReservoir {
+  uint4 desc_geo;  /* x = rc_inst_id, y = rc_prim_idx, z = packUnorm16(bary), w = packOct(rc_wi) */
+  uint4 desc_misc; /* x = rgb9e5(rc_rad), y = pathFlags(M|len|rcIdx|type_4b|x1_spec_1b), z = jac_denom, w = nee_pdf */
+  uint4 x1_pos_n;  /* xyz = floatBitsToUint(x_1 world pos), w = packOct(n_1) */
+  uint4 tail;      /* x = asuint(W), y = rgb9e5(F), z = init_seed, w = stagnant_age:8 | prim_mid:24 */
+};
+
 #ifndef GPU_SHADER
 }  // namespace blender::eevee
 #endif

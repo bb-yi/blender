@@ -16,10 +16,9 @@ namespace blender::gpu {
 struct RTDispatchBindings {
   TopLevelAS *tlas = nullptr;
   UniformBuf *pathtracing_data = nullptr;
-  /* 必须按顺序对应 binding 2..14: instance, primitive, material, light, aux,
-   * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
+  /* 必须按顺序对应 binding 2..15 (14), 32..37 (6), 49..55 (7 RPTE). */
   /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
-  Vector<StorageBuf *, 20> ssbos;
+  Vector<StorageBuf *, 27> ssbos;
   /* Bindings 16..23: unpacked GBuffer and environment. Binding 48: front light shader array. */
   Vector<Texture *, 9> samplers;
   /* 按顺序对应 binding 24..30 和 44..47: NRD images followed by PT-NPR diffuse/specular
@@ -34,6 +33,8 @@ struct RTDispatchBindings {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t depth = 1;
+  uint32_t wg_x = 8;
+  uint32_t wg_y = 8;
 };
 
 class RTPipeline {

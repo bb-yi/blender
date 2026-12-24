@@ -61,6 +61,8 @@ struct RTDispatchPayload {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t depth = 1;
+  uint32_t wg_x = 8;
+  uint32_t wg_y = 8;
   bool is_compute = false;
 };
 
@@ -100,7 +102,12 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
     funcs.vkCmdBindDescriptorSets(
         vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &p->desc_set, 0, nullptr);
-    funcs.vkCmdDispatch(vk_cmd, (p->width + 7u) / 8u, (p->height + 7u) / 8u, std::max(1u, p->depth));
+    const uint32_t wx = std::max(p->wg_x, 1u);
+    const uint32_t wy = std::max(p->wg_y, 1u);
+    funcs.vkCmdDispatch(vk_cmd,
+                        (p->width + wx - 1u) / wx,
+                        (p->height + wy - 1u) / wy,
+                        std::max(1u, p->depth));
   }
   else {
     funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
@@ -343,6 +350,9 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   for (uint32_t b = 38; b <= 43; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
   }
+  for (uint32_t b = 49; b <= 55; b++) {
+    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  }
 
   VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl_ci.bindingCount = uint32_t(layout_bindings.size());
@@ -369,7 +379,7 @@ bool VKRTPipeline::init_descriptors()
   VkDescriptorPoolSize pool_sizes[] = {
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 20},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 27},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (15 + kMaxMatTextures)},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 11},
   };
@@ -680,7 +690,7 @@ VKRTPipeline::~VKRTPipeline()
 void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 {
   if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
-      b.ssbos.size() > 20 || b.samplers.size() > 9 || b.storage_images.size() > 11)
+      b.ssbos.size() > 27 || b.samplers.size() > 9 || b.storage_images.size() > 11)
   {
     return;
   }
@@ -732,10 +742,11 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
-    w.dstBinding = (i < 14) ? uint32_t(2 + i) : uint32_t(32 + (i - 14));
+    w.dstBinding = (i < 14) ? uint32_t(2 + i) :
+                   ((i < 20) ? uint32_t(32 + (i - 14)) : uint32_t(49 + (i - 20)));
     /* RWStructuredBuffer slots in pt_trace_core.slangh, shared by training and tracing. */
     VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
-    if (ELEM(w.dstBinding, 6u, 7u, 9u, 13u, 15u, 32u, 35u)) {
+    if (ELEM(w.dstBinding, 6u, 7u, 9u, 13u, 15u, 32u, 35u, 49u, 50u, 51u, 52u, 53u, 55u)) {
       access |= VK_ACCESS_SHADER_WRITE_BIT;
     }
     access_info.buffers.append({vk_ssbo->resource(), access});
@@ -864,6 +875,8 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
   payload->width = b.width;
   payload->height = b.height;
   payload->depth = std::max(1u, b.depth);
+  payload->wg_x = std::max(b.wg_x, 1u);
+  payload->wg_y = std::max(b.wg_y, 1u);
   payload->is_compute = is_compute_;
 
   render_graph::VKRTDispatchNode::CreateInfo ci(access_info);

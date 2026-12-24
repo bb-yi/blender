@@ -80,6 +80,14 @@ extern const char datatoc_pt_hardware_shadows_spv[];
 extern const int datatoc_pt_hardware_shadows_spv_size;
 extern const char datatoc_pt_sharc_train_spv[];
 extern const int datatoc_pt_sharc_train_spv_size;
+extern const char datatoc_pt_rpte_dupmap_spv[];
+extern const int datatoc_pt_rpte_dupmap_spv_size;
+extern const char datatoc_pt_rpte_temporal_spv[];
+extern const int datatoc_pt_rpte_temporal_spv_size;
+extern const char datatoc_pt_rpte_spatial_spv[];
+extern const int datatoc_pt_rpte_spatial_spv_size;
+extern const char datatoc_pt_rpte_resolve_spv[];
+extern const int datatoc_pt_rpte_resolve_spv_size;
 }
 #endif
 
@@ -1622,6 +1630,16 @@ PathTracingModule::~PathTracingModule()
     gpu::GPU_rt_pipeline_free(sharc_train_pipeline_);
     sharc_train_pipeline_ = nullptr;
   }
+  auto free_rpte = [](gpu::RTPipeline *&pipe) {
+    if (pipe) {
+      gpu::GPU_rt_pipeline_free(pipe);
+      pipe = nullptr;
+    }
+  };
+  free_rpte(rpte_dupmap_pipe_);
+  free_rpte(rpte_temporal_pipe_);
+  free_rpte(rpte_spatial_pipe_);
+  free_rpte(rpte_resolve_pipe_);
 }
 
 static int path_tracing_features(const SceneEEVEE &settings)
@@ -4608,7 +4626,10 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
              aux_buf_, caustic_buf_, tri_aux_buf_, ensure_sharc_buf(),
              light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
              neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.current_grid_buf(), surface_samples_};
+             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.current_grid_buf(),
+             surface_samples_,
+             rpte_res_curr_buf_, ensure_rpte_res_prev_buf(), rpte_shift_buf_,
+             ensure_rpte_temporal_buf(), rpte_dup_map_buf_, rpte_pairing_buf_, rpte_dual_mv_buf_};
   b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                 gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                 world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
@@ -4809,10 +4830,10 @@ void PathTracingModule::render(draw::View &view,
   const int feat_flags = path_tracing_features(inst_.scene->eevee);
   const bool is_ref_preset =
       (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
-  const bool caustic_active = has_caustic_glass_ && !is_ref_preset &&
-                              ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
   const bool seq_active = sequence_render_active();
   const bool seq_unbiased = sequence_unbiased_final();
+  const bool caustic_active = has_caustic_glass_ && !is_ref_preset && !seq_unbiased &&
+                              ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
   const bool seq_sharc_disabled =
       seq_active && (inst_.scene->eevee.pathtracing_seq_sharc_policy ==
                      PATHTRACING_EEVEE_SEQ_SHARC_DISABLED);
@@ -4920,12 +4941,10 @@ void PathTracingModule::render(draw::View &view,
   prev_sharc_scale_eff_ = eff_sharc_scale;
   prev_sharc_roughness_ = data_buf_.pt_tuning_f.y;
 
-  /* DLSS-RR 下启用“仅限新露区(hist<2.5)单向大核矢量空间复用”，稳态像素完全直通不冲突 */
-  const bool use_restir_gi = !is_ref_preset &&
+  /* 旧 BSL ReSTIR GI 已被 Stage C2 4-Pass ReSTIR PT-E 替代，仅留 1 槽占位以省去多余显存 */
+  const bool use_restir_gi = !is_ref_preset && !seq_unbiased &&
                              ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
-  const size_t needed_restir = use_restir_gi ?
-                                   std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
-                                   1u;
+  const size_t needed_restir = 1u;
   if (restir_buf_gpu_size_ != needed_restir) {
     restir_curr_buf_.resize(needed_restir);
     restir_hist_buf_[0].resize(needed_restir);
@@ -4934,12 +4953,141 @@ void PathTracingModule::render(draw::View &view,
     restir_hist_buf_[0].clear_to_zero();
     restir_hist_buf_[1].clear_to_zero();
     restir_buf_gpu_size_ = needed_restir;
-    restir_reset_pending_ = true;
   }
+
+  const size_t needed_rpte = use_restir_gi ? needed_aux : 4u;
+  auto &rpte_prev = ensure_rpte_res_prev_buf();
+  auto &rpte_temporal = ensure_rpte_temporal_buf();
+  if (rpte_px_size_ != needed_rpte) {
+    if (rpte_px_size_ > 0) {
+      GPU_finish();
+    }
+    const bool keep_restored_rpte =
+        rpte_history_restored_ && use_restir_gi &&
+        size_t(rpte_prev.size()) == needed_rpte &&
+        size_t(rpte_temporal.size()) == needed_rpte;
+    rpte_res_curr_buf_.resize(needed_rpte);
+    rpte_shift_buf_.resize(needed_rpte * 3u);
+    rpte_dup_map_buf_.resize((needed_rpte + 3u) & ~size_t(3u));
+    rpte_dual_mv_buf_.resize((needed_rpte + 3u) & ~size_t(3u));
+    rpte_res_curr_buf_.clear_to_zero();
+    rpte_shift_buf_.clear_to_zero();
+    rpte_dup_map_buf_.clear_to_zero();
+    rpte_dual_mv_buf_.clear_to_zero();
+    if (!keep_restored_rpte) {
+      rpte_prev.resize(needed_rpte);
+      rpte_temporal.resize(needed_rpte);
+      rpte_prev.clear_to_zero();
+      rpte_temporal.clear_to_zero();
+      restir_reset_pending_ = true;
+    }
+    rpte_px_size_ = needed_rpte;
+    rpte_history_restored_ = false;
+  }
+
   const bool reset_restir_now = new_session || lighting_reset || restir_reset_pending_ ||
+                                (sequence_cut_detected_ && eevee_sample_index == 1) ||
                                 (use_restir_gi && !prev_use_restir_gi_);
   prev_use_restir_gi_ = use_restir_gi;
   restir_reset_pending_ = false;
+
+  if (!rpte_pairing_uploaded_) {
+    /* Novum 自逆对合配对表 (254x254, 230x230, 210x210): CPU 一次性生成 <2ms，绝不占主循环 */
+    constexpr int kPairDims[3] = {254, 230, 210};
+    constexpr size_t kTotalPairElems = 254 * 254 + 230 * 230 + 210 * 210;
+    Vector<int32_t> packed_tables(kTotalPairElems, 0);
+    size_t write_off = 0;
+    auto rng_step = [](uint32_t &s) -> uint32_t {
+      s = s * 747796405u + 2891336453u;
+      uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+      return (w >> 22u) ^ w;
+    };
+    for (int t = 0; t < 3; t++) {
+      const int D = kPairDims[t];
+      const int num_links = (D * D) / 2;
+      Vector<uint32_t> buf_a(size_t(D) * size_t(D));
+      Vector<uint32_t> buf_b(size_t(D) * size_t(D));
+      for (int i = 0; i < D * D; i++) {
+        buf_a[i] = uint32_t(i / 2);
+      }
+      uint32_t *src_b = buf_a.data();
+      uint32_t *dst_b = buf_b.data();
+      for (int it = 0; it < 16; it++) {
+        const int off = (it & 1);
+        for (int by = 0; by < D / 2; by++) {
+          for (int bx = 0; bx < D / 2; bx++) {
+            const int sx = (bx * 2 + off) % D;
+            const int sy = (by * 2 + off) % D;
+            const int idx[4] = {
+                sy * D + sx,
+                sy * D + ((sx + 1) % D),
+                ((sy + 1) % D) * D + sx,
+                ((sy + 1) % D) * D + ((sx + 1) % D),
+            };
+            uint32_t ids[4] = {src_b[idx[0]], src_b[idx[1]], src_b[idx[2]], src_b[idx[3]]};
+            uint32_t rstate = uint32_t((by * D + bx) * 1973u ^ (it * 2654435761u) ^ (D * 7919u));
+            for (int k = 3; k > 0; k--) {
+              const int j = int(rng_step(rstate) % uint32_t(k + 1));
+              std::swap(ids[k], ids[j]);
+            }
+            for (int k = 0; k < 4; k++) {
+              dst_b[idx[k]] = ids[k];
+            }
+          }
+        }
+        std::swap(src_b, dst_b);
+      }
+      Vector<int> slot0(num_links, -1), slot1(num_links, -1);
+      for (int y = 0; y < D; y++) {
+        for (int x = 0; x < D; x++) {
+          const uint32_t lid = src_b[y * D + x];
+          const int pxy = (y << 16) | x;
+          if (slot0[lid] < 0) {
+            slot0[lid] = pxy;
+          }
+          else {
+            slot1[lid] = pxy;
+          }
+        }
+      }
+      for (int y = 0; y < D; y++) {
+        for (int x = 0; x < D; x++) {
+          const uint32_t lid = src_b[y * D + x];
+          const int my_xy = (y << 16) | x;
+          const int partner_xy = (slot0[lid] == my_xy) ? slot1[lid] : slot0[lid];
+          int dx = (partner_xy & 0xFFFF) - x;
+          int dy = (partner_xy >> 16) - y;
+          if (dx > D / 2) dx -= D;
+          if (dx < -D / 2) dx += D;
+          if (dy > D / 2) dy -= D;
+          if (dy < -D / 2) dy += D;
+          packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)] =
+              int32_t(uint16_t(int16_t(dx))) | (int32_t(uint16_t(int16_t(dy))) << 16);
+        }
+      }
+      for (int y = 0; y < D; y++) {
+        for (int x = 0; x < D; x++) {
+          const int32_t pd = packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)];
+          const int dx = int(int16_t(uint16_t(pd & 0xFFFF)));
+          const int dy = int(int16_t(uint16_t((pd >> 16) & 0xFFFF)));
+          BLI_assert(!(dx == 0 && dy == 0));
+          const int px2 = ((x + dx) % D + D) % D;
+          const int py2 = ((y + dy) % D + D) % D;
+          const int32_t pd_back = packed_tables[write_off + size_t(py2) * size_t(D) + size_t(px2)];
+          const int bdx = int(int16_t(uint16_t(pd_back & 0xFFFF)));
+          const int bdy = int(int16_t(uint16_t((pd_back >> 16) & 0xFFFF)));
+          BLI_assert(bdx == -dx && bdy == -dy);
+          (void)bdx;
+          (void)bdy;
+        }
+      }
+      write_off += size_t(D) * size_t(D);
+    }
+    rpte_pairing_buf_.resize(int64_t(kTotalPairElems));
+    std::copy_n(packed_tables.data(), kTotalPairElems, rpte_pairing_buf_.data());
+    rpte_pairing_buf_.push_update();
+    rpte_pairing_uploaded_ = true;
+  }
 
   const float regir_cell_sz = 0.25f * std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
   if (regir_onion_buf_.size() != PT_ONION_BUF_FLOAT4_COUNT ||
@@ -5325,30 +5473,53 @@ void PathTracingModule::render(draw::View &view,
     active_rt->dispatch(b);
     pt_volume_.on_render_tick();
 
-    if (use_restir_gi) {
-      const int prev_slot = restir_ping_;
-      const int out_slot = 1 - restir_ping_;
-      restir_gi_pass_.init();
-      restir_gi_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_RESTIR_GI));
-      restir_gi_pass_.bind_ubo("pathtracing_data", &data_buf_);
-      restir_gi_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
-      restir_gi_pass_.bind_ssbo("in_restir_curr_buf", &restir_curr_buf_);
-      restir_gi_pass_.bind_ssbo("in_restir_prev_buf", &restir_hist_buf_[prev_slot]);
-      restir_gi_pass_.bind_ssbo("out_restir_buf", &restir_hist_buf_[out_slot]);
-      restir_gi_pass_.bind_tlas("scene_as", tlas_.get());
-      restir_gi_pass_.bind_texture("in_pos_t_tx", &gbuf_pos_t_tx_);
-      restir_gi_pass_.bind_texture("in_norm_rough_tx", &gbuf_norm_rough_tx_);
-      restir_gi_pass_.bind_texture("in_diff_tx", &gbuf_diff_tx_);
-      restir_gi_pass_.bind_texture("in_motion_tx", &gbuf_motion_tx_);
-      restir_gi_pass_.bind_image("out_diffuse_img", &inst_.render_buffers.nrd_diffuse_tx);
-      restir_gi_pass_.bind_image("out_indirect_diffuse_img",
-                                 &inst_.render_buffers.nrd_indirect_diffuse_tx);
-      restir_gi_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
-      restir_gi_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                              GPU_BARRIER_TEXTURE_FETCH);
-      inst_.manager->submit(restir_gi_pass_, view);
-      restir_ping_ = out_slot;
+#ifdef WITH_EEVEE_PT_SER
+    if (use_restir_gi && GPU_ray_query_support()) {
+      auto get_rpte = [&](gpu::RTPipeline *&slot,
+                          const char *pname,
+                          const char *spv_ptr,
+                          int spv_sz) -> gpu::RTPipeline * {
+        if (slot == nullptr) {
+          slot = gpu::GPU_rt_compute_pipeline_create(
+              pname,
+              Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
+        }
+        return (slot != nullptr && slot->is_valid()) ? slot : nullptr;
+      };
+      gpu::RTPipeline *p_dup = get_rpte(
+          rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", datatoc_pt_rpte_dupmap_spv, datatoc_pt_rpte_dupmap_spv_size);
+      gpu::RTPipeline *p_tmp = get_rpte(
+          rpte_temporal_pipe_, "EEVEE_RPTE_TMP", datatoc_pt_rpte_temporal_spv, datatoc_pt_rpte_temporal_spv_size);
+      gpu::RTPipeline *p_spa = get_rpte(
+          rpte_spatial_pipe_, "EEVEE_RPTE_SPA", datatoc_pt_rpte_spatial_spv, datatoc_pt_rpte_spatial_spv_size);
+      gpu::RTPipeline *p_res = get_rpte(
+          rpte_resolve_pipe_, "EEVEE_RPTE_RES", datatoc_pt_rpte_resolve_spv, datatoc_pt_rpte_resolve_spv_size);
+      if (p_dup && p_tmp && p_spa && p_res) {
+        gpu::RTDispatchBindings br = b;
+        br.width = uint32_t(trace_extent.x);
+        br.height = uint32_t(trace_extent.y);
+        br.depth = 1u;
+
+        /* 1. LDS 17x17 Duplication Map (16x16 workgroup) */
+        br.wg_x = 16u;
+        br.wg_y = 16u;
+        p_dup->dispatch(br);
+
+        /* 2. Temporal Hybrid Shift (Dual MV + DLSS-RR Stagnancy Decorrelation) */
+        br.wg_x = 8u;
+        br.wg_y = 8u;
+        p_tmp->dispatch(br);
+
+        /* 3. Involution Paired Spatial Reuse (DLSS-RR: 2 张配对表, NRD: 3 张配对表) */
+        br.depth = use_dlss_rr ? 2u : 3u;
+        p_spa->dispatch(br);
+
+        /* 4. Paired MIS Resolve + Vector Shading -> out_diffuse_img & 写回 rpte_res_prev */
+        br.depth = 1u;
+        p_res->dispatch(br);
+      }
     }
+#endif
   }
   /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
   history_.prev_world_to_view = nrd_world_to_view;

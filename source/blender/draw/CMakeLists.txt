@@ -963,7 +963,8 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
     "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
     "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
   set(_pt_compute_args "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT")
-  set(_pt_trace_deps "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+  set(_pt_trace_deps "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh"
+                     "${PT_SLANG_DIR}/pt_rpte_common.slangh")
   compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute ${_pt_general_opt}
     "${_pt_compute_args}" ${_pt_trace_deps})
   compile_pt_slang(pt_trace_compute_surface.spv pt_trace_compute.slang compute -O2
@@ -972,10 +973,20 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
     "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
   compile_pt_slang(pt_hardware_shadows.spv pt_hardware_shadows.slang compute -O2
     "-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" "")
+  set(_pt_rpte_deps ${_pt_trace_deps} "${PT_SLANG_DIR}/pt_rpte_passes.slangh")
+  compile_pt_slang(pt_rpte_dupmap.spv   pt_rpte_dupmap.slang   compute ${_pt_general_opt}
+    "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_DUPMAP_PASS=1" ${_pt_rpte_deps})
+  compile_pt_slang(pt_rpte_temporal.spv pt_rpte_temporal.slang compute ${_pt_general_opt}
+    "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_TEMPORAL_PASS=1" ${_pt_rpte_deps})
+  compile_pt_slang(pt_rpte_spatial.spv  pt_rpte_spatial.slang  compute ${_pt_general_opt}
+    "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_SPATIAL_PASS=1" ${_pt_rpte_deps})
+  compile_pt_slang(pt_rpte_resolve.spv  pt_rpte_resolve.slang  compute ${_pt_general_opt}
+    "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_RESOLVE_PASS=1" ${_pt_rpte_deps})
 
   set(PT_SPV_C "")
   foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv
-                   pt_trace_compute_surface.spv pt_sharc_train.spv pt_hardware_shadows.spv)
+                   pt_trace_compute_surface.spv pt_sharc_train.spv pt_hardware_shadows.spv
+                   pt_rpte_dupmap.spv pt_rpte_temporal.spv pt_rpte_spatial.spv pt_rpte_resolve.spv)
     set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
     set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
     add_custom_command(

@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+struct PtRestirReservoir {
+  uint4 desc_geo;
+  uint4 desc_misc;
+  uint4 x1_pos_n;
+  uint4 tail;
+};
+
+[[vk::binding(49)]] RWStructuredBuffer<PtRestirReservoir> rpte_res_curr;
+[[vk::binding(50)]] RWStructuredBuffer<PtRestirReservoir> rpte_res_prev;
+[[vk::binding(51)]] RWStructuredBuffer<uint4> rpte_shift_buf;
+[[vk::binding(52)]] RWStructuredBuffer<uint4> rpte_temporal_buf;
+[[vk::binding(53)]] RWStructuredBuffer<uint> rpte_dup_map_buf;
+[[vk::binding(54)]] StructuredBuffer<int> rpte_pairing_buf;
+[[vk::binding(55)]] RWStructuredBuffer<uint> rpte_dual_mv_buf;
+
+static const uint RPTE_SHIFT_IS_NEE = (1u << 0u);
+static const uint RPTE_SHIFT_IS_ENV = (1u << 1u);
+static const uint RPTE_SHIFT_K_LESS_D_MINUS_1 = (1u << 2u);
+static const uint RPTE_SHIFT_K_IS_D = (1u << 3u);
+static const uint RPTE_SHIFT_KREL_MASK = (RPTE_SHIFT_K_IS_D | RPTE_SHIFT_K_LESS_D_MINUS_1);
+static const uint RPTE_RC_IDX_UNFOUND = 0u;
+static const uint RPTE_RC_IDX_FULL_REPLAY = 0xFFu;
+static const uint RPTE_RC_IDX_DIR_COPY = 0xFEu;
+
+uint pt_rgb9e5_pack(float3 c)
+{
+  if (any(isnan(c)) || any(isinf(c))) {
+    return 0u;
+  }
+  float3 cp = max(c, float3(0.0f, 0.0f, 0.0f));
+  float max_rgb = max(cp.r, max(cp.g, cp.b));
+  if (max_rgb > 65000.0f) {
+    cp *= (65000.0f / max_rgb);
+    max_rgb = 65000.0f;
+  }
+  /* Khronos RGB9E5 规范: M in [256, 511], exp = floor(log2(max)) + 16 */
+  int exp_shared = (max_rgb < 1.5258789e-5f) ? 0 : (int(floor(log2(max_rgb))) + 16);
+  exp_shared = clamp(exp_shared, 0, 31);
+  float denom = exp2(float(exp_shared - 15 - 9));
+  int3 qi = int3(round(cp / denom));
+  if (qi.r > 511 || qi.g > 511 || qi.b > 511) {
+    exp_shared = min(exp_shared + 1, 31);
+    denom *= 2.0f;
+    qi = int3(round(cp / denom));
+  }
+  qi = clamp(qi, int3(0, 0, 0), int3(511, 511, 511));
+  return (uint(exp_shared) << 27u) | (uint(qi.b) << 18u) | (uint(qi.g) << 9u) | uint(qi.r);
+}
+
+float3 pt_rgb9e5_unpack(uint p)
+{
+  int exp_shared = int(p >> 27u) - 24;
+  float scale = exp2(float(exp_shared));
+  return float3(float(p & 0x1FFu), float((p >> 9u) & 0x1FFu), float((p >> 18u) & 0x1FFu)) * scale;
+}
+
+uint pt_pack_oct(float3 v)
+{
+  float l1 = abs(v.x) + abs(v.y) + abs(v.z);
+  float2 p = (l1 > 1e-12f) ? (v.xy / l1) : float2(0.0f, 0.0f);
+  if (v.z < 0.0f) {
+    p = (1.0f - abs(p.yx)) * float2(p.x >= 0.0f ? 1.0f : -1.0f, p.y >= 0.0f ? 1.0f : -1.0f);
+  }
+  int ix = clamp(int(round(clamp(p.x, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
+  int iy = clamp(int(round(clamp(p.y, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
+  return (uint(ix) & 0xFFFFu) | ((uint(iy) & 0xFFFFu) << 16u);
+}
+
+float3 pt_unpack_oct(uint packed)
+{
+  int ix = int(packed << 16u) >> 16;
+  int iy = int(packed) >> 16;
+  float2 p = clamp(float2(float(ix), float(iy)) * (1.0f / 32767.0f), -1.0f, 1.0f);
+  float3 v = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
+  float t = max(-v.z, 0.0f);
+  v.x += (v.x >= 0.0f) ? -t : t;
+  v.y += (v.y >= 0.0f) ? -t : t;
+  return pt_safe_normalize(v, float3(0.0f, 0.0f, 1.0f));
+}
+
+uint pt_pack_unorm16x2(float2 v)
+{
+  uint ix = uint(clamp(v.x, 0.0f, 1.0f) * 65535.0f + 0.5f);
+  uint iy = uint(clamp(v.y, 0.0f, 1.0f) * 65535.0f + 0.5f);
+  return (ix & 0xFFFFu) | ((iy & 0xFFFFu) << 16u);
+}
+
+float2 pt_unpack_unorm16x2(uint packed)
+{
+  return float2(float(packed & 0xFFFFu), float(packed >> 16u)) * (1.0f / 65535.0f);
+}
+
+uint pt_pack_half2_u32(float2 v)
+{
+  return (f32tof16(v.x) & 0xFFFFu) | ((f32tof16(v.y) & 0xFFFFu) << 16u);
+}
+
+float2 pt_unpack_half2_u32(uint p)
+{
+  return float2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
+}
+
+uint pt_pack_rpte_flags(uint M, uint path_len, uint rc_idx, uint tech_4b, bool x1_spec)
+{
+  uint hi = (tech_4b & 0xFu) | (x1_spec ? 0x10u : 0u);
+  return (M & 0xFFu) | ((path_len & 0xFFu) << 8u) | ((rc_idx & 0xFFu) << 16u) | (hi << 24u);
+}
+
+PtRestirReservoir pt_rpte_empty_reservoir()
+{
+  PtRestirReservoir r;
+  r.desc_geo = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u);
+  r.desc_misc = uint4(0u, 0u, asuint(-1.0f), asuint(-1.0f));
+  r.x1_pos_n = uint4(0u, 0u, 0u, 0u);
+  r.tail = uint4(0u, 0u, 0u, 0u);
+  return r;
+}
+
+uint pt_rpte_cand_seed(uint2 px, uint frame)
+{
+  uint s = pt_hash_u32((px.x * 1973u + px.y * 9277u) ^ (frame * 2654435761u) ^ 0x52505445u);
+  return (s == 0u) ? 1u : s;
+}
+
+float pt_rpte_target_pdf(float3 c)
+{
+  if (any(isnan(c)) || any(isinf(c))) {
+    return 0.0f;
+  }
+  float cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 16.0f;
+  return pt_luma(pt_clamp_luma(max(c, float3(0.0f, 0.0f, 0.0f)), cap));
+}
+
+float pt_rpte_power_heur(float a, float b)
+{
+  float a2 = a * a;
+  float b2 = b * b;
+  return a2 / max(a2 + b2, 1e-20f);
+}
+
+float3 pt_from_prev_world(InstanceRecord inst, float3 prev_wp)
+{
+  float3 p = prev_wp - inst.prev_o2w_c3.xyz;
+  float3 c0 = inst.prev_o2w_c0.xyz;
+  float3 c1 = inst.prev_o2w_c1.xyz;
+  float3 c2 = inst.prev_o2w_c2.xyz;
+  float3 cof0 = cross(c1, c2);
+  float3 cof1 = cross(c2, c0);
+  float3 cof2 = cross(c0, c1);
+  float det = dot(c0, cof0);
+  if (abs(det) <= 1e-18f) {
+    return prev_wp;
+  }
+  float3 lp = float3(dot(p, cof0), dot(p, cof1), dot(p, cof2)) / det;
+  return inst.o2w_c0.xyz * lp.x + inst.o2w_c1.xyz * lp.y +
+         inst.o2w_c2.xyz * lp.z + inst.o2w_c3.xyz;
+}
+
+int2 pt_rpte_get_paired_neighbor(int2 px, uint tex_id, uint frame_idx, uint2 res)
+{
+  uint dims[3] = {254u, 230u, 210u};
+  uint offs[3] = {0u, 254u * 254u, 254u * 254u + 230u * 230u};
+  int S = int(dims[min(tex_id, 2u)]);
+  uint base_off = offs[min(tex_id, 2u)];
+
+  uint hx = pt_hash_u32(frame_idx ^ (tex_id * 1973u));
+  uint hy = pt_hash_u32(hx);
+  int2 rand_off = int2(int(hx % uint(S)), int(hy % uint(S)));
+  bool flip_x = (pt_hash_u32(frame_idx ^ (tex_id * 31337u)) & 1u) != 0u;
+  bool transpose_xy = (pt_hash_u32(frame_idx ^ (tex_id * 8128u)) & 1u) != 0u;
+
+  int2 tc = transpose_xy ? int2(px.y, px.x) : px;
+  if (flip_x) {
+    tc.x = S - 1 - tc.x;
+  }
+  tc.x = ((tc.x + rand_off.x) % S + S) % S;
+  tc.y = ((tc.y + rand_off.y) % S + S) % S;
+
+  int packed_delta = rpte_pairing_buf[base_off + uint(tc.y) * uint(S) + uint(tc.x)];
+  int dx = (packed_delta << 16) >> 16;
+  int dy = packed_delta >> 16;
+  if (flip_x) {
+    dx = -dx;
+  }
+  int2 delta = transpose_xy ? int2(dy, dx) : int2(dx, dy);
+  int2 nb = px + delta;
+  if (nb.x < 0 || nb.y < 0 || nb.x >= int(res.x) || nb.y >= int(res.y)) {
+    return int2(-1, -1);
+  }
+  return nb;
+}
+
+/* 严格对称的几何兼容性检验：保证 compat(A, B) == compat(B, A) */
+bool pt_rpte_pair_compatible(
+    float3 x0, float3 n0, float r0, uint mat0, float d0,
+    float3 x1, float3 n1, float r1, uint mat1, float d1,
+    out float out_compat)
+{
+  out_compat = 0.0f;
+  float ndot = dot(n0, n1);
+  if (ndot < 0.85f || abs(r0 - r1) > 0.30f) {
+    return false;
+  }
+  float3 diff_p = x1 - x0;
+  float plane_d = max(abs(dot(diff_p, n0)), abs(dot(diff_p, n1)));
+  float tol = 0.015f + min(d0, d1) * 0.01f;
+  if (plane_d > tol || length(diff_p) > tol * 25.0f) {
+    return false;
+  }
+  float mat_w = (mat0 == mat1) ? 1.0f : 0.70f;
+  out_compat = mat_w * pow(saturate(ndot), 8.0f) * exp(-plane_d / max(tol * 0.5f, 1e-4f));
+  return true;
+}
+
+bool pt_rpte_visibility_ok(float3 a, float3 n_a, float3 dir, float max_dist, float eps)
+{
+  float3 ro = a + ((dot(dir, n_a) >= 0.0f) ? n_a : -n_a) * eps;
+  if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) {
+    return pt_max3(pt_trace_shadow_trans(ro, dir, max_dist, eps, false)) > 0.25f;
+  }
+  PtHit vh = pt_trace_ray_ser(scene_as,
+                              RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                              0xFFu,
+                              ro,
+                              1e-4f,
+                              dir,
+                              min(max(max_dist - eps * 2.0f, 0.0f), max_dist * 0.9985f),
+                              false,
+                              0u);
+  return !vh.hit;
+}

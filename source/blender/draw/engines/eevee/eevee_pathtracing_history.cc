@@ -187,6 +187,24 @@ void PathTracingModule::begin_render_frame(const char *view_name)
     }
   }
 
+  /* Restore persisted ReSTIR PT-E reservoir history across animation frames. */
+  if (history_.persisted_rpte_prev_buf && history_.persisted_rpte_temporal_buf) {
+    const bool keep_rpte = !sequence_cut_detected_ && !sequence_unbiased_final() &&
+                           history_.persisted_rpte_px_size > 4u;
+    if (keep_rpte) {
+      rpte_res_prev_buf_ = std::move(history_.persisted_rpte_prev_buf);
+      rpte_temporal_buf_ = std::move(history_.persisted_rpte_temporal_buf);
+      rpte_history_restored_ = true;
+      restir_reset_pending_ = false;
+      prev_use_restir_gi_ = true;
+    }
+    else {
+      history_.persisted_rpte_prev_buf.reset();
+      history_.persisted_rpte_temporal_buf.reset();
+    }
+    history_.persisted_rpte_px_size = 0;
+  }
+
   if (seq_active) {
     const SceneEEVEE &eevee = inst_.scene->eevee;
     const int seq_samples = std::clamp(eevee.pathtracing_seq_samples, 1, 4096);
@@ -197,11 +215,9 @@ void PathTracingModule::begin_render_frame(const char *view_name)
     else {
       const bool need_warmup = !history_.nrd_session_started || sequence_cut_detected_;
       const int warmup = need_warmup ? std::clamp(eevee.pathtracing_seq_warmup, 0, 32) : 0;
-      const int cold = (seq_samples > 1) ?
-                           std::clamp(eevee.pathtracing_seq_discard_first, 0, seq_samples - 1) :
-                           0;
+      const int cold = std::clamp(eevee.pathtracing_seq_discard_first, 0, 64);
       sequence_discard_samples_ = uint64_t(warmup + cold);
-      inst_.sampling.set_sample_count(uint64_t(warmup + seq_samples));
+      inst_.sampling.set_sample_count(uint64_t(warmup + cold + seq_samples));
     }
   }
 }
@@ -223,6 +239,13 @@ void PathTracingModule::complete_render_frame()
               PATHTRACING_EEVEE_SEQ_SHARC_DISABLED)))
     {
       history_.persisted_sharc_buf = std::move(sharc_buf_);
+    }
+    if (rpte_res_prev_buf_ && rpte_temporal_buf_ && prev_use_restir_gi_ && rpte_px_size_ > 4u &&
+        !sequence_unbiased_final())
+    {
+      history_.persisted_rpte_prev_buf = std::move(rpte_res_prev_buf_);
+      history_.persisted_rpte_temporal_buf = std::move(rpte_temporal_buf_);
+      history_.persisted_rpte_px_size = rpte_px_size_;
     }
     history_.last_render_frame = inst_.render->re->r.cfra;
     *animation_slot_ = std::move(history_);

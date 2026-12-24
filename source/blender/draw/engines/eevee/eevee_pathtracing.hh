@@ -155,6 +155,9 @@ struct PathTracingHistory {
   float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);
   bool has_cam_pose = false;
   std::unique_ptr<PTDeviceStorageBuffer<SharcSlot>> persisted_sharc_buf;
+  std::unique_ptr<PTDeviceStorageBuffer<PtRestirReservoir>> persisted_rpte_prev_buf;
+  std::unique_ptr<PTDeviceStorageBuffer<uint4>> persisted_rpte_temporal_buf;
+  size_t persisted_rpte_px_size = 0;
   Map<draw::ObjectKey, float4x4> prev_object_to_world;
   /* Independent of EEVEE's looping viewport sample index. */
   uint frame_counter = 0;
@@ -374,6 +377,10 @@ class PathTracingModule {
   float max_shadow_terminator_cutoff_ = 0.0f;
   bool has_volumes_ = false;
   gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
+  gpu::RTPipeline *rpte_dupmap_pipe_ = nullptr;
+  gpu::RTPipeline *rpte_temporal_pipe_ = nullptr;
+  gpu::RTPipeline *rpte_spatial_pipe_ = nullptr;
+  gpu::RTPipeline *rpte_resolve_pipe_ = nullptr;
   /* 延迟释放队列：保证 WorkInFlight(3) 在途命令执行完毕后再销毁旧 TLAS 与纹理 */
   struct RetiredTlas {
     gpu::TopLevelASPtr tlas;
@@ -497,6 +504,32 @@ class PathTracingModule {
   bool prev_use_restir_gi_ = false;
   bool restir_reset_pending_ = true;
   draw::PassSimple restir_gi_pass_{"PathTracing.RestirGI"};
+
+  /* ReSTIR PT Enhanced (Stage C2: 纯 device_only 缓冲 + 自逆对合配对表) */
+  PTDeviceStorageBuffer<PtRestirReservoir> rpte_res_curr_buf_{"PTRpteRes0"};
+  std::unique_ptr<PTDeviceStorageBuffer<PtRestirReservoir>> rpte_res_prev_buf_;
+  PTDeviceStorageBuffer<uint4> rpte_shift_buf_{"PTRpteShiftBuf"};
+  std::unique_ptr<PTDeviceStorageBuffer<uint4>> rpte_temporal_buf_;
+  PTDeviceStorageBuffer<uint> rpte_dup_map_buf_{"PTRpteDupMapBuf"};
+  draw::StorageArrayBuffer<int32_t, 4> rpte_pairing_buf_{"PTRptePairingBuf"};
+  PTDeviceStorageBuffer<uint> rpte_dual_mv_buf_{"PTRpteDualMvBuf"};
+  PTDeviceStorageBuffer<PtRestirReservoir> &ensure_rpte_res_prev_buf()
+  {
+    if (!rpte_res_prev_buf_) {
+      rpte_res_prev_buf_ = std::make_unique<PTDeviceStorageBuffer<PtRestirReservoir>>("PTRpteRes1");
+    }
+    return *rpte_res_prev_buf_;
+  }
+  PTDeviceStorageBuffer<uint4> &ensure_rpte_temporal_buf()
+  {
+    if (!rpte_temporal_buf_) {
+      rpte_temporal_buf_ = std::make_unique<PTDeviceStorageBuffer<uint4>>("PTRpteTemporalBuf");
+    }
+    return *rpte_temporal_buf_;
+  }
+  size_t rpte_px_size_ = 0;
+  bool rpte_pairing_uploaded_ = false;
+  bool rpte_history_restored_ = false;
 
   bool prev_composed_valid_ = false;
 
