@@ -100,7 +100,7 @@ float3 pt_eval_vdb_direct_nee(
 
     for (uint i = 0u; i < loop_cnt; i++) {
       uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
-      LightRecord l = light_buf[lid];
+      LightRecord l = pt_surface_light(lid, int2(-1));
       uint lt = uint(l.position_type.w);
       if (lt == 1u || lt == 5u || lt == 6u || l.volume_factor <= 0.0f) {
         continue;

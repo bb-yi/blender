@@ -93,6 +93,9 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
   const gbuffer::Header header = gbuffer::Header::from_data(
       texelFetch(srt.header_tx, int3(texel, 0), 0).r);
   const bool surface = !header.is_empty();
+  /* The light passes apply these factors separately. Leave emission and coverage alone. */
+  const float direct_scale = srt.pathtracing_data.direct_scale;
+  const float indirect_scale = srt.pathtracing_data.indirect_scale;
   if (!surface && (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
     frag_out.color = texelFetch(srt.primary_tx, texel, 0);
     return;
@@ -129,18 +132,19 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
         if (type != CLOSURE_NONE_ID) {
           const bool diffuse = gbuffer::is_diffuse_family(type);
           radiance += rgb9e5_decode(texelFetch(
-              srt.header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r) * srt.use_direct;
+              srt.header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r) *
+              srt.use_direct * direct_scale;
           radiance += rgb9e5_decode(texelFetch(
               srt.header_tx, int3(texel, GBUF_DIFFUSION_INDIRECT_LAYER + bin), 0).r) *
-              (diffuse ? srt.use_diffuse : srt.use_specular);
+              (diffuse ? srt.use_diffuse : srt.use_specular) * indirect_scale;
         }
       }
     }
     else if (surface && !unlit) {
       const uint4 light = texelFetch(srt.components_tx, int3(texel, 0), 0);
-      radiance += (rgb9e5_decode(light.x) + rgb9e5_decode(light.z)) * srt.use_direct +
-                  rgb9e5_decode(light.y) * srt.use_diffuse +
-                  rgb9e5_decode(light.w) * srt.use_specular;
+      radiance += (rgb9e5_decode(light.x) + rgb9e5_decode(light.z)) * srt.use_direct * direct_scale +
+                  rgb9e5_decode(light.y) * srt.use_diffuse * indirect_scale +
+                  rgb9e5_decode(light.w) * srt.use_specular * indirect_scale;
     }
     if (header.has_npr_payload()) {
       radiance += rgb9e5_decode(texelFetch(
@@ -347,13 +351,13 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
 
   float3 radiance = float3(0.0f);
   if (srt.use_diffuse != 0.0f) {
-    radiance += composed_diff;
+    radiance += composed_diff * (is_sky ? 1.0f : indirect_scale);
   }
   if (srt.use_specular != 0.0f) {
-    radiance += composed_spec;
+    radiance += composed_spec * indirect_scale;
   }
   if (srt.use_direct != 0.0f) {
-    radiance += upsampled_direct + upsampled_emission;
+    radiance += upsampled_direct * direct_scale + upsampled_emission;
   }
 
   frag_out.color = float4(radiance, transmittance);

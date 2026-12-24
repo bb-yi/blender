@@ -212,7 +212,7 @@ float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf
  * of each ID, including duplicates. Invalid slots are null draws. The global draw
  * always has full support. A shared flux heuristic splits work between the two,
  * while each estimator divides by its own sampling density. */
-bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, inout PtRng rng,
+bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, int2 light_texel, inout PtRng rng,
                         out uint lid, out float3 wi, out float3 irrad, out float distance)
 {
   lid = 0xFFFFFFFFu;
@@ -242,7 +242,7 @@ bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, inout PtR
     }
     float3 direction, radiance;
     float dist;
-    if (id >= pt.light_count || !pt_eval_light_unshadowed(id, p, n, rng, direction, radiance, dist) ||
+    if (id >= pt.light_count || !pt_eval_light_unshadowed(id, p, n, light_texel, rng, direction, radiance, dist) ||
         dist <= eps) {
       continue;
     }

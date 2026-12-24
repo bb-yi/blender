@@ -654,12 +654,13 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
   }
 
   if (object_is_visible) {
+    /* PT needs the original light's shader slot, before culling reorders the light list. */
+    if (ob->type == OB_LAMP) {
+      lights.sync_light(ob_ref);
+    }
     /* Build PT material records before mesh sync can request their shadow properties. */
     path_tracing.object_sync(ob_ref);
     switch (ob->type) {
-      case OB_LAMP:
-        lights.sync_light(ob_ref);
-        break;
       case OB_MESH:
         geometry_lines.sync_object(ob_ref);
         if (!sync.sync_sculpt(ob_ref)) {

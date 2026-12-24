@@ -1148,9 +1148,7 @@ void LightModule::end_sync()
     light_shader_src_index_buf_[dst_idx] = (light.uniform_light_shader_index >= 0) ?
                                                uniform_encoded_index :
                                                light.light_shader_index;
-    front_light_shader_src_index_buf_[dst_idx] = (light.uniform_light_shader_index >= 0) ?
-                                                     uniform_encoded_index :
-                                                     light.front_light_shader_index;
+    front_light_shader_src_index_buf_[dst_idx] = light.front_shader_slot();
     volume_light_shader_src_index_buf_[dst_idx] = (light.uniform_light_shader_index >= 0) ?
                                                       uniform_encoded_index :
                                                       light.volume_light_shader_index;

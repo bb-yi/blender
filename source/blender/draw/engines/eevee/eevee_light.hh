@@ -77,6 +77,12 @@ struct Light : public LightData, NonCopyable {
   int uniform_light_shader_index = -1;
   float light_shader_range_scale = 1.0f;
 
+  int front_shader_slot() const
+  {
+    return uniform_light_shader_index >= 0 ? -uniform_light_shader_index - 2 :
+                                             front_light_shader_index;
+  }
+
   /** Pointers to source Shadow. Type depends on `LightData::type`. */
   ShadowDirectional *directional = nullptr;
   ShadowPunctual *punctual = nullptr;
@@ -308,6 +314,14 @@ class LightModule {
 
   const char *hardware_shadow_unsupported_reason() const;
   gpu::StorageBuf *culled_lights_for_shadows() { return culling_light_buf_; }
+  const Light *synced_light(const ObjectRef &ref) const
+  {
+    const Light *light = light_map_.lookup_ptr(ObjectKey(ref));
+    return light && light->used ? light : nullptr;
+  }
+  gpu::Texture *front_shader_texture() const { return front_light_shader_tx_; }
+  bool has_uniform_light_shaders() const { return uniform_light_shader_valid_; }
+  gpu::StorageBuf *uniform_shader_results() const { return uniform_light_shader_buf_; }
   int world_sun_direction_offset(int index) const
   {
     return ((local_lights_len_ + index) * sizeof(LightData) + offsetof(LightData, sun) +

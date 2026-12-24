@@ -793,6 +793,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        PATHTRACING_NEEAT_RESOLVE,
                                        PATHTRACING_RESTIR_GI,
                                        PATHTRACING_SHARC_RESOLVE,
+                                       PATHTRACING_LIGHT_SHADERS,
                                        PATHTRACING_VALIDATION};
     request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
   }
@@ -1270,6 +1271,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_pathtracing_restir_gi";
     case PATHTRACING_SHARC_RESOLVE:
       return "eevee_pathtracing_sharc_resolve";
+    case PATHTRACING_LIGHT_SHADERS:
+      return "eevee_pathtracing_light_shaders";
     case PATHTRACING_VALIDATION:
       return "eevee_pathtracing_validation";
     case SUBSURFACE_CONVOLVE:

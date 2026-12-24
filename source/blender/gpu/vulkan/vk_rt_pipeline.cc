@@ -295,7 +295,7 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   }
 
   /* 2. 描述符集布局: 0(TLAS), 1(UBO), 2..15(SSBO), 16..23(Sampler),
-   * 24..30 and 44..47(Image), 31(Bindless), 32..37(SSBO), 38..43(Volume). */
+   * 24..30 and 44..47(Image), 31(Bindless), 32..37(SSBO), 38..43(Volume), 48(Light). */
   Vector<VkDescriptorSetLayoutBinding> layout_bindings;
   auto add_b = [&](uint32_t b, VkDescriptorType t, uint32_t count = 1) {
     VkDescriptorSetLayoutBinding lb = {};
@@ -320,6 +320,7 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   }
   add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
+  add_b(48, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
   for (uint32_t b = 32; b <= 37; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
   }
@@ -353,7 +354,7 @@ bool VKRTPipeline::init_descriptors()
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 20},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (14 + kMaxMatTextures)},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (15 + kMaxMatTextures)},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 11},
   };
   VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -636,7 +637,7 @@ VKRTPipeline::~VKRTPipeline()
 void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 {
   if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
-      b.ssbos.size() > 20 || b.samplers.size() > 8 || b.storage_images.size() > 11)
+      b.ssbos.size() > 20 || b.samplers.size() > 9 || b.storage_images.size() > 11)
   {
     return;
   }
@@ -712,7 +713,7 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     samp_infos[i] = {samp_use, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
-    w.dstBinding = uint32_t(16 + i);
+    w.dstBinding = i == 8 ? 48u : uint32_t(16 + i);
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &samp_infos[i];

@@ -40,8 +40,8 @@ struct PathTracingDataUBO {
   float4 world_vol_absorb_em;
   float4 world_vol_emission;
   uint volume_count;
-  uint vol_pad0;
-  uint vol_pad1;
+  float direct_scale;
+  float indirect_scale;
   uint vol_pad2;
   uint4 pt_tuning;
   float4 pt_tuning_f;
@@ -132,7 +132,8 @@ struct LightRecord {
   uint2 excluded_shadow_sets;
   uint falloff_exponent;
   float falloff_smooth;
-  uint2 pad0;
+  int shader_slot;
+  float shader_inv_sqr_range;
 };
 
 struct PathTracingAux {
@@ -251,6 +252,7 @@ struct ReGIRGISlot {
 [[vk::binding(45)]] RWTexture2D<float4> out_pt_npr_specular_direct_img;
 [[vk::binding(46)]] RWTexture2D<float4> out_pt_npr_diffuse_indirect_img;
 [[vk::binding(47)]] RWTexture2D<float4> out_pt_npr_specular_indirect_img;
+[[vk::binding(48)]] Sampler2DArray front_light_shader;
 
 static const uint PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW = (1u << 6u);
 static const uint PT_DATA_FLAG_USE_SHARC = (1u << 8u);
@@ -1464,8 +1466,36 @@ PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle, float2 bary
   return pt_surface_interpolate(offset, side, bary);
 }
 
+/* Only the actual raster hit has a front-layer result. Never project that value onto a
+ * mirror, a subsurface exit or an unrelated secondary hit. Uniform results are in the SSBO. */
+LightRecord pt_surface_light(uint lid, int2 texel)
+{
+  LightRecord light = light_buf[lid];
+  if (lid < pt.analytical_light_count && light.shader_slot >= 0) {
+    if (texel.x >= 0) {
+      float4 value = front_light_shader.Load(int4(texel, light.shader_slot, 0));
+      light.color_radius.rgb = value.rgb * value.a;
+    }
+    else {
+      light.shader_slot = -1;
+    }
+  }
+  return light;
+}
+
 float pt_light_custom_att(float dist, LightRecord light)
 {
+  /* Shader alpha replaces distance falloff. Cancel the analytic factor exactly once,
+   * preserving spot cones, area sampling, shadow visibility and range cutoff. */
+  if (light.shader_slot != -1) {
+    float d2 = dist * dist;
+    if (light.shader_inv_sqr_range <= 0.0f || d2 * light.shader_inv_sqr_range >= 1.0f) {
+      return 0.0f;
+    }
+    float r2 = light.color_radius.w * light.color_radius.w;
+    return uint(light.position_type.w) == 4u ? d2 :
+           0.5f * max(d2 + r2 + dist * sqrt(d2 + r2), 1e-4f);
+  }
   return pt_distance_attenuation(dist, light.area_up.w, light.fade_inverse_range,
                                  light.falloff_exponent, light.falloff_smooth);
 }
@@ -1599,6 +1629,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       float3 spec_col,
                                       float roughness,
                                       uint2 px,
+                                      int2 light_texel,
                                       float eps,
                                       bool eval_sun_shadow,
                                       inout PtRng rng)
@@ -1633,7 +1664,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       uint sid = sun_light_indices_buf[s];
       float3 swi, sirrad;
       float sdist;
-      if (!pt_eval_light_unshadowed(sid, hit_p, n, rng, swi, sirrad, sdist) || sdist <= eps) {
+      if (!pt_eval_light_unshadowed(sid, hit_p, n, light_texel, rng, swi, sirrad, sdist) || sdist <= eps) {
         continue;
       }
       LightRecord sl = light_buf[sid];
@@ -1685,7 +1716,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
   }
   else {
     for (uint lid = 0u; lid < nlights; lid++) {
-      LightRecord l = light_buf[lid];
+      LightRecord l = pt_surface_light(lid, light_texel);
       uint ltype = uint(l.position_type.w);
       if (ltype == 5u) {
         continue;
@@ -1841,7 +1872,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
     /* 仅低粗糙镜像感面光源才做第二轮 BSDF MIS（与光采样门槛 spec_w_sum > 1e-6f 严格对齐） */
     if ((pt.pad0 & 4u) == 0u && roughness < (dlss_rr_mode ? 0.25f : 0.35f) && spec_w_sum > 1e-6f) {
       for (uint lid = 0u; lid < nlights; lid++) {
-        LightRecord l = light_buf[lid];
+        LightRecord l = pt_surface_light(lid, light_texel);
         float spec_fac = l.influence_shadow.y;
         if (uint(l.position_type.w) != 4u || spec_fac <= 0.0f) {
           continue;
@@ -1914,7 +1945,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
     uint win_lid;
     float3 win_wi, win_irrad;
     float win_sdist;
-    if (pt_resample_lights(hit_p, n, !neeat_handles_analytical && local_analytical > 0u, eps, rng,
+    if (pt_resample_lights(hit_p, n, !neeat_handles_analytical && local_analytical > 0u, eps, light_texel, rng,
                            win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
@@ -2085,7 +2116,7 @@ float3 pt_eval_volume_point_nee(float3 x_vol, float3 ray_dir, float g_aniso, ino
 
     for (uint i = 0u; i < loop_cnt; i++) {
       uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
-      LightRecord l = light_buf[lid];
+      LightRecord l = pt_surface_light(lid, int2(-1));
       uint lt = uint(l.position_type.w);
       if (lt == 1u || lt == 5u || lt == 6u) {
         continue;
@@ -2267,6 +2298,7 @@ float3 pt_sharc_demod_factor(float3 diff_col, float3 f0, float roughness)
 bool pt_eval_light_unshadowed(uint lid,
                               float3 hit_p,
                               float3 n,
+                              int2 light_texel,
                               inout PtRng rng,
                               out float3 out_wi,
                               out float3 out_irrad,
@@ -2278,7 +2310,7 @@ bool pt_eval_light_unshadowed(uint lid,
   if (lid >= pt.light_count) {
     return false;
   }
-  LightRecord l = light_buf[lid];
+  LightRecord l = pt_surface_light(lid, light_texel);
   uint ltype = uint(l.position_type.w);
   if (l.influence_shadow.x <= 0.0f && l.influence_shadow.y <= 0.0f) {
     return false;
@@ -2435,7 +2467,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
       uint sid = sun_light_indices_buf[s];
       float3 swi, sirrad;
       float sdist;
-      if (pt_eval_light_unshadowed(sid, hit_p, n, rng, swi, sirrad, sdist) && sdist > eps) {
+      if (pt_eval_light_unshadowed(sid, hit_p, n, int2(-1), rng, swi, sirrad, sdist) && sdist > eps) {
         LightRecord sl = light_buf[sid];
         float3 str = (sl.influence_shadow.z > 0.5f) ?
                          pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, allow_trans_shadow, sl.excluded_shadow_sets) :
@@ -2462,7 +2494,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     /* A connection to an emissive triangle consumes the same segment as a BSDF hit.
      * Analytic lights have no intersectable geometry and remain direct at the last hit. */
     if ((can_reach_emitter || nlights > pt.sun_light_count) &&
-        pt_resample_lights(hit_p, n, false, eps, rng,
+        pt_resample_lights(hit_p, n, false, eps, int2(-1), rng,
                            win_lid, win_wi, win_irrad, win_sdist) &&
         (can_reach_emitter || win_lid < nlights)) {
       LightRecord wl = light_buf[win_lid];
@@ -2506,7 +2538,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     float pdf_inv = float(nlights) / float(local_draws);
     float3 wi, irrad;
     float sdist;
-    if (!pt_eval_light_unshadowed(lid, hit_p, n, rng, wi, irrad, sdist) || sdist <= eps) {
+    if (!pt_eval_light_unshadowed(lid, hit_p, n, int2(-1), rng, wi, irrad, sdist) || sdist <= eps) {
       continue;
     }
     LightRecord l = light_buf[lid];
@@ -3870,7 +3902,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     LightRecord sun = light_buf[sun_light_indices_buf[0]];
     eval_sun_shadow = sun.spot_flags.z <= 0.0f || any(sun.excluded_shadow_sets);
   }
+  /* Mixed signals cannot be scaled independently after reconstruction. */
   const bool fold_local_into_nrd = !npr_components && !dlss_rr_mode &&
+                                   pt.direct_scale == pt.indirect_scale &&
                                    ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
   float3 psr_hit_p = hit_p;
   float3 psr_n = n;
@@ -4082,6 +4116,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float3 direct_lit = float3(0.0f, 0.0f, 0.0f);
   float sun_penumbra = 1.0e30f;
   if (!psr_hit_bg) {
+    const int2 light_texel = int2((float2(px) + 0.5f) / float2(res) * float2(pt.pt_pad1, pt.pt_pad2));
     for (int lobe = 0; lobe < (scatter ? 2 : 1); lobe++) {
       bool exit_lobe = lobe == 1;
       PtDirectResult light = pt_eval_primary_direct(
@@ -4091,7 +4126,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
           exit_lobe ? diffuse_event.color : (scatter ? float3(0.0f) : psr_diff),
           exit_lobe ? float3(0.0f) : psr_spec,
           exit_lobe ? 1.0f : psr_rough,
-          px, psr_eps, psr_replaced || eval_sun_shadow, rng);
+          px, (psr_replaced || exit_lobe) ? int2(-1) : light_texel,
+          psr_eps, psr_replaced || eval_sun_shadow, rng);
       if (!exit_lobe) {
         d_res = light;
       }
@@ -4868,10 +4904,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
           pt_luma(direct_lit + emission) * 8.0f, 4.0f / dlss_exp_r, 20.0f / dlss_exp_r);
       float indir_cap_r = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : auto_cap_r;
       float3 base_hdr_r = pt_clamp_luma((psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
-                                                        (direct_lit * prim_vol_tr)) +
+                                                        (direct_lit * prim_vol_tr * pt.direct_scale)) +
                                             emission,
                                         pt.clamp_direct) +
-                          pt_clamp_luma(indir_spec + (caustic_diff * prim_vol_tr) + prim_vol_insc,
+                          pt_clamp_luma((indir_spec + caustic_diff * prim_vol_tr) * pt.indirect_scale + prim_vol_insc,
                                         indir_cap_r);
       /* DLSS-RR 下 composite 不读 aux.spec_factor，借用它把完整 6-SPP 漫反均值无损传给 ReSTIR GI */
       aux.spec_factor = float4(pt_clamp_luma(rgi_6spp_diff, indir_cap_r), pos_t.w);
@@ -4944,9 +4980,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : auto_cap;
     const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
     const float3 dir_clamped = pt_clamp_luma(
-        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) + emission,
+        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr * pt.direct_scale)) + emission,
         pt.clamp_direct);
-    const float3 hdr_raw = dir_clamped + indir_clamped;
+    const float3 hdr_raw = dir_clamped + indir_clamped * pt.indirect_scale;
     const float3 full_hdr = has_dbg_guide ?
                                 dbg_col :
                                 pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);

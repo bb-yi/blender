@@ -20,8 +20,8 @@ struct RTDispatchBindings {
    * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
   /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
   Vector<StorageBuf *, 20> ssbos;
-  /* 按顺序对应 binding 16..23: 6张解包G-Buffer + world_env + mat_tex_array */
-  Vector<Texture *, 8> samplers;
+  /* Bindings 16..23: unpacked GBuffer and environment. Binding 48: front light shader array. */
+  Vector<Texture *, 9> samplers;
   /* 按顺序对应 binding 24..30 和 44..47: NRD images followed by PT-NPR diffuse/specular
    * direct/indirect。31/32 保留给材质纹理和 ReSTIR。 */
   Vector<Texture *, 12> storage_images;

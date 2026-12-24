@@ -106,8 +106,8 @@ struct [[host_shared]] PathTracingData {
   float4 world_vol_absorb_em;  /* rgb = sigma_a, a = volume_count (as uint bits or float) */
   float4 world_vol_emission;   /* rgb = emission, a = max_world_dist */
   uint volume_count;
-  uint vol_pad0;
-  uint vol_pad1;
+  float direct_scale;
+  float indirect_scale;
   uint vol_pad2;
   uint4 pt_tuning;    /* x=diffuse_bounces, y=neeat_candidates, z=caustic_grid, w=volume_steps */
   float4 pt_tuning_f; /* x=sharc_scale, y=sharc_min_roughness, z=debug_view, w=0 */
@@ -231,7 +231,8 @@ struct [[host_shared]] LightRecord {
   uint2 excluded_shadow_sets;
   uint falloff_exponent; /* Distance multiplier of Light Falloff: 0 quadratic, 1 linear, 2 constant. */
   float falloff_smooth;
-  uint2 pad0;
+  int shader_slot; /* Same encoding as LightShaderEvalData, before light culling. */
+  float shader_inv_sqr_range;
 };
 
 struct [[host_shared]] LightBVHNode {

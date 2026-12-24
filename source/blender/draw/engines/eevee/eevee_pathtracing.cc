@@ -2188,8 +2188,19 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   }
 
   LightRecord record = {};
+  record.shader_slot = -1;
+  if (const Light *synced = inst_.lights.synced_light(ob_ref)) {
+    record.shader_slot = synced->front_shader_slot();
+    if (record.shader_slot != -1 && light->type != LA_SUN) {
+      record.shader_inv_sqr_range = synced->local.local.influence_radius_invsqr_surface;
+    }
+    if (record.shader_slot != -1 && inst_.get_recalc_flags(ob_ref) != 0) {
+      lighting_reset_pending_ = true;
+      sharc_reset_pending_ = true;
+    }
+  }
   /* New lights always use nodes. The deprecated DNA use_nodes flag is set on file write. */
-  if (light->nodetree != nullptr) {
+  if (record.shader_slot == -1 && light->nodetree != nullptr) {
     if (const bNode *surface = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
       if (const bNode *lnode = light_emission_node(*surface, record.fade_inverse_range)) {
         const float4 em_col = eval_color_socket(
@@ -3591,6 +3602,7 @@ void PathTracingModule::end_sync()
       lighting_hash = hash_bytes(lighting_hash, &l.fade_inverse_range, sizeof(float));
       lighting_hash = hash_bytes(lighting_hash, &l.falloff_exponent, sizeof(l.falloff_exponent));
       lighting_hash = hash_bytes(lighting_hash, &l.falloff_smooth, sizeof(l.falloff_smooth));
+      lighting_hash = hash_bytes(lighting_hash, &l.shader_slot, sizeof(l.shader_slot));
       lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
       lighting_hash = hash_bytes(lighting_hash, &l.influence_shadow, sizeof(l.influence_shadow));
       lighting_hash = hash_bytes(
@@ -3918,7 +3930,7 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
   b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                 gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                 world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
-                gbuf_trans_tx_};
+                gbuf_trans_tx_, inst_.lights.front_shader_texture()};
   b.bindless_textures = active_mat_textures_;
   b.dummy_texture = dummy_world_env_tx_.gpu_texture();
   b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
@@ -4142,6 +4154,8 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.resolution = uint2(trace_extent);
   data_buf_.pt_pad1 = uint(extent.x);
   data_buf_.pt_pad2 = uint(extent.y);
+  data_buf_.direct_scale = inst_.sampling.direct_scale();
+  data_buf_.indirect_scale = inst_.sampling.indirect_scale();
   data_buf_.pt_pad3 = 4u; /* 关闭 Sobol 稀疏，确保 DLSS-RR / NRD 拿到 100% 干净像素 */
   /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
    * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
@@ -4514,6 +4528,18 @@ void PathTracingModule::render(draw::View &view,
   const bool use_caustics = !is_ref_preset &&
                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
 
+  /* Resolve point-independent nodes once for every consumer, including secondary hits,
+   * ReGIR, participating media and photon emission. Never read the results back to the CPU. */
+  if (inst_.lights.has_uniform_light_shaders() && data_buf_.analytical_light_count > 0) {
+    draw::PassSimple pass = {"PathTracing.LightShaders"};
+    pass.shader_set(inst_.shaders.static_shader_get(PATHTRACING_LIGHT_SHADERS));
+    pass.bind_ubo("pathtracing_data", &data_buf_);
+    pass.bind_ssbo("light_buf", &light_buf_);
+    pass.bind_ssbo("shader_results", inst_.lights.uniform_shader_results());
+    pass.dispatch(int3((data_buf_.analytical_light_count + 63u) / 64u, 1, 1));
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    inst_.manager->submit(pass, view);
+  }
   if (has_caustic_glass_ && use_caustics) {
     inst_.manager->submit(caustic_pass_, view);
   }

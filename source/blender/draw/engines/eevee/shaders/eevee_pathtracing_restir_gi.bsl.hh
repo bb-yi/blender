@@ -543,7 +543,8 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     const float3 indir_diff_c = rgi_clamp_luma(new_indir_diff, indir_cap);
     imageStore(srt.out_diffuse_img,
                nrd_px,
-               float4(rgi_clamp_fp16((base_non_diff + indir_diff_c) * dlss_exp), 1.0f));
+               float4(rgi_clamp_fp16((base_non_diff + indir_diff_c * srt.pathtracing_data.indirect_scale) *
+                                    dlss_exp), 1.0f));
   }
   else {
     const float nrd_lim = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
