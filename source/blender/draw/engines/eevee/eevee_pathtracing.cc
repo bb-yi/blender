@@ -85,10 +85,11 @@ namespace blender::eevee {
 static_assert(sizeof(PrimitiveRecord) == 64);
 static_assert(offsetof(PrimitiveRecord, area) == 12);
 static_assert(offsetof(PrimitiveRecord, material_id) == 28);
-static_assert(offsetof(PrimitiveRecord, material_triangle) == 44);
+static_assert(offsetof(PrimitiveRecord, material_triangle_and_sign) == 44);
 static_assert(offsetof(PrimitiveRecord, normal2) == 48);
-static_assert(sizeof(TriAuxRecord) == 48);
-static_assert(offsetof(TriAuxRecord, tangent) == 32);
+static_assert(offsetof(PrimitiveRecord, tangent_z) == 60);
+static_assert(sizeof(TriAuxRecord) == 32);
+static_assert(offsetof(TriAuxRecord, tangent_xy) == 24);
 
 namespace {
 
@@ -2921,7 +2922,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         const int3 &tri = corner_tris[tri_index];
         PrimitiveRecord primitive = {};
         if (single_slot) {
-          primitive.material_triangle = uint(tri_index);
+          primitive.material_triangle_and_sign = uint(tri_index);
         }
         else {
           primitive.material_id = uint(
@@ -2938,8 +2939,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         primitive.normal1 = corner_normals[tri.y];
         primitive.normal2 = corner_normals[tri.z];
         primitive.area = 0.5f * math::length(face_normal);
-        geometry.local_primitives[tri_index] = primitive;
-
         TriAuxRecord aux_tri = {};
         aux_tri.uv0 = uv_attr[tri.x];
         aux_tri.uv1 = uv_attr[tri.y];
@@ -2951,7 +2950,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
         const float det = duv1.x * duv2.y - duv1.y * duv2.x;
         float3 tang(1.0f, 0.0f, 0.0f);
-        float handedness = 1.0f;
         if (fabsf(det) > 1e-10f) {
           const float inv_det = 1.0f / det;
           const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
@@ -2959,7 +2957,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
           if (math::length_squared(t_orth) > 1e-12f) {
             tang = math::normalize(t_orth);
-            handedness = (math::dot(math::cross(fn, tang), b_raw) < 0.0f) ? -1.0f : 1.0f;
+            if (math::dot(math::cross(fn, tang), b_raw) < 0.0f) {
+              primitive.material_triangle_and_sign |= 1u << 31u;
+            }
           }
         }
         else {
@@ -2967,7 +2967,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                                    float3(1.0f, 0.0f, 0.0f);
           tang = math::normalize(math::cross(up, fn));
         }
-        aux_tri.tangent = float4(tang, handedness);
+        aux_tri.tangent_xy = tang.xy();
+        primitive.tangent_z = tang.z;
+        geometry.local_primitives[tri_index] = primitive;
         geometry.local_tri_aux[tri_index] = aux_tri;
       }
     });
@@ -2981,7 +2983,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     }
     else {
       for (PrimitiveRecord &primitive : geometry.local_primitives) {
-        primitive.material_triangle = geometry.material_triangles[primitive.material_id]++;
+        /* The parallel pass already set the sign bit for mirrored UVs. */
+        primitive.material_triangle_and_sign |= geometry.material_triangles[primitive.material_id]++;
       }
     }
     geometry.light_triangles.clear();
@@ -3191,7 +3194,8 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
             ta.uv0 = float2(0.0f, float(k) / float(pts.size()));
             ta.uv1 = ta.uv0;
             ta.uv2 = ta.uv0;
-            ta.tangent = float4(tang, 1.0f);
+            ta.tangent_xy = tang.xy();
+            pr.tangent_z = tang.z;
             t_idx++;
           };
           push_tri(q0, q1, q2);

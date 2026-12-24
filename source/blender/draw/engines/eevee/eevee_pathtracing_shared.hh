@@ -151,17 +151,17 @@ struct [[host_shared]] PrimitiveRecord {
   packed_float3 normal0;
   uint material_id;
   packed_float3 normal1;
-  uint material_triangle;
+  /* Triangle indices are non-negative ints. Bit 31 marks a negative tangent frame. */
+  uint material_triangle_and_sign;
   packed_float3 normal2;
-  uint pad0;
+  float tangent_z;
 };
 
 struct [[host_shared]] TriAuxRecord {
   float2 uv0;
   float2 uv1;
   float2 uv2;
-  float2 pad0;
-  float4 tangent; /* xyz = 局部切线(毛发/法线), w = handedness */
+  float2 tangent_xy; /* See PrimitiveRecord for Z and handedness. */
 };
 
 struct [[host_shared]] MaterialRecord {

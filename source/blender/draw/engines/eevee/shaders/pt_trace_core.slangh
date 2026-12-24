@@ -84,17 +84,18 @@ struct PrimitiveRecord {
   float3 normal0;
   uint material_id;
   float3 normal1;
-  uint material_triangle;
+  uint material_triangle_and_sign;
   float3 normal2;
-  uint pad0;
+  float tangent_z;
 };
+
+static const uint PT_TANGENT_NEGATIVE = 1u << 31u;
 
 struct TriAuxRecord {
   float2 uv0;
   float2 uv1;
   float2 uv2;
-  float2 pad0;
-  float4 tangent;
+  float2 tangent_xy;
 };
 
 struct MaterialRecord {
@@ -802,7 +803,7 @@ float3 pt_trace_shadow_trans(float3 origin,
         float3 n = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
         front = dot(n, dir) < 0.0f;
       }
-      PtSurfaceSample sample = pt_surface_sample(mat, prim.material_triangle, th.bary, front);
+      PtSurfaceSample sample = pt_surface_sample(mat, prim.material_triangle_and_sign, th.bary, front);
       if (sample.unlit) {
         trans *= sample.transmittance;
         if (hwrt_shadow_extinguished(trans)) return float3(0.0f);
@@ -1456,8 +1457,9 @@ PtSurfaceSample pt_surface_interpolate(uint offset, uint side, float2 bary)
 }
 
 /* Mesh lights and surface hits must read the same radiance at the same barycentrics. */
-PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle, float2 bary, bool front)
+PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle_and_sign, float2 bary, bool front)
 {
+  uint triangle = triangle_and_sign & ~PT_TANGENT_NEGATIVE;
   uint side = mat.surface_grid.y;
   if (mat.surface_grid.z & PT_SURFACE_TWO_SIDED) {
     triangle = triangle * 2u + (front ? 0u : 1u);
@@ -2344,7 +2346,7 @@ bool pt_eval_light_unshadowed(uint lid,
     }
     if (mat.surface_grid.y && (mat.surface_grid.z & PT_SURFACE_EMISSION)) {
       bool front = dot(out_wi, l.area_right.xyz) < 0.0f;
-      radiance = pt_surface_sample(mat, prim.material_triangle, bary, front).emission;
+      radiance = pt_surface_sample(mat, prim.material_triangle_and_sign, bary, front).emission;
     }
     out_irrad = radiance * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
   }
@@ -2980,12 +2982,13 @@ bool pt_decode_hit_surface(PtHit h,
     float world_pa = max(2.0f * prim.area * length(area_normal), 1e-12f);
     tri_lod = 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
 
-    s.w_tan_raw = s.inst.o2w_c0.xyz * ta.tangent.x + s.inst.o2w_c1.xyz * ta.tangent.y +
-                  s.inst.o2w_c2.xyz * ta.tangent.z;
+    s.w_tan_raw = s.inst.o2w_c0.xyz * ta.tangent_xy.x + s.inst.o2w_c1.xyz * ta.tangent_xy.y +
+                  s.inst.o2w_c2.xyz * prim.tangent_z;
     s.tan_w = pt_safe_normalize(s.w_tan_raw - s.n * dot(s.n, s.w_tan_raw),
                                 abs(s.n.z) < 0.999f ? float3(1.0f, 0.0f, 0.0f) :
                                                       float3(0.0f, 1.0f, 0.0f));
-    s.bitan_w = cross(s.n, s.tan_w) * (ta.tangent.w < 0.0f ? -1.0f : 1.0f);
+    bool mirrored = (prim.material_triangle_and_sign & PT_TANGENT_NEGATIVE) != 0u;
+    s.bitan_w = cross(s.n, s.tan_w) * (mirrored ? -1.0f : 1.0f);
 
     if (s.mat.tex_indices0.w >= 0) {
       float3 nm_rgb =
@@ -3049,7 +3052,8 @@ bool pt_decode_hit_surface(PtHit h,
     return true;
   }
   if (s.mat.surface_grid.y) {
-    PtSurfaceSample sample = pt_surface_sample(s.mat, prim.material_triangle, h.bary, s.front_face);
+    PtSurfaceSample sample = pt_surface_sample(
+        s.mat, prim.material_triangle_and_sign, h.bary, s.front_face);
     uint channels = s.mat.surface_grid.z;
     if (channels & PT_SURFACE_COLOR) s.base_col = saturate(sample.color);
     if (channels & PT_SURFACE_EMISSION) s.mat_emis = sample.emission;
