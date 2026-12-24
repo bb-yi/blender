@@ -970,10 +970,12 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
     "${_pt_compute_args};-DPT_SURFACE_ONLY=1" ${_pt_trace_deps})
   compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute ${_pt_general_opt}
     "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
+  compile_pt_slang(pt_hardware_shadows.spv pt_hardware_shadows.slang compute -O2
+    "-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" "")
 
   set(PT_SPV_C "")
   foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv
-                   pt_trace_compute_surface.spv pt_sharc_train.spv)
+                   pt_trace_compute_surface.spv pt_sharc_train.spv pt_hardware_shadows.spv)
     set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
     set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
     add_custom_command(

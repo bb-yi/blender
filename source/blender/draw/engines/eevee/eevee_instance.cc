@@ -703,6 +703,9 @@ void Instance::end_sync()
     ShaderGroups request_bits = NONE;
     SET_FLAG_FROM_TEST(request_bits, use_sss, SUBSURFACE_SHADERS);
     SET_FLAG_FROM_TEST(request_bits, use_volume, VOLUME_EVAL_SHADERS);
+    SET_FLAG_FROM_TEST(request_bits,
+                       use_volume && raytracing.use_hardware_shadows(),
+                       VOLUME_HWRT_SHADERS);
     loaded_shaders |= shaders.static_shaders_load_async(request_bits);
     needed_shaders |= request_bits;
 
@@ -772,6 +775,7 @@ void Instance::end_sync()
     decals.end_sync();
     pipelines.end_sync();
     path_tracing.end_sync();
+    sync.bind_shared_pathtracing_blases();
     if (path_tracing.enabled() && path_tracing.pipeline_pending()) {
       /* This frame was synchronized for PT. The next sync can build the Screen Trace preview. */
       pt_compile_start_ = BLI_time_now_seconds();

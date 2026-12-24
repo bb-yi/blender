@@ -534,9 +534,6 @@ void RayTraceModule::resolve_shadow_backend()
   else if (inst_.is_baking() || inst_.is_color_bake) {
     reason = "the scene is baking lighting";
   }
-  else if (inst_.volume.needs_shadow_tagging()) {
-    reason = "the scene uses lit volumes";
-  }
   else if (const Object *caster = inst_.sync.untraced_shadow_caster()) {
     report_hardware_shadow_error(fmt::format("unsupported shadow caster geometry ({})", caster->id.name + 2).c_str());
     return;

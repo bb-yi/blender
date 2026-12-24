@@ -889,6 +889,20 @@ struct GHOST_InstanceVK {
       feature_struct_ptr.push_back(&ray_query);
     }
 
+#ifdef VK_KHR_ray_tracing_position_fetch
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR rt_pos_fetch = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
+    if (device.extensions.is_enabled(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME)) {
+      VkPhysicalDeviceFeatures2 rt_pos_fetch_query = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rt_pos_fetch};
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &rt_pos_fetch_query);
+      if (rt_pos_fetch.rayTracingPositionFetch) {
+        rt_pos_fetch.pNext = nullptr;
+        feature_struct_ptr.push_back(&rt_pos_fetch);
+      }
+    }
+#endif
+
     /* VK_KHR_ray_tracing_pipeline. The feature bit is queried before device creation so a device
      * exposing the extension without the feature remains usable by the ray-query path. */
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipeline_features = {
@@ -2132,6 +2146,9 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
     optional_device_extensions.append(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+#ifdef VK_KHR_ray_tracing_position_fetch
+    optional_device_extensions.append(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+#endif
     optional_device_extensions.append(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);

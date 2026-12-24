@@ -269,13 +269,11 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
     /* Add the shading-normal horizon to the existing self-occlusion for this light. */
     const float horizon_shadow = float(smooth_self_shadow > 0.5f && ndotl <= 0.0f);
 #if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
-    const bool builtin = shader_info_shadow_is_builtin(shadow_mode);
-    /* The light's shadow-map filter moves the ray along the receiver's tangent plane.
-     * Use the actual surface position for built-in hardware shadows unless the node
-     * explicitly requests a filter. Keep emitter sampling independent of this radius. */
-    const float hardware_pcf_radius = builtin ? max(pcf_radius, 0.0f) : pcf_radius;
-    bool query_here = use_hardware_shadow > 1.5f || !builtin ||
-                      hardware_pcf_radius > 0.0f || normal_offset != 0.0f;
+    /* Under hardware shadows and path tracing, all Shader Info shadow modes unify onto the
+     * shared hardware shadow main pass. Only genuine receiver-geometry overrides (linked
+     * World Position, terminator normal offset, or depth-offset surfaces) trace directly,
+     * using built-in hardware visibility without shadow-map filter kernels. */
+    bool query_here = use_hardware_shadow > 1.5f || normal_offset != 0.0f;
 #  if defined(MAT_DEPTH) || defined(MAT_DEPTH_OFFSET)
     query_here = true;
 #  endif
@@ -295,8 +293,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
       float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
           eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
               shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
-              int(shadow_mode), hardware_pcf_radius, max_penumbra,
-              builtin ? 0 : int(stable_shadow_samples), sd.frag_co.xy);
+              0, 0.0f, 0.0f, 0, sd.frag_co.xy);
       const float self_horizon = light.hwrt_shadow_layer >= 0 ? horizon_shadow : 0.0f;
       visibility_sum += classified.x * (1.0f - self_horizon) * diffuse_weight;
       shadow_weight_sum += diffuse_weight;

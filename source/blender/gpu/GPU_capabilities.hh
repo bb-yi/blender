@@ -71,6 +71,7 @@ bool GPU_fragment_shader_interlock_support();
 bool GPU_hardware_raytracing_support();
 bool GPU_viewport_hardware_raytracing_support();
 bool GPU_ray_query_support();
+bool GPU_ray_tracing_position_fetch_support();
 bool GPU_rt_pipeline_support();
 bool GPU_ser_nv_support();
 bool GPU_ser_ext_support();

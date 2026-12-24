@@ -97,8 +97,23 @@ def main():
     report = {'binary': bpy.app.binary_path, 'backend': gpu.platform.backend_type_get(),
               'cases': [], 'failures': []}
 
-    def render(label, **kwargs):
-        pixels, elapsed = render_mask(fixture(**kwargs), args.out / (label + '.exr'))
+    def set_receiver_material(scene, mode='TEMPORAL', quality=4, classify=False, custom=False):
+        material = receiver_material(mode, quality, classify)
+        if custom:
+            geometry = material.node_tree.nodes.new('ShaderNodeNewGeometry')
+            info = next(n for n in material.node_tree.nodes if n.bl_idname == 'ShaderNodeShaderInfo')
+            material.node_tree.links.new(geometry.outputs['Position'], info.inputs['World Position'])
+        for name in ('Receiver', 'Sphere'):
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj.data.materials.clear()
+                obj.data.materials.append(material)
+        bpy.context.view_layer.update()
+
+    def render(label, scene=None, **kwargs):
+        if scene is None:
+            scene = fixture(**kwargs)
+        pixels, elapsed = render_mask(scene, args.out / (label + '.exr'))
         np.save(args.out / (label + '.npy'), pixels)
         return pixels
 
@@ -113,13 +128,19 @@ def main():
         if args.only and label not in args.only.split(','):
             continue
         options = dict(options, kind=kind, samples=16 if args.quick else 64)
-        native = render(label + '_native', **options)
-        classified = render(label + '_classified', classify=True, **options)
-        soft = render(label + '_soft', mode='SOFT_FILTERED', classify=True, **options)
+        scene = fixture(**options)
+        custom = options.get('custom', False)
+        native = render(label + '_native', scene=scene)
+        set_receiver_material(scene, classify=True, custom=custom)
+        classified = render(label + '_classified', scene=scene)
+        set_receiver_material(scene, mode='SOFT_FILTERED', classify=True, custom=custom)
+        soft = render(label + '_soft', scene=scene)
         os.environ['BLENDER_NPR_SHADOW_CACHE_DISABLE'] = '1'
         try:
-            direct = render(label + '_direct', mode='SOFT_FILTERED', classify=True, **options)
-            direct_plain = render(label + '_direct_plain', mode='SOFT_FILTERED', **options)
+            set_receiver_material(scene, mode='SOFT_FILTERED', classify=True, custom=custom)
+            direct = render(label + '_direct', scene=scene)
+            set_receiver_material(scene, mode='SOFT_FILTERED', classify=False, custom=custom)
+            direct_plain = render(label + '_direct_plain', scene=scene)
         finally:
             os.environ.pop('BLENDER_NPR_SHADOW_CACHE_DISABLE', None)
         region = np.s_[4:-4, 4:-4, 0]

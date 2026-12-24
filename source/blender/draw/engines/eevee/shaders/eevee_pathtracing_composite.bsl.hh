@@ -26,6 +26,7 @@ struct CompositeResources {
   [[sampler(1)]] const usampler2DArray header_tx;
   [[sampler(2)]] const sampler2D denoised_tx;
   [[sampler(3)]] const usampler2DArray components_tx;
+  [[sampler(4)]] const sampler2D hiz_tx;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
@@ -78,6 +79,35 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
 
   float3 res = (ee + (eb + ed + ef + eh) * w) / max(1.0f + 4.0f * w, 1e-4f);
   return max(pt_rcas_inv_tonemap(res), float3(0.0f));
+}
+
+float pt_hiz_linear_view_z(float d, float4x4 P)
+{
+  const float ndc_z = d * 2.0f - 1.0f;
+  const float denom = ndc_z * P[2][3] - P[2][2];
+  return abs((P[3][2] - ndc_z * P[3][3]) / (abs(denom) > 1e-8f ? denom : 1e-8f));
+}
+
+bool pt_dlss_same_surface(CompositeResources &srt,
+                          int2 n_texel,
+                          bool self_surface,
+                          bool self_npr,
+                          float self_vz)
+{
+  const gbuffer::Header n_header = gbuffer::Header::from_data(
+      texelFetch(srt.header_tx, int3(n_texel, 0), 0).r);
+  if ((!n_header.is_empty()) != self_surface || n_header.has_npr_payload() != self_npr) {
+    return false;
+  }
+  if (!self_surface) {
+    return true;
+  }
+  const float nd = texelFetch(srt.hiz_tx, n_texel, 0).r;
+  if (nd >= 1.0f - 1e-6f) {
+    return false;
+  }
+  const float n_vz = pt_hiz_linear_view_z(nd, srt.pathtracing_data.curr_view_to_clip);
+  return abs(n_vz - self_vz) <= 0.025f * max(self_vz, 0.1f);
 }
 
 [[vertex]] void composite_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
@@ -173,18 +203,63 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
       const float3 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel).rgb;
       dlss_rgb = max(raw, float3(0.0f)) * dlss_inv_exp;
     }
-    else if (srt.dlss_rcas > 1e-4f) {
-      const float2 dx = float2(inv_extent.x, 0.0f);
-      const float2 dy = float2(0.0f, inv_extent.y);
-      const float3 rc_b = textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb;
-      const float3 rc_d = textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb;
-      const float3 rc_f = textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb;
-      const float3 rc_h = textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb;
-      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
-                 dlss_inv_exp;
-    }
     else {
-      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
+      const float self_d = texelFetch(srt.hiz_tx, texel, 0).r;
+      const float self_vz = surface ?
+                                pt_hiz_linear_view_z(self_d, srt.pathtracing_data.curr_view_to_clip) :
+                                0.0f;
+      const bool self_npr = header.has_npr_payload();
+      const float2 rr_px_f = rr_uv * float2(extent) - 0.5f;
+      const int2 b0 = int2(floor(rr_px_f));
+      const float2 fr = clamp(rr_px_f - float2(b0), float2(0.0f), float2(1.0f));
+      float3 acc = float3(0.0f);
+      float w_sum = 0.0f;
+      for (int dy = 0; dy <= 1; dy++) {
+        for (int dx = 0; dx <= 1; dx++) {
+          const int2 q = clamp(b0 + int2(dx, dy), int2(0), extent - 1);
+          const int2 q_raster = clamp(
+              int2(round(float2(q.x, extent.y - 1 - q.y) + srt.pathtracing_data.curr_jitter)),
+              int2(0),
+              extent - 1);
+          if (pt_dlss_same_surface(srt, q_raster, surface, self_npr, self_vz)) {
+            const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
+                                ((dy == 0) ? (1.0f - fr.y) : fr.y);
+            acc += texelFetch(srt.denoised_tx, q, 0).rgb * bil_w;
+            w_sum += bil_w;
+          }
+        }
+      }
+      const float3 center_rgb = (w_sum > 1e-5f) ?
+                                    (acc / w_sum) :
+                                    texelFetch(srt.denoised_tx,
+                                               clamp(int2(round(rr_px_f)), int2(0), extent - 1),
+                                               0)
+                                        .rgb;
+      if (srt.dlss_rcas > 1e-4f) {
+        const float2 dx = float2(inv_extent.x, 0.0f);
+        const float2 dy = float2(0.0f, inv_extent.y);
+        const float3 rc_b = pt_dlss_same_surface(
+                                srt, clamp(texel + int2(0, 1), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb :
+                                center_rgb;
+        const float3 rc_d = pt_dlss_same_surface(
+                                srt, clamp(texel + int2(-1, 0), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb :
+                                center_rgb;
+        const float3 rc_f = pt_dlss_same_surface(
+                                srt, clamp(texel + int2(1, 0), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb :
+                                center_rgb;
+        const float3 rc_h = pt_dlss_same_surface(
+                                srt, clamp(texel + int2(0, -1), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb :
+                                center_rgb;
+        dlss_rgb = pt_apply_rcas_5tap(center_rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
+                   dlss_inv_exp;
+      }
+      else {
+        dlss_rgb = max(center_rgb, float3(0.0f)) * dlss_inv_exp;
+      }
     }
     frag_out.color = float4(dlss_rgb, transmittance);
     return;

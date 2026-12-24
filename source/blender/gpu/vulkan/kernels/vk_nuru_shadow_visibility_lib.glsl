@@ -48,6 +48,7 @@ struct ShadowTintRay {
   vec4 tail_self;
   vec4 fallback;
 };
+layout(scalar, binding = 7) readonly buffer ShadowTintBounds { ivec4 tint_bounds_rect; };
 layout(scalar, binding = 13) buffer ShadowTintHits { ShadowTintHit tint_hits[]; };
 layout(scalar, binding = 14) buffer ShadowTintRays { ShadowTintRay tint_rays[]; };
 layout(scalar, binding = 15) buffer ShadowTintCount { uint tint_count; };
@@ -64,11 +65,12 @@ vec3 tint_segment_self;
 
 bool shadow_tint_pixel_init(ivec2 local, out uvec2 texel)
 {
-  if (any(greaterThanEqual(local, uniforms.tint_rect.zw))) {
+  const ivec4 rect = (uniforms.tint_params.z != 0) ? tint_bounds_rect : uniforms.tint_rect;
+  if (any(greaterThanEqual(local, rect.zw))) {
     return false;
   }
-  texel = uvec2(uniforms.tint_rect.xy + local);
-  tint_pixel_index = uint(local.y * uniforms.tint_rect.z + local.x) *
+  texel = uvec2(rect.xy + local);
+  tint_pixel_index = uint(local.y * rect.z + local.x) *
                      uint(uniforms.tint_params.x);
   /* Early exits for the background or invalid rays must leave no live records. */
   for (int i = 0; i < uniforms.tint_params.x; i++) {

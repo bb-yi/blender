@@ -23,9 +23,10 @@ def main():
     assert capture.resolution == 'CUSTOM'
     capture.resolution = 'FULL'
     sample = new('ShaderNodeNPR_ImageSample')
+    assert 'Value' not in sample.outputs and 'Vector' not in sample.outputs
     link(capture.outputs[0], sample.inputs[0])
     split = new('ShaderNodeSeparateXYZ')
-    link(sample.outputs['Vector'], split.inputs[0])
+    link(sample.outputs['Color'], split.inputs[0])
     bias = new('ShaderNodeMath')
     bias.operation = 'ADD'
     bias.inputs[1].default_value = 1
@@ -40,7 +41,7 @@ def main():
         assert len(capture.inputs) == 1 and capture.inputs[0].type == dtype, (kind, capture.inputs[0].type)
         capture.inputs[0].default_value = default
         for axis, reference in enumerate(expected):
-            link(sample.outputs['Value'] if kind == 'VALUE' and axis == 0 else split.outputs[axis], bias.inputs[0])
+            link(split.outputs[axis], bias.inputs[0])
             pixels = render()
             error = max(abs(v - 1 - reference) for v in pixels)
             assert error < .003, (kind, axis, pixels[2080], reference, error)

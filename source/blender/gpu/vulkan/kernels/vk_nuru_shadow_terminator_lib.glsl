@@ -7,8 +7,18 @@
  * Separate from numerical ray bias. Never changes BSDF/NPR shading or skips an object. */
 layout(scalar, binding = 8) readonly buffer TerminatorPositions
 {
-  vec4 terminator_positions[];
+  vec3 terminator_positions[];
 };
+
+vec3 unpack_oct_normal_snorm16x2(uint packed_normal)
+{
+  vec2 p = unpackSnorm2x16(packed_normal);
+  vec3 n = vec3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+  if (n.z < 0.0) {
+    n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+  }
+  return normalize(n);
+}
 layout(scalar, binding = 9) readonly buffer TerminatorTransforms
 {
   mat4 terminator_transforms[];
@@ -70,10 +80,10 @@ TerminatorReceiver terminator_receiver(vec3 P, vec3 receiver_side, uint object_i
   vec3 V[3];
   vec3 N[3];
   for (uint i = 0u; i < 3u; i++) {
-    V[i] = terminator_positions[index + i].xyz;
+    V[i] = terminator_positions[index + i];
     /* The existing caustics buffer stores normalize(object_to_world * local_normal).
      * Undo that convention before constructing the Cycles local-space surface. */
-    N[i] = normalize(inv_linear * triangle_smooth_normals[index + i].xyz);
+    N[i] = normalize(inv_linear * unpack_oct_normal_snorm16x2(triangle_smooth_normals[index + i]));
   }
   if (max(length(N[1] - N[0]), length(N[2] - N[0])) < 1.0e-6) {
     return terminator_none();

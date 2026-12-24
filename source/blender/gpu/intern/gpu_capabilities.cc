@@ -200,6 +200,11 @@ bool GPU_ray_query_support()
   return GCaps.ray_query_support;
 }
 
+bool GPU_ray_tracing_position_fetch_support()
+{
+  return GCaps.ray_tracing_position_fetch_support;
+}
+
 bool GPU_rt_pipeline_support()
 {
   return GCaps.rt_pipeline_support;

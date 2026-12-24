@@ -3103,7 +3103,8 @@ void DeferredLayer::render_npr(View &render_view, Framebuffer &combined_fb, int2
       ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredNPR);
       GPU_framebuffer_bind(inst_.pipelines.forward.npr_framebuffer(combined_fb, field, local_owner));
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
-      inst_.raytracing.submit_material_pass(npr_ps_, render_view);
+      inst_.raytracing.submit_material_pass(
+          npr_ps_, render_view, true, uint64_t(layer_key_ + 1024) * 2u + 2u);
       GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
     }
     if (!local_images_.is_empty()) {
@@ -3697,7 +3698,8 @@ void DeferredLayer::render_prepass_only(View &render_view, Framebuffer &prepass_
 
 void DeferredLayer::submit_gbuffer(View &view)
 {
-  inst_.raytracing.submit_material_pass(gbuffer_ps_, view);
+  inst_.raytracing.submit_material_pass(
+      gbuffer_ps_, view, true, uint64_t(layer_key_ + 1024) * 2u + 1u);
   if (composite_decals_) {
     inst_.decals.render(view, inst_.render_buffers.extent_get());
     inst_.manager->submit(classify_ps_, view);
@@ -3866,6 +3868,7 @@ DeferredLayer &DeferredPipeline::get_refraction_layer(short index)
   auto layer_it = refraction_layers_.find(index);
   if (layer_it == refraction_layers_.end()) {
     auto layer = std::make_unique<DeferredLayer>(inst_);
+    layer->set_layer_key(int(index) + 1);
     layer->begin_sync(true);
     layer_it = refraction_layers_.emplace(index, std::move(layer)).first;
   }

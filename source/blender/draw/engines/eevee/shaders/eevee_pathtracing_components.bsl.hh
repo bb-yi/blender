@@ -260,7 +260,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       const float ndot = saturate(dot(normal, nr.xyz));
       /* A sampled texel already belongs to the current surface, even if its coat and
        * base normals differ. Never reject it on the basis of the aggregate normal. */
-      const bool own = all(equal(source, px));
+      const bool own = all(equal(source, px)) && (!scaled || dz <= 0.025f);
       if (!own && (dz > 0.025f || ndot < 0.7f)) {
         continue;
       }

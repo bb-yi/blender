@@ -175,8 +175,11 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
                                          [](double value, const ObjectGeometry::LightTriangle &t) {
                                            return value < t.cumulative_area;
                                          });
-      const int index = (tri == tris.end() ? tris.last() : *tri).index;
-      emit(slot, index, step / (luma * geometry.local_primitives[index].area));
+      const int tri_pos = int(tri == tris.end() ? tris.size() - 1 : tri - tris.begin());
+      const int index = tris[tri_pos].index;
+      const double prev_area = (tri_pos > 0) ? tris[tri_pos - 1].cumulative_area : 0.0;
+      const double tri_area = tris[tri_pos].cumulative_area - prev_area;
+      emit(slot, index, step / (luma * tri_area));
     }
   }
   /* Every positive-area triangle participates in the distribution, including those that

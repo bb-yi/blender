@@ -37,3 +37,7 @@ void GPU_ray_tracing_blas_discard(BottomLevelAS *blas)
 {
   delete blas;
 }
+
+#ifndef WITH_VULKAN_BACKEND
+void GPU_ray_tracing_blas_compact(Span<BottomLevelAS *> /*blases*/) {}
+#endif

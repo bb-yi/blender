@@ -25,6 +25,7 @@ static constexpr int GPU_HARDWARE_RAYTRACE_SPECULAR_MAX_BOUNCES = 8;
 
 namespace gpu {
 class Batch;
+class BottomLevelAS;
 class StorageBuf;
 class Texture;
 class TopLevelAS;
@@ -75,6 +76,9 @@ struct GPUHardwareRaytraceSceneEntry {
   bool casts_shadow = true;
   bool visible_raycast = false;
   bool raycast_only_alpha = false;
+  bool needs_surface_normals = true;
+  const gpu::BottomLevelAS *shared_blas = nullptr;
+  const Mesh *shared_mesh = nullptr;
   GPUHardwareRaytraceShadowAlpha shadow_alpha;
 };
 
@@ -86,7 +90,7 @@ struct GPUHardwareRaytraceForwardBindings {
   gpu::StorageBuf *proxies = nullptr;
   gpu::StorageBuf *normal_ranges = nullptr;
   gpu::StorageBuf *smooth_normals = nullptr;
-  bool has_alpha = false;
+  uint32_t shadow_geometry_flags = 0;
 };
 
 bool GPU_hardware_raytrace_forward_bindings(GPUHardwareRaytraceScene *scene,
@@ -120,6 +124,9 @@ struct GPUHardwareRaytraceShadowTintCapture {
   int hit_capacity = 0;
   /* Only for tiles with independent capture storage and disjoint visibility rectangles. */
   bool allow_batch = false;
+  /* Optional GPU-computed bounds rectangle and indirect dispatch for zero-readback tracing. */
+  gpu::StorageBuf *indirect_dispatch = nullptr;
+  gpu::StorageBuf *indirect_bounds = nullptr;
 };
 
 struct GPUHardwareRaytraceDirectionalShadowParams {
@@ -208,6 +215,8 @@ struct GPUHardwareRaytraceSceneUpdateParams {
   /** Entries whose geometry may have changed. The backend compares the current batch with
    * the cache and refreshes the BLAS, TLAS and shading data when their inputs change. */
   Span<int> rebuild_blas_indices;
+  /** Entries sharing a PT BLAS whose handle swapped or whose BLAS was refitted in place. */
+  Span<int> update_shared_blas_indices;
 };
 
 struct GPUHardwareRaytraceScene;

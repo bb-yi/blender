@@ -32,6 +32,7 @@ void register_node_type_sh_bsdf_principled();
 void register_node_type_sh_principled_npr();
 void register_node_type_sh_npr_surface_diffusion();
 void register_node_type_sh_npr_rim();
+void register_node_type_sh_custom_npr_surface();
 void register_node_type_sh_bsdf_ray_portal();
 void register_node_type_sh_bsdf_refraction();
 void register_node_type_sh_bsdf_toon();

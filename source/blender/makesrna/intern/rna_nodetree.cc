@@ -11826,6 +11826,22 @@ static void def_sh_npr_rim(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
 }
 
+static void def_sh_custom_npr_surface(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem modes[] = {
+      {0, "SOLID_GLASS", 0, "Solid Glass", "Physical refraction with IOR and roughness"},
+      {1, "THIN_GLASS", 0, "Thin Glass", "Thin-walled glass transmission"},
+      {2, "TRANSLUCENT", 0, "Translucent", "Diffuse back-surface translucency"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  PropertyRNA *prop = RNA_def_property(srna, "transmission_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, modes);
+  RNA_def_property_ui_text(prop, "Transmission Mode", "Transmission closure type");
+  RNA_def_property_translation_context(prop, "NPR");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+}
+
 static void def_sh_principled_npr(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   static const EnumPropertyItem diffuse_mapping_items[] = {
@@ -16241,6 +16257,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodePrincipledNPR", def_sh_principled_npr);
   define("ShaderNode", "ShaderNodeNPRSurfaceDiffusion", nullptr);
   define("ShaderNode", "ShaderNodeNPRRim", def_sh_npr_rim);
+  define("ShaderNode", "ShaderNodeCustomNPRSurface", def_sh_custom_npr_surface);
   define("ShaderNode", "ShaderNodeBsdfRayPortal");
   define("ShaderNode", "ShaderNodeBsdfRefraction", def_refraction);
   define("ShaderNode", "ShaderNodeBsdfSheen", def_sheen);

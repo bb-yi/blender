@@ -608,6 +608,18 @@ void VKBackend::detect_workarounds(VKDevice &device)
     acceleration.pNext = &ray_query;
     volk::vkGetPhysicalDeviceFeatures2(device.physical_device_get(), &rt_features);
     extensions.hardware_raytracing = acceleration.accelerationStructure && ray_query.rayQuery;
+#ifdef VK_KHR_ray_tracing_position_fetch
+    if (extensions.hardware_raytracing &&
+        device.supports_extension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME))
+    {
+      VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR pos_fetch = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
+      VkPhysicalDeviceFeatures2 pos_fetch_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      pos_fetch_query.pNext = &pos_fetch;
+      volk::vkGetPhysicalDeviceFeatures2(device.physical_device_get(), &pos_fetch_query);
+      extensions.ray_tracing_position_fetch = pos_fetch.rayTracingPositionFetch == VK_TRUE;
+    }
+#endif
   }
 
   /* Nuru: wedge diagnostic, inert unless BLENDER_VULKAN_CHECKPOINTS=1 is set. */
@@ -983,6 +995,8 @@ void VKBackend::capabilities_init(VKDevice &device)
    * final extension state. */
   GCaps.hardware_raytracing_support = GCaps.ray_query_support &&
                                       device.extensions_get().hardware_raytracing;
+  GCaps.ray_tracing_position_fetch_support =
+      GCaps.hardware_raytracing_support && device.extensions_get().ray_tracing_position_fetch;
 }
 
 }  // namespace gpu

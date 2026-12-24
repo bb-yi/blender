@@ -47,11 +47,12 @@ class VKRTDispatchNode : public VKNodeInfo<VKNodeType::RT_DISPATCH,
   void build_commands(VKCommandBufferInterface &command_buffer,
                       Data &data,
                       Span<uint8_t> /*storage_push_constants*/,
-                      VKBoundPipelines & /*r_bound_pipelines*/) override
+                      VKBoundPipelines &r_bound_pipelines) override
   {
     VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
     if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
       data.record_fn(vk_cmd, data.user_data);
+      r_bound_pipelines.compute = {};
     }
   }
 

@@ -9,6 +9,10 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "BKE_context.hh"
+
+#include "DNA_scene_types.h"
+
 #include "RNA_access.hh"
 
 #include "UI_interface_layout.hh"
@@ -70,14 +74,26 @@ static void draw_shadow_mode_menu(bContext *, ui::Layout *layout, void *)
   layout->prop_enum(&node, "shadow_mode", "PCF", std::nullopt, ICON_NONE);
 }
 
+static bool scene_uses_unified_hardware_shadows(const bContext *context)
+{
+  const Scene *scene = context ? CTX_data_scene(context) : nullptr;
+  if (scene == nullptr || (scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) == 0) {
+    return false;
+  }
+  return scene->eevee.ray_tracing_method == RAYTRACE_EEVEE_METHOD_PATH_TRACING ||
+         (scene->eevee.ray_tracing_options.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS) != 0;
+}
+
 static void node_shader_buts(ui::Layout &layout, bContext *context, PointerRNA *ptr)
 {
+  const bool unified_hardware_shadow = scene_uses_unified_hardware_shadows(context);
   PropertyRNA *mode_prop = RNA_struct_find_property(ptr, "shadow_mode");
   const int shadow_mode = RNA_property_enum_get(ptr, mode_prop);
   const char *mode_label = nullptr;
   RNA_property_enum_name_gettexted(context, ptr, mode_prop, shadow_mode, &mode_label);
 
   ui::Layout &mode_row = layout.split(0.32f, true);
+  mode_row.enabled_set(!unified_hardware_shadow);
   mode_row.label(RNA_property_ui_name(mode_prop, ptr), ICON_NONE);
   mode_row.context_ptr_set("shader_info_shadow_node", ptr);
   mode_row.menu_fn(mode_label ? mode_label : "", ICON_DOWNARROW_HLT, draw_shadow_mode_menu, nullptr);
@@ -86,7 +102,9 @@ static void node_shader_buts(ui::Layout &layout, bContext *context, PointerRNA *
   if (shadow_mode == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED ||
       shadow_mode >= SHD_SHADER_INFO_SHADOW_PCF)
   {
-    layout.prop(ptr, "stable_shadow_samples", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    ui::Layout &samples_row = layout.row(false);
+    samples_row.enabled_set(!unified_hardware_shadow);
+    samples_row.prop(ptr, "stable_shadow_samples", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
   }
   layout.prop(ptr, "lightgroup_id", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
 }

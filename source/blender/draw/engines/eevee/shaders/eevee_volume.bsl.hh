@@ -91,6 +91,7 @@ float3 volume_shadow(const Uniform &uni,
 
 struct ScatterConstants {
   [[compilation_constant]] const bool use_volume_light;
+  [[compilation_constant]] const bool use_volume_hwrt;
 };
 
 struct Scatter {
@@ -101,7 +102,9 @@ struct Scatter {
   [[resource_table]] Uniform uniforms;
   [[resource_table]] draw::View views_;
   [[resource_table]] LightRenderData light_data;
-  [[resource_table]] ShadowRenderData shadow_data;
+  [[resource_table, condition(!use_volume_hwrt)]] ShadowRenderData shadow_data;
+  [[resource_table, condition(use_volume_hwrt)]] HardwareShadowScene shadow_scene;
+  [[resource_table, condition(use_volume_hwrt)]] HardwareShadowReplay shadow_replay;
   [[resource_table, condition(use_volume_light)]] LightShaderEvalData light_shader_data;
   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
 
@@ -158,7 +161,6 @@ struct LightEvalCtx {
   float3 light_eval_single(Scatter &srt, uint l_idx,
                            LightData light, const bool is_directional)
   {
-    ShadowRenderData &srd = srt.shadow_data;
     const Uniform &uni = srt.uniforms;
     const draw::View &views = srt.views_;
 
@@ -205,21 +207,6 @@ struct LightEvalCtx {
     }
 
     float visibility = attenuation;
-    if (light.tilemap_index != LIGHT_NO_SHADOW) {
-      float delta = srd.shadow_sample(is_directional, light, P);
-      if (uni.uniform_buf.volumes.use_hybrid != 0) {
-        float other = srd.shadow_sample(is_directional, light, P + shadow_offset);
-        float valid = float(delta != SHADOW_MISSING_DEPTH_DELTA) +
-                      float(other != SHADOW_MISSING_DEPTH_DELTA);
-        visibility *= (float(delta <= 0.0f) + float(other <= 0.0f)) / max(valid, 1.0f);
-      }
-      else if (delta > 0.0f) {
-        visibility = 0.0f;
-      }
-      if (visibility == 0.0f) {
-        return float3(0);
-      }
-    }
     float phase = phase_eval(lv.L, 1.0f);
     bool hybrid = uni.uniform_buf.volumes.use_hybrid != 0;
     if (!hybrid) {
@@ -229,12 +216,49 @@ struct LightEvalCtx {
       return float3(0);
     }
 
+    bool casts_shadow = light.tilemap_index != LIGHT_NO_SHADOW;
+    float3 transmission = float3(1.0f);
+    if (srt.constants.use_volume_hwrt) [[static_branch]] {
+      casts_shadow = light.hwrt_shadow_layer >= 0;
+      if (casts_shadow && srt.shadow_scene.forward_shadow_options.x > 0.0f) {
+        /* A froxel has no receiver surface to offset. Decorrelate depth slices and let
+         * volume integration and reprojection accumulate one emitter sample per light. */
+        uint2 texel = uint2(froxel.xy);
+        texel.y += uint(froxel.z * uni.uniform_buf.volumes.tex_size.y);
+        transmission = srt.shadow_scene.visibility_replay(
+            light, lv, is_directional, P, forward_shadow_origin(P, lv.L), 0xFFFFFFFFu, texel, 1,
+            srt.shadow_replay).rgb;
+        if (hwrt_shadow_extinguished(transmission)) {
+          return float3(0);
+        }
+      }
+    }
+    else {
+      if (casts_shadow) {
+        ShadowRenderData &srd = srt.shadow_data;
+        float delta = srd.shadow_sample(is_directional, light, P);
+        if (hybrid) {
+          float other = srd.shadow_sample(is_directional, light, P + shadow_offset);
+          float valid = float(delta != SHADOW_MISSING_DEPTH_DELTA) +
+                        float(other != SHADOW_MISSING_DEPTH_DELTA);
+          visibility *= (float(delta <= 0.0f) + float(other <= 0.0f)) / max(valid, 1.0f);
+        }
+        else if (delta > 0.0f) {
+          visibility = 0.0f;
+        }
+        if (visibility == 0.0f) {
+          return float3(0);
+        }
+      }
+    }
+
     float3 Li = use_light_shader_no_distance ?
                     (light.color * eevee::light::power_get(light, LIGHT_VOLUME) * visibility) :
                     (volume_light(light, is_directional, lv) * visibility);
+    Li *= transmission;
 
     if (srt.constants.use_volume_light) [[static_branch]] {
-      if (light.tilemap_index != LIGHT_NO_SHADOW && uni.uniform_buf.volumes.shadow_steps > 0.0f) {
+      if (casts_shadow && uni.uniform_buf.volumes.shadow_steps > 0.0f) {
         float3 shadow = volume_shadow(
             uni, views.get(0), is_directional, view_position, lv, srt.extinction_tx);
         if (hybrid) {
@@ -825,6 +849,10 @@ PipelineCompute scatter_with_lights(scatter_main,
                                     ScatterConstants{.use_volume_light = true},
                                     LightEvalConstants{.light_closure_count_reflect = 1,
                                                        .light_closure_count_transmit = 1});
+PipelineCompute scatter_with_hwrt(scatter_main,
+                                  ScatterConstants{.use_volume_light = true, .use_volume_hwrt = true},
+                                  LightEvalConstants{.light_closure_count_reflect = 1,
+                                                     .light_closure_count_transmit = 1});
 PipelineCompute diffusion_seed(diffusion_seed_main,
                                LightEvalConstants{.light_closure_count_reflect = 1,
                                                   .light_closure_count_transmit = 1});

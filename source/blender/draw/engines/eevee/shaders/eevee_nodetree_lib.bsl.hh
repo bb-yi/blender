@@ -776,6 +776,69 @@ Closure closure_eval_npr_native(KernelGlobals &kg, ShadingData &sd, ClosureThinR
   return Closure(0);
 }
 
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent translucent,
+                         float3 additive,
+                         float indirect_weight)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, translucent.color, 1.0f);
+  }
+#endif
+  if (kg.pipe.use_translucent) [[static_branch]] {
+    ClosureUndetermined cl;
+    closure_base_copy(cl, translucent);
+    cl.npr.enabled = true;
+    cl.npr.multiplier = float3(0.0f);
+    cl.npr.additive = additive;
+    cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+    cl.npr.light_policy = closure_npr_light_policy_default();
+    closure_select(sd, sd.closure_bins[0], cl);
+  }
+  return Closure(0);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refraction,
+                         float3 additive,
+                         float indirect_weight)
+{
+#ifdef MAT_BAKE_COLOR
+  if (bake_color_use_closure_accumulator(sd)) {
+    bake_color_accumulate(sd, refraction.color, 1.0f);
+  }
+#endif
+  if (kg.pipe.use_refraction) [[static_branch]] {
+    ClosureUndetermined cl;
+    closure_base_copy(cl, refraction);
+    cl.data = float4(refraction.roughness, refraction.ior, 0.0f, 0.0f);
+    cl.npr.enabled = true;
+    cl.npr.multiplier = float3(0.0f);
+    cl.npr.additive = additive;
+    cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+    cl.npr.light_policy = closure_npr_light_policy_default();
+    closure_select(sd, sd.closure_bins[0], cl);
+  }
+  return Closure(0);
+}
+
+Closure closure_eval_npr(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction refraction,
+                         float3 additive,
+                         float indirect_weight)
+{
+  if (kg.pipe.use_refraction) [[static_branch]] {
+    ClosureUndetermined cl;
+    closure_base_copy(cl, refraction);
+    cl.data = float4(refraction.roughness, 0.0f, 0.0f, 0.0f);
+    cl.npr.enabled = true;
+    cl.npr.multiplier = float3(0.0f);
+    cl.npr.additive = additive;
+    cl.npr.indirect_weight = max(indirect_weight, 0.0f);
+    cl.npr.light_policy = closure_npr_light_policy_default();
+    closure_select(sd, sd.closure_bins[0], cl);
+  }
+  return Closure(0);
+}
+
 
 /* Single BSDFs. */
 Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)

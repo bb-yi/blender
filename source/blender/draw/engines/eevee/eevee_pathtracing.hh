@@ -79,9 +79,89 @@ struct PathTracingHistory {
 
 class PathTracingModule {
  private:
+  template<typename T> class DeviceStorageBuffer : NonMovable, NonCopyable {
+   private:
+    gpu::StorageBuf *ssbo_ = nullptr;
+    int64_t len_ = 0;
+    const char *name_ = "PTDeviceStorageBuf";
+
+    void reallocate(int64_t new_size)
+    {
+      if (ssbo_) {
+        GPU_storagebuf_free(ssbo_);
+      }
+      len_ = new_size;
+      ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * size_t(new_size), nullptr, GPU_USAGE_DEVICE_ONLY, name_);
+    }
+
+   public:
+    explicit DeviceStorageBuffer(const char *name = nullptr)
+    {
+      if (name) {
+        name_ = name;
+      }
+      reallocate(1);
+    }
+
+    ~DeviceStorageBuffer()
+    {
+      GPU_storagebuf_free(ssbo_);
+    }
+
+    void resize(int64_t new_size)
+    {
+      BLI_assert(new_size > 0);
+      if (new_size != len_) {
+        reallocate(new_size);
+      }
+    }
+
+    bool update_sub(int64_t element_offset, int64_t element_count, const T *data)
+    {
+      BLI_assert(element_offset >= 0 && element_count >= 0 && element_offset + element_count <= len_);
+      if (element_count == 0) {
+        return true;
+      }
+      return GPU_storagebuf_update_sub(ssbo_,
+                                       size_t(element_offset) * sizeof(T),
+                                       size_t(element_count) * sizeof(T),
+                                       data);
+    }
+
+    void clear_to_zero()
+    {
+      GPU_storagebuf_clear_to_zero(ssbo_);
+    }
+
+    int64_t size() const
+    {
+      return len_;
+    }
+
+    operator gpu::StorageBuf *() const
+    {
+      return ssbo_;
+    }
+
+    gpu::StorageBuf **operator&()
+    {
+      return &ssbo_;
+    }
+  };
+
+  struct GeometryKey {
+    uint8_t kind = 0; /* 0=SharedMesh, 1=ObjectEvalMesh, 2=SharedCurves, 3=ObjectEvalCurves */
+    uint64_t id = 0;
+    uint64_t hash() const
+    {
+      const uint64_t h = id ^ (uint64_t(kind) * 0x9e3779b97f4a7c15ULL);
+      return h ^ (h >> 33u);
+    }
+    friend bool operator==(const GeometryKey &a, const GeometryKey &b) = default;
+  };
+
   struct ObjectGeometry {
     gpu::BottomLevelASPtr blas;
-    gpu::IndexBufPtr index_buffer;
     const Mesh *mesh = nullptr;
     const void *positions = nullptr;
     const void *corner_tris = nullptr;
@@ -99,36 +179,50 @@ class PathTracingModule {
     Vector<Vector<LightTriangle, 0>, 0> light_triangles;
     int cached_totcol = -1;
     uint primitive_offset = 0;
+    int gpu_primitive_count = 0;
+    bool has_gpu_offset = false;
+    bool primitives_dirty = true;
+    bool tri_aux_dirty = true;
+    bool cpu_data_released = false;
+    bool is_curves = false;
+    const void *cached_corner_verts = nullptr;
+    const void *cached_uv_data = nullptr;
+    const void *cached_mat_index_data = nullptr;
+    bool cached_mesh_needs_tangents = false;
+    uint64_t geometry_update_sync = 0;
     uint64_t last_used_sync = 0;
+    bool blas_allow_update = false;
     float3 local_min = float3(0.0f);
     float3 local_max = float3(0.0f);
 
-    void upload_triangles(gpu::VertBuf &positions, int triangle_count);
+    void upload_triangles(gpu::VertBuf &positions, int triangle_count, bool allow_update);
   };
 
   Instance &inst_;
 
   bool enabled_ = false;
+  bool scene_only_ = false;
   bool pipeline_pending_ = false;
 
   gpu::TopLevelASPtr tlas_;
   Vector<const gpu::BottomLevelAS *> tlas_instances_;
-  /* Keyed by Mesh* so linked duplicates, collection instances, and GN instances share one BLAS. */
-  Map<const Mesh *, ObjectGeometry> geometry_;
+  /* Keyed by stable GeometryKey so deformed eval meshes reuse BLAS & primitive offsets. */
+  Map<GeometryKey, ObjectGeometry> geometry_;
 
   draw::UniformBuffer<PathTracingData> data_buf_{"PathTracingData"};
   draw::StorageArrayBuffer<InstanceRecord, 1> instance_buf_{"PathTracingInstanceBuf"};
-  draw::StorageArrayBuffer<PrimitiveRecord, 1> primitive_buf_{"PathTracingPrimitiveBuf"};
+  DeviceStorageBuffer<PrimitiveRecord> primitive_buf_{"PathTracingPrimitiveBuf"};
   draw::StorageArrayBuffer<MaterialRecord, 1> material_buf_{"PathTracingMaterialBuf"};
   draw::StorageArrayBuffer<LightRecord, 1> light_buf_{"PathTracingLightBuf"};
-  draw::StorageArrayBuffer<PathTracingAux, 1> aux_buf_{"PathTracingAuxBuf"};
+  DeviceStorageBuffer<PathTracingAux> aux_buf_{"PathTracingAuxBuf"};
   size_t aux_buf_gpu_size_ = 0;
 
-  draw::StorageArrayBuffer<TriAuxRecord, 1> tri_aux_buf_{"PathTracingTriAuxBuf"};
+  DeviceStorageBuffer<TriAuxRecord> tri_aux_buf_{"PathTracingTriAuxBuf"};
 
   /* Keep one owned reference per bindless slot, including across navigation-only redraws. */
   Map<const blender::Image *, int> mat_tex_slices_;
   Vector<const blender::Image *> mat_tex_list_;
+  Vector<const blender::Image *> active_mat_tex_images_;
   Vector<gpu::Texture *> active_mat_textures_;
 
   /* The PT BLAS is in mesh order. The draw batches are sorted by material. */
@@ -138,10 +232,33 @@ class PathTracingModule {
     uint resource;
     uint material_index;
     uint triangles;
+    draw::ObjectKey object_key;
+    int slot = 0;
+    bool is_static_clean = false;
+  };
+  struct SurfaceCacheKey {
+    draw::ObjectKey object_key;
+    int slot = 0;
+    uint64_t hash() const
+    {
+      const uint64_t h0 = object_key.hash();
+      const uint64_t h1 = uint64_t(uint32_t(slot)) * 0x9e3779b97f4a7c15ULL;
+      return h0 ^ (h1 + 0x9e3779b97f4a7c15ULL + (h0 << 6u) + (h0 >> 2u));
+    }
+    friend bool operator==(const SurfaceCacheKey &a, const SurfaceCacheKey &b) = default;
+  };
+  struct CachedSurfaceAlloc {
+    uint4 grid = uint4(0u);
+    uint triangles = 0u;
+    GPUMaterial *material = nullptr;
   };
   Vector<SurfaceBatch> surface_batches_;
+  Map<SurfaceCacheKey, CachedSurfaceAlloc> prev_surface_alloc_;
+  int64_t prev_surface_samples_size_ = 0;
+  bool surface_cache_valid_ = false;
+  bool surface_global_dirty_ = true;
   struct SyncedSurfaceObject {
-    const Mesh *mesh = nullptr;
+    GeometryKey geom_key;
     uint material_offset = 0;
   };
   Map<draw::ObjectKey, SyncedSurfaceObject> surface_object_map_;
@@ -162,18 +279,18 @@ class PathTracingModule {
   draw::PassSimple surface_pass_{"PathTracing.Surface"};
 
   /* SHaRC 世界空间辐射缓存 */
-  draw::StorageArrayBuffer<SharcSlot, 1> sharc_buf_{"PathTracingSharcBuf"};
+  DeviceStorageBuffer<SharcSlot> sharc_buf_{"PathTracingSharcBuf"};
   bool sharc_buf_initialized_ = false;
   bool sharc_reset_pending_ = false;
   bool sharc_decay_pending_ = false;
   draw::PassSimple sharc_resolve_pass_{"PathTracing.SharcResolve"};
-  draw::StorageArrayBuffer<SharcScratchNode, 1> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
+  DeviceStorageBuffer<SharcScratchNode> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
   size_t sharc_scratch_gpu_size_ = 0;
 
   /* ReGIR 1.3 Onion 360° 洋葱直接光网格 + 世界空间 ReGIR GI 多热点间接引导 */
   draw::StorageArrayBuffer<NEEATTileSlot, 1> neeat_tile_buf_{"PathTracingNEEATTileBuf"};
   draw::StorageArrayBuffer<float4, 1> regir_onion_buf_{"PathTracingReGIROnionBuf"};
-  draw::StorageArrayBuffer<ReGIRGISlot, 1> regir_gi_buf_{"PathTracingReGIRGIBuf"};
+  DeviceStorageBuffer<ReGIRGISlot> regir_gi_buf_{"PathTracingReGIRGIBuf"};
   size_t neeat_tile_gpu_size_ = 0;
   size_t regir_gi_gpu_size_ = 0;
   uint onion_cell_count_ = 0;
@@ -187,6 +304,35 @@ class PathTracingModule {
   gpu::RTPipeline *rt_pipeline_ = nullptr;
   gpu::RTPipeline *rt_compute_pipeline_ = nullptr;
   gpu::RTPipeline *rt_surface_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_shadow_pipeline_ = nullptr;
+  struct ForwardCasterEntry {
+    uint4 identity;
+    float4 uv_x;
+    float4 uv_y;
+    uint4 raycast_batch;
+  };
+  struct ForwardProxyEntry {
+    float4 color_alpha;
+    float4 params;
+    float4 flags_cutoff;
+  };
+  static constexpr int kShadowDispatchSlots = 4;
+  draw::StorageArrayBuffer<PTShadowPassHeader, 1> pt_shadow_header_buf_[kShadowDispatchSlots] = {
+      {"PTShadowHeader0"}, {"PTShadowHeader1"}, {"PTShadowHeader2"}, {"PTShadowHeader3"}};
+  draw::StorageArrayBuffer<PTShadowLightRecord, 32> pt_shadow_lights_buf_[kShadowDispatchSlots] = {
+      {"PTShadowLights0"}, {"PTShadowLights1"}, {"PTShadowLights2"}, {"PTShadowLights3"}};
+  int pt_shadow_dispatch_slot_ = 0;
+  draw::StorageArrayBuffer<ForwardCasterEntry, 1> pt_forward_casters_buf_{"PTForwardCastersBuf"};
+  draw::StorageArrayBuffer<ForwardProxyEntry, 1> pt_forward_proxies_buf_{"PTForwardProxiesBuf"};
+  draw::StorageArrayBuffer<uint, 4> pt_forward_dummy_u32_buf_{"PTForwardDummyU32Buf"};
+  draw::StorageArrayBuffer<uint4, 4> pt_forward_dummy_surf_buf_{"PTForwardDummySurfBuf"};
+  draw::Texture pt_shadow_dummy_2d_tx_{"PTShadowDummy2D"};
+  draw::Texture pt_shadow_dummy_uint_tx_{"PTShadowDummyUint"};
+  draw::Texture pt_shadow_dummy_arr_tx_{"PTShadowDummyArr"};
+  draw::Texture pt_shadow_dummy_uarr_tx_{"PTShadowDummyUArr"};
+  draw::Texture pt_shadow_dummy_overlap_tx_{"PTShadowDummyOverlap"};
+  draw::Texture pt_shadow_dummy_mat_tx_{"PTShadowDummyMat"};
+  float max_shadow_terminator_cutoff_ = 0.0f;
   bool has_volumes_ = false;
   gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
   /* 延迟释放队列：保证 WorkInFlight(3) 在途命令执行完毕后再销毁旧 TLAS 与纹理 */
@@ -200,7 +346,6 @@ class PathTracingModule {
   };
   struct RetiredGeometry {
     gpu::BottomLevelASPtr blas;
-    gpu::IndexBufPtr index_buffer;
     int frames_left = 4;
   };
   Vector<RetiredTlas> retired_tlas_;
@@ -288,7 +433,7 @@ class PathTracingModule {
   /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
   bool has_transparent_shadows_ = false;
 
-  draw::StorageArrayBuffer<uint4, 1> caustic_buf_{"PathTracingCausticBuf"};
+  DeviceStorageBuffer<uint4> caustic_buf_{"PathTracingCausticBuf"};
   bool caustic_buf_initialized_ = false;
   float3 caustic_bounds_min_ = float3(1e30f);
   float3 caustic_bounds_max_ = float3(-1e30f);
@@ -303,9 +448,10 @@ class PathTracingModule {
 
   draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
 
-  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_curr_buf_{"PathTracingRestirCurrBuf"};
-  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_hist_buf_[2] = {
-      {"PathTracingRestirHist0Buf"}, {"PathTracingRestirHist1Buf"}};
+  DeviceStorageBuffer<RestirGIReservoir> restir_curr_buf_{"PathTracingRestirCurrBuf"};
+  DeviceStorageBuffer<RestirGIReservoir> restir_hist_buf_[2] = {
+      DeviceStorageBuffer<RestirGIReservoir>{"PathTracingRestirHist0Buf"},
+      DeviceStorageBuffer<RestirGIReservoir>{"PathTracingRestirHist1Buf"}};
   size_t restir_buf_gpu_size_ = 0;
   int restir_ping_ = 0;
   bool prev_use_restir_gi_ = false;
@@ -316,10 +462,14 @@ class PathTracingModule {
 
   /* 仅当网格几何变更/增删时重建并上传 primitive_buf_；纯变换编辑时为 false。 */
   bool primitives_dirty_ = true;
+  bool primitives_layout_dirty_ = true;
   bool prim_buf_valid_ = false;
-  /* 存 Mesh* 而不是 ObjectGeometry*，防止 geometry_ Map 扩容 rehash 后指针悬空。 */
-  Vector<const Mesh *> active_meshes_;
-  Vector<const Mesh *> instance_meshes_;
+  /* 存稳定 GeometryKey，防止 geometry_ Map 扩容 rehash 或 eval Mesh 换址后失效。 */
+  Vector<GeometryKey> active_meshes_;
+  Vector<GeometryKey> instance_meshes_;
+  Vector<draw::ObjectKey> instance_object_keys_;
+  Vector<uint> instance_base_vis_masks_;
+  uint64_t last_hwrt_scene_signature_ = 0;
 
   /* Copy of combined_tx (G-Buffer emission) for sampling without a depth read/write hazard. */
   draw::Texture primary_emission_tx_ = {"PathTracingPrimaryEmission"};
@@ -335,8 +485,26 @@ class PathTracingModule {
     bool is_fallback = false;
     bool has_ray_surface = false;
     bool view_dependent = false;
+    bool material_dirty = false;
+  };
+  struct PersistentMaterialEntry {
+    SyncedMaterialEntry entry;
+    uint32_t session_uid = 0;
+    uint64_t eval_serial = 0;
+    uint64_t last_used_sync = 0;
+    const blender::Image *base_img = nullptr;
+    const blender::Image *rough_img = nullptr;
+    const blender::Image *metal_img = nullptr;
+    const blender::Image *norm_img = nullptr;
+    const blender::Image *emis_img = nullptr;
+    const blender::Image *alpha_img = nullptr;
+    const blender::Image *trans_img = nullptr;
   };
   Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
+  Map<uint32_t, PersistentMaterialEntry> persistent_material_cache_;
+  bool mat_textures_dirty_ = true;
+  int mat_cache_hits_ = 0;
+  int mat_cache_misses_ = 0;
   gpu::Texture *world_env_gpu_tx_ = nullptr;
   draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
   const blender::Image *world_env_image_ = nullptr;
@@ -387,6 +555,34 @@ class PathTracingModule {
   {
     return enabled_;
   }
+  bool can_use_pt_hardware_shadows() const;
+  bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
+  bool render_hardware_shadows(draw::View &view,
+                               gpu::Texture *depth_tx,
+                               gpu::Texture *visibility_tx,
+                               gpu::Texture *overlap_tx,
+                               int2 extent,
+                               bool from_prepass,
+                               gpu::Texture *hit_world_pos_tx,
+                               gpu::Texture *hit_normal_tx,
+                               gpu::Texture *hit_identity_tx,
+                               bool request_overlap);
+  struct ShadowProxyHint {
+    float4 color_alpha = float4(1.0f);
+    float roughness = 0.5f;
+    float metallic = 0.0f;
+    float transmission = 0.0f;
+    float ior = 1.5f;
+    bool thin_walled = false;
+    bool has_alpha_tex = false;
+    bool has_ray_surface = false;
+    bool valid = false;
+  };
+  ShadowProxyHint material_shadow_proxy_hint(const blender::Material *mat) const;
+  const gpu::BottomLevelAS *shared_blas_for_object(const Object *ob,
+                                                   int *r_tri_count = nullptr,
+                                                   uint64_t *r_update_sync = nullptr,
+                                                   const Mesh **r_mesh = nullptr) const;
 
   bool pipeline_pending() const
   {
@@ -449,7 +645,14 @@ class PathTracingModule {
   void curves_sync(draw::ObjectRef &ob_ref);
   void build_light_bvh();
   uint build_light_bvh_recursive(int start, int end);
+  void ensure_active_mat_textures();
+  void ensure_shadow_pipeline(bool wait_ready);
   void dump_materials() const;
+  void rebuild_mesh_primitives(ObjectGeometry &geometry,
+                               const Mesh &mesh,
+                               int material_slot_count,
+                               bool mesh_needs_tangents,
+                               bool allow_fast_update);
 };
 
 }  // namespace blender::eevee

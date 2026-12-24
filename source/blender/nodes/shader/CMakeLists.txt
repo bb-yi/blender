@@ -40,6 +40,7 @@ set(SRC
   nodes/node_shader_principled_npr.cc
   nodes/node_shader_npr_surface_diffusion.cc
   nodes/node_shader_npr_rim.cc
+  nodes/node_shader_custom_npr_surface.cc
   nodes/node_shader_principled_npr_v2.cc
   nodes/node_shader_principled_npr_v2.hh
   nodes/node_shader_bsdf_ray_portal.cc
@@ -247,7 +248,7 @@ endif()
 blender_add_lib(bf_nodes_shader "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::nodes::shader ALIAS bf_nodes_shader)
 
-set_source_files_properties(node_shader_npr_capture.cc node_npr_line_tree.cc nodes/node_shader_npr_surface_diffusion.cc nodes/node_shader_npr_rim.cc
+set_source_files_properties(node_shader_npr_capture.cc node_npr_line_tree.cc nodes/node_shader_npr_surface_diffusion.cc nodes/node_shader_npr_rim.cc nodes/node_shader_custom_npr_surface.cc
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 blender_set_target_unity_build(bf_nodes_shader 10)
 

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "BLI_math_matrix_types.hh"
+#include "BLI_span.hh"
 
 #include <memory>
 #include <optional>
@@ -85,8 +86,12 @@ class BottomLevelAS {
   {
     add_geometry(index_buffer, vertex_buffer);
   }
+  virtual void add_geometry(VertBuf & /*vertex_buffer*/, bool /*allow_update*/ = false) {}
   virtual void update(IndexBuf & /*index_buffer*/, VertBuf & /*vertex_buffer*/) {}
+  virtual void update(VertBuf & /*vertex_buffer*/) {}
   virtual void build() = 0;
+  virtual uint64_t handle_id() const { return 0; }
+  virtual bool can_compact() const { return false; }
 };
 }  // namespace blender::gpu
 
@@ -94,6 +99,7 @@ blender::gpu::TopLevelAS *GPU_ray_tracing_tlas_alloc(const char *name);
 blender::gpu::BottomLevelAS *GPU_ray_tracing_blas_alloc(const char *name);
 void GPU_ray_tracing_tlas_discard(blender::gpu::TopLevelAS *tlas);
 void GPU_ray_tracing_blas_discard(blender::gpu::BottomLevelAS *blas);
+void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> blases);
 
 namespace blender::gpu {
 class TopLevelASDeleter {

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "BLI_vector.hh"
 
 #include "GPU_ray_tracing.hh"
@@ -76,11 +78,12 @@ class VKBottomLevelAS : public BottomLevelAS {
   Vector<uint32_t> max_primitive_count_per_geometry_;
 
   /** Backing buffer for the VkAccelerationStructure handle.  */
-  VKBuffer buffer_;
+  std::unique_ptr<VKBuffer> buffer_ = std::make_unique<VKBuffer>();
   /** Create info for building the acceleration structure using the render graph.  */
   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
       {};
   bool allow_update_ = false;
+  bool compacted_ = false;
   /** Allocate refit scratch only for geometry that actually deforms. */
   VkDeviceSize update_scratch_size_ = 0;
   VKBuffer update_scratch_;
@@ -93,8 +96,23 @@ class VKBottomLevelAS : public BottomLevelAS {
   void add_geometry(IndexBuf &index_buffer,
                     VertBuf &vertex_buffer,
                     bool allow_update) override;
+  void add_geometry(VertBuf &vertex_buffer, bool allow_update = false) override;
   void update(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
+  void update(VertBuf &vertex_buffer) override;
   void build() override;
+  uint64_t handle_id() const override
+  {
+    return uint64_t(vk_acceleration_structure_);
+  }
+  bool can_compact() const override
+  {
+    return !allow_update_ && !compacted_ && vk_acceleration_structure_ != VK_NULL_HANDLE;
+  }
+  bool apply_compaction(VkAccelerationStructureKHR new_as, std::unique_ptr<VKBuffer> new_buffer);
+  VkDeviceSize buffer_size_bytes() const
+  {
+    return buffer_->size_in_bytes();
+  }
 
   VkAccelerationStructureKHR vk_acceleration_structure() const
   {
@@ -104,7 +122,7 @@ class VKBottomLevelAS : public BottomLevelAS {
 
   const VKResourceWithHandle<VkBuffer> &vk_buffer() const  // TODO: Rename?
   {
-    return buffer_.resource();
+    return buffer_->resource();
   }
 
   VkDeviceAddress vk_device_address() const

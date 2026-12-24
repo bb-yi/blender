@@ -735,10 +735,15 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   {
     const eShaderType shader_list[] = {
         RAY_HIT_EVAL_PREFIX,
+        RAY_SHADOW_TINT_BOUNDS,
         RAY_SHADOW_TINT_DISPATCH, RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT,
         RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
-        RAY_MATERIAL_SHADOW_INDEX};
+        RAY_MATERIAL_SHADOW_INDEX, RAY_MATERIAL_SHADOW_COPY};
     request(HARDWARE_SHADOW_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {VOLUME_SCATTER_WITH_HWRT};
+    request(VOLUME_HWRT_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {SPHERE_PROBE_CONVOLVE,
@@ -1155,6 +1160,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_tile_compact";
     case RAY_HIT_EVAL_PREFIX:
       return "eevee_ray_hit_eval_prefix";
+    case RAY_SHADOW_TINT_BOUNDS:
+      return "eevee_ray_shadow_tint_bounds";
     case RAY_SHADOW_TINT_DISPATCH:
       return "eevee_ray_shadow_tint_dispatch";
     case RAY_SHADOW_TINT_COUNT:
@@ -1167,6 +1174,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_forward_receivers";
     case RAY_MATERIAL_SHADOW_INDEX:
       return "eevee_ray_material_shadow_index";
+    case RAY_MATERIAL_SHADOW_COPY:
+      return "eevee_ray_material_shadow_copy";
     case RENDERPASS_CLEAR:
       return "eevee_renderpass_clear";
     case STENCIL_SNAPSHOT:
@@ -1327,6 +1336,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_scatter";
     case VOLUME_SCATTER_WITH_LIGHTS:
       return "eevee_volume_scatter_with_lights";
+    case VOLUME_SCATTER_WITH_HWRT:
+      return "eevee_volume_scatter_with_hwrt";
     /* To avoid compiler warning about missing case. */
     case MAX_SHADER_TYPE:
       return "";

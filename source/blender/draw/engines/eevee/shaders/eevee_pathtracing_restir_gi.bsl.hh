@@ -528,7 +528,9 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
   if ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_SHARED_LIGHTING)) ==
       PT_DATA_FLAG_NPR_COMPONENTS)
   {
-    imageStore(srt.out_indirect_diffuse_img, px, float4(rgi_clamp_fp16(new_indir_diff), 1.0f));
+    imageStore(srt.out_indirect_diffuse_img,
+               px,
+               float4(rgi_clamp_fp16(new_indir_diff + max(aux.emission.rgb, float3(0.0f))), 1.0f));
   }
 
   if (dlss_rr_mode) {

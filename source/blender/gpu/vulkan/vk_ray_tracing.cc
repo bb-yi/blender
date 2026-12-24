@@ -8,7 +8,10 @@
 
 #include "vk_ray_tracing.hh"
 
+#include "GPU_context.hh"
 #include "vk_backend.hh"
+#include <cstdio>
+#include <cstdlib>
 #include "vk_context.hh"
 #include "vk_index_buffer.hh"
 #include "vk_state_manager.hh"
@@ -376,8 +379,8 @@ VKBottomLevelAS::~VKBottomLevelAS()
     discard_pool.discard_acceleration_structure(vk_acceleration_structure_);
     vk_acceleration_structure_ = VK_NULL_HANDLE;
   }
-  if (buffer_.is_allocated()) {
-    buffer_.free();
+  if (buffer_->is_allocated()) {
+    buffer_->free();
   }
 }
 
@@ -460,6 +463,69 @@ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
   build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
 }
 
+void VKBottomLevelAS::add_geometry(VertBuf &vertex_buffer_, const bool allow_update)
+{
+  BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
+                 "Call update() to refit an already built BLAS.");
+
+  allow_update_ |= allow_update;
+
+  VKDevice &device = VKBackend::get().device;
+  const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+      device.physical_device_acceleration_structure_properties_get();
+  if (build_acceleration_structure_info_.node_data.vk_acceleration_structure_geometries.size() >=
+      acceleration_structure_properties.maxGeometryCount)
+  {
+    CLOG_ERROR(&LOG,
+               "Cannot add geometry to bottom level acceleration structure as the number of "
+               "geometries is larger than the GPU can handle.");
+    return;
+  }
+
+  VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
+  vertex_buffer.ensure_updated();
+
+  if (vertex_buffer.vertex_len < 3) {
+    return;
+  }
+  if (!vertex_buffer.has_device_address()) {
+    CLOG_ERROR(&LOG,
+               "Cannot add geometry to bottom level acceleration structure as the vertex buffer "
+               "doesn't have a device address. This could be an out of memory issue.");
+    return;
+  }
+  const VkFormat vertex_format = vertex_buffer.to_vk_format();
+  if (vertex_format == VK_FORMAT_UNDEFINED) {
+    CLOG_ERROR(&LOG,
+               "Cannot add geometry to bottom level acceleration structure as the format of the "
+               "vertex buffer cannot be determined.");
+    return;
+  }
+
+  build_acceleration_structure_info_.node_data.vk_acceleration_structure_geometries.append(
+      {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+       nullptr,
+       VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+       {
+           {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            nullptr,
+            vertex_format,
+            {vertex_buffer.device_address_get()},
+            vertex_buffer.format.stride,
+            uint32_t(vertex_buffer.vertex_len - 1),
+            VK_INDEX_TYPE_NONE_KHR,
+            {0},
+            {0}},
+       },
+       VK_GEOMETRY_OPAQUE_BIT_KHR});
+  const uint32_t num_primitives = uint32_t(vertex_buffer.vertex_len / 3);
+  build_acceleration_structure_info_.node_data.vk_acceleration_structure_build_range_infos.append(
+      {num_primitives, 0, 0, 0});
+  max_primitive_count_per_geometry_.append(num_primitives);
+
+  build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
+}
+
 void VKBottomLevelAS::build()
 {
   BLI_assert(vk_acceleration_structure_ == VK_NULL_HANDLE);
@@ -475,6 +541,14 @@ void VKBottomLevelAS::build()
   if (allow_update_) {
     build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
   }
+  else {
+    build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+  }
+#ifdef VK_KHR_ray_tracing_position_fetch
+  if (device.extensions_get().ray_tracing_position_fetch) {
+    build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+  }
+#endif
   node_data.vk_acceleration_structure_build_geometry_info.flags = build_flags;
 
   VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {
@@ -501,21 +575,21 @@ void VKBottomLevelAS::build()
       &vk_acceleration_structure_build_sizes_info);
 
   /* Allocate acceleration structure + backing buffer */
-  buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                 0,
-                 1.0f,
-                 false,
-                 name_get());
-  BLI_assert(buffer_.is_allocated());
+  buffer_->create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                  VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                  0,
+                  1.0f,
+                  false,
+                  name_get());
+  BLI_assert(buffer_->is_allocated());
 
   VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
       nullptr,
       0,
-      buffer_.vk_handle(),
+      buffer_->vk_handle(),
       0,
       vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
@@ -543,7 +617,7 @@ void VKBottomLevelAS::build()
   node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure = VK_NULL_HANDLE;
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
-  build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
+  build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
   VKBuffer scratch;
   enqueue_acceleration_structure_build(build_acceleration_structure_info_,
                                        scratch,
@@ -586,11 +660,277 @@ void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
       vk_acceleration_structure_;
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
-  build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
+  build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
   enqueue_acceleration_structure_build(
       build_acceleration_structure_info_, update_scratch_, update_scratch_size_, name_get());
+}
+
+void VKBottomLevelAS::update(VertBuf &vertex_buffer_)
+{
+  if (vk_acceleration_structure_ == VK_NULL_HANDLE || !allow_update_) {
+    return;
+  }
+
+  VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
+  vertex_buffer.ensure_updated();
+  if (!vertex_buffer.has_device_address()) {
+    return;
+  }
+
+  render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+      build_acceleration_structure_info_.node_data;
+  if (node_data.vk_acceleration_structure_geometries.is_empty()) {
+    return;
+  }
+
+  VkAccelerationStructureGeometryTrianglesDataKHR &triangles =
+      node_data.vk_acceleration_structure_geometries[0].geometry.triangles;
+  triangles.vertexData.deviceAddress = vertex_buffer.device_address_get();
+  triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+  triangles.indexData.deviceAddress = 0;
+
+  build_acceleration_structure_info_.src_buffers.clear_and_keep_capacity();
+  build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
+
+  node_data.vk_acceleration_structure_build_geometry_info.mode =
+      VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+  node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
+      vk_acceleration_structure_;
+  node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
+      vk_acceleration_structure_;
+  build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
+  enqueue_acceleration_structure_build(
+      build_acceleration_structure_info_, update_scratch_, update_scratch_size_, name_get());
+}
+
+bool VKBottomLevelAS::apply_compaction(VkAccelerationStructureKHR new_as,
+                                       std::unique_ptr<VKBuffer> new_buffer)
+{
+  VKDevice &device = VKBackend::get().device;
+  VkAccelerationStructureDeviceAddressInfoKHR addr_info = {
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, new_as};
+  const VkDeviceAddress new_addr = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+      device.vk_handle(), &addr_info);
+  if (new_addr == 0) {
+    device.functions.vkDestroyAccelerationStructureKHR(device.vk_handle(), new_as, nullptr);
+    new_buffer->free();
+    return false;
+  }
+  if (vk_acceleration_structure_ != VK_NULL_HANDLE) {
+    device.functions.vkDestroyAccelerationStructureKHR(
+        device.vk_handle(), vk_acceleration_structure_, nullptr);
+  }
+  if (buffer_->is_allocated()) {
+    buffer_->free();
+  }
+  vk_acceleration_structure_ = new_as;
+  buffer_ = std::move(new_buffer);
+  vk_device_address_ = new_addr;
+  compacted_ = true;
+  return true;
 }
 
 /** \} */
 
 }  // namespace blender::gpu
+
+void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> blases)
+{
+  using namespace blender;
+  using namespace blender::gpu;
+  if (blases.is_empty() || VKContext::get() == nullptr) {
+    return;
+  }
+  VKDevice &device = VKBackend::get().device;
+  if (device.functions.vkCreateQueryPool == nullptr ||
+      device.functions.vkDestroyQueryPool == nullptr ||
+      device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR == nullptr ||
+      device.functions.vkCmdCopyAccelerationStructureKHR == nullptr)
+  {
+    return;
+  }
+
+  Vector<VKBottomLevelAS *> candidates;
+  candidates.reserve(blases.size());
+  for (BottomLevelAS *blas : blases) {
+    if (blas != nullptr && blas->can_compact()) {
+      candidates.append(static_cast<VKBottomLevelAS *>(blas));
+    }
+  }
+  if (candidates.is_empty()) {
+    return;
+  }
+
+  GPU_finish();
+
+  VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+  pool_info.queueFamilyIndex = device.queue_family_get();
+  VkCommandPool cmd_pool = VK_NULL_HANDLE;
+  if (device.functions.vkCreateCommandPool(device.vk_handle(), &pool_info, nullptr, &cmd_pool) !=
+      VK_SUCCESS)
+  {
+    return;
+  }
+
+  VkQueryPoolCreateInfo qp_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  qp_info.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+  qp_info.queryCount = uint32_t(candidates.size());
+  VkQueryPool query_pool = VK_NULL_HANDLE;
+  if (device.functions.vkCreateQueryPool(device.vk_handle(), &qp_info, nullptr, &query_pool) !=
+      VK_SUCCESS)
+  {
+    device.functions.vkDestroyCommandPool(device.vk_handle(), cmd_pool, nullptr);
+    return;
+  }
+
+  auto submit_and_wait = [&](auto record_fn) -> bool {
+    VkCommandBufferAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc_info.commandPool = cmd_pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (device.functions.vkAllocateCommandBuffers(device.vk_handle(), &alloc_info, &cmd) !=
+        VK_SUCCESS)
+    {
+      return false;
+    }
+    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    device.functions.vkBeginCommandBuffer(cmd, &begin_info);
+    record_fn(cmd);
+    device.functions.vkEndCommandBuffer(cmd);
+
+    VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    device.functions.vkCreateFence(device.vk_handle(), &fence_info, nullptr, &fence);
+    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &cmd;
+    VkResult res = VK_SUCCESS;
+    {
+      std::scoped_lock lock(device.queue_mutex_get());
+      res = device.functions.vkQueueSubmit(device.queue_get(), 1, &submit_info, fence);
+    }
+    if (res == VK_SUCCESS) {
+      res = device.functions.vkWaitForFences(
+          device.vk_handle(), 1, &fence, VK_TRUE, uint64_t(60) * 1000 * 1000 * 1000);
+    }
+    device.functions.vkDestroyFence(device.vk_handle(), fence, nullptr);
+    device.functions.vkFreeCommandBuffers(device.vk_handle(), cmd_pool, 1, &cmd);
+    return res == VK_SUCCESS;
+  };
+
+  Vector<VkAccelerationStructureKHR> handles(candidates.size());
+  for (const int i : candidates.index_range()) {
+    handles[i] = candidates[i]->vk_acceleration_structure();
+  }
+
+  const bool queried = submit_and_wait([&](VkCommandBuffer cmd) {
+    device.functions.vkCmdResetQueryPool(cmd, query_pool, 0, uint32_t(handles.size()));
+    device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR(
+        cmd,
+        uint32_t(handles.size()),
+        handles.data(),
+        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+        query_pool,
+        0);
+  });
+
+  Vector<VkDeviceSize> compacted_sizes(candidates.size(), 0);
+  if (queried) {
+    device.functions.vkGetQueryPoolResults(
+        device.vk_handle(),
+        query_pool,
+        0,
+        uint32_t(compacted_sizes.size()),
+        compacted_sizes.size() * sizeof(VkDeviceSize),
+        compacted_sizes.data(),
+        sizeof(VkDeviceSize),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+  }
+  device.functions.vkDestroyQueryPool(device.vk_handle(), query_pool, nullptr);
+
+  struct PendingCompact {
+    VKBottomLevelAS *blas;
+    VkAccelerationStructureKHR new_as;
+    std::unique_ptr<VKBuffer> new_buffer;
+    VkDeviceSize old_size;
+    VkDeviceSize new_size;
+  };
+  Vector<PendingCompact> pending;
+  pending.reserve(candidates.size());
+  for (const int i : candidates.index_range()) {
+    const VkDeviceSize old_size = candidates[i]->buffer_size_bytes();
+    const VkDeviceSize new_size = compacted_sizes[i];
+    if (new_size == 0 || new_size >= old_size) {
+      continue;
+    }
+    auto new_buf = std::make_unique<VKBuffer>();
+    new_buf->create(new_size,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                    0,
+                    1.0f,
+                    false,
+                    "CompactedBLAS");
+    if (!new_buf->is_allocated()) {
+      continue;
+    }
+    VkAccelerationStructureCreateInfoKHR create_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+        nullptr,
+        0,
+        new_buf->vk_handle(),
+        0,
+        new_size,
+        VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        0};
+    VkAccelerationStructureKHR new_as = VK_NULL_HANDLE;
+    if (device.functions.vkCreateAccelerationStructureKHR(
+            device.vk_handle(), &create_info, nullptr, &new_as) != VK_SUCCESS)
+    {
+      new_buf->free();
+      continue;
+    }
+    pending.append({candidates[i], new_as, std::move(new_buf), old_size, new_size});
+  }
+
+  uint64_t before_bytes = 0;
+  uint64_t after_bytes = 0;
+  if (!pending.is_empty()) {
+    const bool copied = submit_and_wait([&](VkCommandBuffer cmd) {
+      for (const PendingCompact &item : pending) {
+        VkCopyAccelerationStructureInfoKHR copy_info = {
+            VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+        copy_info.src = item.blas->vk_acceleration_structure();
+        copy_info.dst = item.new_as;
+        copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+        device.functions.vkCmdCopyAccelerationStructureKHR(cmd, &copy_info);
+      }
+    });
+    for (PendingCompact &item : pending) {
+      if (copied && item.blas->apply_compaction(item.new_as, std::move(item.new_buffer))) {
+        before_bytes += item.old_size;
+        after_bytes += item.new_size;
+      }
+      else {
+        device.functions.vkDestroyAccelerationStructureKHR(
+            device.vk_handle(), item.new_as, nullptr);
+        if (item.new_buffer) {
+          item.new_buffer->free();
+        }
+      }
+    }
+  }
+  device.functions.vkDestroyCommandPool(device.vk_handle(), cmd_pool, nullptr);
+
+  if (std::getenv("EEVEE_PT_DEBUG_RESET") && before_bytes > 0) {
+    printf("PTDBG blas_compact count=%d before_MB=%.1f after_MB=%.1f saved_MB=%.1f\n",
+           int(pending.size()),
+           double(before_bytes) / (1024.0 * 1024.0),
+           double(after_bytes) / (1024.0 * 1024.0),
+           double(before_bytes - after_bytes) / (1024.0 * 1024.0));
+  }
+}

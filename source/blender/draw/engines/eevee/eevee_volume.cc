@@ -174,6 +174,11 @@ bool VolumeModule::use_raster_volume() const
          (inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
 }
 
+bool VolumeModule::use_hardware_shadows() const
+{
+  return enabled_ && use_lights_ && inst_.raytracing.use_hardware_shadows() && use_raster_volume();
+}
+
 bool VolumeModule::will_enable() const
 {
   const SceneEEVEE &eevee = inst_.scene->eevee;
@@ -255,7 +260,11 @@ void VolumeModule::end_sync()
   use_lights_ = enabled_ &&
                 (inst_.world.has_volume_scatter() || inst_.pipelines.volume.has_scatter());
   data_.use_diffusion = data_.use_hybrid && use_lights_ && data_.multiple_scattering > 0.0f &&
-                        data_.shadow_steps > 0.0f && inst_.shadows.has_casters();
+                        data_.shadow_steps > 0.0f &&
+                        (use_hardware_shadows() ?
+                             std::ranges::any_of(inst_.sync.hardware_raytrace_scene_entries(),
+                                                 [](const auto &entry) { return entry.casts_shadow; }) :
+                             inst_.shadows.has_casters());
   if (!data_.use_diffusion) {
     diffusion_tx_[0].free();
     diffusion_tx_[1].free();
@@ -461,10 +470,12 @@ void VolumeModule::end_sync()
   properties.diffusion_tx_ = data_.use_diffusion ? diffusion_tx_[1] : dummy_scatter_tx_;
   const int3 batch_size = use_lights_ ? inst_.lights.sync_volume_light_shaders(light_size) :
                                        light_size;
+  const bool hardware_shadows = use_hardware_shadows();
+  const eShaderType scatter_shader = hardware_shadows ? VOLUME_SCATTER_WITH_HWRT :
+                                    use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER;
   auto sync_scatter = [&](PassSimple &pass, const bool refine) {
     pass.init();
-    pass.shader_set(
-        inst_.shaders.static_shader_get(use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER));
+    pass.shader_set(inst_.shaders.static_shader_get(scatter_shader));
     pass.bind_resources(inst_.hiz_buffer.front);
     pass.bind_resources(inst_.lights);
     if (use_lights_) {
@@ -472,7 +483,13 @@ void VolumeModule::end_sync()
     }
     pass.bind_resources(inst_.sphere_probes);
     pass.bind_resources(inst_.volume_probes);
-    pass.bind_resources(inst_.shadows);
+    if (hardware_shadows) {
+      inst_.raytracing.bind_hardware_scene(pass, true);
+      inst_.raytracing.bind_hardware_shadow_replay(pass);
+    }
+    else {
+      pass.bind_resources(inst_.shadows);
+    }
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
     pass.bind_image("in_scattering_img", refine ? &detail_scattering_tx_ : &prop_scattering_tx_);
@@ -728,7 +745,12 @@ void VolumeModule::draw_detail(View &main_view)
       inst_.pipelines.world_volume.render(main_view);
       inst_.pipelines.volume.render(volume_view, detail_occupancy_tx_);
       const int3 slab_size(detail_size_.xy(), std::min(detail_slab_depth_, detail_size_.z - depth));
-      inst_.lights.submit_volume_scatter(main_view, detail_scatter_ps_, slab_size, depth);
+      if (use_hardware_shadows()) {
+        inst_.raytracing.submit_volume_scatter_pass(main_view, detail_scatter_ps_, slab_size, depth);
+      }
+      else {
+        inst_.lights.submit_volume_scatter(main_view, detail_scatter_ps_, slab_size, depth);
+      }
     }
     data_.detail_begin = -1;
     inst_.uniform_data.data.push_update();
@@ -792,7 +814,13 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeScatter);
     if (use_lights_) {
-      inst_.lights.submit_volume_scatter(main_view, scatter_ps_, data_.lighting_size);
+      if (use_hardware_shadows()) {
+        inst_.shadows.log_consumer(main_view, "volume", "ray_visibility");
+        inst_.raytracing.submit_volume_scatter_pass(main_view, scatter_ps_, data_.lighting_size);
+      }
+      else {
+        inst_.lights.submit_volume_scatter(main_view, scatter_ps_, data_.lighting_size);
+      }
     }
     else {
       inst_.manager->submit(scatter_ps_, main_view);

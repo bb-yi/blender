@@ -33,6 +33,7 @@ struct RTDispatchBindings {
   Texture *dummy_3d_texture = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t depth = 1;
 };
 
 class RTPipeline {

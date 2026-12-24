@@ -7,8 +7,10 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <optional>
 
 #include "BLI_utildefines.hh"
@@ -46,6 +48,8 @@
 #include "BLI_math_color.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_string.hh"
+#include "BLI_map.hh"
+#include "BLI_mutex.hh"
 #include "BLI_set.hh"
 #include "ANIM_action.hh"
 #include "RNA_access.hh"
@@ -164,9 +168,30 @@ static void material_copy_data(Main *bmain,
   /* TODO: Duplicate Engine Settings and set runtime to nullptr. */
 }
 
+static Mutex g_material_eval_serial_mutex;
+static Map<uint32_t, uint64_t> *g_material_eval_serial_map = nullptr;
+static std::atomic<uint64_t> g_material_eval_serial_counter{1};
+
+uint64_t BKE_material_eval_serial_get(const Material *material)
+{
+  if (material == nullptr) {
+    return 0;
+  }
+  const uint32_t uid = material->id.orig_id ? material->id.orig_id->session_uid :
+                                              material->id.session_uid;
+  std::scoped_lock lock(g_material_eval_serial_mutex);
+  return g_material_eval_serial_map ? g_material_eval_serial_map->lookup_default(uid, 0) : 0;
+}
+
 static void material_free_data(ID *id)
 {
   Material *material = id_cast<Material *>(id);
+  if (material->id.orig_id == nullptr && material->id.session_uid != 0) {
+    std::scoped_lock lock(g_material_eval_serial_mutex);
+    if (g_material_eval_serial_map != nullptr) {
+      g_material_eval_serial_map->remove(material->id.session_uid);
+    }
+  }
 
   /* Free gpu material before the ntree */
   GPU_material_free(&material->gpumaterial);
@@ -2264,6 +2289,19 @@ bool BKE_material_animation_state_get(const Material &material,
 void BKE_material_eval(Depsgraph *depsgraph, Material *material)
 {
   DEG_debug_print_eval(depsgraph, __func__, material->id.name, material);
+  {
+    const uint32_t uid = material->id.orig_id ? material->id.orig_id->session_uid :
+                                                material->id.session_uid;
+    if (uid != 0) {
+      const uint64_t serial =
+          g_material_eval_serial_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+      std::scoped_lock lock(g_material_eval_serial_mutex);
+      if (g_material_eval_serial_map == nullptr) {
+        g_material_eval_serial_map = new Map<uint32_t, uint64_t>();
+      }
+      g_material_eval_serial_map->add_overwrite(uid, serial);
+    }
+  }
   const bool profile = DEG_material_eval_profile_enabled(depsgraph);
   const double start = profile ? BLI_time_now_seconds() : 0.0;
   int reason = material->gpumaterial.is_empty() ? 13 : 1;
@@ -2503,6 +2541,11 @@ void BKE_materials_exit()
     if (ma) {
       BKE_id_free(nullptr, &ma->id);
     }
+  }
+  {
+    std::scoped_lock lock(g_material_eval_serial_mutex);
+    delete g_material_eval_serial_map;
+    g_material_eval_serial_map = nullptr;
   }
 }
 

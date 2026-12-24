@@ -59,22 +59,66 @@ void hit_eval_prefix([[resource_table]] HitEvalPrefix &srt,
   }
 }
 
+struct ShadowTintBounds {
+  [[push_constant]] int2 shadow_tint_full_extent;
+  [[push_constant]] int shadow_tint_max_samples;
+  [[push_constant]] int shadow_tint_ray_capacity;
+  [[storage(0, read)]] const uint (&material_shadow_count)[];
+  [[storage(1, write)]] int4 (&shadow_tint_bounds_buf)[];
+  [[storage(2, write)]] DispatchCommand &shadow_tint_trace_dispatch;
+  [[storage(3, write)]] uint (&shadow_tint_bounds_overflow)[];
+};
+
+[[compute, local_size(1)]]
+void shadow_tint_bounds([[resource_table]] ShadowTintBounds &srt)
+{
+  const int2 begin = max(
+      int2(int(srt.material_shadow_count[0]), int(srt.material_shadow_count[1])) - 1, int2(0));
+  const int2 end = min(
+      int2(int(srt.material_shadow_count[2]), int(srt.material_shadow_count[3])) + 2,
+      srt.shadow_tint_full_extent);
+  const int2 size = max(end - begin, int2(0));
+  const uint max_pixels = uint(max(srt.shadow_tint_ray_capacity, 0)) /
+                          max(uint(srt.shadow_tint_max_samples), 1u);
+  const bool empty = (size.x <= 0 || size.y <= 0);
+  const bool too_large = !empty && (uint(size.x) > max_pixels / max(uint(size.y), 1u));
+  if (empty || too_large) {
+    srt.shadow_tint_bounds_buf[0] = int4(0);
+    srt.shadow_tint_trace_dispatch.num_groups_x = 0u;
+    srt.shadow_tint_trace_dispatch.num_groups_y = 0u;
+    srt.shadow_tint_trace_dispatch.num_groups_z = 0u;
+    srt.shadow_tint_bounds_overflow[0] = too_large ? 1u : 0u;
+    return;
+  }
+  srt.shadow_tint_bounds_buf[0] = int4(begin, size);
+  srt.shadow_tint_trace_dispatch.num_groups_x = (uint(size.x) + 7u) / 8u;
+  srt.shadow_tint_trace_dispatch.num_groups_y = (uint(size.y) + 7u) / 8u;
+  srt.shadow_tint_trace_dispatch.num_groups_z = 1u;
+  srt.shadow_tint_bounds_overflow[0] = 0u;
+}
+
 struct ShadowTintDispatch {
   [[push_constant]] int shadow_tint_capacity;
   [[push_constant]] int shadow_tint_tile_index;
   [[push_constant]] int2 shadow_tint_tile_extent;
+  [[push_constant]] int shadow_tint_use_bounds;
   [[storage(0, read_write)]] uint (&shadow_tint_count)[];
   [[storage(1, write)]] uint (&shadow_tint_tile_overflow)[];
   [[storage(2, write)]] DispatchCommand &shadow_tint_hit_dispatch;
   [[storage(3, write)]] DispatchCommand &shadow_tint_resolve_dispatch;
+  [[storage(4, read)]] const int4 (&shadow_tint_bounds_buf)[];
+  [[storage(5, read)]] const uint (&shadow_tint_bounds_overflow)[];
 };
 
 [[compute, local_size(1)]]
 void shadow_tint_dispatch([[resource_table]] ShadowTintDispatch &srt)
 {
   uint count = srt.shadow_tint_count[0];
-  bool overflow = count > uint(srt.shadow_tint_capacity);
-  srt.shadow_tint_tile_overflow[srt.shadow_tint_tile_index] = overflow ? count : 0u;
+  const bool use_bounds = srt.shadow_tint_use_bounds != 0;
+  const bool bounds_overflow = use_bounds && srt.shadow_tint_bounds_overflow[0] != 0u;
+  const int2 extent = use_bounds ? srt.shadow_tint_bounds_buf[0].zw : srt.shadow_tint_tile_extent;
+  const bool overflow = bounds_overflow || count > uint(srt.shadow_tint_capacity);
+  srt.shadow_tint_tile_overflow[srt.shadow_tint_tile_index] = overflow ? max(count, 1u) : 0u;
   /* Large tiles are retraced. Do not expose their partial hit lists to either path
    * through the material prefix scan or to the visibility resolve. */
   count = overflow ? 0u : count;
@@ -82,9 +126,10 @@ void shadow_tint_dispatch([[resource_table]] ShadowTintDispatch &srt)
   srt.shadow_tint_hit_dispatch.num_groups_x = (count + 63u) / 64u;
   srt.shadow_tint_hit_dispatch.num_groups_y = 1u;
   srt.shadow_tint_hit_dispatch.num_groups_z = 1u;
-  srt.shadow_tint_resolve_dispatch.num_groups_x = count == 0u ?
-      0u : (uint(srt.shadow_tint_tile_extent.x) + 7u) / 8u;
-  srt.shadow_tint_resolve_dispatch.num_groups_y = (uint(srt.shadow_tint_tile_extent.y) + 7u) / 8u;
+  srt.shadow_tint_resolve_dispatch.num_groups_x =
+      (count == 0u || extent.x <= 0 || extent.y <= 0) ? 0u : (uint(extent.x) + 7u) / 8u;
+  srt.shadow_tint_resolve_dispatch.num_groups_y =
+      extent.y <= 0 ? 0u : (uint(extent.y) + 7u) / 8u;
   srt.shadow_tint_resolve_dispatch.num_groups_z = 1u;
 }
 
@@ -147,8 +192,10 @@ struct ShadowTintResolve {
   [[push_constant]] int shadow_tint_samples;
   [[push_constant]] int shadow_tint_layer;
   [[push_constant]] float shadow_tint_saturation;
+  [[push_constant]] int shadow_tint_use_bounds;
   [[storage(0, read)]] const HardwareShadowTintHit (&shadow_tint_hits)[];
   [[storage(1, read)]] const HardwareShadowTintRay (&shadow_tint_rays)[];
+  [[storage(2, read)]] const int4 (&shadow_tint_bounds_buf)[];
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2DArray shadow_tint_visibility;
   [[image(1, read_write, UNORM_8)]] image2DArray shadow_tint_overlap;
 };
@@ -157,11 +204,13 @@ struct ShadowTintResolve {
 void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
                          [[global_invocation_id]] const uint3 id)
 {
+  const int4 rect = (srt.shadow_tint_use_bounds != 0) ? srt.shadow_tint_bounds_buf[0] :
+                                                        srt.shadow_tint_rect;
   int2 local = int2(id.xy);
-  if (any(greaterThanEqual(local, srt.shadow_tint_rect.zw))) {
+  if (any(greaterThanEqual(local, rect.zw))) {
     return;
   }
-  uint first_ray = uint((local.y * srt.shadow_tint_rect.z + local.x) * srt.shadow_tint_samples);
+  uint first_ray = uint((local.y * rect.z + local.x) * srt.shadow_tint_samples);
   float4 correction = float4(0.0f);
   int overlap_delta = 0;
   const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
@@ -199,7 +248,7 @@ void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
     correction += (float4(tint, dot(self_shadow, luma)) - ray.fallback) / float(ray.range.y);
   }
   if (overlap_delta != 0) {
-    int3 pixel = int3(local + srt.shadow_tint_rect.xy, srt.shadow_tint_layer);
+    int3 pixel = int3(local + rect.xy, srt.shadow_tint_layer);
     uint code = uint(round(imageLoadFast(srt.shadow_tint_overlap, pixel).r * 255.0f));
     int samples = srt.shadow_tint_samples;
     int hits = clamp((code == 1u ? samples : int(code & 15u)) + overlap_delta, 0, samples);
@@ -207,7 +256,7 @@ void shadow_tint_resolve([[resource_table]] ShadowTintResolve &srt,
     imageStoreFast(srt.shadow_tint_overlap, pixel, float4(float(encoded) / 255.0f));
   }
   if (any(notEqual(correction, float4(0.0f)))) {
-    int3 texel = int3(local + srt.shadow_tint_rect.xy, srt.shadow_tint_layer);
+    int3 texel = int3(local + rect.xy, srt.shadow_tint_layer);
     float4 visibility = imageLoadFast(srt.shadow_tint_visibility, texel);
     imageStoreFast(srt.shadow_tint_visibility, texel, saturate(visibility + correction));
   }
@@ -263,12 +312,29 @@ void material_shadow_index([[resource_table]] MaterialHitIndex &srt,
   }
 }
 
+struct MaterialHitCountCopy {
+  [[storage(0, read)]] const uint (&src_count)[];
+  [[storage(1, write)]] uint (&dst_count)[];
+};
+
+[[compute, local_size(1)]]
+void material_shadow_copy([[resource_table]] MaterialHitCountCopy &srt,
+                          [[global_invocation_id]] const uint3 id)
+{
+  srt.dst_count[0] = srt.src_count[0];
+  srt.dst_count[1] = srt.src_count[1];
+  srt.dst_count[2] = srt.src_count[2];
+  srt.dst_count[3] = srt.src_count[3];
+}
+
 }  // namespace eevee::raytracing
 
 PipelineCompute eevee_ray_hit_eval_prefix(eevee::raytracing::hit_eval_prefix);
+PipelineCompute eevee_ray_shadow_tint_bounds(eevee::raytracing::shadow_tint_bounds);
 PipelineCompute eevee_ray_shadow_tint_dispatch(eevee::raytracing::shadow_tint_dispatch);
 PipelineCompute eevee_ray_shadow_tint_count(eevee::raytracing::shadow_tint_count);
 PipelineCompute eevee_ray_shadow_tint_compact(eevee::raytracing::shadow_tint_compact);
 PipelineCompute eevee_ray_shadow_tint_resolve(eevee::raytracing::shadow_tint_resolve);
 PipelineCompute eevee_ray_forward_receivers(eevee::raytracing::forward_receivers);
 PipelineCompute eevee_ray_material_shadow_index(eevee::raytracing::material_shadow_index);
+PipelineCompute eevee_ray_material_shadow_copy(eevee::raytracing::material_shadow_copy);

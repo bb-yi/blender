@@ -123,6 +123,24 @@ struct [[host_shared]] PathTracingData {
   uint4  vol_lpv_params;     /* x = lpv_prop_steps, y = has_lpv (0/1), z = unbiased_ms (0/1), w = pad */
 };
 
+struct [[host_shared]] PTShadowPassHeader {
+  float4x4 viewinv;
+  float4x4 wininv;
+  int4 resolution_receiver;   /* xy = extent, z = receiver_source (0=gbuf,1=prepass,2=prepass_smooth,3=hit_receiver), w = light_count */
+  float4 shadow_params;       /* x = sample_count, y = color_intensity, z = shadow_transparency, w = max_cutoff */
+  uint4 options;              /* x = sample_index, y = flags (bit0=classify, bit1=overlap, bit2=use_receiver_surface_depth, bit3=has_position_fetch, bit4=has_transparent_shadows, bit5=soft_terminator), z = instance_count, w = primitive_count */
+};
+
+struct [[host_shared]] PTShadowLightRecord {
+  int4 layer_type_slot_pad;   /* x = shadow_layer, y = light_type (0=SUN, else local type), z = world_sun_slot (-1 if none), w = pad */
+  uint4 link_mask_pad;        /* xy = shadow_link_mask, zw = pad */
+  int4 receiver_rect;         /* xy = offset, zw = size */
+  float4 dir_or_pos_radius;   /* xyz = sun dir or local pos, w = sun angle or local shadow_radius */
+  float4 x_axis_size_x;       /* xyz = light x_axis, w = area_size_x */
+  float4 y_axis_size_y;       /* xyz = light y_axis, w = area_size_y */
+  float4 shadow_offset_infl;  /* xyz = local shadow_offset, w = influence_radius */
+};
+
 struct [[host_shared]] EnvAliasRecord {
   float prob;
   uint alias_idx;
@@ -143,17 +161,17 @@ struct [[host_shared]] InstanceRecord {
   uint emissive_end; /* Exclusive primitive limit for the mesh light sampler. */
 };
 
-/* Keep the four full-precision normals and their scalar neighbors in four 16-byte rows.
+/* Pack four unit normals as octahedral SNORM16x2 to keep PrimitiveRecord in two 16-byte rows.
  * Match the StructuredBuffer layout in pt_trace_core.slangh. */
 struct [[host_shared]] PrimitiveRecord {
-  packed_float3 normal;
+  uint normal_packed;
   float area;
-  packed_float3 normal0;
+  uint normal0_packed;
   uint material_id;
-  packed_float3 normal1;
+  uint normal1_packed;
   /* Triangle indices are non-negative ints. Bit 31 marks a negative tangent frame. */
   uint material_triangle_and_sign;
-  packed_float3 normal2;
+  uint normal2_packed;
   float tangent_z;
 };
 

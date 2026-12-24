@@ -556,6 +556,11 @@ class ForwardPipeline {
 
 struct DeferredLayerBase {
   int shader_info_hardware_shadow_layers_ = 0;
+  int layer_key_ = 0;
+  void set_layer_key(int key)
+  {
+    layer_key_ = key;
+  }
   bool has_hardware_shadow_surface_ = false;
   bool bind_shader_info_hardware_shadow(Instance &inst, PassMain::Sub &pass, gpu::Shader *shader);
   PassSortable stencil_ps_ = {"Stencil"};

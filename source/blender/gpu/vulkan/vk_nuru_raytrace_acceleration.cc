@@ -36,6 +36,7 @@
 #include "BKE_appdir.hh"
 #include "BKE_attribute.hh"
 #include "BKE_image.hh"
+#include "BKE_mesh.hh"
 
 #include "BLI_color.hh"
 #include "BLI_fileops.hh"
@@ -106,9 +107,9 @@ struct SceneLocalGeometry {
   VertexAttributeSnapshot normals;
   VertexAttributeSnapshot shadow_uvs;
   std::vector<uint32_t> indices;
-  std::vector<float4> triangle_normals;
-  std::vector<float4> triangle_smooth_normals;
-  std::vector<float4> triangle_positions;
+  uint32_t triangle_count = 0;
+  std::vector<float3> triangle_smooth_normals;
+  std::vector<float3> triangle_positions;
   std::vector<float2> triangle_shadow_uvs;
   std::optional<BlasUpdateLayout> blas_update_layout;
 };
@@ -140,15 +141,21 @@ struct GPUHardwareRaytraceScene {
   std::optional<gpu::VKStorageBuffer> forward_raycast_attributes;
   Vector<GPUHardwareRaytraceAttributeSource> raycast_attribute_sources;
   Vector<UString> raycast_attribute_names;
-  nuru_vk::RTBuffer triangle_normal_buffer;
   nuru_vk::RTBuffer triangle_smooth_normal_buffer;
   nuru_vk::RTBuffer triangle_local_position_buffer;
   nuru_vk::RTBuffer triangle_normal_range_buffer;
   nuru_vk::RTBuffer shadow_object_transform_buffer;
   float shadow_terminator_max_cutoff = 0.0f;
   bool has_transmissive_shadow_geometry = false;
+
+  uint32_t shadow_geometry_flags() const
+  {
+    return uint32_t(has_shadow_alpha) | (has_transmissive_shadow_geometry ? 2u : 0u);
+  }
+
   std::vector<VkAccelerationStructureKHR> bottom_level_acceleration_structures;
   std::vector<nuru_vk::RTBuffer> bottom_level_buffers;
+  std::vector<bool> owns_blas;
   std::vector<nuru_vk::SceneLocalGeometry> local_geometry;
   std::vector<nuru_vk::TriangleNormalRangeRecord> triangle_normal_ranges;
   /* Translation does not change the packed world normals. Keep the linear transforms that
@@ -160,6 +167,13 @@ struct GPUHardwareRaytraceScene {
    * `shadow_batch_begin` and `shadow_batch_end`. */
   struct NuruVKSubmission *shadow_batch_submission = nullptr;
   bool shadow_batch_has_work = false;
+
+  struct RetiredResource {
+    VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+    nuru_vk::RTBuffer buf;
+    int frames_left = 4;
+  };
+  std::vector<RetiredResource> retired_resources;
 
   ~GPUHardwareRaytraceScene();
 };
@@ -658,19 +672,22 @@ struct SceneGeometryBuild {
   uint32_t user_id = 0;
   GPUHardwareRaytraceShadowMaterial shadow_material;
   float shadow_terminator_geometry_offset = 0.1f;
-  Span<float4> triangle_normals;
-  Span<float4> triangle_smooth_normals;
-  Span<float4> triangle_local_positions;
+  uint32_t triangle_count = 0;
+  Span<float3> triangle_smooth_normals;
+  Span<float3> triangle_local_positions;
   Span<float2> triangle_shadow_uvs;
   bool has_shadow_alpha = false;
+  bool needs_surface_normals = true;
   bool casts_shadow = true;
   bool visible_raycast = false;
   bool blas_uses_draw_buffers = false;
   bool blas_refitted = false;
+  bool blas_allow_update = false;
+  bool owns_blas = true;
 
   void set_local_geometry(const SceneLocalGeometry &geometry)
   {
-    triangle_normals = geometry.triangle_normals;
+    triangle_count = geometry.triangle_count;
     triangle_smooth_normals = geometry.triangle_smooth_normals;
     triangle_local_positions = geometry.triangle_positions;
     triangle_shadow_uvs = geometry.triangle_shadow_uvs;
@@ -686,6 +703,7 @@ static SceneGeometryBuild scene_geometry_for_entry(const GPUHardwareRaytraceScen
   geometry.shadow_material = entry.shadow_material;
   geometry.shadow_terminator_geometry_offset = entry.shadow_terminator_geometry_offset;
   geometry.has_shadow_alpha = entry.shadow_alpha.image != nullptr;
+  geometry.needs_surface_normals = entry.needs_surface_normals;
   geometry.casts_shadow = entry.casts_shadow;
   geometry.visible_raycast = entry.visible_raycast;
   return geometry;
@@ -870,7 +888,7 @@ static VKVertexBuffer *find_attribute_buffer(Batch &batch,
 static void queue_geometry_readback(const GPUHardwareRaytraceSceneEntry &entry,
                                     SceneGeometryReadback &readback)
 {
-  if (!entry.batch) {
+  if (!entry.batch || entry.shared_blas != nullptr) {
     return;
   }
   Batch &batch = *entry.batch;
@@ -1002,21 +1020,23 @@ static float3 read_vertex_normal(const VertexAttributeInput &input, const uint v
   }
 }
 
-static void unpack_triangle_positions_and_normals(const VertexAttributeInput &positions,
-                                                  const std::vector<uint32_t> &indices,
-                                                  SceneLocalGeometry &r_geometry)
+static std::vector<float3> unpack_triangle_positions_and_normals(
+    const VertexAttributeInput &positions,
+    const std::vector<uint32_t> &indices,
+    SceneLocalGeometry &r_geometry)
 {
   const size_t triangle_count = indices.size() / 3;
-  r_geometry.triangle_normals.resize(triangle_count);
+  std::vector<float3> fallback_normals(triangle_count);
+  r_geometry.triangle_count = uint32_t(triangle_count);
   r_geometry.triangle_positions.resize(indices.size());
   for (size_t tri = 0; tri < triangle_count; tri++) {
     const size_t corner = tri * 3;
     const float3 p0 = read_vertex_position(positions, indices[corner]);
     const float3 p1 = read_vertex_position(positions, indices[corner + 1]);
     const float3 p2 = read_vertex_position(positions, indices[corner + 2]);
-    r_geometry.triangle_positions[corner] = float4(p0, 0.0f);
-    r_geometry.triangle_positions[corner + 1] = float4(p1, 0.0f);
-    r_geometry.triangle_positions[corner + 2] = float4(p2, 0.0f);
+    r_geometry.triangle_positions[corner] = p0;
+    r_geometry.triangle_positions[corner + 1] = p1;
+    r_geometry.triangle_positions[corner + 2] = p2;
 
     float3 N = math::cross(p1 - p0, p2 - p0);
     const float len_sq = math::length_squared(N);
@@ -1026,18 +1046,19 @@ static void unpack_triangle_positions_and_normals(const VertexAttributeInput &po
     else {
       N = float3(0.0f, 0.0f, 1.0f);
     }
-    r_geometry.triangle_normals[tri] = float4(N, 0.0f);
+    fallback_normals[tri] = N;
   }
+  return fallback_normals;
 }
 
-static std::vector<float4> build_triangle_smooth_normal_data(
+static std::vector<float3> build_triangle_smooth_normal_data(
     const VertexAttributeInput &normals,
     const bool has_normals,
     const std::vector<uint32_t> &indices,
     const size_t triangle_count,
-    const std::vector<float4> &fallback_normals)
+    const std::vector<float3> &fallback_normals)
 {
-  std::vector<float4> smooth_normals(triangle_count * 3, float4(0.0f));
+  std::vector<float3> smooth_normals(triangle_count * 3, float3(0.0f));
   if (triangle_count == 0) {
     return smooth_normals;
   }
@@ -1048,9 +1069,7 @@ static std::vector<float4> build_triangle_smooth_normal_data(
     const uint i2 = indices[tri * 3 + 2];
 
     const float3 fallback = (tri < fallback_normals.size()) ?
-                                float3(fallback_normals[tri].x,
-                                       fallback_normals[tri].y,
-                                       fallback_normals[tri].z) :
+                                fallback_normals[tri] :
                                 float3(0.0f, 0.0f, 1.0f);
     float3 corner_normals[3] = {fallback, fallback, fallback};
     if (has_normals) {
@@ -1068,7 +1087,7 @@ static std::vector<float4> build_triangle_smooth_normal_data(
       else {
         N = fallback;
       }
-      smooth_normals[tri * 3 + corner] = float4(N, 0.0f);
+      smooth_normals[tri * 3 + corner] = N;
     }
   }
 
@@ -1209,14 +1228,19 @@ static bool read_entry_geometry(const GPUHardwareRaytraceSceneEntry &entry,
 }
 
 static SceneLocalGeometry unpack_local_geometry(const SceneGeometryInput &input,
-                                                const bool has_shadow_alpha)
+                                                const bool has_shadow_alpha,
+                                                const bool needs_surface_normals)
 {
   SceneLocalGeometry geometry;
   const std::vector<uint32_t> &indices = input.indices;
   const size_t triangle_count = indices.size() / 3;
-  unpack_triangle_positions_and_normals(input.positions, indices, geometry);
-  geometry.triangle_smooth_normals = build_triangle_smooth_normal_data(
-      input.normals, input.normals.source != nullptr, indices, triangle_count, geometry.triangle_normals);
+  geometry.triangle_count = uint32_t(triangle_count);
+  if (needs_surface_normals) {
+    const std::vector<float3> fallback_normals = unpack_triangle_positions_and_normals(
+        input.positions, indices, geometry);
+    geometry.triangle_smooth_normals = build_triangle_smooth_normal_data(
+        input.normals, input.normals.source != nullptr, indices, triangle_count, fallback_normals);
+  }
   if (has_shadow_alpha) {
     geometry.triangle_shadow_uvs.resize(indices.size(), float2(0.0f));
     const VertexAttributeInput &uv = input.shadow_uvs;
@@ -1333,13 +1357,27 @@ static bool build_entry_blas(const SceneGeometryInput &input,
       triangles.vertexStride, triangles.maxVertex, triangles.indexType, range_info.firstVertex};
   /* Promote a mesh after its first geometry change to avoid the updateable BLAS cost for
    * static meshes. Non-finite positions can change the active set and require a build. */
-  const bool allow_update = local && std::all_of(local->triangle_positions.begin(),
-                                                 local->triangle_positions.end(),
-                                                 [](const float4 &v) {
-                                                   return std::isfinite(v.x) &&
-                                                          std::isfinite(v.y) &&
-                                                          std::isfinite(v.z);
-                                                 });
+  bool allow_update = false;
+  if (local) {
+    if (!local->triangle_positions.empty()) {
+      allow_update = std::all_of(local->triangle_positions.begin(),
+                                 local->triangle_positions.end(),
+                                 [](const float3 &v) {
+                                   return std::isfinite(v.x) && std::isfinite(v.y) &&
+                                          std::isfinite(v.z);
+                                 });
+    }
+    else {
+      allow_update = true;
+      for (uint v = 0; v < input.positions.vertex_count; v++) {
+        const float3 co = read_vertex_position(input.positions, v);
+        if (!std::isfinite(co.x) || !std::isfinite(co.y) || !std::isfinite(co.z)) {
+          allow_update = false;
+          break;
+        }
+      }
+    }
+  }
   /* With the same base vertex and index type, matching decoded indices proves the actual
    * index values consumed by Vulkan are unchanged, including for material subranges. */
   const bool refit = allow_update && previous && previous->blas_update_layout == layout &&
@@ -1352,6 +1390,9 @@ static bool build_entry_blas(const SceneGeometryInput &input,
   build_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
   if (allow_update) {
     build_info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+  }
+  else {
+    build_info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
   }
   /* Update into a replacement; a later TLAS or buffer allocation failure must leave the
    * previous scene intact. */
@@ -1376,6 +1417,7 @@ static bool build_entry_blas(const SceneGeometryInput &input,
   }
 
   r_geometry.acceleration_structure = acceleration_structure;
+  r_geometry.blas_allow_update = allow_update;
   r_geometry.acceleration_buffer = acceleration_buffer;
   r_geometry.blas_uses_draw_buffers = use_draw_buffers;
   r_geometry.blas_refitted = refit;
@@ -1389,11 +1431,18 @@ static bool build_entry_blas(const SceneGeometryInput &input,
   return true;
 }
 
+static bool submit_tlas_build_async(VkAccelerationStructureBuildGeometryInfoKHR &build_info,
+                                    const VkAccelerationStructureBuildRangeInfoKHR &range_info,
+                                    RTBuffer &instance_buffer,
+                                    VkAccelerationStructureKHR &r_tlas,
+                                    RTBuffer &r_tlas_buffer);
+
 static bool build_top_level_acceleration_structure(
     const std::vector<SceneGeometryBuild> &geometry,
     VkAccelerationStructureKHR &r_tlas,
     RTBuffer &r_tlas_buffer,
-    bool allow_empty = false)
+    bool allow_empty = false,
+    bool async_submit = false)
 {
   size_t instance_count = 0;
   for (const SceneGeometryBuild &entry : geometry) {
@@ -1408,7 +1457,11 @@ static bool build_top_level_acceleration_structure(
   }
 
   VKDevice &device = VKBackend::get().device;
-  if (device.functions.vkGetAccelerationStructureDeviceAddressKHR == nullptr) {
+  if (device.functions.vkGetAccelerationStructureDeviceAddressKHR == nullptr ||
+      device.functions.vkGetAccelerationStructureBuildSizesKHR == nullptr ||
+      device.functions.vkCreateAccelerationStructureKHR == nullptr ||
+      device.functions.vkCmdBuildAccelerationStructuresKHR == nullptr)
+  {
     return false;
   }
 
@@ -1481,6 +1534,10 @@ static bool build_top_level_acceleration_structure(
   VkAccelerationStructureBuildRangeInfoKHR range_info = {};
   range_info.primitiveCount = uint32_t(instance_count);
 
+  if (async_submit) {
+    return submit_tlas_build_async(build_info, range_info, instance_buffer, r_tlas, r_tlas_buffer);
+  }
+
   AccelerationStructureBuildBatch batch;
   if (!begin_acceleration_structure_build_batch(batch)) {
     rt_buffer_free(instance_buffer);
@@ -1530,8 +1587,8 @@ static void update_shadow_geometry_metadata(GPUHardwareRaytraceScene &scene,
   scene.shadow_terminator_max_cutoff = 0.0f;
   scene.has_transmissive_shadow_geometry = false;
   for (const SceneGeometryBuild &entry : geometry) {
-    scene.shadow_terminator_max_cutoff = std::max(scene.shadow_terminator_max_cutoff,
-                                                 entry.shadow_terminator_geometry_offset);
+    const float cutoff = entry.needs_surface_normals ? entry.shadow_terminator_geometry_offset : 0.0f;
+    scene.shadow_terminator_max_cutoff = std::max(scene.shadow_terminator_max_cutoff, cutoff);
     scene.has_transmissive_shadow_geometry |=
         entry.shadow_material.params.z > 0.0f ||
         (entry.shadow_material.flags & transmissive_flags) != 0u ||
@@ -1561,11 +1618,12 @@ static bool build_material_proxy_buffer(const std::vector<SceneGeometryBuild> &g
 
   for (const SceneGeometryBuild &entry : geometry) {
     const GPUHardwareRaytraceShadowMaterial &shadow = entry.shadow_material;
+    const float cutoff = entry.needs_surface_normals ?
+                             std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f) :
+                             0.0f;
     proxies[entry.user_id] = {shadow.color_alpha,
                               shadow.params,
-                              float4(float(shadow.flags),
-                                     std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f),
-                                     0.0f, 0.0f)};
+                              float4(float(shadow.flags), cutoff, 0.0f, 0.0f)};
   }
   return rt_buffer_flush(r_buffer);
 }
@@ -1687,13 +1745,33 @@ static bool build_shadow_object_transform_buffer(const std::vector<SceneGeometry
   return rt_buffer_flush(r_buffer);
 }
 
-static void write_world_normals(const Span<float4> normals,
-                                const float4x4 &object_to_world,
-                                float4 *out)
+static uint32_t pack_oct_normal_snorm16x2(const float3 &n)
 {
-  for (const float4 &normal_local : normals) {
-    float3 normal_world = math::transform_direction(
-        object_to_world, float3(normal_local.x, normal_local.y, normal_local.z));
+  const float l1 = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);
+  if (!(l1 > 1.0e-20f)) {
+    return 0u;
+  }
+  float px = n.x / l1;
+  float py = n.y / l1;
+  if (n.z < 0.0f) {
+    const float ox = (1.0f - std::abs(py)) * (px >= 0.0f ? 1.0f : -1.0f);
+    const float oy = (1.0f - std::abs(px)) * (py >= 0.0f ? 1.0f : -1.0f);
+    px = ox;
+    py = oy;
+  }
+  auto to_snorm16 = [](const float v) -> uint32_t {
+    const int32_t q = int32_t(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+    return uint32_t(uint16_t(int16_t(q)));
+  };
+  return to_snorm16(px) | (to_snorm16(py) << 16u);
+}
+
+static void write_world_normals_packed(const Span<float3> normals,
+                                       const float4x4 &object_to_world,
+                                       uint32_t *out)
+{
+  for (const float3 &normal_local : normals) {
+    float3 normal_world = math::transform_direction(object_to_world, normal_local);
     const float len_sq = math::length_squared(normal_world);
     if (len_sq > 1.0e-20f) {
       normal_world /= std::sqrt(len_sq);
@@ -1701,28 +1779,23 @@ static void write_world_normals(const Span<float4> normals,
     else {
       normal_world = float3(0.0f, 0.0f, 1.0f);
     }
-    *out++ = float4(normal_world, 0.0f);
+    *out++ = pack_oct_normal_snorm16x2(normal_world);
   }
 }
 
 static void write_entry_world_normals(const SceneGeometryBuild &entry,
                                       const TriangleNormalRangeRecord &range,
-                                      RTBuffer &flat,
                                       RTBuffer &smooth)
 {
   if (range.count == 0) {
     return;
   }
-  write_world_normals(entry.triangle_normals,
-                      entry.object_to_world,
-                      static_cast<float4 *>(flat.mapped) + range.offset);
-  write_world_normals(entry.triangle_smooth_normals,
-                      entry.object_to_world,
-                      static_cast<float4 *>(smooth.mapped) + size_t(range.offset) * 3);
+  write_world_normals_packed(entry.triangle_smooth_normals,
+                             entry.object_to_world,
+                             static_cast<uint32_t *>(smooth.mapped) + size_t(range.offset) * 3);
 }
 
 static bool build_triangle_normal_buffers(const std::vector<SceneGeometryBuild> &geometry,
-                                          RTBuffer &r_flat,
                                           RTBuffer &r_smooth,
                                           std::vector<TriangleNormalRangeRecord> &r_ranges)
 {
@@ -1734,7 +1807,11 @@ static bool build_triangle_normal_buffers(const std::vector<SceneGeometryBuild> 
   r_ranges.assign(geometry.empty() ? 1 : max_user_id + 1, {0u, 0u});
   size_t normal_count = 0;
   for (const SceneGeometryBuild &entry : geometry) {
-    const size_t count = entry.triangle_normals.size();
+    if (!entry.needs_surface_normals) {
+      r_ranges[entry.user_id] = {0u, 0u};
+      continue;
+    }
+    const size_t count = entry.triangle_count;
     /* Shaders use uint offsets and index three corners per triangle. */
     if (normal_count + count > std::numeric_limits<uint32_t>::max() / 3) {
       return false;
@@ -1742,19 +1819,20 @@ static bool build_triangle_normal_buffers(const std::vector<SceneGeometryBuild> 
     r_ranges[entry.user_id] = {uint32_t(normal_count), uint32_t(count)};
     normal_count += count;
   }
-  if (!rt_storage_buffer_create(r_flat, std::max<size_t>(1, normal_count) * sizeof(float4)) ||
-      !rt_storage_buffer_create(r_smooth, std::max<size_t>(1, normal_count * 3) * sizeof(float4)))
+  if (!rt_storage_buffer_create(r_smooth, std::max<size_t>(1, normal_count * 3) * sizeof(uint32_t)))
   {
     return false;
   }
   if (normal_count == 0) {
-    static_cast<float4 *>(r_flat.mapped)[0] = float4(0);
-    static_cast<float4 *>(r_smooth.mapped)[0] = float4(0);
+    static_cast<uint32_t *>(r_smooth.mapped)[0] = 0u;
   }
-  for (const SceneGeometryBuild &entry : geometry) {
-    write_entry_world_normals(entry, r_ranges[entry.user_id], r_flat, r_smooth);
-  }
-  return rt_buffer_flush(r_flat) && rt_buffer_flush(r_smooth);
+  threading::parallel_for(IndexRange(geometry.size()), 1, [&](const IndexRange range) {
+    for (const int i : range) {
+      const SceneGeometryBuild &entry = geometry[i];
+      write_entry_world_normals(entry, r_ranges[entry.user_id], r_smooth);
+    }
+  });
+  return rt_buffer_flush(r_smooth);
 }
 
 static bool build_triangle_local_position_buffer(const std::vector<SceneGeometryBuild> &geometry,
@@ -1764,16 +1842,16 @@ static bool build_triangle_local_position_buffer(const std::vector<SceneGeometry
   for (const SceneGeometryBuild &entry : geometry) {
     position_count += entry.triangle_local_positions.size();
   }
-  if (!rt_storage_buffer_create(r_buffer, std::max<size_t>(1, position_count) * sizeof(float4))) {
+  if (!rt_storage_buffer_create(r_buffer, std::max<size_t>(1, position_count) * sizeof(float3))) {
     return false;
   }
 
-  auto *out_positions = static_cast<float4 *>(r_buffer.mapped);
-  out_positions[0] = float4(0.0f);
+  auto *out_positions = static_cast<float3 *>(r_buffer.mapped);
+  out_positions[0] = float3(0.0f);
   for (const SceneGeometryBuild &entry : geometry) {
-    const Span<float4> positions = entry.triangle_local_positions;
+    const Span<float3> positions = entry.triangle_local_positions;
     if (!positions.is_empty()) {
-      std::memcpy(out_positions, positions.data(), positions.size() * sizeof(float4));
+      std::memcpy(out_positions, positions.data(), positions.size() * sizeof(float3));
       out_positions += positions.size();
     }
   }
@@ -1938,6 +2016,7 @@ static std::vector<BindingSpec> kernel_binding_specs(const NuruKernel kernel)
       break;
   }
   if (kernel_captures_shadow_tint(kernel)) {
+    specs.push_back({7, BK::SSBO});
     add_range(13, 3, BK::SSBO);
   }
   return specs;
@@ -2525,6 +2604,94 @@ static bool submission_end(NuruVKSubmission *submission, const bool wait)
   return success;
 }
 
+static bool submit_tlas_build_async(VkAccelerationStructureBuildGeometryInfoKHR &build_info,
+                                    const VkAccelerationStructureBuildRangeInfoKHR &range_info,
+                                    RTBuffer &instance_buffer,
+                                    VkAccelerationStructureKHR &r_tlas,
+                                    RTBuffer &r_tlas_buffer)
+{
+  VKDevice &device = VKBackend::get().device;
+  const uint32_t prim_count = range_info.primitiveCount;
+  VkAccelerationStructureBuildSizesInfoKHR size_info = {};
+  size_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+  device.functions.vkGetAccelerationStructureBuildSizesKHR(
+      device.vk_handle(),
+      VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+      &build_info,
+      &prim_count,
+      &size_info);
+  if (size_info.accelerationStructureSize == 0) {
+    rt_buffer_free(instance_buffer);
+    return false;
+  }
+  NuruVKSubmission *submission = submission_begin();
+  if (submission == nullptr) {
+    rt_buffer_free(instance_buffer);
+    return false;
+  }
+  submission->uniform_buffers.push_back(instance_buffer);
+  VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
+  RTBuffer tlas_buffer;
+  if (!rt_buffer_create(tlas_buffer,
+                        size_info.accelerationStructureSize,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        /*host_visible=*/false))
+  {
+    submission_destroy(submission);
+    return false;
+  }
+  VkAccelerationStructureCreateInfoKHR create_info = {};
+  create_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+  create_info.buffer = tlas_buffer.buffer;
+  create_info.offset = 0;
+  create_info.size = size_info.accelerationStructureSize;
+  create_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+  if (device.functions.vkCreateAccelerationStructureKHR(
+          device.vk_handle(), &create_info, nullptr, &tlas) != VK_SUCCESS)
+  {
+    rt_buffer_free(tlas_buffer);
+    submission_destroy(submission);
+    return false;
+  }
+  RTBuffer scratch;
+  if (!rt_scratch_buffer_create(scratch, size_info.buildScratchSize)) {
+    destroy_acceleration_structure(tlas, tlas_buffer);
+    submission_destroy(submission);
+    return false;
+  }
+  submission->uniform_buffers.push_back(scratch);
+  build_info.dstAccelerationStructure = tlas;
+  build_info.scratchData.deviceAddress = scratch.device_address;
+  const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range_info;
+  device.functions.vkCmdBuildAccelerationStructuresKHR(
+      submission->command_buffer, 1, &build_info, &range_ptr);
+  VkMemoryBarrier as_barrier = {};
+  as_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  as_barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  as_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                             VK_ACCESS_SHADER_READ_BIT;
+  device.functions.vkCmdPipelineBarrier(
+      submission->command_buffer,
+      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      0,
+      1,
+      &as_barrier,
+      0,
+      nullptr,
+      0,
+      nullptr);
+  if (!submission_end(submission, /*wait=*/false)) {
+    destroy_acceleration_structure(tlas, tlas_buffer);
+    return false;
+  }
+  r_tlas = tlas;
+  r_tlas_buffer = tlas_buffer;
+  return true;
+}
+
 static void transition_image_to_general(VkCommandBuffer command_buffer, VKTexture *texture)
 {
   VKDevice &device = VKBackend::get().device;
@@ -2897,7 +3064,6 @@ GPUHardwareRaytraceScene *raytrace_empty_scene()
                                    scene->shadow_alpha_buffer,
                                    scene->has_shadow_alpha) ||
       !build_triangle_normal_buffers({},
-                                     scene->triangle_normal_buffer,
                                      scene->triangle_smooth_normal_buffer,
                                      scene->triangle_normal_ranges) ||
       !build_triangle_normal_range_buffer(scene->triangle_normal_ranges,
@@ -3226,8 +3392,67 @@ bool raytrace_forward_bindings(GPUHardwareRaytraceScene &scene,
                                        scene.triangle_smooth_normal_buffer.size);
   r_bindings = {&*scene.forward_tlas, &*scene.forward_casters, &*scene.forward_uvs,
                 &*scene.forward_alpha, &*scene.forward_proxies, &*scene.forward_normal_ranges,
-                &*scene.forward_smooth_normals, scene.has_shadow_alpha};
+                &*scene.forward_smooth_normals, scene.shadow_geometry_flags()};
   return true;
+}
+
+static void populate_shared_mesh_terminator_data(const Mesh &mesh, SceneLocalGeometry &r_local)
+{
+  const Span<int3> corner_tris = mesh.corner_tris();
+  const Span<float3> positions = mesh.vert_positions();
+  const Span<int> corner_verts = mesh.corner_verts();
+  const bke::MeshNormalDomain norm_domain = mesh.normals_domain();
+  const Span<float3> vert_normals = (norm_domain == bke::MeshNormalDomain::Point) ?
+                                        mesh.vert_normals() :
+                                        Span<float3>();
+  const Span<float3> corner_normals = (norm_domain == bke::MeshNormalDomain::Corner) ?
+                                          mesh.corner_normals() :
+                                          Span<float3>();
+  const size_t triangle_count = size_t(corner_tris.size());
+  r_local.triangle_count = uint32_t(triangle_count);
+  r_local.triangle_positions.resize(triangle_count * 3);
+  r_local.triangle_smooth_normals.resize(triangle_count * 3);
+  threading::parallel_for(corner_tris.index_range(), 1024, [&](const IndexRange range) {
+    for (const int tri_index : range) {
+      const int3 &tri = corner_tris[tri_index];
+      const size_t corner = size_t(tri_index) * 3;
+      const int v0 = corner_verts[tri.x];
+      const int v1 = corner_verts[tri.y];
+      const int v2 = corner_verts[tri.z];
+      const float3 p0 = positions[v0];
+      const float3 p1 = positions[v1];
+      const float3 p2 = positions[v2];
+      r_local.triangle_positions[corner + 0] = p0;
+      r_local.triangle_positions[corner + 1] = p1;
+      r_local.triangle_positions[corner + 2] = p2;
+      float3 fallback = math::cross(p1 - p0, p2 - p0);
+      const float len_sq = math::length_squared(fallback);
+      fallback = len_sq > 1.0e-20f ? fallback / std::sqrt(len_sq) : float3(0.0f, 0.0f, 1.0f);
+      if (norm_domain == bke::MeshNormalDomain::Face) {
+        r_local.triangle_smooth_normals[corner + 0] = fallback;
+        r_local.triangle_smooth_normals[corner + 1] = fallback;
+        r_local.triangle_smooth_normals[corner + 2] = fallback;
+      }
+      else if (norm_domain == bke::MeshNormalDomain::Point) {
+        const int vs[3] = {v0, v1, v2};
+        for (int k = 0; k < 3; k++) {
+          const float3 n = vert_normals[vs[k]];
+          const float n_len_sq = math::length_squared(n);
+          r_local.triangle_smooth_normals[corner + k] =
+              n_len_sq > 1.0e-20f ? n / std::sqrt(n_len_sq) : fallback;
+        }
+      }
+      else {
+        const int corners[3] = {tri.x, tri.y, tri.z};
+        for (int k = 0; k < 3; k++) {
+          const float3 n = corner_normals[corners[k]];
+          const float n_len_sq = math::length_squared(n);
+          r_local.triangle_smooth_normals[corner + k] =
+              n_len_sq > 1.0e-20f ? n / std::sqrt(n_len_sq) : fallback;
+        }
+      }
+    }
+  });
 }
 
 GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntry> entries,
@@ -3266,37 +3491,192 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
 
   GPUHardwareRaytraceScene *scene = new GPUHardwareRaytraceScene();
   scene->local_geometry.reserve(entries.size());
+  scene->owns_blas.reserve(entries.size());
   int draw_buffer_blas_count = 0;
-  for (const GPUHardwareRaytraceSceneEntry &entry : entries) {
+  int shared_blas_count = 0;
+  int built_own_blas_count = 0;
+  std::vector<int> compact_indices;
+  for (const int entry_idx : entries.index_range()) {
+    const GPUHardwareRaytraceSceneEntry &entry = entries[entry_idx];
     SceneGeometryBuild geometry = scene_geometry_for_entry(entry);
-    SceneGeometryInput input;
-    const bool built = read_entry_geometry(entry, readback, input) &&
-                       build_entry_blas(input, geometry, blas_build_batch);
-    if (built) {
-      SceneLocalGeometry local = unpack_local_geometry(input, geometry.has_shadow_alpha);
-      cache_geometry_input(input, readback, local);
-      geometry.set_local_geometry(scene->local_geometry.emplace_back(std::move(local)));
-      draw_buffer_blas_count += geometry.blas_uses_draw_buffers;
+    if (entry.shared_blas != nullptr) {
+      const auto *vk_blas = static_cast<const gpu::VKBottomLevelAS *>(entry.shared_blas);
+      geometry.acceleration_structure = vk_blas->vk_acceleration_structure();
+      geometry.owns_blas = false;
+      geometry.blas_allow_update = false;
+      if (entry.needs_surface_normals && entry.shared_mesh != nullptr) {
+        SceneLocalGeometry local;
+        populate_shared_mesh_terminator_data(*entry.shared_mesh, local);
+        geometry.set_local_geometry(scene->local_geometry.emplace_back(std::move(local)));
+      }
+      else {
+        scene->local_geometry.emplace_back();
+      }
       scene->geometry_count++;
       scene->instance_count += int(geometry.instance_count);
+      shared_blas_count++;
     }
     else {
-      /* Keep a 1:1 placeholder slot. `raytrace_scene_update()` requires per-entry arrays so
-       * object transforms can refresh the TLAS instead of triggering a full scene rebuild
-       * every frame (interactive transforms were ~400 ms/frame without this). Null AS slots
-       * are skipped by the TLAS instance fill. */
-      geometry.instance_count = 0;
-      scene->local_geometry.emplace_back();
+      SceneGeometryInput input;
+      const bool built = read_entry_geometry(entry, readback, input) &&
+                         build_entry_blas(input, geometry, blas_build_batch);
+      if (built) {
+        SceneLocalGeometry local = unpack_local_geometry(
+            input, geometry.has_shadow_alpha, geometry.needs_surface_normals);
+        cache_geometry_input(input, readback, local);
+        geometry.set_local_geometry(scene->local_geometry.emplace_back(std::move(local)));
+        draw_buffer_blas_count += geometry.blas_uses_draw_buffers;
+        built_own_blas_count++;
+        if (!geometry.blas_allow_update) {
+          compact_indices.push_back(entry_idx);
+        }
+        scene->geometry_count++;
+        scene->instance_count += int(geometry.instance_count);
+      }
+      else {
+        /* Keep a 1:1 placeholder slot. `raytrace_scene_update()` requires per-entry arrays so
+         * object transforms can refresh the TLAS instead of triggering a full scene rebuild
+         * every frame (interactive transforms were ~400 ms/frame without this). Null AS slots
+         * are skipped by the TLAS instance fill. */
+        geometry.instance_count = 0;
+        scene->local_geometry.emplace_back();
+      }
     }
 
     scene->bottom_level_acceleration_structures.push_back(geometry.acceleration_structure);
     scene->bottom_level_buffers.push_back(geometry.acceleration_buffer);
+    scene->owns_blas.push_back(geometry.owns_blas);
     scene->normal_transforms.emplace_back(entry.object_to_world);
     built_geometry.push_back(geometry);
   }
   if (!commit_acceleration_structure_build_batch(blas_build_batch)) {
     delete scene;
     return nullptr;
+  }
+
+  if (!compact_indices.empty()) {
+    VKDevice &device = VKBackend::get().device;
+    if (device.functions.vkCreateQueryPool != nullptr &&
+        device.functions.vkDestroyQueryPool != nullptr &&
+        device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR != nullptr &&
+        device.functions.vkCmdCopyAccelerationStructureKHR != nullptr)
+    {
+      VkQueryPoolCreateInfo qp_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+      qp_info.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+      qp_info.queryCount = uint32_t(compact_indices.size());
+      VkQueryPool query_pool = VK_NULL_HANDLE;
+      if (device.functions.vkCreateQueryPool(device.vk_handle(), &qp_info, nullptr, &query_pool) ==
+          VK_SUCCESS)
+      {
+        std::vector<VkAccelerationStructureKHR> q_handles(compact_indices.size());
+        for (size_t k = 0; k < compact_indices.size(); k++) {
+          q_handles[k] = scene->bottom_level_acceleration_structures[compact_indices[k]];
+        }
+        VkCommandBuffer q_cmd = raytrace_command_buffer_alloc();
+        if (q_cmd != VK_NULL_HANDLE) {
+          device.functions.vkCmdResetQueryPool(q_cmd, query_pool, 0, uint32_t(q_handles.size()));
+          device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR(
+              q_cmd,
+              uint32_t(q_handles.size()),
+              q_handles.data(),
+              VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+              query_pool,
+              0);
+          if (raytrace_command_buffer_submit_and_wait(q_cmd)) {
+            std::vector<VkDeviceSize> c_sizes(compact_indices.size(), 0);
+            device.functions.vkGetQueryPoolResults(
+                device.vk_handle(),
+                query_pool,
+                0,
+                uint32_t(c_sizes.size()),
+                c_sizes.size() * sizeof(VkDeviceSize),
+                c_sizes.data(),
+                sizeof(VkDeviceSize),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            struct CompactItem {
+              int slot;
+              VkAccelerationStructureKHR new_as;
+              RTBuffer new_buf;
+              VkDeviceSize old_size;
+              VkDeviceSize new_size;
+            };
+            std::vector<CompactItem> items;
+            for (size_t k = 0; k < compact_indices.size(); k++) {
+              const int slot = compact_indices[k];
+              const VkDeviceSize old_size = scene->bottom_level_buffers[slot].size;
+              const VkDeviceSize new_size = c_sizes[k];
+              if (new_size == 0 || new_size >= old_size) {
+                continue;
+              }
+              RTBuffer new_buf;
+              if (!rt_buffer_create(new_buf,
+                                    new_size,
+                                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                    false))
+              {
+                continue;
+              }
+              VkAccelerationStructureCreateInfoKHR ci = {
+                  VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+              ci.buffer = new_buf.buffer;
+              ci.size = new_size;
+              ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+              VkAccelerationStructureKHR new_as = VK_NULL_HANDLE;
+              if (device.functions.vkCreateAccelerationStructureKHR(
+                      device.vk_handle(), &ci, nullptr, &new_as) != VK_SUCCESS)
+              {
+                rt_buffer_free(new_buf);
+                continue;
+              }
+              items.push_back({slot, new_as, new_buf, old_size, new_size});
+            }
+            if (!items.empty()) {
+              VkCommandBuffer c_cmd = raytrace_command_buffer_alloc();
+              if (c_cmd != VK_NULL_HANDLE) {
+                for (const CompactItem &item : items) {
+                  VkCopyAccelerationStructureInfoKHR copy_info = {
+                      VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                  copy_info.src = scene->bottom_level_acceleration_structures[item.slot];
+                  copy_info.dst = item.new_as;
+                  copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                  device.functions.vkCmdCopyAccelerationStructureKHR(c_cmd, &copy_info);
+                }
+                const bool ok = raytrace_command_buffer_submit_and_wait(c_cmd);
+                uint64_t saved = 0;
+                for (CompactItem &item : items) {
+                  if (ok) {
+                    destroy_acceleration_structure(
+                        scene->bottom_level_acceleration_structures[item.slot],
+                        scene->bottom_level_buffers[item.slot]);
+                    scene->bottom_level_acceleration_structures[item.slot] = item.new_as;
+                    scene->bottom_level_buffers[item.slot] = item.new_buf;
+                    built_geometry[item.slot].acceleration_structure = item.new_as;
+                    built_geometry[item.slot].acceleration_buffer = item.new_buf;
+                    saved += item.old_size - item.new_size;
+                  }
+                  else {
+                    destroy_acceleration_structure(item.new_as, item.new_buf);
+                  }
+                }
+                if (perf_logging_enabled && saved > 0) {
+                  std::fprintf(stderr,
+                               "EEVEE HWRT perf blas_compact count=%zu saved_MB=%.1f\n",
+                               items.size(),
+                               double(saved) / (1024.0 * 1024.0));
+                }
+              }
+              else {
+                for (CompactItem &item : items) {
+                  destroy_acceleration_structure(item.new_as, item.new_buf);
+                }
+              }
+            }
+          }
+        }
+        device.functions.vkDestroyQueryPool(device.vk_handle(), query_pool, nullptr);
+      }
+    }
   }
 
   if (r_stats != nullptr) {
@@ -3328,7 +3708,6 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
                                    scene->shadow_alpha_buffer,
                                    scene->has_shadow_alpha) ||
       !build_triangle_normal_buffers(built_geometry,
-                                     scene->triangle_normal_buffer,
                                      scene->triangle_smooth_normal_buffer,
                                      scene->triangle_normal_ranges) ||
       !build_triangle_local_position_buffer(built_geometry,
@@ -3347,10 +3726,11 @@ GPUHardwareRaytraceScene *raytrace_scene_build(Span<GPUHardwareRaytraceSceneEntr
     const double elapsed_ms = (BLI_time_now_seconds() - build_start_time) * 1000.0;
     std::fprintf(stderr,
                  "EEVEE HWRT perf rt_scene_build geometries=%d instances=%d built_blas=%d "
-                 "elapsed_ms=%.2f draw_buffer_blas=%d\n",
+                 "shared_blas=%d elapsed_ms=%.2f draw_buffer_blas=%d\n",
                  scene->geometry_count,
                  scene->instance_count,
-                 scene->geometry_count,
+                 built_own_blas_count,
+                 shared_blas_count,
                  elapsed_ms,
                  draw_buffer_blas_count);
   }
@@ -3387,6 +3767,7 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   for (const int i : entries.index_range()) {
     SceneGeometryBuild geometry = scene_geometry_for_entry(entries[i]);
     geometry.acceleration_structure = scene->bottom_level_acceleration_structures[i];
+    geometry.owns_blas = i < int(scene->owns_blas.size()) ? scene->owns_blas[i] : true;
     geometry.set_local_geometry(scene->local_geometry[i]);
     updated_geometry.push_back(geometry);
   }
@@ -3397,14 +3778,43 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     SceneLocalGeometry geometry;
     bool replace_blas;
     bool positions_changed;
+    bool swap_shared_blas = false;
   };
   std::vector<LocalGeometryChange> changes;
-  changes.reserve(update_params.rebuild_blas_indices.size());
+  changes.reserve(update_params.rebuild_blas_indices.size() +
+                  update_params.update_shared_blas_indices.size());
   std::vector<int> dirty_normals;
   bool blas_changed = false;
   bool triangle_layout_changed = false;
   bool positions_changed = false;
   bool shadow_uvs_changed = false;
+  if (!update_params.update_shared_blas_indices.is_empty()) {
+    for (const int index : update_params.update_shared_blas_indices) {
+      if (!entries.index_range().contains(index) || entries[index].shared_blas == nullptr) {
+        continue;
+      }
+      SceneGeometryBuild &geometry = updated_geometry[index];
+      const auto *vk_blas = static_cast<const gpu::VKBottomLevelAS *>(entries[index].shared_blas);
+      const VkAccelerationStructureKHR new_as = vk_blas->vk_acceleration_structure();
+      const bool handle_swapped = (new_as != geometry.acceleration_structure);
+      geometry.acceleration_structure = new_as;
+      geometry.owns_blas = false;
+      blas_changed = true;
+      if (geometry.needs_surface_normals && entries[index].shared_mesh != nullptr) {
+        SceneLocalGeometry local;
+        populate_shared_mesh_terminator_data(*entries[index].shared_mesh, local);
+        const SceneLocalGeometry &cached = scene->local_geometry[index];
+        triangle_layout_changed |= (local.triangle_count != cached.triangle_count);
+        positions_changed = true;
+        dirty_normals.push_back(index);
+        changes.push_back({index, std::move(local), false, true, handle_swapped});
+        geometry.set_local_geometry(changes.back().geometry);
+      }
+      else if (handle_swapped) {
+        changes.push_back({index, SceneLocalGeometry{}, false, false, true});
+      }
+    }
+  }
   auto free_replacements = [&]() {
     for (const LocalGeometryChange &change : changes) {
       if (change.replace_blas) {
@@ -3462,7 +3872,9 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
         entry.unchanged = updated_geometry[index].acceleration_structure != VK_NULL_HANDLE &&
                           entry.input.equals(scene->local_geometry[index]);
         if (!entry.unchanged) {
-          entry.local = unpack_local_geometry(entry.input, updated_geometry[index].has_shadow_alpha);
+          entry.local = unpack_local_geometry(entry.input,
+                                              updated_geometry[index].has_shadow_alpha,
+                                              updated_geometry[index].needs_surface_normals);
         }
       }
     });
@@ -3487,9 +3899,15 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
       }
       SceneGeometryInput &input = entry.input;
       SceneLocalGeometry &local = entry.local;
-      const bool entry_positions_changed = local.triangle_positions != cached.triangle_positions;
-      const bool entry_normals_changed = local.triangle_normals != cached.triangle_normals ||
-                                         local.triangle_smooth_normals != cached.triangle_smooth_normals;
+      const bool entry_positions_changed =
+          geometry.needs_surface_normals ?
+              (local.triangle_positions != cached.triangle_positions) :
+              (local.triangle_count != cached.triangle_count ||
+               !input.positions.equals(cached.positions));
+      const bool entry_normals_changed =
+          geometry.needs_surface_normals &&
+          (local.triangle_count != cached.triangle_count ||
+           local.triangle_smooth_normals != cached.triangle_smooth_normals);
       const bool entry_uvs_changed = local.triangle_shadow_uvs != cached.triangle_shadow_uvs;
       const bool replace_blas = valid != had_blas || entry_positions_changed ||
                                 input.indices != cached.indices;
@@ -3523,8 +3941,9 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
         local.blas_update_layout = cached.blas_update_layout;
       }
       blas_changed |= replace_blas;
-      triangle_layout_changed |= local.triangle_normals.size() != cached.triangle_normals.size();
-      positions_changed |= entry_positions_changed;
+      triangle_layout_changed |= geometry.needs_surface_normals &&
+                                 (local.triangle_count != cached.triangle_count);
+      positions_changed |= geometry.needs_surface_normals && entry_positions_changed;
       shadow_uvs_changed |= entry_uvs_changed;
       if (entry_normals_changed) {
         dirty_normals.push_back(index);
@@ -3532,7 +3951,10 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
       if (valid) {
         cache_geometry_input(input, readback, local);
       }
-      changes.push_back({index, std::move(local), replace_blas, entry_positions_changed});
+      changes.push_back({index,
+                         std::move(local),
+                         replace_blas,
+                         geometry.needs_surface_normals && entry_positions_changed});
       geometry.set_local_geometry(changes.back().geometry);
     }
     const double submit_start = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
@@ -3580,11 +4002,19 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     dirty_normals.erase(std::unique(dirty_normals.begin(), dirty_normals.end()), dirty_normals.end());
   }
 
+  const bool async_retire_update = update_params.rebuild_blas_indices.is_empty();
+  if (update_tlas && !update_params.update_shared_blas_indices.is_empty()) {
+    /* Flush PT's render-graph BLAS builds/refits so the timeline semaphore orders them
+     * strictly before this external HWRT TLAS build submission. */
+    GPU_flush();
+  }
   const double tlas_start = perf_logging_enabled ? BLI_time_now_seconds() : 0.0;
   VkAccelerationStructureKHR new_tlas = VK_NULL_HANDLE;
   RTBuffer new_tlas_buffer;
   if (update_tlas) {
-    if (!build_top_level_acceleration_structure(updated_geometry, new_tlas, new_tlas_buffer)) {
+    if (!build_top_level_acceleration_structure(
+            updated_geometry, new_tlas, new_tlas_buffer, false, async_retire_update))
+    {
       free_replacements();
       return false;
     }
@@ -3598,18 +4028,46 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   RTBuffer new_shadow_uvs;
   RTBuffer new_shadow_alpha;
   bool has_shadow_alpha = false;
-  RTBuffer new_triangle_normals;
   RTBuffer new_triangle_smooth_normals;
   RTBuffer new_triangle_local_positions;
   RTBuffer new_triangle_normal_ranges;
   RTBuffer new_shadow_object_transforms;
+  auto retire_resource = [&](VkAccelerationStructureKHR as, RTBuffer &buf) {
+    if (as != VK_NULL_HANDLE || buf.buffer != VK_NULL_HANDLE) {
+      scene->retired_resources.push_back({as, buf, 4});
+      buf = {};
+    }
+  };
+  auto tick_retired = [&](bool force_free) {
+    size_t write = 0;
+    for (size_t i = 0; i < scene->retired_resources.size(); i++) {
+      GPUHardwareRaytraceScene::RetiredResource &item = scene->retired_resources[i];
+      if (!force_free) {
+        item.frames_left--;
+      }
+      if (force_free || item.frames_left <= 0) {
+        if (item.as != VK_NULL_HANDLE) {
+          destroy_acceleration_structure(item.as, item.buf);
+        }
+        else {
+          rt_buffer_free(item.buf);
+        }
+      }
+      else {
+        if (write != i) {
+          scene->retired_resources[write] = item;
+        }
+        write++;
+      }
+    }
+    scene->retired_resources.resize(write);
+  };
   auto cleanup_news = [&]() {
     destroy_acceleration_structure(new_tlas, new_tlas_buffer);
     rt_buffer_free(new_proxy);
     rt_buffer_free(new_shadow_casters);
     rt_buffer_free(new_shadow_uvs);
     rt_buffer_free(new_shadow_alpha);
-    rt_buffer_free(new_triangle_normals);
     rt_buffer_free(new_triangle_smooth_normals);
     rt_buffer_free(new_triangle_local_positions);
     rt_buffer_free(new_triangle_normal_ranges);
@@ -3641,24 +4099,34 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     return false;
   }
   std::vector<TriangleNormalRangeRecord> new_ranges;
-  if (triangle_layout_changed &&
+  const bool replace_normal_buffers =
+      triangle_layout_changed ||
+      (async_retire_update && (!dirty_normals.empty() || positions_changed));
+  if (replace_normal_buffers &&
       (!build_triangle_normal_buffers(
-           updated_geometry, new_triangle_normals, new_triangle_smooth_normals, new_ranges) ||
+           updated_geometry, new_triangle_smooth_normals, new_ranges) ||
        !build_triangle_local_position_buffer(updated_geometry, new_triangle_local_positions) ||
-       !build_triangle_normal_range_buffer(new_ranges, new_triangle_normal_ranges)))
+       (triangle_layout_changed &&
+        !build_triangle_normal_range_buffer(new_ranges, new_triangle_normal_ranges))))
   {
     cleanup_news();
     return false;
   }
 
   if (update_tlas || update_params.update_material_data ||
-      update_shadow_casters || update_transforms || triangle_layout_changed ||
+      update_shadow_casters || update_transforms || replace_normal_buffers ||
       !dirty_normals.empty() || positions_changed)
   {
-    /* Wait before releasing buffers or overwriting ranges that pending draws can still read. */
-    collect_finished_submissions(true);
-    if (scene->forward_tlas) {
-      GPU_finish();
+    if (async_retire_update) {
+      collect_finished_submissions(false);
+      tick_retired(false);
+    }
+    else {
+      /* Wait before releasing buffers or overwriting ranges that pending draws can still read. */
+      collect_finished_submissions(true);
+      if (scene->forward_tlas) {
+        GPU_finish();
+      }
     }
     if (VKBackend::get().device.submission_failed()) {
       cleanup_news();
@@ -3666,27 +4134,27 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     }
   }
 
-  if (!triangle_layout_changed) {
+  if (!replace_normal_buffers) {
     threading::parallel_for(IndexRange(dirty_normals.size()), 1, [&](const IndexRange range) {
       for (const int i : range) {
         const SceneGeometryBuild &geometry = updated_geometry[dirty_normals[i]];
         write_entry_world_normals(geometry,
                                   scene->triangle_normal_ranges[geometry.user_id],
-                                  scene->triangle_normal_buffer,
                                   scene->triangle_smooth_normal_buffer);
       }
     });
     for (const LocalGeometryChange &change : changes) {
       if (change.positions_changed) {
         const SceneGeometryBuild &geometry = updated_geometry[change.index];
-        const Span<float4> positions = geometry.triangle_local_positions;
-        const size_t offset = size_t(scene->triangle_normal_ranges[geometry.user_id].offset) * 3;
-        auto *out = static_cast<float4 *>(scene->triangle_local_position_buffer.mapped);
-        std::memcpy(out + offset, positions.data(), positions.size() * sizeof(float4));
+        const Span<float3> positions = geometry.triangle_local_positions;
+        if (!positions.is_empty()) {
+          const size_t offset = size_t(scene->triangle_normal_ranges[geometry.user_id].offset) * 3;
+          auto *out = static_cast<float3 *>(scene->triangle_local_position_buffer.mapped);
+          std::memcpy(out + offset, positions.data(), positions.size() * sizeof(float3));
+        }
       }
     }
-    if ((!dirty_normals.empty() && (!rt_buffer_flush(scene->triangle_normal_buffer) ||
-                                    !rt_buffer_flush(scene->triangle_smooth_normal_buffer))) ||
+    if ((!dirty_normals.empty() && !rt_buffer_flush(scene->triangle_smooth_normal_buffer)) ||
         (positions_changed && !rt_buffer_flush(scene->triangle_local_position_buffer)))
     {
       /* Eevee discards the scene cache after an update failure, including these ranges. */
@@ -3696,7 +4164,13 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
   }
 
   if (update_tlas) {
-    destroy_acceleration_structure(scene->top_level_acceleration_structure, scene->top_level_buffer);
+    if (async_retire_update) {
+      retire_resource(scene->top_level_acceleration_structure, scene->top_level_buffer);
+    }
+    else {
+      destroy_acceleration_structure(scene->top_level_acceleration_structure,
+                                     scene->top_level_buffer);
+    }
     scene->top_level_acceleration_structure = new_tlas;
     scene->top_level_buffer = new_tlas_buffer;
   }
@@ -3705,39 +4179,90 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     const int i = change.index;
     if (change.replace_blas) {
       const SceneGeometryBuild &geometry = updated_geometry[i];
-      destroy_acceleration_structure(scene->bottom_level_acceleration_structures[i],
-                                     scene->bottom_level_buffers[i]);
+      if (i >= int(scene->owns_blas.size()) || scene->owns_blas[i]) {
+        destroy_acceleration_structure(scene->bottom_level_acceleration_structures[i],
+                                       scene->bottom_level_buffers[i]);
+      }
       scene->bottom_level_acceleration_structures[i] = geometry.acceleration_structure;
       scene->bottom_level_buffers[i] = geometry.acceleration_buffer;
+      if (i < int(scene->owns_blas.size())) {
+        scene->owns_blas[i] = true;
+      }
+    }
+    else if (change.swap_shared_blas) {
+      if (i >= int(scene->owns_blas.size()) || scene->owns_blas[i]) {
+        if (async_retire_update) {
+          retire_resource(scene->bottom_level_acceleration_structures[i],
+                          scene->bottom_level_buffers[i]);
+        }
+        else {
+          destroy_acceleration_structure(scene->bottom_level_acceleration_structures[i],
+                                         scene->bottom_level_buffers[i]);
+        }
+      }
+      scene->bottom_level_acceleration_structures[i] =
+          updated_geometry[i].acceleration_structure;
+      scene->bottom_level_buffers[i] = {};
+      if (i < int(scene->owns_blas.size())) {
+        scene->owns_blas[i] = false;
+      }
     }
   }
 
   if (update_transforms) {
-    rt_buffer_free(scene->shadow_object_transform_buffer);
+    if (async_retire_update) {
+      retire_resource(VK_NULL_HANDLE, scene->shadow_object_transform_buffer);
+    }
+    else {
+      rt_buffer_free(scene->shadow_object_transform_buffer);
+    }
     scene->shadow_object_transform_buffer = new_shadow_object_transforms;
   }
   if (update_params.update_material_data) {
-    rt_buffer_free(scene->material_proxy_buffer);
+    if (async_retire_update) {
+      retire_resource(VK_NULL_HANDLE, scene->material_proxy_buffer);
+    }
+    else {
+      rt_buffer_free(scene->material_proxy_buffer);
+    }
     scene->material_proxy_buffer = new_proxy;
     update_shadow_geometry_metadata(*scene, updated_geometry);
   }
   if (update_shadow_casters) {
-    rt_buffer_free(scene->shadow_caster_buffer);
-    rt_buffer_free(scene->shadow_uv_buffer);
-    rt_buffer_free(scene->shadow_alpha_buffer);
+    if (async_retire_update) {
+      retire_resource(VK_NULL_HANDLE, scene->shadow_caster_buffer);
+      retire_resource(VK_NULL_HANDLE, scene->shadow_uv_buffer);
+      retire_resource(VK_NULL_HANDLE, scene->shadow_alpha_buffer);
+    }
+    else {
+      rt_buffer_free(scene->shadow_caster_buffer);
+      rt_buffer_free(scene->shadow_uv_buffer);
+      rt_buffer_free(scene->shadow_alpha_buffer);
+    }
     scene->shadow_caster_buffer = new_shadow_casters;
     scene->shadow_uv_buffer = new_shadow_uvs;
     scene->shadow_alpha_buffer = new_shadow_alpha;
     scene->has_shadow_alpha = has_shadow_alpha;
   }
-  if (triangle_layout_changed) {
-    rt_buffer_free(scene->triangle_normal_buffer);
-    rt_buffer_free(scene->triangle_smooth_normal_buffer);
-    rt_buffer_free(scene->triangle_local_position_buffer);
-    rt_buffer_free(scene->triangle_normal_range_buffer);
-    scene->triangle_normal_buffer = new_triangle_normals;
+  if (replace_normal_buffers) {
+    if (async_retire_update) {
+      retire_resource(VK_NULL_HANDLE, scene->triangle_smooth_normal_buffer);
+      retire_resource(VK_NULL_HANDLE, scene->triangle_local_position_buffer);
+    }
+    else {
+      rt_buffer_free(scene->triangle_smooth_normal_buffer);
+      rt_buffer_free(scene->triangle_local_position_buffer);
+    }
     scene->triangle_smooth_normal_buffer = new_triangle_smooth_normals;
     scene->triangle_local_position_buffer = new_triangle_local_positions;
+  }
+  if (triangle_layout_changed) {
+    if (async_retire_update) {
+      retire_resource(VK_NULL_HANDLE, scene->triangle_normal_range_buffer);
+    }
+    else {
+      rt_buffer_free(scene->triangle_normal_range_buffer);
+    }
     scene->triangle_normal_range_buffer = new_triangle_normal_ranges;
     scene->triangle_normal_ranges = std::move(new_ranges);
   }
@@ -3747,7 +4272,9 @@ bool raytrace_scene_update(GPUHardwareRaytraceScene *scene,
     }
   }
   for (LocalGeometryChange &change : changes) {
-    scene->local_geometry[change.index] = std::move(change.geometry);
+    if (change.replace_blas || change.positions_changed || !change.swap_shared_blas) {
+      scene->local_geometry[change.index] = std::move(change.geometry);
+    }
   }
   scene->geometry_count = geometry_count;
   scene->instance_count = instance_count;
@@ -3886,6 +4413,13 @@ bool raytrace_scene_shadow_batch_end(GPUHardwareRaytraceScene *scene)
 static bool bind_shadow_tint_capture(KernelArgs &args,
                                       const GPUHardwareRaytraceShadowTintCapture &tint)
 {
+  BufferBinding bounds_binding;
+  if (!storage_buffer_binding(
+          bounds_binding, 7u, tint.indirect_bounds ? tint.indirect_bounds : tint.count))
+  {
+    return false;
+  }
+  args.ssbos.push_back(bounds_binding);
   for (const auto &[binding, buffer] : {
            std::pair{13u, tint.hits}, std::pair{14u, tint.rays}, std::pair{15u, tint.count}})
   {
@@ -3932,9 +4466,8 @@ bool raytrace_scene_trace_directional_shadow(
   const uint32_t classify_flags = uint32_t(params.classify_shadow) |
                                   (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
                                   (params.use_receiver_surface_depth ? 4u : 0u);
-  uniforms.shadow_options = uint4(params.shadow_link_mask, classify_flags,
-                                  uint32_t(scene->has_shadow_alpha) |
-                                      (scene->has_transmissive_shadow_geometry ? 2u : 0u));
+  uniforms.shadow_options = uint4(
+      params.shadow_link_mask, classify_flags, scene->shadow_geometry_flags());
 
   KernelArgs args;
   args.uniforms_data = &uniforms;
@@ -3956,7 +4489,8 @@ bool raytrace_scene_trace_directional_shadow(
   }
   args.ssbos.push_back(sunlight_binding);
   args.ssbos.push_back(rt_buffer_binding(3, scene->material_proxy_buffer));
-  args.ssbos.push_back(rt_buffer_binding(4, scene->triangle_normal_buffer));
+  /* Binding 4 (flat triangle normals) is unused; reuse proxy buffer as dummy descriptor. */
+  args.ssbos.push_back(rt_buffer_binding(4, scene->material_proxy_buffer));
   args.ssbos.push_back(rt_buffer_binding(5, scene->triangle_smooth_normal_buffer));
   args.ssbos.push_back(rt_buffer_binding(6, scene->triangle_normal_range_buffer));
 
@@ -3977,12 +4511,20 @@ bool raytrace_scene_trace_directional_shadow(
       44, params.shadow_overlap_tx ? params.shadow_overlap_tx : params.shadow_visibility_tx, true));
 
   const bool capture_tint = params.tint.hits != nullptr;
+  const bool use_indirect_bounds = capture_tint && params.tint.indirect_dispatch != nullptr &&
+                                   params.tint.indirect_bounds != nullptr;
   const int2 extent = capture_tint ? params.tint.extent : params.full_resolution;
   if (capture_tint) {
     uniforms.tint_rect = int4(params.tint.offset, params.tint.extent);
-    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity, 0, 0);
+    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity,
+                                use_indirect_bounds ? 1 : 0, 0);
     if (!bind_shadow_tint_capture(args, params.tint)) {
       return false;
+    }
+    if (use_indirect_bounds) {
+      gpu::VKStorageBuffer *indirect = gpu::unwrap(params.tint.indirect_dispatch);
+      indirect->ensure_allocated();
+      args.indirect_buffer = indirect->vk_handle();
     }
   }
   args.group_count = int3((std::max(extent.x, 1) + 7) / 8,
@@ -4025,7 +4567,8 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
   args.tlas = scene->top_level_acceleration_structure;
 
   args.ssbos.push_back(rt_buffer_binding(2, scene->material_proxy_buffer));
-  args.ssbos.push_back(rt_buffer_binding(3, scene->triangle_normal_buffer));
+  /* Binding 3 (flat triangle normals) is unused; reuse proxy buffer as dummy descriptor. */
+  args.ssbos.push_back(rt_buffer_binding(3, scene->material_proxy_buffer));
   args.ssbos.push_back(rt_buffer_binding(4, scene->triangle_smooth_normal_buffer));
   args.ssbos.push_back(rt_buffer_binding(5, scene->triangle_normal_range_buffer));
 
@@ -4045,9 +4588,16 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
   args.images.push_back(storage_binding(
       44, params.shadow_overlap_tx ? params.shadow_overlap_tx : params.shadow_visibility_tx, true));
 
+  const bool use_indirect_bounds = capture_tint && params.tint.indirect_dispatch != nullptr &&
+                                   params.tint.indirect_bounds != nullptr;
   if (capture_tint) {
     if (!bind_shadow_tint_capture(args, params.tint)) {
       return false;
+    }
+    if (use_indirect_bounds) {
+      gpu::VKStorageBuffer *indirect = gpu::unwrap(params.tint.indirect_dispatch);
+      indirect->ensure_allocated();
+      args.indirect_buffer = indirect->vk_handle();
     }
   }
   /* Each Z slice writes a distinct visibility layer. Keep different screen bounds
@@ -4096,16 +4646,16 @@ bool raytrace_scene_trace_local_shadow(GPUHardwareRaytraceScene *scene,
     const uint32_t classify_flags = uint32_t(params.classify_shadow) |
                                     (params.shadow_overlap_tx != nullptr ? 2u : 0u) |
                                     (params.use_receiver_surface_depth ? 4u : 0u);
-    uniforms.shadow_options = uint4(light.shadow_link_mask, classify_flags,
-                                    uint32_t(scene->has_shadow_alpha) |
-                                        (scene->has_transmissive_shadow_geometry ? 2u : 0u));
+    uniforms.shadow_options = uint4(
+        light.shadow_link_mask, classify_flags, scene->shadow_geometry_flags());
     uniforms.receiver_params = float4(0.0f,
                                      std::clamp(params.shadow_transparency, 0.0f, 1.0f),
                                      scene->shadow_terminator_max_cutoff,
                                      params.world_position_receiver ? 3.0f :
                                      params.use_prepass_receiver ? (params.prepass_normal_tx ? 1.0f : 2.0f) : 0.0f);
     uniforms.tint_rect = rect;
-    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity, 0, 0);
+    uniforms.tint_params = int4(params.tint.samples, params.tint.hit_capacity,
+                                use_indirect_bounds ? 1 : 0, 0);
   }
   return submit();
 }
@@ -4176,6 +4726,15 @@ GPUHardwareRaytraceScene::~GPUHardwareRaytraceScene()
     shadow_batch_submission = nullptr;
   }
   gpu::vulkan::collect_finished_submissions(true);
+  for (RetiredResource &item : retired_resources) {
+    if (item.as != VK_NULL_HANDLE) {
+      destroy_acceleration_structure(item.as, item.buf);
+    }
+    else {
+      rt_buffer_free(item.buf);
+    }
+  }
+  retired_resources.clear();
   destroy_acceleration_structure(top_level_acceleration_structure, top_level_buffer);
   rt_buffer_free(material_proxy_buffer);
   rt_buffer_free(shadow_caster_buffer);
@@ -4183,11 +4742,13 @@ GPUHardwareRaytraceScene::~GPUHardwareRaytraceScene()
   rt_buffer_free(shadow_alpha_buffer);
   rt_buffer_free(raycast_attribute_buffer);
   rt_buffer_free(shadow_object_transform_buffer);
-  rt_buffer_free(triangle_normal_buffer);
   rt_buffer_free(triangle_smooth_normal_buffer);
   rt_buffer_free(triangle_local_position_buffer);
   rt_buffer_free(triangle_normal_range_buffer);
   for (size_t i = 0; i < bottom_level_acceleration_structures.size(); i++) {
+    if (i < owns_blas.size() && !owns_blas[i]) {
+      continue;
+    }
     RTBuffer &buffer = bottom_level_buffers[i];
     destroy_acceleration_structure(bottom_level_acceleration_structures[i], buffer);
   }

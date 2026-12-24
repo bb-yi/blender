@@ -129,8 +129,12 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
                            float2(hit_uniform.uniform_buf.film.render_extent);
       const float2 delta = float2(pixel.x * edge2.y - pixel.y * edge2.x,
                                   edge1.x * pixel.y - edge1.y * pixel.x) / determinant;
-      barycentric += float3(-delta.x - delta.y, delta);
-      sd.barycentric_coords = barycentric.yz;
+      /* Edge-on triangles can remain orthogonal in screen space while one edge collapses near
+       * zero length, blowing up the barycentric differential and forcing the top mip level. */
+      if (max(abs(delta.x), max(abs(delta.y), abs(delta.x + delta.y))) <= 1.0f) {
+        barycentric += float3(-delta.x - delta.y, delta);
+        sd.barycentric_coords = barycentric.yz;
+      }
     }
   }
   if (interpolate_position) {

@@ -33,7 +33,7 @@ layout(binding = 1) uniform accelerationStructureEXT scene;
 layout(scalar, binding = 2) readonly buffer B2 { float world_sunlight_direction[]; };
 layout(scalar, binding = 3) readonly buffer B3 { HardwareMaterialProxy material_proxies[]; };
 layout(scalar, binding = 4) readonly buffer B4 { vec4 triangle_normals[]; };
-layout(scalar, binding = 5) readonly buffer B5 { vec4 triangle_smooth_normals[]; };
+layout(scalar, binding = 5) readonly buffer B5 { uint triangle_smooth_normals[]; };
 layout(scalar, binding = 6) readonly buffer B6 { TriangleNormalRange triangle_normal_ranges[]; };
 
 layout(binding = 16) uniform sampler2D depth_tx;

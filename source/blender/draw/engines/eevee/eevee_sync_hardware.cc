@@ -273,7 +273,8 @@ static Vector<const bNode *> linked_shader_nodes_from_surface(const blender::Mat
   return nodes;
 }
 
-static HardwareMaterialProxy material_hardware_proxy(const blender::Material *blender_mat)
+static HardwareMaterialProxy material_hardware_proxy(const blender::Material *blender_mat,
+                                                     const bool allow_linear_shadow_alpha = false)
 {
   HardwareMaterialProxy proxy;
   if (blender_mat == nullptr || blender_mat->nodetree == nullptr) {
@@ -347,7 +348,7 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
       proxy.dynamic_shadow_alpha = inferred_socket_float_is_dynamic(alpha, inferencer);
       if (direct && proxy.dynamic_shadow_alpha) {
         proxy.shadow_alpha = shadow_alpha_texture(alpha);
-        if (!proxy.shadow_alpha.nearest) {
+        if (!allow_linear_shadow_alpha && !proxy.shadow_alpha.nearest) {
           proxy.shadow_alpha = {};
         }
       }
@@ -622,6 +623,31 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
           blender_mat :
           nullptr;
 
+  auto mat_reads_hwrt_shadow = [](GPUMaterial *mat) -> bool {
+    if (mat == nullptr) {
+      return false;
+    }
+    const eGPUMaterialNPRFeature npr_shadows = GPU_MAT_NPR_SHADOW_STABLE |
+                                               GPU_MAT_NPR_SHADOW_TEMPORAL |
+                                               GPU_MAT_NPR_SHADOW_SOFT;
+    if (GPU_material_flag_get(mat,
+                              GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
+                                  GPU_MATFLAG_GLSL_SHADOW_ACCESS | GPU_MATFLAG_SHADER_TO_RGBA |
+                                  GPU_MATFLAG_NPR_FOREACH_LIGHT) ||
+        GPU_material_principled_npr_v2_has(mat) ||
+        (GPU_material_npr_features_get(mat) & npr_shadows) != 0)
+    {
+      return true;
+    }
+    gpu::Shader *shader = GPU_material_get_shader(mat);
+    return shader != nullptr &&
+           (GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0 ||
+            GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0);
+  };
+  const bool hardware_shadow_receiver =
+      (blender_mat && blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD) ||
+      mat_reads_hwrt_shadow(gpumat) || mat_reads_hwrt_shadow(material.npr.gpumat);
+
   /* 5.2 batches object instances into a resource range. Nuru's single object matrix cannot
    * describe that range: retain one entry and replay handle per actual instance. */
   for (const int instance : IndexRange(ob_handle.instances_count())) {
@@ -642,6 +668,12 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
          casts_shadow,
          visible_raycast,
          false,
+         hardware_shadow_receiver,
+         true,
+         nullptr,
+         0,
+         0,
+         nullptr,
          {},
          material.ray_shadow,
          raycast_alpha_material});
@@ -655,11 +687,29 @@ void SyncModule::resolve_shadow_materials()
   if (pending_shadow_materials_.is_empty() || !inst_.raytracing.use_hardware_shadows()) {
     return;
   }
+  const bool pt_enabled = inst_.path_tracing.enabled();
   for (const PendingShadowMaterial &pending : pending_shadow_materials_) {
     GPUMaterial *gpu_material = pending.material;
     blender::Material *material = GPU_material_get_material(gpu_material);
     HardwareRaytraceSceneEntry &first = hardware_raytrace_scene_entries_[pending.instances.first()];
-    HardwareMaterialProxy proxy = material_hardware_proxy(material);
+    HardwareMaterialProxy proxy = material_hardware_proxy(material, pt_enabled);
+    if (pt_enabled && proxy.shadow_alpha.image == nullptr) {
+      const PathTracingModule::ShadowProxyHint hint =
+          inst_.path_tracing.material_shadow_proxy_hint(material);
+      if (hint.valid && !hint.has_ray_surface) {
+        proxy.color_alpha = hint.color_alpha;
+        proxy.params = float4(hint.roughness, hint.metallic, hint.transmission, hint.ior);
+        proxy.flags &= ~(GPU_HARDWARE_RAYTRACE_THIN_WALLED |
+                         GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
+                         GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA);
+        if (hint.thin_walled) {
+          proxy.flags |= GPU_HARDWARE_RAYTRACE_THIN_WALLED;
+        }
+        proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
+        proxy.dynamic_shadow_alpha = false;
+        proxy.dynamic_shadow_tint = false;
+      }
+    }
     GPUMaterial *replay = shadow_replay_material(inst_, gpu_material, proxy, !first.is_sculpt);
     const uint64_t hash = gpu_material_runtime_hash(replay ? replay : gpu_material);
     for (const int index : pending.instances) {
@@ -709,6 +759,9 @@ void SyncModule::finalize_hardware_raytrace_scene_entries()
       entry.raycast_only_alpha = entry.shadow_alpha.image != nullptr;
     }
     entry.raycast_alpha_material = nullptr;
+    const bool needs_terminator = entry.shadow_terminator_geometry_offset > 0.0f &&
+                                  (!inst_.path_tracing.enabled() || entry.hardware_shadow_receiver);
+    entry.needs_surface_normals = raycast || needs_terminator;
     entry.raycast_batch_id = raycast && entry.visible_raycast && !entry.is_sculpt ?
                                  raycast_batch_ids_.lookup_default(entry.batch, 0) :
                                  0;
@@ -721,7 +774,195 @@ void SyncModule::finalize_hardware_raytrace_scene_entries()
         get_default_hash(entry.material_runtime_hash,
                          entry.casts_shadow,
                          entry.visible_raycast,
+                         entry.needs_surface_normals,
                          entry.shadow_blocker_set,
+                         entry.raycast_batch_id));
+  }
+}
+
+void SyncModule::bind_shared_pathtracing_blases()
+{
+  if (!inst_.path_tracing.enabled() || !inst_.raytracing.use_hardware_shadows() ||
+      inst_.raytracing.use_hardware_raycast() || inst_.raytracing.use_pt_hardware_shadows() ||
+      hardware_raytrace_scene_entries_.is_empty())
+  {
+    return;
+  }
+
+  constexpr uint32_t non_opaque_flags = GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
+                                        GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA |
+                                        GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL;
+  auto is_opaque_shadow_material = [&](const GPUHardwareRaytraceShadowMaterial &m) {
+    return m.params.z <= 1e-3f && m.color_alpha.w >= 1.0f && (m.flags & non_opaque_flags) == 0u;
+  };
+  struct Group {
+    Vector<int, 4> indices;
+    const Object *ob = nullptr;
+    uint32_t blocker_set = 0;
+    GPUHardwareRaytraceShadowMaterial shadow_material;
+    bool is_opaque = false;
+    int sum_tris = 0;
+    bool any_needs_normals = false;
+    bool eligible = true;
+    int reject_reason = 0;
+  };
+  int rej_cast = 0, rej_alpha = 0, rej_tint = 0, rej_trans = 0, rej_ca = 0, rej_flags = 0;
+  int rej_bset = 0, rej_blas = 0, rej_tris = 0;
+  Map<ObjectKey, Group> groups;
+  for (const int i : hardware_raytrace_scene_entries_.index_range()) {
+    const HardwareRaytraceSceneEntry &entry = hardware_raytrace_scene_entries_[i];
+    if (entry.batch == nullptr || entry.hit_eval_object == nullptr ||
+        entry.hit_eval_object->type != OB_MESH)
+    {
+      continue;
+    }
+    Group &g = groups.lookup_or_add(entry.object_key, Group{});
+    if (g.indices.is_empty()) {
+      g.ob = entry.hit_eval_object;
+      g.blocker_set = entry.shadow_blocker_set;
+      g.shadow_material = entry.shadow_material;
+      g.is_opaque = is_opaque_shadow_material(entry.shadow_material);
+    }
+    g.indices.append(i);
+    g.any_needs_normals |= entry.needs_surface_normals;
+    int reason = 0;
+    if (!entry.casts_shadow || entry.is_sculpt) {
+      reason = 1;
+    }
+    else if (entry.shadow_alpha.image != nullptr) {
+      reason = 2;
+    }
+    else if (entry.shadow_tint_material != nullptr) {
+      reason = 3;
+    }
+    else if ((entry.shadow_material.flags & non_opaque_flags) != 0u) {
+      reason = 6;
+    }
+    else if (entry.shadow_blocker_set != g.blocker_set) {
+      reason = 7;
+    }
+    else if (!(g.is_opaque && is_opaque_shadow_material(entry.shadow_material)) &&
+             !(entry.shadow_material == g.shadow_material))
+    {
+      reason = (entry.shadow_material.params.z != g.shadow_material.params.z) ? 4 : 5;
+    }
+    if (reason != 0) {
+      if (g.eligible) {
+        g.eligible = false;
+        g.reject_reason = reason;
+      }
+      continue;
+    }
+    int tris = 0;
+    if (entry.batch->elem != nullptr) {
+      tris = int(entry.batch->elem->index_len_get() / 3u);
+    }
+    else if (entry.batch->verts[0] != nullptr) {
+      tris = int(entry.batch->verts[0]->vertex_len / 3u);
+    }
+    g.sum_tris += tris;
+  }
+
+  Vector<bool> remove(hardware_raytrace_scene_entries_.size(), false);
+  bool changed = false;
+  int shared_groups = 0;
+  int shared_tris = 0;
+  int shared_normal_groups = 0;
+  for (const auto &item : groups.items()) {
+    const Group &g = item.value;
+    if (!g.eligible || g.indices.is_empty()) {
+      switch (g.reject_reason) {
+        case 1: rej_cast++; break;
+        case 2: rej_alpha++; break;
+        case 3: rej_tint++; break;
+        case 4: rej_trans++; break;
+        case 5: rej_ca++; break;
+        case 6: rej_flags++; break;
+        case 7: rej_bset++; break;
+        default: break;
+      }
+      continue;
+    }
+    int pt_tris = 0;
+    uint64_t pt_update_sync = 0;
+    const Mesh *pt_mesh = nullptr;
+    const gpu::BottomLevelAS *pt_blas = inst_.path_tracing.shared_blas_for_object(
+        g.ob, &pt_tris, &pt_update_sync, &pt_mesh);
+    if (pt_blas == nullptr || pt_blas->handle_id() == 0 || pt_tris <= 0 ||
+        (g.any_needs_normals && pt_mesh == nullptr))
+    {
+      rej_blas++;
+      continue;
+    }
+    if (g.sum_tris != pt_tris) {
+      rej_tris++;
+      continue;
+    }
+    HardwareRaytraceSceneEntry &first = hardware_raytrace_scene_entries_[g.indices[0]];
+    first.needs_surface_normals = g.any_needs_normals;
+    first.shared_blas = pt_blas;
+    first.shared_blas_handle = pt_blas->handle_id();
+    first.shared_blas_update_sync = pt_update_sync;
+    first.shared_mesh = g.any_needs_normals ? pt_mesh : nullptr;
+    for (int k = 1; k < g.indices.size(); k++) {
+      remove[g.indices[k]] = true;
+    }
+    changed = true;
+    shared_groups++;
+    shared_tris += pt_tris;
+    if (g.any_needs_normals) {
+      shared_normal_groups++;
+    }
+  }
+
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf(
+        "PTDBG hwrt_shared_blas groups=%d normal_groups=%d tris=%d remaining=%d "
+        "rej(cast=%d alpha=%d tint=%d trans=%d ca=%d flags=%d bset=%d blas=%d tris=%d)\n",
+        shared_groups,
+        shared_normal_groups,
+        shared_tris,
+        int(hardware_raytrace_scene_entries_.size()) -
+            int(std::count(remove.begin(), remove.end(), true)),
+        rej_cast,
+        rej_alpha,
+        rej_tint,
+        rej_trans,
+        rej_ca,
+        rej_flags,
+        rej_bset,
+        rej_blas,
+        rej_tris);
+  }
+  if (!changed) {
+    return;
+  }
+  int write = 0;
+  for (const int i : hardware_raytrace_scene_entries_.index_range()) {
+    if (!remove[i]) {
+      if (write != i) {
+        hardware_raytrace_scene_entries_[write] = std::move(hardware_raytrace_scene_entries_[i]);
+      }
+      write++;
+    }
+  }
+  hardware_raytrace_scene_entries_.resize(write);
+
+  hardware_raytrace_scene_signature_ = 0;
+  for (const HardwareRaytraceSceneEntry &entry : hardware_raytrace_scene_entries_) {
+    hardware_raytrace_scene_signature_ = get_default_hash(
+        hardware_raytrace_scene_signature_,
+        entry.object_key.hash(),
+        entry.batch,
+        entry.material_slot,
+        entry.is_sculpt,
+        get_default_hash(entry.material_runtime_hash,
+                         entry.casts_shadow,
+                         entry.visible_raycast,
+                         entry.needs_surface_normals,
+                         get_default_hash(entry.shared_blas_handle,
+                                          entry.shared_blas_update_sync,
+                                          entry.shadow_blocker_set),
                          entry.raycast_batch_id));
   }
 }

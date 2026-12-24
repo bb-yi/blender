@@ -294,6 +294,19 @@ class RayTraceModule {
   draw::StorageScratchBuffer<uint, 4> material_shadow_heads_{"Shadow.MaterialHitIndex"};
   draw::StorageArrayBuffer<uint, 4> material_shadow_count_{"Shadow.MaterialHitCount"};
   draw::StorageArrayBuffer<HardwareShadowTintRay, 1> material_shadow_ray_{"Shadow.MaterialHitRay"};
+  Map<uint64_t, bool> material_shadow_zero_confirmed_;
+  size_t material_shadow_tint_count_ = 0;
+  draw::StorageArrayBuffer<uint, 4, true> material_shadow_async_count_[6] = {
+      {"Shadow.MaterialAsyncCount0"},
+      {"Shadow.MaterialAsyncCount1"},
+      {"Shadow.MaterialAsyncCount2"},
+      {"Shadow.MaterialAsyncCount3"},
+      {"Shadow.MaterialAsyncCount4"},
+      {"Shadow.MaterialAsyncCount5"}};
+  bool material_shadow_async_in_flight_[6] = {};
+  uint64_t material_shadow_async_pass_[6] = {};
+  int material_shadow_async_cursor_ = 0;
+  void poll_async_material_shadow_counts();
   GPUHardwareRaytraceScene *hardware_forward_empty_scene_ = nullptr;
   GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
@@ -360,12 +373,28 @@ class RayTraceModule {
   DispatchIndirectBuf shadow_tint_hit_dispatch_ = {"Shadow.TintHitDispatch"};
   DispatchIndirectBuf shadow_tint_resolve_dispatch_ = {"Shadow.TintResolveDispatch"};
   draw::StorageArrayBuffer<uint, 16, true> shadow_tint_tile_overflow_ = {"Shadow.TintTileOverflow"};
+  draw::StorageArrayBuffer<int4, 1, true> shadow_tint_bounds_buf_ = {"Shadow.TintBounds"};
+  draw::StorageArrayBuffer<uint, 4, true> shadow_tint_bounds_overflow_ = {
+      "Shadow.TintBoundsOverflow"};
+  DispatchIndirectBuf shadow_tint_trace_dispatch_ = {"Shadow.TintTraceDispatch"};
+  draw::PassSimple shadow_tint_bounds_ps_ = {"Shadow.TintBounds"};
+  draw::StorageArrayBuffer<uint, 16, true> shadow_tint_overflow_ring_[6] = {
+      {"Shadow.TintOverflow0"},
+      {"Shadow.TintOverflow1"},
+      {"Shadow.TintOverflow2"},
+      {"Shadow.TintOverflow3"},
+      {"Shadow.TintOverflow4"},
+      {"Shadow.TintOverflow5"}};
+  bool shadow_tint_overflow_in_flight_[6] = {};
+  int shadow_tint_overflow_cursor_ = 0;
+  int shadow_tint_force_sync_frames_ = 0;
   draw::PassSimple shadow_tint_dispatch_ps_ = {"Shadow.TintDispatch"};
   draw::PassSimple shadow_tint_count_ps_ = {"Shadow.TintCount"};
   draw::PassSimple shadow_tint_compact_ps_ = {"Shadow.TintCompact"};
   draw::PassSimple shadow_tint_resolve_ps_ = {"Shadow.TintResolve"};
 
   Texture shadow_tint_overlap_dummy_ = {"Shadow.TintOverlapDummy"};
+  void poll_async_shadow_tint_overflows();
   void evaluate_shadow_tint(View &view,
                             gpu::Texture *depth,
                             gpu::Texture *visibility,
@@ -376,7 +405,9 @@ class RayTraceModule {
                             float saturation,
                             int tile_index = -1,
                             bool reuse_passes = false,
-                            gpu::Texture *overlap = nullptr);
+                            gpu::Texture *overlap = nullptr,
+                            bool use_indirect_bounds = false,
+                            gpu::StorageBuf **overflow_buf = nullptr);
 
  public:
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};
@@ -390,6 +421,10 @@ class RayTraceModule {
   {
     return has_hardware_raycast_;
   }
+  bool has_material_shadow_shaders() const
+  {
+    return !material_shadow_shaders_.is_empty();
+  }
   bool hardware_shadows_requested() const { return hardware_shadows_requested_; }
   const std::string &hardware_shadow_error() const { return hardware_shadow_error_; }
   void report_hardware_shadow_error(const char *reason);
@@ -397,12 +432,29 @@ class RayTraceModule {
   {
     return use_raytracing_ && hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support();
   }
+  bool use_pt_hardware_shadows() const;
   bool material_hardware_shadows_supported() const;
   void resolve_shadow_backend();
   void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
                                  gpu::VertBuf *positions, ResourceHandle handle);
-  template<typename Pass> void submit_material_pass(Pass &pass, View &view, bool depth_test = true);
+  template<typename Pass>
+  void submit_material_pass(Pass &pass, View &view, bool depth_test = true, uint64_t pass_key = 0);
   void bind_hardware_material_scene(PassMain::Sub &pass, GPUMaterial *material);
+  void bind_hardware_shadow_replay(PassSimple &pass);
+  void submit_volume_scatter_pass(View &view, PassSimple &pass, int3 grid_size, int depth_start = 0);
+  template<typename Pass> void bind_hardware_scene(Pass &pass, bool use_shadows)
+  {
+    pass.bind_tlas("hardware_scene_as", &hardware_forward_bindings_.tlas);
+    pass.bind_ssbo("hardware_scene_instances", &hardware_forward_bindings_.casters);
+    pass.bind_ssbo("hardware_scene_uvs", &hardware_forward_bindings_.uvs);
+    pass.bind_ssbo("hardware_scene_alpha", &hardware_forward_bindings_.alpha);
+    if (use_shadows) {
+      pass.bind_ssbo("forward_shadow_proxies", &hardware_forward_bindings_.proxies);
+      pass.push_constant("forward_shadow_options", &hardware_forward_shadow_options_);
+      pass.push_constant("forward_shadow_samples", &hardware_forward_shadow_samples_);
+      pass.push_constant("forward_shadow_frame", &hardware_forward_shadow_frame_);
+    }
+  }
   void resolve_hardware_material_demand();
   void prepare_hardware_material_scene();
   void add_forward_receiver(GPUMaterial *material, gpu::Batch *batch, ResourceHandleRange range);
@@ -483,9 +535,9 @@ class RayTraceModule {
    * Needs uniform_data.push_update() to be called afterward to take effect.
    */
   void thickness_parameters_setup(const float4x4 &winmat, const int2 extent);
+  void free_hardware_rt_scene_cache();
 
  private:
-  void free_hardware_rt_scene_cache();
   void invalidate_sorted_hardware_scene_entries_cache();
   const Vector<HardwareRaytraceSceneEntry> &current_sorted_hardware_scene_entries(
       uint64_t sync_generation);

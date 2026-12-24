@@ -761,6 +761,7 @@ static void ntree_shader_weight_tree_invert(bNodeTree *ntree, bNode *output_node
             case SH_NODE_EMISSION:
             case SH_NODE_HOLDOUT:
             case SH_NODE_PRINCIPLED_NPR:
+            case SH_NODE_CUSTOM_NPR_SURFACE:
             case SH_NODE_NPR_SURFACE_DIFFUSION:
             case SH_NODE_LIGHT_ACCUMULATION:
             case SH_NODE_SUBSURFACE_SCATTERING:
@@ -818,6 +819,7 @@ static bool closure_node_filter(const bNode *node)
     case SH_NODE_EMISSION:
     case SH_NODE_HOLDOUT:
     case SH_NODE_PRINCIPLED_NPR:
+            case SH_NODE_CUSTOM_NPR_SURFACE:
     case SH_NODE_NPR_SURFACE_DIFFUSION:
     case SH_NODE_SUBSURFACE_SCATTERING:
     case SH_NODE_VOLUME_ABSORPTION:

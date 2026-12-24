@@ -58,15 +58,120 @@ struct UnpackResources {
       (srt.pathtracing_data.pt_pad1 > 0u) ? srt.pathtracing_data.pt_pad1 : uint(res.x),
       (srt.pathtracing_data.pt_pad2 > 0u) ? srt.pathtracing_data.pt_pad2 : uint(res.y));
   const float2 uv_trace = (float2(px) + 0.5f) / float2(res);
-  const int2 src_px = clamp(int2(floor(uv_trace * float2(full_res))), int2(0), full_res - 1);
-  const float2 uv_src = (float2(src_px) + 0.5f) / float2(full_res);
+  const bool is_scaled = (res.x != full_res.x || res.y != full_res.y);
+  const bool is_refraction_layer = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
   const ViewMatrices view = views.get(0);
   const float3 ro = view.point_screen_to_world(float3(uv_trace, 0.0f));
-  const float raw_d = texelFetch(srt.in_depth_tx, src_px, 0).r;
+  const float3 p_mid_trace = view.point_screen_to_world(float3(uv_trace, 0.999f));
+  const float3 ray_dir_trace_raw = p_mid_trace - ro;
+  const float3 ray_dir_trace = (dot(ray_dir_trace_raw, ray_dir_trace_raw) > 1e-12f) ?
+                                   normalize(ray_dir_trace_raw) :
+                                   float3(0.0f, 0.0f, -1.0f);
+
+  int2 src_px = clamp(int2(floor(uv_trace * float2(full_res))), int2(0), full_res - 1);
+  float raw_d = texelFetch(srt.in_depth_tx, src_px, 0).r;
+  bool has_pre_hit = false;
+  float3 pre_wp = float3(0.0f);
+  float pre_hit_t = 0.0f;
+  uint pre_inst_id = 0xFFFFFFFFu;
+  uint pre_prim_idx = 0xFFFFFFFFu;
+
+  if (is_scaled) {
+    /* 在 uv_trace 上直接求精确主交点，并在周围 2x2 全分辨率 G-Buffer 像素中挑选深度最匹配的 texel，
+     * 彻底消除 50%/67%/75%/AUTO 模式下的 +0.5 full-res px 偏心与轮廓抖动。 */
+    const int2 b_px = clamp(int2(floor(uv_trace * float2(full_res) - 0.5f)), int2(0), full_res - 1);
+    bool any_geo = false;
+    bool any_sky = false;
+    float min_t = 1.0e30f;
+    float max_t = 0.0f;
+    for (int dy = 0; dy <= 1; dy++) {
+      for (int dx = 0; dx <= 1; dx++) {
+        const int2 cand = clamp(b_px + int2(dx, dy), int2(0), full_res - 1);
+        const float cd = texelFetch(srt.in_depth_tx, cand, 0).r;
+        if (cd > 0.0f) {
+          any_geo = true;
+          const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
+          const float3 cand_ro = view.point_screen_to_world(float3(cuv, 0.0f));
+          const float3 cand_wp = view.point_screen_to_world(float3(cuv, reverse_z::read(cd)));
+          const float ct = length(cand_wp - cand_ro);
+          min_t = min(min_t, ct);
+          max_t = max(max_t, ct);
+        }
+        else {
+          any_sky = true;
+        }
+      }
+    }
+    if (any_geo) {
+      float t_q_min = 1e-4f;
+      float t_q_max = 1.0e20f;
+      if (is_refraction_layer) {
+        const float tol_r = view.is_perspective() ? max(0.015f, max_t * 0.005f) :
+                                                    max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+        t_q_min = max(1e-4f, min_t - tol_r);
+        t_q_max = max_t + tol_r;
+      }
+      if (t_q_min < t_q_max) {
+        rayQuery sq;
+        rayQueryInitialize(sq, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro, t_q_min, ray_dir_trace, t_q_max);
+        while (rayQueryProceed(sq)) {
+        }
+        if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
+          has_pre_hit = true;
+          const float qt = rayQueryGetIntersectionT(sq, true);
+          pre_wp = ro + ray_dir_trace * qt;
+          pre_hit_t = qt;
+          pre_inst_id = rayQueryGetIntersectionInstanceCustomIndex(sq, true);
+          pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(sq, true);
+
+          const float pre_vz = view.point_world_to_view(pre_wp).z;
+          float best_err = 1.0e30f;
+          for (int dy = 0; dy <= 1; dy++) {
+            for (int dx = 0; dx <= 1; dx++) {
+              const int2 cand = clamp(b_px + int2(dx, dy), int2(0), full_res - 1);
+              const float cd = texelFetch(srt.in_depth_tx, cand, 0).r;
+              if (cd > 0.0f) {
+                const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
+                const float3 cand_wp = view.point_screen_to_world(float3(cuv, reverse_z::read(cd)));
+                const float err = abs(view.point_world_to_view(cand_wp).z - pre_vz);
+                if (err < best_err) {
+                  best_err = err;
+                  src_px = cand;
+                  raw_d = cd;
+                }
+              }
+            }
+          }
+        }
+        else if (any_sky) {
+          raw_d = 0.0f;
+        }
+      }
+      else if (any_sky) {
+        raw_d = 0.0f;
+      }
+    }
+    else {
+      raw_d = 0.0f;
+    }
+  }
+
+  const float2 uv_src = (float2(src_px) + 0.5f) / float2(full_res);
   const gbuffer::Layers gbuf = gbuf_reader.read_layers(src_px);
   const float3 sky_or_em = max(texelFetch(srt.in_emission_tx, src_px, 0).rgb, float3(0.0f));
 
   if (raw_d <= 0.0f || gbuf.header.is_empty()) {
+    if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+      imageStore(srt.out_pos_t_img, px, float4(0.0f, 0.0f, 0.0f, -1.0f));
+      imageStore(srt.out_motion_img, px, float4(0.0f, 0.0f, 0.0f, 1.0e10f));
+      PathTracingAux sky_aux;
+      sky_aux.diff_factor = float4(0.0f);
+      sky_aux.spec_factor = float4(0.0f);
+      sky_aux.emission = float4(0.0f, 0.0f, 0.0f, -1.0f);
+      sky_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, -1.0f);
+      srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
+      return;
+    }
     const float3 far_wp = view.point_screen_to_world(float3(uv_trace, 1.0f));
     const float3 sky_dir = (length(far_wp - ro) > 1e-6f) ? normalize(far_wp - ro) :
                                                            float3(0.0f, 0.0f, -1.0f);
@@ -104,20 +209,23 @@ struct UnpackResources {
   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
   const bool need_snap = true;
 
-  const float3 ro_snap = view.point_screen_to_world(float3(uv_src, 0.0f));
-  const float3 wp_approx = view.point_screen_to_world(float3(uv_src, reverse_z::read(raw_d)));
+  const float3 ro_snap = view.point_screen_to_world(float3(uv_trace, 0.0f));
+  const float3 wp_approx = view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
   const float t_approx = length(wp_approx - ro_snap);
   float3 wp = wp_approx;
   float hit_t = t_approx;
   uint snapped_inst_id = 0xFFFFFFFFu;
   uint snapped_prim_idx = 0xFFFFFFFFu;
-  if (need_snap) {
-    /* 必须沿 uv_src 而不是 uv_trace 抓点，防止 75%/67%/50% 下越过墙角/门框缝隙打到墙背面造成漏光细线 */
-    const float3 p_mid = view.point_screen_to_world(float3(uv_src, 0.999f));
-    const float3 ray_dir_raw = p_mid - ro_snap;
-    const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
-                               normalize(ray_dir_raw) :
-                               float3(0.0f, 0.0f, -1.0f);
+  if (has_pre_hit) {
+    /* 上方 2x2 深度匹配已拿到精确主交点，直接复用并跳过重复 snap_q */
+    wp = pre_wp;
+    hit_t = pre_hit_t;
+    snapped_inst_id = pre_inst_id;
+    snapped_prim_idx = pre_prim_idx;
+  }
+  else if (need_snap) {
+    /* 沿 uv_trace 抓点，消除 50%/67%/75% 下 uv_src 恒定 +0.5 full-res px 偏心抖动 */
+    const float3 ray_dir = ray_dir_trace;
     /* Orthographic depth is linear. Distance from the near plane depends on the
      * viewport clip range, not on distance to the subject. */
     const float tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :

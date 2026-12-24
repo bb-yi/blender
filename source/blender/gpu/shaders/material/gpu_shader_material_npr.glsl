@@ -263,7 +263,7 @@ void FOREACH_LIGHT_END(float dummy)
 #endif
 
 [[node]]
-void npr_image_sample_view(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
+void npr_image_sample_view(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, false);
@@ -284,12 +284,10 @@ void npr_image_sample_view(TextureHandle image, float2 offset, [[resource_table]
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
-  value = color.r;
-  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_texel(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
+void npr_image_sample_texel(TextureHandle image, float2 offset, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval(kg, sd, image, offset.xy, true);
@@ -310,12 +308,10 @@ void npr_image_sample_texel(TextureHandle image, float2 offset, [[resource_table
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
-  value = color.r;
-  data_vector = color.rgb;
 }
 
 [[node]]
-void npr_image_sample_uv(TextureHandle image, float2 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha, float &value, float3 &data_vector)
+void npr_image_sample_uv(TextureHandle image, float2 uv, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float4 &color, float &alpha)
 {
 #if (defined(NPR_SHADER) || defined(MAT_FILTER)) && defined(GPU_FRAGMENT_SHADER)
   color = TextureHandle_eval_uv(kg, sd, image, uv.xy);
@@ -336,8 +332,6 @@ void npr_image_sample_uv(TextureHandle image, float2 uv, [[resource_table]] Kern
   color = float4(0.0f);
   alpha = 0.0f;
 #endif
-  value = color.r;
-  data_vector = color.rgb;
 }
 
 [[node]]

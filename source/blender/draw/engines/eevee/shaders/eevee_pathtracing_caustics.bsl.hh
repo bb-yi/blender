@@ -34,6 +34,16 @@ float3 c_safe_norm(float3 v, float3 fb)
   return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
 }
 
+float3 c_unpack_oct_normal(uint packed_normal)
+{
+  const float2 p = unpackSnorm2x16(packed_normal);
+  float3 n = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
+  if (n.z < 0.0f) {
+    n.xy = (1.0f - abs(n.yx)) * float2(n.x >= 0.0f ? 1.0f : -1.0f, n.y >= 0.0f ? 1.0f : -1.0f);
+  }
+  return c_safe_norm(n, float3(0.0f, 0.0f, 1.0f));
+}
+
 uint c_hash(uint x)
 {
   x ^= x >> 16u;
@@ -494,13 +504,15 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     const float3x3 om = float3x3(
         inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
     const float3x3 nm = transpose(inverse(om));
-    const float3 gn = c_safe_norm(nm * prim.normal, float3(0.0f, 0.0f, 1.0f));
+    const float3 gn = c_safe_norm(nm * c_unpack_oct_normal(prim.normal_packed),
+                                  float3(0.0f, 0.0f, 1.0f));
     const bool front = dot(gn, cur_dir) < 0.0f;
     const float3 off_n = front ? gn : -gn;
     const float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
     const float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
-    float3 sn = c_safe_norm((nm * prim.normal0) * b3.x + (nm * prim.normal1) * b3.y +
-                                (nm * prim.normal2) * b3.z,
+    float3 sn = c_safe_norm((nm * c_unpack_oct_normal(prim.normal0_packed)) * b3.x +
+                                (nm * c_unpack_oct_normal(prim.normal1_packed)) * b3.y +
+                                (nm * c_unpack_oct_normal(prim.normal2_packed)) * b3.z,
                             gn);
     if (dot(sn, gn) < 0.0f) {
       sn = -sn;

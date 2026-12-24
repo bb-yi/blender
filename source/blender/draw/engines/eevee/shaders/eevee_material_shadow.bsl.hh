@@ -140,7 +140,7 @@ struct MaterialShadowQuery {
       rayQueryInitialize(query,
                          hardware.scene.hardware_scene_as,
                          linked ? gpu_RayFlagsNoOpaque : gpu_RayFlagsNone,
-                         0x01u,
+                         (uint(hardware.forward_shadow_options.y) & 4u) != 0u ? 0x03u : 0x01u,
                          origin,
                          minimum,
                          direction,

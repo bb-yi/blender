@@ -4,6 +4,8 @@
 
 #include <cmath>
 
+#include "BKE_material.hh"
+#include "BLI_time.hh"
 #include "GPU_batch.hh"
 #include "GPU_capabilities.hh"
 #include "GPU_framebuffer.hh"
@@ -42,6 +44,11 @@ GPUMaterial *PathTracingModule::surface_shader_get(blender::Material *material)
   if (status == GPU_MAT_SUCCESS) {
     if (!skip_sync_ && GPU_material_flag_get(shader, GPU_MATFLAG_VIEW_DEPENDENT)) {
       entry->view_dependent = true;
+      const uint32_t mat_uid = material->id.orig_id ? material->id.orig_id->session_uid :
+                                                      material->id.session_uid;
+      if (PersistentMaterialEntry *pers = persistent_material_cache_.lookup_ptr(mat_uid)) {
+        pers->entry.view_dependent = true;
+      }
     }
     inst_.manager->register_material_resources(shader);
     return shader;
@@ -70,7 +77,7 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
       if (!obj) {
         continue;
       }
-      const ObjectGeometry *geometry = geometry_.lookup_ptr(obj->mesh);
+      const ObjectGeometry *geometry = geometry_.lookup_ptr(obj->geom_key);
       if (!geometry || slot >= geometry->material_triangles.size()) {
         continue;
       }
@@ -101,12 +108,29 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
   }
   const int count_instances = std::min<int>(handle.instances_count(),
                                             instances_.size() - sync_mesh_instance_);
+  const bool geom_updated = (geometry.geometry_update_sync == sync_id_);
+  const blender::Material *slot_mat = inst_.materials.material_override ?
+                                          inst_.materials.material_override :
+                                          BKE_object_material_get_eval(handle.object, slot + 1);
+  const SyncedMaterialEntry *mat_entry = slot_mat ? synced_material_cache_.lookup_ptr(slot_mat) :
+                                                    nullptr;
+  const bool mat_dirty = mat_entry && mat_entry->material_dirty;
+  const bool ob_dirty = geom_updated || mat_dirty ||
+                        ((handle.recalc &
+                          (ID_RECALC_GEOMETRY | ID_RECALC_TRANSFORM | ID_RECALC_SHADING)) != 0);
   for (const int i : IndexRange(count_instances)) {
     const uint index = instances_[sync_mesh_instance_ + i].material_offset + slot;
     if (index >= materials_.size() || !materials_[index].surface_grid.z) {
       continue;
     }
-    surface_batches_.append({batch, material, handle.res_handle.sub_handle(i).index(), index, count});
+    surface_batches_.append({batch,
+                             material,
+                             handle.res_handle.sub_handle(i).index(),
+                             index,
+                             count,
+                             draw::ObjectKey(handle, i),
+                             slot,
+                             !ob_dirty});
   }
 }
 
@@ -117,6 +141,11 @@ static constexpr uint surface_extent = 4096;
 
 void PathTracingModule::allocate_surfaces()
 {
+  if (surface_batches_.is_empty()) {
+    prev_surface_alloc_.clear();
+    surface_cache_valid_ = true;
+    surface_global_dirty_ = false;
+  }
   /* Reserve one sample for every triangle before distributing the rest. Small objects at
    * the start of the sync must not starve all later materials of their texture data. */
   uint64_t minimum = 0;
@@ -180,7 +209,12 @@ void PathTracingModule::allocate_surfaces()
     offset += entry.triangles * sides * (grid.y * (grid.y + 1u) / 2u);
   }
   BLI_assert(offset <= capacity);
-  surface_samples_.resize(std::max(1u, offset));
+  const int64_t target_size = std::max<int64_t>(1, int64_t(offset));
+  if (target_size != prev_surface_samples_size_) {
+    surface_global_dirty_ = true;
+  }
+  surface_samples_.resize(target_size);
+  prev_surface_samples_size_ = target_size;
 }
 
 void PathTracingModule::evaluate_surfaces(draw::View &view)
@@ -188,17 +222,82 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
   if (surface_batches_.is_empty()) {
     return;
   }
+  const CameraData &cam = inst_.camera.data_get();
+  const bool view_changed =
+      !has_surface_view_ || cam.viewmat != last_surface_viewmat_ ||
+      cam.winmat != last_surface_winmat_ || cam.uv_scale != last_surface_uv_scale_ ||
+      cam.uv_bias != last_surface_uv_bias_ ||
+      inst_.film.film_extent_get() != last_surface_film_extent_ ||
+      inst_.film.render_extent_original_get() != last_surface_render_extent_;
+  const bool view_only_refresh = refresh_view_surfaces_;
+  Vector<const SurfaceBatch *> batches_to_draw;
+  batches_to_draw.reserve(surface_batches_.size());
+  int skipped_count = 0;
+  if (!view_only_refresh) {
+    Map<SurfaceCacheKey, CachedSurfaceAlloc> next_alloc;
+    next_alloc.reserve(surface_batches_.size());
+    for (const SurfaceBatch &entry : surface_batches_) {
+      const uint4 grid = materials_[entry.material_index].surface_grid;
+      if (!grid.y) {
+        continue;
+      }
+      const SurfaceCacheKey key{entry.object_key, entry.slot};
+      next_alloc.add_overwrite(key, {grid, entry.triangles, entry.material});
+      const bool can_skip = surface_cache_valid_ && !surface_global_dirty_ &&
+                            entry.is_static_clean &&
+                            !((grid.z & PT_SURFACE_VIEW_DEPENDENT) && view_changed);
+      if (can_skip) {
+        if (const CachedSurfaceAlloc *prev = prev_surface_alloc_.lookup_ptr(key)) {
+          if (prev->grid == grid && prev->triangles == entry.triangles &&
+              prev->material == entry.material)
+          {
+            skipped_count++;
+            continue;
+          }
+        }
+      }
+      batches_to_draw.append(&entry);
+    }
+    prev_surface_alloc_ = std::move(next_alloc);
+  }
+  else {
+    for (const SurfaceBatch &entry : surface_batches_) {
+      const uint4 grid = materials_[entry.material_index].surface_grid;
+      if (!grid.y) {
+        continue;
+      }
+      batches_to_draw.append(&entry);
+    }
+  }
+  if (batches_to_draw.is_empty()) {
+    if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+      printf("PTDBG surfaces mode=%s drawn=0 skipped=%d total=%d\n",
+             view_only_refresh ? "view" : "sync",
+             skipped_count,
+             int(surface_batches_.size()));
+    }
+    if (!view_only_refresh) {
+      surface_cache_valid_ = true;
+      surface_global_dirty_ = false;
+    }
+    refresh_view_surfaces_ = false;
+    surface_batches_.clear();
+    return;
+  }
+
   /* The framebuffer has no attachments. A 2x2 derivative quad per sample needs
    * additional raster space, but the triangular sample storage stays unchanged. */
   const int extent = has_view_dependent_surfaces_ ? 2 * surface_extent : surface_extent;
   bool topology_changed = false;
+  int drawn_count = 0;
   gpu::FrameBuffer *previous = GPU_framebuffer_active_get();
   surface_fb_.ensure(GPU_ATTACHMENT_NONE);
   surface_fb_.ensure(int2(extent));
   surface_pass_.init();
   surface_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
   surface_pass_.framebuffer_set(&surface_fb_);
-  for (const SurfaceBatch &entry : surface_batches_) {
+  for (const SurfaceBatch *entry_ptr : batches_to_draw) {
+    const SurfaceBatch &entry = *entry_ptr;
     const uint4 grid = materials_[entry.material_index].surface_grid;
     if (!grid.y) {
       continue;
@@ -212,6 +311,7 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
       inst_.info_append_i18n("PT material batch differs from traced geometry");
       continue;
     }
+    drawn_count++;
     surface_pass_.material_set(*inst_.manager, entry.material, false, inst_.anisotropic_filtering);
     surface_pass_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
     surface_pass_.bind_resources(inst_.uniform_data);
@@ -248,14 +348,22 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
   if (topology_changed) {
     material_buf_.push_update();
   }
-  surface_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
-  surface_fb_.bind();
-  GPU_framebuffer_viewport_set(surface_fb_, 0, 0, extent, extent);
-  inst_.manager->submit(surface_pass_, view);
-  if (previous) {
-    GPU_framebuffer_bind(previous);
+  if (drawn_count > 0) {
+    surface_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
+    surface_fb_.bind();
+    GPU_framebuffer_viewport_set(surface_fb_, 0, 0, extent, extent);
+    inst_.manager->submit(surface_pass_, view);
+    if (previous) {
+      GPU_framebuffer_bind(previous);
+    }
   }
-  const CameraData &cam = inst_.camera.data_get();
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf("PTDBG surfaces mode=%s drawn=%d skipped=%d total=%d\n",
+           view_only_refresh ? "view" : "sync",
+           drawn_count,
+           skipped_count,
+           int(surface_batches_.size()));
+  }
   last_surface_viewmat_ = cam.viewmat;
   last_surface_winmat_ = cam.winmat;
   last_surface_uv_scale_ = cam.uv_scale;
@@ -264,6 +372,10 @@ void PathTracingModule::evaluate_surfaces(draw::View &view)
   last_surface_render_extent_ = inst_.film.render_extent_original_get();
   has_surface_view_ = true;
   refresh_view_surfaces_ = false;
+  if (!view_only_refresh) {
+    surface_cache_valid_ = !topology_changed;
+    surface_global_dirty_ = false;
+  }
   /* No batch or shader pointer may survive the draw manager's current sync. */
   surface_batches_.clear();
 }

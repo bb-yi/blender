@@ -77,17 +77,29 @@ struct InstanceRecord {
   uint emissive_end;
 };
 
-// Matches PrimitiveRecord in eevee_pathtracing_shared.hh (four 16-byte rows).
+// Matches PrimitiveRecord in eevee_pathtracing_shared.hh (two 16-byte rows).
 struct PrimitiveRecord {
-  float3 normal;
+  uint normal_packed;
   float area;
-  float3 normal0;
+  uint normal0_packed;
   uint material_id;
-  float3 normal1;
+  uint normal1_packed;
   uint material_triangle_and_sign;
-  float3 normal2;
+  uint normal2_packed;
   float tangent_z;
 };
+
+float3 pt_unpack_oct_normal_snorm16x2(uint packed_normal)
+{
+  int ix = int(packed_normal << 16u) >> 16;
+  int iy = int(packed_normal) >> 16;
+  float2 p = clamp(float2(float(ix), float(iy)) * (1.0f / 32767.0f), float2(-1.0f), float2(1.0f));
+  float3 n = float3(p.x, p.y, 1.0f - abs(p.x) - abs(p.y));
+  if (n.z < 0.0f) {
+    n.xy = (1.0f - abs(n.yx)) * float2(n.x >= 0.0f ? 1.0f : -1.0f, n.y >= 0.0f ? 1.0f : -1.0f);
+  }
+  return normalize(n);
+}
 
 static const uint PT_TANGENT_NEGATIVE = 1u << 31u;
 
@@ -270,6 +282,7 @@ static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
 static const uint PT_DATA_FLAG_NPR_COMPONENTS = (1u << 24u);
 static const uint PT_DATA_FLAG_SHADOW_PASS = (1u << 25u);
 static const uint PT_DATA_FLAG_RASTER_VOLUME = (1u << 26u);
+static const uint PT_DATA_FLAG_REFRACTION_LAYER = (1u << 27u);
 static const uint PT_DATA_FLAG_SHARED_LIGHTING = (1u << 28u);
 static const uint PT_DATA_FLAG_SIGMA_SUN = (1u << 30u);
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
@@ -323,7 +336,10 @@ float pt_tri_lod_const(uint pid, InstanceRecord inst, MaterialRecord mat)
                   max(abs(mat.tex_uv_st.x * mat.tex_uv_st.y), 1e-6f);
   PrimitiveRecord prim = primitive_buf[pid];
   float3 area_normal = pt_transform_normal(
-      inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
+      inst.o2w_c0.xyz,
+      inst.o2w_c1.xyz,
+      inst.o2w_c2.xyz,
+      pt_unpack_oct_normal_snorm16x2(prim.normal_packed));
   float world_pa = max(2.0f * prim.area * length(area_normal), 1e-12f);
   return 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
 }
@@ -800,7 +816,11 @@ float3 pt_trace_shadow_trans(float3 origin,
       PrimitiveRecord prim = primitive_buf[pid];
       bool front = true;
       if (channels & PT_SURFACE_TWO_SIDED) {
-        float3 n = pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal);
+        float3 n = pt_transform_normal(
+            inst.o2w_c0.xyz,
+            inst.o2w_c1.xyz,
+            inst.o2w_c2.xyz,
+            pt_unpack_oct_normal_snorm16x2(prim.normal_packed));
         front = dot(n, dir) < 0.0f;
       }
       PtSurfaceSample sample = pt_surface_sample(mat, prim.material_triangle_and_sign, th.bary, front);
@@ -1605,6 +1625,9 @@ struct PtDirectResult {
   float3 shadowed;
   float3 local_diff;
   float3 local_spec;
+  float3 env_diff;
+  float3 env_spec;
+  float env_min_dist;
   float3 sun_direct;
   float3 sun_diff;
   float3 sun_spec;
@@ -1644,6 +1667,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
   res.sun_spec = float3(0.0f, 0.0f, 0.0f);
   res.local_diff = float3(0.0f, 0.0f, 0.0f);
   res.local_spec = float3(0.0f, 0.0f, 0.0f);
+  res.env_diff = float3(0.0f, 0.0f, 0.0f);
+  res.env_spec = float3(0.0f, 0.0f, 0.0f);
+  res.env_min_dist = 1.0e20f;
   res.local_min_dist = 1.0e20f;
   res.has_sun = false;
   res.sun_dir = float3(0.0f, 0.0f, 1.0f);
@@ -1968,9 +1994,12 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                           pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2)) :
                             1.0f;
         float3 w_base = str * win_irrad * ndotl * mis_nee;
-        pt_accumulate_visibility(res, win_irrad * ndotl * mis_nee *
-                                     (diff_col * PT_INV_PI * wl.influence_shadow.x +
-                                      spec_brdf * wl.influence_shadow.y), str);
+        const bool is_emissive_mesh = (uint(wl.position_type.w) == 5u);
+        if (!is_emissive_mesh) {
+          pt_accumulate_visibility(res, win_irrad * ndotl * mis_nee *
+                                       (diff_col * PT_INV_PI * wl.influence_shadow.x +
+                                        spec_brdf * wl.influence_shadow.y), str);
+        }
         float3 c_diff = w_base * (diff_col * PT_INV_PI * wl.influence_shadow.x);
         float3 c_spec = w_base * (spec_brdf * wl.influence_shadow.y);
         float3 c_sum = c_diff + c_spec;
@@ -1980,10 +2009,17 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                             1.0f;
         float3 contrib = pt_clamp_luma(c_sum * c_scale, pt.clamp_direct);
         if (pt_valid_radiance(contrib)) {
-          res.total += contrib;
-          res.local_diff += c_diff * c_scale;
-          res.local_spec += c_spec * c_scale;
-          res.local_min_dist = min(res.local_min_dist, win_sdist);
+          if (is_emissive_mesh) {
+            res.env_diff += c_diff * c_scale;
+            res.env_spec += c_spec * c_scale;
+            res.env_min_dist = min(res.env_min_dist, win_sdist);
+          }
+          else {
+            res.total += contrib;
+            res.local_diff += c_diff * c_scale;
+            res.local_spec += c_spec * c_scale;
+            res.local_min_dist = min(res.local_min_dist, win_sdist);
+          }
         }
       }
     }
@@ -2012,10 +2048,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           float3 c_spec = w_e * spec_brdf;
           float3 c_sum = pt_clamp_luma(c_diff + c_spec, pt.clamp_direct);
           if (pt_valid_radiance(c_sum)) {
-            res.total += c_sum;
-            res.local_diff += pt_clamp_luma(c_diff, pt.clamp_direct);
-            res.local_spec += pt_clamp_luma(c_spec, pt.clamp_direct);
-            res.local_min_dist = min(res.local_min_dist, 10.0f);
+            res.env_diff += pt_clamp_luma(c_diff, pt.clamp_direct);
+            res.env_spec += pt_clamp_luma(c_spec, pt.clamp_direct);
+            res.env_min_dist = min(res.env_min_dist, 10.0f);
           }
         }
       }
@@ -2944,7 +2979,10 @@ bool pt_decode_hit_surface(PtHit h,
   s.mat = material_buf[s.mid];
 
   float3 area_normal = pt_transform_normal(
-      s.inst.o2w_c0.xyz, s.inst.o2w_c1.xyz, s.inst.o2w_c2.xyz, prim.normal);
+      s.inst.o2w_c0.xyz,
+      s.inst.o2w_c1.xyz,
+      s.inst.o2w_c2.xyz,
+      pt_unpack_oct_normal_snorm16x2(prim.normal_packed));
   s.gn = pt_safe_normalize(area_normal, -ray_dir);
   s.front_face = dot(s.gn, ray_dir) < 0.0f;
   s.off_n = s.front_face ? s.gn : -s.gn;
@@ -2953,7 +2991,9 @@ bool pt_decode_hit_surface(PtHit h,
       pt_transform_normal(s.inst.o2w_c0.xyz,
                           s.inst.o2w_c1.xyz,
                           s.inst.o2w_c2.xyz,
-                          prim.normal0 * b3.x + prim.normal1 * b3.y + prim.normal2 * b3.z),
+                          pt_unpack_oct_normal_snorm16x2(prim.normal0_packed) * b3.x +
+                              pt_unpack_oct_normal_snorm16x2(prim.normal1_packed) * b3.y +
+                              pt_unpack_oct_normal_snorm16x2(prim.normal2_packed) * b3.z),
       s.gn);
   if (dot(sn, s.gn) < 0.0f) {
     sn = -sn;
@@ -3480,27 +3520,21 @@ float3 pt_trace_path(float3 orig,
       int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
       float q_vsz = pt_sharc_voxel_size(q_lvl, eff_scale);
 
-      /* 对齐 NVIDIA-RTX/SHARC AGENTS.md：步长 > 体素对角线 (sqrt(3)) 且扩散 footprint > 体素；
-       * 对高速转镜头新露出暗部放宽 b==1 门槛，优先接入世界空间已收敛的高置信体素（req_samp>=12） */
-      bool valid_seg = h.t > (q_vsz * 1.7320508f);
-      float footprint = h.t * sqrt(0.5f * prev_alpha2 / max(1.0f - prev_alpha2, 1e-6f));
-      bool valid_fp = footprint > q_vsz;
+      /* 对齐 NRD-Sample TraceOpaque.cs.hlsl 的 lobeTanHalfAngle 与概率切入 */
+      float a_orig = sqrt(max(prev_alpha2, 0.0f));
+      float lobe_tan = a_orig / (1.0f + a_orig);
+      float footprint = h.t * lobe_tan * 2.0f;
+      float footprint_norm = saturate(footprint / max(q_vsz, 1e-4f));
       bool disocc_fast_cache = boost_disocc && (b == 1u) && (h.t > q_vsz * 1.25f);
+      bool allow_sharc = (rng.next() < (is_last_b ? 1.0f : footprint_norm)) || disocc_fast_cache;
 
-      if ((valid_seg && valid_fp) || disocc_fast_cache || is_last_b) {
-        float phi_d = 2.0f * PT_PI * rng.next();
-        float r_d = sqrt(rng.next()) * 0.35f * q_vsz;
-        float3 q_pos = s.hp + s.tan_w * (r_d * cos(phi_d)) + s.bitan_w * (r_d * sin(phi_d));
+      if (allow_sharc) {
+        float j_amp = (1.0f - footprint_norm) * 1.5f * q_vsz;
+        float3 j3 = (float3(rng.next(), rng.next(), rng.next()) - 0.5f) * j_amp;
+        float3 q_pos = s.hp + j3;
         float3 s_gi;
-        float req_samp = disocc_fast_cache ? 12.0f : 8.0f;
-        bool sh_ok = pt_sharc_query_ex(q_pos, s.n, cam_pos, req_samp, s_gi);
-        if (!sh_ok) {
-          sh_ok = pt_sharc_query_ex(s.hp, s.n, cam_pos, req_samp, s_gi);
-        }
-        if (!sh_ok && q_lvl < 11 && (h.t > (q_vsz * 4.0f * 1.7320508f) || (!disocc_fast_cache && is_last_b))) {
-          sh_ok = pt_sharc_query_level(s.hp, s.n, q_lvl + 2, req_samp, s_gi);
-        }
-        if (sh_ok) {
+        float req_samp = disocc_fast_cache ? 12.0f : 16.0f;
+        if (pt_sharc_query_ex(q_pos, s.n, cam_pos, req_samp, s_gi)) {
           if (b == 1u) {
             out_b1_norm.w = 2.0f;
           }
@@ -3671,14 +3705,29 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const uint aux_index = px.y * res.x + px.x;
 
   const float4 pos_t = gbuf_pos_t.Load(int3(px, 0));
+  const bool npr_components = (pt.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u;
+  const bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
+  if (pos_t.w < 0.0f && (pt.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+    out_diffuse_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0e10f);
+    out_viewz_img[nrd_px] = float4(1.0e10f);
+    if (npr_components) {
+      out_pt_npr_diffuse_direct_img[px] = float4(0.0f);
+      out_pt_npr_specular_direct_img[px] = float4(0.0f);
+      if (!shared_lighting) {
+        out_pt_npr_diffuse_indirect_img[px] = float4(0.0f);
+        out_pt_npr_specular_indirect_img[px] = float4(0.0f);
+      }
+    }
+    return;
+  }
   const float4 nr = gbuf_norm_rough.Load(int3(px, 0));
   const float4 diff = gbuf_diff.Load(int3(px, 0));
   const float4 spec = gbuf_spec.Load(int3(px, 0));
   const float4 em_trans = gbuf_emis_trans.Load(int3(px, 0));
   const float4 motion = gbuf_motion.Load(int3(px, 0));
   const float4 trans_buf = gbuf_trans.Load(int3(px, 0));
-  const bool npr_components = (pt.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u;
-  const bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
   const bool sigma_sun = (pt.pad0 & PT_DATA_FLAG_SIGMA_SUN) != 0u;
 
   const bool dlss_rr_mode = (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
@@ -3866,8 +3915,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
       if (p_pid < pt.primitive_count) {
         PrimitiveRecord p_prim = primitive_buf[p_pid];
         float3 p_gn = pt_safe_normalize(
-            pt_transform_normal(
-                p_inst.o2w_c0.xyz, p_inst.o2w_c1.xyz, p_inst.o2w_c2.xyz, p_prim.normal),
+            pt_transform_normal(p_inst.o2w_c0.xyz,
+                                p_inst.o2w_c1.xyz,
+                                p_inst.o2w_c2.xyz,
+                                pt_unpack_oct_normal_snorm16x2(p_prim.normal_packed)),
             n);
         prim_off_n = (dot(p_gn, ray_in) < 0.0f) ? p_gn : -p_gn;
         /* 把像素级 Bump 尖刺法线温和夹在几何法线正面，保留凹凸感同时杜绝自遮挡死黑 */
@@ -4109,6 +4160,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   d_res.total = float3(0.0f, 0.0f, 0.0f);
   d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
   d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
+  d_res.env_diff = float3(0.0f, 0.0f, 0.0f);
+  d_res.env_spec = float3(0.0f, 0.0f, 0.0f);
+  d_res.env_min_dist = 1.0e20f;
   d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
   d_res.sun_diff = float3(0.0f);
   d_res.sun_spec = float3(0.0f);
@@ -4137,20 +4191,24 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
       else {
         d_res.local_diff = light.local_diff;
+        d_res.env_diff = light.env_diff;
         d_res.sun_diff = light.sun_diff;
         d_res.total += light.local_diff + light.sun_diff;
         d_res.sun_direct += light.sun_diff;
         d_res.local_min_dist = min(d_res.local_min_dist, light.local_min_dist);
+        d_res.env_min_dist = min(d_res.env_min_dist, light.env_min_dist);
         d_res.shadowed += light.shadowed;
         d_res.unshadowed += light.unshadowed;
       }
     }
     if (psr_replaced) {
-      emission += psr_thp_out * d_res.total;
+      emission += psr_thp_out * (d_res.total + d_res.env_diff + d_res.env_spec);
       d_res.total = float3(0.0f, 0.0f, 0.0f);
       d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
       d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
       d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
+      d_res.env_diff = float3(0.0f, 0.0f, 0.0f);
+      d_res.env_spec = float3(0.0f, 0.0f, 0.0f);
       d_res.has_sun = false;
     }
     else {
@@ -4749,6 +4807,25 @@ void pt_trace_pixel(uint2 px, uint2 res)
     indir_diff *= sub_inv_rate;
     indir_spec *= sub_inv_rate;
   }
+  /* Save pure BSDF bounce before folding emissive-mesh/HDRI NEE so ReSTIR GI's
+   * mis_canon never attenuates deterministic/NEE environment lighting. */
+  float3 rgi_bsdf_diff = indir_diff;
+  if (!psr_replaced) {
+    if (pt_max3(d_res.env_diff) > 1e-5f) {
+      float w_ed = saturate(pt_luma(d_res.env_diff) /
+                            max(pt_luma(indir_diff + d_res.env_diff), 1e-5f));
+      float ed_hd = clamp(d_res.env_min_dist * 0.25f, 0.05f, 2.0f);
+      diff_hitdist = (diff_hitdist > 0.0f) ? lerp(diff_hitdist, ed_hd, w_ed * 0.6f) : ed_hd;
+      indir_diff += d_res.env_diff;
+    }
+    if (pt_max3(d_res.env_spec) > 1e-5f) {
+      float w_es = saturate(pt_luma(d_res.env_spec) /
+                            max(pt_luma(indir_spec + d_res.env_spec), 1e-5f));
+      float es_hd = clamp(d_res.env_min_dist * 0.25f, 0.05f, 2.0f);
+      spec_hitdist = (spec_hitdist > 0.0f) ? lerp(spec_hitdist, es_hd, w_es * 0.6f) : es_hd;
+      indir_spec += d_res.env_spec;
+    }
+  }
   // 禁止把随机漫反射弹射距离喂给 SpecularHitDistance；无高光命中时保持 0.0 贴合主表面运动矢量
 
   float3 caustic_diff = float3(0.0f, 0.0f, 0.0f);
@@ -4821,7 +4898,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* Primary visibility volume integration. */
   float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
   float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
-  float3 rgi_6spp_diff = indir_diff;
   if (PT_SCENE_VOLUME_FLAG != 0u && (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
     int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
     pt_integrate_segment_volumes(
@@ -4845,14 +4921,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
     }
     if (!shared_lighting) {
-      rgi_6spp_diff = indir_diff * prim_vol_tr;
-      indir_diff = rgi_6spp_diff + prim_vol_insc;
+      rgi_bsdf_diff *= prim_vol_tr;
+      indir_diff = indir_diff * prim_vol_tr + prim_vol_insc;
       indir_spec *= prim_vol_tr;
       emission *= prim_vol_tr;
     }
   }
 
-  rgi_6spp_diff = pt_clamp_luma(rgi_6spp_diff, pt.clamp_indirect);
+  rgi_bsdf_diff = pt_clamp_luma(rgi_bsdf_diff, pt.clamp_indirect);
   indir_diff = pt_clamp_luma(indir_diff, pt.clamp_indirect);
   indir_spec = pt_clamp_luma(indir_spec, pt.clamp_indirect);
 
@@ -4911,17 +4987,20 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                                         (direct_lit * prim_vol_tr * pt.direct_scale)) +
                                             emission,
                                         pt.clamp_direct) +
-                          pt_clamp_luma((indir_spec + caustic_diff * prim_vol_tr) * pt.indirect_scale + prim_vol_insc,
+                          pt_clamp_luma((indir_spec + (d_res.env_diff + caustic_diff) * prim_vol_tr) * pt.indirect_scale + prim_vol_insc,
                                         indir_cap_r);
       /* DLSS-RR 下 composite 不读 aux.spec_factor，借用它把完整 6-SPP 漫反均值无损传给 ReSTIR GI */
-      aux.spec_factor = float4(pt_clamp_luma(rgi_6spp_diff, indir_cap_r), pos_t.w);
+      aux.spec_factor = float4(pt_clamp_luma(rgi_bsdf_diff, indir_cap_r), pos_t.w);
+      if (use_restir_gi) {
+        aux.emission = float4(d_res.env_diff, 0.0f);
+      }
       aux.psr_throughput = float4(base_hdr_r, hist_frames_est);
     }
     else {
       float3 nrd_local_d = fold_local_into_nrd ? d_res.local_diff : float3(0.0f, 0.0f, 0.0f);
       float3 nrd_extra_diff = use_restir_gi ?
-                                  (shared_lighting ? caustic_diff :
-                                   (nrd_local_d + caustic_diff) * prim_vol_tr + prim_vol_insc) :
+                                  (shared_lighting ? (d_res.env_diff + caustic_diff) :
+                                   (nrd_local_d + d_res.env_diff + caustic_diff) * prim_vol_tr + prim_vol_insc) :
                                   psr_thp_out;
       aux.psr_throughput = float4(nrd_extra_diff,
                                   pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));

@@ -124,6 +124,7 @@ struct VKExtensions {
    */
   bool shader_clip_distance = false;
   bool hardware_raytracing = false;
+  bool ray_tracing_position_fetch = false;
   bool diagnostic_checkpoints = false;
 
   /** Log enabled features and extensions. */

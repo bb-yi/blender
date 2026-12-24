@@ -250,6 +250,20 @@ class StorageCommon : public DataBuffer<T, len, false>, NonMovable, NonCopyable 
     GPU_storagebuf_update(ssbo_, this->data_);
   }
 
+  bool push_update_sub(int64_t element_offset, int64_t element_count)
+  {
+    BLI_assert(device_only == false);
+    BLI_assert(element_offset >= 0 && element_count >= 0 &&
+               element_offset + element_count <= this->len_);
+    if (element_count == 0) {
+      return true;
+    }
+    return GPU_storagebuf_update_sub(ssbo_,
+                                     size_t(element_offset) * sizeof(T),
+                                     size_t(element_count) * sizeof(T),
+                                     this->data_ + element_offset);
+  }
+
   void clear_to_zero()
   {
     GPU_storagebuf_clear_to_zero(ssbo_);

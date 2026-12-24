@@ -181,6 +181,7 @@ class VolumeModule {
 
   /** Forward and NPR refraction sample the camera segment at multiple depths. */
   bool use_raster_volume() const;
+  bool use_hardware_shadows() const;
 
   /* Returns the state of the module. */
   bool enabled() const

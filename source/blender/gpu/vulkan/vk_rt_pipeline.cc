@@ -60,6 +60,7 @@ struct RTDispatchPayload {
   PFN_vkCmdTraceRaysKHR cmd_trace_rays = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t depth = 1;
   bool is_compute = false;
 };
 
@@ -67,29 +68,39 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 {
   const RTDispatchPayload *p = static_cast<const RTDispatchPayload *>(user_data);
   const VolkDeviceTable &funcs = VKBackend::get().device.functions;
-  const VkPipelineStageFlags2 dst_stage = p->is_compute ?
-                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT :
-                                              VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+  const VkPipelineStageFlags dst_stage = p->is_compute ?
+                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+                                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 
-  /* 确保之前的 Compute (sharc_resolve / gbuf_unpack) 写入的 SSBO 与图像对追踪 Pass 可见 */
-  VkMemoryBarrier2 pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-  pre_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                             VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-  pre_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  pre_barrier.dstStageMask = dst_stage;
-  pre_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                              VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-  VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep_pre.memoryBarrierCount = 1;
-  dep_pre.pMemoryBarriers = &pre_barrier;
-  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
+  /* 确保之前的 Compute (sharc_resolve / gbuf_unpack) 及 TLAS 构建对追踪 Pass 可见 */
+  VkMemoryBarrier pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  pre_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
+                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_TRANSFER_WRITE_BIT |
+                              VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  pre_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                              VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+  funcs.vkCmdPipelineBarrier(
+      vk_cmd,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+          VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      dst_stage,
+      0,
+      1,
+      &pre_barrier,
+      0,
+      nullptr,
+      0,
+      nullptr);
 
   if (p->is_compute) {
     funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
     funcs.vkCmdBindDescriptorSets(
         vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &p->desc_set, 0, nullptr);
-    funcs.vkCmdDispatch(vk_cmd, (p->width + 7u) / 8u, (p->height + 7u) / 8u, 1u);
+    funcs.vkCmdDispatch(vk_cmd, (p->width + 7u) / 8u, (p->height + 7u) / 8u, std::max(1u, p->depth));
   }
   else {
     funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
@@ -99,16 +110,20 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   }
 
   /* 确保写出的 SSBO (aux_buf / caustic_buf / sharc_buf) 对后续降噪与合成 Pass 可见 */
-  VkMemoryBarrier2 post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-  post_barrier.srcStageMask = dst_stage;
-  post_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-  post_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-  post_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
-  VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep_post.memoryBarrierCount = 1;
-  dep_post.pMemoryBarriers = &post_barrier;
-  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
+  VkMemoryBarrier post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  post_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  post_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  funcs.vkCmdPipelineBarrier(
+      vk_cmd,
+      dst_stage,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      0,
+      1,
+      &post_barrier,
+      0,
+      nullptr,
+      0,
+      nullptr);
 }
 
 static void rt_free_payload(void *user_data)
@@ -237,6 +252,7 @@ struct VKRTProgram {
   const std::string name;
   const std::string cache_path;
   const Span<uint32_t> compute_spv;
+  uint64_t spv_hash = 0;
   AsyncCompilationHandle handle = 0;
   VkPipeline vk_pipeline = VK_NULL_HANDLE;
   VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
@@ -472,6 +488,94 @@ std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(const char *name,
   return program;
 }
 
+std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire_rt(
+    const char *name,
+    Span<uint32_t> raygen_spv,
+    Span<uint32_t> miss_spv,
+    Span<uint32_t> closesthit_spv,
+    PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt)
+{
+  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
+                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
+  const std::string key_name = name ? name : "default";
+  std::lock_guard lock(mutex_);
+  for (const auto &entry : programs_) {
+    if (entry->name == key_name && entry->spv_hash == spv_h &&
+        entry->vk_pipeline != VK_NULL_HANDLE)
+    {
+      return entry;
+    }
+  }
+
+  VKDevice &device = VKBackend::get().device;
+  VkDevice vk_dev = device.vk_handle();
+  auto program = std::make_shared<VKRTProgram>(device, name, Span<uint32_t>());
+  program->spv_hash = spv_h;
+  if (!program->init_layout(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+                            VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR))
+  {
+    return nullptr;
+  }
+
+  VkShaderModule mod_rgen = create_spv_module(device, raygen_spv);
+  VkShaderModule mod_miss = create_spv_module(device, miss_spv);
+  VkShaderModule mod_chit = create_spv_module(device, closesthit_spv);
+  if (!mod_rgen || !mod_miss || !mod_chit) {
+    if (mod_rgen) device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+    if (mod_miss) device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+    if (mod_chit) device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+    return nullptr;
+  }
+
+  VkPipelineShaderStageCreateInfo stages[3] = {};
+  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_RAYGEN_BIT_KHR, mod_rgen, "main", nullptr};
+  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_MISS_BIT_KHR, mod_miss, "main", nullptr};
+  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mod_chit, "main", nullptr};
+
+  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
+  for (int i = 0; i < 3; i++) {
+    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
+    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
+  }
+  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[0].generalShader = 0;
+  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[1].generalShader = 1;
+  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+  groups[2].closestHitShader = 2;
+
+  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
+      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+  rtp_ci.stageCount = 3;
+  rtp_ci.pStages = stages;
+  rtp_ci.groupCount = 3;
+  rtp_ci.pGroups = groups;
+  rtp_ci.maxPipelineRayRecursionDepth = 1;
+  rtp_ci.layout = program->vk_pipeline_layout;
+
+  VkPipelineCache cache = create_rt_pipeline_cache(device, program->cache_path, spv_h);
+  const VkResult res = pfn_create_rt(
+      vk_dev, VK_NULL_HANDLE, cache, 1, &rtp_ci, nullptr, &program->vk_pipeline);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+  if (res == VK_SUCCESS) {
+    save_rt_pipeline_cache(device, cache, program->cache_path, spv_h);
+    programs_.append(program);
+  }
+  else {
+    program->vk_pipeline = VK_NULL_HANDLE;
+  }
+  device.functions.vkDestroyPipelineCache(vk_dev, cache, nullptr);
+  return res == VK_SUCCESS ? program : nullptr;
+}
+
 void VKRTComputePipelineCache::free(ShaderCompiler &compiler)
 {
   /* Cancel queued work and join running jobs before the compiler and Vulkan device go away. */
@@ -515,70 +619,9 @@ VKRTPipeline::VKRTPipeline(const char *name,
     return;
   }
 
-  program_ = std::make_shared<VKRTProgram>(device, name, Span<uint32_t>());
-  if (!program_->init_layout(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
-                             VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR) ||
-      !init_descriptors())
-  {
-    return;
-  }
-
-  /* 4. 创建 1 RayGen + 1 空Miss + 1 空ClosestHit 的光追管线 */
-  VkShaderModule mod_rgen = create_spv_module(device, raygen_spv);
-  VkShaderModule mod_miss = create_spv_module(device, miss_spv);
-  VkShaderModule mod_chit = create_spv_module(device, closesthit_spv);
-  if (!mod_rgen || !mod_miss || !mod_chit) {
-    if (mod_rgen) device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
-    if (mod_miss) device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
-    if (mod_chit) device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
-    return;
-  }
-
-  VkPipelineShaderStageCreateInfo stages[3] = {};
-  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_RAYGEN_BIT_KHR, mod_rgen, "main", nullptr};
-  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_MISS_BIT_KHR, mod_miss, "main", nullptr};
-  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mod_chit, "main", nullptr};
-
-  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
-  for (int i = 0; i < 3; i++) {
-    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
-    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
-    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
-  }
-  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[0].generalShader = 0;
-  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[1].generalShader = 1;
-  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-  groups[2].closestHitShader = 2;
-
-  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
-      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-  rtp_ci.stageCount = 3;
-  rtp_ci.pStages = stages;
-  rtp_ci.groupCount = 3;
-  rtp_ci.pGroups = groups;
-  rtp_ci.maxPipelineRayRecursionDepth = 1; /* HitObject + TraceRay 模式只需递归深度 1 */
-  rtp_ci.layout = program_->vk_pipeline_layout;
-
-  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
-                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
-  VkPipelineCache cache = create_rt_pipeline_cache(device, program_->cache_path, spv_h);
-  const VkResult res = pfn_create_rt_pipelines_(
-      vk_dev, VK_NULL_HANDLE, cache, 1, &rtp_ci, nullptr, &program_->vk_pipeline);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
-  if (res == VK_SUCCESS) {
-    save_rt_pipeline_cache(device, cache, program_->cache_path, spv_h);
-  }
-  device.functions.vkDestroyPipelineCache(vk_dev, cache, nullptr);
-  if (res != VK_SUCCESS) {
+  program_ = VKBackend::get().rt_compute_pipelines.acquire_rt(
+      name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt_pipelines_);
+  if (!program_ || program_->vk_pipeline == VK_NULL_HANDLE || !init_descriptors()) {
     return;
   }
 
@@ -707,10 +750,11 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     VKTexture *vk_tex = unwrap(b.samplers[i]);
     const bool is_arr = bool(vk_tex->type_get() & GPU_TEXTURE_ARRAY);
     const VKImageView &view = vk_tex->image_view_get(
-        VKImageViewArrayed(is_arr ? 1 : 0), VKImageViewFlags::DEFAULT);
+        is_arr ? VKImageViewArrayed::ARRAYED : VKImageViewArrayed::NOT_ARRAYED,
+        VKImageViewFlags::DEFAULT);
     /* binding 22 (i == 6) 为 world_env 等距柱状投影，V 轴必须 Clamp 防止南北极漏光缝 */
     VkSampler samp_use = (i == 6) ? program_->vk_clamp_sampler : program_->vk_linear_sampler;
-    samp_infos[i] = {samp_use, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    samp_infos[i] = {samp_use, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
     w.dstBinding = i == 8 ? 48u : uint32_t(16 + i);
@@ -718,8 +762,12 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &samp_infos[i];
     writes.append(w);
-    access_info.images.append(
-        {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
+    access_info.images.append({
+        vk_tex->vk_image_handle(),
+        VK_ACCESS_SHADER_READ_BIT,
+        to_vk_image_aspect_flag_bits(vk_tex->device_format_get()),
+        {},
+    });
   }
 
   Texture *fallback_tex = b.dummy_texture ? b.dummy_texture :
@@ -728,23 +776,23 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
   if (fallback_tex != nullptr) {
     VKTexture *vk_dummy = unwrap(fallback_tex);
     const VKImageView &dummy_view = vk_dummy->image_view_get(
-        VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+        VKImageViewArrayed::NOT_ARRAYED, VKImageViewFlags::DEFAULT);
     bindless_infos.resize(kMaxMatTextures);
     const int tex_count = std::min<int>(int(b.bindless_textures.size()), int(kMaxMatTextures));
     for (int i = 0; i < tex_count; i++) {
       Texture *t = b.bindless_textures[i] ? b.bindless_textures[i] : fallback_tex;
       VKTexture *vk_tex = unwrap(t);
       const VKImageView &view = vk_tex->image_view_get(
-          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+          VKImageViewArrayed::NOT_ARRAYED, VKImageViewFlags::DEFAULT);
       bindless_infos[i] = {
-          program_->vk_linear_sampler, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+          program_->vk_linear_sampler, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
       access_info.images.append(
           {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
     }
     for (int i = tex_count; i < int(kMaxMatTextures); i++) {
       bindless_infos[i] = {program_->vk_linear_sampler,
                            dummy_view.vk_handle(),
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                           VK_IMAGE_LAYOUT_GENERAL};
     }
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
@@ -757,8 +805,10 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
   Vector<VkDescriptorImageInfo> img_infos(b.storage_images.size());
   for (int i = 0; i < b.storage_images.size(); i++) {
     VKTexture *vk_tex = unwrap(b.storage_images[i]);
+    const bool is_arr = bool(vk_tex->type_get() & GPU_TEXTURE_ARRAY);
     const VKImageView &view = vk_tex->image_view_get(
-        VKImageViewArrayed(0), VKImageViewFlags::FOR_STORAGE_IMAGE);
+        is_arr ? VKImageViewArrayed::ARRAYED : VKImageViewArrayed::NOT_ARRAYED,
+        VKImageViewFlags::FOR_STORAGE_IMAGE);
     img_infos[i] = {VK_NULL_HANDLE, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
@@ -784,9 +834,9 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
                         fallback_3d;
       VKTexture *vk_tex = unwrap(vt);
       const VKImageView &view = vk_tex->image_view_get(
-          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
+          VKImageViewArrayed::DONT_CARE, VKImageViewFlags::DEFAULT);
       vol_samp_infos[i] = {
-          program_->vk_clamp_sampler, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+          program_->vk_clamp_sampler, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
       VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
       w.dstSet = dst_set;
       w.dstBinding = uint32_t(38 + i);
@@ -813,6 +863,7 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
   payload->cmd_trace_rays = pfn_cmd_trace_rays_;
   payload->width = b.width;
   payload->height = b.height;
+  payload->depth = std::max(1u, b.depth);
   payload->is_compute = is_compute_;
 
   render_graph::VKRTDispatchNode::CreateInfo ci(access_info);
