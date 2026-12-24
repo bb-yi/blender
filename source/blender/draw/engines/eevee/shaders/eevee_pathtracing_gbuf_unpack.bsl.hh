@@ -204,8 +204,10 @@ struct UnpackResources {
     return;
   }
 
+  const bool allow_obj_mv = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
   const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
-  const bool has_vel = (vp.x != VELOCITY_INVALID) && (abs(vp.x) > 1e-6f || abs(vp.y) > 1e-6f);
+  const bool has_vel = allow_obj_mv && (vp.x != VELOCITY_INVALID) &&
+                       !isnan(vp.x) && !isnan(vp.y);
   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
   const bool need_snap = true;
 
@@ -268,6 +270,14 @@ struct UnpackResources {
 
   const uchar cnt = gbuf.header.closure_len();
   const uint3 bins = gbuf.header.bin_index_per_layer();
+  const bool has_npr_payload = gbuf.header.has_npr_payload();
+  int active_closures = 0;
+  bool all_npr_direct = has_npr_payload;
+  bool any_diff_closure = false;
+  bool any_spec_closure = false;
+  float npr_diff_ind_w = 0.0f;
+  float npr_spec_ind_w = 0.0f;
+  float3 npr_direct_rad = float3(0.0f);
   for (int i = 0; i < 3; i++) {
     if (i < int(cnt)) {
       ClosureUndetermined cl = gbuf.layer[i];
@@ -275,6 +285,23 @@ struct UnpackResources {
           !gbuf.header.has_npr_payload() && cl.type != CLOSURE_NONE_ID)
       {
         cl.color = gbuf_reader.read_npr_radiance(src_px, GBUF_NPR_COLOR_LAYER + bins[i]);
+      }
+      if (cl.type != CLOSURE_NONE_ID) {
+        active_closures++;
+        all_npr_direct = all_npr_direct && cl.npr.enabled;
+        if (cl.npr.enabled) {
+          npr_direct_rad += cl.npr.additive + cl.color * cl.npr.multiplier;
+        }
+        if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID ||
+            cl.type == CLOSURE_BSDF_TRANSLUCENT_ID)
+        {
+          any_diff_closure = true;
+          npr_diff_ind_w = max(npr_diff_ind_w, cl.npr.indirect_weight);
+        }
+        else {
+          any_spec_closure = true;
+          npr_spec_ind_w = max(npr_spec_ind_w, cl.npr.indirect_weight);
+        }
       }
       const float w = max(cl.color.x, max(cl.color.y, cl.color.z));
       if (w > w_best) {
@@ -320,6 +347,26 @@ struct UnpackResources {
       }
     }
   }
+  const bool npr_skip_direct =
+      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u) &&
+      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) &&
+      (active_closures > 0) && all_npr_direct;
+  if (npr_skip_direct) {
+    npr_direct_rad += gbuf_reader.read_npr_rim(gbuf.header, src_px);
+  }
+  uint npr_pixel_flags = 0u;
+  if (npr_skip_direct) {
+    npr_pixel_flags |= 1u;
+  }
+  if (has_npr_payload) {
+    npr_pixel_flags |= 2u;
+    if (any_diff_closure && npr_diff_ind_w <= 1e-6f) {
+      npr_pixel_flags |= 4u;
+    }
+    if (any_spec_closure && npr_spec_ind_w <= 1e-6f) {
+      npr_pixel_flags |= 8u;
+    }
+  }
   const float r_spec = has_spec ? (r_spec_sum / max(w_spec_sum, 1e-5f)) : 1.0f;
   const float r_out = has_trans ? (has_spec ? min(r_spec, r_trans) : r_trans) : r_spec;
   /* 玻璃材质没有漫反射底色，把透射染色借存�? out_diff_img.rgb 中供 Slang 读取 */
@@ -328,14 +375,14 @@ struct UnpackResources {
   /* 屏幕运动矢量 + 动态物体上一帧世界位�? (用于准确 mv_z) */
   float2 mv_px = float2(0.0f);
   float3 prev_wp = wp;
+  if (allow_obj_mv && snapped_inst_id < srt.pathtracing_data.instance_count) {
+    const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
+    prev_wp = (inst.prev_object_to_world *
+               (inverse(inst.object_to_world) * float4(wp, 1.0f)))
+                  .xyz;
+  }
   if (has_vel) {
     mv_px = float2(vp.x * 100.0f * float(res.x), -vp.y * 100.0f * float(res.y));
-    if (snapped_inst_id < srt.pathtracing_data.instance_count) {
-      const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
-      prev_wp = (inst.prev_object_to_world *
-                 (inverse(inst.object_to_world) * float4(wp, 1.0f)))
-                    .xyz;
-    }
   }
   else {
     const float4 prev_c = srt.pathtracing_data.prev_view_to_clip *
@@ -403,12 +450,13 @@ struct UnpackResources {
     }
   }
   imageStore(srt.out_hist_age_img, px, float4(hist_age, 0.0f, 0.0f, 0.0f));
-  hit_aux.diff_factor = float4(prev_disoccluded, hist_age, 0.0f, 0.0f);
+  hit_aux.diff_factor = float4(prev_disoccluded, hist_age, float(npr_pixel_flags), 0.0f);
   /* EEVEE expresses Random Walk radii in Burley units. Undo the 4*pi scale before
    * sampling path lengths. The trace stage replaces this scratch field with its guide. */
   hit_aux.spec_factor = float4(sss_radius * (0.25f / M_PI),
                                sss_energy / max(reduce_add(diff_col), 1e-8f));
-  hit_aux.emission = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_inst_id) : -1.0f);
+  hit_aux.emission = float4(npr_skip_direct ? npr_direct_rad : float3(0.0f),
+                            valid_ids ? float(snapped_inst_id) : -1.0f);
   hit_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_prim_idx) : -1.0f);
   srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_aux;
 }

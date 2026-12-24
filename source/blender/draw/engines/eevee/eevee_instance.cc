@@ -763,9 +763,10 @@ void Instance::end_sync()
     if (path_tracing.enabled()) {
       const RenderBuffersInfoData &passes = render_buffers.data;
       /* NPR direct overrides and diffusion consume split light even without an NPR tree. */
-      pipelines.needs_pt_components |= pipelines.deferred.has_npr_payload();
-      pipelines.needs_pt_components |= passes.shadow_id >= 0 || passes.diffuse_light_id >= 0 ||
-                                       passes.specular_light_id >= 0 || passes.filter_light != int4(-1);
+      const bool pass_split_light = passes.shadow_id >= 0 || passes.diffuse_light_id >= 0 ||
+                                    passes.specular_light_id >= 0 || passes.filter_light != int4(-1);
+      pipelines.needs_pt_global_components |= pass_split_light;
+      pipelines.needs_pt_components |= pipelines.deferred.has_npr_payload() || pass_split_light;
       pipelines.needs_pt_colors |= pipelines.needs_pt_components;
     }
     sampling.end_sync();

@@ -215,32 +215,55 @@ bool eval_bool_socket(const bNode &node, const char *name, const bool fallback)
   return fallback;
 }
 
-float4 image_average_linear_color(blender::Image *ima, ImageAverageCache &cache)
+ImageUser *resolve_image_user(blender::Image *ima,
+                              const ImageUser *src_iuser,
+                              const int cfra,
+                              ImageUser &r_iuser,
+                              int &r_framenr)
+{
+  if (ima == nullptr || src_iuser == nullptr) {
+    r_framenr = 0;
+    return nullptr;
+  }
+  r_iuser = *src_iuser;
+  BKE_image_user_frame_calc(ima, &r_iuser, cfra);
+  r_framenr = r_iuser.framenr;
+  return &r_iuser;
+}
+
+float4 image_average_linear_color(blender::Image *ima,
+                                  const ImageUser *src_iuser,
+                                  ImageAverageCache &cache)
 {
   if (ima == nullptr) {
     return float4(0.8f, 0.8f, 0.8f, 1.0f);
   }
+  ImageUser resolved_iuser = {};
+  int framenr = 0;
+  ImageUser *iuser_ptr = resolve_image_user(
+      ima, src_iuser, cache.current_frame, resolved_iuser, framenr);
+  const ImageAvgKey cache_key{ima, framenr};
   void *lock = nullptr;
   /* Do not serialize file decoding in object_sync just to estimate a material parameter.
    * The draw manager loads uncached files in parallel before the following sync. No
    * provisional material or light proposal is dispatched while images are pending. */
   const bool try_only = cache.defer && ima->source == IMA_SRC_FILE && ima->type == IMA_TYPE_IMAGE;
   bool load_failed = false;
-  ImBuf *ibuf = try_only ? BKE_image_acquire_ibuf_gpu(ima, nullptr, &lock, &load_failed, true) :
-                           BKE_image_acquire_ibuf(ima, nullptr, &lock);
+  ImBuf *ibuf = try_only ? BKE_image_acquire_ibuf_gpu(ima, iuser_ptr, &lock, &load_failed, true) :
+                           BKE_image_acquire_ibuf(ima, iuser_ptr, &lock);
   if (try_only && !ibuf && !load_failed) {
     cache.pending.add(ima);
   }
   if (try_only && ibuf && (ibuf->userflags & IB_HOST_BUFFER_INVALID)) {
     /* The cache probe does not synchronize a GPU-edited image back to its CPU pixels. */
     BKE_image_release_ibuf(ima, ibuf, lock);
-    ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
+    ibuf = BKE_image_acquire_ibuf(ima, iuser_ptr, &lock);
   }
   if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
     if (ibuf != nullptr) {
       BKE_image_release_ibuf(ima, ibuf, lock);
     }
-    if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(ima)) {
+    if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(cache_key)) {
       return cached->avg;
     }
     return float4(0.8f, 0.8f, 0.8f, 1.0f);
@@ -248,7 +271,7 @@ float4 image_average_linear_color(blender::Image *ima, ImageAverageCache &cache)
 
   /* 仅当图像内容实际更新（changeset_id 变化）时重算 16x16 均值，拖拽物体时零像素读取。 */
   const int64_t cs = ibuf->full_update_changeset_id.load();
-  if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(ima)) {
+  if (const ImageAvgEntry *cached = cache.entries.lookup_ptr(cache_key)) {
     if (cached->changeset_id == cs) {
       BKE_image_release_ibuf(ima, ibuf, lock);
       return cached->avg;
@@ -304,7 +327,7 @@ float4 image_average_linear_color(blender::Image *ima, ImageAverageCache &cache)
     }
   }
   BKE_image_release_ibuf(ima, ibuf, lock);
-  cache.entries.add_overwrite(ima, ImageAvgEntry{avg, cs});
+  cache.entries.add_overwrite(cache_key, ImageAvgEntry{avg, cs});
   return avg;
 }
 
@@ -362,7 +385,9 @@ float4 eval_color_socket(const bNode &node,
     }
   }
   if (STREQ(src.idname, "ShaderNodeTexImage")) {
-    return image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
+    const ImageUser *iuser = src.storage ? &static_cast<const NodeTexImage *>(src.storage)->iuser :
+                                           nullptr;
+    return image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), iuser, cache);
   }
   if (STREQ(src.idname, "ShaderNodeRGB")) {
     for (const bNodeSocket &out : src.outputs) {
@@ -491,7 +516,10 @@ float eval_float_socket(const bNode &node,
     }
   }
   if (STREQ(src.idname, "ShaderNodeTexImage")) {
-    const float4 col = image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
+    const ImageUser *iuser = src.storage ? &static_cast<const NodeTexImage *>(src.storage)->iuser :
+                                           nullptr;
+    const float4 col = image_average_linear_color(
+        reinterpret_cast<blender::Image *>(src.id), iuser, cache);
     return 0.2126f * col.x + 0.7152f * col.y + 0.0722f * col.z;
   }
   if (STREQ(src.idname, "ShaderNodeMath") && src.storage == nullptr) {
@@ -619,6 +647,8 @@ float eval_float_socket(const bNode &node,
 
 struct TexSlotInfo {
   const blender::Image *image = nullptr;
+  ImageUser iuser = {};
+  bool has_iuser = false;
   int channel = 4; /* 0=R, 1=G, 2=B, 3=A, 4=RGB/Luma */
   float2 uv_scale = float2(1.0f);
   float2 uv_offset = float2(0.0f);
@@ -675,6 +705,10 @@ TexSlotInfo find_socket_image(const bNode &node,
 
   if (STREQ(src->idname, "ShaderNodeTexImage")) {
     out.image = reinterpret_cast<const blender::Image *>(src->id);
+    if (src->storage != nullptr) {
+      out.iuser = static_cast<const NodeTexImage *>(src->storage)->iuser;
+      out.has_iuser = true;
+    }
     out.channel = link_channel;
     extract_uv_mapping(*src, out);
     return out;
@@ -1314,6 +1348,8 @@ void extract_surface_node(const bNode *node,
 struct ExtractedWorld {
   float3 fallback_color = float3(0.05f);
   blender::Image *env_image = nullptr;
+  ImageUser env_iuser = {};
+  bool has_env_iuser = false;
   float env_strength = 1.0f;
   float4x4 world_to_env = float4x4::identity();
 };
@@ -1421,18 +1457,23 @@ void extract_world_node(const bNode *node,
       }
       if (const bNode *env_node = find_world_env_tex_node(col_src)) {
         out.env_image = reinterpret_cast<blender::Image *>(env_node->id);
+        if (STREQ(env_node->idname, "ShaderNodeTexEnvironment") && env_node->storage != nullptr) {
+          out.env_iuser = static_cast<const NodeTexEnvironment *>(env_node->storage)->iuser;
+          out.has_env_iuser = true;
+        }
+        const ImageUser *env_iuser_ptr = out.has_env_iuser ? &out.env_iuser : nullptr;
         /* 若中间接了 HueSat/Mix/BrightContrast 调亮调暗，按求值均值缩放 env_strength */
         if (env_node != col_src) {
           const float4 mod_c = eval_color_socket(
               *node, "Color", float4(1.0f), cache, 0);
-          const float4 raw_c = image_average_linear_color(out.env_image, cache);
+          const float4 raw_c = image_average_linear_color(out.env_image, env_iuser_ptr, cache);
           const float mod_l = 0.2126f * mod_c.x + 0.7152f * mod_c.y + 0.0722f * mod_c.z;
           const float raw_l = 0.2126f * raw_c.x + 0.7152f * raw_c.y + 0.0722f * raw_c.z;
           if (raw_l > 1e-5f) {
             out.env_strength *= std::clamp(mod_l / raw_l, 0.0f, 16.0f);
           }
         }
-        out.fallback_color = float3(image_average_linear_color(out.env_image, cache).xyz()) *
+        out.fallback_color = float3(image_average_linear_color(out.env_image, env_iuser_ptr, cache).xyz()) *
                              out.env_strength;
         const bNodeSocket *vec_sock = bke::node_find_socket(*env_node, SOCK_IN, UString("Vector"));
         const bNode *vec_src = (vec_sock && vec_sock->link) ? unwrap_reroute(vec_sock->link->fromnode) :
@@ -1706,7 +1747,7 @@ bool PathTracingModule::init()
         }
       }
       active_mat_textures_.clear();
-      active_mat_tex_images_.clear();
+      active_mat_tex_keys_.clear();
     }
     image_avg_cache_.pending.clear();
     image_avg_cache_.defer = false;
@@ -1761,7 +1802,7 @@ void PathTracingModule::begin_sync()
         }
       }
       active_mat_textures_.clear();
-      active_mat_tex_images_.clear();
+      active_mat_tex_keys_.clear();
     }
     return;
   }
@@ -1829,13 +1870,20 @@ void PathTracingModule::begin_sync()
   const int budget = inst_.scene->eevee.pathtracing_max_emissive_triangles;
   const bool budget_changed = mesh_light_budget_ != budget;
   mesh_light_budget_ = budget;
-  skip_sync_ = !budget_changed && (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-               !has_moving_instance_ && !vol_mode_changed && !shadows_changed;
+  image_avg_cache_.current_frame = inst_.scene->r.cfra;
+  const bool animated_frame_changed = has_animated_image_tex_ &&
+                                      (inst_.scene->r.cfra != last_sync_frame_);
+  skip_sync_ = !budget_changed && !animated_frame_changed && (tlas_ != nullptr) &&
+               (deg_update == last_depsgraph_update_) && !has_moving_instance_ &&
+               !vol_mode_changed && !shadows_changed;
   const bool loaded_images = images_pending();
   if (loaded_images) {
     skip_sync_ = false;
     image_avg_cache_.pending.clear();
     inst_.sampling.reset();
+  }
+  if (animated_frame_changed) {
+    mat_textures_dirty_ = true;
   }
   /* A background compilation can finish without tagging the depsgraph. Do not retain
    * pointers to queued shaders across edits, or upload the scene on every redraw. */
@@ -1918,6 +1966,9 @@ void PathTracingModule::begin_sync()
     return;
   }
 
+  has_animated_image_tex_ = false;
+  last_sync_frame_ = inst_.scene->r.cfra;
+
   /* Parse the World node tree once and upload its HDRI (if any) for indirect bounces.
    * The primary camera ray still sees the native background rendered by background.render();
    * this path only supplies the environment radiance for secondary rays (and the fallback
@@ -1949,12 +2000,23 @@ void PathTracingModule::begin_sync()
 
   bool has_world_env = false;
   if (world_info.env_image != nullptr) {
+    if (ELEM(world_info.env_image->source, IMA_SRC_SEQUENCE, IMA_SRC_MOVIE)) {
+      has_animated_image_tex_ = true;
+    }
+    ImageUser resolved_env_iuser = {};
+    int env_framenr = 0;
+    ImageUser *env_iuser_ptr = resolve_image_user(world_info.env_image,
+                                                  world_info.has_env_iuser ? &world_info.env_iuser :
+                                                                             nullptr,
+                                                  inst_.scene->r.cfra,
+                                                  resolved_env_iuser,
+                                                  env_framenr);
     void *lock = nullptr;
-    ImBuf *ibuf = BKE_image_acquire_ibuf(world_info.env_image, nullptr, &lock);
+    ImBuf *ibuf = BKE_image_acquire_ibuf(world_info.env_image, env_iuser_ptr, &lock);
     if (ibuf != nullptr && ibuf->x > 0 && ibuf->y > 0) {
       const int64_t cs = ibuf->full_update_changeset_id.load();
       if (world_env_gpu_tx_ == nullptr || world_env_image_ != world_info.env_image ||
-          world_env_changeset_ != cs)
+          world_env_changeset_ != cs || world_env_frame_ != env_framenr)
       {
         if (world_env_gpu_tx_ != nullptr) {
           retired_textures_.append({world_env_gpu_tx_, 4});
@@ -2164,6 +2226,7 @@ void PathTracingModule::begin_sync()
         }
         world_env_image_ = world_info.env_image;
         world_env_changeset_ = cs;
+        world_env_frame_ = env_framenr;
       }
       has_world_env = (world_env_gpu_tx_ != nullptr);
     }
@@ -2220,7 +2283,7 @@ void PathTracingModule::begin_sync()
       }
     }
     active_mat_textures_.clear();
-    active_mat_tex_images_.clear();
+    active_mat_tex_keys_.clear();
   }
   const bool world_updated = (inst_.scene->world != nullptr) &&
                              (inst_.get_recalc_flags(*inst_.scene->world) != 0);
@@ -2862,17 +2925,37 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                                        BKE_object_material_get_eval(ob, slot + 1);
     bool is_fallback = true;
     if (material) {
-      auto register_tex = [&](const blender::Image *ima) -> int {
-        if (ima == nullptr) {
+      auto make_tex_entry = [&](const TexSlotInfo &slot) -> MatTexSlotEntry {
+        MatTexSlotEntry entry;
+        entry.image = slot.image;
+        if (slot.image != nullptr && slot.has_iuser) {
+          ImageUser resolved = slot.iuser;
+          BKE_image_user_frame_calc(
+              const_cast<blender::Image *>(slot.image), &resolved, inst_.scene->r.cfra);
+          entry.iuser = resolved;
+          entry.has_iuser = true;
+          entry.framenr = resolved.framenr;
+        }
+        return entry;
+      };
+      auto is_animated_image = [](const blender::Image *ima) -> bool {
+        return ima != nullptr && ELEM(ima->source, IMA_SRC_SEQUENCE, IMA_SRC_MOVIE);
+      };
+      auto register_tex = [&](const MatTexSlotEntry &entry) -> int {
+        if (entry.image == nullptr) {
           return -1;
         }
-        if (int *existing = mat_tex_slices_.lookup_ptr(ima)) {
+        if (is_animated_image(entry.image)) {
+          has_animated_image_tex_ = true;
+        }
+        const ImageAvgKey key{entry.image, entry.framenr};
+        if (int *existing = mat_tex_slices_.lookup_ptr(key)) {
           return *existing;
         }
         if (mat_tex_list_.size() < 256) {
           const int slot = int(mat_tex_list_.size());
-          mat_tex_slices_.add_new(ima, slot);
-          mat_tex_list_.append(ima);
+          mat_tex_slices_.add_new(key, slot);
+          mat_tex_list_.append(entry);
           return slot;
         }
         return -1;
@@ -2907,17 +2990,19 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       if (const SyncedMaterialEntry *cached = synced_material_cache_.lookup_ptr(material)) {
         apply_cached_material(*cached);
       }
-      else if (pers && pers->session_uid == mat_uid && pers->eval_serial == mat_serial) {
+      else if (pers && pers->session_uid == mat_uid && pers->eval_serial == mat_serial &&
+               (!pers->has_animated_tex || pers->sync_frame == inst_.scene->r.cfra))
+      {
         SyncedMaterialEntry rebound = pers->entry;
         rebound.material_dirty = false;
         const int packed_ch = rebound.record.tex_indices1.w;
-        rebound.record.tex_indices0 = int4(register_tex(pers->base_img),
-                                           register_tex(pers->rough_img),
-                                           register_tex(pers->metal_img),
-                                           register_tex(pers->norm_img));
-        rebound.record.tex_indices1 = int4(register_tex(pers->emis_img),
-                                           register_tex(pers->alpha_img),
-                                           register_tex(pers->trans_img),
+        rebound.record.tex_indices0 = int4(register_tex(pers->base_tex),
+                                           register_tex(pers->rough_tex),
+                                           register_tex(pers->metal_tex),
+                                           register_tex(pers->norm_tex));
+        rebound.record.tex_indices1 = int4(register_tex(pers->emis_tex),
+                                           register_tex(pers->alpha_tex),
+                                           register_tex(pers->trans_tex),
                                            packed_ch);
         pers->last_used_sync = sync_id_;
         mat_cache_hits_++;
@@ -3064,15 +3149,25 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.dispersion_inv_abbe = em.dispersion_inv_abbe;
       material_record.sss_anisotropy = em.subsurface_anisotropy;
 
-      const int idx_base = register_tex(em.base_color_tex.image);
-      const int idx_rough = register_tex(em.roughness_tex.image);
-      const int idx_metal = register_tex(em.metallic_tex.image);
-      const int idx_norm = register_tex(em.normal_tex.image);
-      const int idx_emis = register_tex(em.emission_tex.image);
+      const MatTexSlotEntry tex_base = make_tex_entry(em.base_color_tex);
+      const MatTexSlotEntry tex_rough = make_tex_entry(em.roughness_tex);
+      const MatTexSlotEntry tex_metal = make_tex_entry(em.metallic_tex);
+      const MatTexSlotEntry tex_norm = make_tex_entry(em.normal_tex);
+      const MatTexSlotEntry tex_emis = make_tex_entry(em.emission_tex);
+      const MatTexSlotEntry tex_alpha = make_tex_entry(em.alpha_tex);
+      const MatTexSlotEntry tex_trans = make_tex_entry(em.transmission_tex);
+
+      const int idx_base = register_tex(tex_base);
+      const int idx_rough = register_tex(tex_rough);
+      const int idx_metal = register_tex(tex_metal);
+      const int idx_norm = register_tex(tex_norm);
+      const int idx_emis = register_tex(tex_emis);
       /* 消除带纹理自发光材质在 GPU 端二次乘贴图均值的误差：CPU 侧先除掉均值 */
       if (idx_emis >= 0) {
         const float4 eavg = image_average_linear_color(
-            const_cast<blender::Image *>(em.emission_tex.image), image_avg_cache_);
+            const_cast<blender::Image *>(em.emission_tex.image),
+            em.emission_tex.has_iuser ? &em.emission_tex.iuser : nullptr,
+            image_avg_cache_);
         if (eavg.x > 1e-3f) {
           material_record.emission.x /= eavg.x;
         }
@@ -3083,8 +3178,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           material_record.emission.z /= eavg.z;
         }
       }
-      const int idx_alpha = register_tex(em.alpha_tex.image);
-      const int idx_trans = register_tex(em.transmission_tex.image);
+      const int idx_alpha = register_tex(tex_alpha);
+      const int idx_trans = register_tex(tex_trans);
 
       const uint packed_ch = (uint(em.roughness_tex.channel & 0xF)) |
                              (uint(em.metallic_tex.channel & 0xF) << 4u) |
@@ -3105,7 +3200,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       // 仅当 Base Color 节点链完整求值成功时才做微调色比例补偿；遇到未支持节点时保持 1.0 并钳制上限，杜绝暗贴图被炸亮
       if (idx_base >= 0 && em.base_color_resolved) {
         const float4 avg = image_average_linear_color(
-            const_cast<blender::Image *>(em.base_color_tex.image), image_avg_cache_);
+            const_cast<blender::Image *>(em.base_color_tex.image),
+            em.base_color_tex.has_iuser ? &em.base_color_tex.iuser : nullptr,
+            image_avg_cache_);
         tex_tint.x = std::clamp(em.base_color.x / std::max(avg.x, 1e-3f), 0.0f, 1.5f);
         tex_tint.y = std::clamp(em.base_color.y / std::max(avg.y, 1e-3f), 0.0f, 1.5f);
         tex_tint.z = std::clamp(em.base_color.z / std::max(avg.z, 1e-3f), 0.0f, 1.5f);
@@ -3123,19 +3220,28 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       if (mat_uid != 0u && image_avg_cache_.pending.size() == pending_before) {
         SyncedMaterialEntry pers_entry = synced_entry;
         pers_entry.material_dirty = false;
+        const bool mat_has_anim = is_animated_image(em.base_color_tex.image) ||
+                                  is_animated_image(em.roughness_tex.image) ||
+                                  is_animated_image(em.metallic_tex.image) ||
+                                  is_animated_image(em.normal_tex.image) ||
+                                  is_animated_image(em.emission_tex.image) ||
+                                  is_animated_image(em.alpha_tex.image) ||
+                                  is_animated_image(em.transmission_tex.image);
         persistent_material_cache_.add_overwrite(mat_uid,
                                                  PersistentMaterialEntry{
                                                      pers_entry,
                                                      mat_uid,
                                                      mat_serial,
                                                      sync_id_,
-                                                     em.base_color_tex.image,
-                                                     em.roughness_tex.image,
-                                                     em.metallic_tex.image,
-                                                     em.normal_tex.image,
-                                                     em.emission_tex.image,
-                                                     em.alpha_tex.image,
-                                                     em.transmission_tex.image,
+                                                     mat_has_anim,
+                                                     inst_.scene->r.cfra,
+                                                     tex_base,
+                                                     tex_rough,
+                                                     tex_metal,
+                                                     tex_norm,
+                                                     tex_emis,
+                                                     tex_alpha,
+                                                     tex_trans,
                                                  });
       }
       if (dump_mats) {
@@ -4556,6 +4662,7 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.bind_texture("transmission_tx", &gbuf_trans_tx_);
   pass.bind_texture("history_tx", &prev_components_tx_);
   pass.push_constant("use_lighting", lighting);
+  pass.push_constant("global_lighting", inst_.pipelines.needs_pt_global_components || shared);
   pass.push_constant("denoise", temporal);
   pass.push_constant("shared_lighting", shared);
   pass.push_constant("filter_direct", temporal && (data_buf_.pad0 & PT_DATA_FLAG_FILTER_DIRECT));
@@ -4589,8 +4696,13 @@ void PathTracingModule::ensure_active_mat_textures()
   /* Reuse the raster image cache and its color management, partial updates and mip chain.
    * Resolve after draw-manager uploads, outside sync (creating mips can bind a shader).
    * The RT descriptor supplies its own sampler, leaving the shared texture unmodified. */
+  Vector<ImageAvgKey> current_keys;
+  current_keys.reserve(mat_tex_list_.size());
+  for (const MatTexSlotEntry &entry : mat_tex_list_) {
+    current_keys.append(ImageAvgKey{entry.image, entry.framenr});
+  }
   if (mat_textures_dirty_ || active_mat_textures_.is_empty() ||
-      active_mat_tex_images_ != mat_tex_list_)
+      active_mat_tex_keys_ != current_keys)
   {
     for (gpu::Texture *texture : active_mat_textures_) {
       if (texture != nullptr) {
@@ -4599,11 +4711,12 @@ void PathTracingModule::ensure_active_mat_textures()
     }
     active_mat_textures_.clear();
     active_mat_textures_.reserve(mat_tex_list_.size());
-    for (const blender::Image *image : mat_tex_list_) {
+    for (MatTexSlotEntry &entry : mat_tex_list_) {
       active_mat_textures_.append(
-          BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(image), nullptr));
+          BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(entry.image),
+                                        entry.has_iuser ? &entry.iuser : nullptr));
     }
-    active_mat_tex_images_ = mat_tex_list_;
+    active_mat_tex_keys_ = std::move(current_keys);
     mat_textures_dirty_ = false;
   }
 }
@@ -4978,11 +5091,15 @@ void PathTracingModule::render(draw::View &view,
 
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
                              !new_session;
+  const bool use_deform_mv = inst_.is_viewport() || (eevee_sample_index == 1 && !new_session);
   components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
                                !sharc_reset_pending_ && !denoiser_switched;
+  data_buf_.vol_pad2 = inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS :
+                                                                    0u;
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
                    (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
+                   (use_deform_mv ? PT_DATA_FLAG_USE_DEFORM_MV : 0u) |
                    (prev_composed_valid_ ? PT_DATA_FLAG_PREV_COMPOSED_VALID : 0u) |
                    (use_sharc ? PT_DATA_FLAG_USE_SHARC : 0u) |
                    (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
@@ -5365,7 +5482,7 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
                       PT_DATA_FLAG_RESET_SHARC | PT_DATA_FLAG_DECAY_SHARC |
                       PT_DATA_FLAG_RESET_NEEAT | PT_DATA_FLAG_DLSS_RR_MODE |
                       PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_SIGMA_SUN |
-                      PT_DATA_FLAG_FILTER_DIRECT);
+                      PT_DATA_FLAG_FILTER_DIRECT | PT_DATA_FLAG_USE_DEFORM_MV);
   data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
                     PT_DATA_FLAG_REFRACTION_LAYER;
   data_buf_.caustic_bounds_min.w = 0.0f;

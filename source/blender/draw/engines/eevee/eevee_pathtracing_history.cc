@@ -56,6 +56,18 @@ static void free_animation_history(void *user_data)
 
 }  // namespace
 
+bool PathTracingModule::needs_vector_pass() const
+{
+  if (!enabled_) {
+    return false;
+  }
+  if (inst_.is_viewport()) {
+    return true;
+  }
+  return inst_.render != nullptr && inst_.render->re != nullptr &&
+         inst_.render->re->animation_sequence_id != 0;
+}
+
 void PathTracingModule::begin_render_frame(const char *view_name)
 {
   if (!enabled_ || !inst_.render || !inst_.render->re->animation_sequence_id) {

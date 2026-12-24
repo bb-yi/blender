@@ -285,6 +285,7 @@ static const uint PT_DATA_FLAG_RASTER_VOLUME = (1u << 26u);
 static const uint PT_DATA_FLAG_REFRACTION_LAYER = (1u << 27u);
 static const uint PT_DATA_FLAG_SHARED_LIGHTING = (1u << 28u);
 static const uint PT_DATA_FLAG_SIGMA_SUN = (1u << 30u);
+static const uint PT_DATA_FLAG2_GLOBAL_COMPONENTS = 1u;
 static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -868,12 +869,9 @@ float3 pt_sample_ggx_vndf(float u1, float u2, float3 wo, float3 n, float alpha, 
   float3 b = cross(n, t);
   float3 vl = float3(dot(wo, t), dot(wo, b), max(dot(wo, n), 1e-4f));
   float3 wi = pt_safe_normalize(float3(alpha * vl.xy, vl.z), float3(0.0f, 0.0f, 1.0f));
-  float s = 1.0f + length(vl.xy);
-  float s2 = s * s;
-  float k = (1.0f - alpha2) * s2 / max(s2 + alpha2 * vl.z * vl.z, 1e-7f);
-  float bb = (vl.z > 0.0f) ? (k * wi.z) : wi.z;
+  /* Standard unbiased Dupuy & Benyoub (2023) spherical-cap VNDF (safe for BTDF/hair/MIS). */
   float phi = 2.0f * PT_PI * u1;
-  float z = 1.0f - min(u2, 0.99999f) * (1.0f + bb);
+  float z = 1.0f - min(u2, 0.99999f) * (1.0f + wi.z);
   float r = sqrt(max(0.0f, 1.0f - z * z));
   float3 h = float3(r * cos(phi), r * sin(phi), z) + wi;
   float3 hl = pt_safe_normalize(float3(alpha * h.xy, max(h.z, 1e-6f)), float3(0.0f, 0.0f, 1.0f));
@@ -1657,6 +1655,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       int2 light_texel,
                                       float eps,
                                       bool eval_sun_shadow,
+                                      bool skip_analytical,
                                       inout PtRng rng)
 {
   PtDirectResult res;
@@ -1686,6 +1685,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
   bool neeat_handles_analytical = use_neeat && (local_analytical > 16u);
   bool dlss_rr_mode = (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
 
+  if (!skip_analytical) {
   if (neeat_handles_analytical) {
     /* 1. 多灯场景：仅对太阳光做确定性直接采光（维持 NRD SIGMA 软阴影），其余全部走 NEE-AT */
     for (uint s = 0u; s < pt.sun_light_count; s++) {
@@ -1968,12 +1968,15 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       }
     }
   }
+  }
 
-  if (use_neeat && (neeat_handles_analytical || pt.light_count > pt.analytical_light_count)) {
+  const bool neeat_for_analytical = !skip_analytical && neeat_handles_analytical;
+  if (use_neeat && (neeat_for_analytical || pt.light_count > pt.analytical_light_count)) {
     uint win_lid;
     float3 win_wi, win_irrad;
     float win_sdist;
-    if (pt_resample_lights(hit_p, n, !neeat_handles_analytical && local_analytical > 0u, eps, light_texel, rng,
+    const bool mesh_only = !neeat_for_analytical && (skip_analytical || local_analytical > 0u);
+    if (pt_resample_lights(hit_p, n, mesh_only, eps, light_texel, rng,
                            win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = (wl.influence_shadow.z > 0.5f) ?
@@ -3613,8 +3616,8 @@ float3 pt_trace_path(float3 orig,
     if (!pt_valid_radiance(throughput) || pt_max3(throughput) <= 1e-4f) {
       break;
     }
-    if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 2u) {
-      float rr = clamp(sqrt(max(pt_luma(throughput), 0.0f)), 0.05f, 0.95f);
+    if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 1u) {
+      float rr = clamp(pt_luma(throughput) * 1.5f, 0.05f, 0.95f);
       if (rng.next() > rr) {
         break;
       }
@@ -3877,6 +3880,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
   uint prim_dom_bounce = 0u; /* 0=Auto, 1=Surface, 2=Transmission, 3=Reflection */
   bool prim_psd_exclude = false;
   bool prim_block_mv = false;
+  bool npr_skip_direct = false;
+  bool pixel_has_npr = false;
+  bool npr_skip_diff_ind = false;
+  bool npr_skip_spec_ind = false;
+  float3 npr_direct_guide = float3(0.0f, 0.0f, 0.0f);
   float3 prim_world_mv = float3(0.0f, 0.0f, 0.0f);
   float3 prim_off_n = n;
   float tracked_hist_age = 0.0f;
@@ -3888,6 +3896,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     PathTracingAux pre_aux = out_aux_buf[aux_index];
     prev_disoccluded = (pre_aux.diff_factor.x > 0.5f);
     tracked_hist_age = pre_aux.diff_factor.y;
+    const uint npr_flags = uint(pre_aux.diff_factor.z + 0.5f);
+    npr_skip_direct = (npr_flags & 1u) != 0u;
+    pixel_has_npr = (npr_flags & 2u) != 0u;
+    npr_skip_diff_ind = (npr_flags & 4u) != 0u;
+    npr_skip_spec_ind = (npr_flags & 8u) != 0u;
+    npr_direct_guide = max(pre_aux.emission.rgb, float3(0.0f, 0.0f, 0.0f));
     sss_params = pre_aux.spec_factor;
     uint p_prim_idx = 0xFFFFFFFFu;
     if (pre_aux.emission.w >= 0.0f && pre_aux.psr_throughput.w >= 0.0f) {
@@ -4185,7 +4199,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
           exit_lobe ? float3(0.0f) : psr_spec,
           exit_lobe ? 1.0f : psr_rough,
           px, (psr_replaced || exit_lobe) ? int2(-1) : light_texel,
-          psr_eps, psr_replaced || eval_sun_shadow, rng);
+          psr_eps, psr_replaced || eval_sun_shadow,
+          npr_skip_direct && !psr_replaced && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u,
+          rng);
       if (!exit_lobe) {
         d_res = light;
       }
@@ -4212,7 +4228,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
       d_res.has_sun = false;
     }
     else {
-      direct_lit = fold_local_into_nrd ? d_res.sun_diff + d_res.sun_spec : d_res.total;
+      direct_lit = (npr_skip_direct && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) ?
+                       npr_direct_guide :
+                       (fold_local_into_nrd ? d_res.sun_diff + d_res.sun_spec : d_res.total);
       if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
         float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
                                                       float3(1.0f, 0.0f, 0.0f);
@@ -4493,12 +4511,35 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
   else if (!psr_replaced) {
     /* 2. 常规不透明表面：同时保留漫反射与有效高光分支，避免无历史新露区产生 4x~6.67x 高光尖刺与 0 值空洞 */
-    bool want_diff = pt_max3(diff_col) > (npr_components ? 0.0f : 1e-5f);
-    bool want_spec = npr_components ? pt_max3(spec_col) > 0.0f :
-                                      (pt_max3(spec_col) > 1e-4f &&
-                                       !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
+    const bool global_components = (pt.vol_pad2 & PT_DATA_FLAG2_GLOBAL_COMPONENTS) != 0u;
+    const bool pixel_needs_split = npr_components && (global_components || pixel_has_npr);
+    bool want_diff = !npr_skip_diff_ind && (pt_max3(diff_col) > (pixel_needs_split ? 0.0f : 1e-5f));
+    bool want_spec = !npr_skip_spec_ind &&
+                     (pixel_needs_split ?
+                          pt_max3(spec_col) > 0.0f :
+                          (pt_max3(spec_col) > 1e-4f &&
+                           !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f)));
     float diff_lobe_w = 1.0f;
     float spec_lobe_w = 1.0f;
+    if (dlss_rr_mode && !global_components && !scatter &&
+        (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
+        want_diff && want_spec && roughness >= 0.15f)
+    {
+      const float ndotv_l = saturate(dot(n, wo));
+      const float3 spec_est = pt_fresnel_schlick(spec_col, ndotv_l);
+      const float w_d = pt_luma(diff_col);
+      const float w_s = pt_luma(spec_est);
+      const float p_spec = clamp(w_s / max(w_d + w_s, 1e-5f), 0.15f, 0.85f);
+      const float u_lobe = pt_stbn_2d(px, pt.sample_index, 3u).x;
+      if (u_lobe < p_spec) {
+        want_diff = false;
+        spec_lobe_w = 1.0f / p_spec;
+      }
+      else {
+        want_spec = false;
+        diff_lobe_w = 1.0f / (1.0f - p_spec);
+      }
+    }
 
     bool has_spec_sample = false;
     float3 spec_orig_cand = hit_p + prim_off_n * eps;
@@ -4581,7 +4622,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float edge_frames_est = clamp(min(edge_dist_px.x, edge_dist_px.y) / mv_spd, 0.0f, 8.0f);
   const float hist_frames_est = is_disoccluded ? 0.0f : min(tracked_hist_age, edge_frames_est);
 
-  uint sub_q = dlss_rr_mode && !npr_components ? clamp(pt.pt_pad3, 1u, 4u) : 4u;
+  const bool pixel_needs_split_sq =
+      npr_components && (((pt.vol_pad2 & PT_DATA_FLAG2_GLOBAL_COMPONENTS) != 0u) || pixel_has_npr);
+  uint sub_q = (dlss_rr_mode && !pixel_needs_split_sq) ? clamp(pt.pt_pad3, 1u, 4u) : 4u;
   float sub_inv_rate = 1.0f;
   bool sobol_active = true;
   /* 仅对完全稳态(>=6帧)、非暗部、非玻璃/低粗糙镜面的像素开启 3/4 稀疏采样，把省出算力补贴给新露暗部 */

@@ -2733,7 +2733,9 @@ void PipelineModule::register_pt_npr_inputs(const GPUMaterial *material)
   if (inst_.path_tracing.enabled()) {
     const eGPUMaterialNPRFeature features = GPU_material_npr_features_get(material);
     needs_pt_colors |= bool(features & GPU_MAT_NPR_LOBE_COLOR);
-    needs_pt_components |= bool(features & GPU_MAT_NPR_SPLIT_LIGHT);
+    const bool split_light = bool(features & GPU_MAT_NPR_SPLIT_LIGHT);
+    needs_pt_components |= split_light;
+    needs_pt_global_components |= split_light;
   }
 }
 

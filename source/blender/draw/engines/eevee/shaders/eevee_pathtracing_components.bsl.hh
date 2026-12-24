@@ -33,6 +33,7 @@ struct ComponentResources {
   [[image(3, write, UINT_32)]] uimage2DArray diffusion_header_img;
   [[push_constant]] const bool diffusion_pass;
   [[push_constant]] const bool use_lighting;
+  [[push_constant]] const bool global_lighting;
   [[push_constant]] const bool denoise;
   [[push_constant]] const bool shared_lighting;
   [[push_constant]] const bool filter_direct;
@@ -217,6 +218,12 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   if (!srt.use_lighting) {
     return;
   }
+  if (!srt.global_lighting && !gbuf.header.has_npr_payload()) {
+    if (srt.denoise) {
+      imageStore(srt.components_img, int3(px, 1), uint4(0u));
+    }
+    return;
+  }
 
   const int2 trace_size = textureSize(srt.motion_tx, 0);
   const float2 coord = uv * float2(trace_size) - 0.5f;
@@ -253,6 +260,11 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     if (scaled || gather) {
       const int2 source = int2((float2(p) + 0.5f) / float2(trace_size) * float2(size));
       if (gbuf.header.use_object_id() && reader.read_object_id(source) != object_id) {
+        continue;
+      }
+      if (!all(equal(source, px)) &&
+          reader.read_header(source).has_npr_payload() != gbuf.header.has_npr_payload())
+      {
         continue;
       }
       const float dz = abs(abs(mv.w) - z) / max(z, 0.1f);

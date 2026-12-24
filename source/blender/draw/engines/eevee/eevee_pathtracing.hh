@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <climits>
 #include <string>
 
 #include "BLI_map.hh"
@@ -39,15 +40,37 @@ class Instance;
 class DeferredLayer;
 struct ObjectHandle;
 
+struct ImageAvgKey {
+  const blender::Image *image = nullptr;
+  int framenr = 0;
+
+  uint64_t hash() const
+  {
+    const uint64_t h0 = uint64_t(uintptr_t(image));
+    const uint64_t h1 = uint64_t(uint32_t(framenr)) * 0x9e3779b97f4a7c15ULL;
+    return h0 ^ (h1 + 0x9e3779b97f4a7c15ULL + (h0 << 6u) + (h0 >> 2u));
+  }
+
+  friend bool operator==(const ImageAvgKey &a, const ImageAvgKey &b) = default;
+};
+
+struct MatTexSlotEntry {
+  const blender::Image *image = nullptr;
+  ImageUser iuser = {};
+  bool has_iuser = false;
+  int framenr = 0;
+};
+
 struct ImageAvgEntry {
   float4 avg = float4(0.8f, 0.8f, 0.8f, 1.0f);
   int64_t changeset_id = -1;
 };
 
 struct ImageAverageCache {
-  Map<const blender::Image *, ImageAvgEntry> entries;
+  Map<ImageAvgKey, ImageAvgEntry> entries;
   Set<blender::Image *> pending;
   bool defer = false;
+  int current_frame = 0;
 };
 
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
@@ -220,9 +243,9 @@ class PathTracingModule {
   DeviceStorageBuffer<TriAuxRecord> tri_aux_buf_{"PathTracingTriAuxBuf"};
 
   /* Keep one owned reference per bindless slot, including across navigation-only redraws. */
-  Map<const blender::Image *, int> mat_tex_slices_;
-  Vector<const blender::Image *> mat_tex_list_;
-  Vector<const blender::Image *> active_mat_tex_images_;
+  Map<ImageAvgKey, int> mat_tex_slices_;
+  Vector<MatTexSlotEntry> mat_tex_list_;
+  Vector<ImageAvgKey> active_mat_tex_keys_;
   Vector<gpu::Texture *> active_mat_textures_;
 
   /* The PT BLAS is in mesh order. The draw batches are sorted by material. */
@@ -492,23 +515,28 @@ class PathTracingModule {
     uint32_t session_uid = 0;
     uint64_t eval_serial = 0;
     uint64_t last_used_sync = 0;
-    const blender::Image *base_img = nullptr;
-    const blender::Image *rough_img = nullptr;
-    const blender::Image *metal_img = nullptr;
-    const blender::Image *norm_img = nullptr;
-    const blender::Image *emis_img = nullptr;
-    const blender::Image *alpha_img = nullptr;
-    const blender::Image *trans_img = nullptr;
+    bool has_animated_tex = false;
+    int sync_frame = 0;
+    MatTexSlotEntry base_tex;
+    MatTexSlotEntry rough_tex;
+    MatTexSlotEntry metal_tex;
+    MatTexSlotEntry norm_tex;
+    MatTexSlotEntry emis_tex;
+    MatTexSlotEntry alpha_tex;
+    MatTexSlotEntry trans_tex;
   };
   Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
   Map<uint32_t, PersistentMaterialEntry> persistent_material_cache_;
   bool mat_textures_dirty_ = true;
+  bool has_animated_image_tex_ = false;
+  int last_sync_frame_ = INT_MIN;
   int mat_cache_hits_ = 0;
   int mat_cache_misses_ = 0;
   gpu::Texture *world_env_gpu_tx_ = nullptr;
   draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
   const blender::Image *world_env_image_ = nullptr;
   int64_t world_env_changeset_ = -1;
+  int world_env_frame_ = INT_MIN;
   float3 world_caustic_local_dir_ = float3(0.0f, 0.0f, 1.0f);
   float3 world_caustic_local_flux_ = float3(0.0f);
   /* --- 新增：64x32 HDRI Alias Table 与 SHaRC 自适应尺度跟踪 --- */
@@ -555,6 +583,7 @@ class PathTracingModule {
   {
     return enabled_;
   }
+  bool needs_vector_pass() const;
   bool can_use_pt_hardware_shadows() const;
   bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
   bool render_hardware_shadows(draw::View &view,

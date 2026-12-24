@@ -119,6 +119,15 @@ void VelocityModule::init()
     runtime_stats_.indirection_capacity_bytes = uint64_t(indirection_buf.size()) *
                                                 sizeof(VelocityIndex);
   }
+  const bool user_needs_next_vector =
+      (inst_.view_layer->passflag & SCE_PASS_VECTOR) != 0 ||
+      inst_.motion_blur.postfx_enabled() ||
+      ((inst_.filter_materials.channels.read |
+        inst_.native_postfx_outputs.required_passes_get()) &
+       EEVEE_RENDER_PASS_VECTOR) != 0;
+  backward_only_ = inst_.is_dlss_guide_render ||
+                   (!inst_.is_viewport() && !inst_.is_baking() &&
+                    inst_.path_tracing.needs_vector_pass() && !user_needs_next_vector);
   if (!inst_.is_viewport() && !inst_.is_baking() &&
       (inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
       !inst_.motion_blur.postfx_enabled())
@@ -127,8 +136,8 @@ void VelocityModule::init()
     const Scene *scene = inst_.scene;
     float initial_time = scene->r.cfra + scene->r.subframe;
     step_sync(STEP_PREVIOUS, initial_time - 1.0f);
-    /* NR consumes backward motion only; avoid evaluating and copying future geometry. */
-    if (!inst_.is_dlss_guide_render) {
+    /* NR and PT animation consume backward motion only; avoid evaluating and copying future geometry. */
+    if (!backward_only_) {
       step_sync(STEP_NEXT, initial_time + 1.0f);
     }
     /* Let the main sync loop handle the current step. */
@@ -138,7 +147,7 @@ void VelocityModule::init()
 
   /* For viewport, only previous motion is supported.
    * Still bind previous step to avoid undefined behavior. */
-  next_step_ = (inst_.is_viewport() || inst_.is_baking() || inst_.is_dlss_guide_render) ?
+  next_step_ = (inst_.is_viewport() || inst_.is_baking() || backward_only_) ?
                    STEP_PREVIOUS :
                    STEP_NEXT;
 }
@@ -309,7 +318,7 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
         object_steps[STEP_PREVIOUS]->get_or_resize(
             vel.obj.ofs[STEP_PREVIOUS]) = ob_handle.object_to_world(i);
       }
-      if (inst_.is_dlss_guide_render) {
+      if (backward_only_) {
         vel.obj.ofs[STEP_NEXT] = vel.obj.ofs[STEP_PREVIOUS];
       }
       if (vel.obj.ofs[STEP_NEXT] == -1) {
@@ -329,7 +338,7 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
     if (step_ == STEP_CURRENT && has_motion == true && has_deform == false) {
       const float4x4 &obmat_curr = (*object_steps[STEP_CURRENT])[vel.obj.ofs[STEP_CURRENT]];
       const float4x4 &obmat_prev = (*object_steps[STEP_PREVIOUS])[vel.obj.ofs[STEP_PREVIOUS]];
-      if (inst_.is_viewport() || inst_.is_dlss_guide_render) {
+      if (inst_.is_viewport() || backward_only_) {
         any_instance_has_motion |= obmat_curr != obmat_prev;
       }
       else {
@@ -616,8 +625,8 @@ void VelocityModule::end_sync()
                           (vel.geo.len[STEP_PREVIOUS] == GPU_vertbuf_get_vertex_len(pos_buf));
     }
     else {
-      if (inst_.is_dlss_guide_render) {
-        /* Both next-step buffer bindings alias PREVIOUS in the guide path. */
+      if (backward_only_) {
+        /* Both next-step buffer bindings alias PREVIOUS in the backward-only path. */
         vel.geo.ofs[STEP_NEXT] = vel.geo.ofs[STEP_PREVIOUS];
         vel.geo.len[STEP_NEXT] = vel.geo.len[STEP_PREVIOUS];
       }
@@ -632,13 +641,13 @@ void VelocityModule::end_sync()
 
   uint64_t upload_bytes = velocity_buffer_upload(*object_steps[STEP_PREVIOUS],
                                                  object_steps_usage[STEP_PREVIOUS]);
-  if (!inst_.is_dlss_guide_render) {
+  if (!backward_only_) {
     upload_bytes += velocity_buffer_upload(*object_steps[STEP_NEXT],
                                            object_steps_usage[STEP_NEXT]);
   }
   camera_steps[STEP_PREVIOUS]->push_update();
   camera_steps[STEP_CURRENT]->push_update();
-  if (!inst_.is_dlss_guide_render) {
+  if (!backward_only_) {
     camera_steps[STEP_NEXT]->push_update();
   }
   upload_bytes += velocity_buffer_upload(indirection_buf, indirection_used);
@@ -679,7 +688,7 @@ bool VelocityModule::object_is_deform(const Object *ob)
 bool VelocityModule::camera_has_motion() const
 {
   /* Only valid after sync. */
-  if (inst_.is_viewport() || inst_.is_dlss_guide_render) {
+  if (inst_.is_viewport() || backward_only_) {
     /* These paths have no next step. */
     return *camera_steps[STEP_PREVIOUS] != *camera_steps[STEP_CURRENT];
   }

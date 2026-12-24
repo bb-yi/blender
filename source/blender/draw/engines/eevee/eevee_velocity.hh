@@ -143,6 +143,7 @@ class VelocityModule {
   RuntimeStats runtime_stats_;
   bool runtime_stats_enabled_ = false;
   bool geometry_line_steps_enabled_ = false;
+  bool backward_only_ = false;
   std::array<Map<ObjectKey, GeometryLineStep>, 3> geometry_line_steps_;
 
  public:

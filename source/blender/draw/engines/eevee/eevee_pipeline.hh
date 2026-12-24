@@ -1373,6 +1373,7 @@ class PipelineModule {
   /* Late-bound push constant. PassBase accepts a 32-bit integer pointer for GLSL bool. */
   bool32_t needs_pt_colors = false;
   bool needs_pt_components = false;
+  bool needs_pt_global_components = false;
   bool needs_npr_normal = false;
   bool has_hardware_shadow_classification = false;
   bool has_hardware_receiver_depth = false;
@@ -1414,6 +1415,7 @@ class PipelineModule {
     needs_npr_emission = false;
     needs_pt_colors = false;
     needs_pt_components = false;
+    needs_pt_global_components = false;
     needs_npr_normal = false;
     has_hardware_shadow_classification = false;
     has_hardware_receiver_depth = false;

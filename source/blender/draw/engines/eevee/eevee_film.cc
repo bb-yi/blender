@@ -1109,7 +1109,8 @@ float2 Film::pixel_jitter_get() const
 
 eViewLayerEEVEEPassType Film::enabled_passes_get() const
 {
-  if (inst_.is_dlss_guide_render || data_.sr_active || (inst_.is_viewport() && use_reprojection_))
+  if (inst_.is_dlss_guide_render || data_.sr_active || inst_.path_tracing.needs_vector_pass() ||
+      (inst_.is_viewport() && use_reprojection_))
   {
     /* Enable motion vector rendering but not the accumulation buffer. */
     return enabled_passes_ | EEVEE_RENDER_PASS_VECTOR;
