@@ -425,7 +425,7 @@ void ShadingView::render()
     inst_.filter_materials.outline_input = outline_combined_tx ? outline_combined_tx : outline_raw_tx;
     combined_final_tx = render_postfx(rbufs.combined_tx, postfx_tx_, dof_buffer_, true);
   }
-  {
+  if (!inst_.path_tracing.should_discard_film_sample()) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainFilmAccumulate);
     /* Invoke DLSS5 after the current Film sample is accumulated, while keeping
      * the reconstructed display result out of Film's temporal history. */

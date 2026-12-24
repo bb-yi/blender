@@ -593,6 +593,44 @@ class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
         sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
 
 
+class RENDER_PT_eevee_pathtracing_sequence(RenderButtonsPanel, Panel):
+    bl_label = "Sequence Render System"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_parent_id = "RENDER_PT_eevee_raytracing"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        eevee = context.scene.eevee
+        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "pathtracing_seq_enable", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+        layout.active = props.pathtracing_seq_enable
+
+        is_unbiased = (props.pathtracing_seq_mode == 'UNBIASED_FINAL')
+        col = layout.column()
+        col.prop(props, "pathtracing_seq_mode")
+        col.prop(props, "pathtracing_seq_samples")
+
+        sub = col.column(align=True)
+        sub.active = not is_unbiased
+        sub.prop(props, "pathtracing_seq_discard_first")
+        sub.prop(props, "pathtracing_seq_warmup")
+        sub.prop(props, "pathtracing_seq_cut_distance")
+        sub.prop(props, "pathtracing_seq_cut_angle")
+        sub.prop(props, "pathtracing_seq_sharc_policy")
+        sub.prop(props, "pathtracing_seq_lock_exposure")
+        sub.prop(props, "pathtracing_seq_use_deform_mv")
+
+
 class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
     bl_label = "Output & Diagnostics"
     bl_options = {'DEFAULT_CLOSED'}
@@ -1546,6 +1584,7 @@ classes = (
     RENDER_PT_eevee_pathtracing_sampling,
     RENDER_PT_eevee_pathtracing_gi,
     RENDER_PT_eevee_pathtracing_effects,
+    RENDER_PT_eevee_pathtracing_sequence,
     RENDER_PT_eevee_pathtracing_debug,
     RENDER_PT_eevee_screen_trace,
     RENDER_PT_eevee_denoise,

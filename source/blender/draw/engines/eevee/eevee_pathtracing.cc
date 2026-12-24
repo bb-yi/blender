@@ -1823,6 +1823,7 @@ void PathTracingModule::begin_sync()
     last_depsgraph_update_ = deg_update;
     has_moving_instance_ = false;
     has_transparent_shadows_ = false;
+    has_shadow_catcher_ = false;
     max_shadow_terminator_cutoff_ = 0.0f;
     sync_id_++;
     image_avg_cache_.defer = inst_.is_viewport() && !inst_.is_viewport_image_render;
@@ -2253,6 +2254,7 @@ void PathTracingModule::begin_sync()
   last_depsgraph_update_ = deg_update;
   has_moving_instance_ = false;
   has_transparent_shadows_ = false;
+  has_shadow_catcher_ = false;
   max_shadow_terminator_cutoff_ = 0.0f;
   has_caustic_glass_ = false;
   caustic_bounds_min_ = float3(1e30f);
@@ -2605,6 +2607,9 @@ static uint ray_visibility_mask(const Object &object, const bool transparent)
   uint mask = 0x04u;
   if (!(hidden & OB_HIDE_SHADOW)) {
     mask |= transparent ? 0x02u : 0x01u;
+    if (hidden & OB_SHADOW_CATCHER) {
+      mask |= PT_RAY_MATTE_SHADOW;
+    }
   }
   mask |= (hidden & OB_HIDE_DIFFUSE) ? 0u : PT_RAY_DIFFUSE;
   mask |= (hidden & OB_HIDE_GLOSSY) ? 0u : PT_RAY_GLOSSY;
@@ -3385,7 +3390,16 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.object_id = ob->index + 1;
     const float term_off = std::clamp(ob->shadow_terminator_geometry_offset, 0.0f, 1.0f);
     max_shadow_terminator_cutoff_ = std::max(max_shadow_terminator_cutoff_, term_off);
-    instance.visibility_mask = (vis_mask & 0xFFu) | (uint(term_off * 65535.0f + 0.5f) << 16u);
+    uint inst_extra = 0u;
+    if (ob->visibility_flag & OB_SHADOW_CATCHER) {
+      inst_extra |= PT_INST_FLAG_SHADOW_CATCHER;
+      has_shadow_catcher_ = true;
+    }
+    if ((ob->visibility_flag & OB_HOLDOUT) || (ob->base_flag & BASE_HOLDOUT)) {
+      inst_extra |= PT_INST_FLAG_HOLDOUT;
+    }
+    instance.visibility_mask = (vis_mask & 0xFFu) | inst_extra |
+                               (uint(term_off * 65535.0f + 0.5f) << 16u);
     instance.flags = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0xFFFFFFFFu : 0u;
     instance.blocker_shadow_set = ob_ref.get_blocker_shadow_set();
     instance_object_keys_.append(history_key);
@@ -3815,7 +3829,7 @@ void PathTracingModule::end_sync()
       {
         const HardwareRaytraceSceneEntry &entry = **ep;
         const float term_off = std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f);
-        ir.visibility_mask = (base_mask & 0xFFu) | (uint(term_off * 65535.0f + 0.5f) << 16u);
+        ir.visibility_mask = (base_mask & 0xFFFFu) | (uint(term_off * 65535.0f + 0.5f) << 16u);
         ir.flags = entry.resource_handle.index();
         ir.blocker_shadow_set = entry.shadow_blocker_set;
         ir.object_to_world = entry.object_to_world;
@@ -4396,7 +4410,7 @@ bool PathTracingModule::realtime_1spp() const
 
 bool PathTracingModule::denoise_enabled() const
 {
-  if (!enabled_) {
+  if (!enabled_ || sequence_unbiased_final()) {
     return false;
   }
   const bool is_ref_preset =
@@ -4436,7 +4450,7 @@ bool PathTracingModule::use_shared_lighting() const
 
 int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
 {
-  if (!enabled_) {
+  if (!enabled_ || sequence_unbiased_final()) {
     return full_extent;
   }
   const char scale_mode = inst_.scene->eevee.pathtracing_feature_initialized ?
@@ -4570,7 +4584,7 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
   b.tlas = tlas_.get();
   b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
   b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
-             aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
+             aux_buf_, caustic_buf_, tri_aux_buf_, ensure_sharc_buf(),
              light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
              neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
              world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_, surface_samples_};
@@ -4776,7 +4790,12 @@ void PathTracingModule::render(draw::View &view,
       (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
   const bool caustic_active = has_caustic_glass_ && !is_ref_preset &&
                               ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
-  const bool use_sharc = sharc_enabled(inst_.scene->eevee);
+  const bool seq_active = sequence_render_active();
+  const bool seq_unbiased = sequence_unbiased_final();
+  const bool seq_sharc_disabled =
+      seq_active && (inst_.scene->eevee.pathtracing_seq_sharc_policy ==
+                     PATHTRACING_EEVEE_SEQ_SHARC_DISABLED);
+  const bool use_sharc = sharc_enabled(inst_.scene->eevee) && !seq_unbiased && !seq_sharc_disabled;
   data_buf_.caustic_bounds_min.w = caustic_active ? 1.0f : 0.0f;
 
   const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
@@ -4796,9 +4815,10 @@ void PathTracingModule::render(draw::View &view,
   }
 
   const size_t needed_sharc = use_sharc ? PT_SHARC_CAPACITY : 1u;
-  if (!sharc_buf_initialized_ || sharc_buf_.size() != needed_sharc) {
-    sharc_buf_.resize(needed_sharc);
-    sharc_buf_.clear_to_zero();
+  auto &sharc_buf = ensure_sharc_buf();
+  if (!sharc_buf_initialized_ || sharc_buf.size() != needed_sharc) {
+    sharc_buf.resize(needed_sharc);
+    sharc_buf.clear_to_zero();
     sharc_buf_initialized_ = true;
   }
   const uint sharc_tw = (uint(trace_extent.x) + 3u) / 4u;
@@ -5089,13 +5109,29 @@ void PathTracingModule::render(draw::View &view,
     }
   }
 
+  if (seq_active && !seq_unbiased &&
+      inst_.scene->eevee.pathtracing_seq_sharc_policy ==
+          PATHTRACING_EEVEE_SEQ_SHARC_CUT_RESET_DECAY &&
+      !sequence_cut_detected_ && eevee_sample_index == 1 && !new_session &&
+      (has_moving_instance_ || lighting_reset))
+  {
+    sharc_decay_pending_ = true;
+  }
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
-                             !new_session;
-  const bool use_deform_mv = inst_.is_viewport() || (eevee_sample_index == 1 && !new_session);
+                             !new_session && !sequence_cut_detected_;
+  const bool use_deform_mv = seq_active ?
+                                 (!seq_unbiased &&
+                                  (eevee_sample_index == 1 && !new_session &&
+                                   !sequence_cut_detected_) &&
+                                  (inst_.scene->eevee.pathtracing_seq_use_deform_mv != 0)) :
+                                 (inst_.is_viewport() || (eevee_sample_index == 1 && !new_session));
   components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
                                !sharc_reset_pending_ && !denoiser_switched;
-  data_buf_.vol_pad2 = inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS :
-                                                                    0u;
+  const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
+  data_buf_.vol_pad2 =
+      (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
+      (film_transparent ? PT_DATA_FLAG2_FILM_TRANSPARENT : 0u) |
+      (has_shadow_catcher_ ? PT_DATA_FLAG2_HAS_SHADOW_CATCHER : 0u);
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
                    (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
@@ -5203,7 +5239,7 @@ void PathTracingModule::render(draw::View &view,
     sharc_resolve_pass_.init();
     sharc_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_SHARC_RESOLVE));
     sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
-    sharc_resolve_pass_.bind_ssbo("sharc_buf", &sharc_buf_);
+    sharc_resolve_pass_.bind_ssbo("sharc_buf", &ensure_sharc_buf());
     sharc_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
     sharc_resolve_pass_.dispatch(int3(PT_SHARC_CAPACITY / 64u, 1, 1));
     sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
@@ -5350,6 +5386,7 @@ void PathTracingModule::render(draw::View &view,
     nrd_input.camera_jitter_prev[0] = history_.prev_jitter.x * trace_jitter_scale.x;
     nrd_input.camera_jitter_prev[1] = -history_.prev_jitter.y * trace_jitter_scale.y;
     nrd_input.reset_history = new_session || lighting_reset || denoiser_switched ||
+                              (sequence_cut_detected_ && eevee_sample_index == 1) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
 
     bool denoised = false;
@@ -5398,8 +5435,11 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.camera_jitter[1] = jy;
       dlss_in.world_to_view = nrd_world_to_view.base_ptr();
       dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
-      dlss_in.auto_exposure = (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
+      dlss_in.auto_exposure = (seq_active && inst_.scene->eevee.pathtracing_seq_lock_exposure != 0) ?
+                                  false :
+                                  (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
       dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
+                              (sequence_cut_detected_ && eevee_sample_index == 1) ||
                               (dlss_in.preset != history_.prev_dlss_preset) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
       history_.prev_dlss_preset = dlss_in.preset;

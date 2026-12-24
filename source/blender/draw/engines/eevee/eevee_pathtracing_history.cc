@@ -56,10 +56,42 @@ static void free_animation_history(void *user_data)
 
 }  // namespace
 
+bool PathTracingModule::sequence_render_active() const
+{
+  return enabled_ && !inst_.is_viewport() && inst_.is_image_render &&
+         inst_.scene != nullptr && inst_.scene->eevee.pathtracing_seq_enable != 0;
+}
+
+bool PathTracingModule::sequence_unbiased_final() const
+{
+  return sequence_render_active() &&
+         inst_.scene->eevee.pathtracing_seq_mode == PATHTRACING_EEVEE_SEQ_UNBIASED_FINAL;
+}
+
+bool PathTracingModule::should_discard_film_sample() const
+{
+  if (!sequence_render_active() || sequence_discard_samples_ == 0) {
+    return false;
+  }
+  /* sampling.step() already incremented sample_index() to 1..N for the active sample. */
+  return uint64_t(inst_.sampling.sample_index()) <= sequence_discard_samples_;
+}
+
+bool PathTracingModule::is_first_kept_sequence_sample() const
+{
+  if (!sequence_render_active()) {
+    return false;
+  }
+  return uint64_t(inst_.sampling.sample_index()) == sequence_discard_samples_ + 1;
+}
+
 bool PathTracingModule::needs_vector_pass() const
 {
   if (!enabled_) {
     return false;
+  }
+  if (sequence_render_active()) {
+    return !sequence_unbiased_final() && inst_.scene->eevee.pathtracing_seq_use_deform_mv != 0;
   }
   if (inst_.is_viewport()) {
     return true;
@@ -70,45 +102,128 @@ bool PathTracingModule::needs_vector_pass() const
 
 void PathTracingModule::begin_render_frame(const char *view_name)
 {
-  if (!enabled_ || !inst_.render || !inst_.render->re->animation_sequence_id) {
+  sequence_cut_detected_ = false;
+  sequence_discard_samples_ = 0;
+  if (!enabled_) {
     return;
   }
-  const Render &render = *inst_.render->re;
-  GPUContext *context = GPU_context_active_get();
-  const Scene *scene = DEG_get_input_scene(inst_.depsgraph);
-  const uint32_t camera_uid = inst_.camera_orig_object ? inst_.camera_orig_object->id.session_uid : 0;
-  const int2 extent = inst_.film.film_extent_get();
-  const int2 offset = inst_.film.film_offset_get();
-  {
-    std::lock_guard lock(history_mutex);
-    auto [entry, inserted] = histories.try_emplace(context);
-    if (inserted) {
-      GPU_context_free_callback_add(free_animation_history, context);
+  const bool seq_active = sequence_render_active();
+  const bool has_anim_seq = inst_.render != nullptr && inst_.render->re != nullptr &&
+                            inst_.render->re->animation_sequence_id != 0;
+  if (has_anim_seq) {
+    const Render &render = *inst_.render->re;
+    GPUContext *context = GPU_context_active_get();
+    const Scene *scene = DEG_get_input_scene(inst_.depsgraph);
+    const uint32_t camera_uid = inst_.camera_orig_object ?
+                                    inst_.camera_orig_object->id.session_uid :
+                                    0;
+    const int2 extent = inst_.film.film_extent_get();
+    const int2 offset = inst_.film.film_offset_get();
+    {
+      std::lock_guard lock(history_mutex);
+      auto [entry, inserted] = histories.try_emplace(context);
+      if (inserted) {
+        GPU_context_free_callback_add(free_animation_history, context);
+      }
+      AnimationHistory &cache = entry->second;
+      if (cache.sequence != render.animation_sequence_id) {
+        cache.clear();
+        cache.sequence = render.animation_sequence_id;
+      }
+      animation_slot_ = &cache.views[{scene->id.session_uid, inst_.view_layer->name, view_name}];
     }
-    AnimationHistory &cache = entry->second;
-    if (cache.sequence != render.animation_sequence_id) {
-      cache.clear();
-      cache.sequence = render.animation_sequence_id;
+    /* Invalidate on acquisition. A cancelled or failed frame must never publish partial history. */
+    PathTracingHistory &previous = *animation_slot_;
+    if (previous.nrd_session_started && previous.last_render_frame + 1 == render.r.cfra &&
+        previous.camera_uid == camera_uid && previous.film_extent == extent &&
+        previous.film_offset == offset)
+    {
+      history_ = std::move(previous);
     }
-    animation_slot_ = &cache.views[{scene->id.session_uid, inst_.view_layer->name, view_name}];
+    previous = {};
+    history_.camera_uid = camera_uid;
+    history_.film_extent = extent;
+    history_.film_offset = offset;
   }
-  /* Invalidate on acquisition. A cancelled or failed frame must never publish partial history. */
-  PathTracingHistory &previous = *animation_slot_;
-  if (previous.nrd_session_started && previous.last_render_frame + 1 == render.r.cfra &&
-      previous.camera_uid == camera_uid && previous.film_extent == extent &&
-      previous.film_offset == offset)
-  {
-    history_ = std::move(previous);
+
+  /* Camera hard-cut detection across consecutive animation frames. */
+  if (seq_active && history_.has_cam_pose) {
+    const SceneEEVEE &eevee = inst_.scene->eevee;
+    const float4x4 &viewinv = inst_.camera.data_get().viewinv;
+    const float3 cam_pos = viewinv.location();
+    const float3 fwd_raw = -float3(viewinv.z_axis());
+    const float3 cam_fwd = math::length_squared(fwd_raw) > 1e-12f ?
+                               math::normalize(fwd_raw) :
+                               float3(0.0f, 0.0f, -1.0f);
+    const float dist = math::distance(cam_pos, history_.prev_cam_pos);
+    const float dot_val = std::clamp(math::dot(cam_fwd, history_.prev_cam_forward), -1.0f, 1.0f);
+    const float ang_deg = acosf(dot_val) * (180.0f / float(M_PI));
+    const float cut_dist = eevee.pathtracing_seq_cut_distance;
+    const float cut_ang = eevee.pathtracing_seq_cut_angle;
+    if ((cut_dist > 0.0f && dist > cut_dist) || (cut_ang > 0.0f && ang_deg > cut_ang)) {
+      sequence_cut_detected_ = true;
+      history_reset_pending_ = true;
+      lighting_reset_pending_ = true;
+      sharc_reset_pending_ = true;
+      history_.has_prev = false;
+      prev_motion_valid_ = false;
+      taa_history_valid_ = false;
+    }
   }
-  previous = {};
-  history_.camera_uid = camera_uid;
-  history_.film_extent = extent;
-  history_.film_offset = offset;
+
+  /* Restore persisted SHaRC cache if valid and not cut/disabled. */
+  if (history_.persisted_sharc_buf) {
+    const bool keep_sharc = !sequence_cut_detected_ && !sequence_unbiased_final() &&
+                            (!seq_active ||
+                             inst_.scene->eevee.pathtracing_seq_sharc_policy !=
+                                 PATHTRACING_EEVEE_SEQ_SHARC_DISABLED);
+    if (keep_sharc) {
+      sharc_buf_ = std::move(history_.persisted_sharc_buf);
+      sharc_buf_initialized_ = true;
+      sharc_reset_pending_ = false;
+    }
+    else {
+      history_.persisted_sharc_buf.reset();
+    }
+  }
+
+  if (seq_active) {
+    const SceneEEVEE &eevee = inst_.scene->eevee;
+    const int seq_samples = std::clamp(eevee.pathtracing_seq_samples, 1, 4096);
+    if (sequence_unbiased_final()) {
+      sequence_discard_samples_ = 0;
+      inst_.sampling.set_sample_count(uint64_t(seq_samples));
+    }
+    else {
+      const bool need_warmup = !history_.nrd_session_started || sequence_cut_detected_;
+      const int warmup = need_warmup ? std::clamp(eevee.pathtracing_seq_warmup, 0, 32) : 0;
+      const int cold = (seq_samples > 1) ?
+                           std::clamp(eevee.pathtracing_seq_discard_first, 0, seq_samples - 1) :
+                           0;
+      sequence_discard_samples_ = uint64_t(warmup + cold);
+      inst_.sampling.set_sample_count(uint64_t(warmup + seq_samples));
+    }
+  }
 }
 
 void PathTracingModule::complete_render_frame()
 {
   if (animation_slot_) {
+    const float4x4 &viewinv = inst_.camera.data_get().viewinv;
+    history_.prev_cam_pos = viewinv.location();
+    const float3 fwd_raw = -float3(viewinv.z_axis());
+    history_.prev_cam_forward = math::length_squared(fwd_raw) > 1e-12f ?
+                                    math::normalize(fwd_raw) :
+                                    float3(0.0f, 0.0f, -1.0f);
+    history_.has_cam_pose = true;
+    if (sharc_buf_ && sharc_buf_initialized_ &&
+        (!sequence_render_active() ||
+         (!sequence_unbiased_final() &&
+          inst_.scene->eevee.pathtracing_seq_sharc_policy !=
+              PATHTRACING_EEVEE_SEQ_SHARC_DISABLED)))
+    {
+      history_.persisted_sharc_buf = std::move(sharc_buf_);
+    }
     history_.last_render_frame = inst_.render->re->r.cfra;
     *animation_slot_ = std::move(history_);
   }

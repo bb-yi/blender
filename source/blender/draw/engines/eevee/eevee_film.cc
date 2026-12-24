@@ -1038,7 +1038,7 @@ void Film::end_sync()
 
 static bool use_trace_jitter(const PathTracingModule &pt)
 {
-  return pt.realtime_1spp() || pt.use_dlss_rr_get();
+  return pt.realtime_1spp() || pt.use_dlss_rr_get() || pt.sequence_render_active();
 }
 
 float2 Film::pixel_jitter_get() const
@@ -1328,6 +1328,7 @@ void Film::accumulate(View &view,
   /* RR reconstructs the traced plate, not the final composite. Discarding every preceding
    * sample here leaves stochastic coverage and subpixel outlines at one sample even in F12. */
   const bool pt_current_frame = inst_.path_tracing.debug_view_active() ||
+                                inst_.path_tracing.is_first_kept_sequence_sample() ||
                                 (!inst_.is_image_render && inst_.path_tracing.realtime_1spp() &&
                                  !use_reprojection_) ||
                                 inst_.path_tracing.camera_moved();

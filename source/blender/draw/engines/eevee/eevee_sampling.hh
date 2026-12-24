@@ -103,6 +103,11 @@ class Sampling {
     reset_ = true;
   }
 
+  void set_sample_count(uint64_t count)
+  {
+    sample_count_ = math::max(uint64_t(1), count);
+  }
+
   /* Viewport Only: true if an update happened in the scene and accumulation needs reset. */
   bool is_reset() const;
 

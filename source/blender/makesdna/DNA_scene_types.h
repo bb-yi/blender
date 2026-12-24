@@ -2668,6 +2668,17 @@ enum PathTracingEEVEE_VolumeMode : char {
   PATHTRACING_EEVEE_VOLUME_LEGACY_BOX = 1,
 };
 
+enum PathTracingEEVEE_SeqMode : char {
+  PATHTRACING_EEVEE_SEQ_FAST_AI = 0,
+  PATHTRACING_EEVEE_SEQ_UNBIASED_FINAL = 1,
+};
+
+enum PathTracingEEVEE_SeqSharcPolicy : char {
+  PATHTRACING_EEVEE_SEQ_SHARC_PERSISTENT = 0,
+  PATHTRACING_EEVEE_SEQ_SHARC_CUT_RESET_DECAY = 1,
+  PATHTRACING_EEVEE_SEQ_SHARC_DISABLED = 2,
+};
+
 enum PathTracingEEVEE_FeatureFlag : int {
   PATHTRACING_EEVEE_FEATURE_SHARC = (1 << 0),
   PATHTRACING_EEVEE_FEATURE_NEEAT = (1 << 1),
@@ -3000,6 +3011,20 @@ struct SceneEEVEE {
   float pathtracing_dlss_exp_boost = 1.0f;
   char pathtracing_volume_mode = PATHTRACING_EEVEE_VOLUME_SPARSE_LPV;
   char _pad_pathtracing_volume[3] = {};
+
+  char pathtracing_seq_enable = 0;
+  char pathtracing_seq_mode = PATHTRACING_EEVEE_SEQ_FAST_AI;
+  char pathtracing_seq_sharc_policy = PATHTRACING_EEVEE_SEQ_SHARC_PERSISTENT;
+  char pathtracing_seq_lock_exposure = 1;
+  char pathtracing_seq_use_deform_mv = 1;
+  char pathtracing_seq_initialized = 1;
+  char _pad_pathtracing_seq[2] = {};
+  int pathtracing_seq_samples = 1;
+  int pathtracing_seq_discard_first = 0;
+  int pathtracing_seq_warmup = 5;
+  float pathtracing_seq_cut_distance = 2.5f;
+  float pathtracing_seq_cut_angle = 35.0f;
+  int _pad_pathtracing_seq2 = 0;
 };
 
 struct SceneGpencil {

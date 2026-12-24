@@ -892,6 +892,21 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
       if (scene.eevee.pathtracing_dlss_exp_boost <= 0.0f) {
         scene.eevee.pathtracing_dlss_exp_boost = defaults.pathtracing_dlss_exp_boost;
       }
+      const bool has_pt_seq_init = DNA_struct_member_exists(
+          fd->filesdna, "SceneEEVEE", "char", "pathtracing_seq_initialized");
+      if (!has_pt_seq_init || !scene.eevee.pathtracing_seq_initialized) {
+        scene.eevee.pathtracing_seq_enable = defaults.pathtracing_seq_enable;
+        scene.eevee.pathtracing_seq_mode = defaults.pathtracing_seq_mode;
+        scene.eevee.pathtracing_seq_sharc_policy = defaults.pathtracing_seq_sharc_policy;
+        scene.eevee.pathtracing_seq_lock_exposure = defaults.pathtracing_seq_lock_exposure;
+        scene.eevee.pathtracing_seq_use_deform_mv = defaults.pathtracing_seq_use_deform_mv;
+        scene.eevee.pathtracing_seq_samples = defaults.pathtracing_seq_samples;
+        scene.eevee.pathtracing_seq_discard_first = defaults.pathtracing_seq_discard_first;
+        scene.eevee.pathtracing_seq_warmup = defaults.pathtracing_seq_warmup;
+        scene.eevee.pathtracing_seq_cut_distance = defaults.pathtracing_seq_cut_distance;
+        scene.eevee.pathtracing_seq_cut_angle = defaults.pathtracing_seq_cut_angle;
+        scene.eevee.pathtracing_seq_initialized = 1;
+      }
     }
   }
 

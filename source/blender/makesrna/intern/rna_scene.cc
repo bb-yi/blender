@@ -10675,6 +10675,114 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "MV Sign", "Motion-vector scale sign passed to DLSS-RR");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  /* Sequence Render System */
+  static const EnumPropertyItem pathtracing_seq_mode_items[] = {
+      {PATHTRACING_EEVEE_SEQ_FAST_AI,
+       "FAST_AI",
+       0,
+       "Fast AI Sequence (Post-Denoise)",
+       "Denoise each sample with DLSS-RR / NRD before accumulating into Film"},
+      {PATHTRACING_EEVEE_SEQ_UNBIASED_FINAL,
+       "UNBIASED_FINAL",
+       0,
+       "Unbiased Final (Pre-Denoise)",
+       "Force 100% native resolution, disable SHaRC and AI temporal reprojection for pure Monte Carlo averaging"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem pathtracing_seq_sharc_policy_items[] = {
+      {PATHTRACING_EEVEE_SEQ_SHARC_PERSISTENT,
+       "PERSISTENT",
+       0,
+       "Persistent",
+       "Preserve world-space SHaRC cache across consecutive frames"},
+      {PATHTRACING_EEVEE_SEQ_SHARC_CUT_RESET_DECAY,
+       "CUT_RESET_DECAY",
+       0,
+       "Cut Reset + Fast Decay",
+       "Reset SHaRC on camera cuts and decay stale radiance when objects or lights change"},
+      {PATHTRACING_EEVEE_SEQ_SHARC_DISABLED,
+       "DISABLED",
+       0,
+       "Disabled in Sequence",
+       "Disable SHaRC during sequence rendering for unbiased multi-bounce indirect lighting"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "pathtracing_seq_enable", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_seq_enable", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Sequence Render System",
+      "Use dedicated path tracing sequence sampling, cut detection and cache policy for final renders");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_seq_mode");
+  RNA_def_property_enum_items(prop, pathtracing_seq_mode_items);
+  RNA_def_property_ui_text(prop, "Render Mode", "Sequence rendering accumulation mode");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_seq_samples");
+  RNA_def_property_range(prop, 1, 4096);
+  RNA_def_property_ui_range(prop, 1, 128, 1, -1);
+  RNA_def_property_ui_text(prop, "Samples / Frame", "Number of kept path tracing sub-samples per output frame");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_discard_first", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_seq_discard_first");
+  RNA_def_property_range(prop, 0, 64);
+  RNA_def_property_ui_range(prop, 0, 16, 1, -1);
+  RNA_def_property_ui_text(
+      prop, "Discard Cold Samples", "Discard initial sub-samples per frame before accumulating into Film");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_warmup", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "pathtracing_seq_warmup");
+  RNA_def_property_range(prop, 0, 32);
+  RNA_def_property_ui_range(prop, 0, 16, 1, -1);
+  RNA_def_property_ui_text(
+      prop,
+      "Cut / Start Warm-up",
+      "Number of silent warm-up frames rendered on sequence start or camera hard cuts");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_cut_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "pathtracing_seq_cut_distance");
+  RNA_def_property_range(prop, 0.0f, 10000.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 50.0f, 10, 2);
+  RNA_def_property_ui_text(
+      prop, "Cut Distance", "Camera translation threshold between frames that triggers a hard cut reset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_cut_angle", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "pathtracing_seq_cut_angle");
+  RNA_def_property_range(prop, 0.0f, 180.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 180.0f, 10, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Cut Angle",
+      "Camera rotation threshold (degrees) between frames that triggers a hard cut reset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_sharc_policy", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_seq_sharc_policy");
+  RNA_def_property_enum_items(prop, pathtracing_seq_sharc_policy_items);
+  RNA_def_property_ui_text(prop, "GI Cache Policy", "How the world-space SHaRC cache behaves across sequence frames");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_lock_exposure", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_seq_lock_exposure", 1);
+  RNA_def_property_ui_text(
+      prop, "Lock Auto-Exposure", "Disable DLSS-RR auto-exposure to prevent brightness pumping in sequences");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_seq_use_deform_mv", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_seq_use_deform_mv", 1);
+  RNA_def_property_ui_text(
+      prop, "Deformation MVs", "Use per-vertex deformation motion vectors during sequence rendering");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   /* Clamping */
   prop = RNA_def_property(srna, "clamp_surface_direct", PROP_FLOAT, PROP_NONE);
   RNA_def_property_ui_text(prop,

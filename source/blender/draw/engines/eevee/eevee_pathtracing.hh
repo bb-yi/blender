@@ -11,6 +11,7 @@
 #pragma once
 
 #include <climits>
+#include <memory>
 #include <string>
 
 #include "BLI_map.hh"
@@ -73,6 +74,76 @@ struct ImageAverageCache {
   int current_frame = 0;
 };
 
+template<typename T> class PTDeviceStorageBuffer : NonMovable, NonCopyable {
+ private:
+  gpu::StorageBuf *ssbo_ = nullptr;
+  int64_t len_ = 0;
+  const char *name_ = "PTDeviceStorageBuf";
+
+  void reallocate(int64_t new_size)
+  {
+    if (ssbo_) {
+      GPU_storagebuf_free(ssbo_);
+    }
+    len_ = new_size;
+    ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * size_t(new_size), nullptr, GPU_USAGE_DEVICE_ONLY, name_);
+  }
+
+ public:
+  explicit PTDeviceStorageBuffer(const char *name = nullptr)
+  {
+    if (name) {
+      name_ = name;
+    }
+    reallocate(1);
+  }
+
+  ~PTDeviceStorageBuffer()
+  {
+    GPU_storagebuf_free(ssbo_);
+  }
+
+  void resize(int64_t new_size)
+  {
+    BLI_assert(new_size > 0);
+    if (new_size != len_) {
+      reallocate(new_size);
+    }
+  }
+
+  bool update_sub(int64_t element_offset, int64_t element_count, const T *data)
+  {
+    BLI_assert(element_offset >= 0 && element_count >= 0 && element_offset + element_count <= len_);
+    if (element_count == 0) {
+      return true;
+    }
+    return GPU_storagebuf_update_sub(ssbo_,
+                                     size_t(element_offset) * sizeof(T),
+                                     size_t(element_count) * sizeof(T),
+                                     data);
+  }
+
+  void clear_to_zero()
+  {
+    GPU_storagebuf_clear_to_zero(ssbo_);
+  }
+
+  int64_t size() const
+  {
+    return len_;
+  }
+
+  operator gpu::StorageBuf *() const
+  {
+    return ssbo_;
+  }
+
+  gpu::StorageBuf **operator&()
+  {
+    return &ssbo_;
+  }
+};
+
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
  * Scene geometry, sampling buffers and film accumulation belong to the current instance. */
 struct PathTracingHistory {
@@ -80,6 +151,10 @@ struct PathTracingHistory {
   float4x4 prev_view_to_clip = float4x4::identity();
   float2 prev_jitter = float2(0.0f);
   bool has_prev = false;
+  float3 prev_cam_pos = float3(0.0f);
+  float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);
+  bool has_cam_pose = false;
+  std::unique_ptr<PTDeviceStorageBuffer<SharcSlot>> persisted_sharc_buf;
   Map<draw::ObjectKey, float4x4> prev_object_to_world;
   /* Independent of EEVEE's looping viewport sample index. */
   uint frame_counter = 0;
@@ -102,75 +177,7 @@ struct PathTracingHistory {
 
 class PathTracingModule {
  private:
-  template<typename T> class DeviceStorageBuffer : NonMovable, NonCopyable {
-   private:
-    gpu::StorageBuf *ssbo_ = nullptr;
-    int64_t len_ = 0;
-    const char *name_ = "PTDeviceStorageBuf";
-
-    void reallocate(int64_t new_size)
-    {
-      if (ssbo_) {
-        GPU_storagebuf_free(ssbo_);
-      }
-      len_ = new_size;
-      ssbo_ = GPU_storagebuf_create_ex(sizeof(T) * size_t(new_size), nullptr, GPU_USAGE_DEVICE_ONLY, name_);
-    }
-
-   public:
-    explicit DeviceStorageBuffer(const char *name = nullptr)
-    {
-      if (name) {
-        name_ = name;
-      }
-      reallocate(1);
-    }
-
-    ~DeviceStorageBuffer()
-    {
-      GPU_storagebuf_free(ssbo_);
-    }
-
-    void resize(int64_t new_size)
-    {
-      BLI_assert(new_size > 0);
-      if (new_size != len_) {
-        reallocate(new_size);
-      }
-    }
-
-    bool update_sub(int64_t element_offset, int64_t element_count, const T *data)
-    {
-      BLI_assert(element_offset >= 0 && element_count >= 0 && element_offset + element_count <= len_);
-      if (element_count == 0) {
-        return true;
-      }
-      return GPU_storagebuf_update_sub(ssbo_,
-                                       size_t(element_offset) * sizeof(T),
-                                       size_t(element_count) * sizeof(T),
-                                       data);
-    }
-
-    void clear_to_zero()
-    {
-      GPU_storagebuf_clear_to_zero(ssbo_);
-    }
-
-    int64_t size() const
-    {
-      return len_;
-    }
-
-    operator gpu::StorageBuf *() const
-    {
-      return ssbo_;
-    }
-
-    gpu::StorageBuf **operator&()
-    {
-      return &ssbo_;
-    }
-  };
+  template<typename T> using DeviceStorageBuffer = PTDeviceStorageBuffer<T>;
 
   struct GeometryKey {
     uint8_t kind = 0; /* 0=SharedMesh, 1=ObjectEvalMesh, 2=SharedCurves, 3=ObjectEvalCurves */
@@ -302,10 +309,19 @@ class PathTracingModule {
   draw::PassSimple surface_pass_{"PathTracing.Surface"};
 
   /* SHaRC 世界空间辐射缓存 */
-  DeviceStorageBuffer<SharcSlot> sharc_buf_{"PathTracingSharcBuf"};
+  std::unique_ptr<DeviceStorageBuffer<SharcSlot>> sharc_buf_;
+  DeviceStorageBuffer<SharcSlot> &ensure_sharc_buf()
+  {
+    if (!sharc_buf_) {
+      sharc_buf_ = std::make_unique<DeviceStorageBuffer<SharcSlot>>("PathTracingSharcBuf");
+    }
+    return *sharc_buf_;
+  }
   bool sharc_buf_initialized_ = false;
   bool sharc_reset_pending_ = false;
   bool sharc_decay_pending_ = false;
+  bool sequence_cut_detected_ = false;
+  uint64_t sequence_discard_samples_ = 0;
   draw::PassSimple sharc_resolve_pass_{"PathTracing.SharcResolve"};
   DeviceStorageBuffer<SharcScratchNode> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
   size_t sharc_scratch_gpu_size_ = 0;
@@ -455,6 +471,7 @@ class PathTracingModule {
   bool has_moving_instance_ = false;
   /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
   bool has_transparent_shadows_ = false;
+  bool has_shadow_catcher_ = false;
 
   DeviceStorageBuffer<uint4> caustic_buf_{"PathTracingCausticBuf"};
   bool caustic_buf_initialized_ = false;
@@ -584,6 +601,10 @@ class PathTracingModule {
     return enabled_;
   }
   bool needs_vector_pass() const;
+  bool sequence_render_active() const;
+  bool sequence_unbiased_final() const;
+  bool should_discard_film_sample() const;
+  bool is_first_kept_sequence_sample() const;
   bool can_use_pt_hardware_shadows() const;
   bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
   bool render_hardware_shadows(draw::View &view,

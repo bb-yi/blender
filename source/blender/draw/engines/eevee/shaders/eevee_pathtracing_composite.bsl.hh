@@ -144,6 +144,9 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
+  const PathTracingAux aux = srt.in_aux_buf[aux_index];
+  const bool is_sc = (aux.emission.w > 0.5f);
+  const bool film_transp = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
   /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
    * their color from a coarser stochastic coverage mask or a neighboring lit surface. */
   const bool shared_lighting = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
@@ -151,7 +154,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                                                    PT_DATA_FLAG_RASTER_VOLUME)) ==
                       PT_DATA_FLAG_HAS_VOLUMES;
   const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
-  if (srt.debug_view < 0.5f && (surface || !volume) &&
+  if (srt.debug_view < 0.5f && !is_sc && (surface || !volume) &&
       (shared_lighting || header.has_npr_payload() || (!volume && (unlit || !surface))))
   {
     const float4 primary = texelFetch(srt.primary_tx, texel, 0);
@@ -261,11 +264,16 @@ bool pt_dlss_same_surface(CompositeResources &srt,
         dlss_rgb = max(center_rgb, float3(0.0f)) * dlss_inv_exp;
       }
     }
+    if (is_sc && film_transp) {
+      const float sc_tr = clamp(dot(dlss_rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+      const float3 sc_bounce = max(aux.psr_throughput.rgb, float3(0.0f));
+      frag_out.color = float4(sc_bounce, sc_tr);
+      return;
+    }
     frag_out.color = float4(dlss_rgb, transmittance);
     return;
   }
 
-  const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
   const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
@@ -433,6 +441,13 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   }
   if (srt.use_direct != 0.0f) {
     radiance += upsampled_direct * direct_scale + upsampled_emission;
+  }
+
+  if (is_sc && film_transp) {
+    const float sc_tr = clamp(dot(composed_diff, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+    const float3 sc_bounce = max(composed_spec, float3(0.0f));
+    frag_out.color = float4(sc_bounce, sc_tr);
+    return;
   }
 
   frag_out.color = float4(radiance, transmittance);
