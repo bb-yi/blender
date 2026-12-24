@@ -3797,9 +3797,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float2 sky_mv = motion.xy;
     float sky_mv_z = 0.0f;
     float3 sky_alb = float3(0.0f, 0.0f, 0.0f);
+    float3 sky_n = -sky_w_dir;
+    float sky_r = 1.0f;
     if (has_sky_vol) {
       const float3 sky_origin = pt_is_ortho() ? pos_t.xyz : cam_pos;
       sky_w_dir = pt_is_ortho() ? -pt_view_forward() : pos_t.xyz;
+      sky_n = -sky_w_dir;
       /* The orthographic near plane can be hundreds of units in front of the subject.
        * The projection maps the complete visible interval to [0, 1]. */
       const float sky_length = pt_is_ortho() ? 1.0f / abs(pt.curr_v2c_c2.z) : 120.0f;
@@ -3811,10 +3814,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
             sky_origin, sky_w_dir, sky_length, true, true, rng);
         sky_v_insc += sky_v_tr * sky_pv.inscatter;
         sky_v_tr *= sky_pv.transmittance;
-        if (sky_pv.has_guide && sky_pv.opacity_w > 0.25f) {
+        if (sky_pv.has_guide && sky_pv.opacity_w > 0.02f) {
+          float gw_a = smoothstep(0.01f, 0.12f, sky_pv.opacity_w);
+          float gw_n = smoothstep(0.05f, 0.45f, sky_pv.opacity_w);
           float3 v_wp = sky_origin + sky_w_dir * sky_pv.expected_t;
           pt_compute_motion_and_viewz(v_wp, sky_pv.prev_world_pt, res, sky_mv, sky_mv_z, sky_vz);
-          sky_alb = sky_pv.guide_albedo;
+          sky_alb = lerp(float3(0.0f, 0.0f, 0.0f), sky_pv.guide_albedo, gw_a);
+          sky_n = pt_safe_normalize(lerp(-sky_w_dir, sky_pv.guide_normal, gw_n), -sky_w_dir);
+          sky_r = lerp(1.0f, 0.72f, gw_n);
         }
       }
       sky_v_insc = pt_clamp_luma(sky_v_insc, pt.clamp_direct);
@@ -3834,7 +3841,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       out_specular_img[nrd_px] = float4(sky_alb, 1.0f);
       out_direct_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
       out_viewz_img[nrd_px] = float4(abs(sky_vz));
-      out_normal_roughness_img[nrd_px] = float4(-sky_w_dir, 1.0f);
+      out_normal_roughness_img[nrd_px] = float4(sky_n, sky_r);
     }
     else if (has_sky_vol) {
       float nrd_sky_vz = (sky_vz < 1.0e9f) ? sky_vz : -5.0f;
@@ -3843,7 +3850,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, nrd_sky_vz);
       out_viewz_img[nrd_px] = float4(nrd_sky_vz);
       out_normal_roughness_img[nrd_px] =
-          pt_pack_nrd_normal_roughness(-sky_w_dir, 1.0f, 0.0f);
+          pt_pack_nrd_normal_roughness(sky_n, sky_r, 0.0f);
     }
     else {
       out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(sky), 1.0f);
@@ -4071,6 +4078,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * PSR (Primary Surface Replacement): 主表面为近镜面金属 (diffuse<0.05, r<0.05)
    * 沿 Delta 反射链前推最多 3 跳，替换成虚像表面的 Albedo / 法线 / 虚拟运动矢量
    * ----------------------------------------------------------------------- */
+  bool psr_scatter = false;
+  PtDiffuseEvent psr_diffuse_event = {hit_p, n, prim_off_n, diff_col};
   if ((pt.pad0 & PT_DATA_FLAG_USE_PSR) != 0u && !prim_psd_exclude && !prim_block_mv &&
       trans_w <= 0.01f && pt_max3(diff_col) < 0.05f && pt_max3(spec_col) > 0.1f &&
       roughness < 0.05f)
@@ -4156,16 +4165,37 @@ void pt_trace_pixel(uint2 px, uint2 res)
       psr_rough = ps.rough;
       psr_eps = ps.eps;
 
-      if (pt_max3(ps.diff_col) > 1e-4f) {
-        float3 pwi = pt_sample_cosine_hemisphere(rng.next(), rng.next(), ps.n);
+      psr_scatter = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u &&
+                    ps.trans <= 0.01f && ps.mat.sss_params.w > 0.0f &&
+                    pt_max3(ps.diff_col) > 0.0f && rng.next() < ps.mat.sss_params.w;
+      psr_diffuse_event.position = ps.hp;
+      psr_diffuse_event.normal = ps.n;
+      psr_diffuse_event.geometric = ps.off_n;
+      psr_diffuse_event.color = ps.diff_col;
+      if (psr_scatter) {
+        psr_diffuse_event = pt_subsurface_walk(ph.inst_id, ps.hp, ps.n, ps.off_n, ps.diff_col,
+                                               ps.mat.sss_params.rgb, ps.mat.sss_anisotropy,
+                                               (ps.mat.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u,
+                                               ps.eps, rng);
+      }
+
+      if (pt_max3(psr_diffuse_event.color) > 1e-4f) {
+        float3 dn = psr_diffuse_event.normal;
+        float3 gn = psr_diffuse_event.geometric;
+        float3 pwi = pt_sample_cosine_hemisphere(rng.next(), rng.next(), dn);
+        if (dot(pwi, gn) <= 0.01f) {
+          pwi = pt_safe_normalize(pwi - gn * (2.0f * dot(pwi, gn) - 0.02f), gn);
+        }
         PtRayCone pdc = psr_c;
-        pdc.expand_from_pdf(max(dot(ps.n, pwi), 1e-3f) * PT_INV_PI);
+        pdc.expand_from_pdf(max(dot(dn, pwi), 1e-3f) * PT_INV_PI);
         has_diff_job = true;
-        diff_orig = ps.hp + ps.off_n * ps.eps;
+        diff_orig = psr_diffuse_event.position + gn * ps.eps;
         diff_dir = pwi;
-        diff_thp = ps.diff_col * psr_thp;
-        diff_pdf = pt_eval_bsdf_pdf(
-            ps.n, psr_wo, pwi, ps.diff_col, ps.f0, ps.rough * ps.rough * ps.rough * ps.rough);
+        diff_thp = psr_diffuse_event.color * psr_thp;
+        diff_pdf = psr_scatter ? saturate(dot(dn, pwi)) * PT_INV_PI :
+                                 pt_eval_bsdf_pdf(
+                                     ps.n, psr_wo, pwi, ps.diff_col, ps.f0,
+                                     ps.rough * ps.rough * ps.rough * ps.rough);
         diff_cone = pdc;
       }
       if (pt_max3(ps.f0) > 1e-4f) {
@@ -4202,14 +4232,19 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
-  const bool scatter = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u && !psr_replaced &&
-                       trans_w <= 0.01f && sss_params.w > 0.0f && rng.next() < sss_params.w;
+  const bool prim_scatter = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u && !psr_replaced &&
+                            !is_shadow_catcher && trans_w <= 0.01f && sss_params.w > 0.0f &&
+                            rng.next() < sss_params.w;
   PtDiffuseEvent diffuse_event = {hit_p, n, prim_off_n, diff_col};
-  if (scatter) {
+  if (psr_replaced) {
+    diffuse_event = psr_diffuse_event;
+  }
+  else if (prim_scatter) {
     diffuse_event = pt_subsurface_walk(p_inst_id, hit_p, n, prim_off_n, diff_col,
                                        sss_params.rgb, sss_anisotropy, sss_legacy, eps, rng);
     eval_sun_shadow = true;
   }
+  const bool scatter = prim_scatter || psr_scatter;
 
   /* Evaluate glossy reflection at the camera hit, diffuse scattering at the exit. */
   PtDirectResult d_res;
@@ -4999,8 +5034,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
       PtVolumeOut pv = pt_integrate_vdb_segment(camera.origin, ray_in, cam_hit_t, true, true, rng);
       prim_vol_insc += prim_vol_tr * pv.inscatter;
       prim_vol_tr *= pv.transmittance;
-      if (pv.has_guide && pv.opacity_w > 0.30f) {
-        float gw = smoothstep(0.30f, 0.75f, pv.opacity_w);
+      if (pv.has_guide && pv.opacity_w > 0.05f) {
+        float gw = smoothstep(0.05f, 0.55f, pv.opacity_w);
         float3 v_wp = camera.origin + ray_in * pv.expected_t;
         float2 v_mv;
         float v_mvz, v_vz;
@@ -5008,8 +5043,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
         guide_vz = lerp(guide_vz, v_vz, gw);
         guide_mv_px = lerp(guide_mv_px, v_mv, gw);
         guide_mv_z = lerp(guide_mv_z, v_mvz, gw);
-        guide_r = lerp(guide_r, 1.0f, gw);
-        guide_n = pt_safe_normalize(lerp(guide_n, -ray_in, gw), -ray_in);
+        guide_r = lerp(guide_r, 0.72f, gw);
+        guide_n = pt_safe_normalize(lerp(guide_n, pv.guide_normal, gw), -ray_in);
         guide_diff_alb = lerp(guide_diff_alb, pv.guide_albedo, gw);
       }
     }

@@ -1190,6 +1190,27 @@ void extract_surface_node(const bNode *node,
     out.ior = 1.0f;
     out.is_fallback = false;
   }
+  else if (STREQ(node->idname, "ShaderNodeSubsurfaceScattering")) {
+    out.base_color = eval_color_socket(
+        *node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache, 0, &out.base_color_resolved);
+    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.roughness = eval_float_socket(*node, "Roughness", 1.0f, cache);
+    out.ior = std::max(eval_float_socket(*node, "IOR", 1.4f, cache), 1.0f);
+    out.subsurface_weight = 1.0f;
+    out.subsurface_radius = eval_vector_socket(
+        *node, "Radius", float3(1.0f, 0.2f, 0.1f));
+    out.subsurface_scale = std::max(
+        eval_float_socket(*node, "Scale", 0.05f, cache), 0.0f);
+    if (ELEM(node->custom1, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY)) {
+      out.subsurface_scale *= 0.25f / float(M_PI);
+    }
+    out.subsurface_anisotropy = std::clamp(
+        eval_float_socket(*node, "Anisotropy", 0.0f, cache), -1.0f, 1.0f);
+    out.subsurface_legacy = (node->custom1 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY);
+    out.metallic = 0.0f;
+    out.is_fallback = false;
+  }
   else if (STREQ(node->idname, "ShaderNodeMixShader") ||
            STREQ(node->idname, "ShaderNodeAddShader"))
   {
@@ -2683,7 +2704,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         current_object_to_world_.add_overwrite(hkey, o2w);
         RawVoxelGridCPU cpu_g;
         VolumeGridRecord grecord;
-        if (PTVolumeSubsystem::extract_blender_volume_grids(
+        if (pt_volume_.extract_blender_volume_grids(
                 ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord))
         {
           cpu_vdb_grids_.append(std::move(cpu_g));
@@ -4587,7 +4608,7 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
              aux_buf_, caustic_buf_, tri_aux_buf_, ensure_sharc_buf(),
              light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
              neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_, surface_samples_};
+             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.current_grid_buf(), surface_samples_};
   b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                 gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                 world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
@@ -4596,13 +4617,13 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
   b.dummy_texture = dummy_world_env_tx_.gpu_texture();
   b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
   b.volume_samplers = {
-      has_vdb ? pt_volume_.brick_atlas_tx_.gpu_texture() : b.dummy_3d_texture,
-      has_vdb ? pt_volume_.indirection_tx_.gpu_texture() : b.dummy_3d_texture,
+      has_vdb ? pt_volume_.current_brick_atlas() : b.dummy_3d_texture,
+      has_vdb ? pt_volume_.current_indirection() : b.dummy_3d_texture,
       b.dummy_3d_texture,
       b.dummy_3d_texture,
       b.dummy_3d_texture,
-      (has_vdb && pt_volume_.has_vel_atlas_) ? pt_volume_.vel_atlas_tx_.gpu_texture() :
-                                               b.dummy_3d_texture};
+      (has_vdb && pt_volume_.current_has_vel_atlas()) ? pt_volume_.current_vel_atlas() :
+                                                        b.dummy_3d_texture};
   /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
   b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
                                      inst_.render_buffers.nrd_normal_roughness_tx)
@@ -5302,6 +5323,7 @@ void PathTracingModule::render(draw::View &view,
     b.width = uint32_t(trace_extent.x);
     b.height = uint32_t(trace_extent.y);
     active_rt->dispatch(b);
+    pt_volume_.on_render_tick();
 
     if (use_restir_gi) {
       const int prev_slot = restir_ping_;
