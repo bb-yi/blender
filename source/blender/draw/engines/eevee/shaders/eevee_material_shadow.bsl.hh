@@ -290,9 +290,10 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
                                           light.object_to_world, position - view.viewinv[3].xyz),
                                       pixel) :
                               shadow_texel_radius_at_position(uni, views, light, false, position);
-  float radius_texels = (method == 0 || method == 2) ? light.filter_radius :
-                        radius_input < 0.0f          ? (contact ? 64.0f : light.filter_radius) :
-                                                       radius_input;
+  const bool emitter = method <= 2;
+  float radius_texels = emitter             ? max(radius_input, 0.0f) :
+                        radius_input < 0.0f ? (contact ? 64.0f : light.filter_radius) :
+                                              radius_input;
   float radius = method == int(NodeShadowFilter::CHS) ? max(0.0f, max_penumbra) :
                                                         texel * clamp(radius_texels, 0.0f, 64.0f);
   float3 origin = forward_shadow_origin(position, Ng) +
@@ -355,8 +356,7 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
     radius = min(radius,
                  directional ? source * gap : source * gap / max(max_distance - gap, 1e-6f));
   }
-  bool emitter = method <= 2;
-  if (method == 2 || (method == 1 && radius_input < 0.0f)) {
+  if (radius > 0.0f && (method == 2 || (method == 1 && radius_input < 0.0f))) {
     /* The light filter jitters the receiver once per film sample. Node samples integrate
      * the emitter from that same point, including when it subtends zero solid angle. */
     /* The atlas offset also lifts the point to avoid depth quantization. Hardware rays
