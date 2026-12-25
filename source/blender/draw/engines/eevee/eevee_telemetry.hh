@@ -163,6 +163,7 @@ enum class TelemetryStageId : uint8_t {
   SampleQueueWait, SampleSubmit, PassReadback,
   ScreenDisplace,
   Decals,
+  DecalsFinalColor,
   NPRGraph,
   NPRGraphWork,
   MainDeferredHardwareShadows,

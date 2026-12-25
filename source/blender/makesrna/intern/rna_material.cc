@@ -1238,6 +1238,35 @@ static void rna_def_decal_settings(BlenderRNA *brna)
       {1, "ADD", 0, "Add", "Add light to the existing emission"},
       {0, nullptr, 0, nullptr, nullptr},
   };
+  static const EnumPropertyItem target_modes[] = {
+      {DECAL_TARGET_GBUFFER,
+       "GBUFFER",
+       0,
+       "Surface (GBuffer)",
+       "Modify G-buffer surface channels before lighting"},
+      {DECAL_TARGET_FINAL_COLOR,
+       "FINAL_COLOR",
+       0,
+       "Final Color",
+       "Composite directly onto the final shaded color after lighting and NPR"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem color_blend_modes[] = {
+      {DECAL_BLEND_MIX, "MIX", 0, "Mix", "Alpha-blend decal color over the shaded surface"},
+      {DECAL_BLEND_ADD, "ADD", 0, "Add", "Add decal color to the shaded surface"},
+      {DECAL_BLEND_MULTIPLY,
+       "MULTIPLY",
+       0,
+       "Multiply",
+       "Multiply the shaded surface by the decal color"},
+      {DECAL_BLEND_SCREEN, "SCREEN", 0, "Screen", "Screen-blend decal color over the shaded surface"},
+      {DECAL_BLEND_SUBTRACT,
+       "SUBTRACT",
+       0,
+       "Subtract",
+       "Subtract decal color from the shaded surface"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
   const auto mode = [srna](const char *name,
                            const char *field,
                            const char *label,
@@ -1251,6 +1280,8 @@ static void rna_def_decal_settings(BlenderRNA *brna)
   mode("write_mode", "use_channels", "Decal Write", write_modes);
   mode("normal_mode", "combine_normal", "Normal", normal_modes);
   mode("emission_mode", "add_emission", "Emission", emission_modes);
+  mode("target", "target", "Target", target_modes);
+  mode("color_blend", "color_blend", "Blend Mode", color_blend_modes);
 }
 
 void RNA_def_material(BlenderRNA *brna)
@@ -1544,6 +1575,7 @@ void RNA_def_material(BlenderRNA *brna)
   decal_response("decal_receive_reflection", "Reflection Color", DECAL_REFLECTION);
   decal_response("decal_receive_normal", "Normal", DECAL_NORMAL);
   decal_response("decal_receive_emission", "Emission", DECAL_EMISSION);
+  decal_response("decal_receive_final_color", "Final Color", DECAL_FINAL_COLOR);
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);

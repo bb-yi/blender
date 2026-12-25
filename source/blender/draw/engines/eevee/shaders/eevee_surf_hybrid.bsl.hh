@@ -66,6 +66,7 @@ float4 closure_to_rgba_hybrid(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/
 namespace eevee {
 
 struct SurfaceHybrid {
+  [[compilation_constant]] int decal_response_mask;
   /* Everything is stored inside a two layered target, one for each format. This is to fit
    * resource_table limitation of the number of images we can bind on a single shader. */
   [[image(GBUF_CLOSURE_SLOT, write, UNORM_10_10_10_2)]] image2DArray gbuf_closure_img;
@@ -297,8 +298,14 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
+  const bool allow_final_color_decal = ((srt.decal_response_mask & 32) != 0) &&
+                                       !flag_test(ob_flag, OBJECT_HIDE_DECALS) &&
+                                       sd.holdout == 0.0f;
   bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset ||
                        pt_component_view(uni.pipeline_buf.draw_context);
+  if (srt.decal_response_mask != 0) [[static_branch]] {
+    use_object_id = use_object_id || allow_final_color_decal;
+  }
 #ifdef MAT_PRINCIPLED_NPR_V2
   use_object_id = true;
 #endif
@@ -429,7 +436,13 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
   }
 
   if (flag_test(gbuf.used_layers, OBJECT_ID)) {
-    srt.write_header_data(out_texel, 1, resource_id);
+    uint id_word = resource_id;
+    if (srt.decal_response_mask != 0) [[static_branch]] {
+      if (allow_final_color_decal) {
+        id_word |= GBUF_OBJECT_ID_FINAL_COLOR_DECAL_BIT;
+      }
+    }
+    srt.write_header_data(out_texel, 1, id_word);
   }
 
   /* ----- Radiance output ----- */

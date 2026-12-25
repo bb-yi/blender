@@ -25,7 +25,8 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
                      float &depth,
                      float &screen_size,
                      float &random,
-                     float &surface_edge_distance)
+                     float &surface_edge_distance,
+                     float4 &scene_color)
 {
   position = sd.P;
   surface_normal = sd.N;
@@ -41,6 +42,7 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   depth = 1.0f - generated.z;
   screen_size = sd.decal_screen_size;
   surface_edge_distance = sd.decal_surface_edge_distance;
+  scene_color = float4(sd.decal_scene_color, 1.0f);
 #elif defined(MAT_MESH_DECAL)
   generated = mesh_generated;
   uv = mesh_uv.xyz;
@@ -62,6 +64,7 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   edge_distance = 1.0f - 2.0f * max(abs(uv.x - 0.5f), abs(uv.y - 0.5f));
   screen_size = 0.0f;
   surface_edge_distance = 0.0f;
+  scene_color = float4(sd.decal_scene_color, 1.0f);
 #else
   generated = float3(0.0f);
   uv = float3(0.0f);
@@ -73,5 +76,6 @@ void node_decal_info([[resource_table]] KernelGlobals &kg,
   depth = 0.0f;
   screen_size = 0.0f;
   surface_edge_distance = 0.0f;
+  scene_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #endif
 }

@@ -114,7 +114,7 @@ struct Reader {
 
   uint fetch_object_id(int2 texel) const
   {
-    return texelFetch(gbuf_header_tx, int3(texel, 1), 0).r;
+    return texelFetch(gbuf_header_tx, int3(texel, 1), 0).r & GBUF_OBJECT_ID_MASK;
   }
 
   float4 fetch_data(int2 texel, uchar layer) const

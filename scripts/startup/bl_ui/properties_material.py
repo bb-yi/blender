@@ -218,6 +218,11 @@ class EEVEE_MATERIAL_PT_decal(MaterialButtonsPanel, Panel):
         settings = context.material.decal_settings
         if context.material.users > 1:
             layout.label(text="Shared Material", icon='LINKED')
+        layout.prop(settings, "target", expand=True)
+        if settings.target == 'FINAL_COLOR':
+            layout.prop(settings, "color_blend")
+            layout.label(text="Uses Emission / Surface Color (falls back to BSDF color)", icon='INFO')
+            return
         layout.prop(settings, "write_mode", expand=True)
         for channel in DECAL_CHANNELS:
             if settings.use_channels:
@@ -575,6 +580,7 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
                 body.use_property_split = False
                 for channel in DECAL_CHANNELS:
                     body.prop(mat, "decal_receive_" + channel)
+                body.prop(mat, "decal_receive_final_color")
 
 
 class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):

@@ -70,6 +70,15 @@ def draw_decal_overrides(layout, ob):
     shared = ob.decal_material.decal_settings
     layout.use_property_split = False
     layout.use_property_decorate = False
+    layout.prop(ob, "decal_override_final_color", text="Override Target / Blend")
+    if ob.decal_override_final_color:
+        layout.prop(local, "target", expand=True)
+        if local.target == 'FINAL_COLOR':
+            layout.prop(local, "color_blend")
+            return
+    elif shared.target == 'FINAL_COLOR':
+        layout.label(text=f"Target: Final Color ({shared.color_blend.title()})", translate=False)
+        return
     for channel in DECAL_CHANNELS:
         override = getattr(ob, "decal_override_" + channel)
         write = "write_" + channel
@@ -142,8 +151,9 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
             if ob.decal_material and context.engine == 'BLENDER_EEVEE':
                 header, body = layout.panel("decal_object_override", default_closed=True)
                 header.label(text="Object Overrides")
-                count = sum(getattr(ob, "decal_override_" + key) for key in DECAL_CHANNELS)
-                header.label(text=f"{count} / {len(DECAL_CHANNELS)}", translate=False)
+                count = (sum(getattr(ob, "decal_override_" + key) for key in DECAL_CHANNELS) +
+                         int(ob.decal_override_final_color))
+                header.label(text=f"{count} / {len(DECAL_CHANNELS) + 1}", translate=False)
                 if body:
                     draw_decal_overrides(body, ob)
             if context.engine == 'BLENDER_EEVEE':

@@ -109,6 +109,9 @@ struct ShadingData {
   float decal_fade;
 #  endif
 #endif
+#if defined(MAT_DECAL) || defined(MAT_MESH_DECAL)
+  packed_float3 decal_scene_color;
+#endif
 #ifdef MAT_DECAL
   packed_float3 decal_uvw;
   packed_float4 decal_tangent;

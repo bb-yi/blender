@@ -32,6 +32,8 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_output<decl::Float>("Surface Edge Distance"_ustr)
       .subtype(PROP_DISTANCE)
       .description("Distance in world units to the nearest box edge along the receiver tangent plane");
+  b.add_output<decl::Color>("Scene Color"_ustr)
+      .description("Underlying shaded color before this final-color decal is composited");
 }
 
 static int gpu_fn(GPUMaterial *mat,

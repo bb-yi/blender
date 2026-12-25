@@ -2676,13 +2676,19 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
       gpuType::bool_t, "use_sss", GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE));
 
   /* The graph key starts above the three material options in the UUID's extra key. */
-  const bool receive_decals = GPU_material_flag_get(gpumat, GPU_MATFLAG_DECAL_RECEIVER) &&
-                              !gbuffer_color && !gbuffer_depth && !gbuffer_normal &&
-                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE) &&
-                              !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT);
-  const int decal_mask = receive_decals ?
+  const int decal_mask = GPU_material_flag_get(gpumat, GPU_MATFLAG_DECAL_RECEIVER) ?
                              int((shader_uuid >> MAT_UUID_DECAL_MASK_SHIFT) & MAT_UUID_DECAL_MASK) :
                              0;
+  const bool is_hybrid_deferred = (pipeline_type == MAT_PIPE_DEFERRED) &&
+                                  (use_shader_to_rgba || use_lighting_nodes);
+  const bool allow_gbuffer_decals = !is_hybrid_deferred && !gbuffer_color && !gbuffer_depth &&
+                                    !gbuffer_normal &&
+                                    !GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE) &&
+                                    !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT) &&
+                                    !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT) &&
+                                    !GPU_material_principled_npr_v2_has(gpumat);
+  const int effective_decal_mask = (allow_gbuffer_decals ? (decal_mask & DECAL_GBUFFER_ALL) : 0) |
+                                   (decal_mask & DECAL_FINAL_COLOR);
   info.compilation_constant(
       gpuType::bool_t, "use_diffuse", GPU_material_flag_get(gpumat, GPU_MATFLAG_DIFFUSE));
   const eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
@@ -2838,9 +2844,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                                                  use_additional_data,
                                                  GPU_material_npr_capture_stage(gpumat) != 0);
   if (pipeline_type == MAT_PIPE_DEFERRED) {
-    const bool unsupported = GPU_material_principled_npr_v2_has(gpumat) ||
-                             GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT);
-    info.compilation_constant(gpuType::int_t, "decal_response_mask", unsupported ? 0 : decal_mask);
+    info.compilation_constant(gpuType::int_t, "decal_response_mask", effective_decal_mask);
   }
   if (shell_self_occlusion) {
     add_create_info_and_reserve(info, slots, "eevee_OutlineShellOcclusionData");

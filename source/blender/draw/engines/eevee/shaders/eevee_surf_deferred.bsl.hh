@@ -214,10 +214,17 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
+  const int gbuffer_decal_mask = srt.decal_response_mask & 31;
+  const bool allow_final_color_decal = ((srt.decal_response_mask & 32) != 0) &&
+                                       !flag_test(ob_flag, OBJECT_HIDE_DECALS) &&
+                                       sd.holdout == 0.0f;
   bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset ||
                        pt_component_view(uni.pipeline_buf.draw_context);
   if (srt.decal_response_mask != 0) [[static_branch]] {
-    use_object_id = use_object_id || object_infos.decal_link.x != 0u;
+    if (gbuffer_decal_mask != 0) {
+      use_object_id = use_object_id || object_infos.decal_link.x != 0u;
+    }
+    use_object_id = use_object_id || allow_final_color_decal;
   }
 #ifdef MAT_PRINCIPLED_NPR_V2
   use_object_id = true;
@@ -290,9 +297,9 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
 #endif
 
   if (srt.decal_response_mask != 0) [[static_branch]] {
-    if (!flag_test(ob_flag, OBJECT_HIDE_DECALS) && sd.holdout == 0.0f) {
+    if (gbuffer_decal_mask != 0 && !flag_test(ob_flag, OBJECT_HIDE_DECALS) && sd.holdout == 0.0f) {
       gbuffer::Header receiver = gbuffer::Header::from_data(gbuf.header);
-      receiver.decal_response_set(uint(srt.decal_response_mask));
+      receiver.decal_response_set(uint(gbuffer_decal_mask));
       gbuf.header = receiver.raw();
     }
   }
@@ -351,7 +358,13 @@ void surf_deferred_impl([[resource_table]] KernelGlobals &kg,
   }
 
   if (flag_test(gbuf.used_layers, OBJECT_ID)) {
-    srt.write_header_data(out_texel, 1, resource_id);
+    uint id_word = resource_id;
+    if (srt.decal_response_mask != 0) [[static_branch]] {
+      if (allow_final_color_decal) {
+        id_word |= GBUF_OBJECT_ID_FINAL_COLOR_DECAL_BIT;
+      }
+    }
+    srt.write_header_data(out_texel, 1, id_word);
   }
 
   /* ----- Radiance output ----- */

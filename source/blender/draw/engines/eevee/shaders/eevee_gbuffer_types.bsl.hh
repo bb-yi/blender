@@ -47,6 +47,8 @@ enum UsedLayerFlag : uchar {
 };
 
 static constexpr int GBUFFER_LAYER_MAX = 3;
+static constexpr uint GBUF_OBJECT_ID_MASK = 0x7FFFFFFFu;
+static constexpr uint GBUF_OBJECT_ID_FINAL_COLOR_DECAL_BIT = 1u << 31u;
 
 namespace gbuffer {
 

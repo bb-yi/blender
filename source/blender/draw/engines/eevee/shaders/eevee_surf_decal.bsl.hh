@@ -198,7 +198,7 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
     uint2 link = kg.object_infos_get(sd).decal_link;
     uint2 receiver = uint2(0u);
     if (header.use_object_id()) {
-      uint resource_id = imageLoad(surface.header_img, int3(texel, 1)).r;
+      uint resource_id = imageLoad(surface.header_img, int3(texel, 1)).r & GBUF_OBJECT_ID_MASK;
       receiver = kg.infos.get(resource_id).decal_link;
     }
     if (!surface.accepts(link, receiver, uint(decal.decal_link_stride))) {
@@ -289,6 +289,88 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   }
 }
 
+float3 decal_final_color_extract(KernelGlobals &kg, ShadingData &sd, float alpha_rcp)
+{
+  float3 emission = sd.emission * alpha_rcp;
+  if (any(greaterThan(abs(emission), float3(0.0f)))) {
+    return emission;
+  }
+  float3 diffuse = float3(0.0f);
+  float3 other = float3(0.0f);
+  bool has_diffuse = false;
+  for (int i = 0; i < 3; i++) [[unroll]] {
+    if (kg.pipe.closure_bin_count > i) [[static_branch]] {
+      ClosureUndetermined cl = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
+      if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
+        diffuse += cl.color;
+        has_diffuse = true;
+      }
+      else if (cl.type != CLOSURE_NONE_ID) {
+        other += cl.color;
+      }
+    }
+  }
+  return has_diffuse ? diffuse : other;
+}
+
+float3 decal_color_blend(float3 dst, float3 src, float w, int blend_mode)
+{
+  switch (blend_mode) {
+    case 1: /* DECAL_BLEND_ADD */
+      return dst + src * w;
+    case 2: /* DECAL_BLEND_MULTIPLY */
+      return mix(dst, dst * src, w);
+    case 3: /* DECAL_BLEND_SCREEN (HDR-safe) */
+      return mix(dst, dst + src - min(dst, float3(1.0f)) * min(src, float3(1.0f)), w);
+    case 4: /* DECAL_BLEND_SUBTRACT */
+      return max(dst - src * w, float3(0.0f));
+    case 0: /* DECAL_BLEND_MIX */
+    default:
+      return mix(dst, src, w);
+  }
+}
+
+void apply_final_color_decal([[resource_table]] KernelGlobals &kg,
+                             [[resource_table]] const DecalProjection &decal,
+                             [[resource_table]] DecalSurface &surface,
+                             ShadingData &sd,
+                             float random)
+{
+  int2 texel = int2(sd.frag_co.xy);
+  gbuffer::Header header = gbuffer::Header::from_data(imageLoad(surface.header_img, int3(texel, 0)).r);
+  if (!header.use_object_id()) {
+    return;
+  }
+  uint id_word = imageLoad(surface.header_img, int3(texel, 1)).r;
+  if ((id_word & GBUF_OBJECT_ID_FINAL_COLOR_DECAL_BIT) == 0u) {
+    return;
+  }
+  if ((decal.decal_modes & 8) != 0) {
+    uint2 link = kg.object_infos_get(sd).decal_link;
+    uint2 receiver = kg.infos.get(id_word & GBUF_OBJECT_ID_MASK).decal_link;
+    if (!surface.accepts(link, receiver, uint(decal.decal_link_stride))) {
+      return;
+    }
+  }
+  float4 base_rgba = imageLoad(surface.radiance_img, texel);
+#ifndef MAT_MESH_DECAL
+  sd.decal_scene_color = base_rgba.rgb;
+  nodetree_surface(kg, sd, random);
+#endif
+  float alpha = saturate(1.0f - average(sd.transmittance));
+  float weight = alpha * decal.decal_opacity.x;
+#ifdef MAT_ORTHO_DECAL
+  weight *= sd.decal_fade;
+#endif
+  if (weight <= 0.0f) {
+    return;
+  }
+  float3 src = decal_final_color_extract(kg, sd, safe_rcp(alpha));
+  float3 blended = decal_color_blend(base_rgba.rgb, src, weight, (decal.decal_modes >> 5) & 7);
+  blended = any(isnan(blended)) ? base_rgba.rgb : max(blended, float3(0.0f));
+  imageStore(surface.radiance_img, texel, float4(blended, base_rgba.a));
+}
+
 [[fragment]] void surf_decal([[resource_table]] KernelGlobals &kg,
                              [[resource_table]] const DecalProjection &decal,
                              [[resource_table]] DecalSurface &surface,
@@ -351,7 +433,12 @@ void apply_decal([[resource_table]] KernelGlobals &kg,
   attrib_load(DecalPoint{sd.decal_uvw, sd.decal_tangent});
   float noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   float random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
-  apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, sd, N, random);
+  if ((decal.decal_modes & 16) != 0) {
+    apply_final_color_decal(kg, decal, surface, sd, random);
+  }
+  else {
+    apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, sd, N, random);
+  }
 }
 
 /* Per-invocation state shared with the ordered entry. Evaluate derivatives, textures and
@@ -372,15 +459,26 @@ void composite_mesh_decal()
   [[resource_table]] gbuffer::PackParameters &gbuf_params = resource_table_get(gbuffer::PackParameters);
   [[resource_table]] RenderPassOutput &render_passes = resource_table_get(RenderPassOutput);
   [[resource_table]] const Uniform &uni = resource_table_get(Uniform);
-  apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, mesh_decal_sd,
-              mesh_decal_sd.decal_receiver_N, mesh_decal_random);
+  if ((decal.decal_modes & 16) != 0) {
+    apply_final_color_decal(kg, decal, surface, mesh_decal_sd, mesh_decal_random);
+  }
+  else {
+    apply_decal(kg, decal, surface, gbuf_params, render_passes, uni, mesh_decal_sd,
+                mesh_decal_sd.decal_receiver_N, mesh_decal_random);
+  }
 }
 
 void shade_mesh_decal([[resource_table]] KernelGlobals &kg,
+                      [[resource_table]] const DecalProjection &decal,
+                      [[resource_table]] DecalSurface &surface,
                       [[resource_table]] const Sampling &sampling,
                       [[resource_table]] const UtilityTexture &util_tx,
                       ShadingData &sd)
 {
+  if ((decal.decal_modes & 16) != 0) {
+    int2 texel = int2(sd.frag_co.xy);
+    sd.decal_scene_color = imageLoad(surface.radiance_img, texel).rgb;
+  }
   float noise = util_tx.fetch(sd.frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
   mesh_decal_random = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
   nodetree_surface(kg, sd, mesh_decal_random);
@@ -434,7 +532,7 @@ void shade_mesh_decal([[resource_table]] KernelGlobals &kg,
     N = -N;
   }
   sd.decal_receiver_N = N;
-  shade_mesh_decal(kg, sampling, util_tx, sd);
+  shade_mesh_decal(kg, decal, surface, sampling, util_tx, sd);
 #endif
 }
 
@@ -551,7 +649,7 @@ float decal_edge(float2 a, float2 b, float2 p, bool &inclusive)
   hit.vertex_indices = int3(interp.indices);
   hit.barycentric_weights = weights;
   attrib_load(hit);
-  shade_mesh_decal(kg, sampling, util_tx, sd);
+  shade_mesh_decal(kg, decal, surface, sampling, util_tx, sd);
 #endif
 }
 

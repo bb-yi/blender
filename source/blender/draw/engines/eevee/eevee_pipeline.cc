@@ -2341,7 +2341,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
 {
   is_first_pass_ = is_first_pass;
   composite_decals_ = this == &inst_.pipelines.deferred.opaque_layer_ && closure_count_ > 0 &&
-                      inst_.decals.has_draws();
+                      inst_.decals.has_gbuffer_draws();
   if (composite_decals_) {
     classify_ps_.init();
     closure_bits_ |= inst_.decals.closure_bits();
@@ -3033,6 +3033,10 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   }
 
   render_npr(render_view, combined_fb, extent);
+
+  if (this == &inst_.pipelines.deferred.opaque_layer_ && inst_.decals.has_final_color_draws()) {
+    inst_.decals.render_final_color(render_view, extent);
+  }
 
   if (npr_refraction_background.is_valid()) {
     radiance_back_tx_ = nullptr;
@@ -3785,6 +3789,9 @@ void DeferredPipeline::render(View &main_view,
         inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter, opaque_layer_);
       }
       opaque_layer_.render_npr(render_view, combined_fb, extent);
+      if (inst_.decals.has_final_color_draws()) {
+        inst_.decals.render_final_color(render_view, extent);
+      }
       inst_.pipelines.forward.end_deferred_layer(render_view, combined_fb);
     }
   }

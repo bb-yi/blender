@@ -3740,6 +3740,7 @@ static void rna_def_object(BlenderRNA *brna)
   override_channel("decal_override_reflection", "Reflection Color", DECAL_REFLECTION);
   override_channel("decal_override_normal", "Normal", DECAL_NORMAL);
   override_channel("decal_override_emission", "Emission", DECAL_EMISSION);
+  override_channel("decal_override_final_color", "Final Color", DECAL_FINAL_COLOR);
 
   prop = RNA_def_property(srna, "receives_decals", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "hide_decals", 1);

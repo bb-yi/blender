@@ -145,7 +145,7 @@ static constexpr uint32_t MAT_UUID_STENCIL_BIT = MAT_UUID_EXTRA_SHIFT + 0u;
 static constexpr uint32_t MAT_UUID_TESS_NORMAL_BIT = MAT_UUID_EXTRA_SHIFT + 1u;
 static constexpr uint32_t MAT_UUID_HW_SHADOW_BIT = MAT_UUID_EXTRA_SHIFT + 2u;
 static constexpr uint32_t MAT_UUID_DECAL_MASK_SHIFT = MAT_UUID_EXTRA_SHIFT + 3u;
-static constexpr uint32_t MAT_UUID_DECAL_MASK_BITS = 5u;
+static constexpr uint32_t MAT_UUID_DECAL_MASK_BITS = 6u;
 static constexpr uint64_t MAT_UUID_DECAL_MASK = ((uint64_t(1) << MAT_UUID_DECAL_MASK_BITS) - 1u);
 static_assert(MAT_UUID_DECAL_MASK_SHIFT + MAT_UUID_DECAL_MASK_BITS <= 64u,
               "Material shader UUID layout exceeds 64 bits");
