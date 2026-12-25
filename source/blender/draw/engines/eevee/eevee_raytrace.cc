@@ -80,7 +80,8 @@ void RayTraceModule::init()
                                 (ray_tracing_options_.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS);
   hardware_shadows_requested_ = (sce_eevee.flag & SCE_EEVEE_SSR_ENABLED) &&
                                 (sce_eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
-                                (pt || realtime_shadows);
+                                (pt || realtime_shadows) &&
+                                !inst_.is_baking() && !inst_.is_color_bake;
   hardware_shadow_error_.clear();
   fast_gi_ray_count_ = sce_eevee.fast_gi_ray_count;
   fast_gi_step_count_ = sce_eevee.fast_gi_step_count;
@@ -116,6 +117,9 @@ void RayTraceModule::init()
 
 bool RayTraceModule::material_hardware_shadows_supported() const
 {
+  if (inst_.is_baking() || inst_.is_color_bake) {
+    return false;
+  }
   if (use_hardware_shadows()) {
     return true;
   }
@@ -129,7 +133,7 @@ void RayTraceModule::sync()
 {
   /* A second sync after shader compilation replaces fallback draws with real materials.
    * Re-evaluate PT visibility demand from the new draws, including on the first F12. */
-  if (inst_.path_tracing.enabled()) {
+  if (inst_.path_tracing.enabled() && !inst_.is_baking() && !inst_.is_color_bake) {
     hardware_shadows_requested_ = (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0;
   }
   hardware_material_passes_.clear();

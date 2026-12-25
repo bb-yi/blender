@@ -641,6 +641,12 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     {
       inst_.raytracing.add_forward_receiver(material.shading.gpumat, geom, ob_handle.res_handle);
     }
+    if (!(ob_handle.object->visibility_flag & OB_HIDE_CAMERA) &&
+        (material.outline_shell_shading.sub_pass || material.is_outline_shell_blended))
+    {
+      inst_.raytracing.add_forward_receiver(
+          material.outline_shell_shading.gpumat, geom, ob_handle.res_handle);
+    }
 
     for (const MaterialPass &pass : {material.outline_shell_prepass, material.outline_shell_shading})
     {
@@ -747,6 +753,11 @@ bool SyncModule::sync_sculpt(const ObjectRef &ob_ref)
 
     capture_hardware_raytrace_scene_entry(
         ob_handle, ob_ref.get_blocker_shadow_set(), material, geom, batch.material_slot, true);
+    if (!(ob_handle.object->visibility_flag & OB_HIDE_CAMERA) &&
+        (material.shading.sub_pass || material.is_alpha_blend_transparent))
+    {
+      inst_.raytracing.add_forward_receiver(material.shading.gpumat, geom, ob_handle.res_handle);
+    }
 
     sync_common_passes(material, [&](const MaterialPass &pass) {
       const bool use_npr_geom = pass.gpumat == material.npr.gpumat ||

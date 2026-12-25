@@ -51,7 +51,7 @@ bool PathTracingModule::sync_acceleration_structure()
       const InstanceRecord &prev = instance_buf_[i];
       const InstanceRecord &curr = instances_[i];
       update |= prev.object_to_world != curr.object_to_world ||
-                prev.visibility_mask != curr.visibility_mask;
+                (prev.visibility_mask & 0xFFu) != (curr.visibility_mask & 0xFFu);
     }
   }
   /* Compact all newly built static BLASes in one batch before building the TLAS

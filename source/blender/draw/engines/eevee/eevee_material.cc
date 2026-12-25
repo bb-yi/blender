@@ -972,6 +972,28 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       material_telemetry_features_update(mat);
       return mat;
     }
+    auto mat_reads_hwrt_shadow = [](GPUMaterial *gpumat) -> bool {
+      if (gpumat == nullptr) {
+        return false;
+      }
+      const eGPUMaterialNPRFeature npr_shadows = GPU_MAT_NPR_SHADOW_STABLE |
+                                                 GPU_MAT_NPR_SHADOW_TEMPORAL |
+                                                 GPU_MAT_NPR_SHADOW_SOFT;
+      if (GPU_material_flag_get(gpumat,
+                                GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
+                                    GPU_MATFLAG_GLSL_SHADOW_ACCESS | GPU_MATFLAG_SHADER_TO_RGBA |
+                                    GPU_MATFLAG_NPR_FOREACH_LIGHT) ||
+          GPU_material_principled_npr_v2_has(gpumat) ||
+          (GPU_material_npr_features_get(gpumat) & npr_shadows) != 0)
+      {
+        return true;
+      }
+      gpu::Shader *shader = GPU_material_get_shader(gpumat);
+      return shader != nullptr &&
+             (GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0 ||
+              GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0);
+    };
+
     if (inst_.is_baking()) {
       if (!(ob->visibility_flag & OB_HIDE_PROBE_VOLUME)) {
         mat.capture = material_pass_get(ob, blender_mat, MAT_PIPE_CAPTURE, geometry_type);
@@ -1056,27 +1078,6 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         mat.prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", false);
         mat.prepass.sub_pass->push_constant("hwrt_shadow_receiver", false);
       }
-      auto mat_reads_hwrt_shadow = [](GPUMaterial *gpumat) -> bool {
-        if (gpumat == nullptr) {
-          return false;
-        }
-        const eGPUMaterialNPRFeature npr_shadows = GPU_MAT_NPR_SHADOW_STABLE |
-                                                   GPU_MAT_NPR_SHADOW_TEMPORAL |
-                                                   GPU_MAT_NPR_SHADOW_SOFT;
-        if (GPU_material_flag_get(gpumat,
-                                  GPU_MATFLAG_SHADER_INFO | GPU_MATFLAG_GLSL_LIGHT_ACCESS |
-                                      GPU_MATFLAG_GLSL_SHADOW_ACCESS | GPU_MATFLAG_SHADER_TO_RGBA |
-                                      GPU_MATFLAG_NPR_FOREACH_LIGHT) ||
-            GPU_material_principled_npr_v2_has(gpumat) ||
-            (GPU_material_npr_features_get(gpumat) & npr_shadows) != 0)
-        {
-          return true;
-        }
-        gpu::Shader *shader = GPU_material_get_shader(gpumat);
-        return shader != nullptr &&
-               (GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0 ||
-                GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0);
-      };
       if (mat.prepass.sub_pass && !use_forward_pipeline && color_write && depth_write &&
           inst_.path_tracing.enabled() && inst_.raytracing.use_hardware_shadows() &&
           (mat_reads_hwrt_shadow(mat.shading.gpumat) || mat_reads_hwrt_shadow(mat.npr.gpumat)))
@@ -1123,6 +1124,35 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         {
           mat.lightprobe_sphere_prepass.sub_pass = inst_.pipelines.probe.prepass_add(
               blender_mat, mat.lightprobe_sphere_prepass.gpumat, hide_from_raycast, true);
+          mat.lightprobe_sphere_prepass.sub_pass->material_set(
+              *inst_.manager,
+              mat.lightprobe_sphere_prepass.gpumat,
+              true,
+              inst_.anisotropic_filtering);
+          inst_.raytracing.bind_hardware_material_scene(
+              *mat.lightprobe_sphere_prepass.sub_pass, mat.lightprobe_sphere_prepass.gpumat);
+          mat.lightprobe_sphere_prepass.sub_pass->push_constant(
+              "surface_cull_mode", int(surface_draw_state_body(*blender_mat).cull_method));
+          mat.lightprobe_sphere_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", false);
+          mat.lightprobe_sphere_prepass.sub_pass->push_constant("hwrt_shadow_receiver", false);
+        }
+        if (mat.lightprobe_sphere_prepass.sub_pass && color_write && depth_write &&
+            inst_.path_tracing.enabled() && inst_.raytracing.use_hardware_shadows())
+        {
+          mat.lightprobe_sphere_prepass.sub_pass->push_constant("hwrt_shadow_receiver", true);
+        }
+        if (mat.lightprobe_sphere_prepass.sub_pass && color_write && depth_write &&
+            ob->type == OB_MESH && inst_.raytracing.use_hardware_shadows() &&
+            !GPU_material_has_depth_offset_output(mat.lightprobe_sphere_shading.gpumat) &&
+            !GPU_material_has_gbuffer_output(mat.lightprobe_sphere_shading.gpumat,
+                                             GPU_GBUFFER_DEPTH) &&
+            !(blender_mat->blend_flag & MA_BL_SS_REFRACTION) &&
+            (GPU_material_has_shader_info_cast_shadow(mat.lightprobe_sphere_shading.gpumat) ||
+             GPU_material_has_shader_info_cast_shadow(mat.lightprobe_sphere_npr.gpumat)))
+        {
+          mat.lightprobe_sphere_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", true);
+          inst_.pipelines.has_hardware_cast_shadow_overlap = true;
+          inst_.pipelines.has_hardware_shadow_classification = true;
         }
       }
       else {
@@ -1157,8 +1187,16 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
           mat.planar_probe_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", false);
           mat.planar_probe_prepass.sub_pass->push_constant("hwrt_shadow_receiver", false);
         }
-        if (mat.planar_probe_prepass.sub_pass && inst_.raytracing.use_hardware_shadows() &&
-            ob->type == OB_MESH && depth_write &&
+        if (mat.planar_probe_prepass.sub_pass && color_write && depth_write &&
+            inst_.path_tracing.enabled() && inst_.raytracing.use_hardware_shadows())
+        {
+          mat.planar_probe_prepass.sub_pass->push_constant("hwrt_shadow_receiver", true);
+        }
+        if (mat.planar_probe_prepass.sub_pass && color_write && depth_write &&
+            ob->type == OB_MESH && inst_.raytracing.use_hardware_shadows() &&
+            !GPU_material_has_depth_offset_output(mat.planar_probe_shading.gpumat) &&
+            !GPU_material_has_gbuffer_output(mat.planar_probe_shading.gpumat, GPU_GBUFFER_DEPTH) &&
+            !(blender_mat->blend_flag & MA_BL_SS_REFRACTION) &&
             (GPU_material_has_shader_info_cast_shadow(mat.planar_probe_shading.gpumat) ||
              GPU_material_has_shader_info_cast_shadow(mat.planar_probe_npr.gpumat)))
         {
@@ -1259,6 +1297,25 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         /* The stencil pass is the 5.1-style material prepass for stencil-enabled surfaces. It
          * writes depth, prepass attachments, and user stencil in stencil_order before HiZ/shadows. */
         mat.prepass.sub_pass = nullptr;
+        if (!use_forward_stencil_pipeline && !use_forward_pipeline && color_write && depth_write &&
+            inst_.raytracing.use_hardware_shadows())
+        {
+          if (inst_.path_tracing.enabled() &&
+              (mat_reads_hwrt_shadow(mat.shading.gpumat) || mat_reads_hwrt_shadow(mat.npr.gpumat)))
+          {
+            mat.stencil.sub_pass->push_constant("hwrt_shadow_receiver", true);
+          }
+          if (ob->type == OB_MESH &&
+              !GPU_material_has_depth_offset_output(mat.shading.gpumat) &&
+              !GPU_material_has_gbuffer_output(mat.shading.gpumat, GPU_GBUFFER_DEPTH) &&
+              !(blender_mat->blend_flag & MA_BL_SS_REFRACTION) &&
+              (GPU_material_has_shader_info_cast_shadow(mat.shading.gpumat) ||
+               GPU_material_has_shader_info_cast_shadow(mat.npr.gpumat)))
+          {
+            mat.stencil.sub_pass->push_constant("hwrt_cast_shadow_overlap", true);
+            inst_.pipelines.has_hardware_cast_shadow_overlap = true;
+          }
+        }
       }
     }
 
@@ -1332,6 +1389,19 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         {
           mat.outline_shell_prepass = MaterialPass();
           mat.outline_shell_shading = MaterialPass();
+        }
+        if (mat.outline_shell_prepass.sub_pass != nullptr && use_deferred &&
+            inst_.raytracing.use_hardware_shadows())
+        {
+          if (inst_.path_tracing.enabled() &&
+              mat_reads_hwrt_shadow(mat.outline_shell_shading.gpumat))
+          {
+            mat.outline_shell_prepass.sub_pass->push_constant("hwrt_shadow_receiver", true);
+          }
+          if (GPU_material_has_shader_info_cast_shadow(mat.outline_shell_shading.gpumat)) {
+            mat.outline_shell_prepass.sub_pass->push_constant("hwrt_cast_shadow_overlap", true);
+            inst_.pipelines.has_hardware_cast_shadow_overlap = true;
+          }
         }
         /* Camera visibility must not disable independently enabled shadow casting. */
         if (is_shadow_caster &&

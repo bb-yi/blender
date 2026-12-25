@@ -1791,6 +1791,21 @@ bool PathTracingModule::request_viewport_pipelines()
   if (!sharc_train_pipeline_ && sharc_enabled(settings)) {
     ready &= gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv());
   }
+  if ((path_tracing_features(settings) & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0) {
+    auto req_rpte = [&](gpu::RTPipeline *slot,
+                        const char *pname,
+                        const char *spv_ptr,
+                        int spv_sz) {
+      if (slot == nullptr) {
+        ready &= gpu::GPU_rt_compute_pipeline_request(
+            pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
+      }
+    };
+    req_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", datatoc_pt_rpte_dupmap_spv, datatoc_pt_rpte_dupmap_spv_size);
+    req_rpte(rpte_temporal_pipe_, "EEVEE_RPTE_TMP", datatoc_pt_rpte_temporal_spv, datatoc_pt_rpte_temporal_spv_size);
+    req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", datatoc_pt_rpte_spatial_spv, datatoc_pt_rpte_spatial_spv_size);
+    req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", datatoc_pt_rpte_resolve_spv, datatoc_pt_rpte_resolve_spv_size);
+  }
   return ready;
 }
 #endif
@@ -1800,7 +1815,7 @@ bool PathTracingModule::init()
   const bool was_enabled = enabled_;
   const bool was_pending = pipeline_pending_;
   pipeline_pending_ = false;
-  if (inst_.scene == nullptr) {
+  if (inst_.scene == nullptr || inst_.is_baking() || inst_.is_color_bake) {
     enabled_ = false;
     scene_only_ = false;
     return true;

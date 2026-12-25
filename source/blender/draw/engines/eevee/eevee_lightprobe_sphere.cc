@@ -139,6 +139,11 @@ void SphereProbeModule::end_sync()
   if (atlas_resized) {
     instance_.light_probes.world_sphere_.do_render = true;
   }
+  if (instance_.path_tracing.enabled() && !instance_.pipelines.needs_pt_colors &&
+      instance_.pipelines.forward.is_empty() && instance_.light_probes.sphere_map_.is_empty())
+  {
+    instance_.light_probes.world_sphere_.do_render = false;
+  }
   const bool world_updated = instance_.light_probes.world_sphere_.do_render;
   /* Detect if we need to render probe objects. */
   update_probes_next_sample_ = false;
@@ -207,6 +212,7 @@ SphereProbeModule::UpdateInfo SphereProbeModule::update_info_from_probe(SpherePr
   info.clipping_distances = probe.clipping_distances;
   info.probe_pos = probe.location;
   info.do_render = probe.do_render;
+  info.probe = &probe;
 
   probe.do_render = false;
   probe.use_for_render = true;
@@ -237,11 +243,6 @@ std::optional<SphereProbeModule::UpdateInfo> SphereProbeModule::probe_update_inf
   for (SphereProbe &probe : instance_.light_probes.sphere_map_.values()) {
     if (!probe.do_render) {
       continue;
-    }
-    if (instance_.raytracing.hardware_shadows_requested()) {
-      instance_.raytracing.report_hardware_shadow_error(
-          fmt::format("sphere reflection probe capture ({})", probe.profile_name).c_str());
-      return std::nullopt;
     }
     return update_info_from_probe(probe);
   }

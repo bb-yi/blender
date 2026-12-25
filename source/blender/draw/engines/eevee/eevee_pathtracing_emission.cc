@@ -31,6 +31,13 @@ void PathTracingModule::sync_mesh_lights()
   for (MeshLightInstance &light : mesh_light_instances_) {
     ObjectGeometry &geometry = geometry_.lookup(instance_meshes_[light.instance_id]);
     if (geometry.light_triangles.is_empty()) {
+      if (geometry.cpu_data_released && !geometry.is_curves && geometry.mesh != nullptr) {
+        rebuild_mesh_primitives(geometry,
+                                *geometry.mesh,
+                                geometry.cached_totcol,
+                                geometry.cached_mesh_needs_tangents,
+                                false);
+      }
       builds++;
       geometry.light_triangles.resize(geometry.material_triangles.size());
       for (const int slot : geometry.material_triangles.index_range()) {

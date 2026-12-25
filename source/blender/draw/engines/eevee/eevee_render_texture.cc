@@ -633,12 +633,14 @@ void RenderTextureModule::render_view(RuntimeSlot &slot,
                       GPU_ATTACHMENT_TEXTURE(rbufs.combined_tx));
 
   const bool with_raycast = inst_.pipelines.has_raycast;
-  const bool with_prepass_normal = with_raycast || inst_.lights.needs_front_light_shader();
+  const bool with_prepass_normal = rbufs.needs_prepass_normal();
+  const bool with_receiver_id = inst_.pipelines.needs_prepass_instance_id();
   prepass_fb_.ensure(
       GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
       with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
       with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
-      GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx));
+      GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx),
+      with_receiver_id ? GPU_ATTACHMENT_TEXTURE(rbufs.hwrt_receiver_id_tx) : GPU_ATTACHMENT_NONE);
 
   inst_.gbuffer.acquire(depth_only ? int2(1) : extent,
                         inst_.pipelines.deferred.header_layer_count(),
@@ -660,6 +662,9 @@ void RenderTextureModule::render_view(RuntimeSlot &slot,
   }
   if (with_prepass_normal) {
     rbufs.prepass_normal_tx.clear(float4(0.0f));
+  }
+  if (with_receiver_id) {
+    rbufs.hwrt_receiver_id_tx.clear(uint4(0xFFFFFFFFu, 0u, 0u, 0u));
   }
 
   const double4 clear_color = double4(0.0, 0.0, 0.0, 1.0);

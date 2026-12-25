@@ -341,6 +341,12 @@ void RayTraceModule::add_forward_receiver(GPUMaterial *material, gpu::Batch *bat
   PassMain::Sub &pass = forward_receivers_ps_.sub(GPU_material_get_name(material));
   pass.state_set(DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
   pass.material_set(*inst_.manager, material, true, inst_.anisotropic_filtering);
+  const blender::Material *blender_mat = GPU_material_get_material(material);
+  if (GPU_material_is_outline_shell(material) && blender_mat != nullptr &&
+      (blender_mat->outline_shell_flag & MA_OUTLINE_SHELL_SELF_OCCLUSION))
+  {
+    pass.bind_resources(inst_.outline_shell);
+  }
   if (GPU_material_principled_npr_v2_has(material)) {
     pass.bind_texture(NPR_SHADOW_OBJECT_ID_TEX_SLOT, &inst_.render_buffers.object_id_tx);
     pass.bind_texture(NPR_SHADOW_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
