@@ -413,19 +413,27 @@ void VKFrameBuffer::read(GPUFrameBufferBits plane,
 
 static void blit_aspect(VKContext &context,
                         VKTexture &dst_texture,
+                        const GPUAttachment &dst_attachment,
                         VKTexture &src_texture,
+                        const GPUAttachment &src_attachment,
                         int dst_offset_x,
                         int dst_offset_y,
                         VkImageAspectFlags image_aspect)
 {
+  const int src_mip = max_ii(src_attachment.mip, 0);
+  const int dst_mip = max_ii(dst_attachment.mip, 0);
+  const int src_layer = max_ii(src_attachment.layer, 0);
+  const int dst_layer = max_ii(dst_attachment.layer, 0);
+  const int3 src_size = src_texture.mip_size_get(src_mip);
+  const int3 dst_size = dst_texture.mip_size_get(dst_mip);
+
   /* Prefer texture copy, as some platforms don't support using D32_SFLOAT_S8_UINT to be used as
    * a blit destination. */
   if (dst_offset_x == 0 && dst_offset_y == 0 &&
       dst_texture.device_format_get() == src_texture.device_format_get() &&
-      src_texture.width_get() == dst_texture.width_get() &&
-      src_texture.height_get() == dst_texture.height_get())
+      src_size.x == dst_size.x && src_size.y == dst_size.y)
   {
-    src_texture.copy_to(dst_texture, IndexRange(1), image_aspect);
+    src_texture.copy_to_layer(dst_texture, src_mip, src_layer, dst_mip, dst_layer, image_aspect);
     return;
   }
 
@@ -437,27 +445,25 @@ static void blit_aspect(VKContext &context,
 
   VkImageBlit &region = blit_image.region;
   region.srcSubresource.aspectMask = image_aspect;
-  region.srcSubresource.mipLevel = 0;
-  region.srcSubresource.baseArrayLayer = 0;
+  region.srcSubresource.mipLevel = uint32_t(src_mip + src_texture.mip_map_range().first());
+  region.srcSubresource.baseArrayLayer = uint32_t(src_layer + src_texture.layer_range().first());
   region.srcSubresource.layerCount = 1;
   region.srcOffsets[0].x = 0;
   region.srcOffsets[0].y = 0;
   region.srcOffsets[0].z = 0;
-  region.srcOffsets[1].x = src_texture.width_get();
-  region.srcOffsets[1].y = src_texture.height_get();
+  region.srcOffsets[1].x = src_size.x;
+  region.srcOffsets[1].y = src_size.y;
   region.srcOffsets[1].z = 1;
 
   region.dstSubresource.aspectMask = image_aspect;
-  region.dstSubresource.mipLevel = 0;
-  region.dstSubresource.baseArrayLayer = 0;
+  region.dstSubresource.mipLevel = uint32_t(dst_mip + dst_texture.mip_map_range().first());
+  region.dstSubresource.baseArrayLayer = uint32_t(dst_layer + dst_texture.layer_range().first());
   region.dstSubresource.layerCount = 1;
-  region.dstOffsets[0].x = clamp_i(dst_offset_x, 0, dst_texture.width_get());
-  region.dstOffsets[0].y = clamp_i(dst_offset_y, 0, dst_texture.height_get());
+  region.dstOffsets[0].x = clamp_i(dst_offset_x, 0, dst_size.x);
+  region.dstOffsets[0].y = clamp_i(dst_offset_y, 0, dst_size.y);
   region.dstOffsets[0].z = 0;
-  region.dstOffsets[1].x = clamp_i(
-      dst_offset_x + src_texture.width_get(), 0, dst_texture.width_get());
-  region.dstOffsets[1].y = clamp_i(
-      dst_offset_y + src_texture.height_get(), 0, dst_texture.height_get());
+  region.dstOffsets[1].x = clamp_i(dst_offset_x + src_size.x, 0, dst_size.x);
+  region.dstOffsets[1].y = clamp_i(dst_offset_y + src_size.y, 0, dst_size.y);
   region.dstOffsets[1].z = 1;
 
   /* Early exit when no pixels needs to be blitted. This should never occur, but has happened
@@ -501,7 +507,9 @@ void VKFrameBuffer::blit_to(GPUFrameBufferBits planes,
       VKTexture &dst_texture = *unwrap(unwrap(dst_attachment.tex));
       blit_aspect(context,
                   dst_texture,
+                  dst_attachment,
                   src_texture,
+                  src_attachment,
                   dst_offset_x,
                   dst_offset_y,
                   VK_IMAGE_ASPECT_COLOR_BIT);
@@ -522,7 +530,9 @@ void VKFrameBuffer::blit_to(GPUFrameBufferBits planes,
       VKTexture &dst_texture = *unwrap(unwrap(dst_attachment.tex));
       blit_aspect(context,
                   dst_texture,
+                  dst_attachment,
                   src_texture,
+                  src_attachment,
                   dst_offset_x,
                   dst_offset_y,
                   VK_IMAGE_ASPECT_DEPTH_BIT);

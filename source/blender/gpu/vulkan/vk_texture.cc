@@ -260,6 +260,36 @@ void VKTexture::copy_to(VKTexture &dst_texture,
   dst_texture.has_data_ = true;
 }
 
+void VKTexture::copy_to_layer(VKTexture &dst_texture,
+                              int src_mip,
+                              int src_layer,
+                              int dst_mip,
+                              int dst_layer,
+                              VkImageAspectFlags vk_image_aspect)
+{
+  render_graph::VKCopyImageNode::CreateInfo copy_image = {};
+  copy_image.node_data.mip_levels = 1u;
+  copy_image.node_data.src_image = vk_image_handle();
+  copy_image.node_data.dst_image = dst_texture.vk_image_handle();
+  copy_image.node_data.region.srcSubresource.aspectMask = vk_image_aspect;
+  copy_image.node_data.region.srcSubresource.mipLevel = uint32_t(src_mip + mip_min_);
+  copy_image.node_data.region.srcSubresource.layerCount = 1u;
+  copy_image.node_data.region.srcSubresource.baseArrayLayer = uint32_t(src_layer +
+                                                                       view_layer_start_);
+  copy_image.node_data.region.dstSubresource.aspectMask = vk_image_aspect;
+  copy_image.node_data.region.dstSubresource.mipLevel = uint32_t(dst_mip + dst_texture.mip_min_);
+  copy_image.node_data.region.dstSubresource.layerCount = 1u;
+  copy_image.node_data.region.dstSubresource.baseArrayLayer = uint32_t(
+      dst_layer + dst_texture.view_layer_start_);
+  copy_image.node_data.region.extent = vk_extent_3d(src_mip);
+  copy_image.vk_image_aspect = vk_image_aspect;
+
+  VKContext &context = *VKContext::get();
+  context.render_graph().add_node(copy_image);
+
+  dst_texture.has_data_ = true;
+}
+
 void VKTexture::copy_to(Texture *texture, IndexRange mip_levels)
 {
   VKTexture *dst = unwrap(texture);

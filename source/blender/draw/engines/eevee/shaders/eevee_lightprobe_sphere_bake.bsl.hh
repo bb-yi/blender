@@ -140,6 +140,10 @@ void remap_cubemap_to_octahedral([[resource_table]] Remap &srt,
     radiance.rgb = mix(world_radiance.rgb, radiance.rgb, opacity);
   }
 
+  if (any(isnan(radiance)) || any(isinf(radiance))) {
+    radiance = float3(0.0f);
+  }
+
   float sun_threshold = uni.uniform_buf.clamp.sun_threshold;
   float3 radiance_clamped = colorspace::brightness_clamp_max(radiance, sun_threshold);
   float3 radiance_sun = radiance - radiance_clamped;

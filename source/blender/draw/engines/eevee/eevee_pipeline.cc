@@ -4266,6 +4266,7 @@ void DeferredProbePipeline::render(View &view,
   opaque_layer_.radiance_behind_tx_ = dummy_black;
   inst_.lights.set_view(view, extent);
 
+  const bool has_npr_pass = !opaque_layer_.npr_ps_.is_empty();
   const eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
   for (int i = 0; i < ARRAY_SIZE(direct_radiance_txs_); i++) {
     const int2 target_extent = (opaque_layer_.closure_count_ > i) ? extent : int2(1);
@@ -4273,6 +4274,10 @@ void DeferredProbePipeline::render(View &view,
         target_extent, gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT, usage_rw);
     indirect_radiance_txs_[i].acquire_2d(
         target_extent, gpu::TextureFormat::RAYTRACE_RADIANCE_FORMAT, usage_rw);
+    if (has_npr_pass) {
+      direct_radiance_txs_[i].clear(uint4(0));
+      indirect_radiance_txs_[i].clear(float4(0.0f));
+    }
   }
 
   prepass_fb.bind();
@@ -4301,24 +4306,26 @@ void DeferredProbePipeline::render(View &view,
   inst_.manager->submit(eval_light_ps_, view);
   GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
 
-  TextureFromPool npr_radiance_input = {"NPR Radiance Input"};
-  {
-    npr_radiance_input.acquire_2d(
-        extent,
-        GPU_texture_format(combined_tx),
-        GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
-    npr_radiance_input_tx_ = npr_radiance_input;
-    Framebuffer npr_radiance_fb;
-    npr_radiance_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(npr_radiance_input_tx_));
-    GPU_framebuffer_blit(combined_fb, 0, npr_radiance_fb, 0, GPU_COLOR_BIT);
+  if (has_npr_pass) {
+    TextureFromPool npr_radiance_input = {"NPR Radiance Input"};
+    {
+      npr_radiance_input.acquire_2d(
+          extent,
+          GPU_texture_format(combined_tx),
+          GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+      npr_radiance_input_tx_ = npr_radiance_input;
+      Framebuffer npr_radiance_fb;
+      npr_radiance_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(npr_radiance_input_tx_));
+      GPU_framebuffer_blit(combined_fb, 0, npr_radiance_fb, 0, GPU_COLOR_BIT);
+    }
+
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    inst_.manager->submit(opaque_layer_.npr_ps_, view);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+
+    npr_radiance_input_tx_ = nullptr;
+    npr_radiance_input.release();
   }
-
-  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  inst_.manager->submit(opaque_layer_.npr_ps_, view);
-  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-
-  npr_radiance_input_tx_ = nullptr;
-  npr_radiance_input.release();
   for (int i = 0; i < ARRAY_SIZE(direct_radiance_txs_); i++) {
     direct_radiance_txs_[i].release();
     indirect_radiance_txs_[i].release();
@@ -4549,24 +4556,26 @@ void PlanarProbePipeline::render(View &view,
 
   inst_.pipelines.background.render(view, combined_fb);
 
-  TextureFromPool npr_radiance_input = {"NPR Radiance Input"};
-  {
-    npr_radiance_input.acquire_2d(
-        extent,
-        GPU_texture_format(combined_tx),
-        GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
-    npr_radiance_input_tx_ = npr_radiance_input;
-    Framebuffer npr_radiance_fb;
-    npr_radiance_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(npr_radiance_input_tx_));
-    GPU_framebuffer_blit(combined_fb, 0, npr_radiance_fb, 0, GPU_COLOR_BIT);
+  if (!npr_ps_.is_empty()) {
+    TextureFromPool npr_radiance_input = {"NPR Radiance Input"};
+    {
+      npr_radiance_input.acquire_2d(
+          extent,
+          GPU_texture_format(combined_tx),
+          GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+      npr_radiance_input_tx_ = npr_radiance_input;
+      Framebuffer npr_radiance_fb;
+      npr_radiance_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(npr_radiance_input_tx_));
+      GPU_framebuffer_blit(combined_fb, 0, npr_radiance_fb, 0, GPU_COLOR_BIT);
+    }
+
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    inst_.raytracing.submit_material_pass(npr_ps_, view);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+
+    npr_radiance_input_tx_ = nullptr;
+    npr_radiance_input.release();
   }
-
-  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  inst_.raytracing.submit_material_pass(npr_ps_, view);
-  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-
-  npr_radiance_input_tx_ = nullptr;
-  npr_radiance_input.release();
   for (int i = 0; i < ARRAY_SIZE(direct_radiance_txs_); i++) {
     direct_radiance_txs_[i].release();
     indirect_radiance_txs_[i].release();
