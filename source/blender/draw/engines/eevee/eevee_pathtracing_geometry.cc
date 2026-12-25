@@ -129,6 +129,20 @@ void PathTracingModule::sync_shadow_shells()
       instance_buf_.resize(len);
       pt_forward_casters_buf_.resize(len);
       pt_forward_proxies_buf_.resize(len);
+      if (base_material_count_ > 0) {
+        material_buf_.resize(base_material_count_);
+        material_buf_.push_update();
+        data_buf_.material_count = uint(base_material_count_);
+      }
+      shadow_replay_entries_.resize(base_replay_entry_count_);
+      if (!base_shadow_replay_map_.is_empty()) {
+        shadow_replay_map_.resize(std::max<int64_t>(1, base_shadow_replay_map_.size()));
+        std::copy_n(base_shadow_replay_map_.data(),
+                    base_shadow_replay_map_.size(),
+                    shadow_replay_map_.data());
+        shadow_replay_map_.push_update();
+      }
+      has_transparent_shadows_ = base_has_transparent_shadows_;
       if (tlas_) {
         retired_tlas_.append({std::move(tlas_), 4});
       }
@@ -155,6 +169,13 @@ void PathTracingModule::sync_shadow_shells()
   instance_buf_.resize(std::max(1, total_instances));
   pt_forward_casters_buf_.resize(std::max(1, total_instances));
   pt_forward_proxies_buf_.resize(std::max(1, total_instances));
+  shadow_replay_entries_.resize(base_replay_entry_count_);
+  Vector<uint32_t> replay_map = base_shadow_replay_map_;
+  if (replay_map.size() < base_material_count_) {
+    replay_map.resize(base_material_count_, 0xFFFFFFFFu);
+  }
+  Vector<MaterialRecord> shell_materials;
+  bool any_transparent_shell = false;
 
   Vector<const gpu::BottomLevelAS *> shell_blases;
   shell_blases.reserve(shells.size());
@@ -211,12 +232,38 @@ void PathTracingModule::sync_shadow_shells()
                                    ((entry.shadow_material.flags &
                                      (GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA |
                                       GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)) != 0u);
+    uint shell_mat_offset = 0u;
+    if (transparent_shell && entry.shadow_tint_material != nullptr) {
+      shell_mat_offset = uint(base_material_count_ + shell_materials.size());
+      MaterialRecord sm = {};
+      sm.base_color = float4(1.0f);
+      sm.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
+      sm.extra_params = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      sm.tex_indices0 = int4(-1);
+      sm.tex_indices1 = int4(-1);
+      sm.flags = PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA;
+      shell_materials.append(sm);
+      const uint32_t replay_id = uint32_t(shadow_replay_entries_.size());
+      ShadowReplayEntry re;
+      re.batch = batch;
+      re.material = entry.shadow_tint_material;
+      re.resource_handle = entry.resource_handle;
+      re.pt_instance_id = uint32_t(dst);
+      re.material_slot = entry.material_slot;
+      re.triangles = has_elem ? int(index_count / 3u) : int(vertex_count / 3u);
+      re.is_shell = true;
+      re.material_alpha = true;
+      re.dynamic_tint = false;
+      shadow_replay_entries_.append(re);
+      replay_map.append(replay_id);
+      any_transparent_shell = true;
+    }
     InstanceRecord ir = {};
     ir.object_to_world = entry.object_to_world;
     ir.prev_object_to_world = entry.object_to_world;
     ir.primitive_offset = 0u;
     ir.primitive_count = has_elem ? (index_count / 3u) : (vertex_count / 3u);
-    ir.material_offset = 0u;
+    ir.material_offset = shell_mat_offset;
     ir.object_id = 0u;
     ir.visibility_mask = (transparent_shell ? 0x02u : 0x01u) | PT_INST_FLAG_SHADOW_SHELL;
     ir.flags = entry.resource_handle.index();
@@ -233,6 +280,30 @@ void PathTracingModule::sync_shadow_shells()
     proxy.flags_cutoff = float4(float(entry.shadow_material.flags), 0.0f, 0.0f, 0.0f);
     pt_forward_proxies_buf_[dst] = proxy;
   }
+
+  has_transparent_shadows_ = base_has_transparent_shadows_ || any_transparent_shell;
+  if (!shell_materials.is_empty()) {
+    const int total_mats = base_material_count_ + int(shell_materials.size());
+    material_buf_.resize(std::max(1, total_mats));
+    for (const int s : shell_materials.index_range()) {
+      material_buf_[base_material_count_ + s] = shell_materials[s];
+    }
+    material_buf_.push_update();
+    data_buf_.material_count = uint(total_mats);
+  }
+  else if (int(material_buf_.size()) != std::max(1, base_material_count_) && base_material_count_ > 0) {
+    material_buf_.resize(base_material_count_);
+    material_buf_.push_update();
+    data_buf_.material_count = uint(base_material_count_);
+  }
+  shadow_replay_map_.resize(std::max<int64_t>(1, replay_map.size()));
+  if (!replay_map.is_empty()) {
+    std::copy_n(replay_map.data(), replay_map.size(), shadow_replay_map_.data());
+  }
+  else {
+    shadow_replay_map_[0] = 0xFFFFFFFFu;
+  }
+  shadow_replay_map_.push_update();
 
   /* Retire stale shell BLASes. */
   Vector<ShellKey> stale_shells;

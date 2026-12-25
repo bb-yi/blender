@@ -142,15 +142,13 @@ bool RayTraceModule::use_pt_primary_hardware_shadows() const
   if (std::getenv("BLENDER_EEVEE_DISABLE_PT_SHADOWS") != nullptr) {
     return false;
   }
-  if (inst_.sync.has_dynamic_shadow_replay()) {
-    return false;
-  }
   return inst_.path_tracing.can_use_pt_hardware_shadows();
 }
 
 bool RayTraceModule::use_pt_hardware_shadows() const
 {
   return use_pt_primary_hardware_shadows() &&
+         !inst_.sync.has_dynamic_shadow_replay() &&
          !(inst_.volume.use_hardware_shadows() &&
            inst_.path_tracing.has_unsupported_forward_shadow_alpha());
 }
@@ -1351,7 +1349,8 @@ void RayTraceModule::evaluate_shadow_tint(
     bool reuse_passes,
     gpu::Texture *overlap,
     bool use_indirect_bounds,
-    gpu::StorageBuf **overflow_buf)
+    gpu::StorageBuf **overflow_buf,
+    bool use_pt_replay)
 {
   /* The traversal submitted an external Vulkan command buffer. The shared queue orders it
    * before these render-graph consumers, which read its compactable hit list. */
@@ -1468,10 +1467,25 @@ void RayTraceModule::evaluate_shadow_tint(
     hit_eval_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
     hit_eval_ps_.framebuffer_set(&hit_eval_fb_);
     for (const int i : entries.index_range()) {
-      const HardwareRaytraceSceneEntry &entry = hardware_rt_scene_entries_cache_[entries[i]];
+      gpu::Batch *batch = nullptr;
+      GPUMaterial *tint_material = nullptr;
+      ResourceHandle resource_handle = {};
+      if (use_pt_replay) {
+        const PathTracingModule::ShadowReplayEntry &re =
+            inst_.path_tracing.shadow_replay_entries()[entries[i]];
+        batch = re.batch;
+        tint_material = re.material;
+        resource_handle = re.resource_handle;
+      }
+      else {
+        const HardwareRaytraceSceneEntry &entry = hardware_rt_scene_entries_cache_[entries[i]];
+        batch = entry.batch;
+        tint_material = entry.shadow_tint_material;
+        resource_handle = entry.resource_handle;
+      }
       /* Replay passes are recorded after Manager::end_sync has drained deferred textures. */
       hit_eval_ps_.material_set(
-          *inst_.manager, entry.shadow_tint_material, false, inst_.anisotropic_filtering);
+          *inst_.manager, tint_material, false, inst_.anisotropic_filtering);
       hit_eval_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
       hit_eval_ps_.bind_resources(inst_.uniform_data);
       hit_eval_ps_.bind_resources(inst_.sampling);
@@ -1482,13 +1496,13 @@ void RayTraceModule::evaluate_shadow_tint(
       hit_eval_ps_.push_constant("shadow_tint_grid", full_extent);
       hit_eval_ps_.push_constant("shadow_tint_direct_order", direct_order);
       hit_eval_ps_.push_constant("hit_eval_index_start",
-                                 entry.batch->elem ? int(entry.batch->elem->index_start_get()) : 0);
-      hit_eval_ps_.draw_expand_indirect(entry.batch,
+                                 batch->elem ? int(batch->elem->index_start_get()) : 0);
+      hit_eval_ps_.draw_expand_indirect(batch,
                                         GPU_PRIM_TRIS,
                                         1,
                                         &hit_eval_indirect_buf_,
                                         uint32_t(sizeof(DrawCommandArray) * i),
-                                        ResourceIDRange(entry.resource_handle).first);
+                                        ResourceIDRange(resource_handle).first);
     }
     hit_eval_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
   }
@@ -1642,17 +1656,175 @@ void RayTraceModule::render_hardware_shadows(View &view,
     }
     const bool log_perf = hardware_perf_logging_enabled();
     const double start = log_perf ? BLI_time_now_seconds() : 0.0;
-    const bool success = inst_.path_tracing.render_hardware_shadows(
-        view,
-        depth_tx,
-        visibility.gpu_texture(),
-        write_overlap ? overlap.gpu_texture() : nullptr,
-        extent,
-        from_prepass,
-        hit ? hit->world_position.gpu_texture() : nullptr,
-        hit ? hit->normal.gpu_texture() : nullptr,
-        hit ? hit->identity.gpu_texture() : nullptr,
-        write_overlap);
+    const SceneEEVEE &options = inst_.scene->eevee;
+    const float saturation = inst_.path_tracing.enabled() ?
+                                 1.0f :
+                                 options.hardware_raytracing_shadow_color_intensity;
+    const int sample_count = clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
+    const Span<PathTracingModule::ShadowReplayEntry> replay_entries =
+        inst_.path_tracing.shadow_replay_entries();
+    Vector<int> tint_entries;
+    int hits_per_ray = 0;
+    bool replay_capacity_proven = true;
+    for (const int i : replay_entries.index_range()) {
+      const PathTracingModule::ShadowReplayEntry &re = replay_entries[i];
+      if (!re.material || !re.batch) {
+        continue;
+      }
+      tint_entries.append(i);
+      const int triangles = re.triangles > 0 ? re.triangles : 8;
+      replay_capacity_proven &= re.batch->elem && triangles <= 8 - hits_per_ray;
+      hits_per_ray = std::min(8, hits_per_ray + std::min(triangles, 8));
+    }
+    bool success = true;
+    int tint_tiles = 0, tint_readbacks = 0, tint_overflows = 0;
+    if (hits_per_ray == 0) {
+      success = inst_.path_tracing.render_hardware_shadows(
+          view,
+          depth_tx,
+          visibility.gpu_texture(),
+          write_overlap ? overlap.gpu_texture() : nullptr,
+          extent,
+          from_prepass,
+          hit ? hit->world_position.gpu_texture() : nullptr,
+          hit ? hit->normal.gpu_texture() : nullptr,
+          hit ? hit->identity.gpu_texture() : nullptr,
+          write_overlap);
+    }
+    else {
+      shadow_tint_entries_.resize(replay_entries.size());
+      for (const int i : tint_entries.index_range()) {
+        const int entry_index = tint_entries[i];
+        shadow_tint_entries_[entry_index] = uint2(i, replay_entries[entry_index].resource_handle.index());
+      }
+      shadow_tint_entries_.push_update();
+
+      const size_t tint_record_bytes = sizeof(HardwareShadowTintHit) + sizeof(uint);
+      const int tint_packed_hits = replay_capacity_proven ? hits_per_ray : 2;
+      const size_t tint_budget = std::min<size_t>(128u * 1024u * 1024u, GPU_max_storage_buffer_size());
+      auto split_tile = [](Vector<int4> &work, int4 tile) {
+        const int axis = tile.z >= tile.w ? 0 : 1;
+        int4 first = tile, second = tile;
+        first[axis + 2] /= 2;
+        second[axis] += first[axis + 2];
+        second[axis + 2] -= first[axis + 2];
+        work.append(second);
+        work.append(first);
+      };
+      for (const int li : IndexRange(lights_len)) {
+        const LightData &light = inst_.lights.sync_light(li);
+        if (light.hwrt_shadow_layer < 0) {
+          continue;
+        }
+        int4 receiver_rect(int2(0), extent);
+        float influence_radius = 0.0f;
+        if (!hit && !is_sun_light(light.type) && material_shadow_shaders_.is_empty() &&
+            !inst_.pipelines.has_hardware_receiver_depth && !inst_.pipelines.has_raycast)
+        {
+          const float radius = light.local.local.influence_radius_max;
+          if (radius > 0.0f && std::isfinite(radius)) {
+            influence_radius = radius * (1.0f + 1e-5f) + 1e-6f;
+            receiver_rect = local_shadow_receiver_rect(view, extent, light.position(), influence_radius);
+            if (receiver_rect.z == 0 || receiver_rect.w == 0) {
+              continue;
+            }
+          }
+        }
+        const float radius = is_area_light(light.type) ?
+                                 math::reduce_max(light.area.hwrt_shadow_half_size) :
+                                 light.hwrt_shadow_size;
+        const int samples = radius > 1.0e-6f ? sample_count : 1;
+        const size_t bpp = samples * (sizeof(HardwareShadowTintRay) + tint_packed_hits * tint_record_bytes);
+        const int tile_pixels = int(std::max<size_t>(tint_budget / bpp, 1));
+        const int tile_width = std::min(receiver_rect.z, tile_pixels);
+        const int tile_height = std::min(receiver_rect.w, std::max(tile_pixels / tile_width, 1));
+        const int ray_capacity = tile_width * tile_height * samples;
+        const size_t hit_budget = tint_budget - ray_capacity * sizeof(HardwareShadowTintRay);
+        int hit_capacity = std::min(ray_capacity * hits_per_ray, int(hit_budget / tint_record_bytes));
+        shadow_tint_hits_.ensure_capacity(hit_capacity);
+        shadow_tint_rays_.ensure_capacity(ray_capacity);
+        Vector<int4> tiles;
+        for (int y = 0; y < receiver_rect.w; y += tile_height) {
+          for (int x = 0; x < receiver_rect.z; x += tile_width) {
+            tiles.append(int4(receiver_rect.x + x,
+                              receiver_rect.y + y,
+                              std::min(tile_width, receiver_rect.z - x),
+                              std::min(tile_height, receiver_rect.w - y)));
+          }
+        }
+        while (!tiles.is_empty() && success) {
+          const int4 tile = tiles.pop_last();
+          GPUHardwareRaytraceShadowTintCapture capture;
+          capture.hits = shadow_tint_hits_;
+          capture.rays = shadow_tint_rays_;
+          capture.count = shadow_tint_count_;
+          capture.samples = samples;
+          capture.offset = tile.xy();
+          capture.extent = int2(tile.z, tile.w);
+          capture.hit_capacity = hit_capacity;
+          GPU_storagebuf_clear_to_zero(capture.count);
+          GPU_flush();
+          tint_tiles++;
+          success = inst_.path_tracing.render_hardware_shadows(
+              view,
+              depth_tx,
+              visibility.gpu_texture(),
+              write_overlap ? overlap.gpu_texture() : nullptr,
+              extent,
+              from_prepass,
+              hit ? hit->world_position.gpu_texture() : nullptr,
+              hit ? hit->normal.gpu_texture() : nullptr,
+              hit ? hit->identity.gpu_texture() : nullptr,
+              write_overlap,
+              &capture,
+              li,
+              receiver_rect,
+              influence_radius);
+          if (!success) {
+            break;
+          }
+          GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_BUFFER_UPDATE);
+          shadow_tint_count_.read();
+          tint_readbacks++;
+          const uint hit_count = shadow_tint_count_[0];
+          if (hit_count == 0) {
+            continue;
+          }
+          if (hit_count > uint(hit_capacity)) {
+            tint_overflows++;
+            if (tile.z > 1 || tile.w > 1) {
+              split_tile(tiles, tile);
+            }
+            else if (hit_count <= tint_budget / tint_record_bytes) {
+              hit_capacity = int(hit_count);
+              shadow_tint_hits_.ensure_capacity(hit_capacity);
+              tiles.append(tile);
+            }
+            else {
+              report_hardware_shadow_error(
+                  "a single pixel exceeds the shadow material replay memory budget");
+              success = false;
+            }
+            continue;
+          }
+          capture.hit_capacity = int(hit_count);
+          evaluate_shadow_tint(view,
+                               depth_tx,
+                               visibility,
+                               extent,
+                               tint_entries,
+                               capture,
+                               light.hwrt_shadow_layer,
+                               saturation,
+                               -1,
+                               false,
+                               write_overlap ? overlap.gpu_texture() : nullptr,
+                               false,
+                               nullptr,
+                               true);
+        }
+      }
+    }
     GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     ready = success;
     if (!success) {
@@ -1661,12 +1833,15 @@ void RayTraceModule::render_hardware_shadows(View &view,
     if (log_perf) {
       std::fprintf(stderr,
                    "EEVEE HWRT primary_shadows backend=pt_native lights=%d samples=%d success=%d "
-                   "submit_ms=%.3f receiver=%s tint_tiles=0\n",
+                   "submit_ms=%.3f receiver=%s tint_tiles=%d tint_readbacks=%d tint_overflows=%d\n",
                    layers,
-                   clamp_i(inst_.scene->eevee.hardware_raytracing_shadow_samples, 1, 16),
+                   sample_count,
                    int(success),
                    (BLI_time_now_seconds() - start) * 1000.0,
-                   hit ? "forward" : from_prepass ? "prepass" : "gbuffer");
+                   hit ? "forward" : from_prepass ? "prepass" : "gbuffer",
+                   tint_tiles,
+                   tint_readbacks,
+                   tint_overflows);
     }
     return;
   }

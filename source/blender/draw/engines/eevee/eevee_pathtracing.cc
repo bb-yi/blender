@@ -1620,6 +1620,8 @@ PathTracingModule::~PathTracingModule()
   retired_geometry_.clear();
   geometry_.clear();
   shell_geometry_.clear();
+  shadow_replay_entries_.clear();
+  base_shadow_replay_map_.clear();
   for (RetiredTexture &rt : retired_textures_) {
     if (rt.tex != nullptr) {
       GPU_texture_free(rt.tex);
@@ -1922,8 +1924,8 @@ void PathTracingModule::begin_sync()
    * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
   if (scene_only_) {
-    skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-                 !has_moving_instance_;
+    skip_sync_ = (tlas_ != nullptr) && (last_depsgraph_update_ != 0) &&
+                 (deg_update == last_depsgraph_update_) && !has_moving_instance_;
     if (skip_sync_) {
       return;
     }
@@ -4076,6 +4078,36 @@ void PathTracingModule::end_sync()
       tlas_->build();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
+    Map<std::pair<uint32_t, int>, const HardwareRaytraceSceneEntry *> replay_lookup;
+    Set<uint64_t> matched_replay_keys;
+    for (int i = 0; i < inst_count; i++) {
+      for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
+        if (entry.object_key == instance_object_keys_[i] && entry.casts_shadow &&
+            entry.shadow_tint_material != nullptr && entry.shell_batch == nullptr &&
+            entry.batch != nullptr)
+        {
+          replay_lookup.add({uint32_t(i), entry.material_slot}, &entry);
+        }
+      }
+    }
+    for (int ri = 0; ri < base_replay_entry_count_ && ri < int(shadow_replay_entries_.size()); ri++) {
+      ShadowReplayEntry &re = shadow_replay_entries_[ri];
+      if (const HardwareRaytraceSceneEntry *const *ep =
+              replay_lookup.lookup_ptr({re.pt_instance_id, re.material_slot}))
+      {
+        re.batch = (*ep)->batch;
+        re.material = (*ep)->shadow_tint_material;
+        re.resource_handle = (*ep)->resource_handle;
+        re.triangles = re.batch->elem ? int(re.batch->elem->index_len_get() / 3u) : 8;
+        matched_replay_keys.add(get_default_hash(re.pt_instance_id, re.material_slot));
+      }
+    }
+    for (const auto &item : replay_lookup.items()) {
+      if (!matched_replay_keys.contains(get_default_hash(item.key.first, item.key.second))) {
+        last_depsgraph_update_ = 0;
+        break;
+      }
+    }
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
       if (entry.casts_shadow && !known_keys.contains(entry.object_key)) {
         last_depsgraph_update_ = 0;
@@ -4575,6 +4607,130 @@ void PathTracingModule::end_sync()
       pt_forward_dummy_surf_buf_.push_update();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
+    shadow_replay_entries_.clear();
+    base_shadow_replay_map_.clear();
+    if (!materials_.is_empty()) {
+      base_shadow_replay_map_.resize(materials_.size(), 0xFFFFFFFFu);
+      Map<draw::ObjectKey, Vector<int, 2>> replay_by_key;
+      for (const int hw_i : hw_entries.index_range()) {
+        const HardwareRaytraceSceneEntry &entry = hw_entries[hw_i];
+        if (!entry.casts_shadow || entry.shadow_tint_material == nullptr ||
+            entry.shell_batch != nullptr || entry.batch == nullptr)
+        {
+          continue;
+        }
+        replay_by_key.lookup_or_add(entry.object_key, Vector<int, 2>{}).append(hw_i);
+      }
+      if (!replay_by_key.is_empty()) {
+        Vector<bool> mat_claimed(materials_.size(), false);
+        for (int i = 0; i < instances_.size(); i++) {
+          if (i >= instance_object_keys_.size()) {
+            break;
+          }
+          const Vector<int, 2> *entry_indices = replay_by_key.lookup_ptr(instance_object_keys_[i]);
+          if (entry_indices == nullptr || entry_indices->is_empty()) {
+            continue;
+          }
+          InstanceRecord &ir = instances_[i];
+          /* Determine slot range owned by this instance so shared material tables can be cloned
+           * safely when two instances carry different replay handles/materials. */
+          uint slot_count = 0u;
+          if (i < instance_meshes_.size()) {
+            if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
+              slot_count = uint(std::max(1, geom->cached_totcol));
+            }
+          }
+          for (const int hw_i : *entry_indices) {
+            slot_count = std::max(slot_count, uint(std::max(0, hw_entries[hw_i].material_slot) + 1));
+          }
+          bool needs_clone = false;
+          for (const int hw_i : *entry_indices) {
+            const uint mi = ir.material_offset + uint(std::max(0, hw_entries[hw_i].material_slot));
+            if (mi < uint(mat_claimed.size()) && mat_claimed[mi]) {
+              needs_clone = true;
+              break;
+            }
+          }
+          if (needs_clone && slot_count > 0u &&
+              (ir.material_offset + slot_count) <= uint(materials_.size()))
+          {
+            const uint old_base = ir.material_offset;
+            const uint new_base = uint(materials_.size());
+            for (uint s = 0u; s < slot_count; s++) {
+              MaterialRecord cloned = materials_[old_base + s];
+              cloned.flags &= ~(PT_MAT_FLAG_SHADOW_REPLAY_TINT | PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA);
+              materials_.append(cloned);
+              base_shadow_replay_map_.append(0xFFFFFFFFu);
+              mat_claimed.append(false);
+            }
+            ir.material_offset = new_base;
+          }
+          for (const int hw_i : *entry_indices) {
+            const HardwareRaytraceSceneEntry &entry = hw_entries[hw_i];
+            const uint slot = uint(std::max(0, entry.material_slot));
+            const uint mi = ir.material_offset + slot;
+            if (mi >= uint(materials_.size())) {
+              continue;
+            }
+            const bool mat_alpha =
+                (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA) != 0u;
+            const bool dyn_tint =
+                (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT) != 0u;
+            if (!mat_alpha && !dyn_tint) {
+              continue;
+            }
+            const uint32_t replay_id = uint32_t(shadow_replay_entries_.size());
+            ShadowReplayEntry re;
+            re.batch = entry.batch;
+            re.material = entry.shadow_tint_material;
+            re.resource_handle = entry.resource_handle;
+            re.pt_instance_id = uint32_t(i);
+            re.material_slot = entry.material_slot;
+            re.triangles = entry.batch->elem ? int(entry.batch->elem->index_len_get() / 3u) : 8;
+            re.is_shell = false;
+            re.material_alpha = mat_alpha;
+            re.dynamic_tint = dyn_tint;
+            shadow_replay_entries_.append(re);
+
+            MaterialRecord &mr = materials_[mi];
+            mr.flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
+            if (mat_alpha) {
+              mr.flags |= PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA;
+            }
+            if (dyn_tint) {
+              mr.flags |= PT_MAT_FLAG_SHADOW_REPLAY_TINT;
+            }
+            if ((entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_THIN_WALLED) != 0u) {
+              mr.flags |= PT_MAT_FLAG_THIN_WALLED;
+            }
+            base_shadow_replay_map_[mi] = replay_id;
+            mat_claimed[mi] = true;
+            has_transparent_shadows_ = true;
+            if (ir.visibility_mask & 0x01u) {
+              ir.visibility_mask = (ir.visibility_mask & ~0x01u) | 0x02u;
+              if (i < instance_base_vis_masks_.size()) {
+                instance_base_vis_masks_[i] = (instance_base_vis_masks_[i] & ~0x01u) | 0x02u;
+              }
+              tlas_->update_instance({i}, ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu));
+            }
+            instance_buf_[i] = ir;
+          }
+        }
+        if (!shadow_replay_entries_.is_empty()) {
+          tlas_->build();
+          instance_buf_.push_update();
+        }
+      }
+      shadow_replay_map_.resize(std::max<int64_t>(1, base_shadow_replay_map_.size()));
+      std::copy_n(base_shadow_replay_map_.data(),
+                  base_shadow_replay_map_.size(),
+                  shadow_replay_map_.data());
+      shadow_replay_map_.push_update();
+    }
+    base_material_count_ = int(materials_.size());
+    base_replay_entry_count_ = int(shadow_replay_entries_.size());
+    base_has_transparent_shadows_ = has_transparent_shadows_;
+    data_buf_.material_count = uint(materials_.size());
 
     if (scene_only_) {
       material_buf_.resize(std::max<size_t>(1, materials_.size()));
@@ -4582,6 +4738,7 @@ void PathTracingModule::end_sync()
         material_buf_[i] = materials_[i];
       }
       material_buf_.push_update();
+      data_buf_.material_count = uint(materials_.size());
       data_buf_.push_update();
       history_.prev_object_to_world = std::move(current_object_to_world_);
       instances_.clear_and_shrink();
@@ -4762,6 +4919,9 @@ void PathTracingModule::end_sync()
     }
   }
 
+  if (inst_.materials.queued_shaders_count > 0 || inst_.materials.queued_textures_count > 0) {
+    last_depsgraph_update_ = 0;
+  }
 #ifdef WITH_EEVEE_PT_SER
   if (inst_.raytracing.use_hardware_shadows() && tlas_ != nullptr) {
     ensure_shadow_pipeline(true);
@@ -6602,7 +6762,11 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                                 gpu::Texture *hit_world_pos_tx,
                                                 gpu::Texture *hit_normal_tx,
                                                 gpu::Texture *hit_identity_tx,
-                                                bool request_overlap)
+                                                bool request_overlap,
+                                                const GPUHardwareRaytraceShadowTintCapture *tint_capture,
+                                                int single_light_index,
+                                                int4 single_receiver_rect,
+                                                float single_influence_radius)
 {
 #ifndef WITH_EEVEE_PT_SER
   UNUSED_VARS(view,
@@ -6614,7 +6778,11 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
               hit_world_pos_tx,
               hit_normal_tx,
               hit_identity_tx,
-              request_overlap);
+              request_overlap,
+              tint_capture,
+              single_light_index,
+              single_receiver_rect,
+              single_influence_radius);
   return false;
 #else
   if (!rt_shadow_pipeline_ || !rt_shadow_pipeline_->is_valid() || tlas_ == nullptr ||
@@ -6622,6 +6790,9 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   {
     return false;
   }
+  const bool capture_tint = (tint_capture != nullptr && tint_capture->hits != nullptr &&
+                             tint_capture->rays != nullptr && tint_capture->count != nullptr &&
+                             tint_capture->hit_capacity > 0);
   const bool hit_receiver = (hit_world_pos_tx != nullptr && hit_normal_tx != nullptr &&
                              hit_identity_tx != nullptr);
   const int lights_len = inst_.lights.light_count();
@@ -6631,14 +6802,20 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   const bool tight_rect = !hit_receiver && !inst_.raytracing.has_material_shadow_shaders() &&
                           !inst_.pipelines.has_hardware_receiver_depth &&
                           !inst_.pipelines.has_raycast;
-  for (const int i : IndexRange(lights_len)) {
+  const int first_l = (single_light_index >= 0) ? single_light_index : 0;
+  const int end_l = (single_light_index >= 0) ? std::min(single_light_index + 1, lights_len) :
+                                                lights_len;
+  for (int i = first_l; i < end_l; i++) {
     const LightData &light = inst_.lights.sync_light(i);
     if (light.hwrt_shadow_layer < 0) {
       continue;
     }
-    int4 rect(int2(0), extent);
-    float influence_radius = 0.0f;
-    if (!is_sun_light(light.type) && tight_rect) {
+    int4 rect = (single_light_index >= 0 && single_receiver_rect.z > 0 &&
+                 single_receiver_rect.w > 0) ?
+                    single_receiver_rect :
+                    int4(int2(0), extent);
+    float influence_radius = (single_light_index >= 0) ? single_influence_radius : 0.0f;
+    if (single_light_index < 0 && !is_sun_light(light.type) && tight_rect) {
       const float radius = light.local.local.influence_radius_max;
       if (radius > 0.0f && std::isfinite(radius)) {
         influence_radius = radius * (1.0f + 1e-5f) + 1e-6f;
@@ -6671,8 +6848,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
     }
     rec.link_mask_pad = uint4(light.shadow_set_membership.x, light.shadow_set_membership.y, 0u, 0u);
     rec.receiver_rect = rect;
-    max_w = std::max(max_w, rect.z);
-    max_h = std::max(max_h, rect.w);
+    max_w = std::max(max_w, capture_tint ? tint_capture->extent.x : rect.z);
+    max_h = std::max(max_h, capture_tint ? tint_capture->extent.y : rect.w);
     active_lights.append(rec);
   }
   if (active_lights.is_empty() || max_w <= 0 || max_h <= 0) {
@@ -6749,7 +6926,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                          (GPU_ray_tracing_position_fetch_support() ? (1u << 3u) : 0u) |
                          (has_transparent_shadows_ ? (1u << 4u) : 0u) |
                          (allow_soft_terminator ? (1u << 5u) : 0u) |
-                         (use_receiver_mask ? (1u << 6u) : 0u);
+                         (use_receiver_mask ? (1u << 6u) : 0u) |
+                         (capture_tint ? (1u << 7u) : 0u);
 
   PTShadowPassHeader &hdr = header_buf[0];
   hdr.viewinv = view.viewinv();
@@ -6761,6 +6939,17 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                       opt_flags,
                       data_buf_.instance_count,
                       data_buf_.primitive_count);
+  if (capture_tint) {
+    hdr.tint_rect = int4(tint_capture->offset, tint_capture->extent);
+    hdr.tint_params = uint4(uint(tint_capture->hit_capacity),
+                            tint_capture->indirect_bounds != nullptr ? 1u : 0u,
+                            uint(std::max(1, tint_capture->samples)),
+                            0u);
+  }
+  else {
+    hdr.tint_rect = int4(0);
+    hdr.tint_params = uint4(0u);
+  }
   header_buf.push_update();
 
   gpu::StorageBuf *world_sun_buf = inst_.lights.culled_lights_for_shadows();
@@ -6768,6 +6957,9 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                   static_cast<gpu::StorageBuf *>(surface_samples_) :
                                   static_cast<gpu::StorageBuf *>(pt_forward_dummy_surf_buf_);
   gpu::StorageBuf *dummy_u32 = pt_forward_dummy_u32_buf_;
+  gpu::StorageBuf *bounds_buf = (capture_tint && tint_capture->indirect_bounds != nullptr) ?
+                                    tint_capture->indirect_bounds :
+                                    dummy_u32;
 
   gpu::RTDispatchBindings b;
   b.tlas = tlas_.get();
@@ -6781,13 +6973,13 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
       lights_buf,
       tri_aux_buf_,
       world_sun_buf ? world_sun_buf : dummy_u32,
+      bounds_buf,
+      static_cast<gpu::StorageBuf *>(shadow_replay_map_),
       dummy_u32,
+      capture_tint ? tint_capture->hits : dummy_u32,
       dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
+      capture_tint ? tint_capture->count : dummy_u32,
+      capture_tint ? tint_capture->rays : dummy_u32,
       dummy_u32,
       dummy_u32,
       dummy_u32,

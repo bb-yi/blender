@@ -407,7 +407,8 @@ class RayTraceModule {
                             bool reuse_passes = false,
                             gpu::Texture *overlap = nullptr,
                             bool use_indirect_bounds = false,
-                            gpu::StorageBuf **overflow_buf = nullptr);
+                            gpu::StorageBuf **overflow_buf = nullptr,
+                            bool use_pt_replay = false);
 
  public:
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};

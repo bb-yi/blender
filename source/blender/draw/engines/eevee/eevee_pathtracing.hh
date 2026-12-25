@@ -264,9 +264,31 @@ class PathTracingModule {
   };
   Map<ShellKey, ShellGeometry> shell_geometry_;
   int base_instance_count_ = 0;
+  int base_material_count_ = 0;
+  int base_replay_entry_count_ = 0;
   Vector<const gpu::BottomLevelAS *> base_tlas_instances_;
   bool has_shell_instances_ = false;
   uint64_t shell_sync_id_ = 0;
+  bool base_has_transparent_shadows_ = false;
+
+ public:
+  struct ShadowReplayEntry {
+    gpu::Batch *batch = nullptr;
+    GPUMaterial *material = nullptr;
+    draw::ResourceHandle resource_handle = {};
+    uint32_t pt_instance_id = 0;
+    int material_slot = 0;
+    int triangles = 0;
+    bool is_shell = false;
+    bool material_alpha = false;
+    bool dynamic_tint = false;
+  };
+
+ private:
+  Vector<ShadowReplayEntry> shadow_replay_entries_;
+  Vector<uint32_t> base_shadow_replay_map_;
+  draw::StorageArrayBuffer<uint, 4> shadow_replay_map_{"PTShadowReplayMap"};
+  bool shadow_replay_map_dirty_ = true;
 
   draw::UniformBuffer<PathTracingData> data_buf_{"PathTracingData"};
   draw::StorageArrayBuffer<InstanceRecord, 1> instance_buf_{"PathTracingInstanceBuf"};
@@ -682,6 +704,10 @@ class PathTracingModule {
   }
   bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
   void sync_shadow_shells();
+  Span<ShadowReplayEntry> shadow_replay_entries() const
+  {
+    return shadow_replay_entries_;
+  }
   bool render_hardware_shadows(draw::View &view,
                                gpu::Texture *depth_tx,
                                gpu::Texture *visibility_tx,
@@ -691,7 +717,11 @@ class PathTracingModule {
                                gpu::Texture *hit_world_pos_tx,
                                gpu::Texture *hit_normal_tx,
                                gpu::Texture *hit_identity_tx,
-                               bool request_overlap);
+                               bool request_overlap,
+                               const GPUHardwareRaytraceShadowTintCapture *tint_capture = nullptr,
+                               int single_light_index = -1,
+                               int4 single_receiver_rect = int4(0),
+                               float single_influence_radius = 0.0f);
   struct ShadowProxyHint {
     float4 color_alpha = float4(1.0f);
     float roughness = 0.5f;
