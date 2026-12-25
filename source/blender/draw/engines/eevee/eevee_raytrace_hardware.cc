@@ -142,7 +142,7 @@ bool RayTraceModule::use_pt_primary_hardware_shadows() const
   if (std::getenv("BLENDER_EEVEE_DISABLE_PT_SHADOWS") != nullptr) {
     return false;
   }
-  if (inst_.sync.has_shadow_shells() || inst_.sync.has_dynamic_shadow_replay()) {
+  if (inst_.sync.has_dynamic_shadow_replay()) {
     return false;
   }
   return inst_.path_tracing.can_use_pt_hardware_shadows();
@@ -179,6 +179,9 @@ void RayTraceModule::prepare_hardware_material_scene()
   }
   const bool hardware_shadows = this->use_hardware_shadows();
   const bool volume_shadows = inst_.volume.use_hardware_shadows();
+  if (use_pt_primary_hardware_shadows()) {
+    inst_.path_tracing.sync_shadow_shells();
+  }
   if (use_pt_hardware_shadows()) {
     if (hardware_rt_scene_cache_ != nullptr) {
       free_hardware_rt_scene_cache();

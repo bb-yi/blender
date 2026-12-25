@@ -11,6 +11,7 @@
 
 #include "eevee_instance.hh"
 #include "eevee_pathtracing.hh"
+#include "eevee_pathtracing_ray_flags.h"
 
 namespace blender::eevee {
 
@@ -96,6 +97,9 @@ bool PathTracingModule::sync_acceleration_structure()
   if (rebuild || update) {
     tlas_->build();
   }
+  base_instance_count_ = int(instances_.size());
+  base_tlas_instances_ = tlas_instances_;
+  has_shell_instances_ = false;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("PTDBG tlas=%s instances=%d unique_geometry=%d upload_triangles=%d\n",
            rebuild ? "build" : (update ? "update" : "reuse"),
@@ -104,6 +108,196 @@ bool PathTracingModule::sync_acceleration_structure()
            int(primitives_dirty_));
   }
   return true;
+}
+
+void PathTracingModule::sync_shadow_shells()
+{
+  if (!enabled_ && !scene_only_) {
+    return;
+  }
+  Vector<const HardwareRaytraceSceneEntry *> shells;
+  for (const HardwareRaytraceSceneEntry &entry : inst_.sync.hardware_raytrace_scene_entries()) {
+    if (entry.shell_batch != nullptr && entry.casts_shadow && entry.batch != nullptr &&
+        entry.batch->verts[0] != nullptr)
+    {
+      shells.append(&entry);
+    }
+  }
+  if (shells.is_empty()) {
+    if (has_shell_instances_) {
+      const int64_t len = std::max(1, base_instance_count_);
+      instance_buf_.resize(len);
+      pt_forward_casters_buf_.resize(len);
+      pt_forward_proxies_buf_.resize(len);
+      if (tlas_) {
+        retired_tlas_.append({std::move(tlas_), 4});
+      }
+      tlas_instances_ = base_tlas_instances_;
+      tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
+      for (const int i : tlas_instances_.index_range()) {
+        const InstanceRecord &ir = instance_buf_[i];
+        tlas_->add_instance(
+            *tlas_instances_[i], ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu), uint32_t(i));
+      }
+      tlas_->build();
+      instance_buf_.push_update();
+      pt_forward_casters_buf_.push_update();
+      pt_forward_proxies_buf_.push_update();
+      data_buf_.instance_count = uint(base_instance_count_);
+      data_buf_.push_update();
+      has_shell_instances_ = false;
+    }
+    return;
+  }
+
+  shell_sync_id_++;
+  const int total_instances = base_instance_count_ + int(shells.size());
+  instance_buf_.resize(std::max(1, total_instances));
+  pt_forward_casters_buf_.resize(std::max(1, total_instances));
+  pt_forward_proxies_buf_.resize(std::max(1, total_instances));
+
+  Vector<const gpu::BottomLevelAS *> shell_blases;
+  shell_blases.reserve(shells.size());
+  for (const int i : shells.index_range()) {
+    const HardwareRaytraceSceneEntry &entry = *shells[i];
+    gpu::Batch *batch = entry.batch;
+    gpu::VertBuf *positions = batch->verts[0];
+    gpu::IndexBuf *elem = batch->elem;
+    GPU_vertbuf_use(positions);
+    const uint32_t vertex_count = uint32_t(GPU_vertbuf_get_vertex_len(positions));
+    const bool has_elem = (elem != nullptr);
+    const uint32_t index_count = has_elem ? uint32_t(elem->index_len_get()) : 0u;
+    const uint32_t index_start = has_elem ? uint32_t(elem->index_start_get()) : 0u;
+    const int32_t index_base = has_elem ? int32_t(elem->index_base_get()) : 0;
+
+    const ShellKey key{entry.object_key, entry.material_slot};
+    ShellGeometry &sg = shell_geometry_.lookup_or_add(key, ShellGeometry{});
+    const bool layout_match = sg.blas && sg.has_elem == has_elem &&
+                              sg.vertex_count == vertex_count &&
+                              sg.index_count == index_count &&
+                              sg.index_start == index_start &&
+                              sg.index_base == index_base;
+    if (layout_match) {
+      if (has_elem) {
+        sg.blas->update(*elem, *positions);
+      }
+      else {
+        sg.blas->update(*positions);
+      }
+    }
+    else {
+      if (sg.blas) {
+        retired_geometry_.append({std::move(sg.blas), 4});
+      }
+      sg.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingShellBLAS"));
+      if (has_elem) {
+        sg.blas->add_geometry(*elem, *positions, true);
+      }
+      else {
+        sg.blas->add_geometry(*positions, true);
+      }
+      sg.blas->build();
+      sg.vertex_count = vertex_count;
+      sg.index_count = index_count;
+      sg.index_start = index_start;
+      sg.index_base = index_base;
+      sg.has_elem = has_elem;
+    }
+    sg.last_used_sync = shell_sync_id_;
+    shell_blases.append(sg.blas.get());
+
+    const int dst = base_instance_count_ + i;
+    const bool transparent_shell = (entry.shadow_tint_material != nullptr) ||
+                                   ((entry.shadow_material.flags &
+                                     (GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA |
+                                      GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)) != 0u);
+    InstanceRecord ir = {};
+    ir.object_to_world = entry.object_to_world;
+    ir.prev_object_to_world = entry.object_to_world;
+    ir.primitive_offset = 0u;
+    ir.primitive_count = has_elem ? (index_count / 3u) : (vertex_count / 3u);
+    ir.material_offset = 0u;
+    ir.object_id = 0u;
+    ir.visibility_mask = (transparent_shell ? 0x02u : 0x01u) | PT_INST_FLAG_SHADOW_SHELL;
+    ir.flags = entry.resource_handle.index();
+    ir.blocker_shadow_set = entry.shadow_blocker_set & 0xFFu;
+    instance_buf_[dst] = ir;
+
+    ForwardCasterEntry caster = {};
+    caster.identity = uint4(ir.flags, ir.blocker_shadow_set & 0xFFu, 0u, 0u);
+    pt_forward_casters_buf_[dst] = caster;
+
+    ForwardProxyEntry proxy = {};
+    proxy.color_alpha = float4(1.0f);
+    proxy.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
+    proxy.flags_cutoff = float4(float(entry.shadow_material.flags), 0.0f, 0.0f, 0.0f);
+    pt_forward_proxies_buf_[dst] = proxy;
+  }
+
+  /* Retire stale shell BLASes. */
+  Vector<ShellKey> stale_shells;
+  for (const auto &item : shell_geometry_.items()) {
+    if (item.value.last_used_sync != shell_sync_id_) {
+      stale_shells.append(item.key);
+    }
+  }
+  for (const ShellKey &k : stale_shells) {
+    if (ShellGeometry *sg = shell_geometry_.lookup_ptr(k)) {
+      if (sg->blas) {
+        retired_geometry_.append({std::move(sg->blas), 4});
+      }
+    }
+    shell_geometry_.remove(k);
+  }
+
+  bool rebuild_tlas = !tlas_ || tlas_instances_.size() != total_instances;
+  if (!rebuild_tlas) {
+    for (const int i : base_tlas_instances_.index_range()) {
+      if (tlas_instances_[i] != base_tlas_instances_[i]) {
+        rebuild_tlas = true;
+        break;
+      }
+    }
+  }
+  if (!rebuild_tlas) {
+    for (const int i : shell_blases.index_range()) {
+      if (tlas_instances_[base_instance_count_ + i] != shell_blases[i]) {
+        rebuild_tlas = true;
+        break;
+      }
+    }
+  }
+
+  if (rebuild_tlas) {
+    if (tlas_) {
+      retired_tlas_.append({std::move(tlas_), 4});
+    }
+    tlas_instances_ = base_tlas_instances_;
+    for (const gpu::BottomLevelAS *sblas : shell_blases) {
+      tlas_instances_.append(sblas);
+    }
+    tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
+    for (const int i : tlas_instances_.index_range()) {
+      const InstanceRecord &ir = instance_buf_[i];
+      tlas_->add_instance(
+          *tlas_instances_[i], ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu), uint32_t(i));
+    }
+  }
+  else {
+    for (const int i : shells.index_range()) {
+      const int dst = base_instance_count_ + i;
+      const InstanceRecord &ir = instance_buf_[dst];
+      tlas_->update_instance(
+          {dst}, ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu));
+    }
+  }
+  tlas_->build();
+  instance_buf_.push_update();
+  pt_forward_casters_buf_.push_update();
+  pt_forward_proxies_buf_.push_update();
+  data_buf_.instance_count = uint(total_instances);
+  data_buf_.push_update();
+  has_shell_instances_ = true;
 }
 
 }  // namespace blender::eevee

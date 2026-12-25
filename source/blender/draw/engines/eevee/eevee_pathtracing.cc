@@ -1619,6 +1619,7 @@ PathTracingModule::~PathTracingModule()
   retired_tlas_.clear();
   retired_geometry_.clear();
   geometry_.clear();
+  shell_geometry_.clear();
   for (RetiredTexture &rt : retired_textures_) {
     if (rt.tex != nullptr) {
       GPU_texture_free(rt.tex);

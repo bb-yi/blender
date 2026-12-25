@@ -242,6 +242,32 @@ class PathTracingModule {
   /* Keyed by stable GeometryKey so deformed eval meshes reuse BLAS & primitive offsets. */
   Map<GeometryKey, ObjectGeometry> geometry_;
 
+  struct ShellKey {
+    draw::ObjectKey object_key;
+    int material_slot = 0;
+    uint64_t hash() const
+    {
+      const uint64_t h0 = object_key.hash();
+      const uint64_t h1 = uint64_t(uint32_t(material_slot)) * 0x9e3779b97f4a7c15ULL;
+      return h0 ^ (h1 + 0x9e3779b97f4a7c15ULL + (h0 << 6u) + (h0 >> 2u));
+    }
+    friend bool operator==(const ShellKey &a, const ShellKey &b) = default;
+  };
+  struct ShellGeometry {
+    gpu::BottomLevelASPtr blas;
+    uint32_t vertex_count = 0;
+    uint32_t index_count = 0;
+    uint32_t index_start = 0;
+    int32_t index_base = 0;
+    bool has_elem = false;
+    uint64_t last_used_sync = 0;
+  };
+  Map<ShellKey, ShellGeometry> shell_geometry_;
+  int base_instance_count_ = 0;
+  Vector<const gpu::BottomLevelAS *> base_tlas_instances_;
+  bool has_shell_instances_ = false;
+  uint64_t shell_sync_id_ = 0;
+
   draw::UniformBuffer<PathTracingData> data_buf_{"PathTracingData"};
   draw::StorageArrayBuffer<InstanceRecord, 1> instance_buf_{"PathTracingInstanceBuf"};
   DeviceStorageBuffer<PrimitiveRecord> primitive_buf_{"PathTracingPrimitiveBuf"};
@@ -655,6 +681,7 @@ class PathTracingModule {
     return pt_forward_unsupported_alpha_;
   }
   bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
+  void sync_shadow_shells();
   bool render_hardware_shadows(draw::View &view,
                                gpu::Texture *depth_tx,
                                gpu::Texture *visibility_tx,

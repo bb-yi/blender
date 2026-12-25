@@ -610,7 +610,7 @@ TerminatorReceiver terminator_raster_receiver(float3 P, float3 toward_camera, fl
   ray.TMin = 0.0f;
   ray.TMax = 2.0f * eps;
   RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-  q.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE, 0x07u, ray);
+  q.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE, 0x04u, ray);
   int remaining = 4096;
   while (remaining-- > 0 && q.Proceed()) {
   }
@@ -645,7 +645,7 @@ float3 terminator_shadow_offset(TerminatorReceiver receiver, float3 origin, floa
   ray.TMin = 0.0f;
   ray.TMax = dist;
   RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> guard;
-  guard.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x07u, ray);
+  guard.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x04u, ray);
   int remaining = 4096;
   while (remaining-- > 0 && guard.Proceed()) {
   }
