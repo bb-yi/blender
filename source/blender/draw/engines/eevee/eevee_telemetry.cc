@@ -215,6 +215,22 @@ static void scope_node_reparent_from_root(TelemetryFrameRecord &record,
   record.scope_nodes[new_parent_index].children.append(child_index);
 }
 
+static int scope_node_clone_subtree(const TelemetryFrameRecord &src,
+                                    const int src_index,
+                                    TelemetryFrameRecord &dst,
+                                    const int dst_parent_index)
+{
+  TelemetryScopeNode copy = src.scope_nodes[src_index];
+  copy.children.clear();
+  const int dst_index = dst.scope_nodes.size();
+  dst.scope_nodes.append(std::move(copy));
+  dst.scope_nodes[dst_parent_index].children.append(dst_index);
+  for (const int src_child : src.scope_nodes[src_index].children) {
+    scope_node_clone_subtree(src, src_child, dst, dst_index);
+  }
+  return dst_index;
+}
+
 static const char *telemetry_mode_label(const TelemetryRuntimeMode mode)
 {
   switch (mode) {
@@ -876,6 +892,15 @@ void TelemetryModule::frame_end()
     return paths;
   };
 
+  const bool is_viewport_mode = ELEM(current_frame_.runtime_mode,
+                                     TelemetryRuntimeMode::Viewport,
+                                     TelemetryRuntimeMode::ViewportImageRender);
+  const bool has_main_view =
+      current_frame_.stages[int(TelemetryStageId::MainView)].call_count > 0;
+  const bool is_converged_cached_redraw =
+      is_viewport_mode && !has_main_view && inst_.sampling.finished_viewport() &&
+      source_state_->has_last_rendered_viewport_record;
+
   if (gpu_queries_) {
     if (gpu_frame_begin_ >= 0) {
       gpu_end(0, gpu_frame_begin_);
@@ -906,7 +931,7 @@ void TelemetryModule::frame_end()
         }
       }
     }
-    else {
+    else if (!is_converged_cached_redraw) {
       /* Viewport / ViewportImageRender: zero-stall async ring-buffer (NO GPU_finish()). */
       const Vector<std::string> paths = build_scope_paths(current_frame_);
       TelemetrySourceState::PendingGpuFrame pf;
@@ -929,10 +954,8 @@ void TelemetryModule::frame_end()
   }
 
   /* Poll pending async viewport GPU timestamp pools without blocking. */
-  if (ELEM(current_frame_.runtime_mode,
-           TelemetryRuntimeMode::Viewport,
-           TelemetryRuntimeMode::ViewportImageRender))
-  {
+  bool resolved_new_gpu = false;
+  if (is_viewport_mode) {
     const int max_win = std::max(1, average_window());
     for (int i = 0; i < source_state_->pending_gpu_frames.size();) {
       auto &pf = source_state_->pending_gpu_frames[i];
@@ -960,6 +983,7 @@ void TelemetryModule::frame_end()
             }
           }
           source_state_->last_gpu_strict = pf.strict;
+          resolved_new_gpu = true;
           source_state_->pending_gpu_frames.remove(i);
           continue;
         }
@@ -972,15 +996,83 @@ void TelemetryModule::frame_end()
       i++;
     }
 
-    if (!source_state_->last_resolved_gpu.empty()) {
-      const Vector<std::string> paths = build_scope_paths(current_frame_);
-      for (int idx = 0; idx < current_frame_.scope_nodes.size(); idx++) {
+    if (is_converged_cached_redraw) {
+      TelemetryFrameRecord &last_rendered = source_state_->last_rendered_viewport_record;
+      if (current_frame_.has_shared_draw_timing && last_rendered.has_shared_draw_timing &&
+          !current_frame_.scope_nodes.is_empty() && !last_rendered.scope_nodes.is_empty())
+      {
+        for (int index = current_frame_.scope_nodes[0].children.size() - 1; index >= 0; index--) {
+          const int child_idx = current_frame_.scope_nodes[0].children[index];
+          if (current_frame_.scope_nodes[child_idx].stage == TelemetryStageId::DrawSubmissionShared)
+          {
+            current_frame_.scope_nodes[0].children.remove(index);
+          }
+        }
+        for (const int src_child : last_rendered.scope_nodes[0].children) {
+          if (last_rendered.scope_nodes[src_child].stage == TelemetryStageId::DrawSubmissionShared)
+          {
+            scope_node_clone_subtree(last_rendered, src_child, current_frame_, 0);
+            break;
+          }
+        }
+        current_frame_.draw_submission_ms = last_rendered.draw_submission_ms;
+        current_frame_.total_cpu_ms = current_frame_.draw_sync_ms +
+                                      current_frame_.draw_submission_ms;
+      }
+      else if (!current_frame_.scope_nodes.is_empty() && !last_rendered.scope_nodes.is_empty()) {
+        for (const int src_child : last_rendered.scope_nodes[0].children) {
+          const TelemetryStageId st = last_rendered.scope_nodes[src_child].stage;
+          if (!ELEM(st,
+                    TelemetryStageId::SyncBegin,
+                    TelemetryStageId::SyncObjects,
+                    TelemetryStageId::SyncEnd,
+                    TelemetryStageId::DrawSyncShared))
+          {
+            scope_node_clone_subtree(last_rendered, src_child, current_frame_, 0);
+          }
+        }
+        current_frame_.total_cpu_ms = last_rendered.total_cpu_ms;
+      }
+
+      for (int s = 0; s < stage_count; s++) {
+        const bool is_submission_stage =
+            (s >= int(TelemetryStageId::DrawSubmissionShared) &&
+             s <= int(TelemetryStageId::DrawSubmissionFramebufferRestore));
+        if (current_frame_.stages[s].call_count == 0 || is_submission_stage) {
+          current_frame_.stages[s] = last_rendered.stages[s];
+        }
+      }
+
+      current_frame_.average_total_cpu_ms = last_rendered.average_total_cpu_ms;
+      current_frame_.average_stage_values = last_rendered.average_stage_values;
+      current_frame_.total_gpu_ms = last_rendered.total_gpu_ms;
+      current_frame_.has_gpu_timings = last_rendered.has_gpu_timings;
+      current_frame_.gpu_timings_strict = last_rendered.gpu_timings_strict;
+      if (current_frame_.pt_backend.empty()) {
+        current_frame_.pt_backend = last_rendered.pt_backend;
+        current_frame_.pt_denoiser = last_rendered.pt_denoiser;
+        current_frame_.pt_res_scale = last_rendered.pt_res_scale;
+        current_frame_.pt_spp = last_rendered.pt_spp;
+      }
+      if (!current_frame_.scope_nodes.is_empty() && !last_rendered.scope_nodes.is_empty()) {
+        current_frame_.scope_nodes[0].gpu_ms = last_rendered.scope_nodes[0].gpu_ms;
+        current_frame_.scope_nodes[0].gpu_calls = last_rendered.scope_nodes[0].gpu_calls;
+        current_frame_.scope_nodes[0].average_gpu_ms = last_rendered.scope_nodes[0].average_gpu_ms;
+      }
+    }
+
+    auto apply_resolved_gpu = [&](TelemetryFrameRecord &rec) {
+      if (source_state_->last_resolved_gpu.empty()) {
+        return;
+      }
+      const Vector<std::string> paths = build_scope_paths(rec);
+      for (int idx = 0; idx < rec.scope_nodes.size(); idx++) {
         const auto it = source_state_->last_resolved_gpu.find(paths[idx]);
         if (it != source_state_->last_resolved_gpu.end()) {
-          TelemetryScopeNode &node = current_frame_.scope_nodes[idx];
+          TelemetryScopeNode &node = rec.scope_nodes[idx];
           node.gpu_ms = it->second.first;
           node.gpu_calls = it->second.second;
-          current_frame_.has_gpu_timings = true;
+          rec.has_gpu_timings = true;
           const auto hit = source_state_->gpu_history.find(paths[idx]);
           if (hit != source_state_->gpu_history.end() && !hit->second.is_empty()) {
             double sum = 0.0;
@@ -991,10 +1083,15 @@ void TelemetryModule::frame_end()
           }
         }
       }
-      if (!current_frame_.scope_nodes.is_empty() && current_frame_.scope_nodes[0].gpu_calls > 0) {
-        current_frame_.total_gpu_ms = current_frame_.scope_nodes[0].gpu_ms;
+      if (!rec.scope_nodes.is_empty() && rec.scope_nodes[0].gpu_calls > 0) {
+        rec.total_gpu_ms = rec.scope_nodes[0].gpu_ms;
       }
-      current_frame_.gpu_timings_strict = source_state_->last_gpu_strict;
+      rec.gpu_timings_strict = source_state_->last_gpu_strict;
+    };
+
+    apply_resolved_gpu(current_frame_);
+    if (is_converged_cached_redraw && resolved_new_gpu) {
+      apply_resolved_gpu(source_state_->last_rendered_viewport_record);
     }
   }
   {
@@ -1076,9 +1173,6 @@ void TelemetryModule::frame_end()
                                            "LOW";
     }
   }
-  const bool is_viewport_mode = ELEM(current_frame_.runtime_mode,
-                                     TelemetryRuntimeMode::Viewport,
-                                     TelemetryRuntimeMode::ViewportImageRender);
   if (is_viewport_mode && !frame_has_stage_samples(current_frame_)) {
     frame_active_ = false;
     scope_stack_.clear();
@@ -1098,31 +1192,47 @@ void TelemetryModule::frame_end()
   const int mode_index = int(current_frame_.runtime_mode);
   current_frame_.capture_seq = source_state_->capture_seq + 1;
   Vector<TelemetryFrameRecord> &history = source_state_->history[mode_index];
-  history.append(current_frame_);
-  if (history.size() > history_limit_) {
-    history.remove(0);
-  }
-  const int average_count = min_ii(average_window(), history.size());
-  if (average_count > 0) {
-    double total_average = 0.0;
-    std::array<double, stage_count> stage_average{};
-    for (int offset = 0; offset < average_count; offset++) {
-      const TelemetryFrameRecord &history_record =
-          history[history.size() - 1 - offset];
-      total_average += history_record.total_cpu_ms;
+  if (!is_converged_cached_redraw) {
+    history.append(current_frame_);
+    if (history.size() > history_limit_) {
+      history.remove(0);
+    }
+    const int average_count = min_ii(average_window(), history.size());
+    if (average_count > 0) {
+      double total_average = 0.0;
+      std::array<double, stage_count> stage_average{};
+      for (int offset = 0; offset < average_count; offset++) {
+        const TelemetryFrameRecord &history_record =
+            history[history.size() - 1 - offset];
+        total_average += history_record.total_cpu_ms;
+        for (int stage_index = 0; stage_index < stage_count; stage_index++) {
+          stage_average[stage_index] += history_record.stages[stage_index].cpu_ms;
+        }
+      }
+      current_frame_.average_total_cpu_ms = total_average / double(average_count);
       for (int stage_index = 0; stage_index < stage_count; stage_index++) {
-        stage_average[stage_index] += history_record.stages[stage_index].cpu_ms;
+        current_frame_.average_stage_values[stage_index] =
+            stage_average[stage_index] / double(average_count);
+      }
+      ScopePath scope_path;
+      for (const int child_index : current_frame_.scope_nodes[0].children) {
+        scope_node_averages_update(
+            current_frame_, history, average_count, child_index, scope_path);
       }
     }
-    current_frame_.average_total_cpu_ms = total_average / double(average_count);
-    for (int stage_index = 0; stage_index < stage_count; stage_index++) {
-      current_frame_.average_stage_values[stage_index] =
-          stage_average[stage_index] / double(average_count);
+    if (is_viewport_mode && has_main_view) {
+      source_state_->last_rendered_viewport_record = current_frame_;
+      source_state_->has_last_rendered_viewport_record = true;
     }
+  }
+  else if (!history.is_empty() && !current_frame_.scope_nodes.is_empty()) {
+    const int average_count = min_ii(average_window(), history.size());
     ScopePath scope_path;
     for (const int child_index : current_frame_.scope_nodes[0].children) {
-      scope_node_averages_update(
-          current_frame_, history, average_count, child_index, scope_path);
+      if (current_frame_.scope_nodes[child_index].stage == TelemetryStageId::DrawSyncShared) {
+        scope_node_averages_update(
+            current_frame_, history, average_count, child_index, scope_path);
+      }
     }
   }
   if (measure_profiler_accounting) {
@@ -1262,6 +1372,8 @@ void TelemetryModule::reset_epoch(const bool clear_source_session)
     has_last_record = false;
   }
   source_state_->last_records = {};
+  source_state_->has_last_rendered_viewport_record = false;
+  source_state_->last_rendered_viewport_record = {};
   source_state_->epoch++;
   if (clear_source_session) {
     source_state_->pending_gpu_frames.clear();

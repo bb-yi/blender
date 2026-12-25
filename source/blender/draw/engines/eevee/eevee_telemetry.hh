@@ -357,6 +357,8 @@ struct TelemetrySourceState {
   std::array<Vector<TelemetryFrameRecord>, int(TelemetryRuntimeMode::Count)> history;
   std::array<TelemetryFrameRecord, int(TelemetryRuntimeMode::Count)> last_records = {};
   std::array<bool, int(TelemetryRuntimeMode::Count)> has_last_record = {};
+  TelemetryFrameRecord last_rendered_viewport_record = {};
+  bool has_last_rendered_viewport_record = false;
   bool profiler_inputs_initialized = false;
   bool profiler_enabled = false;
   int extent_x = 0;
