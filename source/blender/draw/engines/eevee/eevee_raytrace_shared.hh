@@ -152,4 +152,54 @@ struct [[host_shared]] AOData {
 
 #ifndef GPU_SHADER
 }  // namespace blender::eevee
+
+namespace blender {
+
+struct Image;
+
+namespace gpu {
+class StorageBuf;
+}
+
+struct GPUHardwareRaytraceShadowAlpha {
+  Image *image = nullptr;
+  char uv_attribute[32] = {};
+  float4 uv_x = float4(1, 0, 0, 0);
+  float4 uv_y = float4(0, 1, 0, 0);
+  uint64_t image_update = 0;
+  uint32_t extension = 0;
+  bool nearest = false;
+
+  bool operator==(const GPUHardwareRaytraceShadowAlpha &) const = default;
+};
+
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_THIN_WALLED = 1u << 0;
+/** The primary shadow pass can replay the GPU material at this transmissive hit. */
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT = 1u << 8;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA = 1u << 9;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA = 1u << 10;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL = 1u << 11;
+
+struct GPUHardwareRaytraceShadowMaterial {
+  float4 color_alpha = float4(1.0f);
+  float4 params = float4(1.0f, 0.0f, 0.0f, 1.0f); /* Roughness, metallic, transmission, IOR. */
+  uint32_t flags = 0u;
+
+  bool operator==(const GPUHardwareRaytraceShadowMaterial &) const = default;
+};
+
+struct GPUHardwareRaytraceShadowTintCapture {
+  gpu::StorageBuf *hits = nullptr;
+  gpu::StorageBuf *rays = nullptr;
+  gpu::StorageBuf *count = nullptr;
+  int2 offset = int2(0);
+  int2 extent = int2(0);
+  int samples = 1;
+  int hit_capacity = 0;
+  bool allow_batch = false;
+  gpu::StorageBuf *indirect_dispatch = nullptr;
+  gpu::StorageBuf *indirect_bounds = nullptr;
+};
+
+}  // namespace blender
 #endif

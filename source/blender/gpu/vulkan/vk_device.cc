@@ -15,7 +15,6 @@
 #include "vk_backend.hh"
 #include "vk_context.hh"
 #include "vk_device.hh"
-#include "vk_nuru_raytrace_acceleration.hh"
 #include "vk_state_manager.hh"
 #include "vk_storage_buffer.hh"
 #include "vk_texture.hh"
@@ -114,7 +113,6 @@ void VKDevice::deinit()
   deinit_submission_thread();
   /* Release HWRT command buffers, pipelines and denoiser resources while the device and
    * allocator are still valid. The submission thread has finished using their outputs. */
-  vulkan::raytrace_device_free();
   dlss_rr_shutdown();
   nrd_shutdown();
 

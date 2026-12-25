@@ -21,7 +21,6 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
 #include "GPU_index_buffer.hh"
-#include "GPU_nuru_hardware_raytrace.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_rt_pipeline.hh"
 #include "GPU_shader.hh"
@@ -31,6 +30,7 @@
 
 #include "eevee_pathtracing_shared.hh"
 #include "eevee_pathtracing_volume.hh"
+#include "eevee_raytrace_shared.hh"
 
 struct Object;
 struct Mesh;
@@ -704,6 +704,7 @@ class PathTracingModule {
     gpu::StorageBuf *shadow_alpha = nullptr;
     uint32_t shadow_geometry_flags = 0u;
   };
+  bool has_pt_hardware_shadow_pipeline() const;
   bool can_use_pt_hardware_shadows() const;
   bool fill_pt_shadow_forward_bindings(PTShadowForwardBindings &r_bindings);
   gpu::StorageBuf *update_raycast_attributes(Span<UString> names, bool geometry_dirty);
@@ -738,10 +739,6 @@ class PathTracingModule {
     bool valid = false;
   };
   ShadowProxyHint material_shadow_proxy_hint(const blender::Material *mat) const;
-  const gpu::BottomLevelAS *shared_blas_for_object(const Object *ob,
-                                                   int *r_tri_count = nullptr,
-                                                   uint64_t *r_update_sync = nullptr,
-                                                   const Mesh **r_mesh = nullptr) const;
 
   bool pipeline_pending() const
   {

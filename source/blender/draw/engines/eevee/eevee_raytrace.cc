@@ -522,9 +522,6 @@ void RayTraceModule::resolve_shadow_backend()
 {
   hardware_shadow_error_.clear();
   if (!hardware_shadows_requested_) {
-    if (!use_hardware_scene()) {
-      free_hardware_rt_scene_cache();
-    }
     return;
   }
 

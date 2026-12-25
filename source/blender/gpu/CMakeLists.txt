@@ -83,7 +83,6 @@ set(SRC
   intern/gpu_material.cc
   intern/gpu_matrix.cc
   intern/gpu_node_graph.cc
-  intern/gpu_nuru_hardware_raytrace.cc
   intern/gpu_pass.cc
   intern/gpu_platform.cc
   intern/gpu_query.cc
@@ -151,7 +150,6 @@ set(SRC
   GPU_capabilities.hh
   GPU_dlss_rr.hh
   GPU_nrd.hh
-  GPU_nuru_hardware_raytrace.hh
   GPU_rt_pipeline.hh
   GPU_common.hh
   GPU_common_types.hh
@@ -300,7 +298,6 @@ set(VULKAN_SRC
   vulkan/vk_device_submission.cc
   vulkan/vk_dlss_rr.cc
   vulkan/vk_nrd.cc
-  vulkan/vk_nuru_raytrace_acceleration.cc
   vulkan/vk_fence.cc
   vulkan/vk_framebuffer.cc
   vulkan/vk_image_view.cc
@@ -355,8 +352,6 @@ set(VULKAN_SRC
   vulkan/vk_descriptor_set.hh
   vulkan/vk_descriptor_set_layouts.hh
   vulkan/vk_device.hh
-  vulkan/vk_nuru_raytrace_acceleration.hh
-  vulkan/vk_nuru_raytrace_kernels.hh
   vulkan/vk_fence.hh
   vulkan/vk_framebuffer.hh
   vulkan/vk_ghost_api.hh
@@ -920,17 +915,6 @@ endif()
 
 if(WITH_VULKAN_BACKEND)
   list(APPEND GLSL_SRC ${VULKAN_BACKEND_GLSL_SRC})
-
-  # Raw ray-query kernels are compiled with shaderc, not the BSL preprocessor.
-  set(HWRT_KERNEL_C "")
-  data_to_c(
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
-    "${CMAKE_CURRENT_BINARY_DIR}/vk_hwrt_light_sample_raw.c" HWRT_KERNEL_C vk_hwrt_light_sample_raw)
-  foreach(HWRT_KERNEL
-      directional_shadow local_shadow shadow_terminator_lib shadow_visibility_lib
-  )
-    data_to_c_simple(vulkan/kernels/vk_nuru_${HWRT_KERNEL}.glsl HWRT_KERNEL_C)
-  endforeach()
 endif()
 
 set(GLSL_INC
@@ -956,7 +940,6 @@ endforeach()
 set(SHADER_C "")
 list(APPEND SHADER_C ${GLSL_C})
 if(WITH_VULKAN_BACKEND)
-  list(APPEND SHADER_C ${HWRT_KERNEL_C})
 endif()
 if(WITH_METAL_BACKEND)
   list(APPEND SHADER_C ${MSL_C})

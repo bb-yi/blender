@@ -1608,8 +1608,6 @@ void PathTracingModule::retire_gpu_resources_tick()
 
 PathTracingModule::~PathTracingModule()
 {
-  /* Release any borrowed PT BLAS handles held by HWRT before destroying geometry_. */
-  inst_.raytracing.free_hardware_rt_scene_cache();
   if (!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
       !retired_geometry_.is_empty() || !geometry_.is_empty() ||
       world_env_gpu_tx_ != nullptr || !active_mat_textures_.is_empty())
@@ -6745,48 +6743,6 @@ PathTracingModule::ShadowProxyHint PathTracingModule::material_shadow_proxy_hint
   return hint;
 }
 
-const gpu::BottomLevelAS *PathTracingModule::shared_blas_for_object(const Object *ob,
-                                                                     int *r_tri_count,
-                                                                     uint64_t *r_update_sync,
-                                                                     const Mesh **r_mesh) const
-{
-  if ((!enabled_ && !scene_only_) || ob == nullptr || ob->type != OB_MESH || ob->data == nullptr) {
-    return nullptr;
-  }
-  const Mesh *mesh = id_cast<const Mesh *>(ob->data);
-  const Object *orig_ob = ob->id.orig_id ? reinterpret_cast<const Object *>(ob->id.orig_id) : ob;
-  const Mesh *orig_mesh = (orig_ob->data != nullptr && orig_ob->type == OB_MESH) ?
-                              id_cast<const Mesh *>(orig_ob->data) :
-                              nullptr;
-  const bool has_orig_match = (orig_mesh != nullptr) &&
-                              (mesh == orig_mesh || mesh->id.orig_id == &orig_mesh->id);
-  const bool ob_has_deform_or_mod = !BLI_listbase_is_empty(&orig_ob->modifiers) ||
-                                    (orig_mesh != nullptr && orig_mesh->key != nullptr);
-  const uint32_t ob_uid = orig_ob->id.session_uid;
-  const GeometryKey geom_key =
-      (ob_has_deform_or_mod || !has_orig_match) ?
-          (ob_uid != 0u ? GeometryKey{1u, uint64_t(ob_uid)} :
-                          GeometryKey{0u, uint64_t(reinterpret_cast<uintptr_t>(mesh))}) :
-          GeometryKey{0u,
-                      orig_mesh->id.session_uid != 0u ?
-                          uint64_t(orig_mesh->id.session_uid) :
-                          uint64_t(reinterpret_cast<uintptr_t>(orig_mesh))};
-  const ObjectGeometry *geometry = geometry_.lookup_ptr(geom_key);
-  if (geometry == nullptr || !geometry->blas) {
-    return nullptr;
-  }
-  if (r_tri_count != nullptr) {
-    *r_tri_count = geometry->cached_tri_count;
-  }
-  if (r_update_sync != nullptr) {
-    *r_update_sync = geometry->geometry_update_sync;
-  }
-  if (r_mesh != nullptr) {
-    *r_mesh = geometry->mesh;
-  }
-  return geometry->blas.get();
-}
-
 static int4 pt_local_shadow_receiver_rect(
     const draw::View &view, int2 extent, float3 center, float radius)
 {
@@ -6820,6 +6776,15 @@ static int4 pt_local_shadow_receiver_rect(
   return int4(begin, math::max(end - begin, int2(0)));
 }
 
+bool PathTracingModule::has_pt_hardware_shadow_pipeline() const
+{
+#ifdef WITH_EEVEE_PT_SER
+  return rt_shadow_pipeline_ != nullptr && rt_shadow_pipeline_->is_valid();
+#else
+  return false;
+#endif
+}
+
 bool PathTracingModule::can_use_pt_hardware_shadows() const
 {
 #ifdef WITH_EEVEE_PT_SER
@@ -6843,6 +6808,26 @@ bool PathTracingModule::fill_pt_shadow_forward_bindings(PTShadowForwardBindings 
   }
   if (as == nullptr) {
     return false;
+  }
+  if (static_cast<gpu::StorageBuf *>(instance_buf_) == nullptr) {
+    instance_buf_.resize(1);
+    instance_buf_[0] = {};
+    instance_buf_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(material_buf_) == nullptr) {
+    material_buf_.resize(1);
+    material_buf_[0] = {};
+    material_buf_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(shadow_replay_map_) == nullptr) {
+    shadow_replay_map_.resize(1);
+    shadow_replay_map_[0] = 0xFFFFFFFFu;
+    shadow_replay_map_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(pt_shadow_alpha_buf_) == nullptr) {
+    pt_shadow_alpha_buf_.resize(1);
+    pt_shadow_alpha_buf_[0] = 0u;
+    pt_shadow_alpha_buf_.push_update();
   }
   r_bindings.tlas = as;
   r_bindings.instances = instance_buf_;

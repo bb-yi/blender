@@ -778,7 +778,6 @@ void Instance::end_sync()
     decals.end_sync();
     pipelines.end_sync();
     path_tracing.end_sync();
-    sync.bind_shared_pathtracing_blases();
     if (path_tracing.enabled() && path_tracing.pipeline_pending()) {
       /* This frame was synchronized for PT. The next sync can build the Screen Trace preview. */
       pt_compile_start_ = BLI_time_now_seconds();
