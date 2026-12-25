@@ -29,6 +29,21 @@
 #define PT_MAT_FLAG_PSD_EXCLUDE (1u << 16u)
 #define PT_MAT_FLAG_BLOCK_MV (1u << 17u)
 #define PT_MAT_FLAG_SSS_LEGACY (1u << 18u)
+#ifndef PT_MAT_FLAG_SHADOW_REPLAY_TINT
+#  define PT_MAT_FLAG_SHADOW_REPLAY_TINT (1u << 21u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA
+#  define PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA (1u << 22u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA
+#  define PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA (1u << 23u)
+#endif
+#ifndef PT_RAY_RAYCAST
+#  define PT_RAY_RAYCAST (1u << 7u)
+#endif
+#ifndef PT_INST_FLAG_SHADOW_SHELL
+#  define PT_INST_FLAG_SHADOW_SHELL (1u << 10u)
+#endif
 
 /* PathTracingData::pad0 标志位（低位保留给 debug_flags）。 */
 #define PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW (1u << 6u)

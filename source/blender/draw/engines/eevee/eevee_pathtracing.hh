@@ -238,6 +238,7 @@ class PathTracingModule {
   bool pipeline_pending_ = false;
 
   gpu::TopLevelASPtr tlas_;
+  gpu::TopLevelASPtr empty_tlas_;
   Vector<const gpu::BottomLevelAS *> tlas_instances_;
   /* Keyed by stable GeometryKey so deformed eval meshes reuse BLAS & primitive offsets. */
   Map<GeometryKey, ObjectGeometry> geometry_;
@@ -399,29 +400,24 @@ class PathTracingModule {
   gpu::RTPipeline *rt_simple_vol_pipeline_ = nullptr;
   gpu::RTPipeline *rt_shadow_pipeline_ = nullptr;
   std::unique_ptr<draw::UniformBuffer<PathTracingData>> sub_data_bufs_[16];
-  struct ForwardCasterEntry {
-    uint4 identity;
-    float4 uv_x;
-    float4 uv_y;
-    uint4 raycast_batch;
-  };
-  struct ForwardProxyEntry {
-    float4 color_alpha;
-    float4 params;
-    float4 flags_cutoff;
-  };
   static constexpr int kShadowDispatchSlots = 4;
   draw::StorageArrayBuffer<PTShadowPassHeader, 1> pt_shadow_header_buf_[kShadowDispatchSlots] = {
       {"PTShadowHeader0"}, {"PTShadowHeader1"}, {"PTShadowHeader2"}, {"PTShadowHeader3"}};
   draw::StorageArrayBuffer<PTShadowLightRecord, 32> pt_shadow_lights_buf_[kShadowDispatchSlots] = {
       {"PTShadowLights0"}, {"PTShadowLights1"}, {"PTShadowLights2"}, {"PTShadowLights3"}};
   int pt_shadow_dispatch_slot_ = 0;
-  draw::StorageArrayBuffer<ForwardCasterEntry, 1> pt_forward_casters_buf_{"PTForwardCastersBuf"};
-  draw::StorageArrayBuffer<ForwardProxyEntry, 1> pt_forward_proxies_buf_{"PTForwardProxiesBuf"};
-  draw::StorageArrayBuffer<float2, 2> pt_forward_uvs_buf_{"PTForwardShadowUVs"};
-  draw::StorageArrayBuffer<uint32_t, 4> pt_forward_alpha_buf_{"PTForwardShadowAlpha"};
-  bool pt_forward_has_alpha_ = false;
-  bool pt_forward_unsupported_alpha_ = false;
+  draw::StorageArrayBuffer<uint32_t, 4> pt_shadow_alpha_buf_{"PTShadowAlphaBuf"};
+  bool pt_shadow_has_alpha_ = false;
+  bool pt_shadow_has_hidden_ = false;
+  draw::StorageArrayBuffer<uint32_t, 4> pt_raycast_attr_buf_{"PTRaycastAttrBuf"};
+  bool pt_raycast_attr_valid_ = false;
+  Vector<UString> pt_raycast_attr_names_;
+  Vector<GeometryKey> pt_raycast_attr_keys_;
+  Vector<const Mesh *> pt_raycast_attr_meshes_;
+  Vector<uint64_t> pt_raycast_attr_syncs_;
+  Vector<bool> pt_raycast_attr_vis_;
+  Vector<draw::ObjectRef> pending_raycast_objects_;
+  bool deferred_raycast_replay_ = false;
   draw::StorageArrayBuffer<uint, 4> pt_forward_dummy_u32_buf_{"PTForwardDummyU32Buf"};
   draw::StorageArrayBuffer<uint4, 4> pt_forward_dummy_surf_buf_{"PTForwardDummySurfBuf"};
   draw::Texture pt_shadow_dummy_2d_tx_{"PTShadowDummy2D"};
@@ -599,6 +595,7 @@ class PathTracingModule {
   /* 存稳定 GeometryKey，防止 geometry_ Map 扩容 rehash 或 eval Mesh 换址后失效。 */
   Vector<GeometryKey> active_meshes_;
   Vector<GeometryKey> instance_meshes_;
+  Vector<GeometryKey> base_instance_meshes_;
   Vector<draw::ObjectKey> instance_object_keys_;
   Vector<uint> instance_base_vis_masks_;
   uint64_t last_hwrt_scene_signature_ = 0;
@@ -697,12 +694,19 @@ class PathTracingModule {
   bool sequence_unbiased_final() const;
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
+  struct PTShadowForwardBindings {
+    gpu::TopLevelAS *tlas = nullptr;
+    gpu::StorageBuf *instances = nullptr;
+    gpu::StorageBuf *primitives = nullptr;
+    gpu::StorageBuf *tri_aux = nullptr;
+    gpu::StorageBuf *materials = nullptr;
+    gpu::StorageBuf *shadow_replay_map = nullptr;
+    gpu::StorageBuf *shadow_alpha = nullptr;
+    uint32_t shadow_geometry_flags = 0u;
+  };
   bool can_use_pt_hardware_shadows() const;
-  bool has_unsupported_forward_shadow_alpha() const
-  {
-    return pt_forward_unsupported_alpha_;
-  }
-  bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
+  bool fill_pt_shadow_forward_bindings(PTShadowForwardBindings &r_bindings);
+  gpu::StorageBuf *update_raycast_attributes(Span<UString> names, bool geometry_dirty);
   void sync_shadow_shells();
   Span<ShadowReplayEntry> shadow_replay_entries() const
   {

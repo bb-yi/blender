@@ -201,7 +201,8 @@ class SyncModule {
                      ResourceHandleRange resource_handle,
                      int tessellation_level = 0,
                      GPUMaterial *gpumat = nullptr,
-                     bool is_sculpt = false);
+                     bool is_sculpt = false,
+                     int material_slot = -1);
   void sync_common_passes(const Material &material,
                           FunctionRef<void(const MaterialPass &)> sync_cb);
   void sync_volume_passes(const ObjectHandle &ob_handle,

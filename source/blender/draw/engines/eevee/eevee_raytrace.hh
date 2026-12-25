@@ -309,6 +309,16 @@ class RayTraceModule {
   void poll_async_material_shadow_counts();
   GPUHardwareRaytraceScene *hardware_forward_empty_scene_ = nullptr;
   GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
+  struct PTForwardBindings {
+    gpu::TopLevelAS *tlas = nullptr;
+    gpu::StorageBuf *instances = nullptr;
+    gpu::StorageBuf *primitives = nullptr;
+    gpu::StorageBuf *tri_aux = nullptr;
+    gpu::StorageBuf *materials = nullptr;
+    gpu::StorageBuf *shadow_replay_map = nullptr;
+    gpu::StorageBuf *shadow_alpha = nullptr;
+    uint32_t shadow_geometry_flags = 0u;
+  } pt_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
   int hardware_forward_shadow_samples_ = 1;
   uint hardware_forward_shadow_frame_ = 0;
@@ -446,12 +456,14 @@ class RayTraceModule {
   void submit_volume_scatter_pass(View &view, PassSimple &pass, int3 grid_size, int depth_start = 0);
   template<typename Pass> void bind_hardware_scene(Pass &pass, bool use_shadows)
   {
-    pass.bind_tlas("hardware_scene_as", &hardware_forward_bindings_.tlas);
-    pass.bind_ssbo("hardware_scene_instances", &hardware_forward_bindings_.casters);
-    pass.bind_ssbo("hardware_scene_uvs", &hardware_forward_bindings_.uvs);
-    pass.bind_ssbo("hardware_scene_alpha", &hardware_forward_bindings_.alpha);
+    pass.bind_tlas("hardware_scene_as", &pt_forward_bindings_.tlas);
+    pass.bind_ssbo("pt_instance_buf", &pt_forward_bindings_.instances);
+    pass.bind_ssbo("pt_primitive_buf", &pt_forward_bindings_.primitives);
+    pass.bind_ssbo("pt_tri_aux_buf", &pt_forward_bindings_.tri_aux);
+    pass.bind_ssbo("pt_material_buf", &pt_forward_bindings_.materials);
+    pass.bind_ssbo("pt_shadow_replay_map", &pt_forward_bindings_.shadow_replay_map);
+    pass.bind_ssbo("pt_shadow_alpha_buf", &pt_forward_bindings_.shadow_alpha);
     if (use_shadows) {
-      pass.bind_ssbo("forward_shadow_proxies", &hardware_forward_bindings_.proxies);
       pass.push_constant("forward_shadow_options", &hardware_forward_shadow_options_);
       pass.push_constant("forward_shadow_samples", &hardware_forward_shadow_samples_);
       pass.push_constant("forward_shadow_frame", &hardware_forward_shadow_frame_);

@@ -99,6 +99,7 @@ bool PathTracingModule::sync_acceleration_structure()
   }
   base_instance_count_ = int(instances_.size());
   base_tlas_instances_ = tlas_instances_;
+  base_instance_meshes_ = instance_meshes_;
   has_shell_instances_ = false;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("PTDBG tlas=%s instances=%d unique_geometry=%d upload_triangles=%d\n",
@@ -127,8 +128,6 @@ void PathTracingModule::sync_shadow_shells()
     if (has_shell_instances_) {
       const int64_t len = std::max(1, base_instance_count_);
       instance_buf_.resize(len);
-      pt_forward_casters_buf_.resize(len);
-      pt_forward_proxies_buf_.resize(len);
       if (base_material_count_ > 0) {
         material_buf_.resize(base_material_count_);
         material_buf_.push_update();
@@ -155,8 +154,6 @@ void PathTracingModule::sync_shadow_shells()
       }
       tlas_->build();
       instance_buf_.push_update();
-      pt_forward_casters_buf_.push_update();
-      pt_forward_proxies_buf_.push_update();
       data_buf_.instance_count = uint(base_instance_count_);
       data_buf_.push_update();
       has_shell_instances_ = false;
@@ -167,8 +164,6 @@ void PathTracingModule::sync_shadow_shells()
   shell_sync_id_++;
   const int total_instances = base_instance_count_ + int(shells.size());
   instance_buf_.resize(std::max(1, total_instances));
-  pt_forward_casters_buf_.resize(std::max(1, total_instances));
-  pt_forward_proxies_buf_.resize(std::max(1, total_instances));
   shadow_replay_entries_.resize(base_replay_entry_count_);
   Vector<uint32_t> replay_map = base_shadow_replay_map_;
   if (replay_map.size() < base_material_count_) {
@@ -268,17 +263,8 @@ void PathTracingModule::sync_shadow_shells()
     ir.visibility_mask = (transparent_shell ? 0x02u : 0x01u) | PT_INST_FLAG_SHADOW_SHELL;
     ir.flags = entry.resource_handle.index();
     ir.blocker_shadow_set = entry.shadow_blocker_set & 0xFFu;
+    ir._pad_emissive_link = uint2(0xFFFFFFFFu, 0u);
     instance_buf_[dst] = ir;
-
-    ForwardCasterEntry caster = {};
-    caster.identity = uint4(ir.flags, ir.blocker_shadow_set & 0xFFu, 0u, 0u);
-    pt_forward_casters_buf_[dst] = caster;
-
-    ForwardProxyEntry proxy = {};
-    proxy.color_alpha = float4(1.0f);
-    proxy.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
-    proxy.flags_cutoff = float4(float(entry.shadow_material.flags), 0.0f, 0.0f, 0.0f);
-    pt_forward_proxies_buf_[dst] = proxy;
   }
 
   has_transparent_shadows_ = base_has_transparent_shadows_ || any_transparent_shell;
@@ -364,8 +350,6 @@ void PathTracingModule::sync_shadow_shells()
   }
   tlas_->build();
   instance_buf_.push_update();
-  pt_forward_casters_buf_.push_update();
-  pt_forward_proxies_buf_.push_update();
   data_buf_.instance_count = uint(total_instances);
   data_buf_.push_update();
   has_shell_instances_ = true;

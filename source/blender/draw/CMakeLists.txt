@@ -136,6 +136,7 @@ set(SRC
   engines/eevee/eevee_pathtracing_surface.cc
   engines/eevee/eevee_pathtracing_emission.cc
   engines/eevee/eevee_pathtracing_geometry.cc
+  engines/eevee/eevee_pathtracing_raycast.cc
   engines/eevee/eevee_pathtracing_history.cc
   engines/eevee/eevee_pathtracing_volume.cc
   engines/eevee/eevee_native_postfx_output.cc

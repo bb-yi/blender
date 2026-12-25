@@ -114,7 +114,8 @@ void SyncModule::geometry_call(PassMain::Sub *sub_pass,
                                ResourceHandleRange resource_handle,
                                int tessellation_level,
                                GPUMaterial *gpumat,
-                               bool is_sculpt)
+                               bool is_sculpt,
+                               int material_slot)
 {
   if (sub_pass == nullptr || geom == nullptr) {
     return;
@@ -136,7 +137,7 @@ void SyncModule::geometry_call(PassMain::Sub *sub_pass,
                             GPU_material_get_shader(gpumat) :
                             nullptr;
   if (shader && GPU_shader_get_uniform(shader, "hardware_raycast_source_batch") >= 0) {
-    const int batch_id = is_sculpt ? 0 : raycast_batch_id(geom);
+    const int batch_id = (is_sculpt || material_slot < 0) ? 0 : (material_slot + 1);
     sub_pass = raycast_batch_passes_.lookup_or_add_cb({sub_pass, batch_id}, [&]() {
       PassMain::Sub &batch_pass = sub_pass->sub("Hardware Raycast source batch");
       batch_pass.push_constant("hardware_raycast_source_batch", batch_id);
@@ -631,7 +632,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
                     geom,
                     ob_handle.res_handle,
                     material_pass_tessellation_level(material, pass.gpumat),
-                    pass.gpumat);
+                    pass.gpumat,
+                    false,
+                    i);
     });
 
     capture_hardware_raytrace_scene_entry(
@@ -650,7 +653,7 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
 
     for (const MaterialPass &pass : {material.outline_shell_prepass, material.outline_shell_shading})
     {
-      geometry_call(pass.sub_pass, geom, ob_handle.res_handle, 0, pass.gpumat);
+      geometry_call(pass.sub_pass, geom, ob_handle.res_handle, 0, pass.gpumat, false, i);
     }
     geometry_call(material.outline_shell_shadow.sub_pass, geom, ob_handle.res_handle);
 
@@ -659,14 +662,16 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
                     geom,
                     ob_handle.res_handle,
                     material_pass_tessellation_level(material, pass.gpumat),
-                    pass.gpumat);
+                    pass.gpumat,
+                    false,
+                    i);
     });
 
     sync_alpha_blended_passes(
         ob_handle,
         material,
         [&](const MaterialPass &pass, int instance) {
-          geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance), 0, pass.gpumat);
+          geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance), 0, pass.gpumat, false, i);
         },
         true);
   }
@@ -687,7 +692,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
                     geom,
                     ob_handle.res_handle.sub_handle(instance),
                     material_pass_tessellation_level(material, gpumat),
-                    gpumat);
+                    gpumat,
+                    false,
+                    i);
     });
   }
 

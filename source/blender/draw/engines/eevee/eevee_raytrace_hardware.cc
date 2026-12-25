@@ -48,8 +48,9 @@ void RayTraceModule::bind_hardware_material_scene(PassMain::Sub &pass, GPUMateri
   if (shader == nullptr || GPU_shader_get_tlas_binding(shader, "hardware_scene_as") < 0) {
     return;
   }
-  const bool uses_raycast = GPU_shader_get_ssbo_binding(shader, "hardware_raycast_normal_ranges") >=
-                            0;
+  const bool uses_raycast = GPU_shader_get_uniform(shader, "hardware_raycast_source_batch") >= 0 ||
+                            GPU_shader_get_ssbo_binding(shader, "hardware_raycast_attributes") >= 0 ||
+                            GPU_material_flag_get(material, GPU_MATFLAG_HARDWARE_RAYCAST);
   const bool uses_shadows = GPU_shader_get_uniform(shader, "forward_shadow_options") >= 0;
   const bool uses_queries = GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0;
   if (uses_queries) {
@@ -73,8 +74,6 @@ void RayTraceModule::bind_hardware_material_scene(PassMain::Sub &pass, GPUMateri
   }
   bind_hardware_scene(pass, uses_shadows);
   if (uses_raycast) {
-    pass.bind_ssbo("hardware_raycast_normal_ranges", &hardware_forward_bindings_.normal_ranges);
-    pass.bind_ssbo("hardware_raycast_smooth_normals", &hardware_forward_bindings_.smooth_normals);
     if (GPU_shader_get_uniform(shader, "hardware_raycast_source_batch") >= 0) {
       pass.push_constant("hardware_raycast_source_batch", 0);
     }
@@ -136,7 +135,7 @@ void RayTraceModule::add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch
 
 bool RayTraceModule::use_pt_primary_hardware_shadows() const
 {
-  if (!use_hardware_shadows() || has_hardware_raycast_) {
+  if (!use_hardware_shadows()) {
     return false;
   }
   if (std::getenv("BLENDER_EEVEE_DISABLE_PT_SHADOWS") != nullptr) {
@@ -147,10 +146,7 @@ bool RayTraceModule::use_pt_primary_hardware_shadows() const
 
 bool RayTraceModule::use_pt_hardware_shadows() const
 {
-  return use_pt_primary_hardware_shadows() &&
-         !inst_.sync.has_dynamic_shadow_replay() &&
-         !(inst_.volume.use_hardware_shadows() &&
-           inst_.path_tracing.has_unsupported_forward_shadow_alpha());
+  return use_pt_primary_hardware_shadows();
 }
 
 void RayTraceModule::prepare_hardware_material_scene()
@@ -180,12 +176,46 @@ void RayTraceModule::prepare_hardware_material_scene()
   if (use_pt_primary_hardware_shadows()) {
     inst_.path_tracing.sync_shadow_shells();
   }
-  if (use_pt_hardware_shadows()) {
+  if (use_pt_primary_hardware_shadows() || has_hardware_raycast_) {
     if (hardware_rt_scene_cache_ != nullptr) {
       free_hardware_rt_scene_cache();
     }
-    hardware_raycast_attributes_ = nullptr;
-    hardware_raycast_attributes_ready_ = 0;
+    PathTracingModule::PTShadowForwardBindings pt_b;
+    const bool ready = inst_.path_tracing.fill_pt_shadow_forward_bindings(pt_b);
+    pt_forward_bindings_.tlas = pt_b.tlas;
+    pt_forward_bindings_.instances = pt_b.instances;
+    pt_forward_bindings_.primitives = pt_b.primitives;
+    pt_forward_bindings_.tri_aux = pt_b.tri_aux;
+    pt_forward_bindings_.materials = pt_b.materials;
+    pt_forward_bindings_.shadow_replay_map = pt_b.shadow_replay_map;
+    pt_forward_bindings_.shadow_alpha = pt_b.shadow_alpha;
+    pt_forward_bindings_.shadow_geometry_flags = pt_b.shadow_geometry_flags;
+    if (!ready) {
+      report_hardware_shadow_error("unable to bind the PT shadow acceleration structure");
+      return;
+    }
+    const uint64_t generation = inst_.sync.hardware_raytrace_sync_generation();
+    if (hardware_raycast_attribute_generation_ != generation) {
+      hardware_raycast_attributes_ = nullptr;
+      hardware_raycast_attributes_ready_ = 0;
+      if (!hardware_raycast_attribute_names_.is_empty()) {
+        bool geometry_dirty = false;
+        for (const HardwareRaytraceSceneEntry &entry : inst_.sync.hardware_raytrace_scene_entries())
+        {
+          if (entry.visible_raycast && (entry.recalc & ID_RECALC_GEOMETRY) != 0) {
+            geometry_dirty = true;
+            break;
+          }
+        }
+        hardware_raycast_attributes_ = inst_.path_tracing.update_raycast_attributes(
+            hardware_raycast_attribute_names_, geometry_dirty);
+        hardware_raycast_attributes_ready_ = hardware_raycast_attributes_ != nullptr;
+      }
+      hardware_raycast_attribute_generation_ = generation;
+    }
+    if (!hardware_raycast_attributes_ready_) {
+      hardware_raycast_attributes_ = pt_forward_bindings_.shadow_alpha;
+    }
     if (hardware_material_passes_.is_empty() && !volume_shadows) {
       return;
     }
@@ -193,28 +223,12 @@ void RayTraceModule::prepare_hardware_material_scene()
     forward_visibility_ref_ = forward_visibility_dummy_;
     forward_overlap_ref_ = forward_visibility_dummy_;
     forward_material_replay_ = hardware_shadows && has_forward_hardware_shadows_ &&
-                               forward_cast_overlap_;
-    const bool has_geometry = !inst_.sync.hardware_raytrace_scene_entries().is_empty();
-    bool ready = false;
-    if (has_geometry) {
-      ready = inst_.path_tracing.fill_hardware_forward_bindings(hardware_forward_bindings_);
-    }
-    else {
-      if (!hardware_forward_empty_scene_) {
-        hardware_forward_empty_scene_ = GPU_hardware_raytrace_empty_scene();
-      }
-      ready = GPU_hardware_raytrace_forward_bindings(hardware_forward_empty_scene_,
-                                                     hardware_forward_bindings_);
-    }
-    if (!ready) {
-      report_hardware_shadow_error("unable to bind the PT shadow acceleration structure");
-      return;
-    }
-    hardware_raycast_attributes_ = hardware_forward_bindings_.alpha;
+                               (forward_cast_overlap_ ||
+                                !inst_.path_tracing.shadow_replay_entries().is_empty());
     const SceneEEVEE &options = inst_.scene->eevee;
     hardware_forward_shadow_options_ = float4(
         hardware_shadows ? 1.0f : 0.0f,
-        float(hardware_forward_bindings_.shadow_geometry_flags),
+        float(pt_forward_bindings_.shadow_geometry_flags),
         inst_.path_tracing.enabled() ? 1.0f : options.hardware_raytracing_shadow_transparency,
         inst_.path_tracing.enabled() ? 1.0f : options.hardware_raytracing_shadow_color_intensity);
     hardware_forward_shadow_samples_ = clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
@@ -386,11 +400,23 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
   }
   poll_async_material_shadow_counts();
   inst_.uniform_data.push_update();
+  const bool use_pt_replay = use_pt_hardware_shadows();
   Vector<int> materials;
-  const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
-  for (const int index : entries.index_range()) {
-    if (entries[index].shadow_tint_material && entries[index].batch) {
-      materials.append(index);
+  if (use_pt_replay) {
+    const Span<PathTracingModule::ShadowReplayEntry> entries =
+        inst_.path_tracing.shadow_replay_entries();
+    for (const int index : entries.index_range()) {
+      if (entries[index].material && entries[index].batch) {
+        materials.append(index);
+      }
+    }
+  }
+  else {
+    const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
+    for (const int index : entries.index_range()) {
+      if (entries[index].shadow_tint_material && entries[index].batch) {
+        materials.append(index);
+      }
     }
   }
   if (materials.is_empty()) {
@@ -450,10 +476,22 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
       return;
     }
   }
-  shadow_tint_entries_.resize(entries.size());
-  for (const int index : materials.index_range()) {
-    const int entry = materials[index];
-    shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+  if (use_pt_replay) {
+    const Span<PathTracingModule::ShadowReplayEntry> entries =
+        inst_.path_tracing.shadow_replay_entries();
+    shadow_tint_entries_.resize(entries.size());
+    for (const int index : materials.index_range()) {
+      const int entry = materials[index];
+      shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+    }
+  }
+  else {
+    const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
+    shadow_tint_entries_.resize(entries.size());
+    for (const int index : materials.index_range()) {
+      const int entry = materials[index];
+      shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+    }
   }
   shadow_tint_entries_.push_update();
   material_shadow_ray_[0] = {};
@@ -533,7 +571,20 @@ void RayTraceModule::submit_material_pass(Pass &pass, View &view, bool depth_tes
         GPUHardwareRaytraceShadowTintCapture capture;
         capture.hit_capacity = int(count);
         replays++;
-        evaluate_shadow_tint(view, nullptr, nullptr, extent, materials, capture, 0, 0.0f);
+        evaluate_shadow_tint(view,
+                             nullptr,
+                             nullptr,
+                             extent,
+                             materials,
+                             capture,
+                             0,
+                             0.0f,
+                             -1,
+                             false,
+                             nullptr,
+                             false,
+                             nullptr,
+                             use_pt_replay);
         if (committed == 0) {
           material_shadow_heads_.clear_to_zero();
         }
@@ -625,12 +676,24 @@ void RayTraceModule::submit_volume_scatter_pass(View &view,
     inst_.lights.submit_volume_scatter(view, pass, grid_size, depth_start);
     return;
   }
+  const bool use_pt_replay = use_pt_hardware_shadows();
   Vector<int> materials;
-  const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
-  for (const int index : entries.index_range()) {
-    if (entries[index].casts_shadow && entries[index].shadow_tint_material && entries[index].batch)
-    {
-      materials.append(index);
+  if (use_pt_replay) {
+    const Span<PathTracingModule::ShadowReplayEntry> entries =
+        inst_.path_tracing.shadow_replay_entries();
+    for (const int index : entries.index_range()) {
+      if (entries[index].material && entries[index].batch) {
+        materials.append(index);
+      }
+    }
+  }
+  else {
+    const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
+    for (const int index : entries.index_range()) {
+      if (entries[index].casts_shadow && entries[index].shadow_tint_material && entries[index].batch)
+      {
+        materials.append(index);
+      }
     }
   }
   if (materials.is_empty()) {
@@ -639,10 +702,22 @@ void RayTraceModule::submit_volume_scatter_pass(View &view,
   }
 
   inst_.uniform_data.push_update();
-  shadow_tint_entries_.resize(entries.size());
-  for (const int index : materials.index_range()) {
-    const int entry = materials[index];
-    shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+  if (use_pt_replay) {
+    const Span<PathTracingModule::ShadowReplayEntry> entries =
+        inst_.path_tracing.shadow_replay_entries();
+    shadow_tint_entries_.resize(entries.size());
+    for (const int index : materials.index_range()) {
+      const int entry = materials[index];
+      shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+    }
+  }
+  else {
+    const Span<HardwareRaytraceSceneEntry> entries = hardware_rt_scene_entries_cache_;
+    shadow_tint_entries_.resize(entries.size());
+    for (const int index : materials.index_range()) {
+      const int entry = materials[index];
+      shadow_tint_entries_[entry] = uint2(index, entries[entry].resource_handle.index());
+    }
   }
   shadow_tint_entries_.push_update();
   material_shadow_ray_[0] = {};
@@ -684,7 +759,20 @@ void RayTraceModule::submit_volume_scatter_pass(View &view,
     }
     GPUHardwareRaytraceShadowTintCapture capture;
     capture.hit_capacity = int(usable);
-    evaluate_shadow_tint(view, nullptr, nullptr, extent, materials, capture, 0, 0.0f);
+    evaluate_shadow_tint(view,
+                         nullptr,
+                         nullptr,
+                         extent,
+                         materials,
+                         capture,
+                         0,
+                         0.0f,
+                         -1,
+                         false,
+                         nullptr,
+                         false,
+                         nullptr,
+                         use_pt_replay);
     material_shadow_heads_.clear_to_zero();
     PassSimple build("Volume.IndexMaterialHits");
     build.init();
