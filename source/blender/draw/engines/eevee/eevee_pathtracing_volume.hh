@@ -179,6 +179,21 @@ class PTVolumeSubsystem {
                                              RawVoxelGridCPU &out_cpu,
                                              VolumeGridRecord &out_rec);
 
+  /* 将仅连接 Volume 输出的任意 OB_MESH 用 OpenVDB 体素化（轴对齐立方体且无程序化节点时返回 false 走 OBB 快路径） */
+  bool extract_mesh_volume_grid(const Object *ob,
+                                bool geometry_dirty,
+                                Span<float3> positions,
+                                Span<int> corner_verts,
+                                Span<int3> corner_tris,
+                                const bNode *volume_node,
+                                const float3 &local_min,
+                                const float3 &local_max,
+                                const float4x4 &object_to_world,
+                                const float4x4 &prev_object_to_world,
+                                const VolumeShaderMeta &shader_meta,
+                                RawVoxelGridCPU &out_cpu,
+                                VolumeGridRecord &out_rec);
+
   void build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
                         Vector<VolumeGridRecord> &meta_records,
                         Vector<LightRecord> &out_vvl_lights,

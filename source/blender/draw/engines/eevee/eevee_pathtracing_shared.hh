@@ -63,6 +63,8 @@
 #define PT_DATA_FLAG2_HAS_LIGHT_LINKING (1u << 3u)
 #define PT_DATA_FLAG2_REFERENCE_PRESET (1u << 4u)
 
+#define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
+
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */
 #define PT_REGIR_GI_CELLS (1u << 13u)    /* 8,192 World ReGIR GI cells */
@@ -300,7 +302,7 @@ struct [[host_shared]] VolumeGridRecord {
   float4 emission_bb;          /* rgb = 直接发射色 * emission_strength, w = blackbody_intensity */
   float4 bb_tint_temp;         /* rgb = blackbody_tint, w = temp_scale_kelvin */
   float4 phase_soot;           /* x = dual_lobe_blend, y = flame_opacity, z = soot_absorb_scale, w = vel_scale */
-  uint4 link_pad;              /* x = receiver_light_set, y = world_env_disabled */
+  uint4 link_pad;              /* x = receiver_light_set, y = world_env_disabled, z = flags (PT_VDB_FLAG_*), w = pad */
 };
 
 struct [[host_shared]] RestirGIReservoir {

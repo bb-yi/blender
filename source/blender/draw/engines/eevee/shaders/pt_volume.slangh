@@ -336,7 +336,8 @@ void pt_eval_vdb_props(
     bb = pt_blackbody_planck_d65(t_eff * vg.bb_tint_temp.w) * vg.bb_tint_temp.rgb *
          vg.emission_bb.w * saturate(flame * 2.0f + temp_val);
   }
-  out_emit = vg.emission_bb.rgb * flame + bb;
+  float emit_mask = ((vg.link_pad.z & 1u) != 0u) ? flame : max(density, flame);
+  out_emit = vg.emission_bb.rgb * emit_mask + bb;
 }
 
 float3 pt_sample_volume_lpv(float3 wp, float3 ray_dir, float g_avg)

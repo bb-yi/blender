@@ -876,23 +876,32 @@ void extract_full_volume_node(const bNode *node,
   if (STREQ(node->idname, "ShaderNodeVolumeScatter")) {
     const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
     const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
     out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
     out.sigma_s += math::max(float3(col.x, col.y, col.z), float3(0.0f)) * dens;
-    out.valid |= (dens > 1e-6f);
+    out.valid |= (dens > 1e-6f || (ds && ds->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeVolumeAbsorption")) {
     const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
     const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
     out.sigma_a += math::max(float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f)) * dens;
-    out.valid |= (dens > 1e-6f);
+    out.valid |= (dens > 1e-6f || (ds && ds->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeVolumePrincipled")) {
     const float4 col = eval_color_socket(*node, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), cache);
     const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
+    const bNodeSocket *es = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
     out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
     const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
+    const float4 abs_col = eval_color_socket(
+        *node, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache);
+    const float3 abs_sqrt = float3(sqrtf(std::clamp(abs_col.x, 0.0f, 1.0f)),
+                                   sqrtf(std::clamp(abs_col.y, 0.0f, 1.0f)),
+                                   sqrtf(std::clamp(abs_col.z, 0.0f, 1.0f)));
     out.scatter_tint = c3 * dens;
-    out.absorb_tint = (float3(1.0f) - c3) * dens;
+    out.absorb_tint = (float3(1.0f) - c3) * (float3(1.0f) - abs_sqrt) * dens;
     out.sigma_s += out.scatter_tint;
     out.sigma_a += out.absorb_tint;
     const float em_str = std::max(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f);
@@ -903,7 +912,15 @@ void extract_full_volume_node(const bNode *node,
     const float4 bb_t = eval_color_socket(*node, "Blackbody Tint", float4(1.0f), cache);
     out.blackbody_tint = float3(bb_t.x, bb_t.y, bb_t.z);
     out.temperature_kelvin = std::max(eval_float_socket(*node, "Temperature", 1000.0f, cache), 0.0f);
-    out.valid |= (dens > 1e-6f || em_str > 1e-6f || out.blackbody_intensity > 1e-6f);
+    out.valid |= (dens > 1e-6f || em_str > 1e-6f || out.blackbody_intensity > 1e-6f ||
+                  (ds && ds->link != nullptr) || (es && es->link != nullptr));
+  }
+  else if (STREQ(node->idname, "ShaderNodeEmission")) {
+    const float4 em_col = eval_color_socket(*node, "Color", float4(1.0f), cache);
+    const float em_str = std::max(eval_float_socket(*node, "Strength", 1.0f, cache), 0.0f);
+    const bNodeSocket *es = find_input_socket_typed(*node, "Strength", SOCK_FLOAT);
+    out.emission += math::max(float3(em_col.x, em_col.y, em_col.z), float3(0.0f)) * em_str;
+    out.valid |= (em_str > 1e-6f || (es && es->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader"))
   {
@@ -2771,7 +2788,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                      1u :
                                      0u;
           const uint recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
-          grecord.link_pad = uint4(recv_ls, world_off, 0u, 0u);
+          grecord.link_pad.x = recv_ls;
+          grecord.link_pad.y = world_off;
           if (recv_ls != 0u || world_off != 0u) {
             has_light_linking_ = true;
           }
@@ -2842,26 +2860,59 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
             if (use_sparse_vdb) {
               VolumeShaderMeta smeta;
+              const bool is_principled = STREQ(vn->idname, "ShaderNodeVolumePrincipled");
               /* 当 Density 连了程序化节点时不再乘 CPU 占位均值 0.5，避免整体密度被减半 */
               const bNodeSocket *ds = find_input_socket_typed(*vn, "Density", SOCK_FLOAT);
               const bool dens_linked = (ds && ds->link != nullptr);
-              if (dens_linked && STREQ(vn->idname, "ShaderNodeVolumePrincipled")) {
+              const bNodeSocket *es = is_principled ?
+                                          find_input_socket_typed(
+                                              *vn, "Emission Strength", SOCK_FLOAT) :
+                                          nullptr;
+              const bool em_linked = (es && es->link != nullptr);
+              if (dens_linked && is_principled) {
                 const float4 col = eval_color_socket(
                     *vn, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), image_avg_cache_);
                 const float3 c3 = math::clamp(
                     float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
+                const float4 abs_col = eval_color_socket(
+                    *vn, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), image_avg_cache_);
+                const float3 abs_sqrt = float3(sqrtf(std::clamp(abs_col.x, 0.0f, 1.0f)),
+                                               sqrtf(std::clamp(abs_col.y, 0.0f, 1.0f)),
+                                               sqrtf(std::clamp(abs_col.z, 0.0f, 1.0f)));
                 smeta.scatter_rgb = c3;
-                smeta.absorb_rgb = float3(1.0f) - c3;
+                smeta.absorb_rgb = (float3(1.0f) - c3) * (float3(1.0f) - abs_sqrt);
+              }
+              else if (dens_linked && STREQ(vn->idname, "ShaderNodeVolumeScatter")) {
+                const float4 col = eval_color_socket(
+                    *vn, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), image_avg_cache_);
+                smeta.scatter_rgb = math::max(float3(col.x, col.y, col.z), float3(0.0f));
+                smeta.absorb_rgb = float3(0.0f);
+              }
+              else if (dens_linked && STREQ(vn->idname, "ShaderNodeVolumeAbsorption")) {
+                const float4 col = eval_color_socket(
+                    *vn, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), image_avg_cache_);
+                smeta.scatter_rgb = float3(0.0f);
+                smeta.absorb_rgb = math::max(
+                    float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f));
               }
               else {
                 smeta.scatter_rgb = ev.sigma_s;
                 smeta.absorb_rgb = ev.sigma_a;
               }
-              smeta.emission_rgb = ev.emission;
+              if (em_linked && is_principled) {
+                const float4 em_col = eval_color_socket(
+                    *vn, "Emission Color", float4(1.0f), image_avg_cache_);
+                smeta.emission_rgb = math::max(
+                    float3(em_col.x, em_col.y, em_col.z), float3(0.0f));
+              }
+              else {
+                smeta.emission_rgb = ev.emission;
+              }
               smeta.blackbody_intensity = ev.blackbody_intensity;
               smeta.blackbody_tint = ev.blackbody_tint;
               smeta.temperature_kelvin = ev.temperature_kelvin;
               smeta.anisotropy = ev.anisotropy;
+              const bool mesh_geo_dirty = (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY) != 0;
               bool proc_ok = false;
               for (int i = 0; i < ob_ref.instances_count(); i++) {
                 const float4x4 o2w = ob_ref.object_to_world(i);
@@ -2874,14 +2925,26 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 current_object_to_world_.add_overwrite(hkey, o2w);
                 RawVoxelGridCPU cpu_g;
                 VolumeGridRecord grecord;
-                if (PTVolumeSubsystem::extract_procedural_volume_grid(
-                        vn, lmin, lmax, o2w, prev_o2w, smeta, cpu_g, grecord))
+                if (pt_volume_.extract_mesh_volume_grid(ob,
+                                                        mesh_geo_dirty && (i == 0),
+                                                        pos,
+                                                        mesh->corner_verts(),
+                                                        mesh->corner_tris(),
+                                                        vn,
+                                                        lmin,
+                                                        lmax,
+                                                        o2w,
+                                                        prev_o2w,
+                                                        smeta,
+                                                        cpu_g,
+                                                        grecord))
                 {
                   const LightLinking *ll = ob_ref.light_linking();
                   const uint world_off =
                       (ll != nullptr && ll->runtime.world_environment_disabled != 0) ? 1u : 0u;
                   const uint recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
-                  grecord.link_pad = uint4(recv_ls, world_off, 0u, 0u);
+                  grecord.link_pad.x = recv_ls;
+                  grecord.link_pad.y = world_off;
                   if (recv_ls != 0u || world_off != 0u) {
                     has_light_linking_ = true;
                   }
@@ -4640,6 +4703,20 @@ void PathTracingModule::end_sync()
     if (!materials_.is_empty()) {
       lighting_hash = hash_bytes(
           lighting_hash, materials_.data(), materials_.size() * sizeof(MaterialRecord));
+    }
+    for (const VolumeRecord &v : volumes_) {
+      lighting_hash = hash_bytes(lighting_hash, &v.local_min, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &v.local_max, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &v.sigma_s, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &v.sigma_a, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &v.emission, sizeof(float4));
+    }
+    for (const VolumeGridRecord &vg : pt_volume_.grids_) {
+      lighting_hash = hash_bytes(lighting_hash, &vg.scatter_g1, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &vg.absorb_g2, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &vg.emission_bb, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &vg.bb_tint_temp, sizeof(float4));
+      lighting_hash = hash_bytes(lighting_hash, &vg.link_pad, sizeof(uint4));
     }
     uint64_t sharc_light_hash = lighting_hash;
     for (const LightRecord &l : lights_) {

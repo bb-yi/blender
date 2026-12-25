@@ -4262,9 +4262,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
             sky_origin, sky_w_dir, sky_length, true, true, rng);
         sky_v_insc += sky_v_tr * sky_pv.inscatter;
         sky_v_tr *= sky_pv.transmittance;
-        if (sky_pv.has_guide && sky_pv.opacity_w > 0.02f) {
-          float gw_a = smoothstep(0.01f, 0.12f, sky_pv.opacity_w);
-          float gw_n = smoothstep(0.05f, 0.45f, sky_pv.opacity_w);
+        float sky_vol_w = max(sky_pv.opacity_w, saturate(pt_luma(sky_pv.inscatter) * 0.25f));
+        if (sky_pv.has_guide && sky_vol_w > 0.02f) {
+          float gw_a = smoothstep(0.01f, 0.12f, sky_vol_w);
+          float gw_n = smoothstep(0.05f, 0.45f, sky_vol_w);
           float3 v_wp = sky_origin + sky_w_dir * sky_pv.expected_t;
           pt_compute_motion_and_viewz(v_wp, sky_pv.prev_world_pt, res, sky_mv, sky_mv_z, sky_vz);
           sky_alb = lerp(float3(0.0f, 0.0f, 0.0f), sky_pv.guide_albedo, gw_a);
@@ -5541,8 +5542,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
       PtVolumeOut pv = pt_integrate_vdb_segment(camera.origin, ray_in, cam_hit_t, true, true, rng);
       prim_vol_insc += prim_vol_tr * pv.inscatter;
       prim_vol_tr *= pv.transmittance;
-      if (pv.has_guide && pv.opacity_w > 0.05f) {
-        float gw = smoothstep(0.05f, 0.55f, pv.opacity_w);
+      float prim_vol_w = max(pv.opacity_w, saturate(pt_luma(pv.inscatter) * 0.25f));
+      if (pv.has_guide && prim_vol_w > 0.05f) {
+        float gw = smoothstep(0.05f, 0.55f, prim_vol_w);
         float3 v_wp = camera.origin + ray_in * pv.expected_t;
         float2 v_mv;
         float v_mvz, v_vz;

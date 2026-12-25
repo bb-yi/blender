@@ -32,6 +32,8 @@
 
 #ifdef WITH_OPENVDB
 #  include <openvdb/openvdb.h>
+#  include <openvdb/tools/LevelSetUtil.h>
+#  include <openvdb/tools/MeshToVolume.h>
 #endif
 
 namespace blender::eevee {
@@ -122,6 +124,16 @@ struct CachedVdbSource {
   bool has_velocity = false;
   float3 tight_min_g = float3(0.0f);
   float3 tight_max_g = float3(1.0f);
+
+  bool is_mesh_volume = false;
+  const void *mesh_pos_ptr = nullptr;
+  const void *mesh_tris_ptr = nullptr;
+  size_t mesh_vert_count = 0;
+  size_t mesh_tri_count = 0;
+  float3 mesh_lmin = float3(0.0f);
+  float3 mesh_lmax = float3(0.0f);
+  uint64_t proc_hash = 0;
+  bool proc_em_linked = false;
 
   Vector<int3> active_brick_coords;
   Vector<float3> active_brick_max_dft;
@@ -1126,6 +1138,8 @@ bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
   const bool dens_linked = (ds && ds->link != nullptr);
   const bNodeSocket *es = is_principled ? proc_find_in(*vn, "Emission Strength", SOCK_FLOAT) : nullptr;
   const bool em_linked = (es && es->link != nullptr);
+  const bool has_unlinked_dens =
+      (math::reduce_max(shader_meta.scatter_rgb + shader_meta.absorb_rgb) > 1e-6f);
 
   for (int z = 0; z < dims.z; z++) {
     for (int y = 0; y < dims.y; y++) {
@@ -1135,9 +1149,15 @@ bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
                            (float(z) + 0.5f) / float(dims.z));
         const float3 p_obj = local_min + p_gen * span;
         const size_t idx = (size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x);
-        const float d = std::max(proc_eval_socket_at(*vn, dens_name, 1.0f, p_gen, p_obj), 0.0f);
-        /* 增强默认未加 ColorRamp 时的噪波层次对比度，让 0.5 左右的 fBM 立刻呈现烟云空隙 */
-        out_cpu.density[idx] = dens_linked ? std::max((d - 0.38f) * 4.0f, 0.0f) : d;
+        if (dens_linked) {
+          const float d = std::max(proc_eval_socket_at(*vn, dens_name, 1.0f, p_gen, p_obj), 0.0f);
+          /* 增强默认未加 ColorRamp 时的噪波层次对比度，让 0.5 左右的 fBM 立刻呈现烟云空隙 */
+          out_cpu.density[idx] = std::max((d - 0.38f) * 4.0f, 0.0f);
+        }
+        else {
+          /* 未连接 Density 时常数倍率已计入 shader_meta.scatter_rgb / absorb_rgb，避免二次相乘 */
+          out_cpu.density[idx] = has_unlinked_dens ? 1.0f : 0.0f;
+        }
         if (em_linked) {
           const float fl = std::max(
               proc_eval_socket_at(*vn, "Emission Strength", 0.0f, p_gen, p_obj), 0.0f);
@@ -1171,7 +1191,513 @@ bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
   out_rec.bb_tint_temp = float4(
       shader_meta.blackbody_tint, std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f));
   out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, 0.0f);
+  if (em_linked) {
+    out_rec.link_pad.z = PT_VDB_FLAG_EMIT_USE_FLAME;
+  }
   return true;
+}
+
+namespace {
+
+static uint64_t vol_hash_bytes(uint64_t h, const void *p, size_t n)
+{
+  const uint8_t *b = static_cast<const uint8_t *>(p);
+  for (size_t i = 0; i < n; i++) {
+    h ^= uint64_t(b[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static bool mesh_is_axis_aligned_box(Span<float3> positions,
+                                     Span<int3> corner_tris,
+                                     const float3 &lmin,
+                                     const float3 &lmax)
+{
+  if (positions.size() != 8 || corner_tris.size() != 12) {
+    return false;
+  }
+  const float3 span = lmax - lmin;
+  const float max_span = math::max(span.x, math::max(span.y, span.z));
+  if (max_span <= 1e-6f) {
+    return false;
+  }
+  const float eps = 1e-4f * max_span;
+  uint32_t corner_mask = 0u;
+  for (const float3 &p : positions) {
+    uint32_t bit = 0u;
+    if (fabsf(p.x - lmin.x) <= eps) {
+      bit |= 0u;
+    }
+    else if (fabsf(p.x - lmax.x) <= eps) {
+      bit |= 1u;
+    }
+    else {
+      return false;
+    }
+    if (fabsf(p.y - lmin.y) <= eps) {
+      bit |= 0u;
+    }
+    else if (fabsf(p.y - lmax.y) <= eps) {
+      bit |= 2u;
+    }
+    else {
+      return false;
+    }
+    if (fabsf(p.z - lmin.z) <= eps) {
+      bit |= 0u;
+    }
+    else if (fabsf(p.z - lmax.z) <= eps) {
+      bit |= 4u;
+    }
+    else {
+      return false;
+    }
+    corner_mask |= (1u << bit);
+  }
+  return corner_mask == 0xFFu;
+}
+
+static uint64_t proc_hash_node(const bNode *node, uint64_t h, int depth = 0)
+{
+  node = proc_unwrap(node);
+  if (node == nullptr || depth > 8) {
+    const uint8_t tag = 0xEEu;
+    return vol_hash_bytes(h, &tag, 1);
+  }
+  h = vol_hash_bytes(h, node->idname, std::strlen(node->idname));
+  h = vol_hash_bytes(h, &node->custom1, sizeof(node->custom1));
+  if (STREQ(node->idname, "ShaderNodeValToRGB") && node->storage != nullptr) {
+    const ColorBand *coba = static_cast<const ColorBand *>(node->storage);
+    h = vol_hash_bytes(h, &coba->tot, sizeof(coba->tot));
+    const int n = std::clamp(int(coba->tot), 0, int(ARRAY_SIZE(coba->data)));
+    for (int i = 0; i < n; i++) {
+      h = vol_hash_bytes(h, &coba->data[i].pos, sizeof(float));
+      h = vol_hash_bytes(h, &coba->data[i].r, sizeof(float) * 4);
+    }
+  }
+  for (const bNodeSocket &s : node->inputs) {
+    h = vol_hash_bytes(h, s.name, std::strlen(s.name));
+    if (s.link != nullptr) {
+      const uint8_t linked_tag = 1u;
+      h = vol_hash_bytes(h, &linked_tag, 1);
+      if (s.link->fromsock != nullptr) {
+        h = vol_hash_bytes(h, s.link->fromsock->name, std::strlen(s.link->fromsock->name));
+      }
+      h = proc_hash_node(s.link->fromnode, h, depth + 1);
+    }
+    else if (s.default_value != nullptr) {
+      const uint8_t linked_tag = 0u;
+      h = vol_hash_bytes(h, &linked_tag, 1);
+      if (s.type == SOCK_FLOAT) {
+        const float v = static_cast<const bNodeSocketValueFloat *>(s.default_value)->value;
+        h = vol_hash_bytes(h, &v, sizeof(v));
+      }
+      else if (s.type == SOCK_VECTOR) {
+        const float *v = static_cast<const bNodeSocketValueVector *>(s.default_value)->value;
+        h = vol_hash_bytes(h, v, sizeof(float) * 3);
+      }
+      else if (s.type == SOCK_BOOLEAN) {
+        const uint8_t v = static_cast<const bNodeSocketValueBoolean *>(s.default_value)->value;
+        h = vol_hash_bytes(h, &v, sizeof(v));
+      }
+      else if (s.type == SOCK_RGBA) {
+        const float *v = static_cast<const bNodeSocketValueRGBA *>(s.default_value)->value;
+        h = vol_hash_bytes(h, v, sizeof(float) * 4);
+      }
+    }
+  }
+  return h;
+}
+
+#ifdef WITH_OPENVDB
+class MeshToVdbAdapter {
+ private:
+  Span<float3> positions_;
+  Span<int> corner_verts_;
+  Span<int3> corner_tris_;
+  float inv_voxel_size_;
+
+ public:
+  MeshToVdbAdapter(Span<float3> positions,
+                   Span<int> corner_verts,
+                   Span<int3> corner_tris,
+                   float inv_voxel_size)
+      : positions_(positions),
+        corner_verts_(corner_verts),
+        corner_tris_(corner_tris),
+        inv_voxel_size_(inv_voxel_size)
+  {
+  }
+  size_t polygonCount() const
+  {
+    return size_t(corner_tris_.size());
+  }
+  size_t pointCount() const
+  {
+    return size_t(positions_.size());
+  }
+  size_t vertexCount(size_t /*polygon_index*/) const
+  {
+    return 3;
+  }
+  void getIndexSpacePoint(size_t polygon_index, size_t vertex_index, openvdb::Vec3d &pos) const
+  {
+    const int3 &tri = corner_tris_[polygon_index];
+    const float3 p = positions_[corner_verts_[tri[vertex_index]]] * inv_voxel_size_;
+    pos = openvdb::Vec3d(double(p.x), double(p.y), double(p.z));
+  }
+};
+#endif
+
+}  // namespace
+
+bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
+                                                 bool geometry_dirty,
+                                                 Span<float3> positions,
+                                                 Span<int> corner_verts,
+                                                 Span<int3> corner_tris,
+                                                 const bNode *volume_node,
+                                                 const float3 &local_min,
+                                                 const float3 &local_max,
+                                                 const float4x4 &object_to_world,
+                                                 const float4x4 &prev_object_to_world,
+                                                 const VolumeShaderMeta &shader_meta,
+                                                 RawVoxelGridCPU &out_cpu,
+                                                 VolumeGridRecord &out_rec)
+{
+  const bNode *vn = proc_unwrap(volume_node);
+  if (vn == nullptr || positions.is_empty() || corner_tris.is_empty()) {
+    return false;
+  }
+  const bool has_proc = proc_has_field(vn);
+#ifndef WITH_OPENVDB
+  UNUSED_VARS(ob, geometry_dirty, corner_verts);
+  if (has_proc) {
+    return extract_procedural_volume_grid(
+        vn, local_min, local_max, object_to_world, prev_object_to_world, shader_meta, out_cpu, out_rec);
+  }
+  return false;
+#else
+  if (!has_proc && mesh_is_axis_aligned_box(positions, corner_tris, local_min, local_max)) {
+    return false;
+  }
+
+  const bool is_principled = STREQ(vn->idname, "ShaderNodeVolumePrincipled");
+  const bNodeSocket *ds = has_proc ? proc_find_in(*vn, "Density", SOCK_FLOAT) : nullptr;
+  const bool dens_linked = (ds != nullptr && ds->link != nullptr);
+  const bNodeSocket *es = (has_proc && is_principled) ?
+                              proc_find_in(*vn, "Emission Strength", SOCK_FLOAT) :
+                              nullptr;
+  const bool em_linked = (es != nullptr && es->link != nullptr);
+  const bool has_unlinked_dens =
+      (math::reduce_max(shader_meta.scatter_rgb + shader_meta.absorb_rgb) > 1e-6f);
+
+  uint64_t proc_hash = 14695981039346656037ULL;
+  if (has_proc) {
+    const uint8_t flags = (dens_linked ? 1u : 0u) | (em_linked ? 2u : 0u) |
+                          (has_unlinked_dens ? 4u : 0u);
+    proc_hash = vol_hash_bytes(proc_hash, &flags, sizeof(flags));
+    if (dens_linked) {
+      proc_hash = proc_hash_node(ds->link->fromnode, proc_hash, 0);
+    }
+    if (em_linked) {
+      proc_hash = proc_hash_node(es->link->fromnode, proc_hash, 0);
+    }
+  }
+
+  const uint64_t mesh_cache_key =
+      (uint64_t(1) << 63) |
+      ((ob != nullptr && ob->id.session_uid != 0u) ?
+           uint64_t(ob->id.session_uid) :
+           uint64_t(reinterpret_cast<uintptr_t>(ob)));
+  std::shared_ptr<CachedVdbSource> cached_entry =
+      vdb_source_cache_.lookup_default(mesh_cache_key, nullptr);
+
+  const bool cache_hit =
+      !geometry_dirty &&
+      (cached_entry != nullptr) && cached_entry->is_mesh_volume &&
+      (cached_entry->mesh_pos_ptr == positions.data()) &&
+      (cached_entry->mesh_tris_ptr == corner_tris.data()) &&
+      (cached_entry->mesh_vert_count == size_t(positions.size())) &&
+      (cached_entry->mesh_tri_count == size_t(corner_tris.size())) &&
+      (cached_entry->mesh_lmin == local_min) && (cached_entry->mesh_lmax == local_max) &&
+      (cached_entry->proc_hash == proc_hash);
+
+  if (!cache_hit) {
+    cached_entry.reset();
+    vdb_source_cache_.remove(mesh_cache_key);
+
+    const float3 span = math::max(local_max - local_min, float3(1e-4f));
+    const float max_span = math::max(span.x, math::max(span.y, span.z));
+    const float target_res = has_proc ? 64.0f : 112.0f;
+    const float voxel_size = std::max(max_span / target_res, 1e-4f);
+
+    MeshToVdbAdapter adapter(positions, corner_verts, corner_tris, 1.0f / voxel_size);
+    openvdb::math::Transform::Ptr xform =
+        openvdb::math::Transform::createLinearTransform(voxel_size);
+    openvdb::FloatGrid::Ptr fg_d = openvdb::tools::meshToVolume<openvdb::FloatGrid>(
+        adapter, *xform, 1.0f, 1.5f);
+    if (!fg_d) {
+      return false;
+    }
+    openvdb::tools::sdfToFogVolume(*fg_d);
+
+    openvdb::CoordBBox coordbbox;
+    fg_d->tree().evalActiveVoxelBoundingBox(coordbbox);
+    if (coordbbox.empty()) {
+      return false;
+    }
+
+    auto floor_div8 = [](int v) { return (v >= 0) ? (v >> 3) : -(((-v) + 7) >> 3); };
+    const openvdb::Coord raw_min = coordbbox.min();
+    const openvdb::Coord max_c = coordbbox.max();
+    const openvdb::Coord min_c(floor_div8(raw_min.x()) * 8,
+                               floor_div8(raw_min.y()) * 8,
+                               floor_div8(raw_min.z()) * 8);
+    const int3 dims(std::max(1, max_c.x() - min_c.x() + 1),
+                    std::max(1, max_c.y() - min_c.y() + 1),
+                    std::max(1, max_c.z() - min_c.z() + 1));
+    const int3 bd((dims.x + 7) / 8, (dims.y + 7) / 8, (dims.z + 7) / 8);
+
+    const size_t total_bricks = size_t(bd.x) * size_t(bd.y) * size_t(bd.z);
+    Vector<uint8_t> brick_mask(total_bricks, 0);
+    auto mark_bbox = [&](const openvdb::CoordBBox &lbb) {
+      const int bx0 = std::clamp(floor_div8(lbb.min().x() - min_c.x() - 2), 0, bd.x - 1);
+      const int by0 = std::clamp(floor_div8(lbb.min().y() - min_c.y() - 2), 0, bd.y - 1);
+      const int bz0 = std::clamp(floor_div8(lbb.min().z() - min_c.z() - 2), 0, bd.z - 1);
+      const int bx1 = std::clamp(floor_div8(lbb.max().x() - min_c.x() + 2), 0, bd.x - 1);
+      const int by1 = std::clamp(floor_div8(lbb.max().y() - min_c.y() + 2), 0, bd.y - 1);
+      const int bz1 = std::clamp(floor_div8(lbb.max().z() - min_c.z() + 2), 0, bd.z - 1);
+      for (int bz = bz0; bz <= bz1; bz++) {
+        for (int by = by0; by <= by1; by++) {
+          for (int bx = bx0; bx <= bx1; bx++) {
+            brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)] = 1;
+          }
+        }
+      }
+    };
+    for (auto lit = fg_d->tree().cbeginLeaf(); lit; ++lit) {
+      mark_bbox(lit->getNodeBoundingBox());
+    }
+    if (fg_d->tree().hasActiveTiles()) {
+      auto vit = fg_d->tree().cbeginValueOn();
+      vit.setMaxDepth(openvdb::FloatTree::ValueOnCIter::LEAF_DEPTH - 1);
+      for (; vit; ++vit) {
+        if (vit.isTileValue() && vit.getValue() > 1e-6f) {
+          openvdb::CoordBBox tb;
+          vit.getBoundingBox(tb);
+          mark_bbox(tb);
+        }
+      }
+    }
+
+    Vector<int3> cand_bricks;
+    cand_bricks.reserve(total_bricks / 4 + 32);
+    for (int bz = 0; bz < bd.z; bz++) {
+      for (int by = 0; by < bd.y; by++) {
+        for (int bx = 0; bx < bd.x; bx++) {
+          if (brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)]) {
+            cand_bricks.append(int3(bx, by, bz));
+          }
+        }
+      }
+    }
+
+    const bool smoke_only = !(has_proc && em_linked);
+    const int cand_cnt = int(cand_bricks.size());
+    auto src = std::make_shared<CachedVdbSource>();
+    src->source_uid = next_source_uid_++;
+    src->is_mesh_volume = true;
+    src->mesh_pos_ptr = positions.data();
+    src->mesh_tris_ptr = corner_tris.data();
+    src->mesh_vert_count = size_t(positions.size());
+    src->mesh_tri_count = size_t(corner_tris.size());
+    src->mesh_lmin = local_min;
+    src->mesh_lmax = local_max;
+    src->proc_hash = proc_hash;
+    src->proc_em_linked = (has_proc && em_linked);
+    src->dims = dims;
+    src->brick_dims = bd;
+    src->voxel_size = voxel_size;
+    src->smoke_only = smoke_only;
+    src->has_velocity = false;
+    src->active_brick_coords = std::move(cand_bricks);
+    src->active_brick_max_dft.resize(cand_cnt, float3(0.0f));
+    src->active_brick_sum_f.resize(cand_cnt, 0.0f);
+
+    if (smoke_only) {
+      src->sparse_atlas_r16.resize(size_t(cand_cnt) * 1728u);
+      if (cand_cnt > 0 && src->sparse_atlas_r16.data() == nullptr) {
+        return false;
+      }
+    }
+    else {
+      src->sparse_atlas.resize(size_t(cand_cnt) * 1728u);
+      if (cand_cnt > 0 && src->sparse_atlas.data() == nullptr) {
+        return false;
+      }
+    }
+
+    threading::parallel_for(IndexRange(cand_cnt), 64, [&](const IndexRange range) {
+      openvdb::FloatGrid::ConstAccessor acc_d = fg_d->getConstAccessor();
+      for (const int ci : range) {
+        const int3 bc = src->active_brick_coords[ci];
+        uint16_t *dst_r16 = smoke_only ? (src->sparse_atlas_r16.data() + size_t(ci) * 1728u) :
+                                         nullptr;
+        VolHalf4 *dst = smoke_only ? nullptr : (src->sparse_atlas.data() + size_t(ci) * 1728u);
+        float md = 0.0f, mf = 0.0f, mt = 0.0f, sum_f = 0.0f;
+
+        for (int lz = -2; lz <= 9; lz++) {
+          const int gz = std::clamp(bc.z * 8 + lz, 0, dims.z - 1);
+          const int cz = min_c.z() + gz;
+          for (int ly = -2; ly <= 9; ly++) {
+            const int gy = std::clamp(bc.y * 8 + ly, 0, dims.y - 1);
+            const int cy = min_c.y() + gy;
+            for (int lx = -2; lx <= 9; lx++) {
+              const int gx = std::clamp(bc.x * 8 + lx, 0, dims.x - 1);
+              const int cx = min_c.x() + gx;
+              const openvdb::Coord c(cx, cy, cz);
+              const float occ = std::max(acc_d.getValue(c), 0.0f);
+              const size_t didx =
+                  (size_t(lz + 2) * 12u + size_t(ly + 2)) * 12u + size_t(lx + 2);
+
+              if (!has_proc) {
+                md = std::max(md, occ);
+                dst_r16[didx] = vdb_float_to_half(occ);
+              }
+              else {
+                float d = 0.0f;
+                float fl = 0.0f;
+                if (occ > 1e-6f) {
+                  const float3 p_obj = float3(float(cx), float(cy), float(cz)) * voxel_size;
+                  const float3 p_gen = math::clamp(
+                      (p_obj - local_min) / span, float3(0.0f), float3(1.0f));
+                  if (dens_linked) {
+                    const float raw_d = std::max(
+                        proc_eval_socket_at(*vn, "Density", 1.0f, p_gen, p_obj), 0.0f);
+                    d = occ * std::max((raw_d - 0.38f) * 4.0f, 0.0f);
+                  }
+                  else {
+                    /* 未连接 Density 时常数倍率已计入 shader_meta.scatter_rgb / absorb_rgb，避免二次相乘 */
+                    d = has_unlinked_dens ? occ : 0.0f;
+                  }
+                  if (em_linked) {
+                    fl = occ * std::max(
+                                   proc_eval_socket_at(*vn, "Emission Strength", 0.0f, p_gen, p_obj),
+                                   0.0f);
+                  }
+                }
+                md = std::max(md, d);
+                if (smoke_only) {
+                  dst_r16[didx] = vdb_float_to_half(d);
+                }
+                else {
+                  mf = std::max(mf, fl);
+                  mt = std::max(mt, fl);
+                  if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
+                    sum_f += fl;
+                  }
+                  dst[didx] = VolHalf4{
+                      vdb_float_to_half(d), vdb_float_to_half(fl), vdb_float_to_half(fl), 0u};
+                }
+              }
+            }
+          }
+        }
+        src->active_brick_max_dft[ci] = float3(md, mf, mt);
+        src->active_brick_sum_f[ci] = sum_f;
+      }
+    });
+
+    int write_idx = 0;
+    float max_t = 0.0f;
+    float3 tmin_g(1e30f), tmax_g(-1e30f);
+    for (int ci = 0; ci < cand_cnt; ci++) {
+      const float3 dft = src->active_brick_max_dft[ci];
+      if (dft.x <= 1e-6f && dft.y <= 1e-6f && dft.z <= 1e-6f) {
+        continue;
+      }
+      max_t = std::max(max_t, dft.z);
+      const int3 bc = src->active_brick_coords[ci];
+      tmin_g = math::min(tmin_g, float3(float(bc.x * 8), float(bc.y * 8), float(bc.z * 8)));
+      tmax_g = math::max(tmax_g,
+                         float3(float(bc.x * 8 + 8), float(bc.y * 8 + 8), float(bc.z * 8 + 8)));
+      if (write_idx != ci) {
+        src->active_brick_coords[write_idx] = bc;
+        src->active_brick_max_dft[write_idx] = dft;
+        src->active_brick_sum_f[write_idx] = src->active_brick_sum_f[ci];
+        if (smoke_only) {
+          std::copy_n(src->sparse_atlas_r16.data() + size_t(ci) * 1728u,
+                      1728u,
+                      src->sparse_atlas_r16.data() + size_t(write_idx) * 1728u);
+        }
+        else {
+          std::copy_n(src->sparse_atlas.data() + size_t(ci) * 1728u,
+                      1728u,
+                      src->sparse_atlas.data() + size_t(write_idx) * 1728u);
+        }
+      }
+      write_idx++;
+    }
+    src->active_brick_coords.resize(write_idx);
+    src->active_brick_max_dft.resize(write_idx);
+    src->active_brick_sum_f.resize(write_idx);
+    if (smoke_only) {
+      src->sparse_atlas_r16.resize(size_t(write_idx) * 1728u);
+    }
+    else {
+      src->sparse_atlas.resize(size_t(write_idx) * 1728u);
+    }
+    src->max_t = max_t;
+    src->tight_min_g = (write_idx > 0) ? tmin_g : float3(0.0f);
+    src->tight_max_g = (write_idx > 0) ? tmax_g : float3(dims);
+
+    const float4x4 ref_idx_to_obj = math::from_scale<float4x4>(float3(voxel_size));
+    float4x4 grid_to_idx = float4x4::identity();
+    grid_to_idx[3][0] = float(min_c.x()) - 0.5f;
+    grid_to_idx[3][1] = float(min_c.y()) - 0.5f;
+    grid_to_idx[3][2] = float(min_c.z()) - 0.5f;
+    src->grid_to_obj = ref_idx_to_obj * grid_to_idx;
+
+    vdb_source_cache_.add_overwrite(mesh_cache_key, src);
+    cached_entry = std::move(src);
+  }
+
+  cached_entry->last_sync_id = sync_counter_;
+
+  out_cpu.dims = cached_entry->dims;
+  out_cpu.brick_dims = cached_entry->brick_dims;
+  out_cpu.voxel_size = cached_entry->voxel_size;
+  out_cpu.has_velocity = false;
+  out_cpu.is_sparse_packed = true;
+  out_cpu.cached_src = cached_entry;
+
+  const float4x4 grid_to_world = object_to_world * cached_entry->grid_to_obj;
+  out_cpu.world_to_grid = math::invert(grid_to_world);
+  out_cpu.grid_to_prev_world = prev_object_to_world * cached_entry->grid_to_obj;
+
+  out_rec = {};
+  out_rec.world_to_grid = out_cpu.world_to_grid;
+  out_rec.grid_to_prev_world = out_cpu.grid_to_prev_world;
+  out_rec.grid_dims_vox = float4(float(cached_entry->dims.x),
+                                 float(cached_entry->dims.y),
+                                 float(cached_entry->dims.z),
+                                 cached_entry->voxel_size);
+  const float g1 = std::clamp(shader_meta.anisotropy, -0.85f, 0.85f);
+  out_rec.scatter_g1 = float4(shader_meta.scatter_rgb, g1);
+  out_rec.absorb_g2 = float4(shader_meta.absorb_rgb, g1);
+  out_rec.emission_bb = float4(shader_meta.emission_rgb, shader_meta.blackbody_intensity);
+  const float temp_scale = (cached_entry->max_t > 10.0f) ?
+                               1.0f :
+                               std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f);
+  out_rec.bb_tint_temp = float4(shader_meta.blackbody_tint, temp_scale);
+  out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, 0.0f);
+  if (cached_entry->proc_em_linked) {
+    out_rec.link_pad.z = PT_VDB_FLAG_EMIT_USE_FLAME;
+  }
+  return true;
+#endif
 }
 
 void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
@@ -1283,7 +1809,8 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
         rec.scatter_g1.z + rec.absorb_g2.z);
     ind_hash = hash_bytes(ind_hash, &max_ext, sizeof(float));
     ind_hash = hash_bytes(ind_hash, &rec.phase_soot.y, sizeof(float));
-    ind_hash = hash_bytes(ind_hash, &rec.emission_bb.w, sizeof(float));
+    ind_hash = hash_bytes(ind_hash, &rec.emission_bb, sizeof(float4));
+    ind_hash = hash_bytes(ind_hash, &rec.link_pad.z, sizeof(uint));
   }
   ind_hash ^= atlas_hash;
 
@@ -1398,7 +1925,12 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
             math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
             rec.scatter_g1.z + rec.absorb_g2.z);
         const float sig_maj = bc.max_d * max_ext + bc.max_f * rec.phase_soot.y;
-        const float em_maj = bc.max_f + bc.max_t * rec.emission_bb.w;
+        const float max_em_rgb = math::max(
+            rec.emission_bb.x, math::max(rec.emission_bb.y, rec.emission_bb.z));
+        const float em_mask_max = ((rec.link_pad.z & PT_VDB_FLAG_EMIT_USE_FLAME) != 0u) ?
+                                      bc.max_f :
+                                      std::max(bc.max_d, bc.max_f);
+        const float em_maj = em_mask_max * max_em_rgb + bc.max_t * rec.emission_bb.w;
         if (sig_maj <= 1e-4f && em_maj <= 1e-4f) {
           continue;
         }
@@ -1551,7 +2083,7 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
                 }
               }
             }
-            else {
+            else if (src_g.smoke_only) {
               const uint16_t *src = src_g.sparse_atlas_r16.data() + size_t(bc.sparse_idx) * 1728u;
               for (int lz = 0; lz < 12; lz++) {
                 for (int ly = 0; ly < 12; ly++) {
@@ -1561,6 +2093,22 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
                       size_t(bx_a * 12);
                   const size_t src_row = (size_t(lz) * 12u + size_t(ly)) * 12u;
                   std::copy_n(src + src_row, 12u, scratch_atlas_r16_.data() + dst_row);
+                }
+              }
+            }
+            else {
+              /* 源 VDB/程序化网格分配了 VolHalf4 但全场景火焰/温度均<=1e-6 时，从 x 通道提取密度 */
+              const VolHalf4 *src = src_g.sparse_atlas.data() + size_t(bc.sparse_idx) * 1728u;
+              for (int lz = 0; lz < 12; lz++) {
+                for (int ly = 0; ly < 12; ly++) {
+                  const size_t dst_row =
+                      (size_t(bz_a * 12 + lz) * size_t(upload_dims.y) + size_t(by_a * 12 + ly)) *
+                          size_t(upload_dims.x) +
+                      size_t(bx_a * 12);
+                  const size_t src_row = (size_t(lz) * 12u + size_t(ly)) * 12u;
+                  for (int lx = 0; lx < 12; lx++) {
+                    scratch_atlas_r16_[dst_row + lx] = src[src_row + lx].x;
+                  }
                 }
               }
             }
