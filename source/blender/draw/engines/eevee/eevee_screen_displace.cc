@@ -16,51 +16,39 @@ void DeferredLayer::resolve_screen_displace(int2 extent, gpu::Texture *field, gp
   GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_UPDATE);
   GPU_texture_copy(snapshot, buffers.combined_tx);
 
+  TextureFromPool warped_tx = {"NPR Screen Displace Warped"};
+  const eGPUTextureUsage warped_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                       GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                       GPU_TEXTURE_USAGE_ATOMIC;
+  warped_tx.acquire_2d(extent, gpu::TextureFormat::UINT_32, warped_usage);
+  warped_tx.clear(uint4(0u));
+
   const int2 tiles = math::divide_ceil(extent, int2(16));
-  const int count = ceil_to_multiple_u(tiles.x * tiles.y, 4);
-  draw::StorageArrayBuffer<uint, 4, true> flags("Displace.TileFlags");
-  draw::StorageArrayBuffer<uint, 4, true> edges("Displace.EdgeBits");
-  draw::StorageArrayBuffer<uint, 4, true> active("Displace.ActiveTiles");
-  DispatchIndirectBuf dispatch("Displace.Dispatch");
-  flags.resize(count);
-  edges.resize(count * 8);
-  active.resize(count);
-  flags.clear_to_zero();
-  dispatch.clear_to_zero();
 
   PassSimple pass("Screen Displace");
   pass.init();
-  pass.barrier(GPU_BARRIER_BUFFER_UPDATE | GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-  pass.shader_set(inst_.shaders.static_shader_get(SCREEN_DISPLACE_CLASSIFY));
+  pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+               GPU_BARRIER_TEXTURE_UPDATE);
+  pass.shader_set(inst_.shaders.static_shader_get(SCREEN_DISPLACE_SCATTER));
   pass.bind_texture("displacement_tx", field);
   pass.bind_texture("instance_tx", &buffers.hwrt_receiver_id_tx);
-  pass.bind_ssbo("tile_flags", &flags);
-  pass.bind_ssbo("edge_bits", &edges);
+  pass.bind_texture("depth_tx", &buffers.depth_tx);
+  pass.bind_image("warped_img", &warped_tx);
   pass.dispatch(int3(tiles, 1));
-  pass.barrier(GPU_BARRIER_SHADER_STORAGE);
-
-  pass.shader_set(inst_.shaders.static_shader_get(SCREEN_DISPLACE_COMPACT));
-  pass.push_constant("tile_count", tiles);
-  pass.bind_ssbo("tile_flags", &flags);
-  pass.bind_ssbo("active_tiles", &active);
-  pass.bind_ssbo("dispatch_args", &dispatch);
-  pass.dispatch(int3(math::divide_ceil(tiles, int2(8)), 1));
-  pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND);
+  pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
 
   pass.shader_set(inst_.shaders.static_shader_get(SCREEN_DISPLACE_RESOLVE));
   pass.bind_texture("displacement_tx", field);
   pass.bind_texture("instance_tx", &buffers.hwrt_receiver_id_tx);
   pass.bind_texture("color_tx", snapshot);
   pass.bind_texture("depth_tx", &buffers.depth_tx);
+  pass.bind_image("warped_img", &warped_tx);
   pass.bind_image("combined_img", &buffers.combined_tx);
-  pass.bind_ssbo("tile_flags", &flags);
-  pass.bind_ssbo("edge_bits", &edges);
-  pass.bind_ssbo("active_tiles", &active);
-  pass.bind_ssbo("dispatch_args", &dispatch);
-  pass.dispatch(dispatch);
+  pass.dispatch(int3(tiles, 1));
   pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
                GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_FRAMEBUFFER);
   inst_.manager->submit(pass);
+  warped_tx.release();
 }
 
 }  // namespace blender::eevee

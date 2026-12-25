@@ -32,7 +32,7 @@ class VKRTComputePipelineCache {
 };
 
 class VKRTPipeline : public RTPipeline {
-  static constexpr uint32_t kRingSize = 8;
+  static constexpr uint32_t kRingSize = 32;
 
   std::shared_ptr<VKRTProgram> program_;
   VkDescriptorPool vk_desc_pool_ = VK_NULL_HANDLE;

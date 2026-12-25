@@ -129,6 +129,7 @@ gpu::Texture *DlssSrModule::process(gpu::Texture *color, gpu::Texture *outline, 
   if (!active_) {
     return nullptr;
   }
+  ScopedTelemetrySample dlss_sr_sample(inst_.telemetry, TelemetryStageId::PostDLSSSR);
   const char *failure = std::getenv("BLENDER_DLSS_SR_TEST_FAILURE");
   if (failure && STREQ(failure, "after_first_sample") && evaluated_samples_ == 1) {
     failed_ = true;

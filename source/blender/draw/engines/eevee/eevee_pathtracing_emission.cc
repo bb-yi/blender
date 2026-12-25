@@ -142,6 +142,8 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
                                      float((vis_mask & PT_RAY_GLOSSY) != 0),
                                      1.0f,
                                      float((vis_mask & PT_RAY_TRANSMISSION) != 0));
+    record.excluded_shadow_sets = light.excluded_shadow_sets;
+    record.excluded_light_sets = light.excluded_light_sets;
     emissive_lights_[light.start + written++] = record;
   };
   if (draws == light.count) {
@@ -239,6 +241,8 @@ void PathTracingModule::cluster_mesh_lights(const uint inst_em_start, const uint
       /* The analytical light offset is added in end_sync(). */
       crec.spot_flags = float4(float(inst_em_start + c_off), float(cnt), area_sum, dir_strength);
       crec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+      crec.excluded_shadow_sets = emissive_lights_[inst_em_start + c_off].excluded_shadow_sets;
+      crec.excluded_light_sets = emissive_lights_[inst_em_start + c_off].excluded_light_sets;
       emissive_clusters_.append(crec);
       emissive_cluster_bounds_.append(LocalLightBounds{
           bmin, bmax, center, cone_axis, flux_sum, uint(emissive_clusters_.size() - 1)});

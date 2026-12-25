@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "BLI_span.hh"
@@ -166,6 +167,30 @@ enum class TelemetryStageId : uint8_t {
   NPRGraphWork,
   MainDeferredHardwareShadows,
   MainDeferredPathTracing,
+  PTSyncBegin,
+  PTSyncBLAS,
+  PTSyncTLAS,
+  PTSyncCompact,
+  PTSyncUpload,
+  PTSyncMaterialsLights,
+  PTSyncVolumes,
+  PTSurfaceEval,
+  PTLightShaders,
+  PTCaustics,
+  PTGBufferUnpack,
+  PTReGIR,
+  PTNEEAT,
+  PTSharcTrain,
+  PTSharcResolve,
+  PTTrace,
+  PTRPTE,
+  PTDenoiseDLSSRR,
+  PTDenoiseNRD,
+  PTResolveComponents,
+  PTComposite,
+  PTRefractionLayer,
+  PostDLSSSR,
+  PostDLSS5,
   Count,
 };
 
@@ -195,6 +220,7 @@ struct TelemetryScopeNode {
   TelemetryStageId stage = TelemetryStageId::Count;
   std::string subject;
   double gpu_ms = 0.0;
+  double average_gpu_ms = 0.0;
   int gpu_calls = 0;
   double cpu_ms = 0.0;
   /* Average of this exact root-to-node scope path over the active history window. */
@@ -283,6 +309,13 @@ struct TelemetryFrameRecord {
   uint64_t depsgraph_eval_serial = 0;
   double total_cpu_ms = 0.0;
   double average_total_cpu_ms = 0.0;
+  double total_gpu_ms = 0.0;
+  bool has_gpu_timings = false;
+  bool gpu_timings_strict = false;
+  std::string pt_backend;
+  std::string pt_denoiser;
+  std::string pt_res_scale;
+  int pt_spp = 1;
   std::array<double, int(TelemetryStageId::Count)> average_stage_values = {};
   double draw_sync_ms = 0.0;
   double draw_submission_ms = 0.0;
@@ -337,6 +370,21 @@ struct TelemetrySourceState {
   std::string render_view_name;
   uint64_t render_run_id = 0;
   bool closed = false;
+  struct PendingGpuInterval {
+    std::string scope_path;
+    int begin = -1;
+    int end = -1;
+  };
+  struct PendingGpuFrame {
+    std::unique_ptr<gpu::TimestampPool> pool;
+    Vector<PendingGpuInterval> intervals;
+    int age = 0;
+    bool strict = false;
+  };
+  Vector<PendingGpuFrame> pending_gpu_frames;
+  std::unordered_map<std::string, std::pair<double, int>> last_resolved_gpu;
+  std::unordered_map<std::string, Vector<double>> gpu_history;
+  bool last_gpu_strict = false;
 };
 
 class TelemetryModule {
@@ -353,6 +401,7 @@ class TelemetryModule {
   TelemetryFrameRecord current_frame_;
   std::unique_ptr<gpu::TimestampPool> gpu_queries_;
   int gpu_frame_begin_ = -1;
+  bool gpu_strict_ = false;
   struct GpuInterval { int node, begin, end; };
   Vector<GpuInterval> gpu_intervals_;
   Vector<int> scope_stack_;
@@ -448,6 +497,8 @@ class TelemetryModule {
   std::array<double, int(TelemetryStageId::Count)> averaged_stage_values(
       TelemetryRuntimeMode mode) const;
   bool use_time_sort() const;
+  bool gpu_timings_enabled() const;
+  bool gpu_strict_enabled() const;
   bool viewport_publish_paused() const;
   Vector<int> sorted_stage_indices(const TelemetryFrameRecord &record) const;
   std::string format_shadow_lights_report(const TelemetryFrameRecord &record) const;

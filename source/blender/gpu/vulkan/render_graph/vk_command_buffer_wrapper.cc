@@ -323,12 +323,14 @@ void VKCommandBufferWrapper::begin_rendering(const VkRenderingInfo *p_rendering_
 {
   BLI_assert(functions->vkCmdBeginRenderingKHR);
   functions->vkCmdBeginRenderingKHR(vk_command_buffer_, p_rendering_info);
+  in_rendering_ = true;
 }
 
 void VKCommandBufferWrapper::end_rendering()
 {
   BLI_assert(functions->vkCmdEndRenderingKHR);
   functions->vkCmdEndRenderingKHR(vk_command_buffer_);
+  in_rendering_ = false;
 }
 
 void VKCommandBufferWrapper::begin_query(VkQueryPool vk_query_pool,
@@ -344,8 +346,23 @@ void VKCommandBufferWrapper::end_query(VkQueryPool vk_query_pool, uint32_t query
   functions->vkCmdEndQuery(vk_command_buffer_, vk_query_pool, query_index);
 }
 
-void VKCommandBufferWrapper::write_timestamp(VkQueryPool pool, uint32_t index)
+void VKCommandBufferWrapper::write_timestamp(VkQueryPool pool, uint32_t index, bool serialize)
 {
+  if (serialize && !in_rendering_) {
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    functions->vkCmdPipelineBarrier(vk_command_buffer_,
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    0,
+                                    1,
+                                    &barrier,
+                                    0,
+                                    nullptr,
+                                    0,
+                                    nullptr);
+  }
   functions->vkCmdWriteTimestamp(vk_command_buffer_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index);
 }
 

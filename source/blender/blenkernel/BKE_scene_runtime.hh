@@ -78,6 +78,8 @@ struct SceneEeveePerformanceNode {
   double average_ms = 0.0;
   double self_ms = 0.0;
   double gpu_ms = 0.0;
+  double average_gpu_ms = 0.0;
+  double self_gpu_ms = 0.0;
   int gpu_calls = 0;
   int calls = 0;
   bool active = false;
@@ -111,6 +113,13 @@ struct SceneEeveePerformanceSnapshot {
   /* Monotonic depsgraph evaluation serial, not a count of updated IDs. */
   uint64_t depsgraph_eval_serial = 0;
   double total_cpu_ms = 0.0;
+  double total_gpu_ms = 0.0;
+  bool has_gpu_timings = false;
+  bool gpu_timings_strict = false;
+  std::string pt_backend;
+  std::string pt_denoiser;
+  std::string pt_res_scale;
+  int pt_spp = 1;
   double draw_sync_ms = 0.0;
   double draw_submission_ms = 0.0;
   /* CPU spent finalizing telemetry history/scope accounting after the measured draw boundary.
@@ -170,6 +179,41 @@ struct SceneEeveePerformanceRuntime {
   std::string dlss5_render_status;
   std::string dlss_sr_viewport_status;
   std::string dlss_sr_render_status;
+  std::string pt_active_tracing_backend;
+  std::string pt_active_denoiser_backend;
+  std::string pt_active_res_scale;
+
+  bool pt_auto_status_publish(std::string tracing, std::string denoiser, std::string scale)
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    const bool changed = (pt_active_tracing_backend != tracing) ||
+                         (pt_active_denoiser_backend != denoiser) ||
+                         (pt_active_res_scale != scale);
+    if (changed) {
+      pt_active_tracing_backend = std::move(tracing);
+      pt_active_denoiser_backend = std::move(denoiser);
+      pt_active_res_scale = std::move(scale);
+    }
+    return changed;
+  }
+
+  std::string pt_active_tracing_backend_get() const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    return pt_active_tracing_backend;
+  }
+
+  std::string pt_active_denoiser_backend_get() const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    return pt_active_denoiser_backend;
+  }
+
+  std::string pt_active_res_scale_get() const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    return pt_active_res_scale;
+  }
 
   void dlss_sr_status_publish(bool viewport, std::string status)
   {

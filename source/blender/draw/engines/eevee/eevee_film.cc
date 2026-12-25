@@ -68,7 +68,7 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
           &inst_.view_layer->aovs, inst_.v3d->shading.aov_name, offsetof(ViewLayerAOV, name)));
 
       /* AOV found in view layer. */
-      if (aov) {
+      if (aov && (aov->flag & AOV_CONFLICT) == 0) {
         aovs.append(aov);
         aovs_info.display_id = 0;
         aovs_info.display_is_value = (aov->type == AOV_TYPE_VALUE);
@@ -84,8 +84,11 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
 
     if (request_all_viewport_aovs || request_filter_aovs || inst_.is_viewport_compositor_used) {
       for (ViewLayerAOV &aov : inst_.view_layer->aovs) {
+        if ((aov.flag & AOV_CONFLICT) != 0) {
+          continue;
+        }
         /* Already added as a display pass. No need to add again. */
-        if (!aovs.is_empty() && aovs.last() == &aov) {
+        if (aovs.contains(&aov)) {
           continue;
         }
 
@@ -737,6 +740,15 @@ void Film::init(const int2 &extent, const rcti *output_rect)
 
     data_.aov_color_id = data_.color_len;
     data_.aov_value_id = data_.value_len;
+
+    if (inst_.is_viewport() && inst_.v3d->shading.render_pass == EEVEE_RENDER_PASS_AOV &&
+        aovs_info.display_id >= 0)
+    {
+      data_.display_id = aovs_info.display_id +
+                         (aovs_info.display_is_value ? data_.aov_value_id : data_.aov_color_id);
+      data_.display_storage_type = aovs_info.display_is_value ? PASS_STORAGE_VALUE :
+                                                                PASS_STORAGE_COLOR;
+    }
 
     data_.aov_color_len = aovs_info.color_len;
     data_.aov_value_len = aovs_info.value_len;
@@ -1402,6 +1414,7 @@ gpu::Texture *Film::process_dlss(View &view, Instance &guides)
   const int2 guide_film_extent = guides.film.film_extent_get();
   const float2 ratio = viewport && data_.sr_active ? data_.sr_render_ratio :
                                                      float2(guide_film_extent) / float2(extent);
+  ScopedTelemetrySample dlss5_sample(inst_.telemetry, TelemetryStageId::PostDLSS5);
   gpu::Texture *output = inst_.dlss5.process(
       {color,
        color,

@@ -195,11 +195,15 @@ static void profiler_node_json(io::serialize::DictionaryValue &dict,
   dict.append_double("self_ms", node.self_ms);
   dict.append_int("calls", node.calls);
   dict.append_int("gpu_calls", node.gpu_calls);
-  if (node.gpu_calls == node.calls && node.gpu_calls > 0) {
+  if (node.gpu_calls > 0) {
     dict.append_double("gpu_ms", node.gpu_ms);
+    dict.append_double("average_gpu_ms", node.average_gpu_ms);
+    dict.append_double("self_gpu_ms", node.self_gpu_ms);
   }
   else {
     dict.append("gpu_ms", std::make_shared<io::serialize::NullValue>());
+    dict.append("average_gpu_ms", std::make_shared<io::serialize::NullValue>());
+    dict.append("self_gpu_ms", std::make_shared<io::serialize::NullValue>());
   }
   auto children = dict.append_array("children");
   for (const auto &child : node.children) {

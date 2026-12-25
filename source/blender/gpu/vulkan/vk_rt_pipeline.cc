@@ -83,12 +83,15 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
                               VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
   pre_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                               VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+  const VkPipelineStageFlags rt_stage = (p->cmd_trace_rays != nullptr) ?
+                                            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR :
+                                            0;
   funcs.vkCmdPipelineBarrier(
       vk_cmd,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | rt_stage,
       dst_stage,
       0,
       1,
@@ -123,7 +126,7 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   funcs.vkCmdPipelineBarrier(
       vk_cmd,
       dst_stage,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | rt_stage,
       0,
       1,
       &post_barrier,

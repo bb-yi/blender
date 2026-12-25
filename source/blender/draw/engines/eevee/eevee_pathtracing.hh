@@ -344,9 +344,13 @@ class PathTracingModule {
 
   /* SER (RayGen + HitObject + ReorderThread) 后端；不支持时走同一套 Slang 源码编译的 Compute RayQuery。 */
   gpu::RTPipeline *rt_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_ser_surface_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_ser_simple_vol_pipeline_ = nullptr;
   gpu::RTPipeline *rt_compute_pipeline_ = nullptr;
   gpu::RTPipeline *rt_surface_pipeline_ = nullptr;
+  gpu::RTPipeline *rt_simple_vol_pipeline_ = nullptr;
   gpu::RTPipeline *rt_shadow_pipeline_ = nullptr;
+  std::unique_ptr<draw::UniformBuffer<PathTracingData>> sub_data_bufs_[16];
   struct ForwardCasterEntry {
     uint4 identity;
     float4 uv_x;
@@ -366,6 +370,10 @@ class PathTracingModule {
   int pt_shadow_dispatch_slot_ = 0;
   draw::StorageArrayBuffer<ForwardCasterEntry, 1> pt_forward_casters_buf_{"PTForwardCastersBuf"};
   draw::StorageArrayBuffer<ForwardProxyEntry, 1> pt_forward_proxies_buf_{"PTForwardProxiesBuf"};
+  draw::StorageArrayBuffer<float2, 2> pt_forward_uvs_buf_{"PTForwardShadowUVs"};
+  draw::StorageArrayBuffer<uint32_t, 4> pt_forward_alpha_buf_{"PTForwardShadowAlpha"};
+  bool pt_forward_has_alpha_ = false;
+  bool pt_forward_unsupported_alpha_ = false;
   draw::StorageArrayBuffer<uint, 4> pt_forward_dummy_u32_buf_{"PTForwardDummyU32Buf"};
   draw::StorageArrayBuffer<uint4, 4> pt_forward_dummy_surf_buf_{"PTForwardDummySurfBuf"};
   draw::Texture pt_shadow_dummy_2d_tx_{"PTShadowDummy2D"};
@@ -445,6 +453,8 @@ class PathTracingModule {
   struct MeshLightInstance {
     uint instance_id;
     Vector<MeshLightSlot, 1> slots;
+    uint2 excluded_shadow_sets = uint2(0u);
+    uint2 excluded_light_sets = uint2(0u);
     uint count = 0;
     uint start = 0;
     uint draws = 0;
@@ -479,6 +489,7 @@ class PathTracingModule {
   /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
   bool has_transparent_shadows_ = false;
   bool has_shadow_catcher_ = false;
+  bool has_light_linking_ = false;
 
   DeviceStorageBuffer<uint4> caustic_buf_{"PathTracingCausticBuf"};
   bool caustic_buf_initialized_ = false;
@@ -639,6 +650,10 @@ class PathTracingModule {
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
   bool can_use_pt_hardware_shadows() const;
+  bool has_unsupported_forward_shadow_alpha() const
+  {
+    return pt_forward_unsupported_alpha_;
+  }
   bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
   bool render_hardware_shadows(draw::View &view,
                                gpu::Texture *depth_tx,
@@ -715,6 +730,7 @@ class PathTracingModule {
     gpu::RTPipeline *&pipeline;
   };
   bool use_surface_shader() const;
+  bool use_simple_vol_shader() const;
   bool use_ser_pipeline() const;
   ComputeShader trace_compute_shader();
   bool request_viewport_pipelines();

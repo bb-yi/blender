@@ -24,6 +24,20 @@ bool in_front(float depth, float other_depth)
   return depth > other_depth + max(1e-7f, other_depth * 1e-5f);
 }
 
+bool depth_continuous(float a, float b)
+{
+  return abs(a - b) <= max(a, b) * 0.02f + 1e-4f;
+}
+
+void unpack_warp(uint entry, out uint z_key, out bool is_quad, out int2 delta)
+{
+  z_key = entry >> 15u;
+  is_quad = ((entry >> 14u) & 1u) != 0u;
+  int dx = int((entry >> 7u) & 0x7fu) - 64;
+  int dy = int(entry & 0x7fu) - 64;
+  delta = int2(dx, dy);
+}
+
 /* Sample in pixel-center coordinates. Normalize within one instance, retaining the fraction
  * covered by that instance for silhouette antialiasing. Combined alpha is transmittance. */
 float4 sample_owner(float2 q, uint owner, int2 extent, out float coverage)
@@ -65,105 +79,169 @@ float4 fill_background(int2 p, float4 field, uint owner, float depth, int2 exten
   return fallback;
 }
 
+float tri_edge(float2 a, float2 b, float2 p)
+{
+  return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+bool solve_tri_bary(float2 a, float2 b, float2 c, float2 p, out float3 bary)
+{
+  float area = tri_edge(a, b, c);
+  if (abs(area) < 1e-5f) {
+    bary = float3(0.0f);
+    return false;
+  }
+  float inv_a = 1.0f / area;
+  bary = float3(tri_edge(b, c, p) * inv_a, tri_edge(c, a, p) * inv_a, tri_edge(a, b, p) * inv_a);
+  return all(greaterThanEqual(bary, float3(-1e-3f)));
+}
+
+/* Reconstruct exact continuous source UV inside a scattered 2x2 micro-quad. */
+float2 solve_quad_uv(int2 q_cell, float2 p)
+{
+  float2 w00 = float2(q_cell) + texelFetch(displacement_tx, q_cell, 0).xy;
+  float2 w10 = float2(q_cell + int2(1, 0)) + texelFetch(displacement_tx, q_cell + int2(1, 0), 0).xy;
+  float2 w01 = float2(q_cell + int2(0, 1)) + texelFetch(displacement_tx, q_cell + int2(0, 1), 0).xy;
+  float2 w11 = float2(q_cell + int2(1, 1)) + texelFetch(displacement_tx, q_cell + int2(1, 1), 0).xy;
+
+  float3 b;
+  if (solve_tri_bary(w00, w10, w11, p, b)) {
+    return clamp(b.y * float2(1.0f, 0.0f) + b.z * float2(1.0f, 1.0f), float2(0.0f), float2(1.0f));
+  }
+  if (solve_tri_bary(w00, w11, w01, p, b)) {
+    return clamp(b.y * float2(1.0f, 1.0f) + b.z * float2(0.0f, 1.0f), float2(0.0f), float2(1.0f));
+  }
+  /* Fallback if numerical tie lands slightly outside both triangles. */
+  return clamp(p - w00, float2(0.0f), float2(1.0f));
+}
+
+/* Fill isolated 1-px cracks created when steep noise gradients split adjacent quads. */
+bool try_hole_fill(int2 p, int2 extent, out uint out_packed)
+{
+  out_packed = 0u;
+  const int2 pairs_a[2] = int2[2](int2(-1, 0), int2(0, -1));
+  const int2 pairs_b[2] = int2[2](int2(1, 0), int2(0, 1));
+  uint best_z = 0u;
+  for (int i = 0; i < 2; i++) {
+    int2 pa = p + pairs_a[i];
+    int2 pb = p + pairs_b[i];
+    if (!on_screen(pa, extent) || !on_screen(pb, extent)) {
+      continue;
+    }
+    uint wa = imageLoad(warped_img, pa).x;
+    uint wb = imageLoad(warped_img, pb).x;
+    if (wa == 0u || wb == 0u) {
+      continue;
+    }
+    uint za, zb;
+    bool qa, qb;
+    int2 da, db;
+    unpack_warp(wa, za, qa, da);
+    unpack_warp(wb, zb, qb, db);
+    int2 cell_a = pa + da;
+    int2 cell_b = pb + db;
+    if (!on_screen(cell_a, extent) || !on_screen(cell_b, extent)) {
+      continue;
+    }
+    uint oa = owner_at(cell_a);
+    uint ob = owner_at(cell_b);
+    if (oa == background_id || oa != ob) {
+      continue;
+    }
+    float depth_a = texelFetch(depth_tx, cell_a, 0).x;
+    float depth_b = texelFetch(depth_tx, cell_b, 0).x;
+    if (!depth_continuous(depth_a, depth_b)) {
+      continue;
+    }
+    /* Adopt the closer neighbor's source cell with delta adjusted to p. */
+    if (za >= zb && za > best_z) {
+      int2 nd = cell_a - p;
+      out_packed = (za << 15u) | ((qa ? 1u : 0u) << 14u) |
+                   (uint(clamp(nd.x + 64, 0, 127)) << 7u) | uint(clamp(nd.y + 64, 0, 127));
+      best_z = za;
+    }
+    else if (zb > za && zb > best_z) {
+      int2 nd = cell_b - p;
+      out_packed = (zb << 15u) | ((qb ? 1u : 0u) << 14u) |
+                   (uint(clamp(nd.x + 64, 0, 127)) << 7u) | uint(clamp(nd.y + 64, 0, 127));
+      best_z = zb;
+    }
+  }
+  return best_z > 0u;
+}
+
 void main()
 {
-  uint slot = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
-  if (slot >= dispatch_args[3]) {
-    return;
-  }
   int2 extent = textureSize(color_tx, 0);
-  int columns = (extent.x + 15) / 16;
-  int index = int(active_tiles[slot]);
-  int2 tile = int2(index % columns, index / columns);
-  int2 p = tile * 16 + int2(gl_LocalInvocationID.xy);
+  int2 p = int2(gl_GlobalInvocationID.xy);
   if (!on_screen(p, extent)) {
     return;
   }
 
+  uint entry = imageLoad(warped_img, p).x;
   float4 field = texelFetch(displacement_tx, p, 0);
-  uint sources = tile_flags[index] & 0x1ffffffu;
   bool displaced = any(notEqual(field.xy, float2(0.0f)));
-  if (!displaced && sources == 0u) {
+  if (entry == 0u && !displaced) {
     return;
   }
+
   uint owner = owner_at(p);
   float depth = texelFetch(depth_tx, p, 0).x;
-  float4 result = texelFetch(color_tx, p, 0);
-  if (displaced && owner != background_id) {
-    float coverage;
-    float4 color = sample_owner(float2(p) - field.xy, owner, extent, coverage);
-    if (field.z > 0.0f && coverage < 0.99999f) {
-      result = mix(fill_background(p, field, owner, depth, extent, result), color, coverage);
-    }
-    else if (coverage > 0.0f) {
-      result = color;
+  float4 base_color = texelFetch(color_tx, p, 0);
+
+  if (entry == 0u) {
+    uint filled;
+    if (try_hole_fill(p, extent, filled)) {
+      entry = filled;
     }
   }
 
-  /* Only consider edges that can carry this pixel back into their own instance. A nearer
-   * edge pointing away from the pixel must not hide another valid source. */
-  float best_depth = -1.0f;
-  float best_dist = 0.0f;
-  uint best_owner = background_id;
-  float2 best_q = float2(0.0f);
-  while (sources != 0u) {
-    int bit = findLSB(sources);
-    sources &= sources - 1u;
-    int2 src = tile + int2(bit % 5, bit / 5) - 2;
-    int start = (src.y * columns + src.x) * 8;
-    for (int row = 0; row < 8; row++) {
-      uint edges = edge_bits[start + row];
-      while (edges != 0u) {
-        int lane = findLSB(edges);
-        edges &= edges - 1u;
-        int2 seed = src * 16 + int2(lane & 15, row * 2 + (lane >> 4));
-        uint candidate = owner_at(seed);
-        if (candidate == owner) {
-          continue;
+  bool moved_away = (owner != background_id && field.z > 0.0f && displaced);
+
+  if (entry != 0u) {
+    uint z_key;
+    bool is_quad;
+    int2 delta;
+    unpack_warp(entry, z_key, is_quad, delta);
+    int2 q_cell = p + delta;
+    if (on_screen(q_cell, extent)) {
+      uint src_owner = owner_at(q_cell);
+      if (src_owner != background_id) {
+        float2 src_q;
+        if (is_quad && on_screen(q_cell + int2(1, 1), extent)) {
+          src_q = float2(q_cell) + solve_quad_uv(q_cell, float2(p));
         }
-        float4 edge = texelFetch(displacement_tx, seed, 0);
-        float2 offset = float2(p - seed);
-        float dist = dot(offset, offset);
-        if (dist > dot(edge.xy, edge.xy) + 2.0f * length(edge.xy) + 1.0f ||
-            dot(edge.xy, offset) <= 0.0f)
-        {
-          continue;
+        else {
+          src_q = float2(p) - texelFetch(displacement_tx, q_cell, 0).xy;
         }
-        float2 q = float2(p) - edge.xy;
-        int2 tap = int2(floor(q + 0.5f));
-        if (!on_screen(tap, extent)) {
-          continue;
+        float coverage;
+        float4 fg = sample_owner(src_q, src_owner, extent, coverage);
+        if (coverage >= 0.99999f) {
+          imageStore(combined_img, p, fg);
+          return;
         }
-        if (owner_at(tap) != candidate) {
-          /* Fractional coverage can reach one pixel beyond the nearest sample. */
-          float fraction;
-          sample_owner(q, candidate, extent, fraction);
-          if (fraction == 0.0f) {
-            continue;
-          }
-          tap = seed;
-        }
-        float z = texelFetch(depth_tx, tap, 0).x;
-        if (edge.w > 0.0f && owner != background_id && in_front(depth, z)) {
-          continue;
-        }
-        if (z > best_depth || (z == best_depth &&
-            (dist < best_dist || (dist == best_dist && candidate < best_owner))))
-        {
-          best_depth = z;
-          best_dist = dist;
-          best_owner = candidate;
-          best_q = q;
+        if (coverage > 0.0f) {
+          float4 bg = moved_away ? fill_background(p, field, owner, depth, extent, base_color) :
+                                   base_color;
+          imageStore(combined_img, p, mix(bg, fg, coverage));
+          return;
         }
       }
     }
   }
-  if (best_owner != background_id) {
-    float coverage;
-    float4 color = sample_owner(best_q, best_owner, extent, coverage);
-    result = mix(result, color, coverage);
+
+  /* Genuinely uncovered pixel that moved away under Affect Silhouette. */
+  if (moved_away) {
+    imageStore(combined_img, p, fill_background(p, field, owner, depth, extent, base_color));
+    return;
   }
-  if (displaced || best_owner != background_id) {
-    imageStore(combined_img, p, result);
+
+  /* Interior-only mode (Affect Silhouette disabled, field.z <= 0). */
+  if (displaced && owner != background_id && field.z <= 0.0f) {
+    float coverage;
+    float4 color = sample_owner(float2(p) - field.xy, owner, extent, coverage);
+    if (coverage > 0.0f) {
+      imageStore(combined_img, p, color);
+    }
   }
 }

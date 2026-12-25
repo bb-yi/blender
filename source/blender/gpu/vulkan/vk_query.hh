@@ -32,9 +32,10 @@ class VKQueryPool : public QueryPool {
   void begin_query() override;
   void end_query() override;
   void get_occlusion_result(MutableSpan<uint32_t> r_values) override;
-  int timestamp_write() override;
-  void timestamp_resolve() override;
+  int timestamp_write(bool serialize = false) override;
+  void timestamp_resolve(bool wait = false) override;
   bool timestamp_duration(int begin, int end, double &ms) const override;
+  bool timestamp_is_ready() const override;
 
  private:
   uint32_t query_index_in_pool() const;

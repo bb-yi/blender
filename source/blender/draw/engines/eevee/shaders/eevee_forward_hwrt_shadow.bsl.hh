@@ -88,7 +88,11 @@ struct HardwareTriangleScene {
   float opacity(ForwardShadowCaster caster, uint primitive, float2 barycentric) const
   {
     const uint corner = caster.identity.z + primitive * 3u;
-    const float2 uv = this->hardware_scene_uvs[corner] * (1.0f - barycentric.x - barycentric.y) +
+    const float2 uv0 = this->hardware_scene_uvs[corner];
+    if (uv0.x > 1.0e29f) {
+      return 1.0f;
+    }
+    const float2 uv = uv0 * (1.0f - barycentric.x - barycentric.y) +
                       this->hardware_scene_uvs[corner + 1u] * barycentric.x +
                       this->hardware_scene_uvs[corner + 2u] * barycentric.y;
     const float2 mapped = float2(dot(caster.uv_x.xyz, float3(uv, 1.0f)),

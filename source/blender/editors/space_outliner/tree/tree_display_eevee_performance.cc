@@ -741,28 +741,63 @@ SnapshotNodeMetrics snapshot_node_metrics(const bke::SceneEeveePerformanceNode &
   return metrics;
 }
 
+struct SnapshotDisplayOpts {
+  bool per_sample = false;
+  double root_gpu_ms = 0.0;
+  double sample_divisor = 1.0;
+};
+
+std::string format_ms_2(const double value)
+{
+  std::ostringstream stream;
+  stream << std::fixed << std::setprecision(2) << value;
+  return stream.str();
+}
+
 std::string snapshot_node_label(const bke::SceneEeveePerformanceNode &node,
-                                SnapshotNodeMetricsCache &cache)
+                                SnapshotNodeMetricsCache &cache,
+                                const SnapshotDisplayOpts &opts = {})
 {
   const SnapshotNodeMetrics metrics = snapshot_node_metrics(node, cache);
   std::string label = node.label;
   if (!metrics.ran) {
-    label += " (Not Run";
-    return label + ")";
+    return label + "  |  Not Run";
   }
 
-  label += " (" + format_ms(metrics.current_ms) + " ms";
-  if (!metrics.ran_directly) {
-    label += " aggregate";
+  const double div = (opts.per_sample && opts.sample_divisor > 1.0) ? opts.sample_divisor : 1.0;
+  const char *unit = (opts.per_sample && opts.sample_divisor > 1.0) ? "ms/s" : "ms";
+  std::ostringstream out;
+  out << std::left << std::setw(28) << label;
+  if (node.gpu_calls > 0) {
+    const double g = node.gpu_ms / div;
+    out << " | GPU " << std::right << std::setw(7) << format_ms_2(g) << " " << unit;
+    if (opts.root_gpu_ms > 0.001) {
+      const double pct = std::min(100.0, (node.gpu_ms / opts.root_gpu_ms) * 100.0);
+      out << " (" << std::setw(4) << std::fixed << std::setprecision(1) << pct << "%)";
+    }
+    if (node.self_gpu_ms > 0.01 && !node.children.empty()) {
+      out << "  [self " << format_ms_2(node.self_gpu_ms / div) << "]";
+    }
+    if (node.gpu_calls != node.calls) {
+      out << "  [" << node.gpu_calls << "/" << node.calls << "]";
+    }
+    out << " | CPU " << std::right << std::setw(6) << format_ms_2(metrics.current_ms / div) << " "
+        << unit;
   }
-  if (metrics.ran_directly) {
-    label += ", self " + format_ms(metrics.self_ms) + " ms, calls " +
-             std::to_string(node.calls);
+  else {
+    out << " | CPU " << std::right << std::setw(6) << format_ms_2(metrics.current_ms / div) << " "
+        << unit;
+    if (!metrics.ran_directly) {
+      out << " (agg)";
+    }
+    else if (metrics.self_ms > 0.01 && !node.children.empty()) {
+      out << "  [self " << format_ms_2(metrics.self_ms / div) << "]";
+    }
   }
-  if (node.gpu_calls) {
-    label += node.gpu_calls == node.calls ? ", GPU " + format_ms(node.gpu_ms) + " ms" : ", GPU incomplete";
+  if (metrics.ran_directly && node.calls > 0) {
+    out << " | x" << node.calls;
   }
-  return label + ")";
+  return out.str();
 }
 
 std::vector<const bke::SceneEeveePerformanceNode *> snapshot_node_children(
@@ -780,6 +815,14 @@ std::vector<const bke::SceneEeveePerformanceNode *> snapshot_node_children(
                      children.end(),
                      [&cache](const bke::SceneEeveePerformanceNode *a,
                               const bke::SceneEeveePerformanceNode *b) {
+                       const bool a_gpu = a->gpu_calls > 0;
+                       const bool b_gpu = b->gpu_calls > 0;
+                       if (a_gpu && b_gpu && a->gpu_ms != b->gpu_ms) {
+                         return a->gpu_ms > b->gpu_ms;
+                       }
+                       if (a_gpu != b_gpu && std::max(a->gpu_ms, b->gpu_ms) > 0.01) {
+                         return a_gpu;
+                       }
                        const SnapshotNodeMetrics a_metrics = snapshot_node_metrics(*a, cache);
                        const SnapshotNodeMetrics b_metrics = snapshot_node_metrics(*b, cache);
                        if (a_metrics.current_ms != b_metrics.current_ms) {
@@ -920,7 +963,8 @@ void append_snapshot_node(PerformanceTreeBuilder &builder,
                           const bke::SceneEeveePerformanceNode *omitted_node = nullptr,
                           const bool force_open = false,
                           const std::string *label_override = nullptr,
-                          const std::string *key_override = nullptr)
+                          const std::string *key_override = nullptr,
+                          const SnapshotDisplayOpts &opts = {})
 {
   if (&node == omitted_node) {
     return;
@@ -928,7 +972,7 @@ void append_snapshot_node(PerformanceTreeBuilder &builder,
   TreeElement &element = builder.add_label(parent.subtree,
                                            &parent,
                                            label_override ? *label_override :
-                                                            snapshot_node_label(node, metrics_cache),
+                                                            snapshot_node_label(node, metrics_cache, opts),
                                            key_override ? *key_override :
                                                           snapshot_node_key(snapshot_key, node),
                                            force_open || node.kind != "stage");
@@ -936,7 +980,7 @@ void append_snapshot_node(PerformanceTreeBuilder &builder,
        snapshot_node_children(node, sort_by_time, metrics_cache))
   {
     append_snapshot_node(
-        builder, element, *child, snapshot_key, sort_by_time, metrics_cache, omitted_node);
+        builder, element, *child, snapshot_key, sort_by_time, metrics_cache, omitted_node, false, nullptr, nullptr, opts);
   }
 }
 
@@ -974,7 +1018,8 @@ void append_snapshot_contents(PerformanceTreeBuilder &builder,
                               const std::string &snapshot_key,
                               const bool sort_by_time,
                               SnapshotNodeMetricsCache &metrics_cache,
-                              SnapshotReportCache &report_cache)
+                              SnapshotReportCache &report_cache,
+                              const bool per_sample = false)
 {
   const std::string metadata_key = snapshot_key + "/metadata";
   TreeElement &metadata = builder.add_label(root.subtree, &root, "Metadata", metadata_key, false);
@@ -1075,10 +1120,30 @@ void append_snapshot_contents(PerformanceTreeBuilder &builder,
       metadata_key + "/profiler-accounting");
 
   const bool final = snapshot.kind == "final_render";
+  SnapshotDisplayOpts disp_opts;
+  disp_opts.per_sample = per_sample && final;
+  disp_opts.root_gpu_ms = snapshot.has_gpu_timings ? snapshot.total_gpu_ms : 0.0;
+  disp_opts.sample_divisor = (final && snapshot.sample_index > 1) ? double(snapshot.sample_index) : 1.0;
+  if (!snapshot.pt_backend.empty()) {
+    std::string pt_badge = "Path Tracing: " + snapshot.pt_backend;
+    if (!snapshot.pt_denoiser.empty()) {
+      pt_badge += "  |  " + snapshot.pt_denoiser;
+    }
+    if (!snapshot.pt_res_scale.empty()) {
+      pt_badge += "  |  Scale " + snapshot.pt_res_scale;
+    }
+    if (snapshot.pt_spp > 1) {
+      pt_badge += "  |  " + std::to_string(snapshot.pt_spp) + " SPP/sample";
+    }
+    if (snapshot.has_gpu_timings) {
+      pt_badge += std::string("  |  GPU ") + (snapshot.gpu_timings_strict ? "Strict" : "Async");
+    }
+    builder.add_label(root.subtree, &root, pt_badge, snapshot_key + "/pt-badge", false);
+  }
   const bke::SceneEeveePerformanceNode *current_main_view = final ? nullptr : snapshot_node_find(snapshot.root, "MainView");
   const std::string main_view_key = snapshot_key + "/main-view";
   if (current_main_view) {
-    const std::string main_view_label = snapshot_node_label(*current_main_view, metrics_cache);
+    const std::string main_view_label = snapshot_node_label(*current_main_view, metrics_cache, disp_opts);
     append_snapshot_node(builder,
                          root,
                          *current_main_view,
@@ -1088,7 +1153,8 @@ void append_snapshot_contents(PerformanceTreeBuilder &builder,
                          nullptr,
                          true,
                          &main_view_label,
-                         &main_view_key);
+                         &main_view_key,
+                         disp_opts);
   }
   else if (!final) {
     builder.add_label(root.subtree, &root, "MainView (Not Run)", main_view_key, true);
@@ -1108,7 +1174,11 @@ void append_snapshot_contents(PerformanceTreeBuilder &builder,
                            snapshot_key,
                            sort_by_time,
                            metrics_cache,
-                           current_main_view);
+                           current_main_view,
+                           false,
+                           nullptr,
+                           nullptr,
+                           disp_opts);
     }
   }
 
@@ -1191,6 +1261,10 @@ struct FinalRenderHotspots {
   double planar_shadow_gpu_ms = 0.0;
   int shadow_gpu_calls = 0;
   int shadow_surface_calls = 0;
+  double pt_trace_gpu_ms = 0.0;
+  double pt_denoise_gpu_ms = 0.0;
+  double pt_sync_ms = 0.0;
+  double hwrt_shadow_gpu_ms = 0.0;
   std::string strongest_draw;
   double strongest_draw_gpu_ms = 0.0;
 
@@ -1217,6 +1291,18 @@ struct FinalRenderHotspots {
     }
     else if (label == "Sync.Begin" || label == "Sync.Objects" || label == "Sync.End") {
       sync_ms += node.current_ms;
+    }
+    else if (label == "PT.Trace" && node.gpu_calls > 0) {
+      pt_trace_gpu_ms += node.gpu_ms;
+    }
+    else if ((label == "PT.Denoise.DLSS_RR" || label == "PT.Denoise.NRD") && node.gpu_calls > 0) {
+      pt_denoise_gpu_ms += node.gpu_ms;
+    }
+    else if (startswith(label, "PT.Sync")) {
+      pt_sync_ms += node.current_ms;
+    }
+    else if (label == "Deferred.HardwareShadows" && node.gpu_calls > 0) {
+      hwrt_shadow_gpu_ms += node.gpu_ms;
     }
     else if (startswith(label, "Planar.Capture: ")) {
       in_probe = true;
@@ -1383,6 +1469,24 @@ PerfNode final_frame_diagnostics(const bke::SceneEeveePerformanceSnapshotSet &sn
       ensure_child(gpu, IFACE_("Compare volume settings on the same frame."), false, "draw-action");
     }
   }
+  if (hotspots.pt_trace_gpu_ms > 0.0) {
+    add_measured_time(gpu, IFACE_("Path Tracing Main Kernel (PT.Trace)"), hotspots.pt_trace_gpu_ms, "pt-trace");
+    ensure_child(gpu, IFACE_("If PT.Trace dominates, lower Tracing Resolution Scale, SPP per Sample, bounces, or volume steps."),
+                 false, "pt-trace-action");
+  }
+  if (hotspots.pt_denoise_gpu_ms > 0.0) {
+    add_measured_time(gpu, IFACE_("Path Tracing Denoiser"), hotspots.pt_denoise_gpu_ms, "pt-denoise");
+    ensure_child(gpu, IFACE_("Compare DLSS-RR vs NRD or lower render resolution if denoising dominates."),
+                 false, "pt-denoise-action");
+  }
+  if (hotspots.hwrt_shadow_gpu_ms > 0.0) {
+    add_measured_time(gpu, IFACE_("Hardware Raytraced Shadows"), hotspots.hwrt_shadow_gpu_ms, "hwrt-shadow");
+    ensure_child(gpu, IFACE_("Check HWRT shadow samples, overscan, or multi-slot alpha-tested casters."),
+                 false, "hwrt-shadow-action");
+  }
+  if (hotspots.pt_sync_ms > 5.0) {
+    add_measured_time(gpu, IFACE_("Path Tracing Sync (CPU)"), hotspots.pt_sync_ms, "pt-sync");
+  }
   if (gpu.children.empty()) {
     ensure_child(gpu, IFACE_("GPU Timing Not Measured"), false, "not-measured");
   }
@@ -1435,6 +1539,7 @@ void append_structured_snapshots(PerformanceTreeBuilder &builder,
                                  const bke::SceneEeveePerformanceSnapshotSet &snapshots,
                                  const PerfNode &diagnostics,
                                  const bool sort_by_time,
+                                 const bool per_sample,
                                  SnapshotReportCache &report_cache)
 {
   SnapshotNodeMetricsCache metrics_cache;
@@ -1465,7 +1570,8 @@ void append_structured_snapshots(PerformanceTreeBuilder &builder,
                              "Final Render",
                              sort_by_time,
                              metrics_cache,
-                             report_cache);
+                             report_cache,
+                             per_sample);
   }
   else {
     for (const auto &snapshot : final_snapshots) {
@@ -1528,9 +1634,6 @@ void append_structured_snapshots(PerformanceTreeBuilder &builder,
                     metrics_cache,
                     report_cache);
   }
-  else {
-    builder.add_label(tree, nullptr, "Color Bake (Not Implemented)", "Color Bake", true);
-  }
   if (snapshots.light_probe_bake) {
     append_snapshot(builder,
                     tree,
@@ -1541,10 +1644,6 @@ void append_structured_snapshots(PerformanceTreeBuilder &builder,
                     sort_by_time,
                     metrics_cache,
                     report_cache);
-  }
-  else {
-    builder.add_label(
-        tree, nullptr, "Light Probe Bake (Not Implemented)", "Light Probe Bake", true);
   }
 }
 
@@ -1562,6 +1661,7 @@ ListBaseT<TreeElement> TreeDisplayEeveePerformance::build_tree(const TreeSourceD
   const bke::SceneEeveePerformanceRuntime *runtime =
       (scene.runtime != nullptr) ? &scene.runtime->eevee_performance : nullptr;
   const bool sort_by_time = (scene.eevee.flag & SCE_EEVEE_PERFORMANCE_PROFILER_SORT_BY_TIME) != 0;
+  const bool per_sample = (scene.eevee.performance_profiler_viewport_pause & 8) != 0;
 
   const std::shared_ptr<const bke::SceneEeveePerformanceSnapshotSet> snapshots =
       runtime ? runtime->snapshot_for_timeline_frame(scene.r.cfra) : nullptr;
@@ -1571,7 +1671,7 @@ ListBaseT<TreeElement> TreeDisplayEeveePerformance::build_tree(const TreeSourceD
     std::vector<std::string> persistent_keys;
     collect_structured_snapshot_keys(*snapshots, diagnostics, persistent_keys, report_cache);
     PerformanceTreeBuilder builder{*this, scene.id, std::move(persistent_keys)};
-    append_structured_snapshots(builder, tree, *snapshots, diagnostics, sort_by_time, report_cache);
+    append_structured_snapshots(builder, tree, *snapshots, diagnostics, sort_by_time, per_sample, report_cache);
     return tree;
   }
 
@@ -1586,7 +1686,7 @@ ListBaseT<TreeElement> TreeDisplayEeveePerformance::build_tree(const TreeSourceD
     std::vector<std::string> persistent_keys;
     collect_structured_snapshot_keys(empty_snapshots, diagnostics, persistent_keys, report_cache);
     PerformanceTreeBuilder builder{*this, scene.id, std::move(persistent_keys)};
-    append_structured_snapshots(builder, tree, empty_snapshots, diagnostics, sort_by_time, report_cache);
+    append_structured_snapshots(builder, tree, empty_snapshots, diagnostics, sort_by_time, per_sample, report_cache);
     return tree;
   }
 

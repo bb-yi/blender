@@ -432,6 +432,7 @@ class RayTraceModule {
   {
     return use_raytracing_ && hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support();
   }
+  bool use_pt_primary_hardware_shadows() const;
   bool use_pt_hardware_shadows() const;
   bool material_hardware_shadows_supported() const;
   void resolve_shadow_backend();

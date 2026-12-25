@@ -36,14 +36,32 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
 
   /* Note: Cycles have different option for view layers sample overrides. The current behavior
    * matches the default `Use`, which simply override if non-zero. */
+  const bool pt_enabled = inst_.path_tracing.enabled();
+  const bool use_pt_custom = pt_enabled && scene_ref != nullptr &&
+                             scene_ref->eevee.pathtracing_use_custom_samples != 0;
+  const int pt_vp_samples = (scene_ref != nullptr &&
+                             scene_ref->eevee.pathtracing_samples_initialized != 0) ?
+                                scene_ref->eevee.pathtracing_viewport_samples :
+                                16;
+  const int pt_render_samples = math::max(
+      1,
+      (scene_ref != nullptr && scene_ref->eevee.pathtracing_samples_initialized != 0) ?
+          scene_ref->eevee.pathtracing_render_samples :
+          16);
+
   uint64_t render_sample_count = (view_layer != nullptr && view_layer->samples > 0) ?
                                      view_layer->samples :
-                                     ((scene_ref != nullptr) ? scene_ref->eevee.taa_render_samples : 1);
+                                     (use_pt_custom ? uint64_t(pt_render_samples) :
+                                                      ((scene_ref != nullptr) ?
+                                                           uint64_t(scene_ref->eevee.taa_render_samples) :
+                                                           1));
 
-  sample_count_ = (inst_.is_viewport() && scene_ref != nullptr) ? scene_ref->eevee.taa_samples :
-                                                                  render_sample_count;
+  sample_count_ = (inst_.is_viewport() && scene_ref != nullptr) ?
+                      (use_pt_custom ? uint64_t(math::max(0, pt_vp_samples)) :
+                                       uint64_t(scene_ref->eevee.taa_samples)) :
+                      render_sample_count;
   time_limit_ = scene->eevee.time_limit;
-  if (inst_.is_viewport() && !inst_.is_image_render && inst_.path_tracing.enabled()) {
+  if (inst_.is_viewport() && !inst_.is_image_render && inst_.path_tracing.realtime_1spp()) {
     sample_count_ = infinite_sample_count_;
   }
 

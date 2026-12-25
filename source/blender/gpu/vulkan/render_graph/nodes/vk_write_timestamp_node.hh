@@ -7,6 +7,7 @@ namespace blender::gpu::render_graph {
 struct VKWriteTimestampData {
   VkQueryPool pool;
   uint32_t index;
+  bool serialize = false;
 };
 
 class VKWriteTimestampNode : public VKNodeInfo<VKNodeType::WRITE_TIMESTAMP,
@@ -24,7 +25,7 @@ class VKWriteTimestampNode : public VKNodeInfo<VKNodeType::WRITE_TIMESTAMP,
   void build_commands(VKCommandBufferInterface &commands, Data &data, Span<uint8_t>,
                       VKBoundPipelines &) override
   {
-    commands.write_timestamp(data.pool, data.index);
+    commands.write_timestamp(data.pool, data.index, data.serialize);
   }
 };
 

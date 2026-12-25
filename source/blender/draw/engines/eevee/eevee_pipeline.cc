@@ -2382,7 +2382,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
 
   /* Clear AOVs in case previous layers wrote to them. First pass always get clear buffer because
    * of #BackgroundPipeline::clear(). */
-  if (inst_.film.aovs_info.color_len > 0 && !is_first_pass) {
+  if ((inst_.film.aovs_info.color_len > 0 || inst_.film.aovs_info.value_len > 0) && !is_first_pass) {
     clear_aovs_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   }
 
@@ -3778,7 +3778,8 @@ void DeferredPipeline::render(View &main_view,
       /* Freeze the traced camera result, including NPR rewrites, before drawing backgrounds
        * and refractors. A Render Texture must never advance the main camera's history. */
       if (!capture) {
-        ScopedTelemetrySample pt_sample(inst_.telemetry, TelemetryStageId::MainDeferredPathTracing);
+        ScopedTelemetrySample pt_sample(
+            inst_.telemetry, TelemetryStageId::MainDeferredPathTracing, "Opaque");
         inst_.path_tracing.render(render_view, main_view, combined_fb, camera_jitter, opaque_layer_);
       }
       opaque_layer_.render_npr(render_view, combined_fb, extent);
@@ -3830,7 +3831,8 @@ void DeferredPipeline::render(View &main_view,
                                 volume_compute_done);
     if (pt) {
       if (!capture && layer->closure_count_ > 0) {
-        ScopedTelemetrySample pt_sample(inst_.telemetry, TelemetryStageId::MainDeferredPathTracing);
+        ScopedTelemetrySample pt_sample(
+            inst_.telemetry, TelemetryStageId::MainDeferredPathTracing, "Refract");
         inst_.path_tracing.render_refraction_layer(
             render_view, combined_fb, layer->use_raytracing_ || layer->has_principled_npr_v2(), *layer);
       }

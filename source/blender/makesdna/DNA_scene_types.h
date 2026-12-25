@@ -3025,6 +3025,13 @@ struct SceneEEVEE {
   float pathtracing_seq_cut_distance = 2.5f;
   float pathtracing_seq_cut_angle = 35.0f;
   int _pad_pathtracing_seq2 = 0;
+
+  char pathtracing_use_custom_samples = 0;
+  char pathtracing_samples_initialized = 1;
+  char _pad_pathtracing_samples[2] = {};
+  int pathtracing_viewport_samples = 16;
+  int pathtracing_render_samples = 16;
+  int pathtracing_samples_per_pixel = 1;
 };
 
 struct SceneGpencil {

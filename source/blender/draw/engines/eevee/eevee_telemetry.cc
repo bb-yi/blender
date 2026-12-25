@@ -165,16 +165,25 @@ static void scope_node_averages_update(TelemetryFrameRecord &record,
   path.append({node.stage, node.subject});
 
   double total_cpu_ms = 0.0;
+  double total_gpu_ms = 0.0;
+  int gpu_frame_count = 0;
   /* Keep the window denominator stable: an absent path contributes zero for that frame. */
   for (int offset = 0; offset < average_count; offset++) {
     const TelemetryFrameRecord &history_record = history[history.size() - 1 - offset];
     if (const TelemetryScopeNode *history_node = scope_node_find_path(history_record, path)) {
       total_cpu_ms += history_node->cpu_ms;
+      if (history_node->gpu_calls > 0) {
+        total_gpu_ms += history_node->gpu_ms;
+        gpu_frame_count++;
+      }
     }
   }
   node.average_cpu_ms = (average_count > 0) ?
                             total_cpu_ms / double(average_count) :
                             0.0;
+  if (node.average_gpu_ms == 0.0 && gpu_frame_count > 0) {
+    node.average_gpu_ms = total_gpu_ms / double(gpu_frame_count);
+  }
 
   for (const int child_index : node.children) {
     scope_node_averages_update(record, history, average_count, child_index, path);
@@ -242,12 +251,17 @@ static bke::SceneEeveePerformanceNode snapshot_scope_node(
   result.calls = source.call_count;
   result.active = source.call_count > 0;
   double children_ms = 0.0;
+  double children_gpu_ms = 0.0;
   for (const int child_index : source.children) {
     bke::SceneEeveePerformanceNode child = snapshot_scope_node(record, child_index, result.id);
     children_ms += child.current_ms;
+    children_gpu_ms += child.gpu_ms;
     result.children.push_back(std::move(child));
   }
   result.self_ms = std::max(0.0, result.current_ms - children_ms);
+  result.average_gpu_ms = source.average_gpu_ms;
+  result.self_gpu_ms = (result.gpu_calls > 0) ? std::max(0.0, result.gpu_ms - children_gpu_ms) :
+                                                0.0;
   return result;
 }
 
@@ -478,6 +492,36 @@ static constexpr std::array<TelemetryStageInfo, stage_count> telemetry_stage_inf
     {TelemetryStageId::MainDeferredPathTracing,
      "Deferred.PathTracing",
      "Main View/Deferred/Path Tracing"},
+    {TelemetryStageId::PTSyncBegin, "PT.Sync", "Sync/Path Tracing"},
+    {TelemetryStageId::PTSyncBLAS, "PT.Sync.BLAS", "Sync/Path Tracing/BLAS"},
+    {TelemetryStageId::PTSyncTLAS, "PT.Sync.TLAS", "Sync/Path Tracing/TLAS"},
+    {TelemetryStageId::PTSyncCompact, "PT.Sync.Compact", "Sync/Path Tracing/Compact"},
+    {TelemetryStageId::PTSyncUpload, "PT.Sync.Upload", "Sync/Path Tracing/Upload"},
+    {TelemetryStageId::PTSyncMaterialsLights,
+     "PT.Sync.MaterialsLights",
+     "Sync/Path Tracing/Materials & Lights"},
+    {TelemetryStageId::PTSyncVolumes, "PT.Sync.Volumes", "Sync/Path Tracing/Volumes"},
+    {TelemetryStageId::PTSurfaceEval, "PT.SurfaceEval", "Main View/Deferred/Path Tracing/Surface Eval"},
+    {TelemetryStageId::PTLightShaders, "PT.LightShaders", "Main View/Deferred/Path Tracing/Light Shaders"},
+    {TelemetryStageId::PTCaustics, "PT.Caustics", "Main View/Deferred/Path Tracing/Caustics"},
+    {TelemetryStageId::PTGBufferUnpack, "PT.GBufferUnpack", "Main View/Deferred/Path Tracing/GBuffer Unpack"},
+    {TelemetryStageId::PTReGIR, "PT.ReGIR", "Main View/Deferred/Path Tracing/ReGIR"},
+    {TelemetryStageId::PTNEEAT, "PT.NEEAT", "Main View/Deferred/Path Tracing/NEEAT"},
+    {TelemetryStageId::PTSharcTrain, "PT.SHaRC.Train", "Main View/Deferred/Path Tracing/SHaRC Train"},
+    {TelemetryStageId::PTSharcResolve, "PT.SHaRC.Resolve", "Main View/Deferred/Path Tracing/SHaRC Resolve"},
+    {TelemetryStageId::PTTrace, "PT.Trace", "Main View/Deferred/Path Tracing/Trace"},
+    {TelemetryStageId::PTRPTE, "PT.RPTE", "Main View/Deferred/Path Tracing/RPTE"},
+    {TelemetryStageId::PTDenoiseDLSSRR, "PT.Denoise.DLSS_RR", "Main View/Deferred/Path Tracing/DLSS-RR"},
+    {TelemetryStageId::PTDenoiseNRD, "PT.Denoise.NRD", "Main View/Deferred/Path Tracing/NRD"},
+    {TelemetryStageId::PTResolveComponents,
+     "PT.ResolveComponents",
+     "Main View/Deferred/Path Tracing/Resolve Components"},
+    {TelemetryStageId::PTComposite, "PT.Composite", "Main View/Deferred/Path Tracing/Composite"},
+    {TelemetryStageId::PTRefractionLayer,
+     "PT.RefractionLayer",
+     "Main View/Deferred/Path Tracing/Refraction Layer"},
+    {TelemetryStageId::PostDLSSSR, "Post.DLSS_SR", "Main View/Post/DLSS-SR"},
+    {TelemetryStageId::PostDLSS5, "Post.DLSS5", "Main View/Post/DLSS 5"},
 }};
 
 bool TelemetryModule::enabled() const
@@ -499,6 +543,7 @@ void TelemetryModule::source_deactivate()
   }
 
   reset();
+  source_state_->pending_gpu_frames.clear();
   source_state_->closed = true;
 
   /* Profiler disable is a live transition, so the Instance's Scene pointer is still valid and a
@@ -650,6 +695,19 @@ bool TelemetryModule::use_time_sort() const
          (inst_.scene->eevee.flag & SCE_EEVEE_PERFORMANCE_PROFILER_SORT_BY_TIME) != 0;
 }
 
+bool TelemetryModule::gpu_timings_enabled() const
+{
+  return inst_.scene != nullptr &&
+         (inst_.scene->eevee.performance_profiler_viewport_pause & 2) != 0 &&
+         GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_context_active_get() != nullptr;
+}
+
+bool TelemetryModule::gpu_strict_enabled() const
+{
+  return inst_.scene != nullptr &&
+         (inst_.scene->eevee.performance_profiler_viewport_pause & 4) != 0;
+}
+
 bool TelemetryModule::viewport_publish_paused() const
 {
   return inst_.scene != nullptr && (inst_.scene->eevee.performance_profiler_viewport_pause & 1);
@@ -688,19 +746,14 @@ void TelemetryModule::frame_begin(const TelemetryRuntimeMode mode)
                                     int(inst_.sampling.sample_index());
   current_frame_.sample_count = inst_.sampling.sample_count();
   frame_start_time_ = BLI_time_now_seconds();
-  if (inst_.scene->eevee.performance_profiler_viewport_pause & 2) {
-    if (mode == TelemetryRuntimeMode::FinalRender) {
-      gpu_queries_ = gpu::TimestampPool::create();
-      gpu_frame_begin_ = gpu_queries_ ? gpu_queries_->timestamp_write() : -1;
-    }
-    else if (mode == TelemetryRuntimeMode::Viewport && !viewport_publish_paused() &&
-             GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_context_active_get())
-    {
-      const char *timings = std::getenv("BLENDER_EEVEE_VIEWPORT_GPU_TIMINGS");
-      if (timings && STREQ(timings, "1")) {
-        gpu_queries_ = gpu::TimestampPool::create();
-      }
-    }
+  gpu_strict_ = gpu_strict_enabled();
+  if (gpu_timings_enabled() &&
+      (mode == TelemetryRuntimeMode::FinalRender ||
+       (ELEM(mode, TelemetryRuntimeMode::Viewport, TelemetryRuntimeMode::ViewportImageRender) &&
+        !viewport_publish_paused())))
+  {
+    gpu_queries_ = gpu::TimestampPool::create();
+    gpu_frame_begin_ = gpu_queries_ ? gpu_queries_->timestamp_write(gpu_strict_) : -1;
   }
   frame_active_ = true;
 }
@@ -779,22 +832,167 @@ void TelemetryModule::frame_end()
     current_frame_.total_cpu_ms = (frame_end_time - frame_start_time_) * 1000.0;
   }
   snapshot_features();
-  if (gpu_queries_) {
-    if (current_frame_.runtime_mode == TelemetryRuntimeMode::Viewport && !gpu_intervals_.is_empty()) {
-      GPU_finish();
+  if (current_frame_.features.path_tracing && inst_.scene != nullptr) {
+    current_frame_.pt_spp = (inst_.path_tracing.realtime_1spp() ||
+                             inst_.scene->eevee.pathtracing_debug_view != 0 ||
+                             inst_.scene->eevee.pathtracing_samples_initialized == 0) ?
+                                1 :
+                                std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
+    if (Scene *orig_scene = DEG_get_original(inst_.scene);
+        orig_scene != nullptr && orig_scene->runtime != nullptr)
+    {
+      const auto &rt = orig_scene->runtime->eevee_performance;
+      current_frame_.pt_backend = rt.pt_active_tracing_backend_get();
+      current_frame_.pt_denoiser = rt.pt_active_denoiser_backend_get();
+      current_frame_.pt_res_scale = rt.pt_active_res_scale_get();
     }
-    gpu_queries_->timestamp_resolve();
-    for (const GpuInterval &interval : gpu_intervals_) {
-      double ms;
-      if (gpu_queries_->timestamp_duration(interval.begin, interval.end, ms)) {
-        TelemetryScopeNode &node = current_frame_.scope_nodes[interval.node];
-        node.gpu_ms += ms;
-        node.gpu_calls++;
+  }
+  current_frame_.gpu_timings_strict = gpu_strict_;
+
+  auto build_scope_paths = [](const TelemetryFrameRecord &rec) {
+    Vector<std::string> paths(rec.scope_nodes.size());
+    if (rec.scope_nodes.is_empty()) {
+      return paths;
+    }
+    paths[0] = "root";
+    Vector<int> stack;
+    stack.append(0);
+    while (!stack.is_empty()) {
+      const int idx = stack.pop_last();
+      const TelemetryScopeNode &node = rec.scope_nodes[idx];
+      for (const int child_idx : node.children) {
+        if (child_idx < 0 || child_idx >= rec.scope_nodes.size()) {
+          continue;
+        }
+        const TelemetryScopeNode &child = rec.scope_nodes[child_idx];
+        paths[child_idx] = paths[idx] + "/" + std::to_string(int(child.stage)) + ":" +
+                           child.subject;
+        stack.append(child_idx);
+      }
+    }
+    return paths;
+  };
+
+  if (gpu_queries_) {
+    if (gpu_frame_begin_ >= 0) {
+      gpu_end(0, gpu_frame_begin_);
+      gpu_frame_begin_ = -1;
+    }
+    if (current_frame_.runtime_mode == TelemetryRuntimeMode::FinalRender) {
+      gpu_queries_->timestamp_resolve(true);
+      for (const GpuInterval &interval : gpu_intervals_) {
+        double ms = 0.0;
+        if (interval.node >= 0 && interval.node < current_frame_.scope_nodes.size() &&
+            gpu_queries_->timestamp_duration(interval.begin, interval.end, ms))
+        {
+          TelemetryScopeNode &node = current_frame_.scope_nodes[interval.node];
+          node.gpu_ms += ms;
+          node.gpu_calls++;
+        }
+      }
+      if (!current_frame_.scope_nodes.is_empty() && current_frame_.scope_nodes[0].gpu_calls > 0) {
+        current_frame_.total_gpu_ms = current_frame_.scope_nodes[0].gpu_ms;
+        current_frame_.has_gpu_timings = true;
+      }
+      else {
+        for (const TelemetryScopeNode &node : current_frame_.scope_nodes) {
+          if (node.gpu_calls > 0) {
+            current_frame_.has_gpu_timings = true;
+            break;
+          }
+        }
+      }
+    }
+    else {
+      /* Viewport / ViewportImageRender: zero-stall async ring-buffer (NO GPU_finish()). */
+      const Vector<std::string> paths = build_scope_paths(current_frame_);
+      TelemetrySourceState::PendingGpuFrame pf;
+      pf.pool = std::move(gpu_queries_);
+      pf.strict = gpu_strict_;
+      pf.intervals.reserve(gpu_intervals_.size());
+      for (const GpuInterval &interval : gpu_intervals_) {
+        if (interval.node >= 0 && interval.node < paths.size()) {
+          pf.intervals.append({paths[interval.node], interval.begin, interval.end});
+        }
+      }
+      source_state_->pending_gpu_frames.append(std::move(pf));
+      while (source_state_->pending_gpu_frames.size() > 4) {
+        source_state_->pending_gpu_frames.remove(0);
       }
     }
     gpu_queries_.reset();
     gpu_frame_begin_ = -1;
     gpu_intervals_.clear();
+  }
+
+  /* Poll pending async viewport GPU timestamp pools without blocking. */
+  if (ELEM(current_frame_.runtime_mode,
+           TelemetryRuntimeMode::Viewport,
+           TelemetryRuntimeMode::ViewportImageRender))
+  {
+    const int max_win = std::max(1, average_window());
+    for (int i = 0; i < source_state_->pending_gpu_frames.size();) {
+      auto &pf = source_state_->pending_gpu_frames[i];
+      pf.pool->timestamp_resolve(false);
+      const bool ready = pf.pool->timestamp_is_ready();
+      if (ready || pf.age >= 2) {
+        std::unordered_map<std::string, std::pair<double, int>> resolved;
+        bool any_ok = false;
+        for (const auto &iv : pf.intervals) {
+          double ms = 0.0;
+          if (pf.pool->timestamp_duration(iv.begin, iv.end, ms)) {
+            auto &entry = resolved[iv.scope_path];
+            entry.first += ms;
+            entry.second += 1;
+            any_ok = true;
+          }
+        }
+        if (any_ok && (ready || pf.age >= 6)) {
+          for (const auto &[path, val] : resolved) {
+            source_state_->last_resolved_gpu[path] = val;
+            Vector<double> &hist = source_state_->gpu_history[path];
+            hist.append(val.first);
+            while (hist.size() > max_win) {
+              hist.remove(0);
+            }
+          }
+          source_state_->last_gpu_strict = pf.strict;
+          source_state_->pending_gpu_frames.remove(i);
+          continue;
+        }
+      }
+      pf.age++;
+      if (pf.age > 6) {
+        source_state_->pending_gpu_frames.remove(i);
+        continue;
+      }
+      i++;
+    }
+
+    if (!source_state_->last_resolved_gpu.empty()) {
+      const Vector<std::string> paths = build_scope_paths(current_frame_);
+      for (int idx = 0; idx < current_frame_.scope_nodes.size(); idx++) {
+        const auto it = source_state_->last_resolved_gpu.find(paths[idx]);
+        if (it != source_state_->last_resolved_gpu.end()) {
+          TelemetryScopeNode &node = current_frame_.scope_nodes[idx];
+          node.gpu_ms = it->second.first;
+          node.gpu_calls = it->second.second;
+          current_frame_.has_gpu_timings = true;
+          const auto hit = source_state_->gpu_history.find(paths[idx]);
+          if (hit != source_state_->gpu_history.end() && !hit->second.is_empty()) {
+            double sum = 0.0;
+            for (double v : hit->second) {
+              sum += v;
+            }
+            node.average_gpu_ms = sum / double(hit->second.size());
+          }
+        }
+      }
+      if (!current_frame_.scope_nodes.is_empty() && current_frame_.scope_nodes[0].gpu_calls > 0) {
+        current_frame_.total_gpu_ms = current_frame_.scope_nodes[0].gpu_ms;
+      }
+      current_frame_.gpu_timings_strict = source_state_->last_gpu_strict;
+    }
   }
   {
     const auto &updates = current_frame_.object_updates;
@@ -1063,6 +1261,9 @@ void TelemetryModule::reset_epoch(const bool clear_source_session)
   source_state_->last_records = {};
   source_state_->epoch++;
   if (clear_source_session) {
+    source_state_->pending_gpu_frames.clear();
+    source_state_->last_resolved_gpu.clear();
+    source_state_->gpu_history.clear();
     source_state_->last_published_viewport_summary.clear();
     source_state_->last_published_viewport_report.clear();
     /* Expire snapshots associated with the previous Scene, ViewLayer, or source session. The next
@@ -1255,28 +1456,60 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
       (ELEM(stage,
             TelemetryStageId::PlanarCapture,
             TelemetryStageId::ShadowSurface,
+            TelemetryStageId::MainView,
+            TelemetryStageId::MainBackground,
             TelemetryStageId::MainDeferred,
+            TelemetryStageId::MainDeferredOpaque,
+            TelemetryStageId::MainDeferredRefract,
+            TelemetryStageId::MainDeferredRaytrace,
+            TelemetryStageId::MainDeferredEvalLight,
+            TelemetryStageId::MainDeferredSubsurface,
+            TelemetryStageId::MainDeferredCombine) ||
+       ELEM(stage,
+            TelemetryStageId::MainAmbientOcclusion,
             TelemetryStageId::MainForward,
             TelemetryStageId::Decals,
             TelemetryStageId::MainFilmAccumulate,
             TelemetryStageId::ScreenDisplace,
-            TelemetryStageId::PostMotionBlur) ||
+            TelemetryStageId::PostMotionBlur,
+            TelemetryStageId::PostDepthOfField,
+            TelemetryStageId::PostDLSSSR,
+            TelemetryStageId::PostDLSS5) ||
        ELEM(stage,
             TelemetryStageId::MainVolumePrepass,
             TelemetryStageId::MainVolumeCompute,
             TelemetryStageId::MainVolumeComputeSetup,
             TelemetryStageId::MainVolumeScatter,
             TelemetryStageId::MainVolumeIntegration,
-            TelemetryStageId::MainVolumeResolve) ||
-       ELEM(stage,
+            TelemetryStageId::MainVolumeResolve,
             TelemetryStageId::MainDeferredHardwareShadows,
             TelemetryStageId::MainDeferredGBufferPass,
             TelemetryStageId::MainDeferredPathTracing,
-            TelemetryStageId::NPRGraphWork,
+            TelemetryStageId::NPRGraphWork) ||
+       ELEM(stage,
             TelemetryStageId::NPRGraph,
-            TelemetryStageId::MainDeferredNPR)))
+            TelemetryStageId::MainDeferredNPR,
+            TelemetryStageId::PTSyncBLAS,
+            TelemetryStageId::PTSyncTLAS,
+            TelemetryStageId::PTSyncUpload,
+            TelemetryStageId::PTSurfaceEval,
+            TelemetryStageId::PTLightShaders,
+            TelemetryStageId::PTCaustics,
+            TelemetryStageId::PTGBufferUnpack,
+            TelemetryStageId::PTReGIR) ||
+       ELEM(stage,
+            TelemetryStageId::PTNEEAT,
+            TelemetryStageId::PTSharcTrain,
+            TelemetryStageId::PTSharcResolve,
+            TelemetryStageId::PTTrace,
+            TelemetryStageId::PTRPTE,
+            TelemetryStageId::PTDenoiseDLSSRR,
+            TelemetryStageId::PTDenoiseNRD,
+            TelemetryStageId::PTResolveComponents,
+            TelemetryStageId::PTComposite,
+            TelemetryStageId::PTRefractionLayer)))
   {
-    return gpu_queries_->timestamp_write();
+    return gpu_queries_->timestamp_write(gpu_strict_);
   }
   return -1;
 }
@@ -1284,7 +1517,7 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
 void TelemetryModule::gpu_end(int node, int begin)
 {
   if (gpu_queries_ && begin >= 0 && node >= 0) {
-    const int end = gpu_queries_->timestamp_write();
+    const int end = gpu_queries_->timestamp_write(gpu_strict_);
     if (end >= 0) {
       gpu_intervals_.append({node, begin, end});
     }
@@ -1297,11 +1530,12 @@ int TelemetryModule::scope_begin(const TelemetryStageId stage, const char *subje
     return -1;
   }
 
+  const std::string_view subj = subject ? std::string_view(subject) : std::string_view();
   const int parent_index = scope_stack_.is_empty() ? 0 : scope_stack_.last();
   int node_index = -1;
   for (const int child_index : current_frame_.scope_nodes[parent_index].children) {
     const auto &child = current_frame_.scope_nodes[child_index];
-    if (child.stage == stage && (!subject || child.subject == subject)) {
+    if (child.stage == stage && child.subject == subj) {
       node_index = child_index;
       break;
     }
@@ -1562,6 +1796,13 @@ std::shared_ptr<const bke::SceneEeveePerformanceSnapshot> TelemetryModule::build
   snapshot->last_evaluation_ms = record.last_evaluation_ms;
   snapshot->depsgraph_eval_serial = record.depsgraph_eval_serial;
   snapshot->total_cpu_ms = record.total_cpu_ms;
+  snapshot->total_gpu_ms = record.total_gpu_ms;
+  snapshot->has_gpu_timings = record.has_gpu_timings;
+  snapshot->gpu_timings_strict = record.gpu_timings_strict;
+  snapshot->pt_backend = record.pt_backend;
+  snapshot->pt_denoiser = record.pt_denoiser;
+  snapshot->pt_res_scale = record.pt_res_scale;
+  snapshot->pt_spp = record.pt_spp;
   snapshot->instance_init_ms = instance_init_ms;
   for (const TelemetryPassReadbackSample &readback : record.pass_readbacks) {
     snapshot->readback_count += readback.pass_count;
@@ -1729,8 +1970,14 @@ std::string TelemetryModule::viewport_summary_line() const
                            averages[int(TelemetryStageId::PostFilterBeforeDepthOfField)] +
                            averages[int(TelemetryStageId::PostFilterBeforeComposite)];
 
-  return fmt::format("Perf Draw CPU {:.2f} ms | Avg {:.2f} | Prof {:.2f} | Eval {} | Sample {} ({}) | Avg Sync {:.2f} | Main {:.2f} | Deferred {:.2f} | DOF {:.2f} | Filter {:.2f}",
+  const std::string gpu_part = record->has_gpu_timings ?
+                                   fmt::format(" | GPU {:.2f} ms{}",
+                                               record->total_gpu_ms,
+                                               record->gpu_timings_strict ? " (Strict)" : "") :
+                                   std::string();
+  return fmt::format("Perf Draw CPU {:.2f} ms{} | Avg {:.2f} | Prof {:.2f} | Eval {} | Sample {} ({}) | Avg Sync {:.2f} | Main {:.2f} | Deferred {:.2f} | DOF {:.2f} | Filter {:.2f}",
                      record->total_cpu_ms,
+                     gpu_part,
                      total_cpu_ms,
                      record->profiler_accounting_ms,
                      record->has_last_evaluation ? fmt::format("{:.2f} ms", record->last_evaluation_ms) :
@@ -2254,6 +2501,21 @@ std::string TelemetryModule::render_report() const
         stage.call_count == 1 ? "" : "s",
         ms_per_call,
         ms_per_sample);
+  }
+  if (record->has_gpu_timings) {
+    result += fmt::format("  Total GPU: {:.3f} ms ({})\n",
+                          record->total_gpu_ms,
+                          record->gpu_timings_strict ? "Strict Barriers" : "Async");
+    for (const TelemetryScopeNode &node : record->scope_nodes) {
+      if (node.gpu_calls > 0 && node.stage != TelemetryStageId::Count) {
+        result += fmt::format("  GPU {:<26} {:>8.3f} ms (calls {})\n",
+                              node.subject.empty() ?
+                                  std::string(stage_label(node.stage)) :
+                                  fmt::format("{}: {}", stage_label(node.stage), node.subject),
+                              node.gpu_ms,
+                              node.gpu_calls);
+      }
+    }
   }
   result += format_material_sync_report(*record);
   result += format_shader_waits_report(*record);

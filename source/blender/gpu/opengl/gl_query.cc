@@ -61,7 +61,7 @@ void GLQueryPool::get_occlusion_result(MutableSpan<uint32_t> r_values)
   }
 }
 
-int GLQueryPool::timestamp_write()
+int GLQueryPool::timestamp_write(bool /*serialize*/)
 {
   if (query_issued_ == query_ids_.size()) {
     query_ids_.resize(query_issued_ + QUERY_CHUNCK_LEN);

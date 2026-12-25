@@ -134,7 +134,7 @@ void RayTraceModule::add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch
   pass.draw(batch, ResourceHandleRange(handle));
 }
 
-bool RayTraceModule::use_pt_hardware_shadows() const
+bool RayTraceModule::use_pt_primary_hardware_shadows() const
 {
   if (!use_hardware_shadows() || has_hardware_raycast_) {
     return false;
@@ -145,10 +145,14 @@ bool RayTraceModule::use_pt_hardware_shadows() const
   if (inst_.sync.has_shadow_shells() || inst_.sync.has_dynamic_shadow_replay()) {
     return false;
   }
-  if (inst_.volume.use_hardware_shadows() && inst_.sync.has_textured_shadow_alpha_blocker()) {
-    return false;
-  }
   return inst_.path_tracing.can_use_pt_hardware_shadows();
+}
+
+bool RayTraceModule::use_pt_hardware_shadows() const
+{
+  return use_pt_primary_hardware_shadows() &&
+         !(inst_.volume.use_hardware_shadows() &&
+           inst_.path_tracing.has_unsupported_forward_shadow_alpha());
 }
 
 void RayTraceModule::prepare_hardware_material_scene()
@@ -1586,7 +1590,11 @@ void RayTraceModule::render_hardware_shadows(View &view,
     return;
   }
 
-  if (use_pt_hardware_shadows()) {
+  if (use_pt_primary_hardware_shadows()) {
+    std::optional<ScopedTelemetrySample> shadow_sample;
+    if (batch_deferred_tiles) {
+      shadow_sample.emplace(inst_.telemetry, TelemetryStageId::MainDeferredHardwareShadows);
+    }
     if (!hit && !request_overlap) {
       reset_overlap();
     }

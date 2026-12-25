@@ -26,6 +26,7 @@ static const uint PT_SH_OPT_RECEIVER_DEPTH = (1u << 2u);
 static const uint PT_SH_OPT_POS_FETCH = (1u << 3u);
 static const uint PT_SH_OPT_TRANSPARENT = (1u << 4u);
 static const uint PT_SH_OPT_SOFT_TERMINATOR = (1u << 5u);
+static const uint PT_SH_OPT_RECEIVER_MASK = (1u << 6u);
 
 struct PathTracingDataStub {
   uint4 r0;
@@ -48,6 +49,8 @@ struct InstanceRecord {
   uint flags;           /* shadow_caster_id (resource_handle.index(), or 0xFFFFFFFFu) */
   uint blocker_shadow_set;
   uint emissive_end;
+  uint2 emissive_excluded_light_sets;
+  uint2 _pad_emissive_link;
 };
 
 struct PrimitiveRecord {
@@ -784,7 +787,7 @@ float4 trace_shadow_visibility(float3 origin,
         if (cid < hdr.options.z) {
           InstanceRecord cinst = instance_buf[cid];
           if (cinst.flags != 0xFFFFFFFFu &&
-              (!restricted || shadow_link_includes(cinst.blocker_shadow_set, membership)))
+              (!restricted || shadow_link_includes(cinst.blocker_shadow_set & 0xFFu, membership)))
           {
             q.CommitNonOpaqueTriangleHit();
           }
@@ -916,6 +919,11 @@ void main(uint3 gid : SV_DispatchThreadID)
       shadow_visibility_img[int3(tid, shadow_layer)] = float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
     return;
+  }
+  if ((hdr.options.y & PT_SH_OPT_RECEIVER_MASK) != 0u) {
+    if (prepass_normal_tx.Load(int3(tid, 0)).a < 0.5f) {
+      return;
+    }
   }
 
   float3 P = hit_receiver ? depth_tx.Load(int3(tid, 0)).xyz : point_screen_to_world(tid, depth, hdr);

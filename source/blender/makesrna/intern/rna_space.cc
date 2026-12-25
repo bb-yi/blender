@@ -1856,12 +1856,11 @@ static const EnumPropertyItem *rna_3DViewShading_render_pass_itemf(bContext *C,
       aov_template.icon = 0;
       aov_template.description = item->description;
       for (ViewLayerAOV &aov : view_layer->aovs) {
-        if ((aov.flag & AOV_CONFLICT) != 0) {
-          continue;
+        if ((aov.flag & AOV_CONFLICT) == 0) {
+          aov_template.name = aov.name;
+          aov_template.identifier = aov.name;
+          RNA_enum_item_add(&result, &totitem, &aov_template);
         }
-        aov_template.name = aov.name;
-        aov_template.identifier = aov.name;
-        RNA_enum_item_add(&result, &totitem, &aov_template);
         aov_template.value++;
       }
     }

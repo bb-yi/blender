@@ -41,7 +41,7 @@ class GLQueryPool : public QueryPool {
   void end_query() override;
 
   void get_occlusion_result(MutableSpan<uint32_t> r_values) override;
-  int timestamp_write() override;
+  int timestamp_write(bool serialize = false) override;
   bool timestamp_duration(int begin, int end, double &ms) const override;
 };
 

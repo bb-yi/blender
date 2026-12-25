@@ -11,6 +11,7 @@
 #include "vk_context.hh"
 
 #include "GPU_debug.hh"
+#include "GPU_state.hh"
 
 namespace blender::gpu {
 
@@ -35,7 +36,7 @@ uint32_t VKQueryPool::query_index_in_pool() const
   return queries_issued_ - (vk_query_pools_.size() - 1) * query_chunk_len_;
 }
 
-int VKQueryPool::timestamp_write()
+int VKQueryPool::timestamp_write(bool serialize)
 {
   const VKDevice &device = VKBackend::get().device;
   if (timestamp_bits_ == -1) {
@@ -62,12 +63,20 @@ int VKQueryPool::timestamp_write()
     vk_query_pools_.append(pool);
     graph.add_node(render_graph::VKResetQueryPoolNode::Data{pool, 0, query_chunk_len_});
   }
-  graph.add_node(render_graph::VKWriteTimestampNode::Data{vk_query_pools_.last(), index});
+  graph.add_node(render_graph::VKWriteTimestampNode::Data{vk_query_pools_.last(), index, serialize});
   return queries_issued_++;
 }
 
-void VKQueryPool::timestamp_resolve()
+void VKQueryPool::timestamp_resolve(bool wait)
 {
+  if (queries_issued_ == 0) {
+    return;
+  }
+  if (wait) {
+    /* Wait once for queued work so final-render query results are ready without risking a hang
+     * on WAIT_BIT if a culled pass skipped recording a timestamp. */
+    GPU_finish();
+  }
   const VKDevice &device = VKBackend::get().device;
   timestamps_.resize(queries_issued_, {0, 0});
   for (int pool : vk_query_pools_.index_range()) {
@@ -82,6 +91,22 @@ void VKQueryPool::timestamp_resolve()
       return;
     }
   }
+}
+
+bool VKQueryPool::timestamp_is_ready() const
+{
+  if (queries_issued_ == 0) {
+    return true;
+  }
+  if (timestamps_.size() < int64_t(queries_issued_)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < queries_issued_; i++) {
+    if (timestamps_[i][1] == 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool VKQueryPool::timestamp_duration(int begin, int end, double &ms) const

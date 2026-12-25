@@ -60,6 +60,8 @@
 #define PT_DATA_FLAG2_GLOBAL_COMPONENTS (1u << 0u)
 #define PT_DATA_FLAG2_FILM_TRANSPARENT (1u << 1u)
 #define PT_DATA_FLAG2_HAS_SHADOW_CATCHER (1u << 2u)
+#define PT_DATA_FLAG2_HAS_LIGHT_LINKING (1u << 3u)
+#define PT_DATA_FLAG2_REFERENCE_PRESET (1u << 4u)
 
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */
@@ -125,6 +127,7 @@ struct [[host_shared]] PathTracingData {
   uint4  vol_lpv_dims_count; /* xyz = LPV 分辨率 (64,64,64), w = vdb_grid_count (>0 才走 VDB 路径) */
   float4 vol_atlas_inv_size; /* xyz = 1.0 / brick_atlas_tex_dims, w = 10.0 */
   uint4  vol_lpv_params;     /* x = lpv_prop_steps, y = has_lpv (0/1), z = unbiased_ms (0/1), w = pad */
+  float4 sub_sample_params;  /* x = blend_weight (1/(sub+1)), y = sub_index, z = spp_count, w = is_last_sub (1.0 on final sub-sample) */
 };
 
 struct [[host_shared]] PTShadowPassHeader {
@@ -161,8 +164,10 @@ struct [[host_shared]] InstanceRecord {
   uint object_id;
   uint visibility_mask;
   uint flags;
-  uint blocker_shadow_set;
+  uint blocker_shadow_set; /* [0..7]=blocker_shadow_set, [8..15]=receiver_light_set, [16]=world_env_disabled */
   uint emissive_end; /* Exclusive primitive limit for the mesh light sampler. */
+  uint2 emissive_excluded_light_sets;
+  uint2 _pad_emissive_link;
 };
 
 /* Pack four unit normals as octahedral SNORM16x2 to keep PrimitiveRecord in two 16-byte rows.
@@ -255,6 +260,8 @@ struct [[host_shared]] LightRecord {
   float falloff_smooth;
   int shader_slot; /* Same encoding as LightShaderEvalData, before light culling. */
   float shader_inv_sqr_range;
+  uint2 excluded_light_sets;
+  uint2 _pad_light_link;
 };
 
 struct [[host_shared]] LightBVHNode {
@@ -280,6 +287,7 @@ struct [[host_shared]] VolumeRecord {
   float4 sigma_s;      /* rgb = scattering coeff */
   float4 sigma_a;      /* rgb = absorption coeff */
   float4 emission;     /* rgb = emission */
+  uint4 link_pad;      /* x = receiver_light_set, y = world_env_disabled */
 };
 
 struct [[host_shared]] VolumeGridRecord {
@@ -292,6 +300,7 @@ struct [[host_shared]] VolumeGridRecord {
   float4 emission_bb;          /* rgb = 直接发射色 * emission_strength, w = blackbody_intensity */
   float4 bb_tint_temp;         /* rgb = blackbody_tint, w = temp_scale_kelvin */
   float4 phase_soot;           /* x = dual_lobe_blend, y = flame_opacity, z = soot_absorb_scale, w = vel_scale */
+  uint4 link_pad;              /* x = receiver_light_set, y = world_env_disabled */
 };
 
 struct [[host_shared]] RestirGIReservoir {

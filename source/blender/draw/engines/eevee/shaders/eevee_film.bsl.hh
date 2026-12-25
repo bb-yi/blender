@@ -992,7 +992,9 @@ struct Film {
       color.a = 1.0f;
     }
 
-    if (display_id == pass_id) {
+    if (uniforms.uniform_buf.film.display_storage_type == PASS_STORAGE_COLOR &&
+        display_id == pass_id)
+    {
       display = color;
     }
     color = patch_float_for_16f_storage(color, quantization_dither());
@@ -1058,7 +1060,9 @@ struct Film {
       value = 0.0f;
     }
 
-    if (display_id == pass_id) {
+    if (uniforms.uniform_buf.film.display_storage_type == PASS_STORAGE_VALUE &&
+        display_id == pass_id)
+    {
       display = float4(value, value, value, 1.0f);
     }
     /* Rounding an all-ones NaN mantissa can overflow into a finite negative float.
@@ -1077,7 +1081,9 @@ struct Film {
       return;
     }
 
-    if (display_id == pass_id) {
+    if (uniforms.uniform_buf.film.display_storage_type == PASS_STORAGE_COLOR &&
+        display_id == pass_id)
+    {
       display = data_sample;
     }
     imageStoreFast(color_accum_img, int3(texel_film, pass_id), data_sample);
@@ -1355,10 +1361,12 @@ struct Film {
         if (display_id == -1) {
           /* NOP. */
         }
-        else if (display_id == normal_id) {
+        else if (uni.film.display_storage_type == PASS_STORAGE_COLOR && display_id == normal_id) {
           out_color = imageLoadFast(color_accum_img, int3(texel_film, display_id));
         }
-        else if (display_id == uni.film.position_id) {
+        else if (uni.film.display_storage_type == PASS_STORAGE_COLOR &&
+                 display_id == uni.film.position_id)
+        {
           out_color = imageLoadFast(color_accum_img, int3(texel_film, uni.film.position_id));
         }
       }

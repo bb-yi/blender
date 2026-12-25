@@ -18,6 +18,7 @@
 
 #include "IMB_colormanagement.hh"
 #include "GPU_capabilities.hh"
+#include "GPU_dlss_rr.hh"
 
 #include "MOV_enums.hh"
 
@@ -1887,6 +1888,9 @@ enum class SceneEEVEEPerformanceString {
   Dlss5RenderStatus,
   DlssSrViewportStatus,
   DlssSrRenderStatus,
+  PtActiveTracingBackend,
+  PtActiveDenoiserBackend,
+  PtActiveResScale,
 };
 
 static std::string rna_SceneEEVEE_performance_string(
@@ -1927,6 +1931,42 @@ static std::string rna_SceneEEVEE_performance_string(
             which == SceneEEVEEPerformanceString::Dlss5ViewportStatus);
         return status.empty() ? "Waiting for EEVEE output" : status;
       }
+    case SceneEEVEEPerformanceString::PtActiveTracingBackend: {
+      const std::string status = scene->runtime->eevee_performance.pt_active_tracing_backend_get();
+      if (!status.empty()) {
+        return status;
+      }
+      if (!GPU_ser_nv_support()) {
+        return "Compute RayQuery (SER unavailable)";
+      }
+      return "RayGen + SER / Compute (Pending)";
+    }
+    case SceneEEVEEPerformanceString::PtActiveDenoiserBackend: {
+      if (scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE) {
+        return "Off (Reference)";
+      }
+      const std::string status = scene->runtime->eevee_performance.pt_active_denoiser_backend_get();
+      if (!status.empty()) {
+        return status;
+      }
+      return gpu::dlss_rr_is_supported() ? "DLSS-RR (Pending)" : "NRD (Pending)";
+    }
+    case SceneEEVEEPerformanceString::PtActiveResScale: {
+      const std::string status = scene->runtime->eevee_performance.pt_active_res_scale_get();
+      if (!status.empty()) {
+        return status;
+      }
+      switch (scene->eevee.pathtracing_preset) {
+        case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
+          return "50% (Ultra Perf)";
+        case PATHTRACING_EEVEE_PRESET_BALANCED:
+          return "67% (Balanced)";
+        case PATHTRACING_EEVEE_PRESET_QUALITY:
+          return "75% (Quality)";
+        default:
+          return "100%";
+      }
+    }
   }
 
   return {};
@@ -1938,7 +1978,7 @@ struct RnaEeveePerformanceStringPin {
   bool valid = false;
 };
 
-static thread_local std::array<RnaEeveePerformanceStringPin, 9> rna_eevee_performance_pins;
+static thread_local std::array<RnaEeveePerformanceStringPin, 12> rna_eevee_performance_pins;
 
 static std::string rna_SceneEEVEE_performance_string_pinned(
     const PointerRNA *ptr, const SceneEEVEEPerformanceString which)
@@ -2082,6 +2122,99 @@ static int rna_SceneEEVEE_dlss_sr_render_status_length(PointerRNA *ptr)
 {
   return rna_SceneEEVEE_performance_string_length(ptr,
                                                   SceneEEVEEPerformanceString::DlssSrRenderStatus);
+}
+
+static void rna_SceneEEVEE_pt_active_tracing_backend_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::PtActiveTracingBackend);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+
+static int rna_SceneEEVEE_pt_active_tracing_backend_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::PtActiveTracingBackend);
+}
+
+static void rna_SceneEEVEE_pt_active_denoiser_backend_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::PtActiveDenoiserBackend);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+
+static int rna_SceneEEVEE_pt_active_denoiser_backend_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::PtActiveDenoiserBackend);
+}
+
+static void rna_SceneEEVEE_pt_active_res_scale_get(PointerRNA *ptr, char *value)
+{
+  const std::string text = rna_SceneEEVEE_performance_string_pinned(
+      ptr, SceneEEVEEPerformanceString::PtActiveResScale);
+  memcpy(value, text.c_str(), text.size() + 1);
+}
+
+static int rna_SceneEEVEE_pt_active_res_scale_length(PointerRNA *ptr)
+{
+  return rna_SceneEEVEE_performance_string_length(
+      ptr, SceneEEVEEPerformanceString::PtActiveResScale);
+}
+
+static int rna_SceneEEVEE_pathtracing_viewport_samples_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return eevee->pathtracing_samples_initialized ? eevee->pathtracing_viewport_samples : 16;
+}
+
+static void rna_SceneEEVEE_pathtracing_viewport_samples_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  if (!eevee->pathtracing_samples_initialized) {
+    eevee->pathtracing_render_samples = 16;
+    eevee->pathtracing_samples_per_pixel = 1;
+    eevee->pathtracing_samples_initialized = 1;
+  }
+  eevee->pathtracing_viewport_samples = std::clamp(value, 0, 1024);
+}
+
+static int rna_SceneEEVEE_pathtracing_render_samples_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return eevee->pathtracing_samples_initialized ? std::max(1, eevee->pathtracing_render_samples) :
+                                                  16;
+}
+
+static void rna_SceneEEVEE_pathtracing_render_samples_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  if (!eevee->pathtracing_samples_initialized) {
+    eevee->pathtracing_viewport_samples = 16;
+    eevee->pathtracing_samples_per_pixel = 1;
+    eevee->pathtracing_samples_initialized = 1;
+  }
+  eevee->pathtracing_render_samples = std::clamp(value, 1, 4096);
+}
+
+static int rna_SceneEEVEE_pathtracing_samples_per_pixel_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return eevee->pathtracing_samples_initialized ?
+             std::clamp(eevee->pathtracing_samples_per_pixel, 1, 16) :
+             1;
+}
+
+static void rna_SceneEEVEE_pathtracing_samples_per_pixel_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  if (!eevee->pathtracing_samples_initialized) {
+    eevee->pathtracing_viewport_samples = 16;
+    eevee->pathtracing_render_samples = 16;
+    eevee->pathtracing_samples_initialized = 1;
+  }
+  eevee->pathtracing_samples_per_pixel = std::clamp(value, 1, 16);
 }
 
 static int rna_SceneEEVEE_performance_profiler_average_window_get(PointerRNA *ptr)
@@ -9936,8 +10069,34 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "use_performance_profiler_gpu", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 2);
-  RNA_def_property_ui_text(prop, "Final Render GPU Timings", "Collect asynchronous GPU timestamps for major final-render passes");
+  RNA_def_property_ui_text(
+      prop,
+      "GPU Timings",
+      "Collect non-blocking asynchronous Vulkan GPU timestamps in viewport and final render");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_gpu_strict", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 4);
+  RNA_def_property_ui_text(
+      prop,
+      "Strict GPU Serialization",
+      "Insert pipeline barriers at profiler boundaries for exact non-overlapping per-pass GPU "
+      "attribution (adds ~5-15% overhead)");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_per_sample", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 8);
+  RNA_def_property_ui_text(
+      prop,
+      "Per-Sample Timing",
+      "Display Final Render timings normalized per sample in the profiler tree");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
 
   prop = RNA_def_property(srna, "performance_profiler_frame_history", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop, "rna_eevee_history_get", "rna_eevee_history_length", nullptr);
@@ -10496,6 +10655,82 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_res_scale_mode");
   RNA_def_property_enum_items(prop, pathtracing_res_scale_items);
   RNA_def_property_ui_text(prop, "Tracing Scale", "Internal tracing resolution scale");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_active_tracing_backend", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_pt_active_tracing_backend_get",
+                                "rna_SceneEEVEE_pt_active_tracing_backend_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Active Backend", "Resolved path tracing backend for Auto mode");
+
+  prop = RNA_def_property(srna, "pathtracing_active_denoiser_backend", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_pt_active_denoiser_backend_get",
+                                "rna_SceneEEVEE_pt_active_denoiser_backend_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Active Denoiser", "Resolved path tracing denoiser for Auto mode");
+
+  prop = RNA_def_property(srna, "pathtracing_active_res_scale", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SceneEEVEE_pt_active_res_scale_get",
+                                "rna_SceneEEVEE_pt_active_res_scale_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Active Scale", "Resolved internal tracing scale for Auto mode");
+
+  prop = RNA_def_property(srna, "pathtracing_use_custom_samples", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_use_custom_samples", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Custom PT Samples",
+      "Use separate viewport and render sample counts when Path Tracing is active");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_viewport_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_pathtracing_viewport_samples_get",
+                             "rna_SceneEEVEE_pathtracing_viewport_samples_set",
+                             nullptr);
+  RNA_def_property_int_default(prop, 16);
+  RNA_def_property_range(prop, 0, 1024);
+  RNA_def_property_ui_range(prop, 0, 256, 1, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "PT Viewport Samples",
+      "Viewport sample count in Path Tracing mode (0 = infinite; 1-SPP Realtime stays continuous)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_render_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_pathtracing_render_samples_get",
+                             "rna_SceneEEVEE_pathtracing_render_samples_set",
+                             nullptr);
+  RNA_def_property_int_default(prop, 16);
+  RNA_def_property_range(prop, 1, 4096);
+  RNA_def_property_ui_range(prop, 1, 256, 1, 1);
+  RNA_def_property_ui_text(
+      prop, "PT Render Samples", "Final render sample count in Path Tracing mode");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_samples_per_pixel", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_pathtracing_samples_per_pixel_get",
+                             "rna_SceneEEVEE_pathtracing_samples_per_pixel_set",
+                             nullptr);
+  RNA_def_property_int_default(prop, 1);
+  RNA_def_property_range(prop, 1, 16);
+  RNA_def_property_ui_range(prop, 1, 8, 1, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Paths per Sample",
+      "Path tracing rays accumulated per EEVEE TAA sample (reuses GBuffer, NPR, shadows, and denoiser)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
 #define DEF_PT_FEATURE(rna_name, flag_bit, ui_name, ui_desc) \

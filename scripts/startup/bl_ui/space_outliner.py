@@ -103,8 +103,9 @@ class OUTLINER_HT_header(Header):
 
             sub = row.row(align=True)
             sub.active = eevee.use_performance_profiler
+            sub.prop(eevee, "use_performance_profiler_gpu", text="GPU", icon='SHADING_RENDERED')
             sub.prop(eevee, "use_performance_profiler_pause", text="Pause", icon='PAUSE')
-            sub.prop(eevee, "use_performance_profiler_time_sort", text="Sort by Time", icon='SORTTIME')
+            sub.prop(eevee, "use_performance_profiler_time_sort", text="Sort", icon='SORTTIME')
 
             row = layout.row(align=True)
             row.popover(panel="OUTLINER_PT_eevee_performance", text="", icon='PREFERENCES')
@@ -680,16 +681,27 @@ class OUTLINER_PT_eevee_performance(Panel):
         layout = self.layout
         eevee = context.scene.eevee
 
-        layout.use_property_split = True
+        layout.use_property_split = False
         layout.use_property_decorate = False
 
         layout.prop(eevee, "use_performance_profiler", text="Enable", icon='TEMP')
 
-        col = layout.column()
+        col = layout.column(align=True)
         col.active = eevee.use_performance_profiler
-        col.prop(eevee, "use_performance_profiler_pause", text="Pause Viewport Updates", icon='PAUSE')
+        col.prop(eevee, "use_performance_profiler_gpu", text="Async GPU Timings", icon='SHADING_RENDERED')
+        sub = col.column(align=True)
+        sub.active = eevee.use_performance_profiler_gpu
+        sub.prop(eevee, "use_performance_profiler_gpu_strict", text="Strict GPU Barriers")
+        col.separator()
+        col.prop(eevee, "use_performance_profiler_pause", text="Pause Viewport", icon='PAUSE')
         col.prop(eevee, "use_performance_profiler_time_sort", text="Sort by Time", icon='SORTTIME')
-        col.prop(eevee, "performance_profiler_average_window", text="Average Window")
+        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample Timing")
+        col.prop(eevee, "use_performance_profiler_stage_list", text="Viewport Stage List")
+
+        split_col = layout.column()
+        split_col.active = eevee.use_performance_profiler
+        split_col.use_property_split = True
+        split_col.prop(eevee, "performance_profiler_average_window", text="Avg Window")
 
 
 classes = (

@@ -602,8 +602,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         OUTLINE_DETECT_SCALED_CACHED,
         OUTLINE_CLASSIFY,
         OUTLINE_DISPATCH,
-        SCREEN_DISPLACE_CLASSIFY,
-        SCREEN_DISPLACE_COMPACT,
+        SCREEN_DISPLACE_SCATTER,
         SCREEN_DISPLACE_RESOLVE,
         OUTLINE_JFA_INIT,
         OUTLINE_JFA_INIT_PACKED,
@@ -1000,10 +999,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_outline_classify";
     case OUTLINE_DISPATCH:
       return "eevee_outline_dispatch";
-    case SCREEN_DISPLACE_CLASSIFY:
-      return "eevee_screen_displace_classify";
-    case SCREEN_DISPLACE_COMPACT:
-      return "eevee_screen_displace_compact";
+    case SCREEN_DISPLACE_SCATTER:
+      return "eevee_screen_displace_scatter";
     case SCREEN_DISPLACE_RESOLVE:
       return "eevee_screen_displace_resolve";
     case OUTLINE_JFA_INIT:

@@ -467,10 +467,28 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
             col = layout.column(align=True)
             col.prop(props, "pathtracing_preset", text="Preset")
             col.prop(props, "pathtracing_tracing_backend", text="Backend")
+            if props.pathtracing_tracing_backend == 'AUTO':
+                info = col.row(align=True)
+                info.enabled = False
+                split = info.split(factor=0.4, align=True)
+                split.label(text="")
+                split.label(text=f"→ {props.pathtracing_active_tracing_backend}")
             sub = col.column(align=True)
             sub.active = not is_ref
             sub.prop(props, "pathtracing_denoiser_backend", text="Denoiser")
+            if not is_ref and props.pathtracing_denoiser_backend == 'AUTO':
+                info = sub.row(align=True)
+                info.enabled = False
+                split = info.split(factor=0.4, align=True)
+                split.label(text="")
+                split.label(text=f"→ {props.pathtracing_active_denoiser_backend}")
             col.prop(props, "pathtracing_res_scale_mode", text="Tracing Scale")
+            if props.pathtracing_res_scale_mode == 'AUTO':
+                info = col.row(align=True)
+                info.enabled = False
+                split = info.split(factor=0.4, align=True)
+                split.label(text="")
+                split.label(text=f"→ {props.pathtracing_active_res_scale}")
 
         if props.ray_tracing_method in {'SCREEN', 'PROBE'}:
             shadows = col.column()
@@ -509,6 +527,14 @@ class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
         col.prop(props, "pathtracing_diffuse_bounces", text="Diffuse Bounces")
         col.prop(props, "clamp_surface_direct", text="Clamp Direct")
         col.prop(props, "clamp_surface_indirect", text="Clamp Indirect")
+
+        col = layout.column(align=True)
+        col.prop(props, "pathtracing_samples_per_pixel", text="Paths per Sample")
+        col.prop(props, "pathtracing_use_custom_samples", text="Custom PT Samples")
+        custom_col = col.column(align=True)
+        custom_col.active = props.pathtracing_use_custom_samples
+        custom_col.prop(props, "pathtracing_viewport_samples", text="Viewport Samples")
+        custom_col.prop(props, "pathtracing_render_samples", text="Render Samples")
 
         col = layout.column()
         col.prop(props, "pathtracing_use_rr")
@@ -1286,6 +1312,73 @@ class RENDER_PT_eevee_performance_memory(RenderButtonsPanel, Panel):
         layout.prop(props, "gi_irradiance_pool_size", text="Light Probes Volume Pool")
 
 
+class RENDER_PT_eevee_performance_profiler(RenderButtonsPanel, Panel):
+    bl_label = "Performance Profiler"
+    bl_parent_id = "RENDER_PT_eevee_performance"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.eevee, "use_performance_profiler", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = False
+        layout.use_property_decorate = False
+
+        eevee = context.scene.eevee
+        col = layout.column(align=True)
+        col.active = eevee.use_performance_profiler
+        col.prop(eevee, "use_performance_profiler_gpu", text="Async GPU Timings")
+        sub = col.column(align=True)
+        sub.active = eevee.use_performance_profiler_gpu
+        sub.prop(eevee, "use_performance_profiler_gpu_strict", text="Strict GPU Barriers")
+        col.separator()
+        col.prop(eevee, "use_performance_profiler_pause", text="Pause Viewport")
+        col.prop(eevee, "use_performance_profiler_time_sort", text="Sort by Time")
+        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample Timing")
+        col.prop(eevee, "use_performance_profiler_stage_list", text="Viewport Stage List")
+
+        avg_row = layout.row(align=True)
+        avg_row.active = eevee.use_performance_profiler
+        avg_row.prop(eevee, "performance_profiler_average_window", text="Avg Window")
+
+        if eevee.use_performance_profiler:
+            summary = eevee.performance_profiler_viewport_summary
+            if summary:
+                box = layout.box()
+                bcol = box.column(align=True)
+                parts = [
+                    p.strip()
+                    .replace("Perf Draw CPU ", "CPU ")
+                    .replace(" (Complete)", " (Done)")
+                    .replace(" (In Progress)", " (Run)")
+                    .replace(" (Continuous)", " (Cont.)")
+                    for p in summary.split("|")
+                    if p.strip()
+                ]
+                # Keep Sample progress on its own line so narrow sidebars never clip it.
+                rows = []
+                buf = []
+                for p in parts:
+                    if p.startswith("Sample ") or len(buf) == 2:
+                        if buf:
+                            rows.append(" | ".join(buf))
+                            buf = []
+                    if p.startswith("Sample "):
+                        rows.append(p)
+                    else:
+                        buf.append(p)
+                if buf:
+                    rows.append(" | ".join(buf))
+                for idx, line in enumerate(rows):
+                    bcol.label(text=line, icon='TIME' if idx == 0 else 'NONE')
+
+
 class RENDER_PT_eevee_performance_viewport(RenderButtonsPanel, Panel):
     bl_label = "Viewport"
     bl_parent_id = "RENDER_PT_eevee_performance"
@@ -1605,6 +1698,7 @@ classes = (
     RENDER_PT_eevee_outline,
     RENDER_PT_eevee_film,
     RENDER_PT_eevee_performance,
+    RENDER_PT_eevee_performance_profiler,
     RENDER_PT_eevee_performance_memory,
     RENDER_PT_eevee_performance_viewport,
     RENDER_PT_eevee_performance_compositor,
