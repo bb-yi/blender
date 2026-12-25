@@ -2288,6 +2288,8 @@ void DeferredLayer::world_surface_sync(blender::Material *material,
   prepass_material.material_set(*inst_.manager, prepass, true, inst_.anisotropic_filtering);
   inst_.raytracing.bind_hardware_material_scene(prepass_material, prepass);
   prepass_material.push_constant("surface_cull_mode", int(MA_SURFACE_CULL_NONE));
+  prepass_material.push_constant("hwrt_cast_shadow_overlap", false);
+  prepass_material.push_constant("hwrt_shadow_receiver", false);
   prepass_material.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 
   if (surface == nullptr) {

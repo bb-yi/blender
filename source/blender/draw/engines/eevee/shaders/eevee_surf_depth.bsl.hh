@@ -51,6 +51,7 @@ struct StencilWriterSurfaceData {
 
 struct HardwareShadowReceiverData {
   [[push_constant]] bool hwrt_cast_shadow_overlap;
+  [[push_constant]] bool hwrt_shadow_receiver;
 };
 
 /* WORKAROUND(fclem): This is not supposed to be needed.
@@ -213,6 +214,10 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
 #endif
 #ifdef MAT_NODE_SHADOW_CACHE_RECEIVER
   frag_out.normal.a = 1.0f;
+#else
+  if (hwrt_receiver.hwrt_shadow_receiver) {
+    frag_out.normal.a = 2.0f / 3.0f;
+  }
 #endif
   frag_out.hwrt_receiver_id = uint2((interp.resource_id_raw & 0x7FFFFFFFu) |
                                     (hwrt_receiver.hwrt_cast_shadow_overlap ? 0x80000000u : 0u), 0u);
@@ -225,6 +230,7 @@ template<bool with_velocity>
 [[fragment]]
 void surf_depth_offset([[resource_table]] KernelGlobals &kg,
                 [[resource_table]] PipelineConstants &pipe,
+                [[resource_table]] const HardwareShadowReceiverData &hwrt_receiver,
                 [[resource_table]] const Uniform &uni,
                 [[resource_table]] const Sampling &sampling,
                 [[resource_table]] const UtilityTexture &util_tx,
@@ -375,6 +381,13 @@ void surf_depth_offset([[resource_table]] KernelGlobals &kg,
 #  else
   frag_out.normal = float4(normalize(interp.N) * 0.5f + 0.5f, 0.0f);
 #  endif
+#ifdef MAT_NODE_SHADOW_CACHE_RECEIVER
+  frag_out.normal.a = 1.0f;
+#else
+  if (hwrt_receiver.hwrt_shadow_receiver) {
+    frag_out.normal.a = 2.0f / 3.0f;
+  }
+#endif
   frag_out.hwrt_receiver_id = uint2(interp.resource_id_raw & 0x7FFFFFFFu, 0u);
 #ifdef MAT_HWRT_RECEIVER_SURFACE_DEPTH
   frag_out.hwrt_receiver_id.y = floatBitsToUint(frag_co.z);
@@ -428,6 +441,7 @@ template void surf_depth<false>(KernelGlobals &,
 
 template void surf_depth_offset<true>(KernelGlobals &,
                                PipelineConstants &,
+                               const HardwareShadowReceiverData &,
                                const Uniform &,
                                const Sampling &,
                                const UtilityTexture &,
@@ -446,6 +460,7 @@ template void surf_depth_offset<true>(KernelGlobals &,
                                const bool, float &);
 template void surf_depth_offset<false>(KernelGlobals &,
                                 PipelineConstants &,
+                                const HardwareShadowReceiverData &,
                                 const Uniform &,
                                 const Sampling &,
                                 const UtilityTexture &,
