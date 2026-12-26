@@ -71,33 +71,33 @@
 
 #ifdef WITH_EEVEE_PT_SER
 extern "C" {
-extern const char datatoc_pt_miss_spv[];
+extern const char datatoc_pt_miss_spv[][4096];
 extern const int datatoc_pt_miss_spv_size;
-extern const char datatoc_pt_closesthit_spv[];
+extern const char datatoc_pt_closesthit_spv[][4096];
 extern const int datatoc_pt_closesthit_spv_size;
-extern const char datatoc_pt_raygen_ser_spv[];
+extern const char datatoc_pt_raygen_ser_spv[][4096];
 extern const int datatoc_pt_raygen_ser_spv_size;
-extern const char datatoc_pt_raygen_ser_surface_spv[];
+extern const char datatoc_pt_raygen_ser_surface_spv[][4096];
 extern const int datatoc_pt_raygen_ser_surface_spv_size;
-extern const char datatoc_pt_raygen_ser_simple_vol_spv[];
+extern const char datatoc_pt_raygen_ser_simple_vol_spv[][4096];
 extern const int datatoc_pt_raygen_ser_simple_vol_spv_size;
-extern const char datatoc_pt_trace_compute_spv[];
+extern const char datatoc_pt_trace_compute_spv[][4096];
 extern const int datatoc_pt_trace_compute_spv_size;
-extern const char datatoc_pt_trace_compute_surface_spv[];
+extern const char datatoc_pt_trace_compute_surface_spv[][4096];
 extern const int datatoc_pt_trace_compute_surface_spv_size;
-extern const char datatoc_pt_trace_compute_simple_vol_spv[];
+extern const char datatoc_pt_trace_compute_simple_vol_spv[][4096];
 extern const int datatoc_pt_trace_compute_simple_vol_spv_size;
-extern const char datatoc_pt_hardware_shadows_spv[];
+extern const char datatoc_pt_hardware_shadows_spv[][4096];
 extern const int datatoc_pt_hardware_shadows_spv_size;
-extern const char datatoc_pt_sharc_train_spv[];
+extern const char datatoc_pt_sharc_train_spv[][4096];
 extern const int datatoc_pt_sharc_train_spv_size;
-extern const char datatoc_pt_rpte_dupmap_spv[];
+extern const char datatoc_pt_rpte_dupmap_spv[][4096];
 extern const int datatoc_pt_rpte_dupmap_spv_size;
-extern const char datatoc_pt_rpte_temporal_spv[];
+extern const char datatoc_pt_rpte_temporal_spv[][4096];
 extern const int datatoc_pt_rpte_temporal_spv_size;
-extern const char datatoc_pt_rpte_spatial_spv[];
+extern const char datatoc_pt_rpte_spatial_spv[][4096];
 extern const int datatoc_pt_rpte_spatial_spv_size;
-extern const char datatoc_pt_rpte_resolve_spv[];
+extern const char datatoc_pt_rpte_resolve_spv[][4096];
 extern const int datatoc_pt_rpte_resolve_spv_size;
 }
 #endif
@@ -1734,31 +1734,31 @@ PathTracingModule::ComputeShader PathTracingModule::trace_compute_shader()
 {
   if (use_surface_shader()) {
     return {"EEVEE_PT_COMPUTE_SURFACE",
-            {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_surface_spv),
+            {reinterpret_cast<const uint32_t *>(&datatoc_pt_trace_compute_surface_spv[0][0]),
              datatoc_pt_trace_compute_surface_spv_size / 4},
             rt_surface_pipeline_};
   }
   if (use_simple_vol_shader()) {
     return {"EEVEE_PT_COMPUTE_SIMPLE_VOL",
-            {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_simple_vol_spv),
+            {reinterpret_cast<const uint32_t *>(&datatoc_pt_trace_compute_simple_vol_spv[0][0]),
              datatoc_pt_trace_compute_simple_vol_spv_size / 4},
             rt_simple_vol_pipeline_};
   }
   return {"EEVEE_PT_COMPUTE",
-          {reinterpret_cast<const uint32_t *>(datatoc_pt_trace_compute_spv),
+          {reinterpret_cast<const uint32_t *>(&datatoc_pt_trace_compute_spv[0][0]),
            datatoc_pt_trace_compute_spv_size / 4},
           rt_compute_pipeline_};
 }
 
 static Span<uint32_t> sharc_train_spv()
 {
-  return {reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
+  return {reinterpret_cast<const uint32_t *>(&datatoc_pt_sharc_train_spv[0][0]),
           datatoc_pt_sharc_train_spv_size / 4};
 }
 
 static Span<uint32_t> shadow_spv()
 {
-  return {reinterpret_cast<const uint32_t *>(datatoc_pt_hardware_shadows_spv),
+  return {reinterpret_cast<const uint32_t *>(&datatoc_pt_hardware_shadows_spv[0][0]),
           datatoc_pt_hardware_shadows_spv_size / 4};
 }
 
@@ -1803,10 +1803,10 @@ bool PathTracingModule::request_viewport_pipelines()
             pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
       }
     };
-    req_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", datatoc_pt_rpte_dupmap_spv, datatoc_pt_rpte_dupmap_spv_size);
-    req_rpte(rpte_temporal_pipe_, "EEVEE_RPTE_TMP", datatoc_pt_rpte_temporal_spv, datatoc_pt_rpte_temporal_spv_size);
-    req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", datatoc_pt_rpte_spatial_spv, datatoc_pt_rpte_spatial_spv_size);
-    req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", datatoc_pt_rpte_resolve_spv, datatoc_pt_rpte_resolve_spv_size);
+    req_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", &datatoc_pt_rpte_dupmap_spv[0][0], datatoc_pt_rpte_dupmap_spv_size);
+    req_rpte(rpte_temporal_pipe_, "EEVEE_RPTE_TMP", &datatoc_pt_rpte_temporal_spv[0][0], datatoc_pt_rpte_temporal_spv_size);
+    req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size);
+    req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
   }
   return ready;
 }
@@ -5222,9 +5222,9 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
     const char *ser_name = use_surface_shader()    ? "EEVEE_PT_SER_SURFACE" :
                            use_simple_vol_shader() ? "EEVEE_PT_SER_SIMPLE_VOL" :
                                                      "EEVEE_PT_SER";
-    const char *ser_spv = use_surface_shader()    ? datatoc_pt_raygen_ser_surface_spv :
-                          use_simple_vol_shader() ? datatoc_pt_raygen_ser_simple_vol_spv :
-                                                    datatoc_pt_raygen_ser_spv;
+    const char *ser_spv = use_surface_shader()    ? &datatoc_pt_raygen_ser_surface_spv[0][0] :
+                          use_simple_vol_shader() ? &datatoc_pt_raygen_ser_simple_vol_spv[0][0] :
+                                                    &datatoc_pt_raygen_ser_spv[0][0];
     const int ser_sz = use_surface_shader()    ? datatoc_pt_raygen_ser_surface_spv_size :
                        use_simple_vol_shader() ? datatoc_pt_raygen_ser_simple_vol_spv_size :
                                                  datatoc_pt_raygen_ser_spv_size;
@@ -5232,9 +5232,9 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
       ser_slot = gpu::GPU_rt_pipeline_create(
           ser_name,
           Span<uint32_t>(reinterpret_cast<const uint32_t *>(ser_spv), ser_sz / 4),
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_miss_spv),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_miss_spv[0][0]),
                          datatoc_pt_miss_spv_size / 4),
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_closesthit_spv),
+          Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_closesthit_spv[0][0]),
                          datatoc_pt_closesthit_spv_size / 4));
     }
     if (ser_slot != nullptr && ser_slot->is_valid()) {
@@ -6220,13 +6220,13 @@ void PathTracingModule::render(draw::View &view,
         return (slot != nullptr && slot->is_valid()) ? slot : nullptr;
       };
       gpu::RTPipeline *p_dup = get_rpte(
-          rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", datatoc_pt_rpte_dupmap_spv, datatoc_pt_rpte_dupmap_spv_size);
+          rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", &datatoc_pt_rpte_dupmap_spv[0][0], datatoc_pt_rpte_dupmap_spv_size);
       gpu::RTPipeline *p_tmp = get_rpte(
-          rpte_temporal_pipe_, "EEVEE_RPTE_TMP", datatoc_pt_rpte_temporal_spv, datatoc_pt_rpte_temporal_spv_size);
+          rpte_temporal_pipe_, "EEVEE_RPTE_TMP", &datatoc_pt_rpte_temporal_spv[0][0], datatoc_pt_rpte_temporal_spv_size);
       gpu::RTPipeline *p_spa = get_rpte(
-          rpte_spatial_pipe_, "EEVEE_RPTE_SPA", datatoc_pt_rpte_spatial_spv, datatoc_pt_rpte_spatial_spv_size);
+          rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size);
       gpu::RTPipeline *p_res = get_rpte(
-          rpte_resolve_pipe_, "EEVEE_RPTE_RES", datatoc_pt_rpte_resolve_spv, datatoc_pt_rpte_resolve_spv_size);
+          rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
       if (p_dup && p_tmp && p_spa && p_res) {
         gpu::RTDispatchBindings br = b;
         br.width = uint32_t(trace_extent.x);
