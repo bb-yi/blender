@@ -655,6 +655,8 @@ class PathTracingModule {
   int mat_cache_hits_ = 0;
   int mat_cache_misses_ = 0;
   gpu::Texture *world_env_gpu_tx_ = nullptr;
+  bool use_captured_world_ = false;
+  bool request_world_capture_ = false;
   draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
   const blender::Image *world_env_image_ = nullptr;
   int64_t world_env_changeset_ = -1;
@@ -708,6 +710,15 @@ class PathTracingModule {
     return enabled_;
   }
   bool needs_vector_pass() const;
+  bool uses_world_capture() const
+  {
+    return enabled_ && use_captured_world_;
+  }
+  bool needs_world_capture() const
+  {
+    return uses_world_capture() && request_world_capture_;
+  }
+  void capture_world(gpu::Texture *cubemap);
   bool sequence_render_active() const;
   bool sequence_unbiased_final() const;
   bool should_discard_film_sample() const;
@@ -801,6 +812,7 @@ class PathTracingModule {
   void retire_gpu_resources_tick();
   bool sync_acceleration_structure();
   void sync_mesh_lights();
+  void update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h);
   void build_mesh_light_records(MeshLightInstance &light);
   void cluster_mesh_lights(uint inst_em_start, uint inst_em_count);
   struct ComputeShader {

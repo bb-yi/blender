@@ -136,10 +136,11 @@ bool SphereProbeModule::ensure_atlas()
 void SphereProbeModule::end_sync()
 {
   const bool atlas_resized = ensure_atlas();
-  if (atlas_resized) {
+  if (atlas_resized || instance_.path_tracing.needs_world_capture()) {
     instance_.light_probes.world_sphere_.do_render = true;
   }
-  if (instance_.path_tracing.enabled() && !instance_.pipelines.needs_pt_colors &&
+  if (instance_.path_tracing.enabled() && !instance_.path_tracing.uses_world_capture() &&
+      !instance_.pipelines.needs_pt_colors &&
       instance_.pipelines.forward.is_empty() && instance_.light_probes.sphere_map_.is_empty())
   {
     instance_.light_probes.world_sphere_.do_render = false;

@@ -1466,6 +1466,7 @@ void extract_surface_node(const bNode *node,
 /* Extract World Background (supports MixShader + LightPath IsCameraRay, Mapping rotation,
  * and Environment Texture HDRI for indirect bounces). */
 struct ExtractedWorld {
+  bool use_capture = false;
   float3 fallback_color = float3(0.05f);
   blender::Image *env_image = nullptr;
   ImageUser env_iuser = {};
@@ -1498,7 +1499,7 @@ const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
   if (node == nullptr || depth > 8) {
     return nullptr;
   }
-  if (STREQ(node->idname, "ShaderNodeTexEnvironment")) {
+  if (STREQ(node->idname, "ShaderNodeTexEnvironment") || STREQ(node->idname, "ShaderNodeTexSky")) {
     return node;
   }
   if (STREQ(node->idname, "ShaderNodeMix") || STREQ(node->idname, "ShaderNodeMixRGB")) {
@@ -1570,12 +1571,13 @@ void extract_world_node(const bNode *node,
                                unwrap_reroute(col_sock->link->fromnode) :
                                nullptr;
     if (col_src != nullptr) {
-      const bNode &src = *col_src;
-      if (STREQ(src.idname, "ShaderNodeTexSky")) {
-        out.fallback_color = float3(0.45f, 0.55f, 0.72f) * out.env_strength;
-        return;
-      }
       if (const bNode *env_node = find_world_env_tex_node(col_src)) {
+        /* Preserve the evaluated sky, including its sun and any color corrections. */
+        if (STREQ(env_node->idname, "ShaderNodeTexSky")) {
+          out.use_capture = true;
+          out.env_strength = 1.0f;
+          return;
+        }
         out.env_image = reinterpret_cast<blender::Image *>(env_node->id);
         if (STREQ(env_node->idname, "ShaderNodeTexEnvironment") && env_node->storage != nullptr) {
           out.env_iuser = static_cast<const NodeTexEnvironment *>(env_node->storage)->iuser;
@@ -1914,6 +1916,8 @@ bool PathTracingModule::init()
     inst_.sampling.reset();
   }
   if (!enabled_) {
+    use_captured_world_ = false;
+    request_world_capture_ = false;
     const bool keep_scene_cache = scene_only_ && !was_enabled;
     if (!keep_scene_cache) {
       last_depsgraph_update_ = 0;
@@ -1951,6 +1955,145 @@ bool PathTracingModule::init()
     return false;
   }
   return true;
+}
+
+/* Reuse one solid-angle-weighted proposal for image and evaluated worlds. */
+void PathTracingModule::update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h)
+{
+  constexpr int kEnvW = 64;
+  constexpr int kEnvH = 32;
+  constexpr int kEnvN = kEnvW * kEnvH;
+  Vector<double> weights(kEnvN, 0.0);
+  double sum_w = 0.0;
+  for (int cy = 0; cy < kEnvH; cy++) {
+    const int y0 = (cy * dst_h) / kEnvH;
+    const int y1 = std::max(y0 + 1, ((cy + 1) * dst_h) / kEnvH);
+    const float v = (float(cy) + 0.5f) / float(kEnvH);
+    const float theta = (1.0f - v) * float(M_PI);
+    const float sin_t = std::max(sinf(theta), 1e-4f);
+    for (int cx = 0; cx < kEnvW; cx++) {
+      const int x0 = (cx * dst_w) / kEnvW;
+      const int x1 = std::max(x0 + 1, ((cx + 1) * dst_w) / kEnvW);
+      double lum_acc = 0.0;
+      int cnt = 0;
+      for (int sy = y0; sy < y1; sy++) {
+        for (int sx = x0; sx < x1; sx++) {
+          const float4 &c4 = pixels[size_t(sy) * size_t(dst_w) + size_t(sx)];
+          const double lum = std::max(
+              0.0, 0.2126 * double(c4.x) + 0.7152 * double(c4.y) + 0.0722 * double(c4.z));
+          lum_acc += lum;
+          cnt++;
+        }
+      }
+      const double w = (lum_acc / double(std::max(cnt, 1))) * double(sin_t);
+      weights[cy * kEnvW + cx] = w;
+      sum_w += w;
+    }
+  }
+
+  world_env_cdf_buf_.resize(kEnvN);
+  if (sum_w > 1e-12) {
+    Vector<double> scaled(kEnvN);
+    Vector<int> small_stk, large_stk;
+    const double inv_2pi2 = 1.0 / (2.0 * M_PI * M_PI);
+    for (int i = 0; i < kEnvN; i++) {
+      const double p_i = weights[i] / sum_w;
+      scaled[i] = p_i * double(kEnvN);
+      world_env_cdf_buf_[i].pdf = float(p_i * double(kEnvN) * inv_2pi2);
+      world_env_cdf_buf_[i].pad0 = 0u;
+      if (scaled[i] < 1.0) {
+        small_stk.append(i);
+      }
+      else {
+        large_stk.append(i);
+      }
+    }
+    while (!small_stk.is_empty() && !large_stk.is_empty()) {
+      const int l = small_stk.pop_last();
+      const int g = large_stk.pop_last();
+      world_env_cdf_buf_[l].prob = float(scaled[l]);
+      world_env_cdf_buf_[l].alias_idx = uint32_t(g);
+      scaled[g] = (scaled[g] + scaled[l]) - 1.0;
+      if (scaled[g] < 1.0) {
+        small_stk.append(g);
+      }
+      else {
+        large_stk.append(g);
+      }
+    }
+    while (!large_stk.is_empty()) {
+      const int g = large_stk.pop_last();
+      world_env_cdf_buf_[g].prob = 1.0f;
+      world_env_cdf_buf_[g].alias_idx = uint32_t(g);
+    }
+    while (!small_stk.is_empty()) {
+      const int l = small_stk.pop_last();
+      world_env_cdf_buf_[l].prob = 1.0f;
+      world_env_cdf_buf_[l].alias_idx = uint32_t(l);
+    }
+    world_env_cdf_valid_ = true;
+  }
+  else {
+    for (int i = 0; i < kEnvN; i++) {
+      world_env_cdf_buf_[i] = {1.0f, uint32_t(i), 0.0f, 0u};
+    }
+    world_env_cdf_valid_ = false;
+  }
+  world_env_cdf_buf_.push_update();
+}
+
+void PathTracingModule::capture_world(gpu::Texture *cubemap)
+{
+  /* Keep the same projection, resolution cap and binding as the HDRI path. */
+  constexpr int width = 1024;
+  constexpr int height = 512;
+  constexpr int mip = 4;
+  if (world_env_image_ != nullptr && world_env_gpu_tx_ != nullptr) {
+    retired_textures_.append({world_env_gpu_tx_, 4});
+    world_env_gpu_tx_ = nullptr;
+  }
+  world_env_image_ = nullptr;
+  if (world_env_gpu_tx_ == nullptr) {
+    const eGPUTextureUsage usage = eGPUTextureUsage(
+        GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_HOST_READ);
+    world_env_gpu_tx_ = GPU_texture_create_2d("PathTracingWorldEnv",
+                                             width,
+                                             height,
+                                             11,
+                                             gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                             usage,
+                                             nullptr);
+    if (!world_env_gpu_tx_) {
+      data_buf_.world_env_params.x = 0.0f;
+      world_env_cdf_valid_ = false;
+      inst_.info_append_i18n("Failed to allocate path tracing world texture");
+      return;
+    }
+    GPU_texture_mipmap_mode(world_env_gpu_tx_, true, true);
+    GPU_texture_extend_mode(world_env_gpu_tx_, GPU_SAMPLER_EXTEND_MODE_REPEAT);
+  }
+
+  draw::PassSimple pass = {"PathTracing.World"};
+  pass.shader_set(inst_.shaders.static_shader_get(PATHTRACING_WORLD));
+  pass.bind_texture("cubemap_tx", cubemap, GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
+  pass.bind_image("world_img", world_env_gpu_tx_);
+  pass.dispatch(int3(width / 8, height / 8, 1));
+  pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  inst_.manager->submit(pass);
+  GPU_texture_update_mipmap_chain(world_env_gpu_tx_);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_TEXTURE_UPDATE);
+
+  /* Mip 4 averages exactly the texels of each 64x32 bin. Read only those 32 KiB
+   * when the lighting changes. Camera motion and successive samples reuse both. */
+  Vector<float4> pixels((width >> mip) * (height >> mip));
+  GPU_texture_read(world_env_gpu_tx_, GPU_DATA_FLOAT, mip, pixels.data());
+  update_world_alias_table(pixels, width >> mip, height >> mip);
+  data_buf_.world_env_params.x = 1.0f;
+  request_world_capture_ = false;
+  invalidate_lighting_history();
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf("PTDBG world_capture=%dx%d cdf=%d\n", width, height, int(world_env_cdf_valid_));
+  }
 }
 
 void PathTracingModule::begin_sync()
@@ -2181,6 +2324,20 @@ void PathTracingModule::begin_sync()
   data_buf_.world_vol_absorb_em = float4(world_vol.sigma_a, 0.0f);
   data_buf_.world_vol_emission = float4(world_vol.emission, 120.0f);
 
+  /* A viewport can switch from SCREEN to PT without changing the world. Its previous
+   * capture has already been released, so explicitly request the first PT capture. */
+  const bool capture = world_info.use_capture && !inst_.use_studio_light() &&
+                       (inst_.view_layer->layflag & SCE_LAY_SKY) != 0 &&
+                       !inst_.world.has_volume_absorption();
+  if (capture && (!use_captured_world_ || world_env_gpu_tx_ == nullptr ||
+                  (bl_world && inst_.get_recalc_flags(*bl_world) != 0)))
+  {
+    request_world_capture_ = true;
+  }
+  use_captured_world_ = capture;
+  if (!capture) {
+    request_world_capture_ = false;
+  }
   bool has_world_env = false;
   if (world_info.env_image != nullptr) {
     if (ELEM(world_info.env_image->source, IMA_SRC_SEQUENCE, IMA_SRC_MOVIE)) {
@@ -2283,90 +2440,7 @@ void PathTracingModule::begin_sync()
         }
 
 
-        /* --- 新增：构建 64x32 HDRI 重要度采样 Vose Alias Table（在 mipmap 覆盖 pixels 之前） --- */
-        {
-          constexpr int kEnvW = 64;
-          constexpr int kEnvH = 32;
-          constexpr int kEnvN = kEnvW * kEnvH;
-          Vector<double> weights(kEnvN, 0.0);
-          double sum_w = 0.0;
-          for (int cy = 0; cy < kEnvH; cy++) {
-            const int y0 = (cy * dst_h) / kEnvH;
-            const int y1 = std::max(y0 + 1, ((cy + 1) * dst_h) / kEnvH);
-            const float v = (float(cy) + 0.5f) / float(kEnvH);
-            const float theta = (1.0f - v) * float(M_PI);
-            const float sin_t = std::max(sinf(theta), 1e-4f);
-            for (int cx = 0; cx < kEnvW; cx++) {
-              const int x0 = (cx * dst_w) / kEnvW;
-              const int x1 = std::max(x0 + 1, ((cx + 1) * dst_w) / kEnvW);
-              double lum_acc = 0.0;
-              int cnt = 0;
-              for (int sy = y0; sy < y1; sy++) {
-                for (int sx = x0; sx < x1; sx++) {
-                  const float4 &c4 = pixels[size_t(sy) * size_t(dst_w) + size_t(sx)];
-                  const double lum = std::max(
-                      0.0, 0.2126 * double(c4.x) + 0.7152 * double(c4.y) + 0.0722 * double(c4.z));
-                  lum_acc += lum;
-                  cnt++;
-                }
-              }
-              const double w = (lum_acc / double(std::max(cnt, 1))) * double(sin_t);
-              weights[cy * kEnvW + cx] = w;
-              sum_w += w;
-            }
-          }
-
-          world_env_cdf_buf_.resize(kEnvN);
-          if (sum_w > 1e-12) {
-            Vector<double> scaled(kEnvN);
-            Vector<int> small_stk, large_stk;
-            const double inv_2pi2 = 1.0 / (2.0 * M_PI * M_PI);
-            for (int i = 0; i < kEnvN; i++) {
-              const double p_i = weights[i] / sum_w;
-              scaled[i] = p_i * double(kEnvN);
-              world_env_cdf_buf_[i].pdf = float(p_i * double(kEnvN) * inv_2pi2);
-              world_env_cdf_buf_[i].pad0 = 0u;
-              if (scaled[i] < 1.0) {
-                small_stk.append(i);
-              }
-              else {
-                large_stk.append(i);
-              }
-            }
-            while (!small_stk.is_empty() && !large_stk.is_empty()) {
-              const int l = small_stk.pop_last();
-              const int g = large_stk.pop_last();
-              world_env_cdf_buf_[l].prob = float(scaled[l]);
-              world_env_cdf_buf_[l].alias_idx = uint32_t(g);
-              scaled[g] = (scaled[g] + scaled[l]) - 1.0;
-              if (scaled[g] < 1.0) {
-                small_stk.append(g);
-              }
-              else {
-                large_stk.append(g);
-              }
-            }
-            while (!large_stk.is_empty()) {
-              const int g = large_stk.pop_last();
-              world_env_cdf_buf_[g].prob = 1.0f;
-              world_env_cdf_buf_[g].alias_idx = uint32_t(g);
-            }
-            while (!small_stk.is_empty()) {
-              const int l = small_stk.pop_last();
-              world_env_cdf_buf_[l].prob = 1.0f;
-              world_env_cdf_buf_[l].alias_idx = uint32_t(l);
-            }
-            world_env_cdf_valid_ = true;
-          }
-          else {
-            for (int i = 0; i < kEnvN; i++) {
-              world_env_cdf_buf_[i] = {1.0f, uint32_t(i), 0.0f, 0u};
-            }
-            world_env_cdf_valid_ = false;
-          }
-          world_env_cdf_buf_.push_update();
-        }
-        /* --- 新增结束 --- */
+        update_world_alias_table(pixels, dst_w, dst_h);
         int env_mip_len = 1;
         for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
           env_mip_len++;
@@ -2418,7 +2492,7 @@ void PathTracingModule::begin_sync()
     }
   }
   data_buf_.world_env_params = float4(
-      has_world_env ? 1.0f : 0.0f, world_info.env_strength, 0.0f, 0.0f);
+      (has_world_env || capture) ? 1.0f : 0.0f, world_info.env_strength, 0.0f, 0.0f);
   if (has_world_env) {
     const float3 w_dir = math::normalize(
         math::transform_direction(math::transpose(world_info.world_to_env),

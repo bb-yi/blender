@@ -573,6 +573,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_taa.bsl.hh
   engines/eevee/shaders/eevee_pathtracing_validation.bsl.hh
+  engines/eevee/shaders/eevee_pathtracing_world.bsl.hh
   engines/eevee/shaders/eevee_native_postfx_output_extract_comp.glsl
   engines/eevee/shaders/eevee_native_postfx_output_pack_comp.glsl
   engines/eevee/shaders/eevee_nodetree.bsl.hh

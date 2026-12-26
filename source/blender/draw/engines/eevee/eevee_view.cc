@@ -641,6 +641,9 @@ void CaptureView::render_world()
           update_info->atlas_coord, true, true, WORLD_SUN_COMBINED);
     }
 
+    if (inst_.path_tracing.uses_world_capture()) {
+      inst_.path_tracing.capture_world(inst_.sphere_probes.cubemap_tx_);
+    }
     /* All volume probe that needs to composite the world probe need to be updated. */
     inst_.volume_probes.update_world_irradiance();
     inst_.light_probes.probe_cost_accumulate(
