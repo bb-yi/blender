@@ -138,6 +138,7 @@ void RayTraceModule::sync()
   }
   hardware_material_passes_.clear();
   forward_receivers_ps_.init();
+  forward_receiver_shaders_.clear();
   shell_geometry_ps_.init();
   material_shadow_shaders_.clear();
   material_shadow_phase_ = 0;

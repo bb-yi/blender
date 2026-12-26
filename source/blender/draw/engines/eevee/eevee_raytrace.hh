@@ -336,6 +336,7 @@ class RayTraceModule {
   bool forward_cast_overlap_ = false;
   bool forward_material_replay_ = false;
   PassMain forward_receivers_ps_{"Forward.ShadowReceivers"};
+  Set<gpu::Shader *> forward_receiver_shaders_;
   Framebuffer forward_receivers_fb_{"Forward.ShadowReceivers"};
   Texture hardware_shadow_visibility_tx_ = {"hardware_shadow_visibility_tx"};
   Texture hardware_shadow_overlap_tx_ = {"hardware_shadow_overlap_tx"};
@@ -477,7 +478,8 @@ class RayTraceModule {
   void resolve_hardware_material_demand();
   void prepare_hardware_material_scene();
   void add_forward_receiver(GPUMaterial *material, gpu::Batch *batch, ResourceHandleRange range);
-  bool prepare_forward_shadows(View &view, gpu::Texture *depth, int2 extent, int4 tile);
+  bool prepare_forward_shadows(
+      View &view, gpu::Texture *depth, int2 extent, int4 tile, bool depth_test);
   void finish_forward_shadows(View &view);
   const bool *hardware_shadow_ready() const
   {

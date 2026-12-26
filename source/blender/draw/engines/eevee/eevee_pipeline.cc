@@ -1473,6 +1473,7 @@ void ForwardLayer::sync()
   has_holdout_ = false;
   has_outline_occluders_ = false;
   has_stencil_ = false;
+  transparent_depth_can_recede_ = false;
 
   stencil_ps_.init();
   prepass_.init({}, true, false, [&](PassMain &pass, bool) {
@@ -1728,6 +1729,13 @@ void ForwardLayer::transparent_add(const Object *ob,
 
   /* Prepass */
   if (!draw_state.is_outline_shell && (blender_mat->blend_flag & MA_BL_HIDE_BACKFACE)) {
+    /* A nonstandard transparent prepass may reveal fragments behind the initial depth. */
+    transparent_depth_can_recede_ |= draw_state.depth_write &&
+                                     !ELEM(draw_state.ztest_mode,
+                                           MA_ZTEST_LESS_EQUAL,
+                                           MA_ZTEST_LESS,
+                                           MA_ZTEST_EQUAL,
+                                           MA_ZTEST_NEVER);
     PassMain::Sub *pass = &transparent_ps_.sub(GPU_material_get_name(gpumat), sorting_value);
     pass->state_set(prepass_state);
     pass->material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
@@ -1969,7 +1977,9 @@ void ForwardLayer::render(View &view,
   tiles.append(int4(0, 0, extent.x, extent.y));
   while (!tiles.is_empty() && inst_.raytracing.hardware_shadow_error().empty()) {
     const int4 tile = tiles.pop_last();
-    if (!inst_.raytracing.prepare_forward_shadows(view, depth_tx, extent, tile)) {
+    if (!inst_.raytracing.prepare_forward_shadows(
+            view, depth_tx, extent, tile, !transparent_depth_can_recede_))
+    {
       const int axis = tile.z >= tile.w ? 0 : 1;
       if (tile[axis + 2] <= 1) {
         inst_.raytracing.report_hardware_shadow_error("a single pixel exceeds the forward shadow replay budget");

@@ -232,10 +232,26 @@ void RayTraceModule::add_forward_receiver(GPUMaterial *material, gpu::Batch *bat
     ForwardLayer::bind_surface_resources(inst_, forward_receivers_ps_);
     forward_receivers_ps_.bind_texture(RAYCAST_DEPTH_TEX_SLOT, &inst_.render_buffers.raycast_depth_tx);
   }
+  forward_receiver_shaders_.add(shader);
   PassMain::Sub &pass = forward_receivers_ps_.sub(GPU_material_get_name(material));
-  pass.state_set(DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
-  pass.material_set(*inst_.manager, material, true, inst_.anisotropic_filtering);
   const blender::Material *blender_mat = GPU_material_get_material(material);
+  DRWState state = DRW_STATE_CLIP_CONTROL_UNIT_RANGE;
+  int cull_mode = MA_SURFACE_CULL_NONE;
+  if (blender_mat != nullptr) {
+    const SurfaceDrawState draw_state = GPU_material_is_outline_shell(material) ?
+                                            surface_draw_state_outline_shell(*blender_mat) :
+                                            surface_draw_state_body(*blender_mat);
+    cull_mode = int(draw_state.cull_method);
+    /* Keep all possible layers. StorageOnlyDraw masks out the test at submission time
+     * when a transparent prepass in this layer can move depth away from the camera. */
+    if (ELEM(draw_state.ztest_mode, MA_ZTEST_LESS_EQUAL, MA_ZTEST_LESS, MA_ZTEST_EQUAL) &&
+        !GPU_material_has_depth_offset_output(material))
+    {
+      state |= inst_.film.depth.test_state;
+    }
+  }
+  pass.state_set(state);
+  pass.material_set(*inst_.manager, material, true, inst_.anisotropic_filtering);
   if (GPU_material_is_outline_shell(material) && blender_mat != nullptr &&
       (blender_mat->outline_shell_flag & MA_OUTLINE_SHELL_SELF_OCCLUSION))
   {
@@ -245,7 +261,7 @@ void RayTraceModule::add_forward_receiver(GPUMaterial *material, gpu::Batch *bat
     pass.bind_texture(NPR_SHADOW_OBJECT_ID_TEX_SLOT, &inst_.render_buffers.object_id_tx);
     pass.bind_texture(NPR_SHADOW_NORMAL_TEX_SLOT, &inst_.render_buffers.prepass_normal_tx);
   }
-  pass.push_constant("surface_cull_mode", 0);
+  pass.push_constant("surface_cull_mode", cull_mode);
   bind_hardware_material_scene(pass, material);
   pass.draw(batch, range);
 }
@@ -874,7 +890,8 @@ void RayTraceModule::submit_volume_scatter_pass(View &view,
 template void RayTraceModule::submit_material_pass(PassMain &, View &, bool, uint64_t);
 template void RayTraceModule::submit_material_pass(PassSortable &, View &, bool, uint64_t);
 
-bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, int2 extent, int4 tile)
+bool RayTraceModule::prepare_forward_shadows(
+    View &view, gpu::Texture *depth, int2 extent, int4 tile, bool depth_test)
 {
   if (!forward_material_replay_ || !inst_.lights.hardware_shadow_layer_count()) {
     return true;
@@ -890,7 +907,8 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
     return false;
   }
   gpu::FrameBuffer *previous = GPU_framebuffer_active_get();
-  forward_receivers_fb_.ensure(extent);
+  const draw::StorageOnlyDraw selection{forward_receiver_shaders_, depth_test};
+  forward_receivers_fb_.ensure(GPU_ATTACHMENT_TEXTURE(depth));
   forward_receivers_fb_.bind();
   GPU_scissor(UNPACK4(tile));
   GPU_scissor_test(true);
@@ -898,7 +916,9 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
   forward_header_dummy_.ensure_2d_array(gpu::TextureFormat::UINT_32, int2(1), 1);
   const int64_t previous_records = (forward_receiver_words_.capacity() - pixels) / 9;
   uint capacity = uint(std::clamp(previous_records, pixels, max_records)), count;
+  int attempts = 0;
   do {
+    attempts++;
     forward_receiver_words_.ensure_capacity(pixels + int64_t(capacity) * 9);
     forward_receiver_words_.clear_to_zero();
     forward_receiver_header_[0] = 0;
@@ -908,7 +928,7 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
     forward_receiver_header_[4] = tile.x;
     forward_receiver_header_[5] = tile.y;
     forward_receiver_header_.push_update();
-    inst_.manager->submit(forward_receivers_ps_, view);
+    inst_.manager->submit(forward_receivers_ps_, view, &selection);
     GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_BUFFER_UPDATE);
     forward_receiver_header_.read();
     count = forward_receiver_header_[0];
@@ -925,6 +945,16 @@ bool RayTraceModule::prepare_forward_shadows(View &view, gpu::Texture *depth, in
     GPU_framebuffer_bind(previous);
   }
   hardware_forward_shadow_options_.x = 1;
+  if (hardware_perf_logging_enabled()) {
+    std::fprintf(stderr,
+                 "EEVEE HWRT forward_receivers tile=%d,%d,%d,%d receivers=%u capacity=%u "
+                 "attempts=%d split=%d\n",
+                 UNPACK4(tile),
+                 count,
+                 capacity,
+                 attempts,
+                 int(count > max_records));
+  }
   if (count > max_records) {
     return false;
   }
@@ -1331,6 +1361,12 @@ void RayTraceModule::render_hardware_shadows(View &view,
     const Span<PathTracingModule::ShadowReplayEntry> replay_entries =
         inst_.path_tracing.shadow_replay_entries();
     Vector<int> tint_entries;
+    /* The hit shader fetches the original resource handle per hit. Instances that share
+     * both the index/attribute streams and the shader can use one indirect draw. */
+    Map<std::pair<gpu::Batch *, GPUMaterial *>, int> draw_indices;
+    if (!replay_entries.is_empty()) {
+      shadow_tint_entries_.resize(replay_entries.size());
+    }
     int hits_per_ray = 0;
     bool replay_capacity_proven = true;
     for (const int i : replay_entries.index_range()) {
@@ -1338,7 +1374,13 @@ void RayTraceModule::render_hardware_shadows(View &view,
       if (!re.material || !re.batch) {
         continue;
       }
-      tint_entries.append(i);
+      const int draw_index = draw_indices.lookup_or_add({re.batch, re.material},
+                                                        int(tint_entries.size()));
+      if (draw_index == tint_entries.size()) {
+        tint_entries.append(i);
+      }
+      shadow_tint_entries_[i] = uint2(draw_index, re.resource_handle.index());
+      /* Each instance can generate its own hits, including those in the same draw. */
       const int triangles = re.triangles > 0 ? re.triangles : 8;
       replay_capacity_proven &= re.batch->elem && triangles <= 8 - hits_per_ray;
       hits_per_ray = std::min(8, hits_per_ray + std::min(triangles, 8));
@@ -1364,11 +1406,6 @@ void RayTraceModule::render_hardware_shadows(View &view,
           receiver_mask_tx);
     }
     else {
-      shadow_tint_entries_.resize(replay_entries.size());
-      for (const int i : tint_entries.index_range()) {
-        const int entry_index = tint_entries[i];
-        shadow_tint_entries_[entry_index] = uint2(i, replay_entries[entry_index].resource_handle.index());
-      }
       shadow_tint_entries_.push_update();
 
       const size_t tint_record_bytes = sizeof(HardwareShadowTintHit) + sizeof(uint);
@@ -1663,7 +1700,7 @@ void RayTraceModule::render_hardware_shadows(View &view,
       std::fprintf(stderr,
                    "EEVEE HWRT primary_shadows backend=pt_native lights=%d samples=%d success=%d "
                    "submit_ms=%.3f receiver=%s tint_tiles=%d tint_readbacks=%d tint_overflows=%d "
-                   "async_overflow=%d\n",
+                   "async_overflow=%d replay_entries=%d replay_draws=%d\n",
                    layers,
                    sample_count,
                    int(success),
@@ -1672,7 +1709,9 @@ void RayTraceModule::render_hardware_shadows(View &view,
                    tint_tiles,
                    tint_readbacks,
                    tint_overflows,
-                   async_overflow_used);
+                   async_overflow_used,
+                   int(replay_entries.size()),
+                   int(tint_entries.size()));
     }
     return;
   }

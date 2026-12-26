@@ -349,6 +349,7 @@ class ForwardLayer {
   bool has_holdout_ = false;
   bool has_outline_occluders_ = false;
   bool has_stencil_ = false;
+  bool transparent_depth_can_recede_ = false;
 
 
 

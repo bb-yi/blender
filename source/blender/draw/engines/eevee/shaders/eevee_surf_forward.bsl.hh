@@ -88,7 +88,13 @@ bool forward_collect_receiver(LightEvalData &light_eval, float4 frag_co, Shading
     const ForwardHardwareShadow &rt = light_eval.forward_shadow;
     if (rt.traced.forward_shadow_options.x >= 2.0f) {
       bool collect = rt.traced.forward_shadow_options.x == 2.0f;
-      forward_receiver_index = rt.find_receiver(int2(frag_co.xy), sd.P, sd.Ng, resource_id, collect);
+      /* Ordinary closures only consume RGB. Preserve the screen texel for sampling, but
+       * allow traversal to terminate at any opaque blocker when self/cast is unused. */
+      uint receiver_id = 0xffffffffu;
+#  ifdef SHADOW_CASTER_CLASSIFY
+      receiver_id = resource_id;
+#  endif
+      forward_receiver_index = rt.find_receiver(int2(frag_co.xy), sd.P, sd.Ng, receiver_id, collect);
       return collect;
     }
   }
