@@ -4401,21 +4401,21 @@ void pt_trace_pixel(uint2 px, uint2 res)
     return;
   }
 
-  const float3 hit_p = pos_t.xyz;
+  float3 hit_p = pos_t.xyz;
   float3 n = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
-  const float roughness = clamp(nr.w, 0.0f, 1.0f);
-  const float trans_w = saturate(em_trans.w);
-  const float ior = max(spec.w, 1.0f);
+  float roughness = clamp(nr.w, 0.0f, 1.0f);
+  float trans_w = saturate(em_trans.w);
+  float ior = max(spec.w, 1.0f);
   /* 漫反射与透射从 gbuf_diff / gbuf_trans 独立读取，半透混合材质不再丢失漫反射 */
-  const float3 diff_col = max(diff.rgb, float3(0.0f, 0.0f, 0.0f));
-  const float3 trans_col = (trans_w > 0.01f) ? max(trans_buf.rgb, float3(0.0f, 0.0f, 0.0f)) :
-                                               float3(0.0f, 0.0f, 0.0f);
-  const float3 spec_col = max(spec.rgb, float3(0.0f, 0.0f, 0.0f));
+  float3 diff_col = max(diff.rgb, float3(0.0f, 0.0f, 0.0f));
+  float3 trans_col = (trans_w > 0.01f) ? max(trans_buf.rgb, float3(0.0f, 0.0f, 0.0f)) :
+                                         float3(0.0f, 0.0f, 0.0f);
+  float3 spec_col = max(spec.rgb, float3(0.0f, 0.0f, 0.0f));
   float3 emission = max(em_trans.rgb, float3(0.0f, 0.0f, 0.0f));
   const float viewz = motion.w;
   const PtCameraHit camera = pt_camera_hit(pos_t, n);
-  const float cam_hit_t = camera.distance;
-  const float eps = camera.epsilon;
+  float cam_hit_t = camera.distance;
+  float eps = camera.epsilon;
   const uint max_b = clamp(pt.max_bounces, 1u, 16u);
   /* motion.xy 是 Top-Down 像素偏移(prev - curr)，而 px.y 是 Bottom-Up，因此反推上帧坐标需对 Y 取负 */
   const float2 prev_px_f = float2(px) + float2(motion.x, -motion.y);
@@ -4452,6 +4452,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool pixel_has_npr = false;
   bool npr_skip_diff_ind = false;
   bool npr_skip_spec_ind = false;
+  bool fg_alpha_override = false;
   bool is_shadow_catcher = false;
   float3 npr_direct_guide = float3(0.0f, 0.0f, 0.0f);
   float3 prim_world_mv = float3(0.0f, 0.0f, 0.0f);
@@ -4470,6 +4471,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     pixel_has_npr = (npr_flags & 2u) != 0u;
     npr_skip_diff_ind = (npr_flags & 4u) != 0u;
     npr_skip_spec_ind = (npr_flags & 8u) != 0u;
+    fg_alpha_override = (npr_flags & 16u) != 0u;
     npr_direct_guide = max(pre_aux.emission.rgb, float3(0.0f, 0.0f, 0.0f));
     sss_params = pre_aux.spec_factor;
     uint p_prim_idx = 0xFFFFFFFFu;
@@ -4532,6 +4534,164 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
   is_disoccluded = is_disoccluded || prev_disoccluded;
+  /* Deterministic foreground alpha peel and analytical background compositing.
+   * Eliminates 1-SPP dithered-alpha flickering behind translucent planes while
+   * keeping NPR, Shadow Catcher, and opaque paths untouched. */
+  float3 fg_alpha_accum = float3(0.0f, 0.0f, 0.0f);
+  float3 fg_alpha_tr = float3(1.0f, 1.0f, 1.0f);
+  bool fg_alpha_hit_sky = false;
+  const bool allow_fg_alpha =
+      ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) &&
+      !is_shadow_catcher && !pixel_has_npr && !shared_lighting && !npr_components;
+  const bool prim_mat_has_alpha =
+      has_prim_mat &&
+      (((material_buf[prim_mid].flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) ||
+       ((material_buf[prim_mid].surface_grid.z & PT_SURFACE_ALPHA) != 0u));
+  if (allow_fg_alpha && (prim_mat_has_alpha || fg_alpha_override)) {
+    float3 a_orig = camera.origin;
+    float a_t_acc = 0.0f;
+    bool a_found = false;
+    [loop] for (int a_layer = 0; a_layer < 6; a_layer++) {
+      PtHit ah = pt_trace_ray_ser(scene_as, 0u, 0xFFu, a_orig, 1e-4f, ray_in, 1.0e20f, false, 0u);
+      if (!ah.hit) {
+        fg_alpha_accum += fg_alpha_tr * pt_eval_world(ray_in);
+        fg_alpha_tr = float3(0.0f, 0.0f, 0.0f);
+        fg_alpha_hit_sky = true;
+        break;
+      }
+      a_t_acc += ah.t;
+      PtHitSurface s;
+      if (!pt_decode_hit_surface(
+              ah, a_orig, ray_in, camera.cone.spread_angle * a_t_acc, true, s))
+      {
+        break;
+      }
+      if (s.unlit) {
+        fg_alpha_accum += fg_alpha_tr * s.mat_emis;
+        fg_alpha_tr *= s.transmittance;
+        if (pt_max3(fg_alpha_tr) < 0.005f) {
+          fg_alpha_hit_sky = true;
+          break;
+        }
+        a_orig = s.hp + ray_in * s.eps;
+        continue;
+      }
+      if (s.alpha_op <= 0.02f) {
+        a_orig = s.hp + ray_in * s.eps;
+        continue;
+      }
+      /* Visible primary surface found. Populate from decoded hit when GBuffer
+       * did not match this layer (dither hole or peeled behind cutout). */
+      if (fg_alpha_override || a_layer > 0) {
+        hit_p = s.hp;
+        cam_hit_t = a_t_acc;
+        eps = s.eps;
+        n = s.n;
+        prim_off_n = s.off_n;
+        roughness = s.rough;
+        trans_w = s.trans;
+        ior = s.ior;
+        diff_col = s.diff_col;
+        spec_col = s.f0;
+        trans_col = (s.trans > 0.01f) ? s.base_col : float3(0.0f, 0.0f, 0.0f);
+        emission = s.mat_emis;
+        p_inst_id = ah.inst_id;
+        prim_mid = s.mid;
+        has_prim_mat = true;
+        prim_thin = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
+        prim_disp = s.mat.dispersion_inv_abbe;
+        prim_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
+        prim_dom_bounce = (s.mat.flags >> PT_MAT_DOMINANT_SHIFT) & 0xFu;
+      }
+      if (s.alpha_op < 0.995f) {
+        float3 bg_tr = fg_alpha_tr * (1.0f - s.alpha_op);
+        if (pt_max3(bg_tr) > 0.005f) {
+          float3 bg_o = s.hp + ray_in * s.eps;
+          float bg_t_acc = a_t_acc;
+          [loop] for (int bg_step = 0; bg_step < 4; bg_step++) {
+            PtHit bg_h = pt_trace_ray_ser(
+                scene_as, 0u, 0xFFu, bg_o, 1e-4f, ray_in, 1.0e20f, false, 0u);
+            if (!bg_h.hit) {
+              fg_alpha_accum += bg_tr * pt_eval_world(ray_in);
+              break;
+            }
+            bg_t_acc += bg_h.t;
+            PtHitSurface bg_s;
+            if (!pt_decode_hit_surface(
+                    bg_h, bg_o, ray_in, camera.cone.spread_angle * bg_t_acc, true, bg_s))
+            {
+              break;
+            }
+            if (bg_s.unlit) {
+              fg_alpha_accum += bg_tr * bg_s.mat_emis;
+              bg_tr *= bg_s.transmittance;
+              if (pt_max3(bg_tr) < 0.005f) {
+                break;
+              }
+              bg_o = bg_s.hp + ray_in * bg_s.eps;
+              continue;
+            }
+            if (bg_s.alpha_op > 0.02f) {
+              float3 bg_lit = bg_s.mat_emis;
+              if (pt_max3(bg_s.diff_col) > 1e-4f || pt_max3(bg_s.f0) > 1e-4f) {
+                float3 bg_sharc;
+                uint bg_ls = pt_inst_receiver_light_set(bg_s.inst);
+                bool bg_woff = pt_inst_world_env_disabled(bg_s.inst);
+                bool bg_linked = ((pt.vol_pad2 & PT_DATA_FLAG2_HAS_LIGHT_LINKING) != 0u) &&
+                                 (bg_ls != 0u || bg_woff);
+                if (!bg_linked && (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u &&
+                    pt_sharc_query_ex(bg_s.hp, bg_s.n, cam_pos, 4.0f, bg_sharc))
+                {
+                  bg_lit += bg_sharc * bg_s.demod_f;
+                }
+                else {
+                  float3 bg_dom_wi;
+                  bg_lit += pt_eval_bounce_direct(bg_s.hp,
+                                                  bg_s.n,
+                                                  -ray_in,
+                                                  bg_s.diff_col,
+                                                  bg_s.f0,
+                                                  bg_s.rough,
+                                                  0.0f,
+                                                  0.03f,
+                                                  false,
+                                                  false,
+                                                  true,
+                                                  bg_s.eps,
+                                                  bg_ls,
+                                                  bg_woff,
+                                                  rng,
+                                                  bg_dom_wi);
+                  if (!bg_woff) {
+                    bg_lit += pt_eval_world_lod(bg_s.n, 3.0f) * bg_s.diff_col;
+                  }
+                }
+              }
+              fg_alpha_accum += bg_tr * bg_s.alpha_op * bg_lit;
+            }
+            bg_tr *= (1.0f - bg_s.alpha_op);
+            if (bg_s.alpha_op >= 0.99f || pt_max3(bg_tr) < 0.005f) {
+              break;
+            }
+            bg_o = bg_s.hp + ray_in * bg_s.eps;
+          }
+        }
+        fg_alpha_tr *= s.alpha_op;
+      }
+      a_found = true;
+      break;
+    }
+    if (!a_found && !fg_alpha_hit_sky && pt_max3(fg_alpha_tr) <= 0.005f) {
+      fg_alpha_hit_sky = true;
+    }
+    if (fg_alpha_hit_sky) {
+      diff_col = float3(0.0f, 0.0f, 0.0f);
+      spec_col = float3(0.0f, 0.0f, 0.0f);
+      trans_col = float3(0.0f, 0.0f, 0.0f);
+      trans_w = 0.0f;
+      emission = float3(0.0f, 0.0f, 0.0f);
+    }
+  }
   if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
     float2 rigid_mv = motion.xy;
     float rigid_mv_z, rigid_vz;
@@ -5659,6 +5819,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
       indir_diff = bg_sky * sc_shadow_tr;
       indir_spec = sc_bounce_add;
     }
+  }
+
+  if (any(fg_alpha_tr < float3(0.999f)) || pt_max3(fg_alpha_accum) > 0.0f) {
+    emission = emission * fg_alpha_tr + fg_alpha_accum * prim_vol_tr;
+    direct_lit *= fg_alpha_tr;
+    indir_diff *= fg_alpha_tr;
+    indir_spec *= fg_alpha_tr;
   }
 
   /* 4. 输出 Aux 与 NRD / DLSS-RR 引导通道 */

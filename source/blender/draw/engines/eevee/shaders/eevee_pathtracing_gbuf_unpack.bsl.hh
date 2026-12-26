@@ -160,8 +160,12 @@ struct UnpackResources {
   const gbuffer::Layers gbuf = gbuf_reader.read_layers(src_px);
   const float3 sky_or_em = max(texelFetch(srt.in_emission_tx, src_px, 0).rgb, float3(0.0f));
 
-  if (raw_d <= 0.0f || gbuf.header.is_empty()) {
-    if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+  const bool has_trans_objs =
+      !is_refraction_layer &&
+      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u);
+  const bool raster_sky = (raw_d <= 0.0f || gbuf.header.is_empty());
+  if (raster_sky) {
+    if (is_refraction_layer) {
       imageStore(srt.out_pos_t_img, px, float4(0.0f, 0.0f, 0.0f, -1.0f));
       imageStore(srt.out_motion_img, px, float4(0.0f, 0.0f, 0.0f, 1.0e10f));
       PathTracingAux sky_aux;
@@ -172,6 +176,27 @@ struct UnpackResources {
       srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
       return;
     }
+    /* Dithered alpha can leave the raster sample empty. Recover foreground
+     * transparent geometry with the exact trace ray instead of falling back to sky. */
+    if (has_trans_objs) {
+      rayQuery tq;
+      rayQueryInitialize(
+          tq, srt.scene_as, gpu_RayFlagsNone, 0x02u, ro, 1e-4f, ray_dir_trace, 1.0e20f);
+      while (rayQueryProceed(tq)) {
+      }
+      if (rayQueryGetIntersectionType(tq, true) != gpu_RayQueryCommittedIntersectionNone) {
+        has_pre_hit = true;
+        const float qt_tr = rayQueryGetIntersectionT(tq, true);
+        pre_wp = ro + ray_dir_trace * qt_tr;
+        pre_hit_t = qt_tr;
+        pre_inst_id = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
+        pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(tq, true);
+      }
+      else {
+        has_pre_hit = false;
+      }
+    }
+    if (!has_trans_objs || !has_pre_hit) {
     const float3 far_wp = view.point_screen_to_world(float3(uv_trace, 1.0f));
     const float3 sky_dir = (length(far_wp - ro) > 1e-6f) ? normalize(far_wp - ro) :
                                                            float3(0.0f, 0.0f, -1.0f);
@@ -202,17 +227,18 @@ struct UnpackResources {
     sky_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, -1.0f);
     srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
     return;
+    }
   }
 
   const bool allow_obj_mv = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
   const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
-  const bool has_vel = allow_obj_mv && (vp.x != VELOCITY_INVALID) &&
-                       !isnan(vp.x) && !isnan(vp.y);
   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
   const bool need_snap = true;
 
   const float3 ro_snap = view.point_screen_to_world(float3(uv_trace, 0.0f));
-  const float3 wp_approx = view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
+  const float3 wp_approx = raster_sky ?
+                               pre_wp :
+                               view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
   const float t_approx = length(wp_approx - ro_snap);
   float3 wp = wp_approx;
   float hit_t = t_approx;
@@ -232,7 +258,7 @@ struct UnpackResources {
      * viewport clip range, not on distance to the subject. */
     const float tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
                                               max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
-    const float t_cur = max(0.0f, t_approx - tol);
+    const float t_cur = has_trans_objs ? 1e-4f : max(0.0f, t_approx - tol);
     const float t_max_q = t_approx + tol;
     if (t_cur < t_max_q) {
       rayQuery snap_q;
@@ -249,6 +275,11 @@ struct UnpackResources {
       }
     }
   }
+  const float snap_tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
+                                                 max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+  const bool recovered_trans = raster_sky || (has_trans_objs && (hit_t + snap_tol < t_approx));
+  const bool has_vel = !recovered_trans && allow_obj_mv && (vp.x != VELOCITY_INVALID) &&
+                       !isnan(vp.x) && !isnan(vp.y);
   const float vz = (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f)).z;
 
   float3 diff_col = float3(0.0f);
@@ -256,7 +287,7 @@ struct UnpackResources {
   float sss_energy = 0.0f;
   float3 spec_col = float3(0.0f);
   float3 trans_col = float3(0.0f);
-  float3 n_out = float3(0.0f, 0.0f, 1.0f);
+  float3 n_out = recovered_trans ? -ray_dir_trace : float3(0.0f, 0.0f, 1.0f);
   float r_spec_sum = 0.0f;
   float w_spec_sum = 0.0f;
   float r_trans = 1.0f;
@@ -268,7 +299,7 @@ struct UnpackResources {
   float ior_out = 1.5f;
   float w_best = -1.0f;
 
-  const uchar cnt = gbuf.header.closure_len();
+  const uchar cnt = recovered_trans ? uchar(0) : gbuf.header.closure_len();
   const uint3 bins = gbuf.header.bin_index_per_layer();
   const bool has_npr_payload = gbuf.header.has_npr_payload();
   int active_closures = 0;
@@ -367,6 +398,9 @@ struct UnpackResources {
       npr_pixel_flags |= 8u;
     }
   }
+  if (recovered_trans) {
+    npr_pixel_flags |= 16u;
+  }
   const float r_spec = has_spec ? (r_spec_sum / max(w_spec_sum, 1e-5f)) : 1.0f;
   const float r_out = has_trans ? (has_spec ? min(r_spec, r_trans) : r_trans) : r_spec;
   /* 玻璃材质没有漫反射底色，把透射染色借存�? out_diff_img.rgb 中供 Slang 读取 */
@@ -407,7 +441,7 @@ struct UnpackResources {
   imageStore(srt.out_norm_rough_img, px, float4(n_out, r_out));
   imageStore(srt.out_diff_img, px, float4(diff_col, w_best));
   imageStore(srt.out_spec_img, px, float4(spec_col, ior_out));
-  imageStore(srt.out_emis_trans_img, px, float4(sky_or_em, trans_out));
+  imageStore(srt.out_emis_trans_img, px, float4(recovered_trans ? float3(0.0f) : sky_or_em, trans_out));
   imageStore(srt.out_motion_img, px, float4(mv_px, mv_z, vz));
   /* Negative tags diffuse transmission. Roughness and IOR do not identify the closure. */
   const float transmission_kind = has_trans && !has_refraction ? -1.0f :
