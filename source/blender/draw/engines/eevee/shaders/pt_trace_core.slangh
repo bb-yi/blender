@@ -3220,7 +3220,8 @@ bool pt_decode_hit_surface(PtHit h,
                            float3 ray_dir,
                            float cone_width,
                            bool full_shade,
-                           out PtHitSurface s)
+                           out PtHitSurface s,
+                           bool geometry_only = false)
 {
   s = (PtHitSurface)0;
   if (h.inst_id >= pt.instance_count) {
@@ -3246,6 +3247,11 @@ bool pt_decode_hit_surface(PtHit h,
   s.gn = pt_safe_normalize(area_normal, -ray_dir);
   s.front_face = dot(s.gn, ray_dir) < 0.0f;
   s.off_n = s.front_face ? s.gn : -s.gn;
+  s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
+  s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
+  if (geometry_only) {
+    return true;
+  }
   float3 b3 = float3(1.0f - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
   float3 sn = pt_safe_normalize(
       pt_transform_normal(s.inst.o2w_c0.xyz,
@@ -3261,8 +3267,6 @@ bool pt_decode_hit_surface(PtHit h,
   s.n = s.front_face ? sn : -sn;
   s.hp = ray_orig + ray_dir * h.t;
   s.eps = max(1e-4f, h.t * 1e-5f);
-  s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
-  s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
 
   bool need_uv = full_shade || any(s.mat.tex_indices0 >= 0) || (s.mat.tex_indices1.x >= 0) ||
                  (s.mat.tex_indices1.z >= 0) ||
@@ -4423,60 +4427,49 @@ void pt_trace_pixel(uint2 px, uint2 res)
     sss_params = prim_surf.sss_params;
     prim_has_src_px = (prim_surf.src_px_prim_pad.w != 0);
     prim_src_px = prim_surf.src_px_prim_pad.xy;
-    uint p_prim_idx = 0xFFFFFFFFu;
+    PtHit prim_h = (PtHit)0;
     if (prim_surf.npr_direct_inst.w >= 0.0f && prim_surf.src_px_prim_pad.z >= 0) {
-      p_inst_id = uint(prim_surf.npr_direct_inst.w + 0.5f);
-      p_prim_idx = uint(prim_surf.src_px_prim_pad.z);
+      prim_h.hit = true;
+      prim_h.t = cam_hit_t;
+      prim_h.inst_id = uint(prim_surf.npr_direct_inst.w);
+      prim_h.prim_idx = uint(prim_surf.src_px_prim_pad.z);
     }
     else {
-      PtHit prim_h = pt_trace_ray_ser(scene_as,
-                                      0u,
-                                      0x04u,
-                                      camera.origin,
-                                      max(cam_hit_t - 0.05f, 0.0f),
-                                      ray_in,
-                                      cam_hit_t + 0.05f,
-                                      false,
-                                      0u);
-      if (prim_h.hit) {
-        p_inst_id = prim_h.inst_id;
-        p_prim_idx = prim_h.prim_idx;
-      }
+      prim_h = pt_trace_ray_ser(scene_as,
+                                0u,
+                                0x04u,
+                                camera.origin,
+                                max(cam_hit_t - 0.05f, 0.0f),
+                                ray_in,
+                                cam_hit_t + 0.05f,
+                                false,
+                                0u);
     }
-    if (p_inst_id < pt.instance_count) {
-      InstanceRecord p_inst = instance_buf[p_inst_id];
+    /* Preserve the rasterized closures. Only recover geometry and material metadata here.
+     * A ribbon's triangle index addresses a curve segment in a separate buffer. */
+    PtHitSurface primary;
+    if (prim_h.hit &&
+        pt_decode_hit_surface(prim_h, camera.origin, ray_in, 0.0f, false, primary, true)) {
+      p_inst_id = prim_h.inst_id;
       is_shadow_catcher = ((pt.vol_pad2 & PT_DATA_FLAG2_HAS_SHADOW_CATCHER) != 0u) &&
-                          ((p_inst.visibility_mask & PT_INST_FLAG_SHADOW_CATCHER) != 0u);
-      uint p_pid = p_inst.primitive_offset + p_prim_idx;
-      if (p_pid < pt.primitive_count) {
-        PrimitiveRecord p_prim = primitive_buf[p_pid];
-        float3 p_gn = pt_safe_normalize(
-            pt_transform_normal(p_inst.o2w_c0.xyz,
-                                p_inst.o2w_c1.xyz,
-                                p_inst.o2w_c2.xyz,
-                                pt_unpack_oct_normal_snorm16x2(p_prim.normal_packed)),
-            n);
-        prim_off_n = (dot(p_gn, ray_in) < 0.0f) ? p_gn : -p_gn;
-        /* 把像素级 Bump 尖刺法线温和夹在几何法线正面，保留凹凸感同时杜绝自遮挡死黑 */
-        float n_dot_gn = dot(n, prim_off_n);
-        if (n_dot_gn < 0.2f) {
-          n = pt_safe_normalize(n + prim_off_n * (0.2f - n_dot_gn), prim_off_n);
-        }
-        prim_mid = p_inst.material_offset + p_prim.material_id;
-        if (prim_mid < pt.material_count) {
-          MaterialRecord pm = material_buf[prim_mid];
-          sss_anisotropy = pm.sss_anisotropy;
-          sss_legacy = (pm.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u;
-          prim_thin = prim_thin || ((pm.flags & PT_MAT_FLAG_THIN_WALLED) != 0u);
-          prim_disp = pm.dispersion_inv_abbe;
-          prim_prio = (pm.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
-          prim_dom_bounce = (pm.flags >> PT_MAT_DOMINANT_SHIFT) & 0xFu;
-          prim_psd_exclude = (pm.flags & PT_MAT_FLAG_PSD_EXCLUDE) != 0u;
-          prim_block_mv = (pm.flags & PT_MAT_FLAG_BLOCK_MV) != 0u;
-          prim_world_mv = pt_to_prev_world(p_inst, hit_p) - hit_p;
-          has_prim_mat = true;
-        }
+                          ((primary.inst.visibility_mask & PT_INST_FLAG_SHADOW_CATCHER) != 0u);
+      prim_off_n = primary.off_n;
+      /* Keep strong bump normals on the front side of the geometric surface. */
+      float n_dot_gn = dot(n, prim_off_n);
+      if (n_dot_gn < 0.2f) {
+        n = pt_safe_normalize(n + prim_off_n * (0.2f - n_dot_gn), prim_off_n);
       }
+      prim_mid = primary.mid;
+      sss_anisotropy = primary.mat.sss_anisotropy;
+      sss_legacy = (primary.mat.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u;
+      prim_thin = prim_thin || primary.thin_walled;
+      prim_disp = primary.mat.dispersion_inv_abbe;
+      prim_prio = primary.nested_prio;
+      prim_dom_bounce = (primary.mat.flags >> PT_MAT_DOMINANT_SHIFT) & 0xFu;
+      prim_psd_exclude = (primary.mat.flags & PT_MAT_FLAG_PSD_EXCLUDE) != 0u;
+      prim_block_mv = (primary.mat.flags & PT_MAT_FLAG_BLOCK_MV) != 0u;
+      prim_world_mv = pt_to_prev_world(primary.inst, hit_p) - hit_p;
+      has_prim_mat = true;
     }
     if (dot(n, wo) < 0.05f) {
       n = pt_safe_normalize(n + wo * (0.05f - dot(n, wo)), prim_off_n);
