@@ -17,7 +17,7 @@
 #include "DNA_modifier_types.h"
 #include "DNA_object_types.h"
 #include "DRW_render.hh"
-#include "GPU_nuru_hardware_raytrace.hh"
+#include "eevee_raytrace_shared.hh"
 
 #include "draw_handle.hh"
 #include "draw_pass.hh"
@@ -74,10 +74,6 @@ struct HardwareRaytraceSceneEntry {
   bool raycast_only_alpha = false;
   bool hardware_shadow_receiver = true;
   bool needs_surface_normals = true;
-  const gpu::BottomLevelAS *shared_blas = nullptr;
-  uint64_t shared_blas_handle = 0;
-  uint64_t shared_blas_update_sync = 0;
-  const Mesh *shared_mesh = nullptr;
   GPUHardwareRaytraceShadowAlpha shadow_alpha;
   GPUMaterial *shadow_tint_material = nullptr;
   const blender::Material *raycast_alpha_material = nullptr;
@@ -115,7 +111,6 @@ class SyncModule {
   void begin_sync();
   void resolve_shadow_materials();
   void finalize_hardware_raytrace_scene_entries();
-  void bind_shared_pathtracing_blases();
   bool prepare_shadow_shell_batches();
   uint64_t hardware_raytrace_sync_generation() const
   {
@@ -128,33 +123,6 @@ class SyncModule {
   uint64_t hardware_raytrace_scene_signature() const
   {
     return hardware_raytrace_scene_signature_;
-  }
-  bool has_shadow_shells() const
-  {
-    for (const HardwareRaytraceSceneEntry &entry : hardware_raytrace_scene_entries_) {
-      if (entry.shell_geometry_material != nullptr || entry.shell_batch != nullptr) {
-        return true;
-      }
-    }
-    return false;
-  }
-  bool has_dynamic_shadow_replay() const
-  {
-    for (const HardwareRaytraceSceneEntry &entry : hardware_raytrace_scene_entries_) {
-      if (entry.casts_shadow && entry.shadow_tint_material != nullptr && entry.batch != nullptr) {
-        return true;
-      }
-    }
-    return false;
-  }
-  bool has_textured_shadow_alpha_blocker() const
-  {
-    for (const HardwareRaytraceSceneEntry &entry : hardware_raytrace_scene_entries_) {
-      if (entry.casts_shadow && entry.shadow_alpha.image != nullptr && entry.batch != nullptr) {
-        return true;
-      }
-    }
-    return false;
   }
   const Object *untraced_shadow_caster() const
   {
@@ -201,7 +169,8 @@ class SyncModule {
                      ResourceHandleRange resource_handle,
                      int tessellation_level = 0,
                      GPUMaterial *gpumat = nullptr,
-                     bool is_sculpt = false);
+                     bool is_sculpt = false,
+                     int material_slot = -1);
   void sync_common_passes(const Material &material,
                           FunctionRef<void(const MaterialPass &)> sync_cb);
   void sync_volume_passes(const ObjectHandle &ob_handle,

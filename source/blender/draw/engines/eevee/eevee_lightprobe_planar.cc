@@ -198,8 +198,7 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
     /* Hand off gsplat compute workload for the planar view before draws. */
     DRW_gsplat_ensure_radiance(*inst_.manager, res.view);
 
-    const bool with_prepass_normal = with_raycast || inst_.lights.needs_front_light_shader() ||
-                                     inst_.pipelines.deferred.uses_hardware_shadow_prepass();
+    const bool with_prepass_normal = rbufs.needs_prepass_normal();
     const bool with_receiver_id = inst_.pipelines.needs_hardware_receiver_data();
     res.prepass_fb.ensure(
         GPU_ATTACHMENT_TEXTURE_LAYER(depth_tx_, resource_index),

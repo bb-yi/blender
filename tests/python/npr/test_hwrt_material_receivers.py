@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import math
 import os
 import sys
 import tempfile
@@ -532,6 +533,318 @@ def test_forward_npr(directory):
                 reference = samples
 
 
+def test_shell_aov_shadow(directory):
+    scene = fixture(96, radius=0, classify=False)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 4
+    scene.eevee.hardware_raytracing_shadow_samples = 1
+    bpy.data.objects["Blocker"].hide_render = True
+    # Force glsl_light_shadow into material_shadow_node_light via a receiver terminator offset
+    # while keeping positive light filter radius so dynamic-caster replay and built-in hardware
+    # visibility are both exercised without shadow-map tangent-plane jitter.
+    sun = bpy.data.objects["TestLight0"]
+    sun.hide_render = True
+    bpy.data.objects["Receiver"].shadow_terminator_normal_offset = 0.001
+    bpy.ops.object.light_add(type="POINT", location=(-0.5, 0.0, 2.5))
+    lamp = bpy.context.object
+    lamp.data.energy = 120.0
+    lamp.data.use_shadow = True
+    lamp.data.shadow_soft_size = 0.0
+    lamp.data.shadow_filter_radius = 1.0
+    # Dynamic transparent shadow caster so hit_transmission() is triggered during replay.
+    bpy.ops.mesh.primitive_plane_add(size=1.2, location=(0.45, 0.0, 1.0))
+    caster = bpy.context.object
+    caster.visible_camera = False
+    caster_mat = bpy.data.materials.new("Dynamic transparent caster")
+    caster_mat.use_nodes = True
+    caster_mat.use_transparent_shadow = True
+    ct = caster_mat.node_tree
+    ct.nodes.clear()
+    c_out = ct.nodes.new("ShaderNodeOutputMaterial")
+    c_mix = ct.nodes.new("ShaderNodeMixShader")
+    c_tex = ct.nodes.new("ShaderNodeTexChecker")
+    c_tex.inputs["Scale"].default_value = 6.0
+    c_math = ct.nodes.new("ShaderNodeMapRange")
+    c_math.inputs["To Min"].default_value = 0.4
+    c_math.inputs["To Max"].default_value = 0.6
+    ct.links.new(c_tex.outputs["Fac"], c_math.inputs["Value"])
+    ct.links.new(c_math.outputs["Result"], c_mix.inputs[0])
+    ct.links.new(ct.nodes.new("ShaderNodeBsdfTransparent").outputs[0], c_mix.inputs[1])
+    c_bsdf = ct.nodes.new("ShaderNodeBsdfPrincipled")
+    c_bsdf.inputs["Base Color"].default_value = (1.0, 0.1, 0.1, 1.0)
+    ct.links.new(c_bsdf.outputs[0], c_mix.inputs[2])
+    ct.links.new(c_mix.outputs[0], c_out.inputs["Surface"])
+    caster.data.materials.append(caster_mat)
+
+    # Receiver material: Outline Shell + AOV reading glsl_light_shadow().
+    aov = scene.view_layers[0].aovs.add()
+    aov.name = "ShellShadowAOV"
+    aov.type = "VALUE"
+    scene.use_nodes = True
+    compositor = bpy.data.node_groups.new("Read Shell Shadow AOV", "CompositorNodeTree")
+    scene.compositing_node_group = compositor
+    compositor.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    layers = compositor.nodes.new("CompositorNodeRLayers")
+    compositor.links.new(layers.outputs[aov.name], compositor.nodes.new("NodeGroupOutput").inputs["Image"])
+
+    mat = emission_material("Shell with shadow AOV", (0.1, 0.1, 0.1, 1.0))
+    tree = mat.node_tree
+    shell = tree.nodes.new("ShaderNodeOutputOutlineShell")
+    shell.inputs["Color"].default_value = (0.0, 0.0, 1.0, 1.0)
+    shell.inputs["Strength"].default_value = 0.05
+    glsl = tree.nodes.new("ShaderNodeGLSLFunction")
+    text = bpy.data.texts.new("shell_shadow_probe.glsl")
+    text.write(
+        "void shell_shadow_probe(out float vis) {\n"
+        "  vis = 1.0;\n"
+        "  GLSLLightIterator it = glsl_light_iterator_init();\n"
+        "  GLSLLightIteratorSample s;\n"
+        "  while (glsl_light_iterator_next(it, s)) {\n"
+        "    if (s.light.valid && s.light.type == GLSL_LIGHT_TYPE_POINT) {\n"
+        "      vis = clamp(glsl_light_shadow(int(s.light.index), glsl_normal()), 0.0, 1.0);\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    glsl.script = text
+    glsl.function_name = "shell_shadow_probe"
+    glsl.function_name = ""
+    glsl.function_name = "shell_shadow_probe"
+    tree.interface_update(bpy.context)
+    tree.update_tag()
+    bpy.context.view_layer.update()
+    aov_out = tree.nodes.new("ShaderNodeOutputAOV")
+    aov_out.aov_name = aov.name
+    tree.links.new(glsl.outputs["vis"], aov_out.inputs["Value"])
+    bpy.data.objects["Receiver"].active_material = mat
+
+    for label, method, transp in (("deferred", "DEFERRED", "DITHERED"),
+                                  ("forward", "FORWARD", "DITHERED"),
+                                  ("blended", "FORWARD", "BLENDED")):
+        mat.outline_shell_render_method = method
+        mat.outline_shell_transparency_method = transp
+        pixels, _ = render_mask(scene, directory / f"shell-aov-{label}.exr")
+        lit = float(pixels[44:52, 16:28, 0].mean())
+        shadowed = float(pixels[44:52, 64:76, 0].mean())
+        print("SHELL_AOV_SHADOW", label, lit, shadowed, flush=True)
+        assert lit > 0.85 and shadowed < lit - 0.15, (label, lit, shadowed)
+
+
+def test_npr_external_shadow(directory):
+    scene = fixture(96, radius=0, classify=False)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 2
+    scene.eevee.hardware_raytracing_shadow_samples = 1
+    bpy.data.objects["Blocker"].hide_render = True
+    bpy.ops.mesh.primitive_plane_add(size=1.2, location=(0.5, 0.0, 1.0))
+    caster = bpy.context.object
+    caster.visible_camera = False
+    caster_mat = bpy.data.materials.new("NPR dynamic caster")
+    caster_mat.use_nodes = True
+    caster_mat.use_transparent_shadow = True
+    ct = caster_mat.node_tree
+    ct.nodes.clear()
+    c_out = ct.nodes.new("ShaderNodeOutputMaterial")
+    c_mix = ct.nodes.new("ShaderNodeMixShader")
+    c_tex = ct.nodes.new("ShaderNodeTexChecker")
+    c_range = ct.nodes.new("ShaderNodeMapRange")
+    c_range.inputs["To Min"].default_value = 0.4
+    c_range.inputs["To Max"].default_value = 0.6
+    ct.links.new(c_tex.outputs["Fac"], c_range.inputs["Value"])
+    ct.links.new(c_range.outputs["Result"], c_mix.inputs[0])
+    ct.links.new(ct.nodes.new("ShaderNodeBsdfTransparent").outputs[0], c_mix.inputs[1])
+    ct.links.new(ct.nodes.new("ShaderNodeBsdfPrincipled").outputs[0], c_mix.inputs[2])
+    ct.links.new(c_mix.outputs[0], c_out.inputs["Surface"])
+    caster.data.materials.append(caster_mat)
+
+    mat = emission_material("NPR external shadow receiver", (0.2, 0.2, 0.2, 1.0))
+    tree = mat.node_tree
+    mat_out = next(node for node in tree.nodes if node.type == "OUTPUT_MATERIAL")
+    npr_tree = bpy.data.node_groups.new("NPR External Shadow", "ShaderNodeTree")
+    npr_out = npr_tree.nodes.new("ShaderNodeNPR_Output")
+    npr_info = npr_tree.nodes.new("ShaderNodeShaderInfo")
+    npr_geom = npr_tree.nodes.new("ShaderNodeNewGeometry")
+    npr_tree.links.new(npr_geom.outputs["Position"], npr_info.inputs["World Position"])
+    npr_tree.links.new(npr_info.outputs["Shadow"], npr_out.inputs["Color"])
+    mat_out.nprtree = npr_tree
+    gbuf_out = tree.nodes.new("ShaderNodeOutputGBuffer")
+    gbuf_out.surface_source = "MATERIAL"
+    gbuf_out.external_mode = "ADD"
+    ext_color = next(s for s in gbuf_out.inputs if s.identifier == "External Color")
+    ext_info = tree.nodes.new("ShaderNodeShaderInfo")
+    ext_geom = tree.nodes.new("ShaderNodeNewGeometry")
+    tree.links.new(ext_geom.outputs["Position"], ext_info.inputs["World Position"])
+    tree.links.new(ext_info.outputs["Shadow"], ext_color)
+    bpy.data.objects["Receiver"].active_material = mat
+    pixels, _ = render_mask(scene, directory / "npr-external-shadow.exr")
+    lit = float(pixels[44:52, 16:28, 0].mean())
+    shadowed = float(pixels[44:52, 64:76, 0].mean())
+    print("NPR_EXTERNAL_SHADOW", lit, shadowed, flush=True)
+    assert lit > 0.9 and shadowed < lit - 0.15, (lit, shadowed)
+
+
+def test_stencil_hwrt(directory):
+    scene = fixture(96, radius=0, classify=True)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 2
+    receiver = bpy.data.objects["Receiver"]
+    mat = receiver.active_material
+    mat.use_stencil = True
+    mat.stencil_mode = "STANDARD"
+    mat.stencil_pass_op = "REPLACE"
+    mat.stencil_reference = 3
+    pixels, _ = render_mask(scene, directory / "stencil-hwrt.exr")
+    lit = float(pixels[44:52, 16:28, 0].mean())
+    dark = float(pixels[44:52, 68:80, 0].mean())
+    print("STENCIL_HWRT", lit, dark, flush=True)
+    assert lit > 0.90 and dark < 0.08, (lit, dark)
+
+
+def test_concave_mesh_edge_hwrt_shadow(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = 128
+    scene.render.resolution_y = 128
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.color_depth = "32"
+    scene.view_settings.view_transform = "Raw"
+    scene.eevee.taa_render_samples = 16
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.hardware_raytracing_shadow_samples = 2
+
+    cam_data = bpy.data.cameras.new("Cam")
+    cam_data.type = "PERSP"
+    cam_data.lens = 50.0
+    cam_obj = bpy.data.objects.new("Cam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    cam_obj.location = (0.0, 0.0, 1.5)
+    scene.camera = cam_obj
+
+    ldata = bpy.data.lights.new("TestPoint", type="POINT")
+    ldata.energy = 100.0
+    ldata.use_shadow = True
+    ldata.shadow_soft_size = 0.089
+    ldata.shadow_filter_radius = 1.0
+    lobj = bpy.data.objects.new("TestPoint", ldata)
+    scene.collection.objects.link(lobj)
+    lobj.location = (0.8, 0.5, 1.2)
+
+    def make_v_mesh(name, sign_z, y_center):
+        me = bpy.data.meshes.new(name)
+        dz = sign_z * 0.4 * math.tan(math.radians(15.0))
+        verts = [
+            (-0.4, y_center - 0.18, dz),
+            (0.0, y_center - 0.18, 0.0),
+            (0.4, y_center - 0.18, dz),
+            (-0.4, y_center + 0.18, dz),
+            (0.0, y_center + 0.18, 0.0),
+            (0.4, y_center + 0.18, dz),
+        ]
+        faces = [(0, 1, 4, 3), (1, 2, 5, 4)]
+        me.from_pydata(verts, [], faces)
+        me.polygons.foreach_set("use_smooth", [True, True])
+        me.update()
+        ob = bpy.data.objects.new(name, me)
+        scene.collection.objects.link(ob)
+        return ob
+
+    concave = make_v_mesh("Concave", +1.0, +0.20)
+    convex = make_v_mesh("Convex", -1.0, -0.20)
+
+    mat_glsl = bpy.data.materials.new("GLSLConcaveShadowTest")
+    mat_glsl.use_nodes = True
+    nt = mat_glsl.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    emit = nt.nodes.new("ShaderNodeEmission")
+    glsl = nt.nodes.new("ShaderNodeGLSLFunction")
+    txt = bpy.data.texts.new("concave_edge_probe.glsl")
+    txt.write(
+        "void concave_edge_probe(out float vis) {\n"
+        "  vis = 1.0;\n"
+        "  GLSLLightIterator it = glsl_light_iterator_init();\n"
+        "  GLSLLightIteratorSample s;\n"
+        "  while (glsl_light_iterator_next(it, s)) {\n"
+        "    if (s.light.valid && s.light.type == GLSL_LIGHT_TYPE_POINT) {\n"
+        "      vis = clamp(glsl_light_shadow(int(s.light.index), glsl_normal()), 0.0, 1.0);\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    glsl.script = txt
+    glsl.function_name = "concave_edge_probe"
+    nt.interface_update(bpy.context)
+    nt.update_tag()
+    bpy.context.view_layer.update()
+    nt.links.new(glsl.outputs["vis"], emit.inputs["Color"])
+    nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+
+    mat_si = bpy.data.materials.new("ShaderInfoConcaveShadowTest")
+    mat_si.use_nodes = True
+    nt2 = mat_si.node_tree
+    nt2.nodes.clear()
+    out2 = nt2.nodes.new("ShaderNodeOutputMaterial")
+    emit2 = nt2.nodes.new("ShaderNodeEmission")
+    si = nt2.nodes.new("ShaderNodeShaderInfo")
+    geom = nt2.nodes.new("ShaderNodeNewGeometry")
+    nt2.links.new(geom.outputs["Position"], si.inputs["World Position"])
+    nt2.links.new(si.outputs["Shadow"], emit2.inputs["Color"])
+    nt2.links.new(emit2.outputs["Emission"], out2.inputs["Surface"])
+
+    concave.data.materials.append(mat_glsl)
+    convex.data.materials.append(mat_glsl)
+
+    configs = (
+        ("glsl-main", mat_glsl, 0.0),
+        ("glsl-direct", mat_glsl, 0.001),
+        ("shader-info-direct", mat_si, 0.0),
+    )
+    for max_res in (0.1, 0.002):
+        ldata.shadow_maximum_resolution = max_res
+        for label, mat, term_offset in configs:
+            concave.data.materials[0] = mat
+            convex.data.materials[0] = mat
+            concave.shadow_terminator_normal_offset = term_offset
+            convex.shadow_terminator_normal_offset = term_offset
+            pixels, _ = render_mask(scene, directory / f"concave-edge-{label}-{max_res}.exr")
+            arr = pixels[:, :, 0]
+            concave_strip_min = float(arr[88, 24:104].min())
+            concave_edge_min = float(arr[88, 62:66].min())
+            convex_strip_min = float(arr[40, 24:104].min())
+            print("CONCAVE_EDGE_HWRT", label, max_res, concave_strip_min, concave_edge_min, convex_strip_min, flush=True)
+            assert concave_strip_min >= 0.99, (label, max_res, concave_strip_min)
+            assert concave_edge_min >= 0.99, (label, max_res, concave_edge_min)
+            assert convex_strip_min >= 0.99, (label, max_res, convex_strip_min)
+
+    # Verify a real occluder still casts a shadow onto one side while the unblocked crease stays lit.
+    bpy.ops.mesh.primitive_cube_add(size=0.14, location=(0.24, 0.35, 0.62))
+    blocker = bpy.context.object
+    blocker.visible_camera = False
+    ldata.shadow_maximum_resolution = 0.1
+    concave.data.materials[0] = mat_glsl
+    convex.data.materials[0] = mat_glsl
+    concave.shadow_terminator_normal_offset = 0.0
+    convex.shadow_terminator_normal_offset = 0.0
+    pixels, _ = render_mask(scene, directory / "concave-edge-blocked.exr")
+    arr = pixels[:, :, 0]
+    shadowed_min = float(arr[80:96, 20:56].min())
+    crease_lit_min = float(arr[88, 62:66].min())
+    print("CONCAVE_EDGE_BLOCKED", shadowed_min, crease_lit_min, flush=True)
+    assert shadowed_min < 0.05, shadowed_min
+    assert crease_lit_min >= 0.99, crease_lit_min
+
+
 def test_mode_switches(directory):
     scene = fixture(64, radius=0, classify=False)
     eevee = scene.eevee
@@ -561,7 +874,11 @@ if __name__ == "__main__":
              "foreach": test_foreach_and_modes, "thickness": test_thickness, "glsl": test_glsl_visibility,
              "npr": test_forward_npr, "switches": test_mode_switches,
              "aov-only": test_shadow_only_in_aov, "unlit-caster": test_unlit_transparent_caster,
-             "interleaved": test_interleaved_forward_layers, "cached-offset": test_cached_forward_depth_offset}
+             "interleaved": test_interleaved_forward_layers, "cached-offset": test_cached_forward_depth_offset,
+             "shell-aov-shadow": test_shell_aov_shadow,
+             "npr-external-shadow": test_npr_external_shadow,
+             "stencil-hwrt": test_stencil_hwrt,
+             "concave-edge": test_concave_mesh_edge_hwrt_shadow}
     selected = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else list(cases)
     for name in selected:
         cases[name](directory)

@@ -431,6 +431,7 @@ void VKRTProgram::compile_compute()
   cp_ci.layout = vk_pipeline_layout;
 
   const uint64_t spv_h = hash_spv_words(compute_spv);
+  this->spv_hash = spv_h;
   size_t initial_size = 0;
   VkPipelineCache cache = create_rt_pipeline_cache(device, cache_path, spv_h, &initial_size);
   const double compile_start = BLI_time_now_seconds();
@@ -465,17 +466,29 @@ std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(const char *name,
 {
   VKBackend &backend = VKBackend::get();
   ShaderCompiler &compiler = *backend.get_compiler();
+  const std::string key_name = name ? name : "default";
+  const uint64_t spv_h = request_only ? 0ULL : hash_spv_words(spv);
   std::shared_ptr<VKRTProgram> program;
   {
     std::lock_guard lock(mutex_);
-    /* Only explicitly requested built-ins are retained. Their static address is stable and
-     * avoids hashing megabytes of SPIR-V on every redraw. */
+    /* Only explicitly requested built-ins are retained by pointer. Their static address is stable
+     * and avoids hashing megabytes of SPIR-V on every redraw. */
     for (const auto &entry : programs_) {
       if (entry->compute_spv.data() == spv.data() && entry->compute_spv.size() == spv.size() &&
-          entry->name == (name ? name : "default"))
+          entry->name == key_name)
       {
         program = entry;
         break;
+      }
+    }
+    if (!program && !request_only && spv_h != 0ULL) {
+      for (const auto &entry : programs_) {
+        if (entry->name == key_name && entry->spv_hash != 0ULL && entry->spv_hash == spv_h &&
+            entry->vk_pipeline != VK_NULL_HANDLE)
+        {
+          program = entry;
+          break;
+        }
       }
     }
     if (!program && request_only) {
@@ -489,9 +502,31 @@ std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(const char *name,
   }
 
   if (!program) {
-    /* Preserve the synchronous API for callers that did not request a static program. */
+    /* Compile synchronously once, then retain in cache so subsequent animation frames and
+     * viewports reuse the Vulkan compute pipeline instead of reloading/recompiling per Instance. */
     program = std::make_shared<VKRTProgram>(backend.device, name, spv);
+    program->spv_hash = spv_h;
     program->compile_compute();
+    if (program->vk_pipeline != VK_NULL_HANDLE) {
+      std::lock_guard lock(mutex_);
+      bool exists = false;
+      for (const auto &entry : programs_) {
+        if (entry->name == key_name &&
+            ((entry->compute_spv.data() == spv.data() &&
+              entry->compute_spv.size() == spv.size()) ||
+             (spv_h != 0ULL && entry->spv_hash == spv_h)))
+        {
+          if (entry->vk_pipeline != VK_NULL_HANDLE) {
+            program = entry;
+            exists = true;
+            break;
+          }
+        }
+      }
+      if (!exists) {
+        programs_.append(program);
+      }
+    }
   }
   /* Wait outside the cache lock so a final render never blocks viewport polling. Keep the
    * completion handle until shutdown since multiple contexts can wait on the same work. */

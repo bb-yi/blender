@@ -198,6 +198,7 @@ class SphereProbeModule {
     SphereProbeAtlasCoord atlas_coord;
 
     bool do_render;
+    SphereProbe *probe = nullptr;
   };
 
   UpdateInfo update_info_from_probe(SphereProbe &probe);

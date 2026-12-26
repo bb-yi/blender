@@ -29,6 +29,21 @@
 #define PT_MAT_FLAG_PSD_EXCLUDE (1u << 16u)
 #define PT_MAT_FLAG_BLOCK_MV (1u << 17u)
 #define PT_MAT_FLAG_SSS_LEGACY (1u << 18u)
+#ifndef PT_MAT_FLAG_SHADOW_REPLAY_TINT
+#  define PT_MAT_FLAG_SHADOW_REPLAY_TINT (1u << 21u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA
+#  define PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA (1u << 22u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA
+#  define PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA (1u << 23u)
+#endif
+#ifndef PT_RAY_RAYCAST
+#  define PT_RAY_RAYCAST (1u << 7u)
+#endif
+#ifndef PT_INST_FLAG_SHADOW_SHELL
+#  define PT_INST_FLAG_SHADOW_SHELL (1u << 10u)
+#endif
 
 /* PathTracingData::pad0 标志位（低位保留给 debug_flags）。 */
 #define PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW (1u << 6u)
@@ -137,7 +152,9 @@ struct [[host_shared]] PTShadowPassHeader {
   float4x4 wininv;
   int4 resolution_receiver;   /* xy = extent, z = receiver_source (0=gbuf,1=prepass,2=prepass_smooth,3=hit_receiver), w = light_count */
   float4 shadow_params;       /* x = sample_count, y = color_intensity, z = shadow_transparency, w = max_cutoff */
-  uint4 options;              /* x = sample_index, y = flags (bit0=classify, bit1=overlap, bit2=use_receiver_surface_depth, bit3=has_position_fetch, bit4=has_transparent_shadows, bit5=soft_terminator), z = instance_count, w = primitive_count */
+  uint4 options;              /* x = sample_index, y = flags (bit0=classify, bit1=overlap, bit2=use_receiver_surface_depth, bit3=has_position_fetch, bit4=has_transparent_shadows, bit5=soft_terminator, bit6=receiver_mask, bit7=capture_tint), z = instance_count, w = primitive_count */
+  int4 tint_rect;             /* xy = offset, zw = size */
+  uint4 tint_params;          /* x = hit_capacity, y = use_indirect_bounds, z = replay_samples, w = pad */
 };
 
 struct [[host_shared]] PTShadowLightRecord {

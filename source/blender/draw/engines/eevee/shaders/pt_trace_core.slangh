@@ -4430,7 +4430,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     else {
       PtHit prim_h = pt_trace_ray_ser(scene_as,
                                       0u,
-                                      0xFFu,
+                                      0x04u,
                                       camera.origin,
                                       max(cam_hit_t - 0.05f, 0.0f),
                                       ray_in,

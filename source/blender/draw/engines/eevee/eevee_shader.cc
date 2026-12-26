@@ -2400,6 +2400,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
     if (evaluates_surface) {
       check_raycast(shading_graph);
     }
+    if (supports_surface_raycast && codegen.outline_shell_aov.has_value()) {
+      check_raycast(*codegen.outline_shell_aov);
+    }
     if (pipeline_type == MAT_PIPE_BAKE_COLOR) {
       check_raycast(codegen.npr);
     }
@@ -2467,7 +2470,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
       allow_hardware_shadows &&
       geometry_type == MAT_GEOM_MESH && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
       GPU_viewport_hardware_raytracing_support() &&
-      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && !gbuffer_depth &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR, MAT_PROBE_REFLECTION) && !gbuffer_depth &&
       !gbuffer_coverage &&
       (query_depth ||
        ELEM(pipeline_type, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR)) &&
@@ -3134,7 +3137,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                  codegen_info.name_buffer.append_sampler_name(name));
   }
   if (ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR) &&
-      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) && geometry_type == MAT_GEOM_MESH &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR, MAT_PROBE_REFLECTION) && geometry_type == MAT_GEOM_MESH &&
       GPU_viewport_hardware_raytracing_support() &&
       (!GPU_material_has_shader_info_shadow_classification(gpumat) ||
        GPU_backend_get_type() == GPU_BACKEND_VULKAN) &&
@@ -3897,16 +3900,31 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
     }
     frag_gen << "}\n\n";
     if (material_shadow_query) {
-      if (query_thickness) {
+      const bool replay_thickness = query_thickness ||
+                                    (pipeline_type == MAT_PIPE_DEFERRED &&
+                                     !codegen.thickness.empty());
+      const bool replay_outline_shell_aov =
+          codegen.outline_shell_aov.has_value() &&
+          ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD);
+      if (replay_thickness) {
         frag_gen << "#ifndef GPU_METAL\n"
                     "float nodetree_thickness(KernelGlobals kg, _ref(ShadingData, sd));\n"
+                    "#endif\n";
+      }
+      if (replay_outline_shell_aov) {
+        frag_gen << "#ifndef GPU_METAL\n"
+                    "void nodetree_outline_shell_aov(KernelGlobals kg, _ref(ShadingData, sd), "
+                    "float closure_rand);\n"
                     "#endif\n";
       }
       frag_gen << "Closure nodetree_surface(KernelGlobals kg, _ref(ShadingData, sd), float rand) {\n"
                   "Closure value = material_query_surface(kg, sd, rand);\n"
                   "if (material_shadow_phase == 1) {";
-      if (query_thickness) {
+      if (replay_thickness) {
         frag_gen << "nodetree_thickness(kg, sd);";
+      }
+      if (replay_outline_shell_aov) {
+        frag_gen << "nodetree_outline_shell_aov(kg, sd, rand);";
       }
       frag_gen << "discard; }\nreturn value;\n}\n";
     }
@@ -3918,22 +3936,33 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
       frag_gen << "}\n\n";
     }
 
-    frag_gen << "float4 " << (material_shadow_query ? "material_query_npr" : "nodetree_npr")
+    /* In MAT_PIPE_DEFERRED_NPR, npr_evaluate() calls nodetree_npr(), optional
+     * nodetree_gbuffer_color(), and always ends with nodetree_surface(). Discarding
+     * inside nodetree_npr() during phase 1 would skip those later calls until phase 2. */
+    const bool wrap_npr_shadow_query = material_shadow_query &&
+                                       pipeline_type != MAT_PIPE_DEFERRED_NPR;
+    frag_gen << "float4 " << (wrap_npr_shadow_query ? "material_query_npr" : "nodetree_npr")
              << "(KernelGlobals kg, _ref(ShadingData, sd))\n";
     frag_gen << "{\n";
     if (pipeline_type == MAT_PIPE_DEFERRED_NPR) {
       for (const GPUMaterialAttribute &attr : GPU_material_attributes(gpumat)) {
         if (attr.surface_layer != 0) {
+          if (material_shadow_query) {
+            frag_gen << "  if (material_shadow_phase != 1) {\n  ";
+          }
           frag_gen << "  imageStore(rp_color_img, int3(int2(gl_FragCoord.xy), "
                    << "imageSize(rp_color_img).z - " << attr.surface_layer << "), "
                    << (attr.type == CD_ORCO ? "float4(" : "") << "var_attrs.v" << attr.id
                    << (attr.type == CD_ORCO ? ", 1.0f)" : "") << ");\n";
+          if (material_shadow_query) {
+            frag_gen << "  }\n";
+          }
         }
       }
     }
     frag_gen << codegen.npr.serialized_or_default("return float4(0.0f);\n");
     frag_gen << "}\n\n";
-    if (material_shadow_query) {
+    if (wrap_npr_shadow_query) {
       frag_gen << "float4 nodetree_npr(KernelGlobals kg, _ref(ShadingData, sd)) {\n"
                   "float4 value = material_query_npr(kg, sd);\n"
                   "if (material_shadow_phase == 1) { discard; }\nreturn value;\n}\n";
@@ -4592,7 +4621,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   const bool compile_hardware_shadows =
       allow_hardware_shadows && geometry_type == MAT_GEOM_MESH &&
       GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support() &&
-      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR) &&
+      ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR, MAT_PROBE_REFLECTION) &&
       pipeline_supports_material_hardware_shadows(pipeline_type);
   const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
                                            blender_mat->blend_flag;

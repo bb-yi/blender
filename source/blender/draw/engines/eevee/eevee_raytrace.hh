@@ -14,8 +14,6 @@
 
 #include "DNA_scene_types.h"
 #include "GPU_capabilities.hh"
-#include "GPU_capabilities.hh"
-#include "GPU_nuru_hardware_raytrace.hh"
 
 #include "DRW_gpu_wrapper.hh"
 #include "DRW_render.hh"
@@ -307,8 +305,16 @@ class RayTraceModule {
   uint64_t material_shadow_async_pass_[6] = {};
   int material_shadow_async_cursor_ = 0;
   void poll_async_material_shadow_counts();
-  GPUHardwareRaytraceScene *hardware_forward_empty_scene_ = nullptr;
-  GPUHardwareRaytraceForwardBindings hardware_forward_bindings_;
+  struct PTForwardBindings {
+    gpu::TopLevelAS *tlas = nullptr;
+    gpu::StorageBuf *instances = nullptr;
+    gpu::StorageBuf *primitives = nullptr;
+    gpu::StorageBuf *tri_aux = nullptr;
+    gpu::StorageBuf *materials = nullptr;
+    gpu::StorageBuf *shadow_replay_map = nullptr;
+    gpu::StorageBuf *shadow_alpha = nullptr;
+    uint32_t shadow_geometry_flags = 0u;
+  } pt_forward_bindings_;
   float4 hardware_forward_shadow_options_ = float4(0);
   int hardware_forward_shadow_samples_ = 1;
   uint hardware_forward_shadow_frame_ = 0;
@@ -323,18 +329,6 @@ class RayTraceModule {
   bool forward_material_replay_ = false;
   PassMain forward_receivers_ps_{"Forward.ShadowReceivers"};
   Framebuffer forward_receivers_fb_{"Forward.ShadowReceivers"};
-  GPUHardwareRaytraceScene *hardware_rt_scene_cache_ = nullptr;
-  GPUHardwareRaytraceSceneStats hardware_rt_scene_stats_cache_ = {};
-  Vector<HardwareRaytraceSceneEntry> hardware_rt_scene_entries_cache_;
-  uint64_t hardware_rt_scene_update_count_ = 0;
-  bool hardware_rt_scene_update_count_valid_ = false;
-  uint64_t hardware_rt_scene_signature_ = 0;
-  bool hardware_rt_scene_signature_valid_ = false;
-  Vector<HardwareRaytraceSceneEntry> hardware_sorted_scene_entries_cache_;
-  uint64_t hardware_sorted_scene_entries_update_count_ = 0;
-  bool hardware_sorted_scene_entries_update_count_valid_ = false;
-  int hardware_scene_entry_count_ = 0;
-  int hardware_scene_instance_count_ = 0;
   Texture hardware_shadow_visibility_tx_ = {"hardware_shadow_visibility_tx"};
   Texture hardware_shadow_overlap_tx_ = {"hardware_shadow_overlap_tx"};
   bool hardware_shadow_ready_ = false;
@@ -376,25 +370,12 @@ class RayTraceModule {
   draw::StorageArrayBuffer<int4, 1, true> shadow_tint_bounds_buf_ = {"Shadow.TintBounds"};
   draw::StorageArrayBuffer<uint, 4, true> shadow_tint_bounds_overflow_ = {
       "Shadow.TintBoundsOverflow"};
-  DispatchIndirectBuf shadow_tint_trace_dispatch_ = {"Shadow.TintTraceDispatch"};
-  draw::PassSimple shadow_tint_bounds_ps_ = {"Shadow.TintBounds"};
-  draw::StorageArrayBuffer<uint, 16, true> shadow_tint_overflow_ring_[6] = {
-      {"Shadow.TintOverflow0"},
-      {"Shadow.TintOverflow1"},
-      {"Shadow.TintOverflow2"},
-      {"Shadow.TintOverflow3"},
-      {"Shadow.TintOverflow4"},
-      {"Shadow.TintOverflow5"}};
-  bool shadow_tint_overflow_in_flight_[6] = {};
-  int shadow_tint_overflow_cursor_ = 0;
-  int shadow_tint_force_sync_frames_ = 0;
   draw::PassSimple shadow_tint_dispatch_ps_ = {"Shadow.TintDispatch"};
   draw::PassSimple shadow_tint_count_ps_ = {"Shadow.TintCount"};
   draw::PassSimple shadow_tint_compact_ps_ = {"Shadow.TintCompact"};
   draw::PassSimple shadow_tint_resolve_ps_ = {"Shadow.TintResolve"};
 
   Texture shadow_tint_overlap_dummy_ = {"Shadow.TintOverlapDummy"};
-  void poll_async_shadow_tint_overflows();
   void evaluate_shadow_tint(View &view,
                             gpu::Texture *depth,
                             gpu::Texture *visibility,
@@ -432,8 +413,6 @@ class RayTraceModule {
   {
     return use_raytracing_ && hardware_shadows_requested_ && GPU_viewport_hardware_raytracing_support();
   }
-  bool use_pt_primary_hardware_shadows() const;
-  bool use_pt_hardware_shadows() const;
   bool material_hardware_shadows_supported() const;
   void resolve_shadow_backend();
   void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
@@ -445,12 +424,14 @@ class RayTraceModule {
   void submit_volume_scatter_pass(View &view, PassSimple &pass, int3 grid_size, int depth_start = 0);
   template<typename Pass> void bind_hardware_scene(Pass &pass, bool use_shadows)
   {
-    pass.bind_tlas("hardware_scene_as", &hardware_forward_bindings_.tlas);
-    pass.bind_ssbo("hardware_scene_instances", &hardware_forward_bindings_.casters);
-    pass.bind_ssbo("hardware_scene_uvs", &hardware_forward_bindings_.uvs);
-    pass.bind_ssbo("hardware_scene_alpha", &hardware_forward_bindings_.alpha);
+    pass.bind_tlas("hardware_scene_as", &pt_forward_bindings_.tlas);
+    pass.bind_ssbo("pt_instance_buf", &pt_forward_bindings_.instances);
+    pass.bind_ssbo("pt_primitive_buf", &pt_forward_bindings_.primitives);
+    pass.bind_ssbo("pt_tri_aux_buf", &pt_forward_bindings_.tri_aux);
+    pass.bind_ssbo("pt_material_buf", &pt_forward_bindings_.materials);
+    pass.bind_ssbo("pt_shadow_replay_map", &pt_forward_bindings_.shadow_replay_map);
+    pass.bind_ssbo("pt_shadow_alpha_buf", &pt_forward_bindings_.shadow_alpha);
     if (use_shadows) {
-      pass.bind_ssbo("forward_shadow_proxies", &hardware_forward_bindings_.proxies);
       pass.push_constant("forward_shadow_options", &hardware_forward_shadow_options_);
       pass.push_constant("forward_shadow_samples", &hardware_forward_shadow_samples_);
       pass.push_constant("forward_shadow_frame", &hardware_forward_shadow_frame_);
@@ -536,13 +517,8 @@ class RayTraceModule {
    * Needs uniform_data.push_update() to be called afterward to take effect.
    */
   void thickness_parameters_setup(const float4x4 &winmat, const int2 extent);
-  void free_hardware_rt_scene_cache();
 
  private:
-  void invalidate_sorted_hardware_scene_entries_cache();
-  const Vector<HardwareRaytraceSceneEntry> &current_sorted_hardware_scene_entries(
-      uint64_t sync_generation);
-  GPUHardwareRaytraceScene *acquire_hardware_rt_scene(GPUHardwareRaytraceSceneStats *r_stats);
   RayTraceResultTexture trace(int closure_index,
                               bool active_layer,
                               RaytraceEEVEE options,

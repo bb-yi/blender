@@ -139,7 +139,7 @@ struct MaterialShadowQuery {
       rayQuery query;
       rayQueryInitialize(query,
                          hardware.scene.hardware_scene_as,
-                         linked ? gpu_RayFlagsNoOpaque : gpu_RayFlagsNone,
+                         gpu_RayFlagsNoOpaque,
                          (uint(hardware.forward_shadow_options.y) & 4u) != 0u ? 0x03u : 0x01u,
                          origin,
                          minimum,
@@ -147,7 +147,11 @@ struct MaterialShadowQuery {
                          distance_max);
       while (rayQueryProceed(query)) {
         uint index = rayQueryGetIntersectionInstanceCustomIndex(query, false);
-        uint set = hardware.scene.hardware_scene_instances[index].identity.y;
+        InstanceRecord cinst = hardware.scene.pt_instance_buf[index];
+        if (cinst.flags == 0xFFFFFFFFu) {
+          continue;
+        }
+        uint set = cinst.blocker_shadow_set & 0xFFu;
         if (!linked || (set < 64u && (membership[set >> 5u] & (1u << (set & 31u))) != 0u)) {
           rayQueryConfirmIntersection(query);
         }
@@ -160,32 +164,60 @@ struct MaterialShadowQuery {
       float2 bary = rayQueryGetIntersectionBarycentrics(query, true);
       float distance = rayQueryGetIntersectionT(query, true);
       minimum = uintBitsToFloat(max(floatBitsToUint(abs(distance)) + 1u, 0x00800000u));
-      ForwardShadowCaster caster = hardware.scene.hardware_scene_instances[index];
-      ForwardShadowProxy proxy = hardware.forward_shadow_proxies[index];
-      uint flags = uint(proxy.flags_cutoff.x);
-      bool material_alpha = (flags & (1u << 9u)) != 0u;
-      bool refracts = proxy.params.z > 0.0f;
-      const bool self_hit = caster.identity.x == receiver;
-      const bool textured_alpha = caster.identity.z != 0u && caster.uv_y.w < 2.0f;
-      const bool cutout = textured_alpha || (flags & (1u << 10u)) != 0u;
-      float alpha = textured_alpha ? hardware.scene.opacity(caster, primitive, bary) :
-                                     proxy.color_alpha.a;
-      float2 weights = hwrt_shadow_weights(proxy.params, alpha, flags, cutout,
-                                            transmitted && !cutout ? 1.0f : strength);
-      float uncovered = material_alpha ? 0.0f : weights.x;
-      float tint = material_alpha ? -1.0f - strength : weights.y;
-      float3 through = material_alpha ? float3(1.0f) :
-                                       float3(uncovered) + tint * saturate(proxy.color_alpha.rgb);
-      transmitted = transmitted || (!cutout && !material_alpha);
-      if (material_alpha || (tint > 0.0f && (flags & (1u << 8u)) != 0u)) {
-        through = this->hit_transmission(index,
-                                         primitive,
-                                         rayQueryGetIntersectionFrontFace(query, true),
-                                         bary,
-                                         origin,
-                                         uncovered,
-                                         tint,
-                                         through);
+      InstanceRecord inst = hardware.scene.pt_instance_buf[index];
+      const bool self_hit = inst.flags == receiver;
+      float3 through = float3(0.0f);
+      bool refracts = false;
+      if ((inst.visibility_mask & 0x01u) != 0u) {
+        transmitted = true;
+      }
+      else {
+        const bool is_shell = (inst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) != 0u;
+        const uint pid = is_shell ? 0u : (inst.primitive_offset + primitive);
+        uint mat_idx = inst.material_offset;
+        uint replay_prim = primitive;
+        if (!is_shell) {
+          PrimitiveRecord prim = hardware.scene.pt_primitive_buf[pid];
+          mat_idx = inst.material_offset + prim.material_id;
+          replay_prim = prim.material_triangle_and_sign & 0x7FFFFFFFu;
+        }
+        MaterialRecord mat = hardware.scene.pt_material_buf[mat_idx];
+        bool material_alpha = (mat.flags & PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA) != 0u;
+        bool replay_tint = (mat.flags & PT_MAT_FLAG_SHADOW_REPLAY_TINT) != 0u;
+        uint replay_entry = hardware.scene.pt_shadow_replay_map[mat_idx];
+        bool has_replay = (replay_entry != 0xFFFFFFFFu) && (material_alpha || replay_tint);
+        if (material_alpha || (mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u) {
+          refracts = mat.params.z > 0.0f;
+          const bool textured_alpha = !is_shell && !material_alpha &&
+                                      hardware.scene.has_alpha(mat_idx, false);
+          const bool cutout = textured_alpha ||
+                              ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u && mat.params.z <= 1.0e-4f);
+          uint flags = ((mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u ? 1u : 0u) |
+                       (cutout && !textured_alpha ? (1u << 10u) : 0u);
+          float alpha = textured_alpha ?
+                            hardware.scene.opacity(mat_idx, pid, primitive, bary, false) :
+                            saturate(mat.extra_params.w);
+          float2 weights = hwrt_shadow_weights(mat.params,
+                                               alpha,
+                                               flags,
+                                               cutout,
+                                               transmitted && !cutout ? 1.0f : strength);
+          float uncovered = material_alpha ? 0.0f : weights.x;
+          float tint = material_alpha ? -1.0f - strength : weights.y;
+          through = material_alpha ? float3(1.0f) :
+                                     float3(uncovered) + tint * saturate(mat.base_color.rgb);
+          transmitted = transmitted || (!cutout && !material_alpha);
+          if (has_replay && (material_alpha || (tint > 0.0f && replay_tint))) {
+            through = this->hit_transmission(replay_entry,
+                                             replay_prim,
+                                             rayQueryGetIntersectionFrontFace(query, true),
+                                             bary,
+                                             origin,
+                                             uncovered,
+                                             tint,
+                                             through);
+          }
+        }
       }
       float3 next_visibility = visibility * through;
       float absorbed = dot(visibility - next_visibility, luma);
@@ -290,9 +322,10 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
                                           light.object_to_world, position - view.viewinv[3].xyz),
                                       pixel) :
                               shadow_texel_radius_at_position(uni, views, light, false, position);
-  float radius_texels = (method == 0 || method == 2) ? light.filter_radius :
-                        radius_input < 0.0f          ? (contact ? 64.0f : light.filter_radius) :
-                                                       radius_input;
+  const bool emitter = method <= 2;
+  float radius_texels = emitter             ? max(radius_input, 0.0f) :
+                        radius_input < 0.0f ? (contact ? 64.0f : light.filter_radius) :
+                                              radius_input;
   float radius = method == int(NodeShadowFilter::CHS) ? max(0.0f, max_penumbra) :
                                                         texel * clamp(radius_texels, 0.0f, 64.0f);
   float3 origin = forward_shadow_origin(position, Ng) +
@@ -355,8 +388,7 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
     radius = min(radius,
                  directional ? source * gap : source * gap / max(max_distance - gap, 1e-6f));
   }
-  bool emitter = method <= 2;
-  if (method == 2 || (method == 1 && radius_input < 0.0f)) {
+  if (radius > 0.0f && (method == 2 || (method == 1 && radius_input < 0.0f))) {
     /* The light filter jitters the receiver once per film sample. Node samples integrate
      * the emitter from that same point, including when it subtends zero solid angle. */
     /* The atlas offset also lifts the point to avoid depth quantization. Hardware rays

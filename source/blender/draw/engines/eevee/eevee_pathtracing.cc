@@ -1608,8 +1608,6 @@ void PathTracingModule::retire_gpu_resources_tick()
 
 PathTracingModule::~PathTracingModule()
 {
-  /* Release any borrowed PT BLAS handles held by HWRT before destroying geometry_. */
-  inst_.raytracing.free_hardware_rt_scene_cache();
   if (!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
       !retired_geometry_.is_empty() || !geometry_.is_empty() ||
       world_env_gpu_tx_ != nullptr || !active_mat_textures_.is_empty())
@@ -1619,6 +1617,10 @@ PathTracingModule::~PathTracingModule()
   retired_tlas_.clear();
   retired_geometry_.clear();
   geometry_.clear();
+  shell_geometry_.clear();
+  shadow_replay_entries_.clear();
+  base_shadow_replay_map_.clear();
+  empty_tlas_.reset();
   for (RetiredTexture &rt : retired_textures_) {
     if (rt.tex != nullptr) {
       GPU_texture_free(rt.tex);
@@ -1791,6 +1793,21 @@ bool PathTracingModule::request_viewport_pipelines()
   if (!sharc_train_pipeline_ && sharc_enabled(settings)) {
     ready &= gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv());
   }
+  if ((path_tracing_features(settings) & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0) {
+    auto req_rpte = [&](gpu::RTPipeline *slot,
+                        const char *pname,
+                        const char *spv_ptr,
+                        int spv_sz) {
+      if (slot == nullptr) {
+        ready &= gpu::GPU_rt_compute_pipeline_request(
+            pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
+      }
+    };
+    req_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", datatoc_pt_rpte_dupmap_spv, datatoc_pt_rpte_dupmap_spv_size);
+    req_rpte(rpte_temporal_pipe_, "EEVEE_RPTE_TMP", datatoc_pt_rpte_temporal_spv, datatoc_pt_rpte_temporal_spv_size);
+    req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", datatoc_pt_rpte_spatial_spv, datatoc_pt_rpte_spatial_spv_size);
+    req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", datatoc_pt_rpte_resolve_spv, datatoc_pt_rpte_resolve_spv_size);
+  }
   return ready;
 }
 #endif
@@ -1800,9 +1817,11 @@ bool PathTracingModule::init()
   const bool was_enabled = enabled_;
   const bool was_pending = pipeline_pending_;
   pipeline_pending_ = false;
-  if (inst_.scene == nullptr) {
+  if (inst_.scene == nullptr || inst_.is_baking() || inst_.is_color_bake) {
     enabled_ = false;
-    scene_only_ = false;
+    if (inst_.is_baking()) {
+      scene_only_ = false;
+    }
     return true;
   }
   const bool raytracing_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
@@ -1870,10 +1889,14 @@ void PathTracingModule::begin_sync()
 {
   retire_gpu_resources_tick();
   const bool prev_scene_only = scene_only_;
+  pending_raycast_objects_.clear();
+  deferred_raycast_replay_ = false;
 #ifdef WITH_EEVEE_PT_SER
-  scene_only_ = !enabled_ && inst_.raytracing.use_hardware_shadows() &&
+  scene_only_ = !enabled_ &&
+                (inst_.raytracing.use_hardware_shadows() ||
+                 inst_.raytracing.use_hardware_raycast()) &&
                 GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_ray_query_support() &&
-                !inst_.is_baking();
+                !inst_.is_light_bake;
 #else
   scene_only_ = false;
 #endif
@@ -1906,8 +1929,8 @@ void PathTracingModule::begin_sync()
    * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
   if (scene_only_) {
-    skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-                 !has_moving_instance_;
+    skip_sync_ = (tlas_ != nullptr) && (last_depsgraph_update_ != 0) &&
+                 (deg_update == last_depsgraph_update_) && !has_moving_instance_;
     if (skip_sync_) {
       return;
     }
@@ -2717,7 +2740,15 @@ static uint ray_visibility_mask(const Object &object, const bool transparent)
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
   sync_mesh_instance_ = -1;
-  if ((!enabled_ && !scene_only_) || skip_sync_) {
+  if (!enabled_ && !scene_only_) {
+    if (!deferred_raycast_replay_ && ob_ref.object != nullptr && ob_ref.object->type == OB_MESH &&
+        !inst_.is_light_bake)
+    {
+      pending_raycast_objects_.append(ob_ref);
+    }
+    return;
+  }
+  if (skip_sync_) {
     return;
   }
   if (scene_only_ && ob_ref.object->type != OB_MESH) {
@@ -3992,7 +4023,68 @@ void PathTracingModule::build_light_bvh()
 void PathTracingModule::end_sync()
 {
   if (!enabled_ && !scene_only_) {
-    return;
+#ifdef WITH_EEVEE_PT_SER
+    if (inst_.raytracing.use_hardware_raycast() &&
+        GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_ray_query_support() &&
+        !inst_.is_light_bake && inst_.scene != nullptr && inst_.view_layer != nullptr &&
+        inst_.depsgraph != nullptr)
+    {
+      scene_only_ = true;
+      const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
+      skip_sync_ = (tlas_ != nullptr) && (last_depsgraph_update_ != 0) &&
+                   (deg_update == last_depsgraph_update_) && !has_moving_instance_;
+      if (!skip_sync_) {
+        last_depsgraph_update_ = deg_update;
+        has_moving_instance_ = false;
+        has_transparent_shadows_ = false;
+        has_shadow_catcher_ = false;
+        max_shadow_terminator_cutoff_ = 0.0f;
+        sync_id_++;
+        image_avg_cache_.defer = inst_.is_viewport() && !inst_.is_viewport_image_render;
+        current_object_to_world_.clear();
+        instances_.clear();
+        active_meshes_.clear();
+        instance_meshes_.clear();
+        instance_object_keys_.clear();
+        instance_base_vis_masks_.clear();
+        primitives_layout_dirty_ = !prim_buf_valid_;
+        primitives_dirty_ = primitives_layout_dirty_;
+        mat_cache_hits_ = 0;
+        mat_cache_misses_ = 0;
+        mat_tex_list_.clear();
+        mat_tex_slices_.clear();
+        synced_material_cache_.clear();
+        materials_.clear();
+        MaterialRecord default_material = {};
+        default_material.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
+        default_material.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
+        default_material.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
+        default_material.specular_tint = float4(1.0f, 1.0f, 1.0f, 0.0f);
+        default_material.coat_tint = float4(1.0f, 1.0f, 1.0f, 1.5f);
+        default_material.sheen_params = float4(1.0f, 1.0f, 1.0f, 0.0f);
+        default_material.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
+        default_material.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
+        default_material.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
+        default_material.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        default_material.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
+        default_material.flags = PT_MAT_FLAG_IS_FALLBACK | (14u << PT_MAT_NESTED_SHIFT);
+        default_material.tex_indices0 = int4(-1, -1, -1, -1);
+        default_material.tex_indices1 = int4(-1, -1, -1, 0);
+        materials_.append(default_material);
+        deferred_raycast_replay_ = true;
+        for (draw::ObjectRef &ob_ref : pending_raycast_objects_) {
+          object_sync(ob_ref);
+        }
+        deferred_raycast_replay_ = false;
+      }
+      pending_raycast_objects_.clear();
+    }
+    else
+#endif
+    {
+      pending_raycast_objects_.clear();
+      return;
+    }
   }
   ScopedTelemetrySample pt_sync_sample(inst_.telemetry, TelemetryStageId::PTSyncBegin);
 
@@ -4011,57 +4103,109 @@ void PathTracingModule::end_sync()
       data_buf_.instance_count > 0u)
   {
     const Span<HardwareRaytraceSceneEntry> hw_entries = inst_.sync.hardware_raytrace_scene_entries();
-    Map<draw::ObjectKey, const HardwareRaytraceSceneEntry *> hw_map;
-    hw_map.reserve(hw_entries.size());
+    const bool use_hw_shadows = inst_.raytracing.use_hardware_shadows();
+    const bool use_hw_raycast = inst_.raytracing.use_hardware_raycast();
+    Map<draw::ObjectKey, const HardwareRaytraceSceneEntry *> hw_shadow_map;
+    Map<draw::ObjectKey, const HardwareRaytraceSceneEntry *> hw_raycast_map;
+    hw_shadow_map.reserve(hw_entries.size());
+    hw_raycast_map.reserve(hw_entries.size());
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
-      if (entry.casts_shadow) {
-        hw_map.add(entry.object_key, &entry);
+      if (use_hw_shadows && entry.casts_shadow) {
+        hw_shadow_map.add(entry.object_key, &entry);
+      }
+      if (use_hw_raycast && entry.visible_raycast) {
+        hw_raycast_map.add(entry.object_key, &entry);
       }
     }
     const int inst_count = std::min<int>(int(data_buf_.instance_count),
                                          int(instance_object_keys_.size()));
     Set<draw::ObjectKey> known_keys;
     known_keys.reserve(inst_count);
+    bool any_hidden = false;
     for (int i = 0; i < inst_count; i++) {
       known_keys.add(instance_object_keys_[i]);
       InstanceRecord &ir = instance_buf_[i];
       const uint base_mask = (i < instance_base_vis_masks_.size()) ? instance_base_vis_masks_[i] :
                                                                      ir.visibility_mask;
-      if (const HardwareRaytraceSceneEntry *const *ep = hw_map.lookup_ptr(instance_object_keys_[i]))
-      {
-        const HardwareRaytraceSceneEntry &entry = **ep;
-        const float term_off = std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f);
-        ir.visibility_mask = (base_mask & 0xFFFFu) | (uint(term_off * 65535.0f + 0.5f) << 16u);
-        ir.flags = entry.resource_handle.index();
-        ir.blocker_shadow_set = (entry.shadow_blocker_set & 0xFFu) |
-                                (ir.blocker_shadow_set & ~0xFFu);
-        ir.object_to_world = entry.object_to_world;
-        max_shadow_terminator_cutoff_ = std::max(max_shadow_terminator_cutoff_, term_off);
+      uint new_mask = base_mask & ~(PT_RAY_RAYCAST | 0xFFFF0000u);
+      if (use_hw_shadows) {
+        if (const HardwareRaytraceSceneEntry *const *ep = hw_shadow_map.lookup_ptr(
+                instance_object_keys_[i]))
+        {
+          const HardwareRaytraceSceneEntry &entry = **ep;
+          const float term_off = std::clamp(entry.shadow_terminator_geometry_offset, 0.0f, 1.0f);
+          new_mask = (new_mask & 0xFFFFu) | (uint(term_off * 65535.0f + 0.5f) << 16u);
+          ir.flags = entry.resource_handle.index();
+          ir.blocker_shadow_set = (entry.shadow_blocker_set & 0xFFu) |
+                                  (ir.blocker_shadow_set & ~0xFFu);
+          ir.object_to_world = entry.object_to_world;
+          max_shadow_terminator_cutoff_ = std::max(max_shadow_terminator_cutoff_, term_off);
+        }
+        else {
+          new_mask &= ~0x03u;
+          ir.flags = 0xFFFFFFFFu;
+          any_hidden = true;
+        }
+      }
+      if (use_hw_raycast) {
+        if (const HardwareRaytraceSceneEntry *const *rp = hw_raycast_map.lookup_ptr(
+                instance_object_keys_[i]))
+        {
+          new_mask |= PT_RAY_RAYCAST;
+          ir._pad_emissive_link.x = (*rp)->resource_handle.index();
+          if (!use_hw_shadows || !hw_shadow_map.contains(instance_object_keys_[i])) {
+            ir.object_to_world = (*rp)->object_to_world;
+          }
+        }
+        else {
+          ir._pad_emissive_link.x = 0xFFFFFFFFu;
+        }
       }
       else {
-        ir.visibility_mask &= ~0x03u;
-        ir.flags = 0xFFFFFFFFu;
+        ir._pad_emissive_link.x = 0xFFFFFFFFu;
       }
-      if (i < pt_forward_casters_buf_.size()) {
-        uint4 &ident = pt_forward_casters_buf_[i].identity;
-        ident = uint4(ir.flags, ir.blocker_shadow_set & 0xFFu, ident.z, ident.w);
-      }
-      if (i < pt_forward_proxies_buf_.size()) {
-        pt_forward_proxies_buf_[i].flags_cutoff.y =
-            float(ir.visibility_mask >> 16u) * (1.0f / 65535.0f);
-      }
+      ir.visibility_mask = new_mask;
       tlas_->update_instance({i}, ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu));
     }
+    pt_shadow_has_hidden_ = any_hidden;
     instance_buf_.push_update();
-    pt_forward_casters_buf_.push_update();
-    pt_forward_proxies_buf_.push_update();
     {
       ScopedTelemetrySample tlas_sample(inst_.telemetry, TelemetryStageId::PTSyncTLAS, "Refit");
       tlas_->build();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
+    Map<std::pair<uint32_t, int>, const HardwareRaytraceSceneEntry *> replay_lookup;
+    Set<uint64_t> matched_replay_keys;
+    for (int i = 0; i < inst_count; i++) {
+      for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
+        if (entry.object_key == instance_object_keys_[i] && entry.casts_shadow &&
+            entry.shadow_tint_material != nullptr && entry.shell_batch == nullptr &&
+            entry.batch != nullptr)
+        {
+          replay_lookup.add({uint32_t(i), entry.material_slot}, &entry);
+        }
+      }
+    }
+    for (int ri = 0; ri < base_replay_entry_count_ && ri < int(shadow_replay_entries_.size()); ri++) {
+      ShadowReplayEntry &re = shadow_replay_entries_[ri];
+      if (const HardwareRaytraceSceneEntry *const *ep =
+              replay_lookup.lookup_ptr({re.pt_instance_id, re.material_slot}))
+      {
+        re.batch = (*ep)->batch;
+        re.material = (*ep)->shadow_tint_material;
+        re.resource_handle = (*ep)->resource_handle;
+        re.triangles = re.batch->elem ? int(re.batch->elem->index_len_get() / 3u) : 8;
+        matched_replay_keys.add(get_default_hash(re.pt_instance_id, re.material_slot));
+      }
+    }
+    for (const auto &item : replay_lookup.items()) {
+      if (!matched_replay_keys.contains(get_default_hash(item.key.first, item.key.second))) {
+        last_depsgraph_update_ = 0;
+        break;
+      }
+    }
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
-      if (entry.casts_shadow && !known_keys.contains(entry.object_key)) {
+      if ((entry.casts_shadow || entry.visible_raycast) && !known_keys.contains(entry.object_key)) {
         last_depsgraph_update_ = 0;
         break;
       }
@@ -4286,59 +4430,42 @@ void PathTracingModule::end_sync()
       }
     }
 
-    /* Match PT instance flags directly to the rasterized hwrt_receiver_id_tx handle index,
-     * and pack textured shadow-alpha images + matching corner-tri UVs for forward/volume HWRT. */
-    struct ShadowAlphaGroup {
-      uint receiver_id = 0xFFFFFFFFu;
-      GPUHardwareRaytraceShadowAlpha alpha;
-      int alpha_slot = -1;
-      uint64_t alpha_slots_mask = 0u;
-      Set<int> alpha_slots_set;
-      bool has_alpha = false;
-      bool has_opaque_slot = false;
-      bool has_transparent_non_alpha = false;
-      bool conflict = false;
-    };
-    Map<draw::ObjectKey, ShadowAlphaGroup> hw_shadow_groups;
+    /* Match PT instance flags directly to rasterized hwrt_receiver_id_tx handle index,
+     * populate shadow replay entries + raycast visibility masks, and pack textured
+     * shadow/raycast alpha images directly indexed by material slot. */
+    Map<draw::ObjectKey, uint> hw_shadow_receiver_ids;
+    Map<draw::ObjectKey, uint> hw_raycast_ids;
+    Map<draw::ObjectKey, Vector<int, 2>> hw_by_key;
     const Span<HardwareRaytraceSceneEntry> hw_entries = inst_.sync.hardware_raytrace_scene_entries();
-    hw_shadow_groups.reserve(hw_entries.size());
-    for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
-      if (!entry.casts_shadow) {
+    const bool use_hw_shadows = inst_.raytracing.use_hardware_shadows();
+    const bool use_hw_raycast = inst_.raytracing.use_hardware_raycast();
+    hw_shadow_receiver_ids.reserve(hw_entries.size());
+    hw_raycast_ids.reserve(hw_entries.size());
+    hw_by_key.reserve(hw_entries.size());
+    for (const int hw_i : hw_entries.index_range()) {
+      const HardwareRaytraceSceneEntry &entry = hw_entries[hw_i];
+      if (entry.shell_batch != nullptr || entry.batch == nullptr) {
         continue;
       }
-      ShadowAlphaGroup &grp = hw_shadow_groups.lookup_or_add(entry.object_key, ShadowAlphaGroup{});
-      if (grp.receiver_id == 0xFFFFFFFFu) {
-        grp.receiver_id = entry.resource_handle.index();
+      if (use_hw_shadows && entry.casts_shadow) {
+        hw_shadow_receiver_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
       }
-      if (entry.shadow_alpha.image != nullptr && !entry.raycast_only_alpha) {
-        if (!grp.has_alpha) {
-          grp.alpha = entry.shadow_alpha;
-          grp.alpha_slot = entry.material_slot;
-          grp.has_alpha = true;
-        }
-        else if (!(grp.alpha == entry.shadow_alpha)) {
-          grp.conflict = true;
-        }
-        if (entry.material_slot >= 0) {
-          grp.alpha_slots_set.add(entry.material_slot);
-          if (entry.material_slot < 64) {
-            grp.alpha_slots_mask |= (uint64_t(1) << entry.material_slot);
-          }
-        }
+      if (use_hw_raycast && entry.visible_raycast) {
+        hw_raycast_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
       }
-      else {
-        grp.has_opaque_slot = true;
-        if (entry.shadow_material.params.z > 0.0f ||
-            entry.shadow_material.color_alpha.w < 1.0f - 1e-4f)
-        {
-          grp.has_transparent_non_alpha = true;
-        }
+      const bool has_replay = use_hw_shadows && entry.casts_shadow &&
+                              entry.shadow_tint_material != nullptr;
+      const bool has_alpha = entry.shadow_alpha.image != nullptr &&
+                             ((use_hw_shadows && entry.casts_shadow) ||
+                              (use_hw_raycast && entry.visible_raycast));
+      if (has_replay || has_alpha) {
+        hw_by_key.lookup_or_add(entry.object_key, Vector<int, 2>{}).append(hw_i);
       }
     }
 
-    auto append_forward_shadow_alpha = [&](blender::Image *image,
-                                           Map<blender::Image *, uint32_t> &img_offsets,
-                                           Vector<uint32_t> &alpha_data) -> uint32_t {
+    auto append_shadow_alpha_image = [&](blender::Image *image,
+                                         Map<blender::Image *, uint32_t> &img_offsets,
+                                         Vector<uint32_t> &alpha_data) -> uint32_t {
       if (const uint32_t *existing = img_offsets.lookup_ptr(image)) {
         return *existing;
       }
@@ -4395,170 +4522,312 @@ void PathTracingModule::end_sync()
       return "";
     };
 
-    Vector<float2> forward_uvs;
-    Vector<uint32_t> forward_alpha;
-    forward_uvs.append(float2(0.0f));
-    forward_alpha.append(0u);
-    Map<blender::Image *, uint32_t> alpha_img_offsets;
-    struct ForwardUVKey {
+    shadow_replay_entries_.clear();
+    base_shadow_replay_map_.clear();
+    pt_shadow_has_alpha_ = false;
+    pt_shadow_has_hidden_ = false;
+    bool tlas_masks_dirty = false;
+
+    struct PendingAlphaMeta {
+      uint32_t mat_index = 0u;
+      uint32_t img_offset = 0u;
+      uint32_t uv_offset = 0u;
+      uint32_t extension = 0u;
+      uint32_t flags = 0u;
+      float4 uv_x = float4(1.0f, 0.0f, 0.0f, 0.0f);
+      float4 uv_y = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    };
+    Vector<PendingAlphaMeta> pending_alpha_metas;
+    struct AlphaUVKey {
       GeometryKey geom_key;
       std::string attr_name;
-      uint64_t slots_mask;
       uint64_t hash() const
       {
-        return get_default_hash(geom_key.hash(), attr_name, slots_mask);
+        return get_default_hash(geom_key.hash(), attr_name);
       }
-      bool operator==(const ForwardUVKey &other) const
+      bool operator==(const AlphaUVKey &other) const
       {
-        return geom_key == other.geom_key && attr_name == other.attr_name &&
-               slots_mask == other.slots_mask;
+        return geom_key == other.geom_key && attr_name == other.attr_name;
       }
     };
-    Map<ForwardUVKey, uint32_t> uv_offsets;
-    pt_forward_has_alpha_ = false;
-    pt_forward_unsupported_alpha_ = false;
+    Map<blender::Image *, uint32_t> alpha_img_offsets;
+    Map<AlphaUVKey, uint32_t> alpha_uv_offsets;
+    /* Reserve header + metadata later once final materials_.size() is known. */
+    Vector<uint32_t> alpha_payload;
+    bool any_alpha_entry = false;
+
+    if (!materials_.is_empty()) {
+      base_shadow_replay_map_.resize(materials_.size(), 0xFFFFFFFFu);
+      Vector<bool> mat_claimed(materials_.size(), false);
+      Vector<bool> alpha_claimed(materials_.size(), false);
+
+      for (int i = 0; i < instances_.size(); i++) {
+        InstanceRecord &ir = instances_[i];
+        const uint old_mask = ir.visibility_mask & 0xFFu;
+        uint new_mask = ir.visibility_mask & ~PT_RAY_RAYCAST;
+        if (i < instance_object_keys_.size()) {
+          const draw::ObjectKey &okey = instance_object_keys_[i];
+          if (use_hw_shadows) {
+            if (const uint *recv_id = hw_shadow_receiver_ids.lookup_ptr(okey)) {
+              ir.flags = *recv_id;
+            }
+            else {
+              ir.flags = 0xFFFFFFFFu;
+              new_mask &= ~0x03u;
+              pt_shadow_has_hidden_ = true;
+            }
+          }
+          if (use_hw_raycast) {
+            if (const uint *rc_id = hw_raycast_ids.lookup_ptr(okey)) {
+              ir._pad_emissive_link.x = *rc_id;
+              new_mask |= PT_RAY_RAYCAST;
+            }
+            else {
+              ir._pad_emissive_link.x = 0xFFFFFFFFu;
+            }
+          }
+          else {
+            ir._pad_emissive_link.x = 0xFFFFFFFFu;
+          }
+        }
+        else {
+          ir._pad_emissive_link.x = 0xFFFFFFFFu;
+        }
+        ir.visibility_mask = new_mask;
+
+        if (i < instance_object_keys_.size()) {
+          if (const Vector<int, 2> *entry_indices = hw_by_key.lookup_ptr(instance_object_keys_[i]))
+          {
+            uint slot_count = 0u;
+            if (i < instance_meshes_.size()) {
+              if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
+                slot_count = uint(std::max(1, geom->cached_totcol));
+              }
+            }
+            for (const int hw_i : *entry_indices) {
+              slot_count = std::max(
+                  slot_count, uint(std::max(0, hw_entries[hw_i].material_slot) + 1));
+            }
+            bool needs_clone = false;
+            for (const int hw_i : *entry_indices) {
+              const uint mi = ir.material_offset + uint(std::max(0, hw_entries[hw_i].material_slot));
+              if (mi < uint(mat_claimed.size()) && (mat_claimed[mi] || alpha_claimed[mi])) {
+                needs_clone = true;
+                break;
+              }
+            }
+            if (needs_clone && slot_count > 0u &&
+                (ir.material_offset + slot_count) <= uint(materials_.size()))
+            {
+              const uint old_base = ir.material_offset;
+              const uint new_base = uint(materials_.size());
+              for (uint s = 0u; s < slot_count; s++) {
+                MaterialRecord cloned = materials_[old_base + s];
+                cloned.flags &= ~(PT_MAT_FLAG_SHADOW_REPLAY_TINT |
+                                  PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA |
+                                  PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA);
+                materials_.append(cloned);
+                base_shadow_replay_map_.append(0xFFFFFFFFu);
+                mat_claimed.append(false);
+                alpha_claimed.append(false);
+              }
+              ir.material_offset = new_base;
+            }
+
+            for (const int hw_i : *entry_indices) {
+              const HardwareRaytraceSceneEntry &entry = hw_entries[hw_i];
+              const uint slot = uint(std::max(0, entry.material_slot));
+              const uint mi = ir.material_offset + slot;
+              if (mi >= uint(materials_.size())) {
+                continue;
+              }
+              if (entry.casts_shadow && entry.shadow_tint_material != nullptr) {
+                const bool mat_alpha =
+                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA) !=
+                    0u;
+                const bool dyn_tint =
+                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT) !=
+                    0u;
+                if (mat_alpha || dyn_tint) {
+                  const uint32_t replay_id = uint32_t(shadow_replay_entries_.size());
+                  ShadowReplayEntry re;
+                  re.batch = entry.batch;
+                  re.material = entry.shadow_tint_material;
+                  re.resource_handle = entry.resource_handle;
+                  re.pt_instance_id = uint32_t(i);
+                  re.material_slot = entry.material_slot;
+                  re.triangles = entry.batch->elem ? int(entry.batch->elem->index_len_get() / 3u) :
+                                                     8;
+                  re.is_shell = false;
+                  re.material_alpha = mat_alpha;
+                  re.dynamic_tint = dyn_tint;
+                  shadow_replay_entries_.append(re);
+
+                  MaterialRecord &mr = materials_[mi];
+                  mr.flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
+                  if (mat_alpha) {
+                    mr.flags |= PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA;
+                  }
+                  if (dyn_tint) {
+                    mr.flags |= PT_MAT_FLAG_SHADOW_REPLAY_TINT;
+                  }
+                  if ((entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_THIN_WALLED) != 0u) {
+                    mr.flags |= PT_MAT_FLAG_THIN_WALLED;
+                  }
+                  base_shadow_replay_map_[mi] = replay_id;
+                  mat_claimed[mi] = true;
+                  has_transparent_shadows_ = true;
+                  if (ir.visibility_mask & 0x01u) {
+                    ir.visibility_mask = (ir.visibility_mask & ~0x01u) | 0x02u;
+                    if (i < instance_base_vis_masks_.size()) {
+                      instance_base_vis_masks_[i] = (instance_base_vis_masks_[i] & ~0x01u) | 0x02u;
+                    }
+                  }
+                }
+              }
+              if (entry.shadow_alpha.image != nullptr && i < instance_meshes_.size()) {
+                const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i]);
+                if (geom != nullptr && !geom->is_curves && geom->mesh != nullptr) {
+                  const bool is_default_uv = (entry.shadow_alpha.uv_attribute[0] == '\0') ||
+                                             STREQ(entry.shadow_alpha.uv_attribute, "a");
+                  uint32_t uv_off = 0xFFFFFFFFu;
+                  if (is_default_uv) {
+                    uv_off = 0u;
+                  }
+                  else {
+                    const Mesh &mesh = *geom->mesh;
+                    const Span<int3> corner_tris = mesh.corner_tris();
+                    const StringRef uv_name = lookup_shadow_uv_name(
+                        mesh, entry.shadow_alpha.uv_attribute);
+                    const bke::AttributeReader<float2> uv_reader =
+                        uv_name.is_empty() ?
+                            bke::AttributeReader<float2>{} :
+                            mesh.attributes().lookup<float2>(uv_name, bke::AttrDomain::Corner);
+                    if (corner_tris.size() == geom->cached_tri_count && uv_reader) {
+                      const AlphaUVKey ukey{instance_meshes_[i],
+                                            std::string(entry.shadow_alpha.uv_attribute)};
+                      if (const uint32_t *existing = alpha_uv_offsets.lookup_ptr(ukey)) {
+                        uv_off = *existing;
+                      }
+                      else {
+                        uv_off = uint32_t(alpha_payload.size()) + 1u; /* +1 sentinel for non-zero */
+                        const VArraySpan<float2> uv_attr(*uv_reader);
+                        alpha_payload.reserve(alpha_payload.size() + size_t(corner_tris.size()) * 6u);
+                        for (const int3 &tri : corner_tris) {
+                          for (int k = 0; k < 3; k++) {
+                            const float2 uv = uv_attr[tri[k]];
+                            alpha_payload.append(std::bit_cast<uint32_t>(uv.x));
+                            alpha_payload.append(std::bit_cast<uint32_t>(uv.y));
+                          }
+                        }
+                        alpha_uv_offsets.add_overwrite(ukey, uv_off);
+                      }
+                    }
+                  }
+                  if (uv_off != 0xFFFFFFFFu) {
+                    const uint32_t img_off = append_shadow_alpha_image(
+                        entry.shadow_alpha.image, alpha_img_offsets, alpha_payload);
+                    PendingAlphaMeta meta;
+                    meta.mat_index = mi;
+                    meta.img_offset = img_off;
+                    meta.uv_offset = uv_off;
+                    meta.extension = uint32_t(entry.shadow_alpha.extension);
+                    meta.flags = (entry.shadow_alpha.nearest ? 1u : 0u) |
+                                 (entry.raycast_only_alpha ? 2u : 0u);
+                    meta.uv_x = entry.shadow_alpha.uv_x;
+                    meta.uv_y = entry.shadow_alpha.uv_y;
+                    pending_alpha_metas.append(meta);
+                    alpha_claimed[mi] = true;
+                    any_alpha_entry = true;
+                    if (entry.raycast_only_alpha) {
+                      materials_[mi].flags |= PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA;
+                    }
+                    else {
+                      pt_shadow_has_alpha_ = true;
+                      has_transparent_shadows_ = true;
+                      if (ir.visibility_mask & 0x01u) {
+                        ir.visibility_mask = (ir.visibility_mask & ~0x01u) | 0x02u;
+                        if (i < instance_base_vis_masks_.size()) {
+                          instance_base_vis_masks_[i] = (instance_base_vis_masks_[i] & ~0x01u) |
+                                                        0x02u;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if ((ir.visibility_mask & 0xFFu) != old_mask) {
+          tlas_->update_instance({i}, ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu));
+          tlas_masks_dirty = true;
+        }
+      }
+    }
 
     const int64_t inst_buf_len = std::max<int64_t>(1, instances_.size());
     instance_buf_.resize(inst_buf_len);
-    pt_forward_casters_buf_.resize(inst_buf_len);
-    pt_forward_proxies_buf_.resize(inst_buf_len);
     for (int i = 0; i < instances_.size(); i++) {
-      InstanceRecord &ir = instances_[i];
-      const ShadowAlphaGroup *grp = (i < instance_object_keys_.size()) ?
-                                        hw_shadow_groups.lookup_ptr(instance_object_keys_[i]) :
-                                        nullptr;
-      if (ir.flags != 0xFFFFFFFFu && i < instance_object_keys_.size()) {
-        if (grp != nullptr && grp->receiver_id != 0xFFFFFFFFu) {
-          ir.flags = grp->receiver_id;
-        }
-        else {
-          ir.flags = 0xFFFFFFFEu;
-        }
-      }
-      instance_buf_[i] = ir;
-      ForwardCasterEntry caster = {};
-      caster.identity = uint4(ir.flags, ir.blocker_shadow_set & 0xFFu, 0u, 0u);
-      int proxy_mat_slot = -1;
-      if (grp != nullptr && grp->has_alpha && i < instance_meshes_.size()) {
-        const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i]);
-        const bool mixed_slots_ok = (geom != nullptr && !grp->has_transparent_non_alpha &&
-                                     (!grp->has_opaque_slot || !grp->alpha_slots_set.is_empty()));
-        if (grp->conflict || !mixed_slots_ok || geom == nullptr || geom->is_curves ||
-            geom->mesh == nullptr)
-        {
-          pt_forward_unsupported_alpha_ = true;
-        }
-        else {
-          const Mesh &mesh = *geom->mesh;
-          const Span<int3> corner_tris = mesh.corner_tris();
-          const StringRef uv_name = lookup_shadow_uv_name(mesh, grp->alpha.uv_attribute);
-          const bke::AttributeReader<float2> uv_reader =
-              uv_name.is_empty() ?
-                  bke::AttributeReader<float2>{} :
-                  mesh.attributes().lookup<float2>(uv_name, bke::AttrDomain::Corner);
-          if (corner_tris.size() != geom->cached_tri_count || !uv_reader) {
-            pt_forward_unsupported_alpha_ = true;
-          }
-          else {
-            const uint64_t slots_sig = grp->has_opaque_slot ? grp->alpha_slots_mask :
-                                                              0xFFFFFFFFFFFFFFFFULL;
-            const ForwardUVKey uv_key{
-                instance_meshes_[i], std::string(grp->alpha.uv_attribute), slots_sig};
-            uint32_t uv_offset = uv_offsets.lookup_default(uv_key, 0u);
-            if (uv_offset == 0u) {
-              uv_offset = uint32_t(forward_uvs.size());
-              const VArraySpan<float2> uv_attr(*uv_reader);
-              const Span<int> tri_faces = grp->has_opaque_slot ? mesh.corner_tri_faces() :
-                                                                 Span<int>{};
-              const bke::AttributeReader<int> mat_idx_reader =
-                  grp->has_opaque_slot ?
-                      mesh.attributes().lookup<int>("material_index", bke::AttrDomain::Face) :
-                      bke::AttributeReader<int>{};
-              const VArraySpan<int> mat_indices = mat_idx_reader ?
-                                                      VArraySpan<int>(*mat_idx_reader) :
-                                                      VArraySpan<int>{};
-              forward_uvs.reserve(forward_uvs.size() + size_t(corner_tris.size()) * 3u);
-              for (const int tri_i : corner_tris.index_range()) {
-                if (grp->has_opaque_slot) {
-                  const int face_mat = mat_indices.is_empty() ? 0 : mat_indices[tri_faces[tri_i]];
-                  if (!grp->alpha_slots_set.contains(face_mat)) {
-                    const float2 sentinel(1.0e30f, 1.0e30f);
-                    forward_uvs.append(sentinel);
-                    forward_uvs.append(sentinel);
-                    forward_uvs.append(sentinel);
-                    continue;
-                  }
-                }
-                const int3 &tri = corner_tris[tri_i];
-                forward_uvs.append(uv_attr[tri.x]);
-                forward_uvs.append(uv_attr[tri.y]);
-                forward_uvs.append(uv_attr[tri.z]);
-              }
-              if (grp->alpha_slots_set.size() <= 64) {
-                uv_offsets.add_overwrite(uv_key, uv_offset);
-              }
-            }
-            const uint32_t alpha_offset = append_forward_shadow_alpha(
-                grp->alpha.image, alpha_img_offsets, forward_alpha);
-            caster.identity.z = uv_offset;
-            caster.identity.w = alpha_offset;
-            caster.uv_x = float4(
-                grp->alpha.uv_x.x, grp->alpha.uv_x.y, grp->alpha.uv_x.z, float(grp->alpha.extension));
-            caster.uv_y = float4(
-                grp->alpha.uv_y.x, grp->alpha.uv_y.y, grp->alpha.uv_y.z, float(grp->alpha.nearest ? 1u : 0u));
-            proxy_mat_slot = grp->alpha_slot;
-            pt_forward_has_alpha_ = true;
-          }
-        }
-      }
-      pt_forward_casters_buf_[i] = caster;
-      const uint proxy_mat_idx = (proxy_mat_slot >= 0 &&
-                                  (ir.material_offset + uint(proxy_mat_slot)) <
-                                      uint(materials_.size())) ?
-                                     (ir.material_offset + uint(proxy_mat_slot)) :
-                                     ir.material_offset;
-      const MaterialRecord &mr = (proxy_mat_idx < uint(materials_.size())) ?
-                                     materials_[proxy_mat_idx] :
-                                     materials_[0];
-      ForwardProxyEntry proxy = {};
-      const bool shadow_transparent = (mr.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u;
-      proxy.color_alpha = float4(mr.base_color.x,
-                                 mr.base_color.y,
-                                 mr.base_color.z,
-                                 shadow_transparent ? mr.extra_params.w : 1.0f);
-      proxy.params = shadow_transparent ? mr.params :
-                                          float4(mr.params.x, mr.params.y, 0.0f, mr.params.w);
-      const uint pflags = ((mr.flags & PT_MAT_FLAG_THIN_WALLED) ?
-                               GPU_HARDWARE_RAYTRACE_THIN_WALLED :
-                               0u) |
-                          ((shadow_transparent && (mr.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u &&
-                            mr.params.z <= 1.0e-4f) ?
-                               GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA :
-                               0u);
-      proxy.flags_cutoff = float4(
-          float(pflags), float(ir.visibility_mask >> 16u) * (1.0f / 65535.0f), 0.0f, 0.0f);
-      pt_forward_proxies_buf_[i] = proxy;
+      instance_buf_[i] = instances_[i];
     }
     if (instances_.is_empty()) {
       instance_buf_[0] = {};
-      pt_forward_casters_buf_[0] = {};
-      pt_forward_proxies_buf_[0] = {};
     }
-    pt_forward_uvs_buf_.resize(std::max<int64_t>(1, forward_uvs.size()));
-    std::copy_n(forward_uvs.data(), forward_uvs.size(), pt_forward_uvs_buf_.data());
-    pt_forward_alpha_buf_.resize(std::max<int64_t>(1, forward_alpha.size()));
-    std::copy_n(forward_alpha.data(), forward_alpha.size(), pt_forward_alpha_buf_.data());
+    if (tlas_masks_dirty) {
+      tlas_->build();
+    }
     {
       ScopedTelemetrySample upload_sample(inst_.telemetry, TelemetryStageId::PTSyncUpload);
       instance_buf_.push_update();
-      pt_forward_casters_buf_.push_update();
-      pt_forward_proxies_buf_.push_update();
-      pt_forward_uvs_buf_.push_update();
-      pt_forward_alpha_buf_.push_update();
       pt_forward_dummy_u32_buf_.push_update();
       pt_forward_dummy_surf_buf_.push_update();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
+
+    if (!materials_.is_empty()) {
+      shadow_replay_map_.resize(std::max<int64_t>(1, base_shadow_replay_map_.size()));
+      std::copy_n(base_shadow_replay_map_.data(),
+                  base_shadow_replay_map_.size(),
+                  shadow_replay_map_.data());
+      shadow_replay_map_.push_update();
+    }
+
+    if (any_alpha_entry) {
+      const uint32_t mat_count = uint32_t(materials_.size());
+      const uint32_t payload_base = 1u + mat_count * 12u;
+      pt_shadow_alpha_buf_.resize(size_t(payload_base) + alpha_payload.size());
+      std::fill_n(pt_shadow_alpha_buf_.data(), payload_base, 0u);
+      pt_shadow_alpha_buf_[0] = mat_count;
+      if (!alpha_payload.is_empty()) {
+        std::copy_n(alpha_payload.data(),
+                    alpha_payload.size(),
+                    pt_shadow_alpha_buf_.data() + payload_base);
+      }
+      for (const PendingAlphaMeta &m : pending_alpha_metas) {
+        const size_t base = 1u + size_t(m.mat_index) * 12u;
+        pt_shadow_alpha_buf_[base + 0u] = payload_base + m.img_offset;
+        pt_shadow_alpha_buf_[base + 1u] = (m.uv_offset == 0u) ? 0u :
+                                                                (payload_base + (m.uv_offset - 1u));
+        pt_shadow_alpha_buf_[base + 2u] = m.extension;
+        pt_shadow_alpha_buf_[base + 3u] = m.flags;
+        for (int k = 0; k < 4; k++) {
+          pt_shadow_alpha_buf_[base + 4u + k] = std::bit_cast<uint32_t>(m.uv_x[k]);
+          pt_shadow_alpha_buf_[base + 8u + k] = std::bit_cast<uint32_t>(m.uv_y[k]);
+        }
+      }
+    }
+    else {
+      pt_shadow_alpha_buf_.resize(1);
+      pt_shadow_alpha_buf_[0] = 0u;
+    }
+    pt_shadow_alpha_buf_.push_update();
+
+    base_material_count_ = int(materials_.size());
+    base_replay_entry_count_ = int(shadow_replay_entries_.size());
+    base_has_transparent_shadows_ = has_transparent_shadows_;
+    data_buf_.material_count = uint(materials_.size());
 
     if (scene_only_) {
       material_buf_.resize(std::max<size_t>(1, materials_.size()));
@@ -4566,6 +4835,7 @@ void PathTracingModule::end_sync()
         material_buf_[i] = materials_[i];
       }
       material_buf_.push_update();
+      data_buf_.material_count = uint(materials_.size());
       data_buf_.push_update();
       history_.prev_object_to_world = std::move(current_object_to_world_);
       instances_.clear_and_shrink();
@@ -4746,6 +5016,9 @@ void PathTracingModule::end_sync()
     }
   }
 
+  if (inst_.materials.queued_shaders_count > 0 || inst_.materials.queued_textures_count > 0) {
+    last_depsgraph_update_ = 0;
+  }
 #ifdef WITH_EEVEE_PT_SER
   if (inst_.raytracing.use_hardware_shadows() && tlas_ != nullptr) {
     ensure_shadow_pipeline(true);
@@ -6470,48 +6743,6 @@ PathTracingModule::ShadowProxyHint PathTracingModule::material_shadow_proxy_hint
   return hint;
 }
 
-const gpu::BottomLevelAS *PathTracingModule::shared_blas_for_object(const Object *ob,
-                                                                     int *r_tri_count,
-                                                                     uint64_t *r_update_sync,
-                                                                     const Mesh **r_mesh) const
-{
-  if ((!enabled_ && !scene_only_) || ob == nullptr || ob->type != OB_MESH || ob->data == nullptr) {
-    return nullptr;
-  }
-  const Mesh *mesh = id_cast<const Mesh *>(ob->data);
-  const Object *orig_ob = ob->id.orig_id ? reinterpret_cast<const Object *>(ob->id.orig_id) : ob;
-  const Mesh *orig_mesh = (orig_ob->data != nullptr && orig_ob->type == OB_MESH) ?
-                              id_cast<const Mesh *>(orig_ob->data) :
-                              nullptr;
-  const bool has_orig_match = (orig_mesh != nullptr) &&
-                              (mesh == orig_mesh || mesh->id.orig_id == &orig_mesh->id);
-  const bool ob_has_deform_or_mod = !BLI_listbase_is_empty(&orig_ob->modifiers) ||
-                                    (orig_mesh != nullptr && orig_mesh->key != nullptr);
-  const uint32_t ob_uid = orig_ob->id.session_uid;
-  const GeometryKey geom_key =
-      (ob_has_deform_or_mod || !has_orig_match) ?
-          (ob_uid != 0u ? GeometryKey{1u, uint64_t(ob_uid)} :
-                          GeometryKey{0u, uint64_t(reinterpret_cast<uintptr_t>(mesh))}) :
-          GeometryKey{0u,
-                      orig_mesh->id.session_uid != 0u ?
-                          uint64_t(orig_mesh->id.session_uid) :
-                          uint64_t(reinterpret_cast<uintptr_t>(orig_mesh))};
-  const ObjectGeometry *geometry = geometry_.lookup_ptr(geom_key);
-  if (geometry == nullptr || !geometry->blas) {
-    return nullptr;
-  }
-  if (r_tri_count != nullptr) {
-    *r_tri_count = geometry->cached_tri_count;
-  }
-  if (r_update_sync != nullptr) {
-    *r_update_sync = geometry->geometry_update_sync;
-  }
-  if (r_mesh != nullptr) {
-    *r_mesh = geometry->mesh;
-  }
-  return geometry->blas.get();
-}
-
 static int4 pt_local_shadow_receiver_rect(
     const draw::View &view, int2 extent, float3 center, float radius)
 {
@@ -6545,6 +6776,15 @@ static int4 pt_local_shadow_receiver_rect(
   return int4(begin, math::max(end - begin, int2(0)));
 }
 
+bool PathTracingModule::has_pt_hardware_shadow_pipeline() const
+{
+#ifdef WITH_EEVEE_PT_SER
+  return rt_shadow_pipeline_ != nullptr && rt_shadow_pipeline_->is_valid();
+#else
+  return false;
+#endif
+}
+
 bool PathTracingModule::can_use_pt_hardware_shadows() const
 {
 #ifdef WITH_EEVEE_PT_SER
@@ -6556,24 +6796,49 @@ bool PathTracingModule::can_use_pt_hardware_shadows() const
 #endif
 }
 
-bool PathTracingModule::fill_hardware_forward_bindings(
-    GPUHardwareRaytraceForwardBindings &r_bindings)
+bool PathTracingModule::fill_pt_shadow_forward_bindings(PTShadowForwardBindings &r_bindings)
 {
-  if ((!enabled_ && !scene_only_) || tlas_ == nullptr) {
+  gpu::TopLevelAS *as = tlas_.get();
+  if ((!enabled_ && !scene_only_) || as == nullptr) {
+    if (!empty_tlas_) {
+      empty_tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEEmptyTLAS"));
+      empty_tlas_->build();
+    }
+    as = empty_tlas_.get();
+  }
+  if (as == nullptr) {
     return false;
   }
-  r_bindings.tlas = tlas_.get();
-  r_bindings.casters = pt_forward_casters_buf_;
-  r_bindings.uvs = pt_forward_has_alpha_ ? static_cast<gpu::StorageBuf *>(pt_forward_uvs_buf_) :
-                                           static_cast<gpu::StorageBuf *>(pt_forward_dummy_u32_buf_);
-  r_bindings.alpha = pt_forward_has_alpha_ ?
-                         static_cast<gpu::StorageBuf *>(pt_forward_alpha_buf_) :
-                         static_cast<gpu::StorageBuf *>(pt_forward_dummy_u32_buf_);
-  r_bindings.proxies = pt_forward_proxies_buf_;
-  r_bindings.normal_ranges = pt_forward_dummy_u32_buf_;
-  r_bindings.smooth_normals = pt_forward_dummy_u32_buf_;
-  r_bindings.shadow_geometry_flags = (pt_forward_has_alpha_ ? 1u : 0u) |
-                                     (has_transparent_shadows_ ? 2u : 0u) | 4u;
+  if (static_cast<gpu::StorageBuf *>(instance_buf_) == nullptr) {
+    instance_buf_.resize(1);
+    instance_buf_[0] = {};
+    instance_buf_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(material_buf_) == nullptr) {
+    material_buf_.resize(1);
+    material_buf_[0] = {};
+    material_buf_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(shadow_replay_map_) == nullptr) {
+    shadow_replay_map_.resize(1);
+    shadow_replay_map_[0] = 0xFFFFFFFFu;
+    shadow_replay_map_.push_update();
+  }
+  if (static_cast<gpu::StorageBuf *>(pt_shadow_alpha_buf_) == nullptr) {
+    pt_shadow_alpha_buf_.resize(1);
+    pt_shadow_alpha_buf_[0] = 0u;
+    pt_shadow_alpha_buf_.push_update();
+  }
+  r_bindings.tlas = as;
+  r_bindings.instances = instance_buf_;
+  r_bindings.primitives = primitive_buf_;
+  r_bindings.tri_aux = tri_aux_buf_;
+  r_bindings.materials = material_buf_;
+  r_bindings.shadow_replay_map = shadow_replay_map_;
+  r_bindings.shadow_alpha = pt_shadow_alpha_buf_;
+  r_bindings.shadow_geometry_flags = (pt_shadow_has_alpha_ ? 1u : 0u) |
+                                     (has_transparent_shadows_ ? 2u : 0u) | 4u |
+                                     (pt_shadow_has_hidden_ ? 8u : 0u);
   return true;
 }
 
@@ -6586,7 +6851,11 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                                 gpu::Texture *hit_world_pos_tx,
                                                 gpu::Texture *hit_normal_tx,
                                                 gpu::Texture *hit_identity_tx,
-                                                bool request_overlap)
+                                                bool request_overlap,
+                                                const GPUHardwareRaytraceShadowTintCapture *tint_capture,
+                                                int single_light_index,
+                                                int4 single_receiver_rect,
+                                                float single_influence_radius)
 {
 #ifndef WITH_EEVEE_PT_SER
   UNUSED_VARS(view,
@@ -6598,7 +6867,11 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
               hit_world_pos_tx,
               hit_normal_tx,
               hit_identity_tx,
-              request_overlap);
+              request_overlap,
+              tint_capture,
+              single_light_index,
+              single_receiver_rect,
+              single_influence_radius);
   return false;
 #else
   if (!rt_shadow_pipeline_ || !rt_shadow_pipeline_->is_valid() || tlas_ == nullptr ||
@@ -6606,6 +6879,9 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   {
     return false;
   }
+  const bool capture_tint = (tint_capture != nullptr && tint_capture->hits != nullptr &&
+                             tint_capture->rays != nullptr && tint_capture->count != nullptr &&
+                             tint_capture->hit_capacity > 0);
   const bool hit_receiver = (hit_world_pos_tx != nullptr && hit_normal_tx != nullptr &&
                              hit_identity_tx != nullptr);
   const int lights_len = inst_.lights.light_count();
@@ -6615,14 +6891,20 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   const bool tight_rect = !hit_receiver && !inst_.raytracing.has_material_shadow_shaders() &&
                           !inst_.pipelines.has_hardware_receiver_depth &&
                           !inst_.pipelines.has_raycast;
-  for (const int i : IndexRange(lights_len)) {
+  const int first_l = (single_light_index >= 0) ? single_light_index : 0;
+  const int end_l = (single_light_index >= 0) ? std::min(single_light_index + 1, lights_len) :
+                                                lights_len;
+  for (int i = first_l; i < end_l; i++) {
     const LightData &light = inst_.lights.sync_light(i);
     if (light.hwrt_shadow_layer < 0) {
       continue;
     }
-    int4 rect(int2(0), extent);
-    float influence_radius = 0.0f;
-    if (!is_sun_light(light.type) && tight_rect) {
+    int4 rect = (single_light_index >= 0 && single_receiver_rect.z > 0 &&
+                 single_receiver_rect.w > 0) ?
+                    single_receiver_rect :
+                    int4(int2(0), extent);
+    float influence_radius = (single_light_index >= 0) ? single_influence_radius : 0.0f;
+    if (single_light_index < 0 && !is_sun_light(light.type) && tight_rect) {
       const float radius = light.local.local.influence_radius_max;
       if (radius > 0.0f && std::isfinite(radius)) {
         influence_radius = radius * (1.0f + 1e-5f) + 1e-6f;
@@ -6655,8 +6937,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
     }
     rec.link_mask_pad = uint4(light.shadow_set_membership.x, light.shadow_set_membership.y, 0u, 0u);
     rec.receiver_rect = rect;
-    max_w = std::max(max_w, rect.z);
-    max_h = std::max(max_h, rect.w);
+    max_w = std::max(max_w, capture_tint ? tint_capture->extent.x : rect.z);
+    max_h = std::max(max_h, capture_tint ? tint_capture->extent.y : rect.w);
     active_lights.append(rec);
   }
   if (active_lights.is_empty() || max_w <= 0 || max_h <= 0) {
@@ -6733,7 +7015,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                          (GPU_ray_tracing_position_fetch_support() ? (1u << 3u) : 0u) |
                          (has_transparent_shadows_ ? (1u << 4u) : 0u) |
                          (allow_soft_terminator ? (1u << 5u) : 0u) |
-                         (use_receiver_mask ? (1u << 6u) : 0u);
+                         (use_receiver_mask ? (1u << 6u) : 0u) |
+                         (capture_tint ? (1u << 7u) : 0u);
 
   PTShadowPassHeader &hdr = header_buf[0];
   hdr.viewinv = view.viewinv();
@@ -6745,6 +7028,17 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                       opt_flags,
                       data_buf_.instance_count,
                       data_buf_.primitive_count);
+  if (capture_tint) {
+    hdr.tint_rect = int4(tint_capture->offset, tint_capture->extent);
+    hdr.tint_params = uint4(uint(tint_capture->hit_capacity),
+                            tint_capture->indirect_bounds != nullptr ? 1u : 0u,
+                            uint(std::max(1, tint_capture->samples)),
+                            0u);
+  }
+  else {
+    hdr.tint_rect = int4(0);
+    hdr.tint_params = uint4(0u);
+  }
   header_buf.push_update();
 
   gpu::StorageBuf *world_sun_buf = inst_.lights.culled_lights_for_shadows();
@@ -6752,6 +7046,9 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                   static_cast<gpu::StorageBuf *>(surface_samples_) :
                                   static_cast<gpu::StorageBuf *>(pt_forward_dummy_surf_buf_);
   gpu::StorageBuf *dummy_u32 = pt_forward_dummy_u32_buf_;
+  gpu::StorageBuf *bounds_buf = (capture_tint && tint_capture->indirect_bounds != nullptr) ?
+                                    tint_capture->indirect_bounds :
+                                    dummy_u32;
 
   gpu::RTDispatchBindings b;
   b.tlas = tlas_.get();
@@ -6765,13 +7062,13 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
       lights_buf,
       tri_aux_buf_,
       world_sun_buf ? world_sun_buf : dummy_u32,
+      bounds_buf,
+      static_cast<gpu::StorageBuf *>(shadow_replay_map_),
       dummy_u32,
+      capture_tint ? tint_capture->hits : dummy_u32,
       dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
-      dummy_u32,
+      capture_tint ? tint_capture->count : dummy_u32,
+      capture_tint ? tint_capture->rays : dummy_u32,
       dummy_u32,
       dummy_u32,
       dummy_u32,

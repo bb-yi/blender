@@ -21,7 +21,6 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
 #include "GPU_index_buffer.hh"
-#include "GPU_nuru_hardware_raytrace.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_rt_pipeline.hh"
 #include "GPU_shader.hh"
@@ -31,6 +30,7 @@
 
 #include "eevee_pathtracing_shared.hh"
 #include "eevee_pathtracing_volume.hh"
+#include "eevee_raytrace_shared.hh"
 
 struct Object;
 struct Mesh;
@@ -238,9 +238,58 @@ class PathTracingModule {
   bool pipeline_pending_ = false;
 
   gpu::TopLevelASPtr tlas_;
+  gpu::TopLevelASPtr empty_tlas_;
   Vector<const gpu::BottomLevelAS *> tlas_instances_;
   /* Keyed by stable GeometryKey so deformed eval meshes reuse BLAS & primitive offsets. */
   Map<GeometryKey, ObjectGeometry> geometry_;
+
+  struct ShellKey {
+    draw::ObjectKey object_key;
+    int material_slot = 0;
+    uint64_t hash() const
+    {
+      const uint64_t h0 = object_key.hash();
+      const uint64_t h1 = uint64_t(uint32_t(material_slot)) * 0x9e3779b97f4a7c15ULL;
+      return h0 ^ (h1 + 0x9e3779b97f4a7c15ULL + (h0 << 6u) + (h0 >> 2u));
+    }
+    friend bool operator==(const ShellKey &a, const ShellKey &b) = default;
+  };
+  struct ShellGeometry {
+    gpu::BottomLevelASPtr blas;
+    uint32_t vertex_count = 0;
+    uint32_t index_count = 0;
+    uint32_t index_start = 0;
+    int32_t index_base = 0;
+    bool has_elem = false;
+    uint64_t last_used_sync = 0;
+  };
+  Map<ShellKey, ShellGeometry> shell_geometry_;
+  int base_instance_count_ = 0;
+  int base_material_count_ = 0;
+  int base_replay_entry_count_ = 0;
+  Vector<const gpu::BottomLevelAS *> base_tlas_instances_;
+  bool has_shell_instances_ = false;
+  uint64_t shell_sync_id_ = 0;
+  bool base_has_transparent_shadows_ = false;
+
+ public:
+  struct ShadowReplayEntry {
+    gpu::Batch *batch = nullptr;
+    GPUMaterial *material = nullptr;
+    draw::ResourceHandle resource_handle = {};
+    uint32_t pt_instance_id = 0;
+    int material_slot = 0;
+    int triangles = 0;
+    bool is_shell = false;
+    bool material_alpha = false;
+    bool dynamic_tint = false;
+  };
+
+ private:
+  Vector<ShadowReplayEntry> shadow_replay_entries_;
+  Vector<uint32_t> base_shadow_replay_map_;
+  draw::StorageArrayBuffer<uint, 4> shadow_replay_map_{"PTShadowReplayMap"};
+  bool shadow_replay_map_dirty_ = true;
 
   draw::UniformBuffer<PathTracingData> data_buf_{"PathTracingData"};
   draw::StorageArrayBuffer<InstanceRecord, 1> instance_buf_{"PathTracingInstanceBuf"};
@@ -351,29 +400,24 @@ class PathTracingModule {
   gpu::RTPipeline *rt_simple_vol_pipeline_ = nullptr;
   gpu::RTPipeline *rt_shadow_pipeline_ = nullptr;
   std::unique_ptr<draw::UniformBuffer<PathTracingData>> sub_data_bufs_[16];
-  struct ForwardCasterEntry {
-    uint4 identity;
-    float4 uv_x;
-    float4 uv_y;
-    uint4 raycast_batch;
-  };
-  struct ForwardProxyEntry {
-    float4 color_alpha;
-    float4 params;
-    float4 flags_cutoff;
-  };
   static constexpr int kShadowDispatchSlots = 4;
   draw::StorageArrayBuffer<PTShadowPassHeader, 1> pt_shadow_header_buf_[kShadowDispatchSlots] = {
       {"PTShadowHeader0"}, {"PTShadowHeader1"}, {"PTShadowHeader2"}, {"PTShadowHeader3"}};
   draw::StorageArrayBuffer<PTShadowLightRecord, 32> pt_shadow_lights_buf_[kShadowDispatchSlots] = {
       {"PTShadowLights0"}, {"PTShadowLights1"}, {"PTShadowLights2"}, {"PTShadowLights3"}};
   int pt_shadow_dispatch_slot_ = 0;
-  draw::StorageArrayBuffer<ForwardCasterEntry, 1> pt_forward_casters_buf_{"PTForwardCastersBuf"};
-  draw::StorageArrayBuffer<ForwardProxyEntry, 1> pt_forward_proxies_buf_{"PTForwardProxiesBuf"};
-  draw::StorageArrayBuffer<float2, 2> pt_forward_uvs_buf_{"PTForwardShadowUVs"};
-  draw::StorageArrayBuffer<uint32_t, 4> pt_forward_alpha_buf_{"PTForwardShadowAlpha"};
-  bool pt_forward_has_alpha_ = false;
-  bool pt_forward_unsupported_alpha_ = false;
+  draw::StorageArrayBuffer<uint32_t, 4> pt_shadow_alpha_buf_{"PTShadowAlphaBuf"};
+  bool pt_shadow_has_alpha_ = false;
+  bool pt_shadow_has_hidden_ = false;
+  draw::StorageArrayBuffer<uint32_t, 4> pt_raycast_attr_buf_{"PTRaycastAttrBuf"};
+  bool pt_raycast_attr_valid_ = false;
+  Vector<UString> pt_raycast_attr_names_;
+  Vector<GeometryKey> pt_raycast_attr_keys_;
+  Vector<const Mesh *> pt_raycast_attr_meshes_;
+  Vector<uint64_t> pt_raycast_attr_syncs_;
+  Vector<bool> pt_raycast_attr_vis_;
+  Vector<draw::ObjectRef> pending_raycast_objects_;
+  bool deferred_raycast_replay_ = false;
   draw::StorageArrayBuffer<uint, 4> pt_forward_dummy_u32_buf_{"PTForwardDummyU32Buf"};
   draw::StorageArrayBuffer<uint4, 4> pt_forward_dummy_surf_buf_{"PTForwardDummySurfBuf"};
   draw::Texture pt_shadow_dummy_2d_tx_{"PTShadowDummy2D"};
@@ -551,6 +595,7 @@ class PathTracingModule {
   /* 存稳定 GeometryKey，防止 geometry_ Map 扩容 rehash 或 eval Mesh 换址后失效。 */
   Vector<GeometryKey> active_meshes_;
   Vector<GeometryKey> instance_meshes_;
+  Vector<GeometryKey> base_instance_meshes_;
   Vector<draw::ObjectKey> instance_object_keys_;
   Vector<uint> instance_base_vis_masks_;
   uint64_t last_hwrt_scene_signature_ = 0;
@@ -649,12 +694,25 @@ class PathTracingModule {
   bool sequence_unbiased_final() const;
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
+  struct PTShadowForwardBindings {
+    gpu::TopLevelAS *tlas = nullptr;
+    gpu::StorageBuf *instances = nullptr;
+    gpu::StorageBuf *primitives = nullptr;
+    gpu::StorageBuf *tri_aux = nullptr;
+    gpu::StorageBuf *materials = nullptr;
+    gpu::StorageBuf *shadow_replay_map = nullptr;
+    gpu::StorageBuf *shadow_alpha = nullptr;
+    uint32_t shadow_geometry_flags = 0u;
+  };
+  bool has_pt_hardware_shadow_pipeline() const;
   bool can_use_pt_hardware_shadows() const;
-  bool has_unsupported_forward_shadow_alpha() const
+  bool fill_pt_shadow_forward_bindings(PTShadowForwardBindings &r_bindings);
+  gpu::StorageBuf *update_raycast_attributes(Span<UString> names, bool geometry_dirty);
+  void sync_shadow_shells();
+  Span<ShadowReplayEntry> shadow_replay_entries() const
   {
-    return pt_forward_unsupported_alpha_;
+    return shadow_replay_entries_;
   }
-  bool fill_hardware_forward_bindings(GPUHardwareRaytraceForwardBindings &r_bindings);
   bool render_hardware_shadows(draw::View &view,
                                gpu::Texture *depth_tx,
                                gpu::Texture *visibility_tx,
@@ -664,7 +722,11 @@ class PathTracingModule {
                                gpu::Texture *hit_world_pos_tx,
                                gpu::Texture *hit_normal_tx,
                                gpu::Texture *hit_identity_tx,
-                               bool request_overlap);
+                               bool request_overlap,
+                               const GPUHardwareRaytraceShadowTintCapture *tint_capture = nullptr,
+                               int single_light_index = -1,
+                               int4 single_receiver_rect = int4(0),
+                               float single_influence_radius = 0.0f);
   struct ShadowProxyHint {
     float4 color_alpha = float4(1.0f);
     float roughness = 0.5f;
@@ -677,10 +739,6 @@ class PathTracingModule {
     bool valid = false;
   };
   ShadowProxyHint material_shadow_proxy_hint(const blender::Material *mat) const;
-  const gpu::BottomLevelAS *shared_blas_for_object(const Object *ob,
-                                                   int *r_tri_count = nullptr,
-                                                   uint64_t *r_update_sync = nullptr,
-                                                   const Mesh **r_mesh = nullptr) const;
 
   bool pipeline_pending() const
   {

@@ -33,7 +33,7 @@ function(configure_npr_shaderc)
     set(dep_source "${shaderc_build_root}/${dep_name}")
     if(dep STREQUAL "SPIRV_TOOLS")
       string(APPEND dep_source "-${shaderc_patch_hash}")
-      set(dep_patch PATCH_COMMAND "${GIT_EXECUTABLE}" apply ${spirv_patches})
+      set(dep_patch PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change ${spirv_patches})
     endif()
     ExternalProject_Add(npr_${dep_name}
       PREFIX "${shaderc_build_root}/${dep_name}-project"

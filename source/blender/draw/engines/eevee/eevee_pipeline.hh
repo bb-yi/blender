@@ -359,6 +359,10 @@ class ForwardLayer {
 
   void sync();
   void end_sync();
+  bool is_empty() const
+  {
+    return !has_opaque_ && !has_transparent_ && !has_no_depth_ && !has_stencil_;
+  }
 
   PassMain::Sub *prepass_opaque_add(const SurfaceDrawState &state,
                                     GPUMaterial *gpumat,
@@ -443,6 +447,18 @@ class ForwardPipeline {
   bool layered_active() const
   {
     return layered_active_;
+  }
+  bool is_empty() const
+  {
+    if (!final_.is_empty()) {
+      return false;
+    }
+    for (const auto &[layer_id, layer] : layers_) {
+      if (layer && !layer->is_empty()) {
+        return false;
+      }
+    }
+    return true;
   }
   bool coverage_enabled() const
   {
@@ -1184,6 +1200,11 @@ class DeferredProbePipeline {
   int normal_layer_count() const
   {
     return opaque_layer_.normal_layer_count();
+  }
+
+  bool has_hardware_shadow_surface() const
+  {
+    return opaque_layer_.has_hardware_shadow_surface_;
   }
 };
 

@@ -215,7 +215,7 @@ void LightProbeModule::sync_planar(const ObjectRef &ob_ref)
   plane.selection_key = ObjectKey(ob_ref);
   const ID &original = ob_ref.object->id.orig_id ? *ob_ref.object->id.orig_id : ob_ref.object->id;
   plane.object_uid = original.session_uid;
-  if (inst_.telemetry.enabled() || inst_.raytracing.hardware_shadows_requested()) {
+  if (inst_.telemetry.enabled()) {
     plane.profile_name = original.name + 2;
   }
   plane.is_instance = uint(ob_ref.is_dupli());

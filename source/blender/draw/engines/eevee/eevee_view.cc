@@ -133,9 +133,7 @@ void ShadingView::render_dlss_guides(Film &film)
     inst_.lights.set_view(main_view_, extent_);
   }
   const bool raycast = inst_.pipelines.has_raycast;
-  const bool normals = raycast || inst_.outline.enabled() ||
-                       inst_.pipelines.deferred.has_world_surface() ||
-                       inst_.lights.needs_front_light_shader();
+  const bool normals = buffers.needs_prepass_normal();
   prepass_fb_.ensure(GPU_ATTACHMENT_TEXTURE(buffers.depth_tx),
                      normals ? GPU_ATTACHMENT_TEXTURE(buffers.prepass_normal_tx) :
                                GPU_ATTACHMENT_NONE,
@@ -213,12 +211,7 @@ void ShadingView::render()
                       GPU_ATTACHMENT_TEXTURE(rbufs.combined_tx));
 
   const bool with_raycast = inst_.pipelines.has_raycast;
-  const bool with_prepass_normal = inst_.pipelines.needs_npr_normal || with_raycast ||
-                                   inst_.outline.enabled() ||
-                                  inst_.decals.has_draws() ||
-                                   inst_.pipelines.deferred.has_world_surface() ||
-                                   inst_.lights.needs_front_light_shader() ||
-                                   inst_.pipelines.deferred.uses_hardware_shadow_prepass();
+  const bool with_prepass_normal = rbufs.needs_prepass_normal();
   prepass_fb_.ensure(
       GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
       with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
@@ -704,14 +697,16 @@ void CaptureView::render_probes()
     rbufs.acquire(extent);
 
     const bool with_raycast = inst_.pipelines.has_raycast;
-    const bool with_prepass_normal = with_raycast || inst_.lights.needs_front_light_shader() ||
-                                     inst_.pipelines.deferred.uses_hardware_shadow_prepass();
+    const bool with_prepass_normal = rbufs.needs_prepass_normal();
+    const bool with_receiver_id = inst_.pipelines.needs_hardware_receiver_data();
     prepass_fb.ensure(GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
                       with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) :
                                             GPU_ATTACHMENT_NONE,
                       with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) :
                                      GPU_ATTACHMENT_NONE,
-                      GPU_ATTACHMENT_NONE /* Motion vectors not supported. */);
+                      GPU_ATTACHMENT_NONE /* Motion vectors not supported. */,
+                      with_receiver_id ? GPU_ATTACHMENT_TEXTURE(rbufs.hwrt_receiver_id_tx) :
+                                         GPU_ATTACHMENT_NONE);
 
     rbufs.vector_tx.clear(float4(0.0f));
     if (with_raycast) {
@@ -726,6 +721,7 @@ void CaptureView::render_probes()
                           inst_.pipelines.probe.closure_layer_count(),
                           inst_.pipelines.probe.normal_layer_count());
 
+    bool probe_failed = false;
     for (int face : IndexRange(6)) {
       float4x4 view_m4 = cubeface_mat(face);
       view_m4 = math::translate(view_m4, -update_info->probe_pos);
@@ -763,11 +759,21 @@ void CaptureView::render_probes()
                                    gbuffer_fb_,
                                    extent,
                                    inst_.sphere_probes.cubemap_face_views_[face]);
+      if (!inst_.raytracing.hardware_shadow_error().empty()) {
+        probe_failed = true;
+        break;
+      }
     }
 
     inst_.render_buffers.release();
     inst_.gbuffer.release();
     GPU_debug_group_end();
+    if (probe_failed) {
+      if (update_info->probe != nullptr) {
+        update_info->probe->do_render = true;
+      }
+      break;
+    }
     inst_.sphere_probes.remap_to_octahedral_projection(update_info->atlas_coord, true, false);
   }
 

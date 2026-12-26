@@ -437,7 +437,7 @@ float glsl_light_material_shadow(KernelGlobals &kg, ShadingData &sd, LightData l
   }
   ObjectInfos object = kg.object_infos_get(sd);
 #    if !defined(MAT_DEPTH_OFFSET) && !defined(MAT_DEPTH)
-  if (object.shadow_terminator_normal_offset == 0.0f && light.filter_radius <= 0.0f) {
+  if (object.shadow_terminator_normal_offset == 0.0f) {
     return -1.0f;
   }
 #    endif
@@ -448,7 +448,7 @@ float glsl_light_material_shadow(KernelGlobals &kg, ShadingData &sd, LightData l
   float3 result = eevee::material_shadow_node_light(light, directional, position, sd.Ng,
       glsl_light_resolve_normal(kg, sd, normal), object.shadow_terminator_normal_offset,
       object.shadow_terminator_geometry_offset, kg.resource_id_get(sd), cast_only,
-      1, -1.0f, 0.0f, 0, sd.frag_co.xy);
+      0, 0.0f, 0.0f, 0, sd.frag_co.xy);
   return cast_only ? 1.0f - result.z : result.x;
 }
 #  endif

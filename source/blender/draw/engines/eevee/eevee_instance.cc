@@ -281,6 +281,8 @@ void Instance::init(const int2 &output_res,
     is_image_render = true;
     shadow_lod_overlay_ = false;
     shadow_lod_overlay_opacity_ = 0.7f;
+    sampling.restart_render();
+    film.discard_history();
   }
 
   rcti lookdev_rect = *visible_rect;
@@ -776,7 +778,6 @@ void Instance::end_sync()
     decals.end_sync();
     pipelines.end_sync();
     path_tracing.end_sync();
-    sync.bind_shared_pathtracing_blases();
     if (path_tracing.enabled() && path_tracing.pipeline_pending()) {
       /* This frame was synchronized for PT. The next sync can build the Screen Trace preview. */
       pt_compile_start_ = BLI_time_now_seconds();
@@ -934,9 +935,17 @@ void Instance::render_sample()
     capture_view.render_world();
     lookdev.rotate_world();
     capture_view.render_probes();
+    if (!raytracing.hardware_shadow_error().empty()) {
+      DRW_submission_end();
+      return;
+    }
     {
       ScopedTelemetrySample telemetry_sample(telemetry, TelemetryStageId::RenderTextures);
       render_textures.render();
+    }
+    if (!raytracing.hardware_shadow_error().empty()) {
+      DRW_submission_end();
+      return;
     }
 
     main_view.render();
@@ -1283,6 +1292,9 @@ void Instance::draw_viewport()
         DRW_viewport_request_redraw();
       }
     }
+    if (materials.queued_shaders_count > 0 || materials.queued_textures_count > 0) {
+      DRW_viewport_request_redraw();
+    }
     velocity.geometry_map.clear();
     return;
   }
@@ -1298,6 +1310,11 @@ void Instance::draw_viewport()
   velocity.step_swap();
   if (!raytracing.hardware_shadow_error().empty()) {
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
+    DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
+    GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
+    if (materials.queued_shaders_count > 0 || materials.queued_textures_count > 0) {
+      DRW_viewport_request_redraw();
+    }
     return;
   }
 
@@ -1354,6 +1371,18 @@ void Instance::draw_viewport_image_render()
     return;
   }
 
+  auto clear_on_hardware_error = [&]() {
+    GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
+    DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
+    GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
+    velocity.geometry_map.clear();
+  };
+
+  if (!raytracing.hardware_shadow_error().empty()) {
+    clear_on_hardware_error();
+    return;
+  }
+
   do {
     /* Render at least once to blit the finished image. */
     samples_in_flight->begin_work();
@@ -1361,9 +1390,15 @@ void Instance::draw_viewport_image_render()
     samples_in_flight->end_work();
     sampling.update_time();
   } while (!sampling.finished_viewport() && raytracing.hardware_shadow_error().empty());
+
+  if (!raytracing.hardware_shadow_error().empty()) {
+    clear_on_hardware_error();
+    return;
+  }
+
   velocity.step_swap();
 
-  if (is_viewport_compositor_used && raytracing.hardware_shadow_error().empty()) {
+  if (is_viewport_compositor_used) {
     this->film.write_viewport_compositor_passes();
     this->render_textures.write_viewport_compositor_passes();
   }
