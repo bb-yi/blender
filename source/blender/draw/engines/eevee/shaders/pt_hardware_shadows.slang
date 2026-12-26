@@ -939,15 +939,19 @@ float4 trace_shadow_visibility(float3 origin,
     ray.Direction = direction;
     ray.TMin = tmin;
     ray.TMax = loop_tmax;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(scene_as, RAY_FLAG_FORCE_NON_OPAQUE, loop_mask, ray);
+    /* Non-casters have both shadow bits cleared in the TLAS. Only shadow linking
+     * needs a candidate callback. Use closest-hit traversal otherwise, then evaluate
+     * alpha, tint, face exclusions and self/cast in the same ordered walk below. */
+    RayQuery<RAY_FLAG_NONE> q;
+    uint flags = restricted ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_FORCE_OPAQUE;
+    q.TraceRayInline(scene_as, flags, loop_mask, ray);
     while (q.Proceed()) {
       if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
         uint cid = q.CandidateInstanceID();
         if (cid < hdr.options.z) {
           InstanceRecord cinst = instance_buf[cid];
           if (cinst.flags != 0xFFFFFFFFu &&
-              (!restricted || shadow_link_includes(cinst.blocker_shadow_set & 0xFFu, membership)))
+              shadow_link_includes(cinst.blocker_shadow_set & 0xFFu, membership))
           {
             q.CommitNonOpaqueTriangleHit();
           }

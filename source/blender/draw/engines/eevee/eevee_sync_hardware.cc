@@ -684,37 +684,49 @@ void SyncModule::resolve_shadow_materials()
     return;
   }
   const bool pt_enabled = inst_.path_tracing.enabled();
+  /* Socket inference, shader selection and the animated texture hash are material work.
+   * Limit reuse to this sync so edits, image sequences and queued shaders remain live. */
+  struct ResolvedShadowMaterial {
+    HardwareMaterialProxy proxy;
+    GPUMaterial *replay;
+    uint64_t hash;
+  };
+  Map<std::pair<GPUMaterial *, bool>, ResolvedShadowMaterial> resolved;
   for (const PendingShadowMaterial &pending : pending_shadow_materials_) {
     GPUMaterial *gpu_material = pending.material;
-    blender::Material *material = GPU_material_get_material(gpu_material);
-    HardwareRaytraceSceneEntry &first = hardware_raytrace_scene_entries_[pending.instances.first()];
-    HardwareMaterialProxy proxy = material_hardware_proxy(material, pt_enabled);
-    if (pt_enabled && proxy.shadow_alpha.image == nullptr) {
-      const PathTracingModule::ShadowProxyHint hint =
-          inst_.path_tracing.material_shadow_proxy_hint(material);
-      if (hint.valid && !hint.has_ray_surface) {
-        proxy.color_alpha = hint.color_alpha;
-        proxy.params = float4(hint.roughness, hint.metallic, hint.transmission, hint.ior);
-        proxy.flags &= ~(GPU_HARDWARE_RAYTRACE_THIN_WALLED |
-                         GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
-                         GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA);
-        if (hint.thin_walled) {
-          proxy.flags |= GPU_HARDWARE_RAYTRACE_THIN_WALLED;
+    const bool supports_replay = !hardware_raytrace_scene_entries_[pending.instances.first()].is_sculpt;
+    const auto key = std::make_pair(gpu_material, supports_replay);
+    const ResolvedShadowMaterial &result = resolved.lookup_or_add_cb(key, [&]() {
+      blender::Material *material = GPU_material_get_material(gpu_material);
+      HardwareMaterialProxy proxy = material_hardware_proxy(material, pt_enabled);
+      if (pt_enabled && proxy.shadow_alpha.image == nullptr) {
+        const PathTracingModule::ShadowProxyHint hint =
+            inst_.path_tracing.material_shadow_proxy_hint(material);
+        if (hint.valid && !hint.has_ray_surface) {
+          proxy.color_alpha = hint.color_alpha;
+          proxy.params = float4(hint.roughness, hint.metallic, hint.transmission, hint.ior);
+          proxy.flags &= ~(GPU_HARDWARE_RAYTRACE_THIN_WALLED |
+                           GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
+                           GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA);
+          if (hint.thin_walled) {
+            proxy.flags |= GPU_HARDWARE_RAYTRACE_THIN_WALLED;
+          }
+          proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
+          proxy.dynamic_shadow_alpha = false;
+          proxy.dynamic_shadow_tint = false;
         }
-        proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
-        proxy.dynamic_shadow_alpha = false;
-        proxy.dynamic_shadow_tint = false;
       }
-    }
-    GPUMaterial *replay = shadow_replay_material(inst_, gpu_material, proxy, !first.is_sculpt);
-    const uint64_t hash = gpu_material_runtime_hash(replay ? replay : gpu_material);
+      GPUMaterial *replay = shadow_replay_material(inst_, gpu_material, proxy, supports_replay);
+      return ResolvedShadowMaterial{
+          proxy, replay, gpu_material_runtime_hash(replay ? replay : gpu_material)};
+    });
     for (const int index : pending.instances) {
       HardwareRaytraceSceneEntry &entry = hardware_raytrace_scene_entries_[index];
-      entry.shadow_material = proxy;
-      entry.shadow_alpha = proxy.shadow_alpha;
-      entry.shadow_tint_material = replay;
-      entry.material_runtime_hash = hash;
-      if (proxy.shadow_alpha.image) {
+      entry.shadow_material = result.proxy;
+      entry.shadow_alpha = result.proxy.shadow_alpha;
+      entry.shadow_tint_material = result.replay;
+      entry.material_runtime_hash = result.hash;
+      if (result.proxy.shadow_alpha.image) {
         entry.raycast_alpha_material = nullptr;
       }
     }
