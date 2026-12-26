@@ -72,7 +72,12 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float2 bary1 = pt_unpack_unorm16x2(src.desc_geo.z);
   float3 rc_wi = pt_unpack_oct(src.desc_geo.w);
 
-  if (is_temporal_fwd && inst_id < pt.instance_count) {
+  /* The current frame owns the acceleration structure. A retained instance ID
+   * or a triangle from an old topology must not index another mesh's records. */
+  if (inst_id >= pt.instance_count || prim_idx >= instance_buf[inst_id].primitive_count) {
+    return res_out;
+  }
+  if (is_temporal_fwd) {
     InstanceRecord inst = instance_buf[inst_id];
     x1 = pt_from_prev_world(inst, x1);
   }
@@ -87,7 +92,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     float rp_wl = 0.0f;
     bool prefix_ok = false;
 
-    [loop] for (uint b = 1u; b < rc_idx; b++) {
+    [loop] for (uint b = 1u; b + 1u < rc_idx; b++) {
       PtHit ph = pt_trace_ray_ser(scene_as, 0u, 0xFFu, rp_orig, 1e-4f, rp_dir, 1.0e20f, false, 0u);
       if (!ph.hit) {
         break;
@@ -96,7 +101,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
       if (!pt_decode_fast_guide_surface(ph, rp_orig, rp_dir, 0.02f, ps)) {
         break;
       }
-      if (b + 1u == rc_idx) {
+      if (b + 2u == rc_idx) {
         /* 到达 x_{k-1}：计算真实向 x_k 的 BSDF 与目标 PDF，消除 §8 假定 pdf=1 的偏差 */
         float3 to_x1 = pt_safe_normalize(x1 - ps.hp, ps.n);
         float ndotv_p = max(dot(ps.n, -rp_dir), 1e-4f);

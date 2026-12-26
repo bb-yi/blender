@@ -394,6 +394,11 @@ struct UnpackResources {
       const float2 cuv = curr_c.xy / curr_c.w * 0.5f + 0.5f;
       mv_px = float2((puv.x - cuv.x) * float(res.x), -(puv.y - cuv.y) * float(res.y));
     }
+    else {
+      /* A point behind the previous camera has no valid screen history. Keep the
+       * sentinel finite in FP16 and outside the viewport for both denoisers. */
+      mv_px = float2(-float(res.x), 0.0f);
+    }
   }
   const float prev_vz = (srt.pathtracing_data.prev_world_to_view * float4(prev_wp, 1.0f)).z;
   const float mv_z = abs(prev_vz) - abs(vz);

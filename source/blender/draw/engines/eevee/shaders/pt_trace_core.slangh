@@ -2753,7 +2753,11 @@ float3 pt_eval_bounce_direct(float3 hit_p,
   uint nlights = min(pt.analytical_light_count, pt.light_count);
 
   bool use_neeat = (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u && (pt.light_bvh_node_count > 0u);
-  if (use_neeat) {
+  /* Small analytic sets seen through specular transmission are not filtered by
+   * the opaque denoiser; keep exact summation while still sampling mesh emitters. */
+  bool enumerate_secondary = multi_light_nee && nlights <= 8u;
+  bool neeat_handles_analytical = use_neeat && !enumerate_secondary;
+  if (neeat_handles_analytical) {
     /* 1. 太阳光必采（无偏直射） */
     for (uint s = 0u; s < pt.sun_light_count; s++) {
       uint sid = sun_light_indices_buf[s];
@@ -2869,6 +2873,49 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     if (c_l > dom_luma) {
       dom_luma = c_l;
       out_dom_wi = wi;
+    }
+  }
+  /* Still sample emissive mesh lights via NEE-AT without double-counting analytic lights. */
+  if (use_neeat && can_reach_emitter && pt.light_count > pt.analytical_light_count) {
+    uint win_lid;
+    float3 win_wi, win_irrad;
+    float win_sdist;
+    if (pt_resample_lights(hit_p, n, true, eps, int2(-1), receiver_light_set, rng,
+                           win_lid, win_wi, win_irrad, win_sdist)) {
+      LightRecord wl = light_buf[win_lid];
+      float3 str = (wl.influence_shadow.z > 0.5f) ?
+                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
+                       float3(1.0f, 1.0f, 1.0f);
+      if (pt_max3(str) > 0.0f) {
+        float ndotl = max(dot(n, win_wi), 0.0f);
+        float3 hv = pt_safe_normalize(win_wi + wo, n);
+        float ndoth = saturate(dot(n, hv));
+        float vdoth = saturate(dot(wo, hv));
+        float3 fres = pt_multi_scatter_specular(a, ndotv, f0) * pt_fresnel_schlick(f0, vdoth);
+        float D = pt_ggx_dist(ndoth, a2);
+        float G = pt_smith_g1(ndotv, a2) * pt_smith_g1(ndotl, a2);
+        float3 spec_brdf = (D * G) * fres / max(4.0f * ndotl * ndotv, 1e-4f);
+        float3 coat_spec = float3(0.0f, 0.0f, 0.0f);
+        if (coat_weight > 0.01f) {
+          float fc = pt_fresnel_dielectric(1.0f / 1.5f, vdoth) * coat_weight;
+          float dc = pt_ggx_dist(ndoth, ca2);
+          float gc = pt_smith_g1(ndotv, ca2) * pt_smith_g1(ndotl, ca2);
+          float c_val = dc * gc * fc / max(4.0f * ndotl * ndotv, 1e-4f);
+          coat_spec = float3(c_val, c_val, c_val);
+        }
+        float mis_nee = pt_direct_mis(wl, win_wi, win_sdist,
+                                      pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, f0, a2));
+        float3 d_diff = win_irrad * ndotl * diff_col * PT_INV_PI *
+                        (float3(1.0f, 1.0f, 1.0f) - fres) * wl.influence_shadow.x;
+        float3 d_spec = win_irrad * ndotl * (spec_brdf + coat_spec) * wl.influence_shadow.y;
+        float3 c_add = str * (d_diff + d_spec) * mis_nee;
+        total += c_add;
+        float c_l = pt_luma(c_add);
+        if (c_l > dom_luma) {
+          dom_luma = c_l;
+          out_dom_wi = win_wi;
+        }
+      }
     }
   }
   }
@@ -3737,7 +3784,7 @@ float3 pt_trace_path(float3 orig,
   float prev_alpha = start_r * start_r;
   float prev_alpha2 = prev_alpha * prev_alpha;
 
-  for (uint b = 1u; b < max_bounces;) {
+  [loop] for (uint b = 1u, step = 0u; b < max_bounces && step < max_bounces + 64u; step++) {
     PtHit h = pt_trace_ray_ser(
         scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, ray_mask >> 4u);
     if (PT_SCENE_VOLUME_FLAG != 0u && b <= 2u && interior_list.is_empty()) {
@@ -3836,8 +3883,7 @@ float3 pt_trace_path(float3 orig,
       orig = s.hp - s.off_n * s.eps;
       continue;
     }
-    if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-      alpha_skips++;
+    if (s.alpha_op < 1.0f && rng.next() >= s.alpha_op) {
       orig = s.hp + dir * s.eps;
       continue;
     }
@@ -3917,7 +3963,11 @@ float3 pt_trace_path(float3 orig,
     bool hit_world_off = pt_inst_world_env_disabled(s.inst);
     bool linked_sharc_bypass = ((pt.vol_pad2 & PT_DATA_FLAG2_HAS_LIGHT_LINKING) != 0u) &&
                                (hit_recv_ls != 0u || hit_world_off);
-    bool sharc_path_ok = !scatter && !path_is_delta && (glass_bonus == 0u) && !linked_sharc_bypass;
+    /* At or before the reconnection vertex, SHaRC has no sampled outgoing direction. */
+    bool sharc_path_ok = !scatter && !path_is_delta && (glass_bonus == 0u) &&
+                         !linked_sharc_bypass &&
+                         (!record_rpte ||
+                          (rpte_rc_idx != RPTE_RC_IDX_UNFOUND && rpte_rc_idx < b + 1u));
     if (use_sharc && sharc_diff && sharc_path_ok) {
       float eff_scale = pt_sharc_eff_scale();
       int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
@@ -6004,7 +6054,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   const float train_eff_scale = pt_sharc_eff_scale();
   const float sharc_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 32.0f;
 
-  for (uint b = 1u; b <= 4u;) {
+  /* Reject pathological self-intersections without forcing deeper alpha to opaque. */
+  [loop] for (uint b = 1u, step = 0u; b <= 4u && step < 64u; step++) {
     PtHit h = pt_trace_ray_ser(scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, false, 0u);
     if (!h.hit) {
       float env_mip = clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
@@ -6046,8 +6097,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
       orig = s.hp - s.off_n * s.eps;
       continue;
     }
-    if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-      alpha_skips++;
+    if (s.alpha_op < 1.0f && rng.next() >= s.alpha_op) {
       orig = s.hp + dir * s.eps;
       continue;
     }
