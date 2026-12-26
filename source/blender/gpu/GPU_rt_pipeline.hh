@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <iterator>
+
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
 #include "GPU_ray_tracing.hh"
@@ -16,9 +18,13 @@ namespace blender::gpu {
 struct RTDispatchBindings {
   TopLevelAS *tlas = nullptr;
   UniformBuf *pathtracing_data = nullptr;
-  /* 必须按顺序对应 binding 2..15 (14), 32..37 (6), 49..55 (7 RPTE). */
+  /* ABI order shared by the descriptor layout, dispatch validation and descriptor writes.
+   * Slots 20..26 are RPTE buffers, slot 27 holds the compact curve segments. */
+  static constexpr uint32_t ssbo_bindings[] = {
+      2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
+      32, 33, 34, 35, 36, 37, 49, 50, 51, 52, 53, 54, 55, 56};
   /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
-  Vector<StorageBuf *, 27> ssbos;
+  Vector<StorageBuf *, std::size(ssbo_bindings)> ssbos;
   /* Bindings 16..23: unpacked GBuffer and environment. Binding 48: front light shader array. */
   Vector<Texture *, 9> samplers;
   /* 按顺序对应 binding 24..30 和 44..47: NRD images followed by PT-NPR diffuse/specular

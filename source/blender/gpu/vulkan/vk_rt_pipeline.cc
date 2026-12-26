@@ -322,8 +322,8 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
     return false;
   }
 
-  /* 2. 描述符集布局: 0(TLAS), 1(UBO), 2..15(SSBO), 16..23(Sampler),
-   * 24..30 and 44..47(Image), 31(Bindless), 32..37(SSBO), 38..43(Volume), 48(Light). */
+  /* SSBO bindings are shared with dispatch. The other bindings are TLAS, UBO, textures
+   * and storage images. */
   Vector<VkDescriptorSetLayoutBinding> layout_bindings;
   auto add_b = [&](uint32_t b, VkDescriptorType t, uint32_t count = 1) {
     VkDescriptorSetLayoutBinding lb = {};
@@ -335,7 +335,7 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   };
   add_b(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
   add_b(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-  for (uint32_t b = 2; b <= 15; b++) {
+  for (const uint32_t b : RTDispatchBindings::ssbo_bindings) {
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
   }
   for (uint32_t b = 16; b <= 23; b++) {
@@ -349,14 +349,8 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   }
   add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
   add_b(48, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-  for (uint32_t b = 32; b <= 37; b++) {
-    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-  }
   for (uint32_t b = 38; b <= 43; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-  }
-  for (uint32_t b = 49; b <= 55; b++) {
-    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
   }
 
   pool_sizes_per_page.clear();
@@ -713,7 +707,8 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
     return true;
   }
   if (!valid_ || !b.tlas || !b.pathtracing_data ||
-      b.ssbos.size() > 27 || b.samplers.size() > 9 || b.storage_images.size() > 11)
+      b.ssbos.size() > std::ssize(RTDispatchBindings::ssbo_bindings) || b.samplers.size() > 9 ||
+      b.storage_images.size() > 11)
   {
     return false;
   }
@@ -775,8 +770,7 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
   for (int i = 0; i < b.ssbos.size(); i++) {
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
-    w.dstBinding = (i < 14) ? uint32_t(2 + i) :
-                   ((i < 20) ? uint32_t(32 + (i - 14)) : uint32_t(49 + (i - 20)));
+    w.dstBinding = RTDispatchBindings::ssbo_bindings[i];
     const RTDispatchBindings::RTInlineBuffer *inline_buf = nullptr;
     for (const auto &ib : b.inline_ssbos) {
       if (ib.ssbo_index == uint32_t(i) && ib.data != nullptr && ib.size_in_bytes > 0) {
