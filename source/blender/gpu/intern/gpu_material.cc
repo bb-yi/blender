@@ -1523,6 +1523,9 @@ static bool animation_uniform_changes(const Material &material,
     return true;
   };
   while (index < state.size()) {
+    if (state[index] < 0.0) {
+      return false;
+    }
     const uint32_t uid = uint32_t(state[index]);
     if (!same() || !same() || !same() || index >= state.size()) {
       return false;
@@ -1732,12 +1735,6 @@ bool GPU_material_animation_state_matches(ListBaseT<LinkData> *gpumaterial,
     }
     if (mat->engine != GPU_MAT_EEVEE || GPU_material_status(mat) != GPU_MAT_SUCCESS) {
       return reject(12);
-    }
-    if (mat->uses_referenced_object_data) {
-      return reject(11);
-    }
-    if (!mat->generated_sources.is_empty()) {
-      return reject(10);
     }
     if (mat->animation_state->as_span() != state) {
       return reject(9);

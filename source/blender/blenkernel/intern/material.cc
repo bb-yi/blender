@@ -2203,6 +2203,8 @@ bool BKE_material_animation_state_get(const Material &material,
   }
   Set<const bNodeTree *> visited;
   bool has_animation = false;
+  bool has_referenced_object_node = false;
+  Vector<double> ref_obj_state;
   const auto visit = [&](const auto &self, const bNodeTree &tree) -> bool {
     if (!visited.add(&tree)) {
       return true;
@@ -2220,10 +2222,9 @@ bool BKE_material_animation_state_get(const Material &material,
         return reject(4);
       }
       const Span<const FCurve *> curves = animrig::fcurves_for_action_slot(action, adt->slot_handle);
-      if (curves.is_empty()) {
-        return reject(8);
+      if (!curves.is_empty()) {
+        has_animation = true;
       }
-      has_animation = true;
       r_state.append(double(curves.size()));
       PointerRNA owner = RNA_id_pointer_create(const_cast<ID *>(&tree.id));
       for (const FCurve *curve : curves) {
@@ -2277,13 +2278,58 @@ bool BKE_material_animation_state_get(const Material &material,
           return reject(6);
         }
       }
+      else if (GS(node.id->name) == ID_OB && node.typeinfo != nullptr &&
+               node.typeinfo->gpu_uses_referenced_object_data)
+      {
+        has_referenced_object_node = true;
+        const ID *orig_id = DEG_get_original(node.id);
+        ref_obj_state.append(double(DEG_get_original(&tree)->id.session_uid));
+        ref_obj_state.append(double(node.identifier));
+        ref_obj_state.append(double(orig_id ? orig_id->session_uid : 0u));
+        ref_obj_state.append(double(node.custom1));
+        if (node.type_legacy == SH_NODE_NPR_LIGHT_INFO && node.storage != nullptr) {
+          const auto &storage = *static_cast<const NodeShaderLightInfo *>(node.storage);
+          ref_obj_state.append(double(storage.has_legacy_layout));
+          ref_obj_state.append(double(storage.parameter_type));
+          const auto append_str = [&](const char *str) {
+            const size_t len = strlen(str);
+            ref_obj_state.append(double(len));
+            for (size_t i = 0; i < len; i++) {
+              ref_obj_state.append(double(uint8_t(str[i])));
+            }
+          };
+          append_str(storage.parameter_name);
+          int binding_count = 0;
+          for (const NodeShaderLightInfoBinding &binding : storage.bindings) {
+            UNUSED_VARS(binding);
+            binding_count++;
+          }
+          ref_obj_state.append(double(binding_count));
+          for (const NodeShaderLightInfoBinding &binding : storage.bindings) {
+            ref_obj_state.append(double(binding.socket_identifier));
+            ref_obj_state.append(double(binding.parameter_type));
+            ref_obj_state.append(double(binding.available));
+            append_str(binding.name);
+          }
+        }
+      }
       else if (GS(node.id->name) != ID_TXT) {
         return reject(7);
       }
     }
     return true;
   };
-  return visit(visit, *material.nodetree) && (has_animation || reject(8));
+  if (!visit(visit, *material.nodetree)) {
+    return false;
+  }
+  if (!has_animation && !has_referenced_object_node) {
+    return reject(8);
+  }
+  if (!ref_obj_state.is_empty()) {
+    r_state.append(-1.0);
+    r_state.extend(ref_obj_state);
+  }
+  return true;
 }
 
 void BKE_material_eval(Depsgraph *depsgraph, Material *material)
