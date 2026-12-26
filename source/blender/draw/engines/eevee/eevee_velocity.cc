@@ -14,13 +14,23 @@
 #include <algorithm>
 #include <limits>
 
+#include "ANIM_animdata.hh"
 #include "BKE_duplilist.hh"
-#include "BKE_object.hh"
+#include "BKE_key.hh"
 #include "BKE_mesh.hh"
+#include "BKE_modifier.hh"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+#include "BKE_object.hh"
 #include "BLI_map.hh"
+#include "BLI_set.hh"
 #include "BLI_time.hh"
 #include "DEG_depsgraph_query.hh"
+#include "DNA_anim_types.h"
+#include "DNA_curve_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_node_types.h"
 #include "DNA_particle_types.h"
 #include "DNA_rigidbody_types.h"
 
@@ -132,17 +142,31 @@ void VelocityModule::init()
       (inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
       !inst_.motion_blur.postfx_enabled())
   {
-    /* No motion blur and the vector pass was requested. Do the steps sync here. */
     const Scene *scene = inst_.scene;
-    float initial_time = scene->r.cfra + scene->r.subframe;
-    step_sync(STEP_PREVIOUS, initial_time - 1.0f);
-    /* NR and PT animation consume backward motion only; avoid evaluating and copying future geometry. */
-    if (!backward_only_) {
-      step_sync(STEP_NEXT, initial_time + 1.0f);
+    const float initial_time = scene->r.cfra + scene->r.subframe;
+    const bool can_reuse_prev_step =
+        backward_only_ && has_previous_render_step_ &&
+        (fabsf(initial_time - (last_render_step_time_ + 1.0f)) < 1e-4f);
+    if (can_reuse_prev_step) {
+      /* Previous animation frame already populated STEP_CURRENT; promote it to STEP_PREVIOUS
+       * in O(1) without rewinding the depsgraph to cfra - 1 or re-copying static meshes. */
+      swap_steps_pair(STEP_PREVIOUS, STEP_CURRENT);
+      step_ = STEP_CURRENT;
     }
-    /* Let the main sync loop handle the current step. */
-    inst_.set_time(initial_time);
-    step_ = STEP_CURRENT;
+    else {
+      /* No motion blur and the vector pass was requested. Do the steps sync here. */
+      step_sync(STEP_PREVIOUS, initial_time - 1.0f);
+      /* NR and PT animation consume backward motion only; avoid evaluating and copying future geometry. */
+      if (!backward_only_) {
+        step_sync(STEP_NEXT, initial_time + 1.0f);
+      }
+      /* Let the main sync loop handle the current step. */
+      inst_.set_time(initial_time);
+      step_ = STEP_CURRENT;
+    }
+  }
+  else {
+    has_previous_render_step_ = false;
   }
 
   /* For viewport, only previous motion is supported.
@@ -245,9 +269,139 @@ void VelocityModule::step_camera_sync()
   }
 }
 
+static bool geometry_node_tree_is_shading_only(const bNodeTree *ntree,
+                                                 Set<const bNodeTree *> &visited)
+{
+  if (ntree == nullptr || ID_MISSING(ntree)) {
+    return false;
+  }
+  if (!visited.add(ntree)) {
+    return true;
+  }
+  ntree->ensure_topology_cache();
+  for (const bNode *node : ntree->all_nodes()) {
+    if (node->is_muted()) {
+      continue;
+    }
+    switch (node->type_legacy) {
+      case NODE_GROUP_INPUT:
+      case NODE_GROUP_OUTPUT:
+      case NODE_REROUTE:
+      case NODE_FRAME:
+      case GEO_NODE_SET_SHADE_SMOOTH:
+      case GEO_NODE_INPUT_MESH_EDGE_ANGLE:
+      case GEO_NODE_INPUT_EDGE_SMOOTH:
+      case GEO_NODE_INPUT_FACE_SMOOTH:
+      case FN_NODE_COMPARE:
+      case FN_NODE_BOOLEAN_MATH:
+      case SH_NODE_MATH:
+        break;
+      case NODE_GROUP:
+      case NODE_CUSTOM_GROUP: {
+        const bNodeTree *child_tree = reinterpret_cast<const bNodeTree *>(node->id);
+        if (!geometry_node_tree_is_shading_only(child_tree, visited)) {
+          return false;
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool nodes_modifier_is_shading_only(const ModifierData *md)
+{
+  if (md->type != eModifierType_Nodes) {
+    return false;
+  }
+  const auto *nmd = reinterpret_cast<const NodesModifierData *>(md);
+  if (nmd->node_group == nullptr || ID_MISSING(nmd->node_group)) {
+    return false;
+  }
+  Set<const bNodeTree *> visited;
+  return geometry_node_tree_is_shading_only(nmd->node_group, visited);
+}
+
+static bool object_modifiers_have_animation(const Object *ob)
+{
+  if (ob->adt != nullptr) {
+    AnimData *adt = ob->adt;
+    if (adt->action != nullptr) {
+      for (FCurve *fcu : animrig::fcurves_for_assigned_action(adt)) {
+        if (strstr(fcu->rna_path().c_str(), "modifiers[") != nullptr) {
+          return true;
+        }
+      }
+    }
+    for (FCurve &fcu : adt->drivers) {
+      if (strstr(fcu.rna_path().c_str(), "modifiers[") != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool VelocityModule::needs_viewport_object_velocity() const
+{
+  if (!inst_.is_viewport()) {
+    return true;
+  }
+  if (inst_.is_dlss_guide_render || inst_.motion_blur.postfx_enabled() ||
+      inst_.depth_of_field.enabled())
+  {
+    return true;
+  }
+  if ((inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) != 0) {
+    return true;
+  }
+  if ((inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0 &&
+      !inst_.camera.is_panoramic() && !inst_.is_viewport_image_render)
+  {
+    return true;
+  }
+  if (inst_.scene->eevee.dlss5_mode == SCE_EEVEE_DLSSNR &&
+      inst_.scene->eevee.dlss5_intensity != 0.0f)
+  {
+    return true;
+  }
+  return false;
+}
+
+void VelocityModule::ensure_dummy_buffers()
+{
+  if (dummy_buffers_initialized_) {
+    return;
+  }
+  object_steps[STEP_PREVIOUS]->resize(std::max<int64_t>(object_steps[STEP_PREVIOUS]->size(), 1));
+  object_steps[STEP_NEXT]->resize(std::max<int64_t>(object_steps[STEP_NEXT]->size(), 1));
+  velocity_buffer_upload(*object_steps[STEP_PREVIOUS], 0);
+  velocity_buffer_upload(*object_steps[STEP_NEXT], 0);
+
+  indirection_buf.resize(std::max<int64_t>(indirection_buf.size(), 1));
+  indirection_buf[0] = VelocityIndex{};
+  indirection_initialized_size_ = std::max<int64_t>(indirection_initialized_size_, 1);
+  velocity_buffer_upload(indirection_buf, 0);
+
+  const float4 dummy(0.0f);
+  for (VelocityGeometryBuf *buffer : geometry_steps) {
+    buffer->resize(std::max<int64_t>(buffer->size(), 16));
+    if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+      GPU_storagebuf_usage_size_set(*buffer, sizeof(float4));
+      GPU_storagebuf_update(*buffer, &dummy);
+    }
+  }
+  dummy_buffers_initialized_ = true;
+}
+
 bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
                                       HairParticleInfo const *hair_particle /*=nullptr*/)
 {
+  if (inst_.is_viewport() && !viewport_object_velocity_enabled_) {
+    return false;
+  }
   bool has_motion = object_has_velocity(ob_handle.object) ||
                     (ob_handle.recalc & ID_RECALC_TRANSFORM);
   /* NOTE: Fragile. This will only work with 1 frame of lag since we can't record every geometry
@@ -485,39 +639,47 @@ void VelocityModule::geometry_steps_fill()
   }
 }
 
+void VelocityModule::swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b)
+{
+  std::swap(object_steps[step_a], object_steps[step_b]);
+  std::swap(geometry_steps[step_a], geometry_steps[step_b]);
+  std::swap(geometry_low_usage_count_[step_a], geometry_low_usage_count_[step_b]);
+  std::swap(camera_steps[step_a], camera_steps[step_b]);
+  std::swap(step_time[step_a], step_time[step_b]);
+  std::swap(object_steps_usage[step_a], object_steps_usage[step_b]);
+  std::swap(geometry_line_steps_[step_a], geometry_line_steps_[step_b]);
+  geometry_line_steps_[step_b].clear();
+
+  for (VelocityObjectData &vel : velocity_map.values()) {
+    vel.obj.ofs[step_a] = vel.obj.ofs[step_b];
+    vel.obj.ofs[step_b] = uint(-1);
+    vel.geo.ofs[step_a] = vel.geo.ofs[step_b];
+    vel.geo.len[step_a] = vel.geo.len[step_b];
+    vel.geo.ofs[step_b] = uint(-1);
+    vel.geo.len[step_b] = uint(-1);
+  }
+}
+
 void VelocityModule::step_swap()
 {
-  auto swap_steps = [&](eVelocityStep step_a, eVelocityStep step_b) {
-    std::swap(object_steps[step_a], object_steps[step_b]);
-    std::swap(geometry_steps[step_a], geometry_steps[step_b]);
-    std::swap(geometry_low_usage_count_[step_a], geometry_low_usage_count_[step_b]);
-    std::swap(camera_steps[step_a], camera_steps[step_b]);
-    std::swap(step_time[step_a], step_time[step_b]);
-    std::swap(object_steps_usage[step_a], object_steps_usage[step_b]);
-    std::swap(geometry_line_steps_[step_a], geometry_line_steps_[step_b]);
-    geometry_line_steps_[step_b].clear();
-
-    for (VelocityObjectData &vel : velocity_map.values()) {
-      vel.obj.ofs[step_a] = vel.obj.ofs[step_b];
-      vel.obj.ofs[step_b] = uint(-1);
-      vel.geo.ofs[step_a] = vel.geo.ofs[step_b];
-      vel.geo.len[step_a] = vel.geo.len[step_b];
-      vel.geo.ofs[step_b] = uint(-1);
-      vel.geo.len[step_b] = uint(-1);
-    }
-  };
-
   if (inst_.is_viewport()) {
+    if (!viewport_object_velocity_enabled_) {
+      std::swap(camera_steps[eVelocityStep::STEP_PREVIOUS],
+                camera_steps[eVelocityStep::STEP_CURRENT]);
+      std::swap(step_time[eVelocityStep::STEP_PREVIOUS],
+                step_time[eVelocityStep::STEP_CURRENT]);
+      return;
+    }
     geometry_steps_fill();
     /* For viewport we only use the last rendered redraw as previous frame.
      * We swap current with previous step at the end of a redraw.
      * We do not support motion blur as it is rendered to avoid conflicting motions
      * for temporal reprojection. */
-    swap_steps(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_CURRENT);
+    swap_steps_pair(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_CURRENT);
   }
   else {
     /* Render case: The STEP_CURRENT is left untouched. */
-    swap_steps(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_NEXT);
+    swap_steps_pair(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_NEXT);
   }
 }
 
@@ -556,6 +718,7 @@ void VelocityModule::begin_sync()
   step_ = STEP_CURRENT;
   step_camera_sync();
   object_steps_usage[step_] = 0;
+  viewport_object_velocity_enabled_ = needs_viewport_object_velocity();
 
   /* STEP_NEXT is not used for viewport. (See #131134) */
   BLI_assert(!inst_.is_viewport() || object_steps_usage[STEP_NEXT] == 0);
@@ -563,6 +726,17 @@ void VelocityModule::begin_sync()
 
 void VelocityModule::end_sync()
 {
+  if (inst_.is_viewport() && !viewport_object_velocity_enabled_) {
+    velocity_map.clear();
+    geometry_map.clear();
+    object_steps_usage[STEP_PREVIOUS] = 0;
+    object_steps_usage[STEP_CURRENT] = 0;
+    camera_steps[STEP_PREVIOUS]->push_update();
+    camera_steps[STEP_CURRENT]->push_update();
+    ensure_dummy_buffers();
+    return;
+  }
+
   Vector<ObjectKey, 0> deleted_obj;
 
   uint32_t max_resource_index_ = 0u;
@@ -654,6 +828,18 @@ void VelocityModule::end_sync()
   if (runtime_stats_enabled_) {
     runtime_stats_.upload_bytes += upload_bytes;
   }
+  dummy_buffers_initialized_ = true;
+
+  if (!inst_.is_viewport() && !inst_.is_baking() && backward_only_ &&
+      (inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
+      !inst_.motion_blur.postfx_enabled())
+  {
+    has_previous_render_step_ = true;
+    last_render_step_time_ = step_time[STEP_CURRENT];
+  }
+  else if (!inst_.is_viewport()) {
+    has_previous_render_step_ = false;
+  }
 }
 
 bool VelocityModule::object_has_velocity(const Object *ob)
@@ -676,13 +862,90 @@ bool VelocityModule::object_has_velocity(const Object *ob)
 
 bool VelocityModule::object_is_deform(const Object *ob)
 {
-  RigidBodyOb *rbo = ob->rigidbody_object;
+  const RigidBodyOb *rbo = ob->rigidbody_object;
   /* Active rigidbody objects only, as only those are affected by sim. */
   const bool has_rigidbody = (rbo && (rbo->type == RBO_TYPE_ACTIVE));
-  const bool is_deform = BKE_object_is_deform_modified(inst_.scene, const_cast<Object *>(ob)) ||
-                         (has_rigidbody && (rbo->flag & RBO_FLAG_USE_DEFORM) != 0);
+  if (has_rigidbody && (rbo->flag & RBO_FLAG_USE_DEFORM) != 0) {
+    return true;
+  }
 
-  return is_deform;
+  const Object *ob_orig = DEG_get_original(ob);
+  const int mode_flag = inst_.is_viewport() ? eModifierMode_Realtime : eModifierMode_Render;
+  VirtualModifierData virtual_modifier_data;
+  bool has_enabled_nodes_modifier = false;
+  for (ModifierData *md = BKE_modifiers_get_virtual_modifierlist(const_cast<Object *>(ob_orig),
+                                                                 &virtual_modifier_data);
+       md != nullptr;
+       md = md->next)
+  {
+    if (md->type == eModifierType_Nodes &&
+        BKE_modifier_is_enabled(inst_.scene, md, mode_flag))
+    {
+      has_enabled_nodes_modifier = true;
+      break;
+    }
+  }
+
+  if (!has_enabled_nodes_modifier) {
+    return (BKE_object_is_deform_modified(inst_.scene, const_cast<Object *>(ob)) & mode_flag) != 0;
+  }
+
+  if (BKE_key_from_object(const_cast<Object *>(ob_orig)) != nullptr) {
+    return true;
+  }
+  if (ob_orig->type == OB_CURVES_LEGACY) {
+    return (BKE_object_is_deform_modified(inst_.scene, const_cast<Object *>(ob)) & mode_flag) != 0;
+  }
+
+  const bool is_modifier_animated = object_modifiers_have_animation(ob_orig);
+  for (ModifierData *md = BKE_modifiers_get_virtual_modifierlist(const_cast<Object *>(ob_orig),
+                                                                 &virtual_modifier_data);
+       md != nullptr;
+       md = md->next)
+  {
+    if (!BKE_modifier_is_enabled(inst_.scene, md, mode_flag)) {
+      continue;
+    }
+    if (md->type == eModifierType_Nodes) {
+      if (!nodes_modifier_is_shading_only(md)) {
+        return true;
+      }
+      continue;
+    }
+    const ModifierTypeInfo *mti = BKE_modifier_get_info(md->type);
+    if (mti->type == ModifierTypeType::OnlyDeform || is_modifier_animated) {
+      return true;
+    }
+    if (md->type == eModifierType_Array) {
+      const auto *amd = reinterpret_cast<const ArrayModifierData *>(md);
+      if ((amd->start_cap != nullptr && BKE_object_moves_in_time(amd->start_cap, true)) ||
+          (amd->end_cap != nullptr && BKE_object_moves_in_time(amd->end_cap, true)) ||
+          (amd->curve_ob != nullptr && BKE_object_moves_in_time(amd->curve_ob, true)) ||
+          (amd->offset_ob != nullptr && BKE_object_moves_in_time(amd->offset_ob, true)))
+      {
+        return true;
+      }
+    }
+    else if (md->type == eModifierType_Mirror) {
+      const auto *mmd = reinterpret_cast<const MirrorModifierData *>(md);
+      if (mmd->mirror_ob != nullptr && (BKE_object_moves_in_time(mmd->mirror_ob, true) ||
+                                        BKE_object_moves_in_time(ob_orig, true)))
+      {
+        return true;
+      }
+    }
+    else if (md->type == eModifierType_Screw) {
+      const auto *smd = reinterpret_cast<const ScrewModifierData *>(md);
+      if (smd->ob_axis != nullptr && BKE_object_moves_in_time(smd->ob_axis, true)) {
+        return true;
+      }
+    }
+    else if (md->type == eModifierType_MeshSequenceCache) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 bool VelocityModule::camera_has_motion() const

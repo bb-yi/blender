@@ -144,6 +144,10 @@ class VelocityModule {
   bool runtime_stats_enabled_ = false;
   bool geometry_line_steps_enabled_ = false;
   bool backward_only_ = false;
+  bool has_previous_render_step_ = false;
+  float last_render_step_time_ = 0.0f;
+  bool viewport_object_velocity_enabled_ = true;
+  bool dummy_buffers_initialized_ = false;
   std::array<Map<ObjectKey, GeometryLineStep>, 3> geometry_line_steps_;
 
  public:
@@ -231,6 +235,9 @@ class VelocityModule {
   void geometry_steps_fill();
 
  private:
+  void swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b);
+  bool needs_viewport_object_velocity() const;
+  void ensure_dummy_buffers();
   bool object_has_velocity(const Object *ob);
   bool object_is_deform(const Object *ob);
 };
