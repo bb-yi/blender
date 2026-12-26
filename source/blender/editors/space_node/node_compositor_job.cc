@@ -6,6 +6,9 @@
  * \ingroup spnode
  */
 
+#include "DNA_screen_types.h"
+#include "DNA_workspace_types.h"
+
 #include "BLI_listbase.hh"
 
 #include "GPU_capabilities.hh"
@@ -200,12 +203,71 @@ static bool is_compositing_possible(const Scene *scene)
   return true;
 }
 
+static bool area_contains_region(const ScrArea &area, const ARegion *region)
+{
+  return region != nullptr && BLI_findindex(&area.regionbase, region) != -1;
+}
+
+struct InteractivePlaybackState {
+  bool is_playing = false;
+  bool is_scrubbing = false;
+  int redraws_flag = 0;
+  const ARegion *anim_region = nullptr;
+  const ARegion *scrub_region = nullptr;
+
+  bool is_active() const
+  {
+    return is_playing || is_scrubbing;
+  }
+};
+
+static InteractivePlaybackState get_interactive_playback_state(
+    const wmWindowManager *window_manager, const Scene &scene)
+{
+  InteractivePlaybackState state;
+  if (!window_manager) {
+    return state;
+  }
+
+  for (wmWindow &window : window_manager->windows) {
+    const bScreen *screen = WM_window_get_active_screen(&window);
+    if (!screen) {
+      continue;
+    }
+
+    if (screen->animtimer) {
+      const ScreenAnimData *sad = static_cast<const ScreenAnimData *>(
+          screen->animtimer->customdata);
+      if (sad && sad->scene == &scene) {
+        state.is_playing = true;
+        state.redraws_flag |= screen->redraws_flag;
+        state.anim_region = sad->region;
+      }
+    }
+
+    if (screen->scrubbing) {
+      const WorkSpace *workspace = WM_window_get_active_workspace(&window);
+      const bool matches_scene = (WM_window_get_active_scene(&window) == &scene) ||
+                                 (workspace && workspace->sequencer_scene == &scene);
+      if (matches_scene) {
+        state.is_scrubbing = true;
+        state.redraws_flag |= screen->redraws_flag;
+        state.scrub_region = screen->active_region;
+      }
+    }
+  }
+
+  return state;
+}
+
 /* Returns the compositor outputs that need to be computed because their result is visible to the
  * user or required by the render pipeline. */
 static compositor::SideEffectOutputTypes get_needed_side_effect_outputs(
-    const wmWindowManager *window_manager, const Scene &scene)
+    const wmWindowManager *window_manager,
+    const Scene &scene,
+    const InteractivePlaybackState *playback_state)
 {
-  if (G.background) {
+  if (G.background || !window_manager) {
     return compositor::SideEffectOutputTypes::None;
   }
 
@@ -213,7 +275,17 @@ static compositor::SideEffectOutputTypes get_needed_side_effect_outputs(
       compositor::SideEffectOutputTypes::None;
 
   for (wmWindow &window : window_manager->windows) {
+    if (WM_window_get_active_scene(&window) != &scene) {
+      continue;
+    }
     bScreen *screen = WM_window_get_active_screen(&window);
+    if (!screen) {
+      continue;
+    }
+    const int effective_redraws = playback_state ?
+                                      (playback_state->redraws_flag | screen->redraws_flag) :
+                                      0;
+
     for (ScrArea &area : screen->areabase) {
       SpaceLink *space_link = area.spacedata.first();
       if (!space_link || !ELEM(space_link->spacetype, SPACE_NODE, SPACE_IMAGE)) {
@@ -221,6 +293,20 @@ static compositor::SideEffectOutputTypes get_needed_side_effect_outputs(
       }
       if (space_link->spacetype == SPACE_NODE) {
         const SpaceNode *space_node = reinterpret_cast<const SpaceNode *>(space_link);
+        if (!ED_node_is_compositor(space_node) ||
+            space_node->node_tree_sub_type != SNODE_COMPOSITOR_SCENE)
+        {
+          continue;
+        }
+        if (playback_state && playback_state->is_active()) {
+          const bool allow_during_playback =
+              ((effective_redraws & TIME_NODES) != 0) ||
+              area_contains_region(area, playback_state->anim_region) ||
+              area_contains_region(area, playback_state->scrub_region);
+          if (!allow_during_playback) {
+            continue;
+          }
+        }
         if (space_node->flag & SNODE_BACKDRAW) {
           needed_side_effect_outputs |= compositor::SideEffectOutputTypes::ViewerNode;
         }
@@ -229,13 +315,20 @@ static compositor::SideEffectOutputTypes get_needed_side_effect_outputs(
         }
       }
       else if (space_link->spacetype == SPACE_IMAGE) {
+        if (playback_state && playback_state->is_active()) {
+          const bool allow_during_playback =
+              ((effective_redraws & TIME_ALL_IMAGE_WIN) != 0) ||
+              area_contains_region(area, playback_state->anim_region) ||
+              area_contains_region(area, playback_state->scrub_region);
+          if (!allow_during_playback) {
+            continue;
+          }
+        }
         const SpaceImage *space_image = reinterpret_cast<const SpaceImage *>(space_link);
         Image *image = ED_space_image(space_image);
         if (image && image->source == IMA_SRC_VIEWER && image->type == IMA_TYPE_COMPOSITE) {
           needed_side_effect_outputs |= compositor::SideEffectOutputTypes::ViewerNode;
         }
-      }
-      if (WM_window_get_active_scene(&window) == &scene) {
         if (bke::compositor::should_compute_compositor_render_result(area, scene)) {
           needed_side_effect_outputs |= compositor::SideEffectOutputTypes::PreviewOutput;
         }
@@ -275,19 +368,44 @@ void ED_node_compositor_job(Main *bmain,
                             ViewLayer *view_layer,
                             const bool triggered_by_user)
 {
-  /* Avoid displaying stale warnings/errors of the previously assigned node group. */
-  scene->runtime->compositor.nodes_evaluation_log.reset();
-
   if (!is_compositing_possible(scene)) {
+    scene->runtime->compositor.nodes_evaluation_log.reset();
+    scene->runtime->compositor.needs_playback_end_refresh = false;
     return;
   }
 
   wmWindowManager *window_manager = bmain->wm.first();
-  const compositor::SideEffectOutputTypes needed_side_effect_outputs =
-      get_needed_side_effect_outputs(window_manager, *scene);
-  if (needed_side_effect_outputs == compositor::SideEffectOutputTypes::None) {
+  const compositor::SideEffectOutputTypes all_needed_outputs = get_needed_side_effect_outputs(
+      window_manager, *scene, nullptr);
+  if (all_needed_outputs == compositor::SideEffectOutputTypes::None) {
+    scene->runtime->compositor.nodes_evaluation_log.reset();
+    scene->runtime->compositor.needs_playback_end_refresh = false;
     return;
   }
+
+  compositor::SideEffectOutputTypes needed_side_effect_outputs = all_needed_outputs;
+  if (!triggered_by_user) {
+    const InteractivePlaybackState playback_state = get_interactive_playback_state(
+        window_manager, *scene);
+    if (playback_state.is_active()) {
+      needed_side_effect_outputs = get_needed_side_effect_outputs(
+          window_manager, *scene, &playback_state);
+      scene->runtime->compositor.needs_playback_end_refresh = (needed_side_effect_outputs !=
+                                                               all_needed_outputs);
+      if (needed_side_effect_outputs == compositor::SideEffectOutputTypes::None) {
+        return;
+      }
+    }
+    else {
+      scene->runtime->compositor.needs_playback_end_refresh = false;
+    }
+  }
+  else {
+    scene->runtime->compositor.needs_playback_end_refresh = false;
+  }
+
+  /* Avoid displaying stale warnings/errors of the previously assigned node group. */
+  scene->runtime->compositor.nodes_evaluation_log.reset();
 
   Image *render_result_image = BKE_image_ensure_viewer(bmain, IMA_TYPE_R_RESULT, "Render Result");
   BKE_image_backup_render(scene, render_result_image, false);
@@ -321,6 +439,23 @@ void ED_node_compositor_job(Main *bmain,
 
   G.is_break = false;
   WM_jobs_start(window_manager, job);
+}
+
+void ED_node_compositor_playback_stop_refresh(Main *bmain, Scene *scene, ViewLayer *view_layer)
+{
+  if (!bmain || !scene || !view_layer) {
+    return;
+  }
+  if (!scene->runtime->compositor.needs_playback_end_refresh) {
+    return;
+  }
+  wmWindowManager *window_manager = bmain->wm.first();
+  if (!window_manager || get_interactive_playback_state(window_manager, *scene).is_active()) {
+    return;
+  }
+
+  scene->runtime->compositor.needs_playback_end_refresh = false;
+  ED_node_compositor_job(bmain, scene, view_layer, /*triggered_by_user=*/false);
 }
 
 }  // namespace blender

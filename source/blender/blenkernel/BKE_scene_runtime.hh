@@ -47,6 +47,9 @@ class CompositorRuntime {
    * compositor to track changes to resources its uses as well as reduce the overhead of creating
    * the dependency graph every time it executes. */
   Depsgraph *preview_depsgraph = nullptr;
+  /* True when an interactive compositor refresh was deferred during animation playback or
+   * timeline scrubbing so it can be triggered once playback/scrubbing finishes. */
+  bool needs_playback_end_refresh = false;
 
   ~CompositorRuntime();
 };

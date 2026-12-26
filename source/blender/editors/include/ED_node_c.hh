@@ -95,6 +95,12 @@ void ED_node_compositor_job(Main *bmain,
                             ViewLayer *view_layer,
                             bool triggered_by_user);
 
+/**
+ * Launch a deferred compositor job for the given scene and view layer once animation playback or
+ * timeline scrubbing ends.
+ */
+void ED_node_compositor_playback_stop_refresh(Main *bmain, Scene *scene, ViewLayer *view_layer);
+
 /* `node_ops.cc` */
 
 void ED_operatormacros_node();

@@ -258,11 +258,23 @@ extern "C" const char *screen_context_dir[]; /* doc access */
 
 /* `screen_ops.cc` */
 
+enum class PlaybackStopCompositorAction {
+  RefreshIfPending,
+  PreservePending,
+  ClearPending,
+};
+
 /**
  * Stop animation playback in the given screen.
  * If there is no animation playing back in that screen, this is a no-op.
  */
-void screen_stop_playback(Main *bmain, wmWindowManager *wm, wmWindow *win, bScreen *screen);
+void screen_stop_playback(
+    Main *bmain,
+    wmWindowManager *wm,
+    wmWindow *win,
+    bScreen *screen,
+    PlaybackStopCompositorAction compositor_action =
+        PlaybackStopCompositorAction::RefreshIfPending);
 
 /* `screendump.cc` */
 

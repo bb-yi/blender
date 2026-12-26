@@ -129,6 +129,7 @@ class Film {
   /* Store the pass types needed by the viewport compositor separately, because some passes might
    * be enabled but not used by the viewport compositor, so they needn't be written. */
   eViewLayerEEVEEPassType viewport_compositor_enabled_passes_ = eViewLayerEEVEEPassType(0);
+  Set<std::string> viewport_compositor_passes_;
   bool pre_fx_compositor_requested_ = false;
   bool pre_fx_alias_combined_ = false;
   PassCategory enabled_categories_ = PassCategory(0);

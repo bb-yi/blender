@@ -692,17 +692,23 @@ class Context : public compositor::Context {
     image_buffer->flags = cached_buffer->flags;
     image_buffer->byte_buffer = cached_buffer->byte_buffer;
     image_buffer->float_buffer = cached_buffer->float_buffer;
-    IMB_free_gpu_textures(image_buffer);
     if (cached_buffer->gpu.texture) {
-      gpu::Texture *texture = GPU_texture_create_2d(__func__,
-                                                    GPU_texture_width(cached_buffer->gpu.texture),
-                                                    GPU_texture_height(cached_buffer->gpu.texture),
-                                                    1,
-                                                    GPU_texture_format(cached_buffer->gpu.texture),
-                                                    GPU_TEXTURE_USAGE_GENERAL,
-                                                    nullptr);
-      GPU_texture_copy(texture, cached_buffer->gpu.texture);
-      IMB_assign_gpu_texture(image_buffer, texture);
+      const int width = GPU_texture_width(cached_buffer->gpu.texture);
+      const int height = GPU_texture_height(cached_buffer->gpu.texture);
+      const gpu::TextureFormat format = GPU_texture_format(cached_buffer->gpu.texture);
+      if (!image_buffer->gpu.texture || GPU_texture_width(image_buffer->gpu.texture) != width ||
+          GPU_texture_height(image_buffer->gpu.texture) != height ||
+          GPU_texture_format(image_buffer->gpu.texture) != format)
+      {
+        IMB_free_gpu_textures(image_buffer);
+        gpu::Texture *texture = GPU_texture_create_2d(
+            __func__, width, height, 1, format, GPU_TEXTURE_USAGE_GENERAL, nullptr);
+        IMB_assign_gpu_texture(image_buffer, texture);
+      }
+      GPU_texture_copy(image_buffer->gpu.texture, cached_buffer->gpu.texture);
+    }
+    else {
+      IMB_free_gpu_textures(image_buffer);
     }
     image_buffer->userflags = cached_buffer->userflags;
 

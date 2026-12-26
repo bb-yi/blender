@@ -52,6 +52,7 @@
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 #include "BKE_scene_context.hh"
+#include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
 #include "BKE_sound.hh"
 #include "BKE_workspace.hh"
@@ -70,6 +71,7 @@
 #include "ED_keyframes_keylist.hh"
 #include "ED_markers.hh"
 #include "ED_mesh.hh"
+#include "ED_node_c.hh"
 #include "ED_object.hh"
 #include "ED_scene.hh"
 #include "ED_screen.hh"
@@ -6911,7 +6913,11 @@ bScreen *ED_screen_animation_no_scrub(const wmWindowManager *wm)
   return nullptr;
 }
 
-void screen_stop_playback(Main *bmain, wmWindowManager *wm, wmWindow *win, bScreen *screen)
+void screen_stop_playback(Main *bmain,
+                          wmWindowManager *wm,
+                          wmWindow *win,
+                          bScreen *screen,
+                          const PlaybackStopCompositorAction compositor_action)
 {
   if (!screen || !screen->animtimer) {
     /* Allow calls without knowing whether animation is actually running or not. */
@@ -6936,6 +6942,19 @@ void screen_stop_playback(Main *bmain, wmWindowManager *wm, wmWindow *win, bScre
   ED_screen_animation_timer_remove(wm, win);
   ED_scene_fps_average_clear(scene);
   BKE_callback_exec_id_depsgraph(bmain, &scene->id, depsgraph, BKE_CB_EVT_ANIMATION_PLAYBACK_POST);
+
+  switch (compositor_action) {
+    case PlaybackStopCompositorAction::RefreshIfPending:
+      ED_node_compositor_playback_stop_refresh(bmain, scene, view_layer);
+      break;
+    case PlaybackStopCompositorAction::ClearPending:
+      if (scene) {
+        scene->runtime->compositor.needs_playback_end_refresh = false;
+      }
+      break;
+    case PlaybackStopCompositorAction::PreservePending:
+      break;
+  }
 
   /* Send a fake mouse-move event so that the active button (the one the mouse hovers over) is
    * updated for the change in playback buttons (Pause button disappearing, Reverse/Normal playback
@@ -7085,7 +7104,11 @@ std::optional<PreScrubbingState> ED_screen_scrubbing_enable(bContext &C, bScreen
                          ((sad->flag & ANIMPLAY_FLAG_NO_SYNC) ? PlaySyncMode::OFF :
                                                                 PlaySyncMode::UNCHANGED);
 
-  screen_stop_playback(CTX_data_main(&C), wm, CTX_wm_window(&C), play_screen);
+  screen_stop_playback(CTX_data_main(&C),
+                       wm,
+                       CTX_wm_window(&C),
+                       play_screen,
+                       PlaybackStopCompositorAction::PreservePending);
 
   return resume;
 }
@@ -7099,6 +7122,15 @@ void ED_screen_scrubbing_disable(bContext &C,
 
   if (resume.has_value()) {
     ED_screen_animation_play(&C, int(resume->play_sync), int(resume->play_mode));
+  }
+  else {
+    Scene *scene = bke::scene_or_sequencer_scene_from_context(C);
+    if (scene && scene->runtime->compositor.needs_playback_end_refresh) {
+      const bool is_sequencer = CTX_wm_space_seq(&C) != nullptr;
+      ViewLayer *view_layer = is_sequencer ? BKE_view_layer_default_render(scene) :
+                                             CTX_data_view_layer(&C);
+      ED_node_compositor_playback_stop_refresh(CTX_data_main(&C), scene, view_layer);
+    }
   }
 }
 
@@ -7200,21 +7232,26 @@ static wmOperatorStatus screen_animation_cancel_exec(bContext *C, wmOperator *op
 
   if (screen) {
     bool restore_start_frame = RNA_boolean_get(op->ptr, "restore_frame") && screen->animtimer;
-    int frame;
-    Scene *scene;
     if (restore_start_frame) {
       ScreenAnimData *sad = static_cast<ScreenAnimData *>(screen->animtimer->customdata);
-      frame = sad->sfra;
-      scene = sad->scene;
-    }
+      int frame = sad->sfra;
+      Scene *scene = sad->scene;
+      ViewLayer *view_layer = sad->view_layer;
 
-    /* Stop playback */
-    ED_screen_animation_play(C, 0, 0);
-    if (restore_start_frame) {
+      screen_stop_playback(CTX_data_main(C),
+                           CTX_wm_manager(C),
+                           CTX_wm_window(C),
+                           screen,
+                           PlaybackStopCompositorAction::PreservePending);
       /* reset current frame and just send a notifier to deal with the rest */
       scene->r.cfra = frame;
       ed::vse::sync_active_scene_and_time_with_scene_strip(*C);
       WM_event_add_notifier(C, NC_SCENE | ND_FRAME, scene);
+      ED_node_compositor_playback_stop_refresh(CTX_data_main(C), scene, view_layer);
+    }
+    else {
+      /* Stop playback */
+      ED_screen_animation_play(C, 0, 0);
     }
   }
 

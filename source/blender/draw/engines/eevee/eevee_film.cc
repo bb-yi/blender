@@ -411,23 +411,23 @@ void Film::init(const int2 &extent, const rcti *output_rect)
   this->depth = DepthState{0.0f, DRW_STATE_DEPTH_GREATER_EQUAL};
 
   /* Compute the passes needed by the viewport compositor. */
-  Set<std::string> passes_used_by_viewport_compositor;
+  viewport_compositor_passes_.clear();
   viewport_compositor_enabled_passes_ = eViewLayerEEVEEPassType(0);
   if (inst_.is_viewport_compositor_used) {
-    passes_used_by_viewport_compositor = bke::compositor::get_used_passes(
+    viewport_compositor_passes_ = bke::compositor::get_used_passes(
         scene, inst_.view_layer, bke::compositor::ExecutionMode::Preview);
     viewport_compositor_enabled_passes_ = get_viewport_compositor_enabled_passes(
-        passes_used_by_viewport_compositor, inst_.view_layer);
+        viewport_compositor_passes_, inst_.view_layer);
   }
   const bool pre_fx_requested =
       (inst_.view_layer->eevee.render_passes & EEVEE_RENDER_PASS_PRE_FX) &&
-      passes_used_by_viewport_compositor.contains(Instance::pre_fx_pass_name);
+      viewport_compositor_passes_.contains(Instance::pre_fx_pass_name);
   if (assign_if_different(pre_fx_compositor_requested_, pre_fx_requested)) {
     inst_.sampling.reset();
   }
 
   enabled_categories_ = PassCategory(0);
-  init_aovs(passes_used_by_viewport_compositor);
+  init_aovs(viewport_compositor_passes_);
   nr_mask_aov_ = nullptr;
   std::string mask_signature = scene.eevee.dlss5_mask_aov;
   mask_signature += scene.eevee.dlss5_mask_invert ? "!" : ":";
@@ -1814,7 +1814,9 @@ void Film::write_viewport_compositor_passes()
     }
   }
 
-  if (inst_.view_layer->eevee.use_pass_geometry_line) {
+  if (inst_.view_layer->eevee.use_pass_geometry_line &&
+      viewport_compositor_passes_.contains("Geometry Line"))
+  {
     if (gpu::Texture *line = inst_.geometry_lines.film_pass_texture()) {
       draw::TextureFromPool &output = DRW_viewport_pass_texture_get("Geometry Line");
       output.acquire_2d(this->display_extent, GPU_texture_format(line));
@@ -1831,7 +1833,7 @@ void Film::write_viewport_compositor_passes()
 
   /* Write AOV passes. */
   for (ViewLayerAOV &aov : inst_.view_layer->aovs) {
-    if ((aov.flag & AOV_CONFLICT) != 0) {
+    if ((aov.flag & AOV_CONFLICT) != 0 || !viewport_compositor_passes_.contains(aov.name)) {
       continue;
     }
     gpu::Texture *pass_texture = this->get_aov_texture(&aov);
@@ -1858,7 +1860,8 @@ void Film::write_viewport_compositor_passes()
   for (ViewLayerNativePostFXOutput &output : inst_.view_layer->native_postfx_outputs) {
     if ((output.flag & VIEW_LAYER_NATIVE_POSTFX_OUTPUT_ENABLED) == 0 ||
         (output.flag & (VIEW_LAYER_NATIVE_POSTFX_OUTPUT_CONFLICT |
-                        VIEW_LAYER_NATIVE_POSTFX_OUTPUT_SOURCE_INVALID)) != 0)
+                        VIEW_LAYER_NATIVE_POSTFX_OUTPUT_SOURCE_INVALID)) != 0 ||
+        !viewport_compositor_passes_.contains(output.name))
     {
       continue;
     }

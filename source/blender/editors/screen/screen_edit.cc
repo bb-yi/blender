@@ -31,6 +31,7 @@
 #include "BKE_main.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
+#include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
 #include "BKE_sound.hh"
 #include "BKE_workspace.hh"
@@ -952,9 +953,15 @@ void ED_screen_exit(bContext *C, wmWindow *window, bScreen *screen)
   CTX_wm_window_set(C, window);
 
   if (screen->animtimer) {
-    screen_stop_playback(CTX_data_main(C), wm, window, screen);
+    screen_stop_playback(
+        CTX_data_main(C), wm, window, screen, PlaybackStopCompositorAction::ClearPending);
   }
   screen->animtimer = nullptr;
+  if (screen->scrubbing) {
+    if (Scene *scene = WM_window_get_active_scene(window)) {
+      scene->runtime->compositor.needs_playback_end_refresh = false;
+    }
+  }
   screen->scrubbing = false;
 
   screen->active_region = nullptr;
@@ -1942,7 +1949,7 @@ void ED_screen_animation_stop(Main *bmain,
       continue;
     }
 
-    screen_stop_playback(bmain, wm, &win, screen);
+    screen_stop_playback(bmain, wm, &win, screen, PlaybackStopCompositorAction::ClearPending);
   }
 }
 
