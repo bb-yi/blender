@@ -2426,7 +2426,8 @@ void PathTracingModule::begin_sync()
   emissive_cluster_bounds_.clear();
   material_names_.clear();
   material_is_fallback_.clear();
-  local_light_bounds_.clear();
+  local_unshadowed_bounds_.clear();
+  local_shadowed_bounds_.clear();
   sun_light_indices_.clear();
   light_bvh_nodes_.clear();
   light_bvh_indices_.clear();
@@ -2628,6 +2629,17 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
                                    (light->mode & LA_SHADOW) ? 1.0f : 0.0f,
                                    light->transmission_fac * float(transmission_vis));
   record.volume_factor = std::max(light->volume_fac, 0.0f) * float(volume_vis);
+  const bool surface_enabled = (record.influence_shadow.x > 0.0f || record.influence_shadow.y > 0.0f);
+  const bool casts_shadow = (record.influence_shadow.z > 0.5f) && history_.shadows_enabled;
+  record.light_flags =
+      ((record.influence_shadow.x > 0.0f) ? PT_LIGHT_FLAG_SURFACE_DIFFUSE : 0u) |
+      ((record.influence_shadow.y > 0.0f) ? PT_LIGHT_FLAG_SURFACE_SPECULAR : 0u) |
+      ((record.volume_factor > 0.0f) ? PT_LIGHT_FLAG_VOLUME : 0u) |
+      (casts_shadow ? PT_LIGHT_FLAG_CASTS_SHADOW : 0u) |
+      ((record.shader_slot >= 0) ? PT_LIGHT_FLAG_POINT_DEPENDENT : 0u) |
+      ((record.shader_slot < -1) ? PT_LIGHT_FLAG_UNIFORM_NODE : 0u) |
+      ((custom_att_inv_sqr > 0.0f) ? PT_LIGHT_FLAG_HAS_CUTOFF : 0u) |
+      (is_area ? PT_LIGHT_FLAG_AREA : 0u);
   /* Zero-initialized emission and volume lights affect all blocker sets. */
   const uint64_t excluded = ~ob_ref.get_shadow_set_membership();
   record.excluded_shadow_sets = uint2(uint(excluded), uint(excluded >> 32));
@@ -2642,18 +2654,45 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   if (light->type == LA_SUN) {
     sun_light_indices_.append(lidx);
   }
-  else {
+  else if (surface_enabled) {
     const float luma = 0.2126f * light_color.x + 0.7152f * light_color.y + 0.0722f * light_color.z;
-    const float flux = std::max(luma * light_power, 1e-4f);
-    const float bound_r = is_area ? std::max(area_size_x, area_size_y) * 0.5f : radius;
-    local_light_bounds_.append(LocalLightBounds{
-        position - float3(bound_r),
-        position + float3(bound_r),
-        position,
-        is_area ? -forward : float3(0.0f, 0.0f, 1.0f),
-        flux,
-        lidx,
-    });
+    const float raw_flux = luma * light_power;
+    if (record.shader_slot == -1 && raw_flux <= 1e-8f) {
+      return;
+    }
+    const float flux = (record.shader_slot != -1) ? std::max(raw_flux, 1.0f) : raw_flux;
+    float3 bmin = position - float3(radius);
+    float3 bmax = position + float3(radius);
+    float3 axis = float3(0.0f, 0.0f, 1.0f);
+    float theta_o = float(M_PI);
+    float theta_e = float(M_PI);
+    if (is_area) {
+      const float3 ex = area_right * (0.5f * area_size_x);
+      const float3 ey = area_up * (0.5f * area_size_y);
+      const float3 c0 = position - ex - ey;
+      const float3 c1 = position + ex - ey;
+      const float3 c2 = position - ex + ey;
+      const float3 c3 = position + ex + ey;
+      bmin = math::min(math::min(c0, c1), math::min(c2, c3));
+      bmax = math::max(math::max(c0, c1), math::max(c2, c3));
+      axis = forward;
+      theta_o = 0.0f;
+      theta_e = (area_tan_spread > 0.0f) ?
+                    std::clamp(light->area_spread * 0.5f, 1e-3f, float(M_PI_2)) :
+                    float(M_PI_2);
+    }
+    else if (light->type == LA_SPOT) {
+      axis = forward;
+      theta_o = 0.0f;
+      theta_e = std::clamp(light->spotsize * 0.5f, 1e-3f, float(M_PI));
+    }
+    const LocalLightBounds b{bmin, bmax, position, axis, theta_o, theta_e, flux, lidx};
+    if (casts_shadow) {
+      local_shadowed_bounds_.append(b);
+    }
+    else {
+      local_unshadowed_bounds_.append(b);
+    }
   }
 }
 
@@ -3915,74 +3954,313 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
   }
 }
 
-uint PathTracingModule::build_light_bvh_recursive(int start, int end)
+namespace {
+
+struct LightCone {
+  float3 axis = float3(0.0f, 0.0f, 1.0f);
+  float theta_o = float(M_PI);
+  float theta_e = float(M_PI);
+  bool valid = false;
+};
+
+LightCone merge_light_cone(const LightCone &a, const LightCone &b)
+{
+  if (!a.valid) {
+    return b;
+  }
+  if (!b.valid) {
+    return a;
+  }
+  const float max_te = std::max(a.theta_e, b.theta_e);
+  if (a.theta_o >= float(M_PI) - 1e-5f || b.theta_o >= float(M_PI) - 1e-5f) {
+    return LightCone{float3(0.0f, 0.0f, 1.0f), float(M_PI), max_te, true};
+  }
+  const LightCone &c1 = (a.theta_o >= b.theta_o) ? a : b;
+  const LightCone &c2 = (a.theta_o >= b.theta_o) ? b : a;
+  const float cos_d = std::clamp(math::dot(c1.axis, c2.axis), -1.0f, 1.0f);
+  const float theta_d = acosf(cos_d);
+  if (std::min(theta_d + c2.theta_o, float(M_PI)) <= c1.theta_o) {
+    return LightCone{c1.axis, c1.theta_o, max_te, true};
+  }
+  const float theta_o = (c1.theta_o + theta_d + c2.theta_o) * 0.5f;
+  if (theta_o >= float(M_PI) - 1e-5f) {
+    return LightCone{float3(0.0f, 0.0f, 1.0f), float(M_PI), max_te, true};
+  }
+  const float theta_r = theta_o - c1.theta_o;
+  const float3 perp = c2.axis - cos_d * c1.axis;
+  const float perp_len_sq = math::length_squared(perp);
+  float3 new_axis = c1.axis;
+  if (perp_len_sq > 1e-12f) {
+    new_axis = math::normalize(c1.axis * cosf(theta_r) +
+                               (perp * (1.0f / sqrtf(perp_len_sq))) * sinf(theta_r));
+  }
+  else if (cos_d < 0.0f) {
+    const float3 ortho = (fabsf(c1.axis.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) :
+                                                     float3(1.0f, 0.0f, 0.0f);
+    const float3 perp_dir = math::normalize(math::cross(c1.axis, ortho));
+    new_axis = math::normalize(c1.axis * cosf(theta_r) + perp_dir * sinf(theta_r));
+  }
+  return LightCone{new_axis, theta_o, max_te, true};
+}
+
+float light_cone_measure(const LightCone &c)
+{
+  const float theta_o = c.theta_o;
+  const float theta_w = std::min(theta_o + c.theta_e, float(M_PI));
+  return 2.0f * float(M_PI) * (1.0f - cosf(theta_o)) +
+         0.5f * float(M_PI) *
+             (2.0f * theta_w * sinf(theta_o) - cosf(theta_o - 2.0f * theta_w) -
+              2.0f * theta_o * sinf(theta_o) + cosf(theta_o));
+}
+
+float box_surface_area(const float3 &bmin, const float3 &bmax)
+{
+  const float3 e = math::max(bmax - bmin, float3(0.0f));
+  return 2.0f * (e.x * e.y + e.y * e.z + e.z * e.x) + 1e-5f;
+}
+
+}  // namespace
+
+uint PathTracingModule::build_light_bvh_recursive(MutableSpan<LocalLightBounds> bounds,
+                                                 int start,
+                                                 int end,
+                                                 int depth)
 {
   const uint node_idx = uint(light_bvh_nodes_.size());
   light_bvh_nodes_.append(LightBVHNode{});
 
-  float3 bmin(1e30f), bmax(-1e30f), cmin(1e30f), cmax(-1e30f), axis_sum(0.0f);
+  float3 bmin(1e30f), bmax(-1e30f), cmin(1e30f), cmax(-1e30f);
+  LightCone node_cone;
   float flux_sum = 0.0f;
   for (int i = start; i < end; i++) {
-    const LocalLightBounds &b = local_light_bounds_[i];
+    const LocalLightBounds &b = bounds[i];
     bmin = math::min(bmin, b.bmin);
     bmax = math::max(bmax, b.bmax);
     cmin = math::min(cmin, b.centroid);
     cmax = math::max(cmax, b.centroid);
-    axis_sum += b.axis * b.flux;
+    node_cone = merge_light_cone(node_cone, LightCone{b.axis, b.theta_o, b.theta_e, true});
     flux_sum += b.flux;
   }
 
   const int count = end - start;
   LightBVHNode node = {};
   node.bbox_min = float4(bmin, flux_sum);
-  node.bbox_max = float4(bmax, float(M_PI_2));
-  const float axis_len = math::length(axis_sum);
-  node.cone_axis = float4(axis_len > 1e-6f ? (axis_sum / axis_len) : float3(0.0f, 0.0f, 1.0f),
-                          -1.0f);
+  node.bbox_max = float4(bmax, cosf(node_cone.theta_e));
+  node.cone_axis = float4(node_cone.axis, cosf(node_cone.theta_o));
 
-  /* Keep a separate entry to the mesh lights. Primary shading already samples small
-   * sets of analytic lights exhaustively, so drawing those again wastes candidates. */
-  const int analytic_count = int(data_buf_.analytical_light_count) - int(sun_light_indices_.size());
-  const bool split_types = node_idx == 0u && analytic_count > 0 && analytic_count < count;
-  if (!split_types && count <= 4) {
+  if (count <= 4 || depth >= PT_LIGHT_BVH_MAX_DEPTH - 1) {
     node.is_leaf = 1u;
     node.left_or_first = uint(light_bvh_indices_.size());
     node.right_or_count = uint(count);
     for (int i = start; i < end; i++) {
-      light_bvh_indices_.append(local_light_bounds_[i].light_index);
+      light_bvh_indices_.append(bounds[i].light_index);
     }
     light_bvh_nodes_[node_idx] = node;
     return node_idx;
   }
 
   const float3 ext = cmax - cmin;
-  const int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : ((ext.y >= ext.z) ? 1 : 2);
-  const float mid_val = 0.5f * (cmin[axis] + cmax[axis]);
-  int mid = analytic_count;
-  if (!split_types) {
-    auto mid_it = std::partition(local_light_bounds_.begin() + start,
-                                 local_light_bounds_.begin() + end,
-                                 [&](const LocalLightBounds &b) { return b.centroid[axis] < mid_val; });
-    mid = int(mid_it - local_light_bounds_.begin());
-    if (mid == start || mid == end) {
-      mid = start + count / 2;
+  const float max_ext = std::max(ext.x, std::max(ext.y, ext.z));
+  int mid = start + count / 2;
+
+  /* Switch to a balanced median split near the GPU traversal depth cap so degenerate
+   * geometric progressions never produce unreachable leaves. */
+  if (depth >= PT_LIGHT_BVH_MAX_DEPTH - 8 && count > 8) {
+    const int med_axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : ((ext.y >= ext.z) ? 1 : 2);
+    std::nth_element(bounds.begin() + start,
+                     bounds.begin() + mid,
+                     bounds.begin() + end,
+                     [med_axis](const LocalLightBounds &a, const LocalLightBounds &b) {
+                       return a.centroid[med_axis] < b.centroid[med_axis];
+                     });
+  }
+  else {
+    /* 8-bin SAOH (Estevez & Kulla 2018) across all 3 axes. */
+    constexpr int kBins = 8;
+    int best_axis = -1;
+    int best_bin = -1;
+    float best_cost = FLT_MAX;
+
+    if (max_ext > 1e-5f) {
+      struct Bin {
+        float3 bmin = float3(1e30f);
+        float3 bmax = float3(-1e30f);
+        LightCone cone;
+        float flux = 0.0f;
+        int count = 0;
+      };
+      for (int axis = 0; axis < 3; axis++) {
+        if (ext[axis] <= 1e-5f) {
+          continue;
+        }
+        Bin bins[kBins];
+        const float inv_ext = float(kBins) / ext[axis];
+        for (int i = start; i < end; i++) {
+          const LocalLightBounds &b = bounds[i];
+          const int bi = std::clamp(int((b.centroid[axis] - cmin[axis]) * inv_ext), 0, kBins - 1);
+          bins[bi].bmin = math::min(bins[bi].bmin, b.bmin);
+          bins[bi].bmax = math::max(bins[bi].bmax, b.bmax);
+          bins[bi].cone = merge_light_cone(bins[bi].cone,
+                                           LightCone{b.axis, b.theta_o, b.theta_e, true});
+          bins[bi].flux += b.flux;
+          bins[bi].count++;
+        }
+        float3 lmin[kBins - 1], lmax[kBins - 1], rmin[kBins - 1], rmax[kBins - 1];
+        LightCone lcone[kBins - 1], rcone[kBins - 1];
+        float lflux[kBins - 1], rflux[kBins - 1];
+        int lcnt[kBins - 1], rcnt[kBins - 1];
+
+        float3 cur_min(1e30f), cur_max(-1e30f);
+        LightCone cur_cone;
+        float cur_flux = 0.0f;
+        int cur_cnt = 0;
+        for (int i = 0; i < kBins - 1; i++) {
+          if (bins[i].count > 0) {
+            cur_min = math::min(cur_min, bins[i].bmin);
+            cur_max = math::max(cur_max, bins[i].bmax);
+            cur_cone = merge_light_cone(cur_cone, bins[i].cone);
+            cur_flux += bins[i].flux;
+            cur_cnt += bins[i].count;
+          }
+          lmin[i] = cur_min;
+          lmax[i] = cur_max;
+          lcone[i] = cur_cone;
+          lflux[i] = cur_flux;
+          lcnt[i] = cur_cnt;
+        }
+
+        cur_min = float3(1e30f);
+        cur_max = float3(-1e30f);
+        cur_cone = LightCone{};
+        cur_flux = 0.0f;
+        cur_cnt = 0;
+        for (int i = kBins - 1; i >= 1; i--) {
+          if (bins[i].count > 0) {
+            cur_min = math::min(cur_min, bins[i].bmin);
+            cur_max = math::max(cur_max, bins[i].bmax);
+            cur_cone = merge_light_cone(cur_cone, bins[i].cone);
+            cur_flux += bins[i].flux;
+            cur_cnt += bins[i].count;
+          }
+          rmin[i - 1] = cur_min;
+          rmax[i - 1] = cur_max;
+          rcone[i - 1] = cur_cone;
+          rflux[i - 1] = cur_flux;
+          rcnt[i - 1] = cur_cnt;
+        }
+
+        const float k_r = max_ext / ext[axis];
+        for (int i = 0; i < kBins - 1; i++) {
+          if (lcnt[i] == 0 || rcnt[i] == 0) {
+            continue;
+          }
+          const float cost_l = lflux[i] * box_surface_area(lmin[i], lmax[i]) *
+                               light_cone_measure(lcone[i]);
+          const float cost_r = rflux[i] * box_surface_area(rmin[i], rmax[i]) *
+                               light_cone_measure(rcone[i]);
+          const float cost = k_r * (cost_l + cost_r);
+          if (cost < best_cost) {
+            best_cost = cost;
+            best_axis = axis;
+            best_bin = i + 1;
+          }
+        }
+      }
+    }
+
+    if (best_axis >= 0) {
+      const float inv_ext = float(kBins) / ext[best_axis];
+      auto mid_it = std::partition(bounds.begin() + start,
+                                   bounds.begin() + end,
+                                   [&](const LocalLightBounds &b) {
+                                     const int bi = std::clamp(
+                                         int((b.centroid[best_axis] - cmin[best_axis]) * inv_ext),
+                                         0,
+                                         kBins - 1);
+                                     return bi < best_bin;
+                                   });
+      mid = int(mid_it - bounds.begin());
+      if (mid == start || mid == end) {
+        mid = start + count / 2;
+      }
     }
   }
 
   node.is_leaf = 0u;
-  node.left_or_first = build_light_bvh_recursive(start, mid);
-  node.right_or_count = build_light_bvh_recursive(mid, end);
+  node.left_or_first = build_light_bvh_recursive(bounds, start, mid, depth + 1);
+  node.right_or_count = build_light_bvh_recursive(bounds, mid, end, depth + 1);
   light_bvh_nodes_[node_idx] = node;
   return node_idx;
 }
 
-void PathTracingModule::build_light_bvh()
+void PathTracingModule::build_light_bvh(Span<LocalLightBounds> mesh_bounds)
 {
   light_bvh_nodes_.clear();
   light_bvh_indices_.clear();
-  if (!local_light_bounds_.is_empty()) {
-    build_light_bvh_recursive(0, int(local_light_bounds_.size()));
+
+  const uint local_unshadowed = uint(local_unshadowed_bounds_.size());
+  const uint local_shadowed = uint(local_shadowed_bounds_.size());
+  const bool enum_unshadowed = (local_unshadowed <= PT_MAX_ENUM_UNSHADOWED_LIGHTS);
+  const bool enum_shadowed = (local_shadowed <= PT_MAX_ENUM_SHADOWED_LIGHTS);
+
+  auto build_subtree = [&](Vector<LocalLightBounds> &src) -> uint {
+    if (src.is_empty()) {
+      return PT_BVH_ROOT_INVALID;
+    }
+    return build_light_bvh_recursive(src.as_mutable_span(), 0, int(src.size()));
+  };
+  auto root_flux = [&](uint root) -> float {
+    return (root != PT_BVH_ROOT_INVALID && root < uint(light_bvh_nodes_.size())) ?
+               light_bvh_nodes_[root].bbox_min.w :
+               0.0f;
+  };
+
+  /* Build explicit, disjoint-semantic roots so primary enumeration and secondary sampling
+   * never rely on implicit left/right child assumptions. */
+  Vector<LocalLightBounds> mesh_copy;
+  mesh_copy.extend(mesh_bounds);
+  const uint root_mesh = build_subtree(mesh_copy);
+
+  Vector<LocalLightBounds> all_bounds;
+  all_bounds.reserve(local_unshadowed_bounds_.size() + local_shadowed_bounds_.size() +
+                     mesh_bounds.size());
+  all_bounds.extend(local_unshadowed_bounds_);
+  all_bounds.extend(local_shadowed_bounds_);
+  all_bounds.extend(mesh_bounds);
+  const uint root_all = (local_unshadowed == 0u && local_shadowed == 0u) ?
+                            root_mesh :
+                            build_subtree(all_bounds);
+
+  uint root_primary_ris = root_mesh;
+  if (!enum_unshadowed && !enum_shadowed) {
+    root_primary_ris = root_all;
   }
+  else if (!enum_shadowed) {
+    Vector<LocalLightBounds> ris_bounds;
+    ris_bounds.reserve(local_shadowed_bounds_.size() + mesh_bounds.size());
+    ris_bounds.extend(local_shadowed_bounds_);
+    ris_bounds.extend(mesh_bounds);
+    root_primary_ris = build_subtree(ris_bounds);
+  }
+  else if (!enum_unshadowed) {
+    Vector<LocalLightBounds> ris_bounds;
+    ris_bounds.reserve(local_unshadowed_bounds_.size() + mesh_bounds.size());
+    ris_bounds.extend(local_unshadowed_bounds_);
+    ris_bounds.extend(mesh_bounds);
+    root_primary_ris = build_subtree(ris_bounds);
+  }
+
+  const uint root_regir = (root_primary_ris != PT_BVH_ROOT_INVALID && root_primary_ris != root_mesh) ?
+                              root_primary_ris :
+                              root_all;
+
+  data_buf_.light_bvh_roots = uint4(root_primary_ris, root_all, root_mesh, root_regir);
+  data_buf_.light_domain_counts = uint4(
+      local_unshadowed, local_shadowed, local_unshadowed + local_shadowed, 0u);
+  data_buf_.light_bvh_fluxes = float4(root_flux(root_primary_ris),
+                                      root_flux(root_all),
+                                      root_flux(root_mesh),
+                                      root_flux(root_regir));
 
   light_bvh_buf_.resize(std::max<size_t>(1, light_bvh_nodes_.size()));
   for (int i = 0; i < light_bvh_nodes_.size(); i++) {
@@ -4851,13 +5129,21 @@ void PathTracingModule::end_sync()
       cl.spot_flags.x = float(uint(cl.spot_flags.x) + analytical_light_count);
       lights_.append(cl);
     }
+    Vector<LocalLightBounds> mesh_light_bounds;
+    mesh_light_bounds.reserve(emissive_light_bounds_.size() + emissive_cluster_bounds_.size());
     for (LocalLightBounds eb : emissive_light_bounds_) {
       eb.light_index += analytical_light_count;
-      local_light_bounds_.append(eb);
+      const LightRecord &mr = lights_[eb.light_index];
+      if (mr.influence_shadow.x > 0.0f || mr.influence_shadow.y > 0.0f) {
+        mesh_light_bounds.append(eb);
+      }
     }
     for (LocalLightBounds cb : emissive_cluster_bounds_) {
       cb.light_index += cluster_base;
-      local_light_bounds_.append(cb);
+      const LightRecord &mr = lights_[cb.light_index];
+      if (mr.influence_shadow.x > 0.0f || mr.influence_shadow.y > 0.0f) {
+        mesh_light_bounds.append(cb);
+      }
     }
     data_buf_.light_count = lights_.size();
     data_buf_.caustic_bounds_min = float4(
@@ -4898,10 +5184,11 @@ void PathTracingModule::end_sync()
       ScopedTelemetrySample ml_sample(inst_.telemetry, TelemetryStageId::PTSyncMaterialsLights);
       light_buf_.push_update();
 
-      build_light_bvh();
+      build_light_bvh(mesh_light_bounds);
       data_buf_.light_bvh_node_count = uint(light_bvh_nodes_.size());
       data_buf_.sun_light_count = uint(sun_light_indices_.size());
-      local_light_bounds_.clear_and_shrink();
+      local_unshadowed_bounds_.clear_and_shrink();
+      local_shadowed_bounds_.clear_and_shrink();
       light_bvh_nodes_.clear_and_shrink();
       light_bvh_indices_.clear_and_shrink();
     }
@@ -5292,7 +5579,7 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
   unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
   unpack_pass_.bind_image("out_hist_age_img", &hist_age_tx_[curr_age_slot]);
-  unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
+  unpack_pass_.bind_ssbo("out_primary_surface_buf", &primary_surface_buf_);
   unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
   unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
                        GPU_BARRIER_SHADER_IMAGE_ACCESS);
@@ -5315,7 +5602,7 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
              aux_buf_, caustic_buf_, tri_aux_buf_, ensure_sharc_buf(),
              light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
              neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-             world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.current_grid_buf(),
+             world_env_cdf_buf_, regir_onion_buf_, primary_surface_buf_, pt_volume_.current_grid_buf(),
              surface_samples_,
              rpte_res_curr_buf_, ensure_rpte_res_prev_buf(), rpte_shift_buf_,
              ensure_rpte_temporal_buf(), rpte_dup_map_buf_, rpte_pairing_buf_, rpte_dual_mv_buf_};
@@ -5392,6 +5679,7 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.bind_texture("depth_tx", &rb.depth_tx);
   pass.bind_texture("diffuse_direct_tx", &rb.nrd_direct_diffuse_tx);
   pass.bind_ssbo("in_aux_buf", &aux_buf_);
+  pass.bind_ssbo("in_primary_surface_buf", &primary_surface_buf_);
   pass.bind_texture("shadow_tx", &rb.nrd_shadow_output_tx);
   pass.bind_texture("diffuse_indirect_tx",
                     filtered ? &rb.nrd_output_tx :
@@ -5466,6 +5754,28 @@ void PathTracingModule::ensure_active_mat_textures()
   }
 }
 
+void PathTracingModule::invalidate_all_temporal_history()
+{
+  history_reset_pending_ = true;
+  lighting_reset_pending_ = true;
+  sharc_reset_pending_ = true;
+  restir_reset_pending_ = true;
+  history_.has_prev = false;
+  prev_motion_valid_ = false;
+  prev_composed_valid_ = false;
+  taa_history_valid_ = false;
+  components_history_valid_ = false;
+}
+
+void PathTracingModule::invalidate_lighting_history()
+{
+  lighting_reset_pending_ = true;
+  sharc_reset_pending_ = true;
+  restir_reset_pending_ = true;
+  prev_composed_valid_ = false;
+  components_history_valid_ = false;
+}
+
 void PathTracingModule::render(draw::View &view,
                                draw::View &main_view,
                                draw::Framebuffer &combined_fb,
@@ -5534,8 +5844,10 @@ void PathTracingModule::render(draw::View &view,
 
   const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
   aux_buf_.resize(needed_aux);
+  primary_surface_buf_.resize(needed_aux);
   if (aux_buf_gpu_size_ != needed_aux) {
     aux_buf_.clear_to_zero();
+    primary_surface_buf_.clear_to_zero();
     aux_buf_gpu_size_ = needed_aux;
   }
 
@@ -5567,7 +5879,6 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.pt_pad2 = uint(extent.y);
   data_buf_.direct_scale = inst_.sampling.direct_scale();
   data_buf_.indirect_scale = inst_.sampling.indirect_scale();
-  data_buf_.pt_pad3 = 4u; /* 关闭 Sobol 稀疏，确保 DLSS-RR / NRD 拿到 100% 干净像素 */
   /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
    * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
    * accumulation. Use our own monotonically increasing counter for the RNG seed instead. */
@@ -5650,7 +5961,12 @@ void PathTracingModule::render(draw::View &view,
   const size_t needed_rpte = use_restir_gi ? needed_aux : 4u;
   auto &rpte_prev = ensure_rpte_res_prev_buf();
   auto &rpte_temporal = ensure_rpte_temporal_buf();
-  if (rpte_px_size_ != needed_rpte) {
+  const bool rpte_size_mismatch = rpte_px_size_ != needed_rpte ||
+                                  size_t(rpte_res_curr_buf_.size()) != needed_rpte ||
+                                  size_t(rpte_prev.size()) != needed_rpte ||
+                                  size_t(rpte_temporal.size()) != needed_rpte ||
+                                  size_t(rpte_shift_buf_.size()) != needed_rpte * 3u;
+  if (rpte_size_mismatch) {
     if (rpte_px_size_ > 0) {
       GPU_finish();
     }
@@ -5909,8 +6225,13 @@ void PathTracingModule::render(draw::View &view,
     prev_onion_cell_size_ = regir_cell_sz;
   }
 
-  /* Cache distances are local to the viewer, independent of the ortho near plane. */
-  data_buf_.regir_center_cell = float4(main_view.location(), regir_cell_sz);
+  /* Separate true camera position (used by rays & SHaRC LOD) from the world-snapped
+   * ReGIR Onion grid origin so small camera shifts never invalidate candidate cells. */
+  const float3 cam_loc = main_view.location();
+  const float regir_snap = std::max(regir_cell_sz * 2.0f, 0.1f);
+  const float3 regir_origin = math::floor(cam_loc / regir_snap + float3(0.5f)) * regir_snap;
+  data_buf_.camera_pos_pad = float4(cam_loc, 0.0f);
+  data_buf_.regir_center_cell = float4(regir_origin, regir_cell_sz);
   data_buf_.regir_onion_factors = float4(
       float(onion_num_layer_groups_), onion_cubic_root_factor_, onion_linear_factor_, 0.5f);
 
@@ -5927,20 +6248,8 @@ void PathTracingModule::render(draw::View &view,
     neeat_tile_gpu_size_ = needed_neeat;
   }
 
-  const size_t needed_regir_gi = use_regir ? size_t(PT_REGIR_GI_SLOTS) : 1u;
-  const bool regir_gi_alloc = (regir_gi_gpu_size_ != needed_regir_gi);
-  if (regir_gi_alloc) {
-    regir_gi_buf_.resize(needed_regir_gi);
-    regir_gi_buf_.clear_to_zero();
-    regir_gi_gpu_size_ = needed_regir_gi;
-  }
-
   data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), history_.frame_counter);
-  data_buf_.regir_counts = uint4(
-      use_regir ? onion_cell_count_ : 0u,
-      8u,
-      use_regir ? PT_REGIR_GI_CELLS : 0u,
-      0u);
+  data_buf_.regir_counts = uint4(use_regir ? onion_cell_count_ : 0u, 8u, 0u, 0u);
   data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
   const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
@@ -5959,7 +6268,9 @@ void PathTracingModule::render(draw::View &view,
   bool filter_direct = false;
   if (inst_.pipelines.needs_pt_components && !disable_nrd && !sigma_sun) {
     filter_direct = data_buf_.light_count > data_buf_.analytical_light_count ||
-                    (use_neeat && data_buf_.analytical_light_count - data_buf_.sun_light_count > 16);
+                    (use_neeat &&
+                     (data_buf_.light_domain_counts.y > PT_MAX_ENUM_SHADOWED_LIGHTS ||
+                      data_buf_.light_domain_counts.x > PT_MAX_ENUM_UNSHADOWED_LIGHTS));
     for (const LightRecord &light : lights_) {
       const int type = int(light.position_type.w);
       if (filter_direct || type == LA_AREA ||
@@ -5995,7 +6306,7 @@ void PathTracingModule::render(draw::View &view,
       (film_transparent ? PT_DATA_FLAG2_FILM_TRANSPARENT : 0u) |
       (has_shadow_catcher_ ? PT_DATA_FLAG2_HAS_SHADOW_CATCHER : 0u) |
       (has_light_linking_ ? PT_DATA_FLAG2_HAS_LIGHT_LINKING : 0u) |
-      (is_ref_preset ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u);
+      ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u);
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
                    (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
@@ -6068,7 +6379,10 @@ void PathTracingModule::render(draw::View &view,
   const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
   primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
 
-  data_buf_.pt_pad3 = (use_dlss_rr && !is_ref_preset) ? 3u : 4u;
+  /* Keep DLSS-RR / NRD input dense by default. Hidden 3/4 sparse sampling causes age-gated
+   * discontinuities under nonlinear reconstruction. */
+  data_buf_.pt_pad3 = 4u;
+  data_buf_.light_domain_counts.w = 0u;
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
   data_buf_.prev_world_to_view = history_.prev_world_to_view;
   data_buf_.prev_view_to_clip = history_.prev_view_to_clip;
@@ -6141,7 +6455,6 @@ void PathTracingModule::render(draw::View &view,
       neeat_resolve_pass_.bind_ssbo("light_bvh_buf", &light_bvh_buf_);
       neeat_resolve_pass_.bind_ssbo("light_bvh_indices_buf", &light_bvh_indices_buf_);
       neeat_resolve_pass_.bind_ssbo("regir_onion_buf", &regir_onion_buf_);
-      neeat_resolve_pass_.bind_ssbo("regir_gi_buf", &regir_gi_buf_);
       neeat_resolve_pass_.bind_tlas("scene_as", tlas_.get());
       neeat_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
       neeat_resolve_pass_.dispatch(int3((int(needed_neeat) + 63) / 64, 1, 1));
@@ -6149,7 +6462,7 @@ void PathTracingModule::render(draw::View &view,
       inst_.manager->submit(neeat_resolve_pass_, view);
     }
 
-    /* 2. 独立 W/4 x H/4 SHaRC + ReGIR GI 训练 Pass（完全脱离主渲染 Warp） */
+    /* 2. 独立 W/4 x H/4 SHaRC 训练 Pass（完全脱离主渲染 Warp） */
     gpu::RTDispatchBindings b = trace_bindings(use_dlss_rr);
 
 #ifdef WITH_EEVEE_PT_SER
@@ -6162,7 +6475,11 @@ void PathTracingModule::render(draw::View &view,
         ScopedTelemetrySample sh_tr_sample(inst_.telemetry, TelemetryStageId::PTSharcTrain);
         b.width = sharc_tw;
         b.height = sharc_th;
-        sharc_train_pipeline_->dispatch(b);
+        if (!sharc_train_pipeline_->dispatch(b)) {
+          inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT SHaRC training pass");
+          sharc_reset_pending_ = true;
+          return;
+        }
       }
       else {
         inst_.raytracing.report_hardware_shadow_error("failed to create the PT SHaRC pipeline");
@@ -6183,7 +6500,12 @@ void PathTracingModule::render(draw::View &view,
       b.height = uint32_t(trace_extent.y);
       if (pt_spp <= 1) {
         b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
-        active_rt->dispatch(b);
+        if (!active_rt->dispatch(b)) {
+          inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT trace pass");
+          invalidate_all_temporal_history();
+          rpte_px_size_ = 0;
+          return;
+        }
       }
       else {
         const uint base_sample_idx = data_buf_.sample_index;
@@ -6198,7 +6520,12 @@ void PathTracingModule::render(draw::View &view,
               1.0f / float(sub + 1), float(sub), float(pt_spp), (sub + 1 == pt_spp) ? 1.0f : 0.0f);
           sub_data_bufs_[sub]->push_update();
           b.pathtracing_data = static_cast<gpu::UniformBuf *>(*sub_data_bufs_[sub]);
-          active_rt->dispatch(b);
+          if (!active_rt->dispatch(b)) {
+            inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT trace pass");
+            invalidate_all_temporal_history();
+            rpte_px_size_ = 0;
+            return;
+          }
         }
         b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
       }
@@ -6227,7 +6554,8 @@ void PathTracingModule::render(draw::View &view,
           rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size);
       gpu::RTPipeline *p_res = get_rpte(
           rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
-      if (p_dup && p_tmp && p_spa && p_res) {
+      bool rpte_ok = (p_dup && p_tmp && p_spa && p_res);
+      if (rpte_ok) {
         gpu::RTDispatchBindings br = b;
         br.width = uint32_t(trace_extent.x);
         br.height = uint32_t(trace_extent.y);
@@ -6236,20 +6564,25 @@ void PathTracingModule::render(draw::View &view,
         /* 1. LDS 17x17 Duplication Map (16x16 workgroup) */
         br.wg_x = 16u;
         br.wg_y = 16u;
-        p_dup->dispatch(br);
+        rpte_ok = rpte_ok && p_dup->dispatch(br);
 
         /* 2. Temporal Hybrid Shift (Dual MV + DLSS-RR Stagnancy Decorrelation) */
         br.wg_x = 8u;
         br.wg_y = 8u;
-        p_tmp->dispatch(br);
+        rpte_ok = rpte_ok && p_tmp->dispatch(br);
 
         /* 3. Involution Paired Spatial Reuse (DLSS-RR: 2 张配对表, NRD: 3 张配对表) */
         br.depth = use_dlss_rr ? 2u : 3u;
-        p_spa->dispatch(br);
+        rpte_ok = rpte_ok && p_spa->dispatch(br);
 
         /* 4. Paired MIS Resolve + Vector Shading -> out_diffuse_img & 写回 rpte_res_prev */
         br.depth = 1u;
-        p_res->dispatch(br);
+        rpte_ok = rpte_ok && p_res->dispatch(br);
+      }
+      if (!rpte_ok) {
+        inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT ReSTIR pass");
+        restir_reset_pending_ = true;
+        rpte_px_size_ = 0;
       }
     }
 #endif
@@ -6510,7 +6843,10 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
     gpu::RTDispatchBindings bindings = trace_bindings(false);
     bindings.width = uint32_t(extent.x);
     bindings.height = uint32_t(extent.y);
-    pipeline->dispatch(bindings);
+    if (!pipeline->dispatch(bindings)) {
+      inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT refraction trace pass");
+      return;
+    }
   }
   /* Emission-only materials still need zero light channels and their own pass values. */
   resolve_components(view, false, layer);
@@ -6977,16 +7313,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   ensure_active_mat_textures();
   data_buf_.push_update();
 
-  const int slot = pt_shadow_dispatch_slot_;
-  pt_shadow_dispatch_slot_ = (pt_shadow_dispatch_slot_ + 1) % kShadowDispatchSlots;
-  auto &lights_buf = pt_shadow_lights_buf_[slot];
-  auto &header_buf = pt_shadow_header_buf_[slot];
-  lights_buf.resize(std::max<int64_t>(32, active_lights.size()));
-  for (int i = 0; i < active_lights.size(); i++) {
-    lights_buf[i] = active_lights[i];
-  }
-  lights_buf.push_update();
-
   gpu::Texture *prepass_normal = (from_prepass && !inst_.pipelines.has_raycast) ?
                                      inst_.render_buffers.prepass_normal_tx.gpu_texture() :
                                      nullptr;
@@ -7018,7 +7344,7 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                          (use_receiver_mask ? (1u << 6u) : 0u) |
                          (capture_tint ? (1u << 7u) : 0u);
 
-  PTShadowPassHeader &hdr = header_buf[0];
+  PTShadowPassHeader hdr = {};
   hdr.viewinv = view.viewinv();
   hdr.wininv = view.wininv();
   hdr.resolution_receiver = int4(extent.x, extent.y, receiver_source, int(active_lights.size()));
@@ -7039,7 +7365,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
     hdr.tint_rect = int4(0);
     hdr.tint_params = uint4(0u);
   }
-  header_buf.push_update();
 
   gpu::StorageBuf *world_sun_buf = inst_.lights.culled_lights_for_shadows();
   gpu::StorageBuf *surf_buf = (enabled_ && surface_samples_.size() > 0) ?
@@ -7058,8 +7383,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
       primitive_buf_,
       material_buf_,
       dummy_u32,
-      header_buf,
-      lights_buf,
+      dummy_u32, /* inline shadow header (binding 6) */
+      dummy_u32, /* inline shadow lights (binding 7) */
       tri_aux_buf_,
       world_sun_buf ? world_sun_buf : dummy_u32,
       bounds_buf,
@@ -7075,6 +7400,13 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
       dummy_u32,
       surf_buf,
   };
+  b.inline_ssbos.append({4u, &hdr, sizeof(hdr)});
+  if (!active_lights.is_empty()) {
+    b.inline_ssbos.append(
+        {5u, active_lights.data(), size_t(active_lights.size()) * sizeof(PTShadowLightRecord)});
+  }
+  /* Only bindings 13, 15, and 32 are written in pt_hardware_shadows.slang; bindings 6 & 7 are RO. */
+  b.rw_ssbo_binding_mask = (1ULL << 13u) | (1ULL << 15u) | (1ULL << 32u);
   b.samplers = {
       hit_receiver ? hit_world_pos_tx :
                      (depth_tx ? depth_tx : pt_shadow_dummy_2d_tx_.gpu_texture()),
@@ -7100,8 +7432,7 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   b.width = uint32_t(max_w);
   b.height = uint32_t(max_h);
   b.depth = uint32_t(active_lights.size());
-  rt_shadow_pipeline_->dispatch(b);
-  return true;
+  return rt_shadow_pipeline_->dispatch(b);
 #endif
 }
 

@@ -206,11 +206,9 @@ static LightShaderDependency light_shader_node_dependency_get(const bNodeTree &n
   if (node.flag & NODE_MUTED) {
     return LightShaderDependency::PointDependent;
   }
-  if (visited.contains(&node)) {
-    return LightShaderDependency::Uniform;
-  }
-  visited.add(&node);
-
+  /* Evaluate output-socket-dependent Light Shader Info nodes BEFORE checking `visited`,
+   * otherwise visiting a Uniform output (e.g. Default Intensity) first would mask a
+   * PointDependent output (e.g. Distance) from the same node. */
   if (node.type_legacy == SH_NODE_EEVEE_LIGHT_SHADER_INFO) {
     if (from_socket == nullptr) {
       return LightShaderDependency::PointDependent;
@@ -233,6 +231,10 @@ static LightShaderDependency light_shader_node_dependency_get(const bNodeTree &n
     }
     return LightShaderDependency::PointDependent;
   }
+  if (visited.contains(&node)) {
+    return LightShaderDependency::Uniform;
+  }
+  visited.add(&node);
 
   if (node.type_legacy == NODE_REROUTE) {
     const bNodeSocket *input_socket = node.inputs.first();

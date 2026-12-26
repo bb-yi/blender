@@ -34,7 +34,18 @@ VKContext::VKContext(GHOST_IWindow *ghost_window, GHOST_IContext *ghost_context)
                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                                       0.8f))
+                                       0.8f)),
+      rt_ssbo_upload_pool(VKBufferPool(
+          "RTSSBOUploads",
+          256 * 1024,
+          std::max<VkDeviceSize>(16,
+                                 VKBackend::get()
+                                     .device.physical_device_properties_get()
+                                     .limits.minStorageBufferOffsetAlignment),
+          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+          VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+          0.8f))
 {
   ghost_window_ = ghost_window;
   ghost_context_ = ghost_context;
@@ -183,8 +194,10 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
   VKDevice &device = VKBackend::get().device;
   if (!device.submission_failed()) {
     push_constants_pool.ensure_uploaded();
+    rt_ssbo_upload_pool.ensure_uploaded();
   }
   push_constants_pool.discard();
+  rt_ssbo_upload_pool.discard();
   if (!device.submission_failed()) {
     descriptor_set_get().upload_descriptor_sets();
   }
@@ -254,6 +267,14 @@ void VKContext::memory_statistics_get(int *r_total_mem_kb, int *r_free_mem_kb)
 VKDescriptorPools &VKContext::descriptor_pools_get()
 {
   return thread_data_.value().get().descriptor_pools;
+}
+
+VKDescriptorPools &VKContext::rt_descriptor_pools_get(uint32_t max_sets,
+                                                       Span<VkDescriptorPoolSize> pool_sizes)
+{
+  VKDescriptorPools &pools = thread_data_.value().get().rt_descriptor_pools;
+  pools.init_custom(VKBackend::get().device, max_sets, pool_sizes);
+  return pools;
 }
 
 VKDescriptorSetTracker &VKContext::descriptor_set_get()

@@ -49,12 +49,17 @@ class VKDescriptorPools {
   Vector<VkDescriptorPool> recycled_pools_;
   /** Active descriptor pool. Should always be a valid handle. */
   VkDescriptorPool vk_descriptor_pool_ = VK_NULL_HANDLE;
+  uint32_t max_sets_ = POOL_SIZE_DESCRIPTOR_SETS;
+  Vector<VkDescriptorPoolSize> custom_pool_sizes_;
   Mutex mutex_;
 
  public:
   ~VKDescriptorPools();
 
   void init(const VKDevice &vk_device);
+  void init_custom(const VKDevice &vk_device,
+                   uint32_t max_sets,
+                   Span<VkDescriptorPoolSize> pool_sizes);
 
   /**
    * Allocate a new descriptor set.
@@ -73,5 +78,7 @@ class VKDescriptorPools {
   void add_new_pool(const VKDevice &device);
   void discard_active_pool(VKContext &vk_context);
   void ensure_pool(const VKDevice &device);
+  VkDescriptorSet allocate_internal(const VkDescriptorSetLayout descriptor_set_layout,
+                                    bool allow_retry);
 };
 }  // namespace blender::gpu

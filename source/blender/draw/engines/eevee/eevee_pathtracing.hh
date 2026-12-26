@@ -144,6 +144,28 @@ template<typename T> class PTDeviceStorageBuffer : NonMovable, NonCopyable {
   }
 };
 
+struct RptePersistentHistory {
+  std::unique_ptr<PTDeviceStorageBuffer<PtRestirReservoir>> prev_reservoirs;
+  std::unique_ptr<PTDeviceStorageBuffer<uint4>> prev_geometry;
+  size_t px_size = 0;
+  bool valid = false;
+
+  void reset()
+  {
+    prev_reservoirs.reset();
+    prev_geometry.reset();
+    px_size = 0;
+    valid = false;
+  }
+
+  bool matches(size_t needed) const
+  {
+    return valid && px_size == needed && prev_reservoirs && prev_geometry &&
+           size_t(prev_reservoirs->size()) == needed &&
+           size_t(prev_geometry->size()) == needed;
+  }
+};
+
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
  * Scene geometry, sampling buffers and film accumulation belong to the current instance. */
 struct PathTracingHistory {
@@ -155,9 +177,7 @@ struct PathTracingHistory {
   float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);
   bool has_cam_pose = false;
   std::unique_ptr<PTDeviceStorageBuffer<SharcSlot>> persisted_sharc_buf;
-  std::unique_ptr<PTDeviceStorageBuffer<PtRestirReservoir>> persisted_rpte_prev_buf;
-  std::unique_ptr<PTDeviceStorageBuffer<uint4>> persisted_rpte_temporal_buf;
-  size_t persisted_rpte_px_size = 0;
+  RptePersistentHistory persisted_rpte;
   Map<draw::ObjectKey, float4x4> prev_object_to_world;
   /* Independent of EEVEE's looping viewport sample index. */
   uint frame_counter = 0;
@@ -297,6 +317,7 @@ class PathTracingModule {
   draw::StorageArrayBuffer<MaterialRecord, 1> material_buf_{"PathTracingMaterialBuf"};
   draw::StorageArrayBuffer<LightRecord, 1> light_buf_{"PathTracingLightBuf"};
   DeviceStorageBuffer<PathTracingAux> aux_buf_{"PathTracingAuxBuf"};
+  DeviceStorageBuffer<PrimarySurfaceRecord> primary_surface_buf_{"PathTracingPrimarySurfaceBuf"};
   size_t aux_buf_gpu_size_ = 0;
 
   DeviceStorageBuffer<TriAuxRecord> tri_aux_buf_{"PathTracingTriAuxBuf"};
@@ -378,12 +399,10 @@ class PathTracingModule {
   DeviceStorageBuffer<SharcScratchNode> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
   size_t sharc_scratch_gpu_size_ = 0;
 
-  /* ReGIR 1.3 Onion 360° 洋葱直接光网格 + 世界空间 ReGIR GI 多热点间接引导 */
+  /* ReGIR 1.3 Onion 360° 洋葱直接光网格 */
   draw::StorageArrayBuffer<NEEATTileSlot, 1> neeat_tile_buf_{"PathTracingNEEATTileBuf"};
   draw::StorageArrayBuffer<float4, 1> regir_onion_buf_{"PathTracingReGIROnionBuf"};
-  DeviceStorageBuffer<ReGIRGISlot> regir_gi_buf_{"PathTracingReGIRGIBuf"};
   size_t neeat_tile_gpu_size_ = 0;
-  size_t regir_gi_gpu_size_ = 0;
   uint onion_cell_count_ = 0;
   float prev_onion_cell_size_ = -1.0f;
   float onion_cubic_root_factor_ = 0.0f;
@@ -400,12 +419,6 @@ class PathTracingModule {
   gpu::RTPipeline *rt_simple_vol_pipeline_ = nullptr;
   gpu::RTPipeline *rt_shadow_pipeline_ = nullptr;
   std::unique_ptr<draw::UniformBuffer<PathTracingData>> sub_data_bufs_[16];
-  static constexpr int kShadowDispatchSlots = 4;
-  draw::StorageArrayBuffer<PTShadowPassHeader, 1> pt_shadow_header_buf_[kShadowDispatchSlots] = {
-      {"PTShadowHeader0"}, {"PTShadowHeader1"}, {"PTShadowHeader2"}, {"PTShadowHeader3"}};
-  draw::StorageArrayBuffer<PTShadowLightRecord, 32> pt_shadow_lights_buf_[kShadowDispatchSlots] = {
-      {"PTShadowLights0"}, {"PTShadowLights1"}, {"PTShadowLights2"}, {"PTShadowLights3"}};
-  int pt_shadow_dispatch_slot_ = 0;
   draw::StorageArrayBuffer<uint32_t, 4> pt_shadow_alpha_buf_{"PTShadowAlphaBuf"};
   bool pt_shadow_has_alpha_ = false;
   bool pt_shadow_has_hidden_ = false;
@@ -479,10 +492,13 @@ class PathTracingModule {
     float3 bmax;
     float3 centroid;
     float3 axis;
+    float theta_o;
+    float theta_e;
     float flux;
     uint light_index;
   };
-  Vector<LocalLightBounds> local_light_bounds_;
+  Vector<LocalLightBounds> local_unshadowed_bounds_;
+  Vector<LocalLightBounds> local_shadowed_bounds_;
 
   Vector<InstanceRecord> instances_;
   Vector<MaterialRecord> materials_;
@@ -776,6 +792,8 @@ class PathTracingModule {
   }
 
  private:
+  void invalidate_all_temporal_history();
+  void invalidate_lighting_history();
   bool denoise_enabled() const;
   void retire_gpu_resources_tick();
   bool sync_acceleration_structure();
@@ -800,8 +818,11 @@ class PathTracingModule {
   void evaluate_surfaces(draw::View &view);
   void light_sync(draw::ObjectRef &ob_ref);
   void curves_sync(draw::ObjectRef &ob_ref);
-  void build_light_bvh();
-  uint build_light_bvh_recursive(int start, int end);
+  void build_light_bvh(Span<LocalLightBounds> mesh_bounds);
+  uint build_light_bvh_recursive(MutableSpan<LocalLightBounds> bounds,
+                                 int start,
+                                 int end,
+                                 int depth = 0);
   void ensure_active_mat_textures();
   void ensure_shadow_pipeline(bool wait_ready);
   void dump_materials() const;

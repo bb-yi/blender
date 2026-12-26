@@ -104,6 +104,8 @@ class Film {
   Texture cryptomatte_tx_;
   /** Combined "Color" buffer. Double buffered to allow re-projection. */
   SwapChain<Texture, 2> combined_tx_;
+  /** Single-buffer authoritative RGBA32F accumulator used only in PT linear integration mode. */
+  Texture combined_linear_tx_ = {"combined_linear_tx"};
   /** Final public Combined result for display and pass access. */
   Texture combined_output_tx_ = {"combined_output_tx"};
   /** Weight buffers. Double buffered to allow updating it during accumulation. */
@@ -131,6 +133,14 @@ class Film {
   bool pre_fx_alias_combined_ = false;
   PassCategory enabled_categories_ = PassCategory(0);
   bool use_reprojection_ = false;
+  FilmAccumulationMode accumulation_mode_ = FILM_ACCUM_RASTER;
+  FilmAccumulationMode prev_accumulation_mode_ = FILM_ACCUM_RASTER;
+  bool pt_linear_fp32_ = false;
+  bool history_valid_ = false;
+  uint64_t accepted_samples_ = 0;
+  bool dlss5_modified_combined_output_ = false;
+  float2 frozen_sample_jitter_ = float2(0.0f);
+  bool sample_jitter_frozen_ = false;
   bool is_valid_render_extent_ = true;
   uint64_t native_postfx_outputs_hash_ = 0;
   /** Cached value for `render_extent_get`, to avoid computing on every call. */
@@ -248,9 +258,14 @@ class Film {
   void discard_history()
   {
     data_.use_history = false;
+    history_valid_ = false;
+    accepted_samples_ = 0;
+    dlss5_modified_combined_output_ = false;
   }
 
   float2 pixel_jitter_get() const;
+  float2 freeze_sample_jitter();
+  void clear_frozen_sample_jitter();
 
   float background_opacity_get() const
   {
@@ -470,6 +485,8 @@ class Film {
   void sync_mist();
 
   void init_pass(PassSimple &pass, gpu::Shader *sh);
+  void update_accumulation_policy();
+  void sync_passes();
 };
 
 /** \} */

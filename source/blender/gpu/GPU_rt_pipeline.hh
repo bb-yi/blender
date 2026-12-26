@@ -30,6 +30,17 @@ struct RTDispatchBindings {
   /* binding 38..43: 3D 体积采样器 (atlas, indirection, lpv_r, lpv_g, lpv_b, vel_atlas) */
   Vector<Texture *, 6> volume_samplers;
   Texture *dummy_3d_texture = nullptr;
+  /* Inline read-only SSBO slices allocated from the submission-scoped upload pool.
+   * When present for an ssbo_index, overrides the corresponding ssbos[] slot cleanly. */
+  struct RTInlineBuffer {
+    uint32_t ssbo_index = 0;
+    const void *data = nullptr;
+    size_t size_in_bytes = 0;
+  };
+  Vector<RTInlineBuffer, 4> inline_ssbos;
+  /* Explicit bitmask of VkDescriptorSet binding numbers written by the shader.
+   * 0 selects the default PT trace-pass RW binding mask. */
+  uint64_t rw_ssbo_binding_mask = 0;
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t depth = 1;
@@ -41,7 +52,7 @@ class RTPipeline {
  public:
   virtual ~RTPipeline() = default;
   virtual bool is_valid() const = 0;
-  virtual void dispatch(const RTDispatchBindings &bindings) = 0;
+  virtual bool dispatch(const RTDispatchBindings &bindings) = 0;
 };
 
 RTPipeline *GPU_rt_pipeline_create(const char *name,

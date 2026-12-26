@@ -32,11 +32,7 @@ class VKRTComputePipelineCache {
 };
 
 class VKRTPipeline : public RTPipeline {
-  static constexpr uint32_t kRingSize = 32;
-
   std::shared_ptr<VKRTProgram> program_;
-  VkDescriptorPool vk_desc_pool_ = VK_NULL_HANDLE;
-  VkDescriptorSet vk_desc_sets_[kRingSize] = {};
 
   VKBuffer sbt_buffer_;
   VkStridedDeviceAddressRegionKHR raygen_region_ = {};
@@ -48,11 +44,8 @@ class VKRTPipeline : public RTPipeline {
   PFN_vkGetRayTracingShaderGroupHandlesKHR pfn_get_group_handles_ = nullptr;
   PFN_vkCmdTraceRaysKHR pfn_cmd_trace_rays_ = nullptr;
 
-  uint32_t ring_index_ = 0;
   bool is_compute_ = false;
   bool valid_ = false;
-
-  bool init_descriptors();
 
  public:
   VKRTPipeline(const char *name,
@@ -63,7 +56,7 @@ class VKRTPipeline : public RTPipeline {
   ~VKRTPipeline() override;
 
   bool is_valid() const override { return valid_; }
-  void dispatch(const RTDispatchBindings &bindings) override;
+  bool dispatch(const RTDispatchBindings &bindings) override;
 };
 
 }  // namespace blender::gpu

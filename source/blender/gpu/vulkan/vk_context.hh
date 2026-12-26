@@ -77,6 +77,7 @@ class VKContext : public Context, NonCopyable {
  public:
   VKDiscardPool discard_pool;
   VKBufferPool push_constants_pool;
+  VKBufferPool rt_ssbo_upload_pool;
 
   const render_graph::VKRenderGraph &render_graph() const
   {
@@ -154,6 +155,8 @@ class VKContext : public Context, NonCopyable {
   }
 
   VKDescriptorPools &descriptor_pools_get();
+  VKDescriptorPools &rt_descriptor_pools_get(uint32_t max_sets,
+                                               Span<VkDescriptorPoolSize> pool_sizes);
   VKDescriptorSetTracker &descriptor_set_get();
   VKStateManager &state_manager_get() const;
 

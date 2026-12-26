@@ -80,13 +80,29 @@
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
 
-#define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~48MB VRAM) */
+#define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~80MB VRAM) */
+#define PT_SHARC_KEY_EMPTY 0u
+#define PT_SHARC_KEY_TOMBSTONE 0xFFFFFFFFu
+#define PT_LIGHT_BVH_MAX_DEPTH 24
 #define PT_REGIR_CAPACITY (1u << 12u)    /* 4,096 ReGIR 1.3 Onion cells (~0.6MB VRAM) */
-#define PT_REGIR_GI_CELLS (1u << 13u)    /* 8,192 World ReGIR GI cells */
-#define PT_REGIR_GI_SLOTS (PT_REGIR_GI_CELLS * 4u) /* 32,768 GI hotspot slots (~1.5MB VRAM) */
 #define PT_ONION_DETAIL_LAYERS 4
 #define PT_ONION_COVERAGE_LAYERS 14
 #define PT_ONION_BUF_FLOAT4_COUNT 76     /* 8 LayerGroups * 3 + 52 Rings * 1 */
+
+/* Light classification flags (LightRecord::light_flags). */
+#define PT_LIGHT_FLAG_SURFACE_DIFFUSE  (1u << 0u)
+#define PT_LIGHT_FLAG_SURFACE_SPECULAR (1u << 1u)
+#define PT_LIGHT_FLAG_VOLUME           (1u << 2u)
+#define PT_LIGHT_FLAG_CASTS_SHADOW     (1u << 3u)
+#define PT_LIGHT_FLAG_POINT_DEPENDENT  (1u << 4u)
+#define PT_LIGHT_FLAG_UNIFORM_NODE     (1u << 5u)
+#define PT_LIGHT_FLAG_HAS_CUTOFF       (1u << 6u)
+#define PT_LIGHT_FLAG_AREA             (1u << 7u)
+#define PT_LIGHT_FLAG_MESH             (1u << 8u)
+
+#define PT_BVH_ROOT_INVALID 0xFFFFFFFFu
+#define PT_MAX_ENUM_UNSHADOWED_LIGHTS 64u
+#define PT_MAX_ENUM_SHADOWED_LIGHTS 24u
 
 #ifndef GPU_SHADER
 namespace blender::eevee {
@@ -137,14 +153,18 @@ struct [[host_shared]] PathTracingData {
   float4 world_caustic_dir;  /* xyz = dir TO HDRI hotspot, w = enabled (1/0) */
   float4 world_caustic_flux; /* rgb = directional excess irradiance (W/m^2), a = 0 */
   float4 sharc_auto_params;  /* x = auto_scene_scale, y = has_env_cdf (1/0), z = 64, w = 32 */
-  float4 regir_center_cell;  /* xyz = onion center (cam_pos), w = cell_size */
+  float4 regir_center_cell;  /* xyz = world-snapped onion origin, w = cell_size */
   float4 regir_onion_factors;/* x = numLayerGroups, y = cubicRootFactor, z = linearFactor, w = samplingJitter */
-  uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = gi_cell_count, w = gi_flags */
+  uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = reserved (0), w = reserved (0) */
   float4 vol_lpv_min_voxel;  /* xyz = LPV 世界原点(按体素对齐), w = lpv_voxel_size */
   uint4  vol_lpv_dims_count; /* xyz = LPV 分辨率 (64,64,64), w = vdb_grid_count (>0 才走 VDB 路径) */
   float4 vol_atlas_inv_size; /* xyz = 1.0 / brick_atlas_tex_dims, w = 10.0 */
   uint4  vol_lpv_params;     /* x = lpv_prop_steps, y = has_lpv (0/1), z = unbiased_ms (0/1), w = pad */
   float4 sub_sample_params;  /* x = blend_weight (1/(sub+1)), y = sub_index, z = spp_count, w = is_last_sub (1.0 on final sub-sample) */
+  uint4  light_bvh_roots;    /* x=primary_ris, y=all_surface, z=mesh, w=regir (PT_BVH_ROOT_INVALID = none) */
+  uint4  light_domain_counts;/* x=local_unshadowed, y=local_shadowed, z=surface_local_analytic, w=rr_sparse_mode (0=dense) */
+  float4 light_bvh_fluxes;   /* x=primary_ris_flux, y=all_surface_flux, z=mesh_flux, w=regir_flux */
+  float4 camera_pos_pad;     /* xyz=true main_view.location(), w=0 */
 };
 
 struct [[host_shared]] PTShadowPassHeader {
@@ -280,7 +300,8 @@ struct [[host_shared]] LightRecord {
   int shader_slot; /* Same encoding as LightShaderEvalData, before light culling. */
   float shader_inv_sqr_range;
   uint2 excluded_light_sets;
-  uint2 _pad_light_link;
+  uint light_flags;
+  uint _pad_light_link;
 };
 
 struct [[host_shared]] LightBVHNode {
@@ -294,9 +315,13 @@ struct [[host_shared]] LightBVHNode {
 };
 
 struct [[host_shared]] NEEATTileSlot {
-  /* Uniformly sample these eight slots. Repeated IDs contribute to the conditional PMF. */
-  uint4 cand_lights0;   /* 8 个蓄水池槽位灯 ID (0..3) */
+  /* Discrete proposal over the eight reservoir slots with stored cell-center BVH PDFs. */
+  uint4 cand_lights0;   /* 8 reservoir slot light IDs (0..3) */
   uint4 cand_lights1;   /* (4..7) */
+  float4 cand_probs0;   /* Exact discrete draw PMF p_cell(slot) for slots 0..3 (sum=1 if valid, else 0) */
+  float4 cand_probs1;   /* (4..7) */
+  float4 cand_bvh_pdf0; /* Exact Light BVH PDF at cell center for slots 0..3 */
+  float4 cand_bvh_pdf1; /* (4..7) */
 };
 
 struct [[host_shared]] VolumeRecord {
@@ -329,13 +354,11 @@ struct [[host_shared]] RestirGIReservoir {
   uint4 meta;     /* x = pack(n0), y = pack(n1), z = floatBitsToUint(M), w = pack(vol_tr) */
 };
 
-struct [[host_shared]] ReGIRGISlot {
-  uint key_lo;    /* 世界空间 3D 单元格哈希低 32 位 (0 = 空槽) */
-  uint key_hi;    /* 哈希高 32 位 */
-  uint age;       /* 上次更新帧号 */
-  uint norm_pk;   /* unorm10x3 压缩的 x1 法线; bit 31 = 有效标志 */
-  float4 x1_luma; /* xyz = 弹射-1 世界命中点 x1, w = 入射辐射度亮度 luma */
-  float4 rad_w;   /* xyz = x1 入射辐射度(预保留), w = 置信/采样计数 */
+struct [[host_shared]] PrimarySurfaceRecord {
+  float4 disocc_age_flags_pad; /* x=prev_disoccluded, y=hist_age, z=npr_pixel_flags, w=0 */
+  float4 sss_params;           /* rgb=sss_radius*(0.25/PI), a=sss_weight */
+  float4 npr_direct_inst;      /* rgb=npr_direct_rad, a=snapped_inst_id (or -1) */
+  int4 src_px_prim_pad;        /* xy=actual gbuf_unpack src_px, z=snapped_prim_idx (or -1), w=valid_surface (1/0) */
 };
 
 /* ReSTIR PT Enhanced (48B AOS Reservoir, Novum 44B 布局 + 16B 对齐尾槽) */

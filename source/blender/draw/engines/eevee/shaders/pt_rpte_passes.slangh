@@ -343,11 +343,13 @@ void pt_rpte_temporal_main(uint2 px)
   float curr_cam_d = pos_t.w;
   uint curr_mid = curr_r.tail.w & 0x00FFFFFFu;
 
+  float2 full_res_f = float2(max(pt.pt_pad1, res.x), max(pt.pt_pad2, res.y));
+  float2 trace_jitter_delta = (pt.prev_jitter - pt.curr_jitter) * (float2(res) / full_res_f);
   int2 hist_px = int2(-1, -1);
   bool found_hist = false;
   [loop] for (int mv_try = 0; mv_try < 2; mv_try++) {
     float2 mv_use = (mv_try == 0) ? motion.xy : pt_unpack_half2_u32(rpte_dual_mv_buf[self_idx]);
-    int2 cand_px = int2(round(float2(px) + float2(mv_use.x, -mv_use.y)));
+    int2 cand_px = int2(round(float2(px) + trace_jitter_delta + float2(mv_use.x, -mv_use.y)));
     if (cand_px.x < 0 || cand_px.y < 0 || cand_px.x >= int(res.x) || cand_px.y >= int(res.y)) {
       continue;
     }

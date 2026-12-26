@@ -23,7 +23,8 @@ class VKBufferPool {
    */
   Vector<std::unique_ptr<VKBuffer>> buffers_;
   StringRefNull name_;
-  VkDeviceSize buffer_offset_;
+  VkDeviceSize buffer_offset_ = 0;
+  VkDeviceSize used_size_ = 0;
   VkDeviceSize default_buffer_size_;
   VkDeviceSize alignment_;
   Vector<uint8_t> data_;

@@ -171,6 +171,7 @@ class VKThreadData : public NonCopyable, NonMovable {
   /** Thread ID this instance belongs to. */
   pthread_t thread_id;
   VKDescriptorPools descriptor_pools;
+  VKDescriptorPools rt_descriptor_pools;
   VKDescriptorSetTracker descriptor_set;
 
   /**

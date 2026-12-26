@@ -269,6 +269,8 @@ struct VKRTProgram {
   VkDescriptorSetLayout vk_desc_layout = VK_NULL_HANDLE;
   VkSampler vk_linear_sampler = VK_NULL_HANDLE;
   VkSampler vk_clamp_sampler = VK_NULL_HANDLE;
+  Vector<VkDescriptorPoolSize> pool_sizes_per_page;
+  static constexpr uint32_t kRTSetsPerPage = 32;
 
   VKRTProgram(VKDevice &device, const char *name, Span<uint32_t> spv)
       : device(device),
@@ -357,6 +359,21 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
   }
 
+  pool_sizes_per_page.clear();
+  for (const VkDescriptorSetLayoutBinding &lb : layout_bindings) {
+    bool merged = false;
+    for (VkDescriptorPoolSize &ps : pool_sizes_per_page) {
+      if (ps.type == lb.descriptorType) {
+        ps.descriptorCount += lb.descriptorCount * kRTSetsPerPage;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      pool_sizes_per_page.append({lb.descriptorType, lb.descriptorCount * kRTSetsPerPage});
+    }
+  }
+
   VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl_ci.bindingCount = uint32_t(layout_bindings.size());
   dsl_ci.pBindings = layout_bindings.data();
@@ -371,39 +388,6 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   pl_ci.pSetLayouts = &vk_desc_layout;
   return device.functions.vkCreatePipelineLayout(vk_dev, &pl_ci, nullptr, &vk_pipeline_layout) ==
          VK_SUCCESS;
-}
-
-bool VKRTPipeline::init_descriptors()
-{
-  VKDevice &device = program_->device;
-  VkDevice vk_dev = device.vk_handle();
-
-  /* 3. 描述符环形池 */
-  VkDescriptorPoolSize pool_sizes[] = {
-      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 27},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (15 + kMaxMatTextures)},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 11},
-  };
-  VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dp_ci.maxSets = kRingSize;
-  dp_ci.poolSizeCount = uint32_t(std::size(pool_sizes));
-  dp_ci.pPoolSizes = pool_sizes;
-  if (device.functions.vkCreateDescriptorPool(vk_dev, &dp_ci, nullptr, &vk_desc_pool_) !=
-      VK_SUCCESS)
-  {
-    return false;
-  }
-  VkDescriptorSetLayout layouts[kRingSize];
-  for (uint32_t i = 0; i < kRingSize; i++) {
-    layouts[i] = program_->vk_desc_layout;
-  }
-  VkDescriptorSetAllocateInfo ds_ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ds_ai.descriptorPool = vk_desc_pool_;
-  ds_ai.descriptorSetCount = kRingSize;
-  ds_ai.pSetLayouts = layouts;
-  return device.functions.vkAllocateDescriptorSets(vk_dev, &ds_ai, vk_desc_sets_) == VK_SUCCESS;
 }
 
 void VKRTProgram::compile_compute()
@@ -642,7 +626,7 @@ VKRTPipeline::VKRTPipeline(const char *name, Span<uint32_t> compute_spv)
   }
   program_ = VKBackend::get().rt_compute_pipelines.acquire(name, compute_spv, false);
   is_compute_ = true;
-  valid_ = program_->vk_pipeline != VK_NULL_HANDLE && init_descriptors();
+  valid_ = program_ != nullptr && program_->vk_pipeline != VK_NULL_HANDLE;
 }
 
 /* ---- RT (ray tracing pipeline) 构造 ---- */
@@ -669,7 +653,7 @@ VKRTPipeline::VKRTPipeline(const char *name,
 
   program_ = VKBackend::get().rt_compute_pipelines.acquire_rt(
       name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt_pipelines_);
-  if (!program_ || program_->vk_pipeline == VK_NULL_HANDLE || !init_descriptors()) {
+  if (!program_ || program_->vk_pipeline == VK_NULL_HANDLE) {
     return;
   }
 
@@ -714,32 +698,40 @@ VKRTPipeline::VKRTPipeline(const char *name,
 
 VKRTPipeline::~VKRTPipeline()
 {
-  VKDevice &device = VKBackend::get().device;
-  VkDevice vk_dev = device.vk_handle();
-  if (vk_dev != VK_NULL_HANDLE) {
-    GPU_finish();
-    device.functions.vkDestroyDescriptorPool(vk_dev, vk_desc_pool_, nullptr);
-  }
   if (sbt_buffer_.is_allocated()) {
+    VKDevice &device = VKBackend::get().device;
+    if (device.vk_handle() != VK_NULL_HANDLE) {
+      GPU_finish();
+    }
     sbt_buffer_.free();
   }
 }
 
-void VKRTPipeline::dispatch(const RTDispatchBindings &b)
+bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
 {
-  if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
+  if (b.width == 0 || b.height == 0) {
+    return true;
+  }
+  if (!valid_ || !b.tlas || !b.pathtracing_data ||
       b.ssbos.size() > 27 || b.samplers.size() > 9 || b.storage_images.size() > 11)
   {
-    return;
+    return false;
   }
   VKDevice &device = VKBackend::get().device;
   VKContext *context = VKContext::get();
   if (!context) {
-    return;
+    return false;
   }
 
-  const VkDescriptorSet dst_set = vk_desc_sets_[ring_index_];
-  ring_index_ = (ring_index_ + 1u) % kRingSize;
+  /* Allocate one immutable descriptor set per dispatch from the timeline-recycled RT pool page.
+   * Never reuse a ring slot that may still be pending inside an unsubmitted RenderGraph. */
+  const VkDescriptorSet dst_set = context->rt_descriptor_pools_get(
+      VKRTProgram::kRTSetsPerPage, program_->pool_sizes_per_page).allocate(program_->vk_desc_layout);
+  if (dst_set == VK_NULL_HANDLE) {
+    fprintf(stderr, "VKRTPipeline::dispatch: failed to allocate RT descriptor set for '%s'\n",
+            program_->name.c_str());
+    return false;
+  }
 
   /* 写入当前帧描述符与 RenderGraph 图像访问记录 */
   Vector<VkWriteDescriptorSet> writes;
@@ -773,21 +765,49 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
     writes.append(w);
   }
 
+  constexpr uint64_t kDefaultTraceRwMask = (1ULL << 6u) | (1ULL << 7u) | (1ULL << 9u) |
+                                             (1ULL << 13u) | (1ULL << 15u) | (1ULL << 32u) |
+                                             (1ULL << 49u) | (1ULL << 50u) | (1ULL << 51u) |
+                                             (1ULL << 52u) | (1ULL << 53u) | (1ULL << 55u);
+  const uint64_t rw_mask = (b.rw_ssbo_binding_mask != 0) ? b.rw_ssbo_binding_mask :
+                                                           kDefaultTraceRwMask;
   Vector<VkDescriptorBufferInfo> ssbo_infos(b.ssbos.size());
   for (int i = 0; i < b.ssbos.size(); i++) {
-    VKStorageBuffer *vk_ssbo = unwrap(b.ssbos[i]);
-    vk_ssbo->ensure_allocated();
-    ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
     w.dstBinding = (i < 14) ? uint32_t(2 + i) :
                    ((i < 20) ? uint32_t(32 + (i - 14)) : uint32_t(49 + (i - 20)));
-    /* RWStructuredBuffer slots in pt_trace_core.slangh, shared by training and tracing. */
-    VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
-    if (ELEM(w.dstBinding, 6u, 7u, 9u, 13u, 15u, 32u, 35u, 49u, 50u, 51u, 52u, 53u, 55u)) {
-      access |= VK_ACCESS_SHADER_WRITE_BIT;
+    const RTDispatchBindings::RTInlineBuffer *inline_buf = nullptr;
+    for (const auto &ib : b.inline_ssbos) {
+      if (ib.ssbo_index == uint32_t(i) && ib.data != nullptr && ib.size_in_bytes > 0) {
+        inline_buf = &ib;
+        break;
+      }
     }
-    access_info.buffers.append({vk_ssbo->resource(), access});
+    if (inline_buf != nullptr) {
+      const Span<uint8_t> bytes(static_cast<const uint8_t *>(inline_buf->data),
+                                int64_t(inline_buf->size_in_bytes));
+      const VKBufferWithOffset slice = context->rt_ssbo_upload_pool.append(bytes);
+      if (slice.buffer.vk_handle == VK_NULL_HANDLE) {
+        fprintf(stderr,
+                "VKRTPipeline::dispatch: failed to allocate inline SSBO slice for '%s'\n",
+                program_->name.c_str());
+        return false;
+      }
+      ssbo_infos[i] = {
+          slice.buffer.vk_handle, slice.offset, VkDeviceSize(inline_buf->size_in_bytes)};
+      access_info.buffers.append({slice.buffer, VK_ACCESS_SHADER_READ_BIT});
+    }
+    else {
+      VKStorageBuffer *vk_ssbo = unwrap(b.ssbos[i]);
+      vk_ssbo->ensure_allocated();
+      ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
+      VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
+      if (w.dstBinding < 64u && (rw_mask & (1ULL << w.dstBinding)) != 0) {
+        access |= VK_ACCESS_SHADER_WRITE_BIT;
+      }
+      access_info.buffers.append({vk_ssbo->resource(), access});
+    }
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     w.pBufferInfo = &ssbo_infos[i];
@@ -922,6 +942,7 @@ void VKRTPipeline::dispatch(const RTDispatchBindings &b)
   ci.rt_node.free_fn = rt_free_payload;
   ci.rt_node.user_data = payload;
   context->render_graph().add_node(ci);
+  return true;
 }
 
 RTPipeline *GPU_rt_pipeline_create(const char *name,

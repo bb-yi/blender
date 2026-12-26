@@ -83,9 +83,10 @@ float3 pt_apply_rcas_5tap(float3 e, float3 b, float3 d, float3 f, float3 h, floa
 
 float pt_hiz_linear_view_z(float d, float4x4 P)
 {
-  const float ndc_z = d * 2.0f - 1.0f;
-  const float denom = ndc_z * P[2][3] - P[2][2];
-  return abs((P[3][2] - ndc_z * P[3][3]) / (abs(denom) > 1e-8f ? denom : 1e-8f));
+  /* hiz_tx stores reverse_z::read(depth) in [0, 1], and curr_view_to_clip is already
+   * converted to Vulkan/DX [0, 1] depth convention. Do NOT remap d to [-1, 1]. */
+  const float denom = d * P[2][3] - P[2][2];
+  return abs((P[3][2] - d * P[3][3]) / (abs(denom) > 1e-8f ? denom : 1e-8f));
 }
 
 bool pt_dlss_same_surface(CompositeResources &srt,
@@ -351,11 +352,17 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   float3 upsampled_direct;
   float3 upsampled_emission;
 
+  bool effective_sky = is_sky;
   if (trace_extent.x != extent.x || trace_extent.y != extent.y) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
     const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);
     const float2 fr = clamp(fpos - float2(b0), float2(0.0f), float2(1.0f));
-    const float vz_ref = abs(viewz);
+    const float self_d = texelFetch(srt.hiz_tx, texel, 0).r;
+    const bool ref_sky = !surface || (self_d >= 1.0f - 1e-6f);
+    effective_sky = ref_sky;
+    const float vz_ref = !ref_sky ?
+                             pt_hiz_linear_view_z(self_d, srt.pathtracing_data.curr_view_to_clip) :
+                             abs(viewz);
 
     float w_sum = 0.0f;
     float3 acc_diff = float3(0.0f);
@@ -369,7 +376,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
         const int2 st_nrd = int2(st.x, trace_extent.y - 1 - st.y);
         const float st_vz = imageLoad(srt.in_viewz_img, st_nrd).r;
         const bool st_sky = abs(st_vz) >= srt.denoising_range;
-        if (st_sky != is_sky) {
+        if (st_sky != ref_sky) {
           continue;
         }
         /* 严格 1.5% 深度截断 + 漫反射反照率相似性约束，彻底防止亮墙/日光地板渗漏到暗框边缘 */
@@ -415,26 +422,32 @@ bool pt_dlss_same_surface(CompositeResources &srt,
       upsampled_emission = acc_emis * inv_w;
     }
     else {
-      composed_diff = ycocg_to_linear((force_raw || is_sky) ? raw.rgb : denoised.rgb) * diff_factor;
-      composed_spec = ycocg_to_linear((force_raw || is_sky) ? raw_spec.rgb : denoised_spec.rgb) * spec_factor;
+      composed_diff = ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) *
+                      diff_factor;
+      composed_spec = ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb :
+                                                                     denoised_spec.rgb) *
+                      spec_factor;
       const float sp = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-      const float sh_c = (force_raw || is_sky) ? 1.0f : (sp * sp);
+      const float sh_c = (force_raw || effective_sky) ? 1.0f : (sp * sp);
       upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
       upsampled_emission = direct_emission;
     }
   }
   else {
-    composed_diff = ycocg_to_linear((force_raw || is_sky) ? raw.rgb : denoised.rgb) * diff_factor;
-    composed_spec = ycocg_to_linear((force_raw || is_sky) ? raw_spec.rgb : denoised_spec.rgb) * spec_factor;
+    composed_diff = ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) *
+                    diff_factor;
+    composed_spec = ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb :
+                                                                   denoised_spec.rgb) *
+                    spec_factor;
     const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-    const float sh_c = (force_raw || is_sky) ? 1.0f : (shadow_packed * shadow_packed);
+    const float sh_c = (force_raw || effective_sky) ? 1.0f : (shadow_packed * shadow_packed);
     upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
     upsampled_emission = direct_emission;
   }
 
   float3 radiance = float3(0.0f);
   if (srt.use_diffuse != 0.0f) {
-    radiance += composed_diff * (is_sky ? 1.0f : indirect_scale);
+    radiance += composed_diff * (effective_sky ? 1.0f : indirect_scale);
   }
   if (srt.use_specular != 0.0f) {
     radiance += composed_spec * indirect_scale;

@@ -24,12 +24,12 @@ struct SharcResolveResources {
   }
 
   SharcSlot slot = srt.sharc_buf[idx];
-  if (slot.key_lo == 0u) {
+  if (slot.key_lo == PT_SHARC_KEY_EMPTY) {
     return;
   }
 
   if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u) {
-    srt.sharc_buf[idx].key_lo = 0u;
+    srt.sharc_buf[idx].key_lo = PT_SHARC_KEY_EMPTY;
     srt.sharc_buf[idx].key_hi = 0u;
     srt.sharc_buf[idx].accum_r = 0u;
     srt.sharc_buf[idx].accum_g = 0u;
@@ -42,6 +42,10 @@ struct SharcResolveResources {
     srt.sharc_buf[idx].accum_dir_z = 0u;
     srt.sharc_buf[idx].accum_dir_w = 0u;
     srt.sharc_buf[idx].guiding_vmf = float4(0.0f);
+    return;
+  }
+
+  if (slot.key_lo == PT_SHARC_KEY_TOMBSTONE) {
     return;
   }
 
@@ -69,8 +73,10 @@ struct SharcResolveResources {
     }
     const float prev_luma = dot(prev_rad, float3(0.2126f, 0.7152f, 0.0722f));
     const float frame_luma = dot(frame_rad, float3(0.2126f, 0.7152f, 0.0722f));
-    /* 冷体素(prev_w<12)放宽至 16.0f 防止白墙高反差房间冷启动偏暗；稳态(>=12)保持 4 倍历史限幅防闪烁 */
-    const float spike_cap = has_decay ? 16.0f : ((prev_w >= 12.0f) ? max(prev_luma * 4.0f, 0.12f) : 16.0f);
+    /* Smoothly transition spike clamping from cold-start (16.0) to steady-state (4x history). */
+    const float steady_cap = max(prev_luma * 4.0f, 0.12f);
+    const float spike_cap = has_decay ? 16.0f :
+                                        mix(16.0f, steady_cap, smoothstep(4.0f, 24.0f, prev_w));
     if (frame_luma > spike_cap) {
       frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
     }
@@ -120,8 +126,10 @@ struct SharcResolveResources {
   else {
     slot.age = slot.age + 1u;
     if (slot.age > 90u) {
-      slot.key_lo = 0u;
+      /* Write tombstone so linear-probing chains remain intact for later entries. */
+      slot.key_lo = PT_SHARC_KEY_TOMBSTONE;
       slot.key_hi = 0u;
+      slot.age = 0u;
       slot.resolved = float4(0.0f);
       slot.guiding_vmf = float4(0.0f);
     }

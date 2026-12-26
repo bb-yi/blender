@@ -124,7 +124,7 @@ struct FilmConstants {
   [[compilation_constant]] bool use_panoramic;
 };
 
-struct Film {
+template<enum TextureWriteFormat combined_format> struct Film {
   [[resource_table]] FilmConstants constants;
 
   [[resource_table]] CameraVelocity camera;
@@ -165,7 +165,7 @@ struct Film {
   [[image(1, write, SFLOAT_32)]] image2DArray out_weight_img;
 
   /* Accumulation buffers. */
-  [[image(2, read_write, SFLOAT_16_16_16_16)]] image2D out_combined_img;
+  [[image(2, read_write, combined_format)]] image2D out_combined_img;
   [[image(3, read_write, SFLOAT_32)]] image2D depth_img;
   [[image(4, read_write, SFLOAT_16_16_16_16)]] image2DArray color_accum_img;
   [[image(5, read_write, SFLOAT_16)]] image2DArray value_accum_img;
@@ -403,9 +403,34 @@ struct Film {
     accum += mist * samp.weight;
   }
 
+  bool is_linear_mode()
+  {
+    const uint mode = uniforms.uniform_buf.film.accumulation_mode;
+    return mode == FILM_ACCUM_LINEAR || mode == FILM_ACCUM_CURRENT_SAMPLE;
+  }
+
+  float4 texelfetch_as_linear_opacity(sampler2D tx, int2 texel)
+  {
+    float4 color = texelFetch(tx, texel, 0);
+    color.a = saturate(1.0f - color.a);
+    return color;
+  }
+
   void sample_accum_combined(FilmSample samp, float4 &accum, float &weight_accum)
   {
     if (combined_id == -1) {
+      return;
+    }
+    if (is_linear_mode()) {
+      /* Black samples are opaque. */
+      float4 color = sample_is_black(samp) ? float4(0.0f, 0.0f, 0.0f, 1.0f) :
+                                             texelfetch_as_linear_opacity(combined_tx, samp.texel);
+      if (use_outline_in_combined && !sample_is_black(samp)) {
+        float4 tap_outline = outline_resolved_fetch(samp.texel);
+        color = tap_outline + color * (1.0f - tap_outline.a);
+      }
+      accum += color * samp.weight;
+      weight_accum += samp.weight;
       return;
     }
     /* Black samples are opaque. */
@@ -569,11 +594,22 @@ struct Film {
     imageStoreFast(out_weight_img, int3(texel_film, FILM_WEIGHT_LAYER_DISTANCE), float4(distance));
 
     if (combined_id != -1) {
-      float4 color = texelFetch(in_combined_tx, texel_film, 0);
-      imageStoreFast(out_combined_img, texel_film, color);
+      if (is_linear_mode()) {
+        float4 color = imageLoadFast(out_combined_img, texel_film);
+        out_color = (display_id == -1) ? color : display_color_load(texel_film);
+        color = patch_float_for_16f_storage(color, quantization_dither());
+        imageStoreFast(combined_output_img, texel_film, color);
+      }
+      else {
+        float4 color = texelFetch(in_combined_tx, texel_film, 0);
+        imageStoreFast(out_combined_img, texel_film, color);
+        out_color = display_color_load(texel_film);
+      }
+    }
+    else {
+      out_color = display_color_load(texel_film);
     }
 
-    out_color = display_color_load(texel_film);
     out_depth = imageLoadFast(depth_img, texel_film).r;
   }
 
@@ -882,6 +918,35 @@ struct Film {
   {
     [[resource_table]] const Uniform &uni = this->uniforms;
     if (combined_id == -1) {
+      return;
+    }
+
+    if (is_linear_mode()) {
+      const float4 color_src = color / max(color_weight, 1e-8f);
+      const bool use_lin_history = uni.uniform_buf.film.accumulation_mode == FILM_ACCUM_LINEAR &&
+                                   uni.uniform_buf.film.use_history && dst.weight > 0.0f;
+      if (use_lin_history) {
+        const float4 color_dst = imageLoadFast(out_combined_img, dst.texel);
+        color = (color_dst * dst.weight + color_src * color_weight) /
+                max(dst.weight + color_weight, 1e-8f);
+      }
+      else {
+        color = color_src;
+      }
+      if (any(isnan(color))) {
+        color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      }
+      color = clamp_negative_values(color);
+      imageStoreFast(out_combined_img, dst.texel, color);
+      if (display_id == -1) {
+        display = color;
+      }
+      float4 display_color = color;
+      if (display_color.a > 0.995f) {
+        display_color.a = 1.0f;
+      }
+      display_color = patch_float_for_16f_storage(display_color, quantization_dither());
+      imageStoreFast(combined_output_img, dst.texel, display_color);
       return;
     }
 
@@ -1264,40 +1329,69 @@ struct Film {
 
     if (flag_test(enabled_categories, PASS_CATEGORY_PRE_FX)) {
       /* The stage color shares Film's spatial samples, but never Combined's lens/NR history. */
-      float4 current = float4(0.0f);
-      float current_weight = 0.0f;
-      for (int i = samples_len - 1; i >= 0; i--) {
-        FilmSample src = sample_get(i, texel_film, panoramic_samples);
-        if (sample_is_black(src)) {
-          continue;
-        }
-        float4 c = texelfetch_as_YCoCg_opacity(pre_fx_tx, src.texel);
-        float w = src.weight * luma_weight(uniforms, c.x);
-        current += c * w;
-        current_weight += w;
-      }
-      current /= max(current_weight, 1e-8f);
       int3 co = int3(texel_film, uni.film.pre_fx_id);
-      float4 previous = current;
-      float previous_weight = 0.0f;
-      if (uni.film.use_history && !use_reprojection) {
-        previous = imageLoadFast(color_accum_img, co);
-        previous.rgb = colorspace::YCoCg_from_scene_linear(previous.rgb);
-        previous_weight = dst.weight * luma_weight(uniforms, previous.x);
+      if (is_linear_mode()) {
+        float4 current = float4(0.0f);
+        float current_weight = 0.0f;
+        for (int i = samples_len - 1; i >= 0; i--) {
+          FilmSample src = sample_get(i, texel_film, panoramic_samples);
+          float4 c = sample_is_black(src) ? float4(0.0f, 0.0f, 0.0f, 1.0f) :
+                                            texelfetch_as_linear_opacity(pre_fx_tx, src.texel);
+          current += c * src.weight;
+          current_weight += src.weight;
+        }
+        current /= max(current_weight, 1e-8f);
+        float4 color = current;
+        if (uni.film.accumulation_mode == FILM_ACCUM_LINEAR && uni.film.use_history &&
+            dst.weight > 0.0f)
+        {
+          float4 previous = imageLoadFast(color_accum_img, co);
+          color = (previous * dst.weight + current * current_weight) /
+                  max(dst.weight + current_weight, 1e-8f);
+        }
+        if (any(isnan(color))) {
+          color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        imageStoreFast(
+            color_accum_img,
+            co,
+            patch_float_for_16f_storage(clamp_negative_values(color), quantization_dither()));
       }
-      float4 color = (previous * previous_weight + current * current_weight) /
-                     max(previous_weight + current_weight, 1e-8f);
-      color.rgb = colorspace::scene_linear_from_YCoCg(color.rgb);
-      if (color.a > 0.995f) {
-        color.a = 1.0f;
+      else {
+        float4 current = float4(0.0f);
+        float current_weight = 0.0f;
+        for (int i = samples_len - 1; i >= 0; i--) {
+          FilmSample src = sample_get(i, texel_film, panoramic_samples);
+          if (sample_is_black(src)) {
+            continue;
+          }
+          float4 c = texelfetch_as_YCoCg_opacity(pre_fx_tx, src.texel);
+          float w = src.weight * luma_weight(uniforms, c.x);
+          current += c * w;
+          current_weight += w;
+        }
+        current /= max(current_weight, 1e-8f);
+        float4 previous = current;
+        float previous_weight = 0.0f;
+        if (uni.film.use_history && !use_reprojection) {
+          previous = imageLoadFast(color_accum_img, co);
+          previous.rgb = colorspace::YCoCg_from_scene_linear(previous.rgb);
+          previous_weight = dst.weight * luma_weight(uniforms, previous.x);
+        }
+        float4 color = (previous * previous_weight + current * current_weight) /
+                       max(previous_weight + current_weight, 1e-8f);
+        color.rgb = colorspace::scene_linear_from_YCoCg(color.rgb);
+        if (color.a > 0.995f) {
+          color.a = 1.0f;
+        }
+        if (any(isnan(color))) {
+          color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        imageStoreFast(
+            color_accum_img,
+            co,
+            patch_float_for_16f_storage(clamp_negative_values(color), quantization_dither()));
       }
-      if (any(isnan(color))) {
-        color = float4(0.0f, 0.0f, 0.0f, 1.0f);
-      }
-      imageStoreFast(
-          color_accum_img,
-          co,
-          patch_float_for_16f_storage(clamp_negative_values(color), quantization_dither()));
     }
 
     if (flag_test(enabled_categories, PASS_CATEGORY_DATA)) {
@@ -1633,6 +1727,9 @@ struct Film {
   }
 };
 
+template struct Film<SFLOAT_16_16_16_16>;
+template struct Film<SFLOAT_32_32_32_32>;
+
 [[vertex]] void fullscreen_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_position)
 {
   fullscreen_vertex(vert_id, out_position);
@@ -1651,7 +1748,7 @@ struct FilmDisplay {
  * Used for viewport. */
 [[fragment]]
 void accumulate_or_display_frag([[resource_table]] const FilmDisplay &srt,
-                                [[resource_table]] Film &film,
+                                [[resource_table]] Film<SFLOAT_16_16_16_16> &film,
                                 [[resource_table]] const Uniform &uni,
                                 [[resource_table]] const draw::View &views,
                                 [[out]] FilmFragOut &frag_out,
@@ -1711,7 +1808,7 @@ void accumulate_or_display_frag([[resource_table]] const FilmDisplay &srt,
  * part that is missing from the eevee_film_frag shader.
  */
 [[fragment]]
-void display_frag([[resource_table]] Film &film,
+void display_frag([[resource_table]] Film<SFLOAT_16_16_16_16> &film,
                   [[out]] FilmFragOut &frag_out,
                   [[resource_table]] const Uniform &uni,
                   [[resource_table]] const draw::View &views,
@@ -1747,8 +1844,9 @@ void display_frag([[resource_table]] Film &film,
 }
 
 /* Accumulate sample result. */
+template<enum TextureWriteFormat combined_format>
 [[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
-void accumulate_comp([[resource_table]] Film &film,
+void accumulate_comp([[resource_table]] Film<combined_format> &film,
                      [[resource_table]] const Uniform &uni,
                      [[global_invocation_id]] const uint3 global_id)
 {
@@ -1763,6 +1861,13 @@ void accumulate_comp([[resource_table]] Film &film,
 
   film.process_render_sample(texel_film, out_color, out_depth);
 }
+
+template void accumulate_comp<SFLOAT_16_16_16_16>(Film<SFLOAT_16_16_16_16> &,
+                                                  const Uniform &,
+                                                  const uint3);
+template void accumulate_comp<SFLOAT_32_32_32_32>(Film<SFLOAT_32_32_32_32> &,
+                                                  const Uniform &,
+                                                  const uint3);
 
 struct FilterVector {
   [[sampler(0)]] sampler2DDepth depth_tx;
@@ -1904,14 +2009,22 @@ template void pass_convert<ConvertCryptomatte, true>(ConvertCryptomatte &, const
 
 }  // namespace eevee::film
 
-PipelineCompute eevee_film_comp(eevee::film::accumulate_comp,
+PipelineCompute eevee_film_comp(eevee::film::accumulate_comp<SFLOAT_16_16_16_16>,
                                 eevee::film::FilmConstants{
                                     .use_panoramic = false,
                                 });
-PipelineCompute eevee_film_comp_panoramic(eevee::film::accumulate_comp,
+PipelineCompute eevee_film_comp_linear(eevee::film::accumulate_comp<SFLOAT_32_32_32_32>,
+                                       eevee::film::FilmConstants{
+                                           .use_panoramic = false,
+                                       });
+PipelineCompute eevee_film_comp_panoramic(eevee::film::accumulate_comp<SFLOAT_16_16_16_16>,
                                           eevee::film::FilmConstants{
                                               .use_panoramic = true,
                                           });
+PipelineCompute eevee_film_comp_linear_panoramic(eevee::film::accumulate_comp<SFLOAT_32_32_32_32>,
+                                                 eevee::film::FilmConstants{
+                                                     .use_panoramic = true,
+                                                 });
 PipelineCompute eevee_film_pre_fx_capture(eevee::film::capture_pre_fx);
 PipelineCompute eevee_filter_graph_vector(eevee::film::filter_vector);
 PipelineGraphic eevee_film_frag(eevee::film::fullscreen_vert,

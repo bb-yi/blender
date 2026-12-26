@@ -165,6 +165,14 @@ void ShadingView::render()
     return;
   }
 
+  struct FrozenJitterGuard {
+    Film &film;
+    ~FrozenJitterGuard()
+    {
+      film.clear_frozen_sample_jitter();
+    }
+  } jitter_guard{inst_.film};
+
   ScopedTelemetrySample main_view_total(inst_.telemetry, TelemetryStageId::MainView);
 
   {
@@ -556,8 +564,8 @@ void ShadingView::update_view()
     }
   }
 
-  /* Anti-Aliasing / Super-Sampling jitter. */
-  render_jitter_ = inst_.film.pixel_jitter_get();
+  /* Anti-Aliasing / Super-Sampling jitter (frozen for the entire shading sample). */
+  render_jitter_ = inst_.film.freeze_sample_jitter();
   float2 jitter = render_jitter_ / float2(extent_);
   /* Transform to NDC space. */
   jitter *= 2.0f;

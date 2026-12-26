@@ -149,6 +149,9 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
                                      float((vis_mask & PT_RAY_GLOSSY) != 0),
                                      1.0f,
                                      float((vis_mask & PT_RAY_TRANSMISSION) != 0));
+    record.light_flags = PT_LIGHT_FLAG_MESH | PT_LIGHT_FLAG_CASTS_SHADOW |
+                         ((vis_mask & PT_RAY_DIFFUSE) ? PT_LIGHT_FLAG_SURFACE_DIFFUSE : 0u) |
+                         ((vis_mask & PT_RAY_GLOSSY) ? PT_LIGHT_FLAG_SURFACE_SPECULAR : 0u);
     record.excluded_shadow_sets = light.excluded_shadow_sets;
     record.excluded_light_sets = light.excluded_light_sets;
     emissive_lights_[light.start + written++] = record;
@@ -210,6 +213,8 @@ void PathTracingModule::cluster_mesh_lights(const uint inst_em_start, const uint
           math::max(v0, math::max(v1, v2)),
           (v0 + v1 + v2) * (1.0f / 3.0f),
           tr.area_right.xyz(),
+          0.0f,
+          float(M_PI), /* Mesh emission is two-sided: never cull back-facing triangles. */
           tr.direction_power.w,
           inst_em_start + k,
       });
@@ -248,11 +253,20 @@ void PathTracingModule::cluster_mesh_lights(const uint inst_em_start, const uint
       /* The analytical light offset is added in end_sync(). */
       crec.spot_flags = float4(float(inst_em_start + c_off), float(cnt), area_sum, dir_strength);
       crec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+      crec.light_flags = PT_LIGHT_FLAG_MESH | PT_LIGHT_FLAG_CASTS_SHADOW |
+                         PT_LIGHT_FLAG_SURFACE_DIFFUSE | PT_LIGHT_FLAG_SURFACE_SPECULAR;
       crec.excluded_shadow_sets = emissive_lights_[inst_em_start + c_off].excluded_shadow_sets;
       crec.excluded_light_sets = emissive_lights_[inst_em_start + c_off].excluded_light_sets;
       emissive_clusters_.append(crec);
       emissive_cluster_bounds_.append(LocalLightBounds{
-          bmin, bmax, center, cone_axis, flux_sum, uint(emissive_clusters_.size() - 1)});
+          bmin,
+          bmax,
+          center,
+          cone_axis,
+          acosf(std::clamp(dir_strength, -1.0f, 1.0f)),
+          float(M_PI), /* Two-sided mesh emission cluster. */
+          flux_sum,
+          uint(emissive_clusters_.size() - 1)});
     }
   }
 }

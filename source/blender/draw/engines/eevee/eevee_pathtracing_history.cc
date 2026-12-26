@@ -162,12 +162,7 @@ void PathTracingModule::begin_render_frame(const char *view_name)
     const float cut_ang = eevee.pathtracing_seq_cut_angle;
     if ((cut_dist > 0.0f && dist > cut_dist) || (cut_ang > 0.0f && ang_deg > cut_ang)) {
       sequence_cut_detected_ = true;
-      history_reset_pending_ = true;
-      lighting_reset_pending_ = true;
-      sharc_reset_pending_ = true;
-      history_.has_prev = false;
-      prev_motion_valid_ = false;
-      taa_history_valid_ = false;
+      invalidate_all_temporal_history();
     }
   }
 
@@ -181,6 +176,7 @@ void PathTracingModule::begin_render_frame(const char *view_name)
       sharc_buf_ = std::move(history_.persisted_sharc_buf);
       sharc_buf_initialized_ = true;
       sharc_reset_pending_ = false;
+      prev_use_sharc_ = true;
     }
     else {
       history_.persisted_sharc_buf.reset();
@@ -188,21 +184,19 @@ void PathTracingModule::begin_render_frame(const char *view_name)
   }
 
   /* Restore persisted ReSTIR PT-E reservoir history across animation frames. */
-  if (history_.persisted_rpte_prev_buf && history_.persisted_rpte_temporal_buf) {
+  if (history_.persisted_rpte.prev_reservoirs && history_.persisted_rpte.prev_geometry) {
     const bool keep_rpte = !sequence_cut_detected_ && !sequence_unbiased_final() &&
-                           history_.persisted_rpte_px_size > 4u;
+                           history_.persisted_rpte.px_size > 4u &&
+                           history_.persisted_rpte.matches(history_.persisted_rpte.px_size);
     if (keep_rpte) {
-      rpte_res_prev_buf_ = std::move(history_.persisted_rpte_prev_buf);
-      rpte_temporal_buf_ = std::move(history_.persisted_rpte_temporal_buf);
+      rpte_res_prev_buf_ = std::move(history_.persisted_rpte.prev_reservoirs);
+      rpte_temporal_buf_ = std::move(history_.persisted_rpte.prev_geometry);
+      rpte_px_size_ = history_.persisted_rpte.px_size;
       rpte_history_restored_ = true;
       restir_reset_pending_ = false;
       prev_use_restir_gi_ = true;
     }
-    else {
-      history_.persisted_rpte_prev_buf.reset();
-      history_.persisted_rpte_temporal_buf.reset();
-    }
-    history_.persisted_rpte_px_size = 0;
+    history_.persisted_rpte.reset();
   }
 
   if (seq_active) {
@@ -241,11 +235,14 @@ void PathTracingModule::complete_render_frame()
       history_.persisted_sharc_buf = std::move(sharc_buf_);
     }
     if (rpte_res_prev_buf_ && rpte_temporal_buf_ && prev_use_restir_gi_ && rpte_px_size_ > 4u &&
-        !sequence_unbiased_final())
+        size_t(rpte_res_prev_buf_->size()) == rpte_px_size_ &&
+        size_t(rpte_temporal_buf_->size()) == rpte_px_size_ && !sequence_unbiased_final())
     {
-      history_.persisted_rpte_prev_buf = std::move(rpte_res_prev_buf_);
-      history_.persisted_rpte_temporal_buf = std::move(rpte_temporal_buf_);
-      history_.persisted_rpte_px_size = rpte_px_size_;
+      history_.persisted_rpte.prev_reservoirs = std::move(rpte_res_prev_buf_);
+      history_.persisted_rpte.prev_geometry = std::move(rpte_temporal_buf_);
+      history_.persisted_rpte.px_size = rpte_px_size_;
+      history_.persisted_rpte.valid = true;
+      rpte_px_size_ = 0;
     }
     history_.last_render_frame = inst_.render->re->r.cfra;
     *animation_slot_ = std::move(history_);

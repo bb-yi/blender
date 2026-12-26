@@ -29,6 +29,7 @@ struct ComponentResources {
   [[sampler(10)]] const usampler2DArray history_tx;
   [[sampler(11)]] const sampler2D shadow_tx;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
+  [[storage(1, read)]] const PrimarySurfaceRecord (&in_primary_surface_buf)[];
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
   [[image(3, write, UINT_32)]] uimage2DArray diffusion_header_img;
   [[push_constant]] const bool diffusion_pass;
@@ -258,7 +259,10 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     float3 diff_scale = float3(1.0f);
     float3 spec_scale = float3(1.0f);
     if (scaled || gather) {
-      const int2 source = int2((float2(p) + 0.5f) / float2(trace_size) * float2(size));
+      const PrimarySurfaceRecord ps = srt.in_primary_surface_buf[uint(p.y) * uint(trace_size.x) + uint(p.x)];
+      const int2 source = (ps.src_px_prim_pad.w != 0) ?
+                              clamp(ps.src_px_prim_pad.xy, int2(0), size - 1) :
+                              int2((float2(p) + 0.5f) / float2(trace_size) * float2(size));
       if (gbuf.header.use_object_id() && reader.read_object_id(source) != object_id) {
         continue;
       }

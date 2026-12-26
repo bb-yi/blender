@@ -399,7 +399,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
       if (assign_if_different(ui_stencil_preview_source_, int(shading.stencil_preview_source))) {
         update++;
         /* Do not blend labels from different stages, even during interactive reprojection. */
-        data_.use_history = false;
+        discard_history();
       }
     }
     update += assign_if_different(ui_aov_name_, std::string(shading.aov_name));
@@ -440,7 +440,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     }
   }
   if (assign_if_different(nr_mask_signature_, mask_signature)) {
-    data_.use_history = false;
+    discard_history();
     inst_.dlss5.invalidate();
     if (inst_.is_viewport()) {
       sampling.reset();
@@ -555,7 +555,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
                                 float2(inst_.dlss_sr.input_extent()) / float2(data_.extent) :
                                 float2(0.0f);
     if (was_sr != bool(data_.sr_active) || old_ratio != data_.sr_render_ratio) {
-      data_.use_history = false;
+      discard_history();
       inst_.dlss5.invalidate();
       if (inst_.is_viewport()) {
         sampling.reset();
@@ -811,6 +811,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
   if (inst_.is_dlss_guide_render) {
     return;
   }
+  update_accumulation_policy();
   {
     int2 weight_extent = (data_.sr_active || inst_.camera.is_panoramic() ||
                           (data_.scaling_factor > 1)) ?
@@ -827,6 +828,12 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     reset += depth_tx_.ensure_2d(depth_format, data_.extent);
     reset += combined_tx_.current().ensure_2d(color_format, data_.extent);
     reset += combined_tx_.next().ensure_2d(color_format, data_.extent);
+    if (pt_linear_fp32_) {
+      reset += combined_linear_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, data_.extent);
+    }
+    else {
+      combined_linear_tx_.free();
+    }
     reset += combined_output_tx_.ensure_2d(color_format, data_.extent);
     reset += dummy_outline_tx_.ensure_2d(color_format, int2(1));
     if (!pre_fx_needs_capture()) {
@@ -853,13 +860,16 @@ void Film::init(const int2 &extent, const rcti *output_rect)
         (enabled_passes_ & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? data_.extent : int2(1));
 
     if (reset > 0) {
-      data_.use_history = 0;
+      discard_history();
       use_reprojection_ = false;
 
       /* Avoid NaN in uninitialized texture memory making history blending dangerous. */
       color_accum_tx_.clear(float4(0.0f));
       value_accum_tx_.clear(float4(0.0f));
       combined_tx_.current().clear(float4(0.0f));
+      if (pt_linear_fp32_) {
+        combined_linear_tx_.clear(float4(0.0f));
+      }
       combined_output_tx_.clear(float4(0.0f));
       dummy_outline_tx_.clear(float4(0.0f));
       weight_tx_.current().clear(float4(0.0f));
@@ -870,22 +880,66 @@ void Film::init(const int2 &extent, const rcti *output_rect)
   }
 }
 
-void Film::sync()
+void Film::update_accumulation_policy()
 {
-  if (inst_.is_dlss_guide_render) {
-    return;
-  }
-  pre_fx_sample_tx_ = dummy_outline_tx_.gpu_texture();
-  nr_mask_id_ = -1;
-  if (nr_mask_aov_) {
-    const uint hash = BLI_hash_string(nr_mask_aov_->name);
-    for (int i = 0; i < aovs_info.value_len; i++) {
-      const int slot = aovs_info.color_len + i;
-      if (aovs_info.hash[slot / 4][slot % 4] == hash) {
-        nr_mask_id_ = data_.aov_value_id + i;
-        break;
-      }
+  const bool pt_reproject = inst_.is_viewport() && !inst_.is_image_render &&
+                            inst_.path_tracing.realtime_1spp() &&
+                            (inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  use_reprojection_ = (inst_.sampling.interactive_mode() || pt_reproject) &&
+                      !inst_.camera.is_panoramic();
+
+  if (inst_.is_viewport()) {
+    /* Bypass history for scene-content updates even during interactive reprojection. */
+    if (inst_.discard_viewport_history()) {
+      use_reprojection_ = false;
+      discard_history();
     }
+    /* Just bypass the reprojection and reset the accumulation. */
+    else if (!use_reprojection_ && inst_.sampling.is_reset()) {
+      use_reprojection_ = false;
+      discard_history();
+    }
+  }
+
+  const bool is_pt = inst_.path_tracing.enabled();
+  const bool pt_debug = inst_.path_tracing.debug_view_active();
+  if (pt_debug) {
+    accumulation_mode_ = FILM_ACCUM_CURRENT_SAMPLE;
+  }
+  else if (use_reprojection_) {
+    accumulation_mode_ = FILM_ACCUM_TEMPORAL_REPROJECTION;
+  }
+  else if (is_pt && !inst_.is_image_render && inst_.path_tracing.realtime_1spp()) {
+    accumulation_mode_ = FILM_ACCUM_CURRENT_SAMPLE;
+  }
+  else if (is_pt) {
+    accumulation_mode_ = FILM_ACCUM_LINEAR;
+  }
+  else {
+    accumulation_mode_ = FILM_ACCUM_RASTER;
+  }
+
+  pt_linear_fp32_ = is_pt && !data_.sr_active &&
+                    ELEM(accumulation_mode_, FILM_ACCUM_LINEAR, FILM_ACCUM_CURRENT_SAMPLE);
+
+  if (prev_accumulation_mode_ != accumulation_mode_) {
+    /* Never inherit Karis/TAA history into linear PT accumulation or vice versa. */
+    discard_history();
+    prev_accumulation_mode_ = accumulation_mode_;
+  }
+  data_.accumulation_mode = uint32_t(accumulation_mode_);
+}
+
+void Film::sync_passes()
+{
+  if (pt_linear_fp32_) {
+    if (combined_linear_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, data_.extent)) {
+      combined_linear_tx_.clear(float4(0.0f));
+      discard_history();
+    }
+  }
+  else {
+    combined_linear_tx_.free();
   }
   /* We use a fragment shader for viewport because we need to output the depth.
    *
@@ -900,13 +954,15 @@ void Film::sync()
    */
   /* The fragment shader path below is only safe to call once per frame, so force the
    * compute path for panoramic to avoid a race between accumulate calls. */
-  use_compute_ = !inst_.is_viewport() || inst_.camera.is_panoramic() ||
+  use_compute_ = pt_linear_fp32_ || !inst_.is_viewport() || inst_.camera.is_panoramic() ||
                  GPU_type_matches(GPU_DEVICE_INTEL, GPU_OS_MAC, GPU_DRIVER_ANY) ||
                  GPU_type_matches_ex(
                      GPU_DEVICE_QUALCOMM, GPU_OS_WIN, GPU_DRIVER_ANY, GPU_BACKEND_VULKAN);
 
-  eShaderType shader = inst_.camera.is_panoramic() ? FILM_COMP_PANORAMIC :
-                                                     (use_compute_ ? FILM_COMP : FILM_FRAG);
+  eShaderType shader = inst_.camera.is_panoramic() ?
+                           (pt_linear_fp32_ ? FILM_COMP_LINEAR_PANORAMIC : FILM_COMP_PANORAMIC) :
+                           (use_compute_ ? (pt_linear_fp32_ ? FILM_COMP_LINEAR : FILM_COMP) :
+                                           FILM_FRAG);
 
   /* TODO(fclem): Shader variation for scaled resolution. */
 
@@ -929,6 +985,27 @@ void Film::sync()
     copy_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     copy_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   }
+}
+
+void Film::sync()
+{
+  if (inst_.is_dlss_guide_render) {
+    return;
+  }
+  update_accumulation_policy();
+  pre_fx_sample_tx_ = dummy_outline_tx_.gpu_texture();
+  nr_mask_id_ = -1;
+  if (nr_mask_aov_) {
+    const uint hash = BLI_hash_string(nr_mask_aov_->name);
+    for (int i = 0; i < aovs_info.value_len; i++) {
+      const int slot = aovs_info.color_len + i;
+      if (aovs_info.hash[slot / 4][slot % 4] == hash) {
+        nr_mask_id_ = data_.aov_value_id + i;
+        break;
+      }
+    }
+  }
+  sync_passes();
 
   const int cryptomatte_layer_count = cryptomatte_layer_len_get();
   const bool is_cryptomatte_pass_enabled = cryptomatte_layer_count > 0;
@@ -995,7 +1072,12 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
    * use image binding instead. */
   pass.bind_texture("in_weight_tx", &weight_tx_.current());
   pass.bind_image("out_weight_img", &weight_tx_.next());
-  pass.bind_image("out_combined_img", &combined_tx_.next());
+  if (pt_linear_fp32_) {
+    pass.bind_image("out_combined_img", &combined_linear_tx_);
+  }
+  else {
+    pass.bind_image("out_combined_img", &combined_tx_.next());
+  }
   pass.bind_image("depth_img", &depth_tx_);
   pass.bind_image("color_accum_img", &color_accum_tx_);
   pass.bind_image("value_accum_img", &value_accum_tx_);
@@ -1013,25 +1095,12 @@ void Film::end_sync()
     aovs_info.push_update();
     return;
   }
-  /* Both denoisers leave full-resolution raster coverage, strokes and NPR layers to Film.
-   * At one sample per redraw use bounded reprojection even after navigation stops. */
-  const bool pt_reproject = inst_.is_viewport() && !inst_.is_image_render &&
-                            inst_.path_tracing.realtime_1spp() &&
-                            (inst_.scene->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
-  use_reprojection_ = (inst_.sampling.interactive_mode() || pt_reproject) &&
-                      !inst_.camera.is_panoramic();
-
-  if (inst_.is_viewport()) {
-    /* Bypass history for scene-content updates even during interactive reprojection. */
-    if (inst_.discard_viewport_history()) {
-      use_reprojection_ = false;
-      data_.use_history = false;
-    }
-    /* Just bypass the reprojection and reset the accumulation. */
-    else if (!use_reprojection_ && inst_.sampling.is_reset()) {
-      use_reprojection_ = false;
-      data_.use_history = false;
-    }
+  /* Keep accumulation policy and pass bindings consistent with sync() even if
+   * sampling/viewport reset changed during end_sync(). */
+  const bool prev_pt_linear_fp32 = pt_linear_fp32_;
+  update_accumulation_policy();
+  if (pt_linear_fp32_ != prev_pt_linear_fp32) {
+    sync_passes();
   }
 
   aovs_info.push_update();
@@ -1043,6 +1112,7 @@ void Film::end_sync()
    * We still need to update it once per sample afterward. */
   update_sample_table();
 
+  sample_jitter_frozen_ = false;
   inst_.manager->warm_shader_specialization(accumulate_ps_);
   inst_.manager->warm_shader_specialization(copy_ps_);
   inst_.manager->warm_shader_specialization(cryptomatte_post_ps_);
@@ -1053,8 +1123,24 @@ static bool use_trace_jitter(const PathTracingModule &pt)
   return pt.realtime_1spp() || pt.use_dlss_rr_get() || pt.sequence_render_active();
 }
 
+float2 Film::freeze_sample_jitter()
+{
+  sample_jitter_frozen_ = false;
+  frozen_sample_jitter_ = pixel_jitter_get();
+  sample_jitter_frozen_ = true;
+  return frozen_sample_jitter_;
+}
+
+void Film::clear_frozen_sample_jitter()
+{
+  sample_jitter_frozen_ = false;
+}
+
 float2 Film::pixel_jitter_get() const
 {
+  if (sample_jitter_frozen_) {
+    return frozen_sample_jitter_;
+  }
   if (use_trace_jitter(inst_.path_tracing)) {
     const uint2 primes(2, 3);
     double2 offset(0.0), sample;
@@ -1327,7 +1413,8 @@ void Film::accumulate(View &view,
       GPU_framebuffer_viewport_set(dfbl->default_fb, UNPACK2(data_.offset), UNPACK2(data_.extent));
     }
   }
-  history_display_tx_ = combined_tx_.current();
+  history_display_tx_ = pt_linear_fp32_ ? combined_output_tx_.gpu_texture() :
+                                          combined_tx_.current();
   gpu::Texture *outline_input_tx = (outline_combined_tx != nullptr) ? outline_combined_tx :
                                                                       outline_raw_tx;
   outline_resolved_input_tx_ = (outline_input_tx != nullptr) ? outline_input_tx :
@@ -1337,15 +1424,24 @@ void Film::accumulate(View &view,
   display_only_ = false;
   inst_.geometry_lines.accumulate(view);
   gpu::Texture *dlss_display_tx = nullptr;
-  /* RR reconstructs the traced plate, not the final composite. Discarding every preceding
-   * sample here leaves stochastic coverage and subpixel outlines at one sample even in F12. */
-  const bool pt_current_frame = inst_.path_tracing.debug_view_active() ||
-                                inst_.path_tracing.is_first_kept_sequence_sample() ||
-                                (!inst_.is_image_render && inst_.path_tracing.realtime_1spp() &&
-                                 !use_reprojection_) ||
-                                inst_.path_tracing.camera_moved();
-  if (pt_current_frame && data_.use_history) {
-    data_.use_history = false;
+
+  /* Explicit FilmSamplePlan: decouple consuming previous history from publishing the current
+   * accepted sample. Camera moves invalidate static accumulation without dropping sample 0,
+   * and never disable valid viewport temporal reprojection. */
+  const bool is_debug = inst_.path_tracing.debug_view_active();
+  const bool is_first_kept = inst_.path_tracing.is_first_kept_sequence_sample();
+  const FilmAccumulationMode mode = is_debug ? FILM_ACCUM_CURRENT_SAMPLE : accumulation_mode_;
+  const bool is_current_only = (mode == FILM_ACCUM_CURRENT_SAMPLE);
+  const bool reset_static_on_cam_move =
+      inst_.is_viewport() && !inst_.camera.is_panoramic() &&
+      ELEM(mode, FILM_ACCUM_LINEAR, FILM_ACCUM_RASTER) && inst_.path_tracing.camera_moved();
+  const bool consume_history =
+      history_valid_ && !is_current_only && !is_first_kept && !reset_static_on_cam_move;
+  const bool publish_history = !is_current_only && !is_debug;
+  if (data_.use_history != bool32_t(consume_history) || data_.accumulation_mode != uint32_t(mode))
+  {
+    data_.use_history = bool32_t(consume_history);
+    data_.accumulation_mode = uint32_t(mode);
     inst_.uniform_data.push_update();
   }
   inst_.manager->submit(accumulate_ps_, view);
@@ -1355,11 +1451,18 @@ void Film::accumulate(View &view,
   const bool dlss_legacy_image = inst_.is_image_render && inst_.sampling.finished() &&
                                  (inst_.is_viewport() ||
                                   GPU_backend_get_type() != GPU_BACKEND_VULKAN);
+  dlss5_modified_combined_output_ = false;
   if (dlss_live_viewport || dlss_legacy_image) {
     dlss_display_tx = process_dlss(view, inst_);
   }
   const bool dlss_active = dlss_display_tx != nullptr &&
                            inst_.dlss5.display_texture() == dlss_display_tx;
+  if (inst_.is_image_render && dlss_active) {
+    dlss5_modified_combined_output_ = true;
+  }
+  combined_tx_.swap();
+  weight_tx_.swap();
+  inst_.render_buffers.extension_motion.finish_sample(use_reprojection_);
   if (inst_.is_viewport()) {
     /* Conversion passes bind their own framebuffer. Present through the same Film
      * shader for active sampling and cached display, including borders and passes.
@@ -1372,26 +1475,25 @@ void Film::accumulate(View &view,
       display_only_ = true;
       inst_.manager->submit(use_compute_ ? copy_ps_ : accumulate_ps_, view);
     }
-    else {
-      /* The normal fragment accumulation already presented the native image.
-       * Only the compute path needs the original copy pass. */
+    else if (use_compute_) {
+      history_display_tx_ = pt_linear_fp32_ ? combined_output_tx_.gpu_texture() :
+                                              combined_tx_.current();
       inst_.manager->submit(copy_ps_, view);
+    }
+    if (data_.display_id == -1) {
+      inst_.geometry_lines.present(view);
     }
   }
 
-  if (inst_.is_viewport() && data_.display_id == -1) {
-    inst_.geometry_lines.present(view);
-  }
-  combined_tx_.swap();
-  weight_tx_.swap();
-  inst_.render_buffers.extension_motion.finish_sample(use_reprojection_);
-
-  /* copy_ps_ reads in_combined_tx so it must run after the swap. */
-  inst_.manager->submit(copy_ps_, view);
-
-  /* Use history after first sample. */
-  if (!pt_current_frame && data_.use_history == 0) {
+  if (publish_history) {
+    history_valid_ = true;
+    accepted_samples_ = consume_history ? (accepted_samples_ + 1) : 1;
     data_.use_history = 1;
+  }
+  else {
+    history_valid_ = false;
+    accepted_samples_ = 0;
+    data_.use_history = 0;
   }
 }
 
@@ -1441,6 +1543,7 @@ gpu::Texture *Film::process_dlss(View &view, Instance &guides)
   if (inst_.is_image_render && output && inst_.dlss5.display_texture() == output) {
     GPU_texture_copy(color, output);
     GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_TEXTURE_UPDATE);
+    dlss5_modified_combined_output_ = true;
   }
   return output;
 }
@@ -1521,13 +1624,19 @@ float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 
 gpu::Texture *Film::get_pass_texture(eViewLayerEEVEEPassType pass_type, int layer_offset)
 {
+  const bool return_linear_fp32 = pt_linear_fp32_ && !dlss5_modified_combined_output_ &&
+                                  combined_linear_tx_.is_valid();
   if (pass_type == EEVEE_RENDER_PASS_PRE_FX && pre_fx_alias_combined_) {
-    return combined_output_tx_.gpu_texture();
+    return return_linear_fp32 ? combined_linear_tx_.gpu_texture() :
+                                combined_output_tx_.gpu_texture();
   }
   if (inst_.is_viewport() && pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0) {
     if (gpu::Texture *output = inst_.dlss5.display_texture()) {
       return output;
     }
+  }
+  if (pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0 && return_linear_fp32) {
+    return combined_linear_tx_.gpu_texture();
   }
   ePassStorageType storage_type = pass_storage_type(pass_type);
   const bool is_value = storage_type == PASS_STORAGE_VALUE;
@@ -1686,10 +1795,15 @@ void Film::write_viewport_compositor_passes()
       output_pass_texture.acquire_2d(this->display_extent, GPU_texture_format(pass_texture));
 
       PassSimple write_pass_ps = {"Film.WriteViewportCompositorPass"};
-      const eShaderType write_shader_type = pass_type == EEVEE_RENDER_PASS_PRE_FX &&
-                                                    pre_fx_alias_combined_ ?
-                                                FILM_PASS_CONVERT_COMBINED :
-                                                get_write_pass_shader_type(pass_type);
+      const bool is_combined_src = pass_type == EEVEE_RENDER_PASS_COMBINED ||
+                                   (pass_type == EEVEE_RENDER_PASS_PRE_FX &&
+                                    pre_fx_alias_combined_);
+      const eShaderType write_shader_type =
+          is_combined_src ?
+              ((GPU_texture_format(pass_texture) == gpu::TextureFormat::SFLOAT_32_32_32_32) ?
+                   FILM_PASS_CONVERT_COMBINED_32 :
+                   FILM_PASS_CONVERT_COMBINED) :
+              get_write_pass_shader_type(pass_type);
       write_pass_ps.shader_set(inst_.shaders.static_shader_get(write_shader_type));
       write_pass_ps.push_constant("offset", data_.offset);
       write_pass_ps.bind_texture("input_tx", pass_texture);

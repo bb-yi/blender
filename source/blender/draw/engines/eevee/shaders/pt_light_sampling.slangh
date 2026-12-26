@@ -23,20 +23,17 @@ void pt_unwrap_light_cluster(inout uint lid, inout float pdf, inout PtRng rng)
 }
 
 bool pt_neeat_sample_global(
-    float3 p, bool mesh_only, inout PtRng rng, out uint out_light_id, out float out_sel_pdf)
+    float3 p, uint bvh_root, inout PtRng rng, out uint out_light_id, out float out_sel_pdf)
 {
   out_light_id = 0u;
   out_sel_pdf = 0.0f;
-  if (pt.light_bvh_node_count == 0u) {
+  if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
     return false;
   }
   float u = rng.next();
-  /* When primary analytic lights have already been evaluated, sample only the mesh
-   * subtree. Its root is the right child when both types are present. */
-  uint node_idx = mesh_only && pt.analytical_light_count > pt.sun_light_count ?
-                      light_bvh_buf[0].right_or_count : 0u;
+  uint node_idx = bvh_root;
   float pdf = 1.0f;
-  for (int depth = 0; depth < 24; depth++) {
+  for (int depth = 0; depth < PT_LIGHT_BVH_MAX_DEPTH; depth++) {
     LightBVHNode node = light_bvh_buf[node_idx];
     if (node.is_leaf != 0u) {
       if (node.right_or_count == 0u) {
@@ -53,8 +50,8 @@ bool pt_neeat_sample_global(
     }
     LightBVHNode left = light_bvh_buf[node.left_or_first];
     LightBVHNode right = light_bvh_buf[node.right_or_count];
-    float il = pt_bvh_importance(p, left.bbox_min, left.bbox_max);
-    float ir = pt_bvh_importance(p, right.bbox_min, right.bbox_max);
+    float il = pt_bvh_importance(p, left.bbox_min, left.bbox_max, left.cone_axis);
+    float ir = pt_bvh_importance(p, right.bbox_min, right.bbox_max, right.cone_axis);
     if (il + ir <= 0.0f) {
       return false;
     }
@@ -181,30 +178,32 @@ bool pt_regir_lookup(
 
 /* Both directions of mesh-light MIS use the same area density. The flux proxy is
  * independent of the sampled texel. The triangle area cancels analytically. */
-float pt_mesh_light_pdf(float luminance, float distance, float cosine)
+float pt_mesh_light_pdf(float luminance, float distance, float cosine, float domain_flux)
 {
-  float flux = max(light_bvh_buf[0].bbox_min.w, 1e-12f);
+  float flux = max(domain_flux, 1e-12f);
   float draws = float(clamp(pt.pt_tuning.y, 2u, 8u));
   return draws * PT_PI * luminance * distance * distance / (flux * max(abs(cosine), 1e-6f));
 }
 
 float pt_emission_mis(float bsdf_pdf, MaterialRecord mat, InstanceRecord inst,
-                      uint prim_idx, float distance, float cosine)
+                      uint prim_idx, float distance, float cosine, float nee_domain_flux)
 {
   float luminance = asfloat(mat.surface_grid.w);
   if (bsdf_pdf <= 0.0f || luminance <= 1e-2f || prim_idx >= inst.emissive_end ||
+      nee_domain_flux <= 0.0f ||
       (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) == 0u || pt.light_bvh_node_count == 0u) {
     return 1.0f;
   }
-  return bsdf_pdf / (bsdf_pdf + pt_mesh_light_pdf(luminance, distance, cosine));
+  return bsdf_pdf / (bsdf_pdf + pt_mesh_light_pdf(luminance, distance, cosine, nee_domain_flux));
 }
 
-float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf)
+float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf, float nee_domain_flux)
 {
   if (uint(light.position_type.w) != 5u) {
     return 1.0f;
   }
-  float pdf = pt_mesh_light_pdf(pt_luma(light.color_radius.rgb), distance, dot(wi, light.area_right.xyz));
+  float pdf = pt_mesh_light_pdf(
+      pt_luma(light.color_radius.rgb), distance, dot(wi, light.area_right.xyz), nee_domain_flux);
   return pdf / max(pdf + bsdf_pdf, 1e-20f);
 }
 
@@ -212,22 +211,42 @@ float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf
  * of each ID, including duplicates. Invalid slots are null draws. The global draw
  * always has full support. A shared flux heuristic splits work between the two,
  * while each estimator divides by its own sampling density. */
-bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, int2 light_texel,
-                        uint receiver_light_set, inout PtRng rng,
-                        out uint lid, out float3 wi, out float3 irrad, out float distance)
+bool pt_resample_lights(float3 p,
+                        float3 n,
+                        float3 wo,
+                        float3 diff_col,
+                        float3 spec_col,
+                        float a,
+                        float a2,
+                        uint bvh_root,
+                        float eps,
+                        int2 light_texel,
+                        uint receiver_light_set,
+                        inout PtRng rng,
+                        out uint lid,
+                        out float3 wi,
+                        out float3 irrad,
+                        out float distance)
 {
   lid = 0xFFFFFFFFu;
   wi = irrad = float3(0.0f);
   distance = 0.0f;
+  if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
+    return false;
+  }
   uint count = clamp(pt.pt_tuning.y, 2u, 8u);
-  uint cell_idx;
-  bool use_cell = !mesh_only && pt_regir_lookup(p, rng, cell_idx);
-  uint local_count = use_cell ? count - 1u : 0u;
-  uint global_count = count - local_count;
+  uint cell_idx = 0u;
+  bool use_cell = (bvh_root == pt.light_bvh_roots.w) && pt_regir_lookup(p, rng, cell_idx);
   NEEATTileSlot cell = (NEEATTileSlot)0;
+  float total_cell_p = 0.0f;
   if (use_cell) {
     cell = neeat_tile_buf[cell_idx];
+    total_cell_p = dot(cell.cand_probs0, float4(1.0f)) + dot(cell.cand_probs1, float4(1.0f));
+    use_cell = (total_cell_p > 0.5f);
   }
+  uint local_count = use_cell ? count - 1u : 0u;
+  uint global_count = count - local_count;
+  float ndotv = max(dot(n, wo), 1e-4f);
   float sum = 0.0f;
   float selected = 0.0f;
   for (uint i = 0u; i < count; i++) {
@@ -235,10 +254,23 @@ bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, int2 ligh
     uint id;
     float global_pdf = 0.0f;
     if (local) {
-      uint slot = min(uint(rng.next() * 8.0f), 7u);
-      id = slot < 4u ? cell.cand_lights0[slot] : cell.cand_lights1[slot - 4u];
+      float u_slot = rng.next() * total_cell_p;
+      float cdf = 0.0f;
+      uint picked_slot = 0u;
+      for (uint s = 0u; s < 8u; s++) {
+        float sp = (s < 4u) ? cell.cand_probs0[s] : cell.cand_probs1[s - 4u];
+        if (sp > 0.0f) {
+          cdf += sp;
+          picked_slot = s;
+          if (u_slot <= cdf) {
+            break;
+          }
+        }
+      }
+      id = (picked_slot < 4u) ? cell.cand_lights0[picked_slot] :
+                                cell.cand_lights1[picked_slot - 4u];
     }
-    else if (!pt_neeat_sample_global(p, mesh_only, rng, id, global_pdf)) {
+    else if (!pt_neeat_sample_global(p, bvh_root, rng, id, global_pdf)) {
       continue;
     }
     float3 direction, radiance;
@@ -249,22 +281,42 @@ bool pt_resample_lights(float3 p, float3 n, bool mesh_only, float eps, int2 ligh
       continue;
     }
     float inv_density = 1.0f / max(float(global_count) * global_pdf, 1e-20f);
+    LightRecord light = light_buf[id];
     if (use_cell) {
-      float matches = 0.0f;
+      float p_local_sum = 0.0f;
+      float h_pdf_sum = 0.0f;
+      float h_pdf_cnt = 0.0f;
       for (uint j = 0u; j < 4u; j++) {
-        matches += (cell.cand_lights0[j] == id ? 1.0f : 0.0f) +
-                   (cell.cand_lights1[j] == id ? 1.0f : 0.0f);
+        if (cell.cand_lights0[j] == id && cell.cand_probs0[j] > 0.0f) {
+          p_local_sum += cell.cand_probs0[j];
+          h_pdf_sum += cell.cand_bvh_pdf0[j];
+          h_pdf_cnt += 1.0f;
+        }
+        if (cell.cand_lights1[j] == id && cell.cand_probs1[j] > 0.0f) {
+          p_local_sum += cell.cand_probs1[j];
+          h_pdf_sum += cell.cand_bvh_pdf1[j];
+          h_pdf_cnt += 1.0f;
+        }
       }
-      LightRecord light = light_buf[id];
-      float flux = light.direction_power.w;
-      if (id < pt.analytical_light_count) {
-        flux *= pt_luma(light.color_radius.rgb);
+      if (p_local_sum > 0.0f) {
+        float p_local = p_local_sum / total_cell_p;
+        float h_pdf = max(h_pdf_sum / max(h_pdf_cnt, 1.0f), 1e-12f);
+        float denom = float(local_count) * p_local + float(global_count) * h_pdf;
+        inv_density = (local ? 1.0f : (h_pdf / max(global_pdf, 1e-20f))) / max(denom, 1e-20f);
       }
-      float proxy = max(flux, 1e-4f) / max(light_bvh_buf[0].bbox_min.w, 1e-12f);
-      float denom = float(local_count) * matches * 0.125f + float(global_count) * proxy;
-      inv_density = (local ? 1.0f : proxy / max(global_pdf, 1e-20f)) / denom;
     }
-    float target = pt_max3(radiance) * saturate(dot(n, direction));
+    float ndotl_t = saturate(dot(n, direction));
+    float3 hv_t = pt_safe_normalize(direction + wo, n);
+    float ndoth_t = saturate(dot(n, hv_t));
+    float vdoth_t = saturate(dot(wo, hv_t));
+    float d_t = pt_ggx_dist(ndoth_t, a2);
+    float g_t = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, max(ndotl_t, 1e-4f), a2);
+    float3 spec_f_t = pt_multi_scatter_specular(a, ndotv, spec_col) *
+                      pt_fresnel_schlick(spec_col, vdoth_t);
+    float3 spec_brdf_t = spec_f_t * (d_t * g_t / max(4.0f * max(ndotl_t, 1e-4f) * ndotv, 1e-4f));
+    float3 brdf_t = diff_col * (PT_INV_PI * light.influence_shadow.x) +
+                    spec_brdf_t * light.influence_shadow.y;
+    float target = pt_luma(radiance * brdf_t) * ndotl_t;
     float weight = target * inv_density;
     sum += weight;
     if (weight > 0.0f && rng.next() * sum <= weight) {

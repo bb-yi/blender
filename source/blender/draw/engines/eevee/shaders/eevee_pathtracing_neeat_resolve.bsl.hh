@@ -16,7 +16,6 @@ struct NEEATResolveResources {
   [[storage(2, read)]] const LightBVHNode (&light_bvh_buf)[];
   [[storage(3, read)]] const uint (&light_bvh_indices_buf)[];
   [[storage(4, read)]] const float4 (&regir_onion_buf)[];
-  [[storage(5, read_write)]] ReGIRGISlot (&regir_gi_buf)[];
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D sync_img;
 };
@@ -141,20 +140,7 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
 {
   const uint idx = gid.x;
   const uint onion_cnt = srt.pathtracing_data.neeat_params.z;
-
-  /* 重置信号到达时并行清空全量 ReGIR GI 世界缓冲 */
-  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_NEEAT) != 0u) {
-    const uint gi_tot = srt.pathtracing_data.regir_counts.z * 4u;
-    const uint stride = max(onion_cnt, 1u);
-    for (uint g = idx; g < gi_tot; g += stride) {
-      srt.regir_gi_buf[g].key_lo = 0u;
-      srt.regir_gi_buf[g].key_hi = 0u;
-      srt.regir_gi_buf[g].age = 0u;
-      srt.regir_gi_buf[g].norm_pk = 0u;
-      srt.regir_gi_buf[g].x1_luma = float4(0.0f);
-      srt.regir_gi_buf[g].rad_w = float4(0.0f);
-    }
-  }
+  const uint regir_root = srt.pathtracing_data.light_bvh_roots.w;
 
   if (idx >= onion_cnt) {
     return;
@@ -163,10 +149,15 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
   NEEATTileSlot cell = {};
   cell.cand_lights0 = uint4(0xFFFFFFFFu);
   cell.cand_lights1 = uint4(0xFFFFFFFFu);
+  cell.cand_probs0 = float4(0.0f);
+  cell.cand_probs1 = float4(0.0f);
+  cell.cand_bvh_pdf0 = float4(0.0f);
+  cell.cand_bvh_pdf1 = float4(0.0f);
 
   const float4 cell_cwr = regir_onion_cell_to_world(srt, int(idx));
   if (cell_cwr.w < 0.0f ||
-      srt.pathtracing_data.light_bvh_node_count == 0u ||
+      regir_root == PT_BVH_ROOT_INVALID ||
+      regir_root >= srt.pathtracing_data.light_bvh_node_count ||
       srt.pathtracing_data.light_count == 0u)
   {
     srt.neeat_tile_buf[idx] = cell;
@@ -180,21 +171,24 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
 
   uint ids[8] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
                  0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  float bvh_pdfs[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float slot_weights[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   const uint M = 4u;
 
-  /* Invalid slots retain the sentinel and count as zero-contribution draws. */
+  /* Invalid slots retain the sentinel and receive zero proposal probability. */
   for (uint s_idx = 0u; s_idx < 8u; s_idx++) {
     uint win_lid = 0xFFFFFFFFu;
+    float win_bvh_pdf = 0.0f;
     float w_sum = 0.0f;
 
     for (uint m = 0u; m < M; m++) {
       float u = regir_rand(rng);
-      uint node_idx = 0u;
+      uint node_idx = regir_root;
       float c_pdf = 1.0f;
       uint cid = 0xFFFFFFFFu;
       bool found = false;
 
-      for (int depth = 0; depth < 24; depth++) {
+      for (int depth = 0; depth < PT_LIGHT_BVH_MAX_DEPTH; depth++) {
         const LightBVHNode node = srt.light_bvh_buf[node_idx];
         if (node.is_leaf != 0u) {
           if (node.right_or_count == 0u) {
@@ -208,8 +202,8 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
         }
         const LightBVHNode left = srt.light_bvh_buf[node.left_or_first];
         const LightBVHNode right = srt.light_bvh_buf[node.right_or_count];
-        const float il = pt_bvh_importance(cpos, left.bbox_min, left.bbox_max);
-        const float ir = pt_bvh_importance(cpos, right.bbox_min, right.bbox_max);
+        const float il = pt_bvh_importance_ex(cpos, left.bbox_min, left.bbox_max, left.cone_axis, crad);
+        const float ir = pt_bvh_importance_ex(cpos, right.bbox_min, right.bbox_max, right.cone_axis, crad);
         if (il + ir <= 0.0f) {
           break;
         }
@@ -312,14 +306,47 @@ float4 regir_onion_cell_to_world(const NEEATResolveResources &srt, int cellIndex
       w_sum += cw;
       if (regir_rand(rng) * w_sum <= cw) {
         win_lid = cid;
+        win_bvh_pdf = c_pdf;
       }
     }
 
     ids[s_idx] = win_lid;
+    bvh_pdfs[s_idx] = (win_lid != 0xFFFFFFFFu) ? win_bvh_pdf : 0.0f;
+    slot_weights[s_idx] = (win_lid != 0xFFFFFFFFu && w_sum > 0.0f) ? (w_sum / float(M)) : 0.0f;
+  }
+
+  uint valid_cnt = 0u;
+  float total_w = 0.0f;
+  for (uint k = 0u; k < 8u; k++) {
+    if (ids[k] != 0xFFFFFFFFu && slot_weights[k] > 0.0f) {
+      valid_cnt++;
+      total_w += slot_weights[k];
+    }
+  }
+  float probs[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (valid_cnt > 0u && total_w > 1e-12f) {
+    float p_sum = 0.0f;
+    const float u_share = 0.15f / float(valid_cnt);
+    for (uint k = 0u; k < 8u; k++) {
+      if (ids[k] != 0xFFFFFFFFu && slot_weights[k] > 0.0f) {
+        probs[k] = 0.85f * (slot_weights[k] / total_w) + u_share;
+        p_sum += probs[k];
+      }
+    }
+    if (p_sum > 0.0f) {
+      const float inv_p = 1.0f / p_sum;
+      for (uint k = 0u; k < 8u; k++) {
+        probs[k] *= inv_p;
+      }
+    }
   }
 
   cell.cand_lights0 = uint4(ids[0], ids[1], ids[2], ids[3]);
   cell.cand_lights1 = uint4(ids[4], ids[5], ids[6], ids[7]);
+  cell.cand_probs0 = float4(probs[0], probs[1], probs[2], probs[3]);
+  cell.cand_probs1 = float4(probs[4], probs[5], probs[6], probs[7]);
+  cell.cand_bvh_pdf0 = float4(bvh_pdfs[0], bvh_pdfs[1], bvh_pdfs[2], bvh_pdfs[3]);
+  cell.cand_bvh_pdf1 = float4(bvh_pdfs[4], bvh_pdfs[5], bvh_pdfs[6], bvh_pdfs[7]);
   srt.neeat_tile_buf[idx] = cell;
   if (gid.x == 0u && srt.pathtracing_data.neeat_params.z == 0xFFFFFFFFu) {
     imageStore(srt.sync_img, int2(0, 0), float4(0.0f));

@@ -19,6 +19,13 @@ namespace blender::eevee {
 static constexpr int FILM_PRECOMP_SAMPLE_MAX = 16;
 static constexpr int FILM_PANORAMIC_SAMPLE_LEN = 4;
 
+enum [[host_shared]] FilmAccumulationMode : uint32_t {
+  FILM_ACCUM_RASTER = 0u,
+  FILM_ACCUM_LINEAR = 1u,
+  FILM_ACCUM_TEMPORAL_REPROJECTION = 2u,
+  FILM_ACCUM_CURRENT_SAMPLE = 3u,
+};
+
 enum [[host_shared]] eFilmWeightLayerIndex : uint32_t {
   FILM_WEIGHT_LAYER_ACCUMULATION,
   FILM_WEIGHT_LAYER_DISTANCE,
@@ -147,7 +154,7 @@ struct [[host_shared]] FilmData {
   /** Fractional SR input/output mapping, excluding overscan. Zero when SR is inactive. */
   float2 sr_render_ratio;
   bool32_t sr_active;
-  int _pad_sr;
+  uint32_t accumulation_mode;
   struct FilmSample samples[FILM_PRECOMP_SAMPLE_MAX];
 };
 

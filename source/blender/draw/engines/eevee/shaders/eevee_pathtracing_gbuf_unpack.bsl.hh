@@ -39,7 +39,7 @@ struct UnpackResources {
   [[image(5, write, SFLOAT_16_16_16_16)]] image2D out_motion_img;
   [[image(6, write, SFLOAT_16_16_16_16)]] image2D out_trans_img;
   [[image(7, write, SFLOAT_32)]] image2D out_hist_age_img;
-  [[storage(1, write)]] PathTracingAux (&out_aux_buf)[];
+  [[storage(1, write)]] PrimarySurfaceRecord (&out_primary_surface_buf)[];
 };
 
 [[compute, local_size(8, 8, 1)]] void unpack_comp(
@@ -168,12 +168,12 @@ struct UnpackResources {
     if (is_refraction_layer) {
       imageStore(srt.out_pos_t_img, px, float4(0.0f, 0.0f, 0.0f, -1.0f));
       imageStore(srt.out_motion_img, px, float4(0.0f, 0.0f, 0.0f, 1.0e10f));
-      PathTracingAux sky_aux;
-      sky_aux.diff_factor = float4(0.0f);
-      sky_aux.spec_factor = float4(0.0f);
-      sky_aux.emission = float4(0.0f, 0.0f, 0.0f, -1.0f);
-      sky_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, -1.0f);
-      srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
+      PrimarySurfaceRecord sky_ps;
+      sky_ps.disocc_age_flags_pad = float4(0.0f);
+      sky_ps.sss_params = float4(0.0f);
+      sky_ps.npr_direct_inst = float4(0.0f, 0.0f, 0.0f, -1.0f);
+      sky_ps.src_px_prim_pad = int4(src_px, -1, 0);
+      srt.out_primary_surface_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_ps;
       return;
     }
     /* Dithered alpha can leave the raster sample empty. Recover foreground
@@ -220,12 +220,12 @@ struct UnpackResources {
     imageStore(srt.out_motion_img, px, float4(sky_mv, 0.0f, 1.0e10f));
     imageStore(srt.out_trans_img, px, float4(0.0f));
     imageStore(srt.out_hist_age_img, px, float4(0.0f));
-    PathTracingAux sky_aux;
-    sky_aux.diff_factor = float4(0.0f);
-    sky_aux.spec_factor = float4(0.0f);
-    sky_aux.emission = float4(0.0f, 0.0f, 0.0f, -1.0f);
-    sky_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, -1.0f);
-    srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
+    PrimarySurfaceRecord sky_ps;
+    sky_ps.disocc_age_flags_pad = float4(0.0f);
+    sky_ps.sss_params = float4(0.0f);
+    sky_ps.npr_direct_inst = float4(0.0f, 0.0f, 0.0f, -1.0f);
+    sky_ps.src_px_prim_pad = int4(src_px, -1, 0);
+    srt.out_primary_surface_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_ps;
     return;
     }
   }
@@ -448,14 +448,16 @@ struct UnpackResources {
                                   is_thin_glass ? 1.0f : 0.0f;
   imageStore(srt.out_trans_img, px, float4(trans_col, transmission_kind));
   const bool valid_ids = (snapped_inst_id < (1u << 24u)) && (snapped_prim_idx < (1u << 24u));
-  PathTracingAux hit_aux;
   /* 跨帧 viewZ 重投影：抓柱子/家具后方 3~30px 的遮挡解除带（屏幕边缘检测漏掉的中间新露出区）。
    * in_prev_motion_tx 存的是上一帧 out_motion = float4(mv_px, mv_z, vz)，.z 为上帧该像素 viewZ。
    * 当前像素沿 mv_px 回到上帧坐标，读上帧该处 viewZ，与当前点在上帧的 viewZ (prev_vz) 对比。 */
   float prev_disoccluded = 0.0f;
   float hist_age = 0.0f;
   if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_MOTION_VALID) != 0u) {
-    const float2 prev_px_f = float2(px) + float2(mv_px.x, -mv_px.y);
+    const float2 trace_jitter_delta =
+        (srt.pathtracing_data.prev_jitter - srt.pathtracing_data.curr_jitter) *
+        (float2(res) / float2(full_res));
+    const float2 prev_px_f = float2(px) + trace_jitter_delta + float2(mv_px.x, -mv_px.y);
     if (prev_px_f.x < 0.0f || prev_px_f.y < 0.0f ||
         prev_px_f.x >= float(res.x) || prev_px_f.y >= float(res.y))
     {
@@ -489,15 +491,16 @@ struct UnpackResources {
     }
   }
   imageStore(srt.out_hist_age_img, px, float4(hist_age, 0.0f, 0.0f, 0.0f));
-  hit_aux.diff_factor = float4(prev_disoccluded, hist_age, float(npr_pixel_flags), 0.0f);
+  PrimarySurfaceRecord hit_ps;
+  hit_ps.disocc_age_flags_pad = float4(prev_disoccluded, hist_age, float(npr_pixel_flags), 0.0f);
   /* EEVEE expresses Random Walk radii in Burley units. Undo the 4*pi scale before
-   * sampling path lengths. The trace stage replaces this scratch field with its guide. */
-  hit_aux.spec_factor = float4(sss_radius * (0.25f / M_PI),
-                               sss_energy / max(reduce_add(diff_col), 1e-8f));
-  hit_aux.emission = float4(npr_skip_direct ? npr_direct_rad : float3(0.0f),
-                            valid_ids ? float(snapped_inst_id) : -1.0f);
-  hit_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_prim_idx) : -1.0f);
-  srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_aux;
+   * sampling path lengths. The trace stage consumes this immutable record without overwriting it. */
+  hit_ps.sss_params = float4(sss_radius * (0.25f / M_PI),
+                             sss_energy / max(reduce_add(diff_col), 1e-8f));
+  hit_ps.npr_direct_inst = float4(npr_skip_direct ? npr_direct_rad : float3(0.0f),
+                                  valid_ids ? float(snapped_inst_id) : -1.0f);
+  hit_ps.src_px_prim_pad = int4(src_px, valid_ids ? int(snapped_prim_idx) : -1, 1);
+  srt.out_primary_surface_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_ps;
 }
 
 PipelineCompute gbuf_unpack(unpack_comp);
