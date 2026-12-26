@@ -1785,10 +1785,9 @@ bool PathTracingModule::use_ser_pipeline() const
     return false;
   }
   if (settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_AUTO) {
-    /* Only Compute has specialized surface-only / simple-volume kernels. Prefer them for
-     * interactive draws, keeping viewport image renders on the same backend as final renders. */
-    return !inst_.is_viewport() || inst_.is_viewport_image_render ||
-           (!use_surface_shader() && !use_simple_vol_shader());
+    /* Use the dedicated SER volume kernels in both the viewport and final renders.
+     * The surface-only viewport keeps its lightweight compute pipeline. */
+    return !inst_.is_viewport() || inst_.is_viewport_image_render || !use_surface_shader();
   }
   return settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
 }
