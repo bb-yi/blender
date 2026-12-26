@@ -703,6 +703,18 @@ void CurvesEvalCache::ensure_attributes(CurvesModule &module,
     VectorSet<std::string> attrs_needed;
     ListBaseT<GPUMaterialAttribute> gpu_attrs = GPU_material_attributes(gpu_material);
     for (GPUMaterialAttribute &gpu_attr : gpu_attrs) {
+      if (gpu_attr.is_hair_length || gpu_attr.is_hair_intercept) {
+        /* The length kernel writes both attributes. A position-only pass (e.g. velocity)
+         * should not require a second buffer proportional to the evaluated point count. */
+        if (!this->evaluated_time_buf) {
+          this->evaluated_time_buf = gpu::VertBuf::device_only<float>(
+              evaluated_point_count_with_cyclic(curves));
+          this->curves_length_buf = gpu::VertBuf::device_only<float>(curves.curves_num());
+          module.evaluate_curve_length_intercept(
+              curves.has_cyclic_curve(), curves.curves_num(), *this);
+        }
+        continue;
+      }
       StringRef name = gpu_attr.name;
       if (name.is_empty()) {
         if (std::optional<StringRef> uv_name = get_first_uv_name(attributes)) {
@@ -844,13 +856,6 @@ void CurvesEvalCache::ensure_positions(CurvesModule &module, const bke::CurvesGe
                             std::move(points_pos_buf),
                             std::move(points_rad_buf),
                             evaluated_pos_rad_buf);
-
-  /* TODO(fclem): Make time and length optional. */
-  this->evaluated_time_buf = gpu::VertBuf::device_only<float>(
-      evaluated_point_count_with_cyclic(curves));
-  this->curves_length_buf = gpu::VertBuf::device_only<float>(curves.curves_num());
-
-  module.evaluate_curve_length_intercept(curves.has_cyclic_curve(), curves.curves_num(), *this);
 }
 
 gpu::VertBufPtr &CurvesEvalCache::indirection_buf_get(CurvesModule &module,
