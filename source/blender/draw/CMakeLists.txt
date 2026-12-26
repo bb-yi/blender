@@ -980,7 +980,9 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
   compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute ${_pt_general_opt}
     "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
   compile_pt_slang(pt_hardware_shadows.spv pt_hardware_shadows.slang compute -O2
-    "-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" "")
+    "-DPT_HW_SHADOW_POS_FETCH=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" "")
+  compile_pt_slang(pt_hardware_shadows_noposfetch.spv pt_hardware_shadows.slang compute -O2
+    "-DPT_HW_SHADOW_POS_FETCH=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT" "")
   set(_pt_rpte_deps ${_pt_trace_deps} "${PT_SLANG_DIR}/pt_rpte_passes.slangh")
   compile_pt_slang(pt_rpte_dupmap.spv   pt_rpte_dupmap.slang   compute ${_pt_general_opt}
     "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_DUPMAP_PASS=1" ${_pt_rpte_deps})
@@ -996,7 +998,7 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
                    pt_raygen_ser_surface.spv pt_raygen_ser_simple_vol.spv
                    pt_trace_compute.spv
                    pt_trace_compute_surface.spv pt_trace_compute_simple_vol.spv pt_sharc_train.spv
-                   pt_hardware_shadows.spv
+                   pt_hardware_shadows.spv pt_hardware_shadows_noposfetch.spv
                    pt_rpte_dupmap.spv pt_rpte_temporal.spv pt_rpte_spatial.spv pt_rpte_resolve.spv)
     set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
     set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")

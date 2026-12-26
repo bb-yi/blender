@@ -294,15 +294,23 @@ class RayTraceModule {
   draw::StorageArrayBuffer<HardwareShadowTintRay, 1> material_shadow_ray_{"Shadow.MaterialHitRay"};
   Map<uint64_t, bool> material_shadow_zero_confirmed_;
   size_t material_shadow_tint_count_ = 0;
-  draw::StorageArrayBuffer<uint, 4, true> material_shadow_async_count_[6] = {
+  static constexpr int kMaterialShadowAsyncSlots = 12;
+  draw::StorageArrayBuffer<uint, 4, true> material_shadow_async_count_[kMaterialShadowAsyncSlots] = {
       {"Shadow.MaterialAsyncCount0"},
       {"Shadow.MaterialAsyncCount1"},
       {"Shadow.MaterialAsyncCount2"},
       {"Shadow.MaterialAsyncCount3"},
       {"Shadow.MaterialAsyncCount4"},
-      {"Shadow.MaterialAsyncCount5"}};
-  bool material_shadow_async_in_flight_[6] = {};
-  uint64_t material_shadow_async_pass_[6] = {};
+      {"Shadow.MaterialAsyncCount5"},
+      {"Shadow.MaterialAsyncCount6"},
+      {"Shadow.MaterialAsyncCount7"},
+      {"Shadow.MaterialAsyncCount8"},
+      {"Shadow.MaterialAsyncCount9"},
+      {"Shadow.MaterialAsyncCount10"},
+      {"Shadow.MaterialAsyncCount11"}};
+  bool material_shadow_async_in_flight_[kMaterialShadowAsyncSlots] = {};
+  bool material_shadow_async_pending_flush_[kMaterialShadowAsyncSlots] = {};
+  uint64_t material_shadow_async_pass_[kMaterialShadowAsyncSlots] = {};
   int material_shadow_async_cursor_ = 0;
   void poll_async_material_shadow_counts();
   struct PTForwardBindings {
@@ -366,7 +374,35 @@ class RayTraceModule {
   draw::StorageArrayBuffer<uint2, 64> shadow_tint_entries_ = {"shadow_tint_entries"};
   DispatchIndirectBuf shadow_tint_hit_dispatch_ = {"Shadow.TintHitDispatch"};
   DispatchIndirectBuf shadow_tint_resolve_dispatch_ = {"Shadow.TintResolveDispatch"};
-  draw::StorageArrayBuffer<uint, 16, true> shadow_tint_tile_overflow_ = {"Shadow.TintTileOverflow"};
+  static constexpr int kShadowTintOverflowMaxTiles = 128;
+  draw::StorageArrayBuffer<uint, kShadowTintOverflowMaxTiles, true> shadow_tint_tile_overflow_ = {
+      "Shadow.TintTileOverflow"};
+  draw::StorageArrayBuffer<uint, kShadowTintOverflowMaxTiles, true> shadow_tint_overflow_ring_[6] = {
+      {"Shadow.TintOverflowRing0"},
+      {"Shadow.TintOverflowRing1"},
+      {"Shadow.TintOverflowRing2"},
+      {"Shadow.TintOverflowRing3"},
+      {"Shadow.TintOverflowRing4"},
+      {"Shadow.TintOverflowRing5"}};
+  bool shadow_tint_overflow_in_flight_[6] = {};
+  bool shadow_tint_overflow_pending_flush_[6] = {};
+  int shadow_tint_overflow_cursor_ = 0;
+  int shadow_tint_force_sync_frames_ = 0;
+  void poll_async_shadow_tint_overflows();
+  draw::StorageArrayBuffer<uint, 4, true> volume_shadow_overflow_ring_[6] = {
+      {"Shadow.VolumeOverflowRing0"},
+      {"Shadow.VolumeOverflowRing1"},
+      {"Shadow.VolumeOverflowRing2"},
+      {"Shadow.VolumeOverflowRing3"},
+      {"Shadow.VolumeOverflowRing4"},
+      {"Shadow.VolumeOverflowRing5"}};
+  bool volume_shadow_overflow_in_flight_[6] = {};
+  bool volume_shadow_overflow_pending_flush_[6] = {};
+  int volume_shadow_overflow_cursor_ = 0;
+  int volume_shadow_force_sync_frames_ = 0;
+  uint volume_shadow_hit_capacity_ = 65536u;
+  Map<uint64_t, bool> volume_shadow_indirect_confirmed_;
+  void poll_async_volume_shadow_overflows();
   draw::StorageArrayBuffer<int4, 1, true> shadow_tint_bounds_buf_ = {"Shadow.TintBounds"};
   draw::StorageArrayBuffer<uint, 4, true> shadow_tint_bounds_overflow_ = {
       "Shadow.TintBoundsOverflow"};
@@ -421,6 +457,7 @@ class RayTraceModule {
   void submit_material_pass(Pass &pass, View &view, bool depth_test = true, uint64_t pass_key = 0);
   void bind_hardware_material_scene(PassMain::Sub &pass, GPUMaterial *material);
   void bind_hardware_shadow_replay(PassSimple &pass);
+  void flush_async_readbacks();
   void submit_volume_scatter_pass(View &view, PassSimple &pass, int3 grid_size, int depth_start = 0);
   template<typename Pass> void bind_hardware_scene(Pass &pass, bool use_shadows)
   {
@@ -460,7 +497,8 @@ class RayTraceModule {
                                bool from_prepass = false,
                                ForwardShadowReceivers *hit = nullptr,
                                bool batch_deferred_tiles = false,
-                               PassMain *pt_receivers = nullptr);
+                               PassMain *pt_receivers = nullptr,
+                               gpu::Texture *receiver_mask_tx = nullptr);
   void init();
 
   void sync();

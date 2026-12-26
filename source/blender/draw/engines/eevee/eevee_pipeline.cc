@@ -2926,6 +2926,29 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     volume_compute_done = true;
   }
 
+  const bool has_layer_world_surface = !world_surface_prepass_ps_.is_empty() &&
+                                       !(inst_.pipelines.data.draw_context &
+                                         world_surface_capture_mask);
+  const bool use_layer_mask = !is_first_pass_ && !has_layer_world_surface &&
+                              inst_.raytracing.use_hardware_shadows();
+  TextureFromPool refract_receiver_mask = {"HWRT.RefractReceiverMask"};
+  if (use_layer_mask) {
+    refract_receiver_mask.acquire_2d(
+        extent, gpu::TextureFormat::UNORM_8, usage_rw);
+    refract_receiver_mask.clear(float4(0.0f));
+    GPU_framebuffer_bind(prepass_fb);
+    PassSimple mask_ps("HWRT.RefractReceiverMask");
+    mask_ps.init();
+    mask_ps.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL |
+                      DRW_STATE_CLIP_CONTROL_UNIT_RANGE);
+    mask_ps.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::THICKNESS_FROM_SHADOW));
+    mask_ps.shader_set(inst_.shaders.static_shader_get(RAY_RECEIVER_MASK));
+    mask_ps.bind_image("receiver_mask_img", &refract_receiver_mask);
+    mask_ps.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    mask_ps.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    inst_.manager->submit(mask_ps);
+  }
+
   shader_info_hardware_shadow_layers_ = 0;
   const bool trace_before_material = has_hardware_shadow_surface_ &&
                                      inst_.raytracing.use_hardware_shadows();
@@ -2937,13 +2960,15 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     if (bound_receivers) {
       GPU_framebuffer_bind(inst_.pipelines.forward.gbuffer_framebuffer(gbuffer_fb));
     }
-    inst_.raytracing.render_hardware_shadows(render_view,
-                                             rb.depth_tx,
-                                             extent,
-                                             true,
-                                             nullptr,
-                                             /*batch_deferred_tiles=*/true,
-                                             bound_receivers ? &gbuffer_ps_ : nullptr);
+    inst_.raytracing.render_hardware_shadows(
+        render_view,
+        rb.depth_tx,
+        extent,
+        true,
+        nullptr,
+        /*batch_deferred_tiles=*/true,
+        bound_receivers ? &gbuffer_ps_ : nullptr,
+        use_layer_mask ? refract_receiver_mask.gpu_texture() : nullptr);
     if (*inst_.raytracing.hardware_shadow_ready()) {
       shader_info_hardware_shadow_layers_ = inst_.lights.hardware_shadow_layer_count();
     }
@@ -2978,7 +3003,14 @@ gpu::Texture *DeferredLayer::render(View &main_view,
   /* Surface nodes, deferred lighting and NPR nodes share one visibility dispatch. */
   if (!trace_before_material) {
     inst_.raytracing.render_hardware_shadows(
-        render_view, rb.depth_tx, extent, false, nullptr, /*batch_deferred_tiles=*/true);
+        render_view,
+        rb.depth_tx,
+        extent,
+        false,
+        nullptr,
+        /*batch_deferred_tiles=*/true,
+        nullptr,
+        use_layer_mask ? refract_receiver_mask.gpu_texture() : nullptr);
   }
 
   /* Only three layers of closures are ever written,. */
@@ -3049,7 +3081,9 @@ gpu::Texture *DeferredLayer::render(View &main_view,
 
   render_npr(render_view, combined_fb, extent);
 
-  if (this == &inst_.pipelines.deferred.opaque_layer_ && inst_.decals.has_final_color_draws()) {
+  if (this == &inst_.pipelines.deferred.opaque_layer_ && !inst_.path_tracing.enabled() &&
+      inst_.decals.has_final_color_draws())
+  {
     inst_.decals.render_final_color(render_view, extent);
   }
 

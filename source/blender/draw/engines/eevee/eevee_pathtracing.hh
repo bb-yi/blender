@@ -742,7 +742,8 @@ class PathTracingModule {
                                const GPUHardwareRaytraceShadowTintCapture *tint_capture = nullptr,
                                int single_light_index = -1,
                                int4 single_receiver_rect = int4(0),
-                               float single_influence_radius = 0.0f);
+                               float single_influence_radius = 0.0f,
+                               gpu::Texture *receiver_mask_tx = nullptr);
   struct ShadowProxyHint {
     float4 color_alpha = float4(1.0f);
     float roughness = 0.5f;

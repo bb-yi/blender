@@ -739,7 +739,10 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         RAY_SHADOW_TINT_BOUNDS,
         RAY_SHADOW_TINT_DISPATCH, RAY_SHADOW_TINT_COUNT, RAY_SHADOW_TINT_COMPACT,
         RAY_SHADOW_TINT_RESOLVE, RAY_FORWARD_RECEIVERS,
-        RAY_MATERIAL_SHADOW_INDEX, RAY_MATERIAL_SHADOW_COPY};
+        RAY_MATERIAL_SHADOW_INDEX,
+        RAY_MATERIAL_SHADOW_INDEX_INDIRECT,
+        RAY_MATERIAL_SHADOW_COPY,
+        RAY_RECEIVER_MASK};
     request(HARDWARE_SHADOW_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -1177,8 +1180,12 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_forward_receivers";
     case RAY_MATERIAL_SHADOW_INDEX:
       return "eevee_ray_material_shadow_index";
+    case RAY_MATERIAL_SHADOW_INDEX_INDIRECT:
+      return "eevee_ray_material_shadow_index_indirect";
     case RAY_MATERIAL_SHADOW_COPY:
       return "eevee_ray_material_shadow_copy";
+    case RAY_RECEIVER_MASK:
+      return "eevee_ray_receiver_mask";
     case RENDERPASS_CLEAR:
       return "eevee_renderpass_clear";
     case STENCIL_SNAPSHOT:

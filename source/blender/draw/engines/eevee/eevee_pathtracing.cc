@@ -89,6 +89,8 @@ extern const char datatoc_pt_trace_compute_simple_vol_spv[][4096];
 extern const int datatoc_pt_trace_compute_simple_vol_spv_size;
 extern const char datatoc_pt_hardware_shadows_spv[][4096];
 extern const int datatoc_pt_hardware_shadows_spv_size;
+extern const char datatoc_pt_hardware_shadows_noposfetch_spv[][4096];
+extern const int datatoc_pt_hardware_shadows_noposfetch_spv_size;
 extern const char datatoc_pt_sharc_train_spv[][4096];
 extern const int datatoc_pt_sharc_train_spv_size;
 extern const char datatoc_pt_rpte_dupmap_spv[][4096];
@@ -1756,10 +1758,14 @@ static Span<uint32_t> sharc_train_spv()
           datatoc_pt_sharc_train_spv_size / 4};
 }
 
-static Span<uint32_t> shadow_spv()
+static Span<uint32_t> shadow_spv(const bool pos_fetch)
 {
-  return {reinterpret_cast<const uint32_t *>(&datatoc_pt_hardware_shadows_spv[0][0]),
-          datatoc_pt_hardware_shadows_spv_size / 4};
+  if (pos_fetch) {
+    return {reinterpret_cast<const uint32_t *>(&datatoc_pt_hardware_shadows_spv[0][0]),
+            datatoc_pt_hardware_shadows_spv_size / 4};
+  }
+  return {reinterpret_cast<const uint32_t *>(&datatoc_pt_hardware_shadows_noposfetch_spv[0][0]),
+          datatoc_pt_hardware_shadows_noposfetch_spv_size / 4};
 }
 
 void PathTracingModule::ensure_shadow_pipeline(bool wait_ready)
@@ -1767,13 +1773,15 @@ void PathTracingModule::ensure_shadow_pipeline(bool wait_ready)
   if (rt_shadow_pipeline_ != nullptr || !GPU_ray_query_support()) {
     return;
   }
+  const bool pos_fetch = GPU_ray_tracing_position_fetch_support();
+  const char *pipe_name = pos_fetch ? "EEVEE_PT_HardwareShadows" :
+                                      "EEVEE_PT_HardwareShadows_NoPosFetch";
+  const Span<uint32_t> spv = shadow_spv(pos_fetch);
   if (wait_ready) {
-    rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_HardwareShadows",
-                                                              shadow_spv());
+    rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create(pipe_name, spv);
   }
-  else if (gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_HardwareShadows", shadow_spv())) {
-    rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_HardwareShadows",
-                                                              shadow_spv());
+  else if (gpu::GPU_rt_compute_pipeline_request(pipe_name, spv)) {
+    rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create(pipe_name, spv);
   }
 }
 
@@ -7191,7 +7199,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                                 const GPUHardwareRaytraceShadowTintCapture *tint_capture,
                                                 int single_light_index,
                                                 int4 single_receiver_rect,
-                                                float single_influence_radius)
+                                                float single_influence_radius,
+                                                gpu::Texture *receiver_mask_tx)
 {
 #ifndef WITH_EEVEE_PT_SER
   UNUSED_VARS(view,
@@ -7207,7 +7216,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
               tint_capture,
               single_light_index,
               single_receiver_rect,
-              single_influence_radius);
+              single_influence_radius,
+              receiver_mask_tx);
   return false;
 #else
   if (!rt_shadow_pipeline_ || !rt_shadow_pipeline_->is_valid() || tlas_ == nullptr ||
@@ -7342,7 +7352,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                          (has_transparent_shadows_ ? (1u << 4u) : 0u) |
                          (allow_soft_terminator ? (1u << 5u) : 0u) |
                          (use_receiver_mask ? (1u << 6u) : 0u) |
-                         (capture_tint ? (1u << 7u) : 0u);
+                         (capture_tint ? (1u << 7u) : 0u) |
+                         ((receiver_mask_tx != nullptr && !hit_receiver) ? (1u << 8u) : 0u);
 
   PTShadowPassHeader hdr = {};
   hdr.viewinv = view.viewinv();
@@ -7422,6 +7433,8 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                      (inst_.render_buffers.hwrt_receiver_id_tx.is_valid() ?
                           inst_.render_buffers.hwrt_receiver_id_tx.gpu_texture() :
                           pt_shadow_dummy_uint_tx_.gpu_texture()),
+      (receiver_mask_tx != nullptr && !hit_receiver) ? receiver_mask_tx :
+                                                       pt_shadow_dummy_mat_tx_.gpu_texture(),
   };
   b.storage_images = {
       visibility_tx,

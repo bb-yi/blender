@@ -936,6 +936,7 @@ void Instance::render_sample()
     lookdev.rotate_world();
     capture_view.render_probes();
     if (!raytracing.hardware_shadow_error().empty()) {
+      raytracing.flush_async_readbacks();
       DRW_submission_end();
       return;
     }
@@ -944,11 +945,13 @@ void Instance::render_sample()
       render_textures.render();
     }
     if (!raytracing.hardware_shadow_error().empty()) {
+      raytracing.flush_async_readbacks();
       DRW_submission_end();
       return;
     }
 
     main_view.render();
+    raytracing.flush_async_readbacks();
 
     lookdev_view.render();
 

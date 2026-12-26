@@ -845,6 +845,67 @@ def test_concave_mesh_edge_hwrt_shadow(directory):
     assert crease_lit_min >= 0.99, crease_lit_min
 
 
+def test_multi_slot_alpha_proxy(directory):
+    scene = fixture(96, radius=0, classify=False)
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = "SCREEN"
+    scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.taa_render_samples = 4
+    bpy.data.objects["Blocker"].hide_render = True
+    bpy.data.objects["Receiver"].active_material = bpy.data.materials.new("WhiteFloor")
+    floor_bsdf = bpy.data.objects["Receiver"].active_material.node_tree.nodes["Principled BSDF"]
+    floor_bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    floor_bsdf.inputs["Roughness"].default_value = 0.9
+
+    # Shared cutout alpha texture used by two material slots with different transmission colors.
+    img = bpy.data.images.new("SharedSlotAlpha", width=8, height=8)
+    img.pixels.foreach_set([1.0, 1.0, 1.0, 0.5] * 64)
+    img.update()
+
+    def make_slot_mat(name, base_col, transmission):
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        mat.use_transparent_shadow = True
+        nt = mat.node_tree
+        bsdf = nt.nodes["Principled BSDF"]
+        bsdf.inputs["Base Color"].default_value = (*base_col, 1.0)
+        bsdf.inputs["Transmission Weight"].default_value = transmission
+        bsdf.inputs["Roughness"].default_value = 0.0
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+        return mat
+
+    mat_red = make_slot_mat("SlotRedTrans", (1.0, 0.05, 0.05), 1.0)
+    mat_blue = make_slot_mat("SlotBlueTrans", (0.05, 0.05, 1.0), 0.0)
+
+    mesh = bpy.data.meshes.new("TwoSlotCaster")
+    verts = [(-2.0, -2.0, 1.0), (0.0, -2.0, 1.0), (0.0, 2.0, 1.0), (-2.0, 2.0, 1.0),
+             (2.0, -2.0, 1.0), (2.0, 2.0, 1.0)]
+    faces = [(0, 1, 2, 3), (1, 4, 5, 2)]
+    mesh.from_pydata(verts, [], faces)
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    for li in range(len(mesh.loops)):
+        uv_layer.data[li].uv = (0.5, 0.5)
+    mesh.materials.append(mat_red)
+    mesh.materials.append(mat_blue)
+    mesh.polygons[0].material_index = 0
+    mesh.polygons[1].material_index = 1
+    mesh.update()
+
+    caster = bpy.data.objects.new("TwoSlotCaster", mesh)
+    scene.collection.objects.link(caster)
+    caster.visible_camera = False
+
+    pixels, _ = render_mask(scene, directory / "multi-slot-alpha.exr")
+    left = pixels[40:56, 20:36, :3].mean(axis=(0, 1))
+    right = pixels[40:56, 60:76, :3].mean(axis=(0, 1))
+    print("MULTI_SLOT_ALPHA", left, right, flush=True)
+    # Without conflict detection, both slots would reuse slot 0's transmissive red proxy.
+    assert np.max(np.abs(left - right)) > 0.05, (left, right)
+    assert np.all(np.isfinite(pixels))
+
+
 def test_mode_switches(directory):
     scene = fixture(64, radius=0, classify=False)
     eevee = scene.eevee
@@ -878,7 +939,8 @@ if __name__ == "__main__":
              "shell-aov-shadow": test_shell_aov_shadow,
              "npr-external-shadow": test_npr_external_shadow,
              "stencil-hwrt": test_stencil_hwrt,
-             "concave-edge": test_concave_mesh_edge_hwrt_shadow}
+             "concave-edge": test_concave_mesh_edge_hwrt_shadow,
+             "multi-slot-alpha": test_multi_slot_alpha_proxy}
     selected = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else list(cases)
     for name in selected:
         cases[name](directory)

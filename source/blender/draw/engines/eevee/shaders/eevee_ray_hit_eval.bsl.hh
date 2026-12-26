@@ -5,6 +5,7 @@
 #pragma once
 
 #include "draw_command_shared.hh"
+#include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_hwrt_light_sample.bsl.hh"
 #include "draw_view.bsl.hh"
 #include "eevee_defines.hh"
@@ -312,6 +313,27 @@ void material_shadow_index([[resource_table]] MaterialHitIndex &srt,
   }
 }
 
+struct MaterialHitIndexIndirect {
+  [[storage(0, read_write)]] HardwareShadowTintHit (&material_shadow_hits)[];
+  [[storage(1, read_write)]] uint (&material_shadow_heads)[];
+  [[storage(2, read_write)]] uint (&material_shadow_count)[];
+};
+
+[[compute, local_size(64)]]
+void material_shadow_index_indirect([[resource_table]] MaterialHitIndexIndirect &srt,
+                                    [[global_invocation_id]] const uint3 id)
+{
+  uint count = srt.material_shadow_count[0];
+  if (id.x == 0u) {
+    srt.material_shadow_count[3] = count;
+  }
+  if (id.x < count) {
+    uint bucket = srt.material_shadow_hits[id.x].identity.w & srt.material_shadow_count[2];
+    srt.material_shadow_hits[id.x].identity.w = atomicExchange(
+        srt.material_shadow_heads[bucket], id.x + 1u);
+  }
+}
+
 struct MaterialHitCountCopy {
   [[storage(0, read)]] const uint (&src_count)[];
   [[storage(1, write)]] uint (&dst_count)[];
@@ -327,6 +349,26 @@ void material_shadow_copy([[resource_table]] MaterialHitCountCopy &srt,
   srt.dst_count[3] = srt.src_count[3];
 }
 
+[[vertex]]
+void receiver_mask_vert([[vertex_id]] const int vert_id,
+                        [[position]] float4 &out_position)
+{
+  float2 uv;
+  fullscreen_vertex(vert_id, out_position, uv);
+  out_position = reverse_z::transform(out_position);
+}
+
+struct ReceiverMask {
+  [[image(0, write, UNORM_8)]] image2D receiver_mask_img;
+};
+
+[[fragment, early_fragment_tests]]
+void receiver_mask_frag([[resource_table]] ReceiverMask &srt,
+                        [[frag_coord]] const float4 frag_co)
+{
+  imageStoreFast(srt.receiver_mask_img, int2(frag_co.xy), float4(1.0f, 0.0f, 0.0f, 0.0f));
+}
+
 }  // namespace eevee::raytracing
 
 PipelineCompute eevee_ray_hit_eval_prefix(eevee::raytracing::hit_eval_prefix);
@@ -337,4 +379,8 @@ PipelineCompute eevee_ray_shadow_tint_compact(eevee::raytracing::shadow_tint_com
 PipelineCompute eevee_ray_shadow_tint_resolve(eevee::raytracing::shadow_tint_resolve);
 PipelineCompute eevee_ray_forward_receivers(eevee::raytracing::forward_receivers);
 PipelineCompute eevee_ray_material_shadow_index(eevee::raytracing::material_shadow_index);
+PipelineCompute eevee_ray_material_shadow_index_indirect(
+    eevee::raytracing::material_shadow_index_indirect);
 PipelineCompute eevee_ray_material_shadow_copy(eevee::raytracing::material_shadow_copy);
+PipelineGraphic eevee_ray_receiver_mask(eevee::raytracing::receiver_mask_vert,
+                                        eevee::raytracing::receiver_mask_frag);

@@ -28,6 +28,7 @@ static const uint PT_SH_OPT_TRANSPARENT = (1u << 4u);
 static const uint PT_SH_OPT_SOFT_TERMINATOR = (1u << 5u);
 static const uint PT_SH_OPT_RECEIVER_MASK = (1u << 6u);
 static const uint PT_SH_OPT_CAPTURE_TINT = (1u << 7u);
+static const uint PT_SH_OPT_LAYER_MASK = (1u << 8u);
 
 struct PathTracingDataStub {
   uint4 r0;
@@ -157,6 +158,7 @@ struct PTShadowLightRecord {
 [[vk::binding(18, 0)]] Sampler2DArray<float4> gbuf_normal_tx;
 [[vk::binding(19, 0)]] Sampler2D<float4> prepass_normal_tx;
 [[vk::binding(20, 0)]] Sampler2D<uint4> receiver_id_tx;
+[[vk::binding(21, 0)]] Sampler2D<float> receiver_mask_tx;
 [[vk::binding(31, 0)]] Sampler2D mat_textures[256];
 
 [[vk::binding(24, 0)]] RWTexture2DArray<float4> shadow_visibility_img;
@@ -495,6 +497,11 @@ float3 unpack_half2(uint p)
   return float3(h.x, h.y, 0.0f);
 }
 
+#ifndef PT_HW_SHADOW_POS_FETCH
+#  define PT_HW_SHADOW_POS_FETCH 1
+#endif
+
+#if PT_HW_SHADOW_POS_FETCH
 void fetch_committed_tri_positions<let F : int>(inout RayQuery<F> q, out float3 p0, out float3 p1, out float3 p2)
 {
   uint committed = 1u;
@@ -507,6 +514,7 @@ void fetch_committed_tri_positions<let F : int>(inout RayQuery<F> q, out float3 
   p1 = arr[1];
   p2 = arr[2];
 }
+#endif
 
 struct TerminatorReceiver {
   float3 offset;
@@ -625,6 +633,7 @@ TerminatorReceiver terminator_from_hit(float3 P,
 
 TerminatorReceiver terminator_raster_receiver(float3 P, float3 toward_camera, float eps, PTShadowPassHeader hdr)
 {
+#if PT_HW_SHADOW_POS_FETCH
   if ((hdr.options.y & PT_SH_OPT_POS_FETCH) == 0u) {
     return terminator_none();
   }
@@ -644,6 +653,9 @@ TerminatorReceiver terminator_raster_receiver(float3 P, float3 toward_camera, fl
   float3 p0, p1, p2;
   fetch_committed_tri_positions(q, p0, p1, p2);
   return terminator_from_hit(P, toward_camera, q.CommittedInstanceID(), q.CommittedPrimitiveIndex(), p0, p1, p2, hdr);
+#else
+  return terminator_none();
+#endif
 }
 
 float3 terminator_shadow_offset(TerminatorReceiver receiver, float3 origin, float3 L, float eps)
@@ -888,14 +900,47 @@ float4 trace_shadow_visibility(float3 origin,
   uint events = 0u;
   uint max_steps = capture_tint ? 64u : 32u;
 
-  for (uint step = 0u; step < max_steps && tmin < tmax; step++) {
+  bool split_fast = !restricted;
+  bool opaque_hit = false;
+  bool opaque_self = false;
+  float trans_tmax = tmax;
+  if (split_fast) {
+    RayDesc oray;
+    oray.Origin = origin;
+    oray.Direction = direction;
+    oray.TMin = tmin;
+    oray.TMax = tmax;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> oq;
+    oq.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE, 0x01u, oray);
+    while (oq.Proceed()) {
+    }
+    if (oq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+      uint oiid = oq.CommittedInstanceID();
+      opaque_self = (receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
+                     oiid < hdr.options.z && instance_buf[oiid].flags == receiver_id);
+      if (opaque_self && include_overlap) {
+        /* Need exact ordering past self-blocker for cast-overlap; use full 0x03u walk. */
+        split_fast = false;
+      }
+      else {
+        opaque_hit = true;
+        trans_tmax = oq.CommittedRayT();
+      }
+    }
+  }
+
+  uint loop_mask = split_fast ? 0x02u : 0x03u;
+  float loop_tmax = split_fast ? trans_tmax : tmax;
+  bool extinguished = false;
+
+  for (uint step = 0u; step < max_steps && tmin < loop_tmax; step++) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = tmin;
-    ray.TMax = tmax;
+    ray.TMax = loop_tmax;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(scene_as, RAY_FLAG_FORCE_NON_OPAQUE, 0x03u, ray);
+    q.TraceRayInline(scene_as, RAY_FLAG_FORCE_NON_OPAQUE, loop_mask, ray);
     while (q.Proceed()) {
       if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
         uint cid = q.CandidateInstanceID();
@@ -920,6 +965,7 @@ float4 trace_shadow_visibility(float3 origin,
     tmin = shadow_ray_after_hit(q.CommittedRayT());
     if (iid >= hdr.options.z) {
       visibility = float3(0.0f, 0.0f, 0.0f);
+      extinguished = true;
       break;
     }
     InstanceRecord inst = instance_buf[iid];
@@ -945,9 +991,11 @@ float4 trace_shadow_visibility(float3 origin,
         if (include_overlap && (events == 1u || (tint_state.first_hit != 0u && (events & 4u) == 0u))) {
           continue;
         }
+        extinguished = true;
         break;
       }
       if (events != 1u) {
+        extinguished = true;
         break;
       }
       continue;
@@ -956,6 +1004,7 @@ float4 trace_shadow_visibility(float3 origin,
     uint pid = is_shell ? 0u : (inst.primitive_offset + pidx);
     if (!is_shell && pid >= hdr.options.w) {
       visibility = float3(0.0f, 0.0f, 0.0f);
+      extinguished = true;
       break;
     }
     PrimitiveRecord prim;
@@ -1062,11 +1111,30 @@ float4 trace_shadow_visibility(float3 origin,
         continue;
       }
       if (hwrt_shadow_extinguished(upper_visibility)) {
+        extinguished = true;
         break;
       }
     }
     else if (events != 1u && hwrt_shadow_extinguished(visibility)) {
+      extinguished = true;
       break;
+    }
+  }
+  if (split_fast && opaque_hit && !extinguished) {
+    float3 next_vis = float3(0.0f, 0.0f, 0.0f);
+    uint ev = include_overlap ? hwrt_shadow_event(next_vis, opaque_self, true) : 0u;
+    events = hwrt_shadow_append(events, ev);
+    if (opaque_self) {
+      self_shadow += dot(visibility, SHADOW_LUMA);
+    }
+    visibility = next_vis;
+    if (capture_tint) {
+      tint_state.segment_events = hwrt_shadow_append(tint_state.segment_events, ev);
+      if (opaque_self) {
+        tint_state.segment_self += tint_state.segment_visibility;
+      }
+      tint_state.segment_visibility = float3(0.0f, 0.0f, 0.0f);
+      upper_visibility = float3(0.0f, 0.0f, 0.0f);
     }
   }
   overlap += float(events == 5u);
@@ -1118,6 +1186,11 @@ void main(uint3 gid : SV_DispatchThreadID)
       return;
     }
     tid = light.receiver_rect.xy + local;
+  }
+  if ((hdr.options.y & PT_SH_OPT_LAYER_MASK) != 0u) {
+    if (receiver_mask_tx.Load(int3(tid, 0)) < 0.5f) {
+      return;
+    }
   }
   int shadow_layer = light.layer_type_slot_pad.x;
   bool is_sun = (light.layer_type_slot_pad.y == 0);
