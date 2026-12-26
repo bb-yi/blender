@@ -1037,8 +1037,15 @@ float3 pt_trace_shadow_trans(float3 origin,
     if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u && mt <= 0.25f && ma >= 0.75f) {
       return float3(0.0f, 0.0f, 0.0f);
     }
-    trans *= hwrt_shadow_transmission(base_c, mt, ma, mat.params.y, mat.params.w, mat.params.x,
-                                      (mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u);
+    /* Uncovered texels transmit white light. Only the covered dielectric tints the ray,
+     * using the same coverage split as SCREEN hardware shadows. */
+    const bool cutout = mat.tex_indices1.y >= 0 ||
+                        ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u && mt <= 1.0e-4f);
+    float4 params = mat.params;
+    params.z = mt;
+    const uint flags = (mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u ? 1u : 0u;
+    const float2 weights = hwrt_shadow_weights(params, ma, flags, cutout, 1.0f);
+    trans *= float3(weights.x) + weights.y * saturate(base_c);
     if (hwrt_shadow_extinguished(trans)) {
       return float3(0.0f, 0.0f, 0.0f);
     }

@@ -120,16 +120,8 @@ float2 hwrt_shadow_factors(float transmission, float alpha, float metallic,
   return float2(fraction, 1.0f);
 }
 
-float3 hwrt_shadow_transmission(float3 color, float transmission, float alpha, float metallic,
-                                float ior, float roughness, bool thin_walled)
-{
-  float2 f = hwrt_shadow_factors(transmission, alpha, metallic, ior, roughness, thin_walled);
-  float3 tint = mix(float3(1.0f, 1.0f, 1.0f), clamp(color, 0.0f, 1.0f), f.x);
-  return tint * f.x * f.y;
-}
-
-/* Factor the same transfer into an uncolored term and a weight for the hit color.
- * Raster alpha cutouts have a separate uncovered area. The color can be evaluated
+/* Factor transmission into an uncolored term and a weight for the hit color.
+ * Alpha cutouts have a separate uncovered area. The color can be evaluated
  * after the query by the material shader without tracing the ray again. */
 float2 hwrt_shadow_weights(float4 params, float alpha, uint flags, bool cutout, float strength)
 {
