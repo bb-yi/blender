@@ -381,6 +381,7 @@ struct TelemetrySourceState {
   struct PendingGpuFrame {
     std::unique_ptr<gpu::TimestampPool> pool;
     Vector<PendingGpuInterval> intervals;
+    uint64_t epoch = 0;
     int age = 0;
     bool strict = false;
   };

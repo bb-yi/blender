@@ -936,6 +936,7 @@ void TelemetryModule::frame_end()
       const Vector<std::string> paths = build_scope_paths(current_frame_);
       TelemetrySourceState::PendingGpuFrame pf;
       pf.pool = std::move(gpu_queries_);
+      pf.epoch = source_state_->epoch;
       pf.strict = gpu_strict_;
       pf.intervals.reserve(gpu_intervals_.size());
       for (const GpuInterval &interval : gpu_intervals_) {
@@ -959,6 +960,10 @@ void TelemetryModule::frame_end()
     const int max_win = std::max(1, average_window());
     for (int i = 0; i < source_state_->pending_gpu_frames.size();) {
       auto &pf = source_state_->pending_gpu_frames[i];
+      if (pf.epoch != source_state_->epoch) {
+        source_state_->pending_gpu_frames.remove(i);
+        continue;
+      }
       pf.pool->timestamp_resolve(false);
       const bool ready = pf.pool->timestamp_is_ready();
       if (ready || pf.age >= 2) {
@@ -1375,10 +1380,13 @@ void TelemetryModule::reset_epoch(const bool clear_source_session)
   source_state_->has_last_rendered_viewport_record = false;
   source_state_->last_rendered_viewport_record = {};
   source_state_->epoch++;
+  /* Always invalidate async GPU query pools and resolved timings across epoch changes so results
+   * from a previous resolution or render border never leak into the new epoch. */
+  source_state_->pending_gpu_frames.clear();
+  source_state_->last_resolved_gpu.clear();
+  source_state_->gpu_history.clear();
+  source_state_->last_gpu_strict = false;
   if (clear_source_session) {
-    source_state_->pending_gpu_frames.clear();
-    source_state_->last_resolved_gpu.clear();
-    source_state_->gpu_history.clear();
     source_state_->last_published_viewport_summary.clear();
     source_state_->last_published_viewport_report.clear();
     /* Expire snapshots associated with the previous Scene, ViewLayer, or source session. The next

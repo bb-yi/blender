@@ -293,12 +293,50 @@ def test_3_holdout(out_dir):
     assert wall[3] > 0.95, f'Wall should remain opaque: {wall}'
 
 
+def test_4_sequence_motion_blur_low_samples(out_dir):
+    print('\n=== TEST 4: Sequence + Motion Blur Low Samples (No Mod-Zero Crash) ===', flush=True)
+    scene, eevee = base_scene(128, 128, samples=1, denoiser='NONE', denoise=False)
+    scene.frame_start = 1
+    scene.frame_end = 2
+    scene.render.use_motion_blur = True
+    eevee.motion_blur_steps = 4
+    eevee.pathtracing_seq_enable = True
+    eevee.pathtracing_seq_mode = 'FAST_AI'
+    eevee.pathtracing_seq_samples = 1
+    eevee.pathtracing_seq_warmup = 0
+    eevee.pathtracing_seq_discard_first = 0
+
+    bpy.ops.object.camera_add(location=(0.0, -4.5, 0.5), rotation=(np.pi / 2, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 4.0))
+    bpy.context.object.data.energy = 3.0
+
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(-0.5, 0.0, 0.0))
+    cube = bpy.context.object
+    cube.data.materials.append(make_principled_mat('MBMat', (0.8, 0.3, 0.2), roughness=0.5))
+    cube.keyframe_insert(data_path='location', frame=1)
+    cube.location.x = 0.5
+    cube.keyframe_insert(data_path='location', frame=2)
+
+    mb_dir = out_dir / 'seq_mblur_1spp'
+    mb_dir.mkdir(parents=True, exist_ok=True)
+    scene.render.filepath = str(mb_dir / 'frame_')
+    assert bpy.ops.render.render(animation=True) == {'FINISHED'}
+
+    for f in (1, 2):
+        rgba = load_exr_rgba(mb_dir / f'frame_{f:04d}.exr', 128, 128)
+        mean_lum = float(rgba[:, :, :3].mean())
+        print(f'  SEQ_MBLUR_1SPP f{f}: mean_lum={mean_lum:.4f}', flush=True)
+        assert mean_lum > 0.01, f'Expected non-empty motion blur frame {f}, got {mean_lum:.4f}'
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M2 Verification output dir: {out_dir}', flush=True)
     test_1_sequence_render_system(out_dir)
     test_2_shadow_catcher(out_dir)
     test_3_holdout(out_dir)
+    test_4_sequence_motion_blur_low_samples(out_dir)
     print('\nPT_M2_VERIFY_OK', flush=True)
 
 

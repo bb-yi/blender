@@ -65,14 +65,24 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
                                   inout PtRng rng)
 {
   PtDiffuseEvent result = {position, normal, geometric, color};
-  if (pt_max3(radius) <= eps || pt_max3(color) <= 0.0f || instance_id >= pt.instance_count) {
+  if (any(isnan(color)) || any(isinf(color)) || any(isnan(radius)) || any(isinf(radius)) ||
+      isnan(eps) || isinf(eps) || eps <= 0.0f)
+  {
+    result.color = max(float3(isnan(color.x) || isinf(color.x) ? 0.0f : color.x,
+                              isnan(color.y) || isinf(color.y) ? 0.0f : color.y,
+                              isnan(color.z) || isinf(color.z) ? 0.0f : color.z),
+                       0.0f);
+    return result;
+  }
+  const float3 safe_radius = clamp(radius, float3(0.0f), float3(1.0e4f));
+  if (pt_max3(safe_radius) <= eps || pt_max3(color) <= 0.0f || instance_id >= pt.instance_count) {
     return result;
   }
   const InstanceRecord inst = instance_buf[instance_id];
   const float3 albedo = saturate(color);
-  float g = clamp(anisotropy, -0.99f, 0.99f);
+  float g = (isnan(anisotropy) || isinf(anisotropy)) ? 0.0f : clamp(anisotropy, -0.99f, 0.99f);
   float3 alpha;
-  float3 sigma = 1.0f / max(radius, eps);
+  float3 sigma = 1.0f / max(safe_radius, eps);
   if (legacy && g >= 0.0f) {
     alpha = pt_legacy_scatter_albedo(albedo, g);
     sigma /= 1.0f - g;
@@ -97,11 +107,14 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     prob /= max(prob.x + prob.y + prob.z, 1e-12f);
     float choice = rng.next();
     float rate = choice < prob.x ? sigma.x : choice < prob.x + prob.y ? sigma.y : sigma.z;
+    if (isnan(rate) || isinf(rate) || rate <= 1e-12f) {
+      break;
+    }
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
     ray.TMin = 0.0f;
-    ray.TMax = -log(max(1.0f - rng.next(), 1e-7f)) / rate;
+    ray.TMax = min(-log(max(1.0f - rng.next(), 1e-7f)) / rate, 1.0e6f);
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
     q.TraceRayInline(scene_as, 0u, 0xFFu, ray);
     while (q.Proceed()) {

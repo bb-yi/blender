@@ -2703,8 +2703,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
                                     !GPU_material_flag_get(gpumat, GPU_MATFLAG_REFRACT) &&
                                     !GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT) &&
                                     !GPU_material_principled_npr_v2_has(gpumat);
-  const int effective_decal_mask = (allow_gbuffer_decals ? (decal_mask & DECAL_GBUFFER_ALL) : 0) |
-                                   (decal_mask & DECAL_FINAL_COLOR);
+  const int effective_decal_mask =
+      (pipeline_type == MAT_PIPE_DEFERRED) ?
+          ((allow_gbuffer_decals ? (decal_mask & DECAL_GBUFFER_ALL) : 0) |
+           (decal_mask & DECAL_FINAL_COLOR)) :
+          0;
   info.compilation_constant(
       gpuType::bool_t, "use_diffuse", GPU_material_flag_get(gpumat, GPU_MATFLAG_DIFFUSE));
   const eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);

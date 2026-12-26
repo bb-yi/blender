@@ -217,12 +217,32 @@ const bNodeSocket *find_input_socket_typed(const bNode &node, const char *name, 
   return bke::node_find_socket(node, SOCK_IN, UString(name));
 }
 
+static inline float sanitize_finite(const float v, const float fallback)
+{
+  return std::isfinite(v) ? v : fallback;
+}
+
+static inline float3 sanitize_finite3(const float3 &v, const float3 &fallback)
+{
+  return float3(sanitize_finite(v.x, fallback.x),
+                sanitize_finite(v.y, fallback.y),
+                sanitize_finite(v.z, fallback.z));
+}
+
+static inline float4 sanitize_finite4(const float4 &v, const float4 &fallback)
+{
+  return float4(sanitize_finite(v.x, fallback.x),
+                sanitize_finite(v.y, fallback.y),
+                sanitize_finite(v.z, fallback.z),
+                sanitize_finite(v.w, fallback.w));
+}
+
 float3 eval_vector_socket(const bNode &node, const char *name, const float3 fallback)
 {
   const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_VECTOR);
   if (socket != nullptr && socket->link == nullptr && socket->default_value != nullptr) {
     const auto *val = static_cast<const bNodeSocketValueVector *>(socket->default_value);
-    return float3(val->value[0], val->value[1], val->value[2]);
+    return sanitize_finite3(float3(val->value[0], val->value[1], val->value[2]), fallback);
   }
   return fallback;
 }
@@ -378,7 +398,8 @@ float4 eval_color_socket(const bNode &node,
   if (socket->link == nullptr) {
     if (socket->type == SOCK_RGBA && socket->default_value != nullptr) {
       const auto *val = static_cast<const bNodeSocketValueRGBA *>(socket->default_value);
-      return float4(val->value[0], val->value[1], val->value[2], val->value[3]);
+      return sanitize_finite4(float4(val->value[0], val->value[1], val->value[2], val->value[3]),
+                              fallback);
     }
     if (out_resolved) {
       *out_resolved = false;
@@ -414,7 +435,8 @@ float4 eval_color_socket(const bNode &node,
     for (const bNodeSocket &out : src.outputs) {
       if (out.type == SOCK_RGBA && out.default_value != nullptr) {
         const auto *val = static_cast<const bNodeSocketValueRGBA *>(out.default_value);
-        return float4(val->value[0], val->value[1], val->value[2], val->value[3]);
+        return sanitize_finite4(float4(val->value[0], val->value[1], val->value[2], val->value[3]),
+                                fallback);
       }
     }
   }
@@ -422,7 +444,7 @@ float4 eval_color_socket(const bNode &node,
     const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
     float4 color;
     IMB_colormanagement_blackbody_temperature_to_rgb(color, temp);
-    return color;
+    return sanitize_finite4(color, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
     const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
@@ -440,17 +462,17 @@ float4 eval_color_socket(const bNode &node,
     }
     if (is_legacy) {
       if (src.custom1 == MA_RAMP_MULT) {
-        return a * (1.0f - fac) + (a * b) * fac;
+        return sanitize_finite4(a * (1.0f - fac) + (a * b) * fac, fallback);
       }
       if (src.custom1 == MA_RAMP_ADD) {
-        return a + b * fac;
+        return sanitize_finite4(a + b * fac, fallback);
       }
       if (src.custom1 == MA_RAMP_SCREEN) {
         const float4 scr = float4(1.0f) - (float4(1.0f) - a) * (float4(1.0f) - b);
-        return a * (1.0f - fac) + scr * fac;
+        return sanitize_finite4(a * (1.0f - fac) + scr * fac, fallback);
       }
     }
-    return a * (1.0f - fac) + b * fac;
+    return sanitize_finite4(a * (1.0f - fac) + b * fac, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
     const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
@@ -459,39 +481,41 @@ float4 eval_color_socket(const bNode &node,
       for (int i = 0; i < coba->tot; i++) {
         sum += float4(coba->data[i].r, coba->data[i].g, coba->data[i].b, coba->data[i].a);
       }
-      return sum / float(coba->tot);
+      return sanitize_finite4(sum / float(coba->tot), fallback);
     }
   }
   if (STREQ(src.idname, "ShaderNodeInvert")) {
     const float fac = std::clamp(eval_float_socket(src, "Factor", 1.0f, cache, depth + 1), 0.0f, 1.0f);
     const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
-    return c * (1.0f - fac) + (float4(1.0f) - c) * fac;
+    return sanitize_finite4(c * (1.0f - fac) + (float4(1.0f) - c) * fac, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeGamma")) {
     const float g = std::max(eval_float_socket(src, "Gamma", 1.0f, cache, depth + 1), 0.01f);
     const float4 c = math::max(
         eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved), float4(0.0f));
-    return float4(powf(c.x, g), powf(c.y, g), powf(c.z, g), c.w);
+    return sanitize_finite4(float4(powf(c.x, g), powf(c.y, g), powf(c.z, g), c.w), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeBrightContrast")) {
     // 使用 JSON 确认过的精确插槽标识符 Brightness / Bright 均可被 find_input_socket_typed 匹配
     const float bright = eval_float_socket(src, "Brightness", 0.0f, cache, depth + 1);
     const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
-    return math::max(c + float4(bright, bright, bright, 0.0f), float4(0.0f));
+    return sanitize_finite4(math::max(c + float4(bright, bright, bright, 0.0f), float4(0.0f)),
+                            fallback);
   }
   if (STREQ(src.idname, "ShaderNodeHueSaturation")) {
     const float v = eval_float_socket(src, "Value", 1.0f, cache, depth + 1);
     const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
-    return float4(c.x * v, c.y * v, c.z * v, c.w);
+    return sanitize_finite4(float4(c.x * v, c.y * v, c.z * v, c.w), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeCombineColor") || STREQ(src.idname, "ShaderNodeCombineRGB")) {
     const char *r_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "R" : "Red";
     const char *g_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "G" : "Green";
     const char *b_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "B" : "Blue";
-    return float4(eval_float_socket(src, r_name, 0.5f, cache, depth + 1),
-                  eval_float_socket(src, g_name, 0.5f, cache, depth + 1),
-                  eval_float_socket(src, b_name, 0.5f, cache, depth + 1),
-                  1.0f);
+    return sanitize_finite4(float4(eval_float_socket(src, r_name, 0.5f, cache, depth + 1),
+                                   eval_float_socket(src, g_name, 0.5f, cache, depth + 1),
+                                   eval_float_socket(src, b_name, 0.5f, cache, depth + 1),
+                                   1.0f),
+                            fallback);
   }
   /* 程序化纹理接到 Base Color / Emission Color 时给中性灰，避免整块纯黑或纯白。 */
   if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
@@ -520,7 +544,8 @@ float eval_float_socket(const bNode &node,
   }
   if (socket->link == nullptr) {
     if (socket->type == SOCK_FLOAT && socket->default_value != nullptr) {
-      return static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value;
+      return sanitize_finite(
+          static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value, fallback);
     }
     return fallback;
   }
@@ -532,7 +557,8 @@ float eval_float_socket(const bNode &node,
   if (STREQ(src.idname, "ShaderNodeValue")) {
     for (const bNodeSocket &out : src.outputs) {
       if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
-        return static_cast<const bNodeSocketValueFloat *>(out.default_value)->value;
+        return sanitize_finite(
+            static_cast<const bNodeSocketValueFloat *>(out.default_value)->value, fallback);
       }
     }
   }
@@ -572,21 +598,21 @@ float eval_float_socket(const bNode &node,
     }
     switch (src.custom1) {
       case NODE_MATH_ADD:
-        return a + b;
+        return sanitize_finite(a + b, fallback);
       case NODE_MATH_SUBTRACT:
-        return a - b;
+        return sanitize_finite(a - b, fallback);
       case NODE_MATH_MULTIPLY:
-        return a * b;
+        return sanitize_finite(a * b, fallback);
       case NODE_MATH_DIVIDE:
-        return (fabsf(b) > 1e-6f) ? (a / b) : 0.0f;
+        return (fabsf(b) > 1e-6f) ? sanitize_finite(a / b, 0.0f) : 0.0f;
       case NODE_MATH_POWER:
-        return powf(std::max(a, 0.0f), b);
+        return sanitize_finite(powf(std::max(a, 0.0f), b), fallback);
       case NODE_MATH_MINIMUM:
-        return std::min(a, b);
+        return sanitize_finite(std::min(a, b), fallback);
       case NODE_MATH_MAXIMUM:
-        return std::max(a, b);
+        return sanitize_finite(std::max(a, b), fallback);
       default:
-        return a;
+        return sanitize_finite(a, fallback);
     }
   }
   if (STREQ(src.idname, "ShaderNodeMapRange")) {
@@ -596,14 +622,14 @@ float eval_float_socket(const bNode &node,
     const float tmin = eval_float_socket(src, "To Min", 0.0f, cache, depth + 1);
     const float tmax = eval_float_socket(src, "To Max", 1.0f, cache, depth + 1);
     const float t = (fabsf(fmax - fmin) > 1e-6f) ? ((val - fmin) / (fmax - fmin)) : 0.0f;
-    return tmin + std::clamp(t, 0.0f, 1.0f) * (tmax - tmin);
+    return sanitize_finite(tmin + std::clamp(t, 0.0f, 1.0f) * (tmax - tmin), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMix")) {
     const float fac = std::clamp(
         eval_float_socket(src, "Factor", 0.5f, cache, depth + 1), 0.0f, 1.0f);
     const float a = eval_float_socket(src, "A", fallback, cache, depth + 1);
     const float b = eval_float_socket(src, "B", fallback, cache, depth + 1);
-    return a * (1.0f - fac) + b * fac;
+    return sanitize_finite(a * (1.0f - fac) + b * fac, fallback);
   }
   /* ColorRamp：取所有色标亮度的均值（Alpha 输出取 alpha 均值），避免程序化
    * 渐变/噪波接到 Roughness / Metallic / Alpha 时直接回退默认值 1.0。 */
@@ -618,18 +644,18 @@ float eval_float_socket(const bNode &node,
                             (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
                              0.0722f * coba->data[i].b);
       }
-      return sum / float(coba->tot);
+      return sanitize_finite(sum / float(coba->tot), fallback);
     }
   }
   if (STREQ(src.idname, "ShaderNodeClamp")) {
     const float v = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
     const float mn = eval_float_socket(src, "Min", 0.0f, cache, depth + 1);
     const float mx = eval_float_socket(src, "Max", 1.0f, cache, depth + 1);
-    return std::clamp(v, std::min(mn, mx), std::max(mn, mx));
+    return sanitize_finite(std::clamp(v, std::min(mn, mx), std::max(mn, mx)), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeRGBToBW")) {
     const float4 c = eval_color_socket(src, "Color", float4(fallback), cache, depth + 1);
-    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    return sanitize_finite(0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeSeparateColor") ||
       STREQ(src.idname, "ShaderNodeSeparateRGB"))
@@ -642,15 +668,15 @@ float eval_float_socket(const bNode &node,
         depth + 1);
     const char *out_name = socket->link->fromsock ? socket->link->fromsock->name : "Red";
     if (STREQ(out_name, "Green") || STREQ(out_name, "G")) {
-      return c.y;
+      return sanitize_finite(c.y, fallback);
     }
     if (STREQ(out_name, "Blue") || STREQ(out_name, "B")) {
-      return c.z;
+      return sanitize_finite(c.z, fallback);
     }
     if (STREQ(out_name, "Alpha") || STREQ(out_name, "A")) {
-      return c.w;
+      return sanitize_finite(c.w, fallback);
     }
-    return c.x;
+    return sanitize_finite(c.x, fallback);
   }
   /* 程序化纹理无法在 CPU 侧求逐像素值，用中性 0.5 让参数保持在可用区间。 */
   if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
@@ -876,52 +902,75 @@ void extract_full_volume_node(const bNode *node,
     return;
   }
   if (STREQ(node->idname, "ShaderNodeVolumeScatter")) {
-    const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
-    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const float4 col = sanitize_finite4(
+        eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache),
+        float4(0.8f, 0.8f, 0.8f, 1.0f));
+    const float dens = std::max(
+        sanitize_finite(eval_float_socket(*node, "Density", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
-    out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
-    out.sigma_s += math::max(float3(col.x, col.y, col.z), float3(0.0f)) * dens;
+    out.anisotropy = std::clamp(
+        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.95f, 0.95f);
+    out.sigma_s += sanitize_finite3(math::max(float3(col.x, col.y, col.z), float3(0.0f)) * dens,
+                                    float3(0.0f));
     out.valid |= (dens > 1e-6f || (ds && ds->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeVolumeAbsorption")) {
-    const float4 col = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
-    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const float4 col = sanitize_finite4(
+        eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache),
+        float4(0.8f, 0.8f, 0.8f, 1.0f));
+    const float dens = std::max(
+        sanitize_finite(eval_float_socket(*node, "Density", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
-    out.sigma_a += math::max(float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f)) * dens;
+    out.sigma_a += sanitize_finite3(
+        math::max(float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f)) * dens, float3(0.0f));
     out.valid |= (dens > 1e-6f || (ds && ds->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeVolumePrincipled")) {
-    const float4 col = eval_color_socket(*node, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), cache);
-    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
+    const float4 col = sanitize_finite4(
+        eval_color_socket(*node, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), cache),
+        float4(0.5f, 0.5f, 0.5f, 1.0f));
+    const float dens = std::max(
+        sanitize_finite(eval_float_socket(*node, "Density", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
     const bNodeSocket *es = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
-    out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
+    out.anisotropy = std::clamp(
+        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.95f, 0.95f);
     const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
-    const float4 abs_col = eval_color_socket(
-        *node, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache);
+    const float4 abs_col = sanitize_finite4(
+        eval_color_socket(*node, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache),
+        float4(0.0f, 0.0f, 0.0f, 1.0f));
     const float3 abs_sqrt = float3(sqrtf(std::clamp(abs_col.x, 0.0f, 1.0f)),
                                    sqrtf(std::clamp(abs_col.y, 0.0f, 1.0f)),
                                    sqrtf(std::clamp(abs_col.z, 0.0f, 1.0f)));
-    out.scatter_tint = c3 * dens;
-    out.absorb_tint = (float3(1.0f) - c3) * (float3(1.0f) - abs_sqrt) * dens;
+    out.scatter_tint = sanitize_finite3(c3 * dens, float3(0.0f));
+    out.absorb_tint = sanitize_finite3(
+        (float3(1.0f) - c3) * (float3(1.0f) - abs_sqrt) * dens, float3(0.0f));
     out.sigma_s += out.scatter_tint;
     out.sigma_a += out.absorb_tint;
-    const float em_str = std::max(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f);
-    const float4 em_col = eval_color_socket(*node, "Emission Color", float4(1.0f), cache);
-    out.emission += float3(em_col.x, em_col.y, em_col.z) * em_str;
+    const float em_str = std::max(
+        sanitize_finite(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f), 0.0f);
+    const float4 em_col = sanitize_finite4(
+        eval_color_socket(*node, "Emission Color", float4(1.0f), cache), float4(1.0f));
+    out.emission += sanitize_finite3(
+        math::max(float3(em_col.x, em_col.y, em_col.z), float3(0.0f)) * em_str, float3(0.0f));
     out.blackbody_intensity = std::max(
-        eval_float_socket(*node, "Blackbody Intensity", 0.0f, cache), 0.0f);
-    const float4 bb_t = eval_color_socket(*node, "Blackbody Tint", float4(1.0f), cache);
-    out.blackbody_tint = float3(bb_t.x, bb_t.y, bb_t.z);
-    out.temperature_kelvin = std::max(eval_float_socket(*node, "Temperature", 1000.0f, cache), 0.0f);
+        sanitize_finite(eval_float_socket(*node, "Blackbody Intensity", 0.0f, cache), 0.0f), 0.0f);
+    const float4 bb_t = sanitize_finite4(
+        eval_color_socket(*node, "Blackbody Tint", float4(1.0f), cache), float4(1.0f));
+    out.blackbody_tint = math::max(float3(bb_t.x, bb_t.y, bb_t.z), float3(0.0f));
+    out.temperature_kelvin = std::max(
+        sanitize_finite(eval_float_socket(*node, "Temperature", 1000.0f, cache), 1000.0f), 0.0f);
     out.valid |= (dens > 1e-6f || em_str > 1e-6f || out.blackbody_intensity > 1e-6f ||
                   (ds && ds->link != nullptr) || (es && es->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeEmission")) {
-    const float4 em_col = eval_color_socket(*node, "Color", float4(1.0f), cache);
-    const float em_str = std::max(eval_float_socket(*node, "Strength", 1.0f, cache), 0.0f);
+    const float4 em_col = sanitize_finite4(
+        eval_color_socket(*node, "Color", float4(1.0f), cache), float4(1.0f));
+    const float em_str = std::max(
+        sanitize_finite(eval_float_socket(*node, "Strength", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *es = find_input_socket_typed(*node, "Strength", SOCK_FLOAT);
-    out.emission += math::max(float3(em_col.x, em_col.y, em_col.z), float3(0.0f)) * em_str;
+    out.emission += sanitize_finite3(
+        math::max(float3(em_col.x, em_col.y, em_col.z), float3(0.0f)) * em_str, float3(0.0f));
     out.valid |= (em_str > 1e-6f || (es && es->link != nullptr));
   }
   else if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader"))
@@ -1099,18 +1148,27 @@ void extract_surface_node(const bNode *node,
     out.sheen_tint = float3(sht.x, sht.y, sht.z);
 
     out.subsurface_weight = std::clamp(
-        eval_float_socket(*node, "Subsurface Weight", 0.0f, cache), 0.0f, 1.0f);
-    out.subsurface_radius = eval_vector_socket(
-        *node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f));
-    out.subsurface_scale = std::max(
-        eval_float_socket(*node, "Subsurface Scale", 0.005f, cache), 0.0f);
+        sanitize_finite(eval_float_socket(*node, "Subsurface Weight", 0.0f, cache), 0.0f),
+        0.0f,
+        1.0f);
+    out.subsurface_radius = math::clamp(
+        sanitize_finite3(eval_vector_socket(*node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f)),
+                         float3(1.0f, 0.2f, 0.1f)),
+        float3(0.0f),
+        float3(1.0e4f));
+    out.subsurface_scale = std::clamp(
+        sanitize_finite(eval_float_socket(*node, "Subsurface Scale", 0.005f, cache), 0.005f),
+        0.0f,
+        1.0e4f);
     if (node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
         ELEM(node->custom2, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY))
     {
       out.subsurface_scale *= 0.25f / float(M_PI);
     }
     out.subsurface_anisotropy = std::clamp(
-        eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), -1.0f, 1.0f);
+        sanitize_finite(eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), 0.0f),
+        -0.99f,
+        0.99f);
     out.subsurface_legacy = node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
                             node->custom2 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY;
 
@@ -1236,15 +1294,18 @@ void extract_surface_node(const bNode *node,
     out.roughness = eval_float_socket(*node, "Roughness", 1.0f, cache);
     out.ior = std::max(eval_float_socket(*node, "IOR", 1.4f, cache), 1.0f);
     out.subsurface_weight = 1.0f;
-    out.subsurface_radius = eval_vector_socket(
-        *node, "Radius", float3(1.0f, 0.2f, 0.1f));
-    out.subsurface_scale = std::max(
-        eval_float_socket(*node, "Scale", 0.05f, cache), 0.0f);
+    out.subsurface_radius = math::clamp(
+        sanitize_finite3(eval_vector_socket(*node, "Radius", float3(1.0f, 0.2f, 0.1f)),
+                         float3(1.0f, 0.2f, 0.1f)),
+        float3(0.0f),
+        float3(1.0e4f));
+    out.subsurface_scale = std::clamp(
+        sanitize_finite(eval_float_socket(*node, "Scale", 0.05f, cache), 0.05f), 0.0f, 1.0e4f);
     if (ELEM(node->custom1, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY)) {
       out.subsurface_scale *= 0.25f / float(M_PI);
     }
     out.subsurface_anisotropy = std::clamp(
-        eval_float_socket(*node, "Anisotropy", 0.0f, cache), -1.0f, 1.0f);
+        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.99f, 0.99f);
     out.subsurface_legacy = (node->custom1 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY);
     out.metallic = 0.0f;
     out.is_fallback = false;

@@ -892,8 +892,17 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
       if (scene.eevee.pathtracing_dlss_exp_boost <= 0.0f) {
         scene.eevee.pathtracing_dlss_exp_boost = defaults.pathtracing_dlss_exp_boost;
       }
-      const bool has_pt_seq_init = DNA_struct_member_exists(
-          fd->filesdna, "SceneEEVEE", "char", "pathtracing_seq_initialized");
+    }
+  }
+
+  /* Sequence fields are migrated independently so files that already carry
+   * pathtracing_max_bounces still receive Sequence defaults when pathtracing_seq_initialized is
+   * absent or zero. */
+  const bool has_pt_seq_init = DNA_struct_member_exists(
+      fd->filesdna, "SceneEEVEE", "char", "pathtracing_seq_initialized");
+  {
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
       if (!has_pt_seq_init || !scene.eevee.pathtracing_seq_initialized) {
         scene.eevee.pathtracing_seq_enable = defaults.pathtracing_seq_enable;
         scene.eevee.pathtracing_seq_mode = defaults.pathtracing_seq_mode;
@@ -909,6 +918,63 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
       }
     }
   }
+
+  /* Migrate legacy NPR Image Sample Value/Vector outputs so older .blend links stay intact. */
+  FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    for (bNode &node : ntree->nodes.items_mutable()) {
+      if (node.type_legacy != SH_NODE_NPR_IMAGE_SAMPLE) {
+        continue;
+      }
+      bNodeSocket *val_sock = bke::node_find_socket(node, SOCK_OUT, "Value"_ustr);
+      bNodeSocket *vec_sock = bke::node_find_socket(node, SOCK_OUT, "Vector"_ustr);
+      if (!val_sock && !vec_sock) {
+        continue;
+      }
+      bNodeSocket *col_sock = bke::node_find_socket(node, SOCK_OUT, "Color"_ustr);
+      if (vec_sock && col_sock) {
+        for (bNodeLink &link : ntree->links) {
+          if (link.fromnode == &node && link.fromsock == vec_sock) {
+            link.fromsock = col_sock;
+          }
+        }
+      }
+      if (val_sock && col_sock) {
+        bool has_val_link = false;
+        for (const bNodeLink &link : ntree->links) {
+          if (link.fromnode == &node && link.fromsock == val_sock) {
+            has_val_link = true;
+            break;
+          }
+        }
+        if (has_val_link) {
+          bNode *sep = bke::node_add_static_node(nullptr, *ntree, SH_NODE_SEPXYZ);
+          sep->location[0] = node.location[0] + 180.0f;
+          sep->location[1] = node.location[1] - 40.0f;
+          bNodeSocket *sep_in = bke::node_find_socket(*sep, SOCK_IN, "Vector"_ustr);
+          bNodeSocket *sep_x = bke::node_find_socket(*sep, SOCK_OUT, "X"_ustr);
+          if (sep_in && sep_x) {
+            bke::node_add_link(*ntree, node, *col_sock, *sep, *sep_in);
+            for (bNodeLink &link : ntree->links) {
+              if (link.fromnode == &node && link.fromsock == val_sock) {
+                link.fromnode = sep;
+                link.fromsock = sep_x;
+              }
+            }
+          }
+        }
+      }
+      if (val_sock) {
+        bke::node_remove_socket(*ntree, node, *val_sock);
+      }
+      if (vec_sock) {
+        bke::node_remove_socket(*ntree, node, *vec_sock);
+      }
+    }
+  }
+  FOREACH_NODETREE_END;
 
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 38)) {
     FOREACH_NODETREE_BEGIN (bmain, ntree, id) {

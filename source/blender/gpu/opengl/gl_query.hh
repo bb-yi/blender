@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <array>
+
 #include "BLI_vector.hh"
 
 #include "gpu_query.hh"
@@ -24,11 +26,11 @@ class GLQueryPool : public QueryPool {
   GPUQueryType type_;
   /** Associated GL type. */
   GLenum gl_type_;
-  /**
-   * Number of queries that have been issued since last initialization.
-   * Should be equal to query_ids_.size().
-   */
+  /** Number of queries that have been issued since last initialization.
+   * Should be equal to query_ids_.size(). */
   uint32_t query_issued_ = 0;
+  /** Resolved timestamps `{value, available}`. */
+  Vector<std::array<uint64_t, 2>> timestamps_;
   /** Can only be initialized once. */
   bool initialized_ = false;
 
@@ -42,6 +44,8 @@ class GLQueryPool : public QueryPool {
 
   void get_occlusion_result(MutableSpan<uint32_t> r_values) override;
   int timestamp_write(bool serialize = false) override;
+  void timestamp_resolve(bool wait = false) override;
+  bool timestamp_is_ready() const override;
   bool timestamp_duration(int begin, int end, double &ms) const override;
 };
 

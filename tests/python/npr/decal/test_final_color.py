@@ -292,12 +292,68 @@ def test_sort_override_and_linking(directory):
     np.testing.assert_allclose(rgb(res, u=0.5), green, atol=0.01)
 
 
+def test_pt_final_color_single_composite(directory):
+    scene = setup_scene()
+    if not scene.eevee.is_hardware_raytracing_supported:
+        print('Skipping PT Final Color decal test: Vulkan ray queries are unavailable', flush=True)
+        return
+    scene.eevee.use_raytracing = True
+    scene.eevee.ray_tracing_method = 'PATH_TRACING'
+    scene.eevee.pathtracing_denoiser_backend = 'NONE'
+    scene.eevee.pathtracing_use_denoise = False
+    scene.eevee.pathtracing_use_sharc = False
+    scene.eevee.pathtracing_debug_view = 'COMPOSITE'
+    scene.eevee.taa_render_samples = 4
+
+    base_col = np.array([0.2, 0.3, 0.4], dtype=np.float32)
+    decal_col = np.array([0.4, 0.2, 0.1], dtype=np.float32)
+    receiver_mat = emission_material('PTBase', (*base_col, 1.0))
+    make_plane('Ground', receiver_mat, 0.0, 6.0)
+    make_world(scene, (0.0, 0.0, 0.0, 1.0))
+
+    base = render(scene, directory, 'pt_fc_base')
+    dst = rgb(base, 'Combined')
+    np.testing.assert_allclose(dst, base_col, atol=0.02)
+
+    decal_mat = make_final_color_decal_mat('PTFinalColorDecal', color=tuple(decal_col), blend='ADD')
+    decal = make_decal_obj(scene, 'PTFinalColorDecal', decal_mat)
+    decal.decal_opacity = 0.5
+
+    for blend, expected in (
+        ('ADD', dst + decal_col * 0.5),
+        ('MIX', dst * 0.5 + decal_col * 0.5),
+        ('MULTIPLY', dst * 0.5 + (dst * decal_col) * 0.5),
+    ):
+        decal_mat.decal_settings.color_blend = blend
+        passes = render(scene, directory, f'pt_fc_{blend}')
+        np.testing.assert_allclose(
+            rgb(passes, 'Combined'), expected, atol=0.02, err_msg=f'PT {blend}'
+        )
+
+
+def test_forward_receiver_skips_final_color_decal(directory):
+    scene = setup_scene()
+    blue = (0.0, 0.0, 1.0)
+    red = (1.0, 0.0, 0.0)
+    receiver_mat = emission_material('ForwardReceiver', (*blue, 1.0))
+    receiver_mat.use_depth_write = False
+    receiver_mat.decal_receive_final_color = True
+    make_plane('ForwardGround', receiver_mat, 0.0, 6.0)
+
+    decal_mat = make_final_color_decal_mat('ForwardSkipDecal', color=red, blend='MIX')
+    make_decal_obj(scene, 'ForwardSkipDecal', decal_mat, size=(5.0, 5.0, 1.0))
+    passes = render(scene, directory, 'forward_skip_fc')
+    np.testing.assert_allclose(rgb(passes, 'Combined'), blue, atol=0.01)
+
+
 def main(directory):
     test_blend_modes_and_emission_pass(directory)
     test_bsdf_fallback_and_emission_override(directory)
     test_receivers_npr_hybrid_sss(directory)
     test_scene_color_node(directory)
     test_sort_override_and_linking(directory)
+    test_pt_final_color_single_composite(directory)
+    test_forward_receiver_skips_final_color_decal(directory)
 
 
 if __name__ == '__main__':

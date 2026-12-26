@@ -514,19 +514,31 @@ void Dlss5Module::render_final()
   if (!guides_ready()) {
     return;
   }
-  DRW_submission_start();
-  guide->sampling.step();
-  guide->uniform_data.push_update();
-  guide->raytracing.prepare_hardware_material_scene();
-  if (!guide->raytracing.hardware_shadow_error().empty()) {
+  auto check_guide_hardware_error = [&]() {
+    if (guide->raytracing.hardware_shadow_error().empty()) {
+      return true;
+    }
     DRW_submission_end();
     force_history_reset_ = true;
     publish_status(false, "Bypassed: NR guide hardware scene unavailable");
     CLOG_WARN(&Instance::log, "DLSSNR guides unavailable: %s", guide->info_get());
+    return false;
+  };
+  DRW_submission_start();
+  guide->sampling.step();
+  guide->uniform_data.push_update();
+  guide->raytracing.prepare_hardware_material_scene();
+  if (!check_guide_hardware_error()) {
     return;
   }
   guide->render_textures.render();
+  if (!check_guide_hardware_error()) {
+    return;
+  }
   guide->main_view.render_dlss_guides(inst_.film);
+  if (!check_guide_hardware_error()) {
+    return;
+  }
   DRW_submission_end();
 }
 

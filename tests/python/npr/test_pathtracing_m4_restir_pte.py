@@ -375,6 +375,23 @@ def test_6_sequence_persistence_and_unbiased(out_dir):
     assert unb_m[0] > unb_m[2] * 1.4 and unb_m[0] > 0.01, f'UNBIASED_FINAL wrong bounce color: {unb_m}'
 
 
+def test_7_rpte_multi_spp_accumulation(out_dir):
+    print('\n=== TEST 7: ReSTIR PT-E Multi-SPP (pt_spp=4) Sub-Sample Merging ===', flush=True)
+    vals = {}
+    for flag, tag in ((False, 'OFF'), (True, 'ON')):
+        scene, eevee = build_indirect_box(
+            0.0, (0.9, 0.1, 0.08), samples=2, denoiser='NONE', denoise=False, use_rpte=flag
+        )
+        eevee.pathtracing_samples_per_pixel = 4
+        rgba = render_single_exr(scene, out_dir / f'rpte_multispp_{tag}.exr')
+        vals[tag] = rgba[56:104, 56:104, :3].mean(axis=(0, 1))
+    ratio = float(vals['ON'].mean()) / max(float(vals['OFF'].mean()), 1e-6)
+    print(f'  RPTE_MULTISPP4: OFF={vals["OFF"].round(4)} ON={vals["ON"].round(4)} ratio={ratio:.3f}',
+          flush=True)
+    assert vals['ON'][0] > vals['ON'][2] * 1.4 and vals['ON'][0] > 0.01, f'Bad RPTE multi-SPP tint: {vals["ON"]}'
+    assert 0.65 <= ratio <= 1.45, f'RPTE multi-SPP energy ratio out of [0.65, 1.45]: {ratio:.3f}'
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M4 Verification output dir: {out_dir}', flush=True)
@@ -384,6 +401,7 @@ def main():
     test_4_dark_and_saturated_albedo(out_dir)
     test_5_multibounce_glossy_diffuse(out_dir)
     test_6_sequence_persistence_and_unbiased(out_dir)
+    test_7_rpte_multi_spp_accumulation(out_dir)
     print('\nPT_M4_VERIFY_OK', flush=True)
 
 

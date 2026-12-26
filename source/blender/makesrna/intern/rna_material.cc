@@ -1569,13 +1569,20 @@ void RNA_def_material(BlenderRNA *brna)
     RNA_def_property_boolean_negative_sdna(p, nullptr, "decal_exclude", bit);
     RNA_def_property_ui_text(p, label, "Allow projected decals to affect this channel");
     RNA_def_property_update(p, 0, "rna_Material_update");
+    return p;
   };
   decal_response("decal_receive_diffuse", "Diffuse Color", DECAL_COLOR);
   decal_response("decal_receive_roughness", "Roughness", DECAL_ROUGHNESS);
   decal_response("decal_receive_reflection", "Reflection Color", DECAL_REFLECTION);
   decal_response("decal_receive_normal", "Normal", DECAL_NORMAL);
   decal_response("decal_receive_emission", "Emission", DECAL_EMISSION);
-  decal_response("decal_receive_final_color", "Final Color", DECAL_FINAL_COLOR);
+  PropertyRNA *final_color_prop = decal_response(
+      "decal_receive_final_color", "Final Color", DECAL_FINAL_COLOR);
+  RNA_def_property_ui_text(
+      final_color_prop,
+      "Final Color",
+      "Allow projected Final Color decals to affect deferred surfaces (Forward and Blended "
+      "surfaces skip decals)");
 
   prop = RNA_def_property(srna, "displacement_method", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, prop_displacement_method_items);

@@ -7,7 +7,9 @@
 COMPUTE_SHADER_CREATE_INFO(eevee_screen_displace_scatter)
 
 #define background_id 0x7fffffffu
-#define STRETCH_CAP 8.0f
+#define MAX_TRI_BBOX_SPAN 40
+#define MIN_STRETCH_CAP 8.0f
+#define MAX_STRETCH_CAP 32.0f
 
 bool on_screen(int2 p, int2 extent)
 {
@@ -30,19 +32,24 @@ bool depth_continuous(float a, float b)
 }
 
 /* Pack winning displaced cell into 32 bits for portable atomicMax:
- * - Bits 31..15 (17 bits): monotonic log reverse-Z key in [1..131071] (0 reserved for empty).
- *   IEEE-754 float in [0, 1] has max bits 0x3F800000; >> 13 maps to [0..130048] <= 131071.
- * - Bit 14 (1 bit): is_quad (1 = full interior micro-quad, 0 = silhouette edge splat).
- * - Bits 13..7 (7 bits): dx + 64, where dx = q_cell.x - p.x.
- * - Bits 6..0 (7 bits): dy + 64, where dy = q_cell.y - p.y. */
-uint pack_warp(float z, bool is_quad, int2 delta)
+ * - Bits 31..17 (15 bits): monotonic log reverse-Z key in [1..32767] (0 reserved for empty).
+ *   IEEE-754 float in [0, 1] has max bits 0x3F800000; >> 15 maps to [0..32512] <= 32767.
+ * - Bit 16 (1 bit): is_quad (1 = full interior micro-quad, 0 = silhouette edge splat).
+ * - Bits 15..8 (8 bits): dx + 128, where dx = q_cell.x - p.x in [-128..127].
+ * - Bits 7..0 (8 bits): dy + 128, where dy = q_cell.y - p.y in [-128..127]. */
+bool pack_warp(float z, bool is_quad, int2 delta, out uint out_packed)
 {
+  out_packed = 0u;
+  if (abs(delta.x) > 127 || abs(delta.y) > 127 || delta.x == -128 || delta.y == -128) {
+    return false;
+  }
   uint z_bits = floatBitsToUint(clamp(z, 0.0f, 1.0f));
-  uint z_key = clamp(z_bits >> 13u, 1u, 131071u);
+  uint z_key = clamp(z_bits >> 15u, 1u, 32767u);
   uint qbit = is_quad ? 1u : 0u;
-  uint dx = uint(clamp(delta.x + 64, 0, 127));
-  uint dy = uint(clamp(delta.y + 64, 0, 127));
-  return (z_key << 15u) | (qbit << 14u) | (dx << 7u) | dy;
+  uint dx = uint(delta.x + 128);
+  uint dy = uint(delta.y + 128);
+  out_packed = (z_key << 17u) | (qbit << 16u) | (dx << 8u) | dy;
+  return true;
 }
 
 bool is_occluded(int2 p, uint src_owner, float src_z, bool depth_occ)
@@ -63,10 +70,11 @@ bool is_occluded(int2 p, uint src_owner, float src_z, bool depth_occ)
   return in_front(dest_depth, src_z);
 }
 
-bool edge_vec_ok(float2 a, float2 b)
+bool edge_vec_ok(float2 a, float2 b, float limit)
 {
   float2 d = a - b;
-  return dot(d, d) <= (STRETCH_CAP * STRETCH_CAP);
+  float cap = clamp(limit, MIN_STRETCH_CAP, MAX_STRETCH_CAP);
+  return dot(d, d) <= (cap * cap);
 }
 
 bool valid_quad_cell(int2 q, int2 extent, out float2 w00, out float2 w10, out float2 w01, out float2 w11,
@@ -109,8 +117,10 @@ bool valid_quad_cell(int2 q, int2 extent, out float2 w00, out float2 w10, out fl
   {
     return false;
   }
-  if (!edge_vec_ok(f00.xy, f10.xy) || !edge_vec_ok(f00.xy, f01.xy) ||
-      !edge_vec_ok(f10.xy, f11.xy) || !edge_vec_ok(f01.xy, f11.xy))
+  if (!edge_vec_ok(f00.xy, f10.xy, max(abs(f00.z), abs(f10.z))) ||
+      !edge_vec_ok(f00.xy, f01.xy, max(abs(f00.z), abs(f01.z))) ||
+      !edge_vec_ok(f10.xy, f11.xy, max(abs(f10.z), abs(f11.z))) ||
+      !edge_vec_ok(f01.xy, f11.xy, max(abs(f01.z), abs(f11.z))))
   {
     return false;
   }
@@ -154,12 +164,11 @@ void raster_tri(int2 q, float2 a, float2 b, float2 c, float za, float zb, float 
   float2 fmax = max(a, max(b, c));
   int2 pmin = max(int2(floor(fmin)), int2(0));
   int2 pmax = min(int2(ceil(fmax)), extent - 1);
-  /* Guard worst-case per-pixel work against extreme noise gradients. */
+  /* Skip degenerate/extreme triangles exceeding the legal displacement span; boundary 2x2 splat
+   * handles discontinuities cleanly without cropping to a bogus center 10x10 patch. */
   int2 psize = pmax - pmin + 1;
-  if (psize.x > 10 || psize.y > 10) {
-    int2 mid = clamp((pmin + pmax) / 2, int2(0), extent - 1);
-    pmin = max(mid - int2(4), int2(0));
-    pmax = min(mid + int2(5), extent - 1);
+  if (psize.x <= 0 || psize.y <= 0 || psize.x > MAX_TRI_BBOX_SPAN || psize.y > MAX_TRI_BBOX_SPAN) {
+    return;
   }
   for (int py = pmin.y; py <= pmax.y; py++) {
     for (int px = pmin.x; px <= pmax.x; px++) {
@@ -167,15 +176,16 @@ void raster_tri(int2 q, float2 a, float2 b, float2 c, float za, float zb, float 
       float3 bary;
       if (point_in_tri_signed(a, b, c, float2(p), bary)) {
         float z_p = za * bary.x + zb * bary.y + zc * bary.z;
-        if (!is_occluded(p, owner, z_p, depth_occ)) {
-          imageAtomicMax(warped_img, p, pack_warp(z_p, true, q - p));
+        uint packed_warp;
+        if (!is_occluded(p, owner, z_p, depth_occ) && pack_warp(z_p, true, q - p, packed_warp)) {
+          imageAtomicMax(warped_img, p, packed_warp);
         }
       }
     }
   }
 }
 
-bool is_boundary_pixel(int2 q, uint owner, float z0, float2 d0, int2 extent)
+bool is_boundary_pixel(int2 q, uint owner, float z0, float2 d0, float r0, int2 extent)
 {
   const int2 dirs[4] = int2[4](int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1));
   for (int i = 0; i < 4; i++) {
@@ -188,7 +198,7 @@ bool is_boundary_pixel(int2 q, uint owner, float z0, float2 d0, int2 extent)
       return true;
     }
     float nz = texelFetch(depth_tx, n, 0).x;
-    if (!depth_continuous(z0, nz) || !edge_vec_ok(d0, nf.xy)) {
+    if (!depth_continuous(z0, nz) || !edge_vec_ok(d0, nf.xy, max(abs(r0), abs(nf.z)))) {
       return true;
     }
   }
@@ -223,7 +233,7 @@ void main()
     return;
   }
   float z0 = texelFetch(depth_tx, q, 0).x;
-  if (!is_boundary_pixel(q, owner, z0, field.xy, extent)) {
+  if (!is_boundary_pixel(q, owner, z0, field.xy, field.z, extent)) {
     return;
   }
   bool depth_occ = (field.w > 0.0f);
@@ -232,8 +242,11 @@ void main()
   for (int dy = 0; dy <= 1; dy++) {
     for (int dx = 0; dx <= 1; dx++) {
       int2 p = base + int2(dx, dy);
-      if (on_screen(p, extent) && !is_occluded(p, owner, z0, depth_occ)) {
-        imageAtomicMax(warped_img, p, pack_warp(z0, false, q - p));
+      uint packed_warp;
+      if (on_screen(p, extent) && !is_occluded(p, owner, z0, depth_occ) &&
+          pack_warp(z0, false, q - p, packed_warp))
+      {
+        imageAtomicMax(warped_img, p, packed_warp);
       }
     }
   }

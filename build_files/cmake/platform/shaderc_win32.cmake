@@ -27,13 +27,163 @@ function(configure_npr_shaderc)
     cmake_policy(SET CMP0135 NEW)
   endif()
 
+  set(shaderc_patch_script "${shaderc_build_root}/apply_spirv_patches.cmake")
+  file(CONFIGURE OUTPUT "${shaderc_patch_script}" CONTENT [=[
+set(_patches "")
+set(_after_sep FALSE)
+math(EXPR _last_arg "${CMAKE_ARGC} - 1")
+foreach(_i RANGE 0 ${_last_arg})
+  set(_arg "${CMAKE_ARGV${_i}}")
+  if(_after_sep)
+    list(APPEND _patches "${_arg}")
+  elseif(_arg STREQUAL "--")
+    set(_after_sep TRUE)
+  endif()
+endforeach()
+
+if(NOT GIT_EXECUTABLE)
+  message(FATAL_ERROR "apply_spirv_patches.cmake: GIT_EXECUTABLE is required")
+endif()
+if(NOT SOURCE_DIR OR NOT EXISTS "${SOURCE_DIR}")
+  message(FATAL_ERROR "apply_spirv_patches.cmake: SOURCE_DIR does not exist: ${SOURCE_DIR}")
+endif()
+if(NOT PATCH_HASH)
+  message(FATAL_ERROR "apply_spirv_patches.cmake: PATCH_HASH is required")
+endif()
+if(NOT _patches)
+  message(FATAL_ERROR "apply_spirv_patches.cmake: no patch files provided after '--'")
+endif()
+
+set(_marker "${SOURCE_DIR}/.npr_patches_applied")
+if(EXISTS "${_marker}")
+  file(READ "${_marker}" _applied_hash)
+  string(STRIP "${_applied_hash}" _applied_hash)
+  if(_applied_hash STREQUAL "${PATCH_HASH}")
+    message(STATUS "SPIRV-Tools patches (${PATCH_HASH}) already marked applied; skipping.")
+    return()
+  endif()
+endif()
+
+set(_touched_files "")
+foreach(_patch IN LISTS _patches)
+  if(NOT EXISTS "${_patch}")
+    message(FATAL_ERROR "apply_spirv_patches.cmake: patch file not found: ${_patch}")
+  endif()
+  file(STRINGS "${_patch}" _headers REGEX "^(\\+\\+\\+|---) [ab]/")
+  foreach(_hdr IN LISTS _headers)
+    string(REGEX REPLACE "^(\\+\\+\\+|---) [ab]/([^\t]+).*$" "\\2" _rel "${_hdr}")
+    string(STRIP "${_rel}" _rel)
+    if(_rel AND NOT _rel STREQUAL "/dev/null")
+      list(APPEND _touched_files "${_rel}")
+    endif()
+  endforeach()
+endforeach()
+list(REMOVE_DUPLICATES _touched_files)
+
+function(_copy_touched_to_stage stage_dir)
+  file(REMOVE_RECURSE "${stage_dir}")
+  file(MAKE_DIRECTORY "${stage_dir}")
+  foreach(_rel IN LISTS _touched_files)
+    set(_src "${SOURCE_DIR}/${_rel}")
+    if(EXISTS "${_src}")
+      set(_dst "${stage_dir}/${_rel}")
+      get_filename_component(_dst_dir "${_dst}" DIRECTORY)
+      file(MAKE_DIRECTORY "${_dst_dir}")
+      file(COPY_FILE "${_src}" "${_dst}")
+    endif()
+  endforeach()
+endfunction()
+
+set(_stage_dir "${SOURCE_DIR}/.npr_patch_verify_tmp")
+
+# Attempt A: verify forward sequential application in a temporary staging copy.
+_copy_touched_to_stage("${_stage_dir}")
+set(_forward_ok TRUE)
+set(_forward_err "")
+foreach(_patch IN LISTS _patches)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change "${_patch}"
+    WORKING_DIRECTORY "${_stage_dir}"
+    RESULT_VARIABLE _res
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+  )
+  if(NOT _res EQUAL 0)
+    set(_forward_ok FALSE)
+    set(_forward_err "patch=${_patch} exit=${_res}\n${_out}${_err}")
+    break()
+  endif()
+endforeach()
+file(REMOVE_RECURSE "${_stage_dir}")
+
+if(_forward_ok)
+  foreach(_patch IN LISTS _patches)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change "${_patch}"
+      WORKING_DIRECTORY "${SOURCE_DIR}"
+      RESULT_VARIABLE _res
+      OUTPUT_VARIABLE _out
+      ERROR_VARIABLE _err
+    )
+    if(NOT _res EQUAL 0)
+      message(FATAL_ERROR "apply_spirv_patches.cmake: failed to apply ${_patch} (exit=${_res}):\n${_out}${_err}")
+    endif()
+  endforeach()
+  file(WRITE "${_marker}" "${PATCH_HASH}\n")
+  message(STATUS "Applied SPIRV-Tools patches (${PATCH_HASH}).")
+  return()
+endif()
+
+# Attempt B: verify reverse-stack unapplication in a temporary staging copy (already patched tree).
+_copy_touched_to_stage("${_stage_dir}")
+set(_rev_patches "${_patches}")
+list(REVERSE _rev_patches)
+set(_reverse_ok TRUE)
+set(_reverse_err "")
+foreach(_patch IN LISTS _rev_patches)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --reverse --ignore-space-change "${_patch}"
+    WORKING_DIRECTORY "${_stage_dir}"
+    RESULT_VARIABLE _res
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+  )
+  if(NOT _res EQUAL 0)
+    set(_reverse_ok FALSE)
+    set(_reverse_err "patch=${_patch} exit=${_res}\n${_out}${_err}")
+    break()
+  endif()
+endforeach()
+file(REMOVE_RECURSE "${_stage_dir}")
+
+if(_reverse_ok)
+  file(WRITE "${_marker}" "${PATCH_HASH}\n")
+  message(STATUS "SPIRV-Tools patches (${PATCH_HASH}) already applied; skipping.")
+  return()
+endif()
+
+message(FATAL_ERROR
+  "apply_spirv_patches.cmake: SPIRV-Tools source state matches neither unpatched nor patched (${PATCH_HASH}).\n"
+  "Forward check failed:\n${_forward_err}\n"
+  "Reverse check failed:\n${_reverse_err}"
+)
+]=] @ONLY)
+
   foreach(dep SPIRV_HEADERS SPIRV_TOOLS SHADERC_GLSLANG)
     string(TOLOWER "${dep}" dep_name)
     set(dep_patch PATCH_COMMAND "")
     set(dep_source "${shaderc_build_root}/${dep_name}")
     if(dep STREQUAL "SPIRV_TOOLS")
       string(APPEND dep_source "-${shaderc_patch_hash}")
-      set(dep_patch PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change ${spirv_patches})
+      set(dep_patch
+        PATCH_COMMAND
+          "${CMAKE_COMMAND}"
+          "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+          "-DSOURCE_DIR=${dep_source}"
+          "-DPATCH_HASH=${shaderc_patch_hash}"
+          -P "${shaderc_patch_script}"
+          -- ${spirv_patches}
+      )
     endif()
     ExternalProject_Add(npr_${dep_name}
       PREFIX "${shaderc_build_root}/${dep_name}-project"

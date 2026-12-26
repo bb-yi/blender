@@ -348,6 +348,64 @@ def test_2b_sss_standalone_node_and_mirror(out_dir):
         )
 
 
+def test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir):
+    print('\n=== TEST 3: Volume & SSS Non-Finite / Extreme Coord Guards ===', flush=True)
+
+    # 3a. Procedural volume with non-finite emission/blackbody/temperature/anisotropy.
+    scene, _ = base_scene(128, 128, samples=2, denoiser='NONE', denoise=False)
+    bpy.ops.object.camera_add(location=(0.0, -4.5, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 4.0))
+    bpy.context.object.data.energy = 2.0
+    bpy.ops.mesh.primitive_cube_add(size=1.8, location=(0.0, 0.0, 0.0))
+    vol_cube = bpy.context.object
+    vol_mat, vol_node = make_volume_mat('NonFiniteVol', color=(0.8, 0.8, 0.8), density=1.5, anisotropy=0.0)
+    vol_node.inputs['Emission Strength'].default_value = float('inf')
+    vol_node.inputs['Blackbody Intensity'].default_value = float('nan')
+    vol_node.inputs['Temperature'].default_value = float('inf')
+    vol_node.inputs['Anisotropy'].default_value = float('nan')
+    noise = vol_mat.node_tree.nodes.new('ShaderNodeTexNoise')
+    vol_mat.node_tree.links.new(noise.outputs['Fac'], vol_node.inputs['Density'])
+    vol_cube.data.materials.append(vol_mat)
+    rgba_3a = render_single_exr(scene, out_dir / 'guard_vol_nonfinite.exr')
+    print(f'  GUARD_VOL_NONFINITE mean={float(rgba_3a[:, :, :3].mean()):.4f}', flush=True)
+    assert np.all(np.isfinite(rgba_3a))
+
+    # 3b. Extreme-coordinate mesh volume (exceeding kMaxMeshVolumeCoord) must be skipped safely.
+    scene, _ = base_scene(128, 128, samples=2, denoiser='NONE', denoise=False)
+    bpy.ops.object.camera_add(location=(0.0, -4.5, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 4.0))
+    bpy.context.object.data.energy = 2.0
+    bpy.ops.mesh.primitive_plane_add(size=6.0, location=(0.0, 2.0, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
+    bpy.context.object.data.materials.append(make_principled_mat('ValidWall', (0.7, 0.7, 0.7)))
+    ext_mesh = bpy.data.meshes.new('ExtremeVolMesh')
+    ext_mesh.from_pydata([(0.0, 0.0, 0.0), (1e9, 0.0, 0.0), (0.0, 1e9, 0.0), (0.0, 0.0, 1e9)], [],
+                         [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)])
+    ext_mesh.update()
+    ext_obj = bpy.data.objects.new('ExtremeVolObj', ext_mesh)
+    scene.collection.objects.link(ext_obj)
+    ext_mat, _ = make_volume_mat('ExtremeVolMat', density=1.0)
+    ext_obj.data.materials.append(ext_mat)
+    rgba_3b = render_single_exr(scene, out_dir / 'guard_vol_extreme_coords.exr')
+    print(f'  GUARD_VOL_EXTREME_COORDS mean={float(rgba_3b[:, :, :3].mean()):.4f}', flush=True)
+    assert np.all(np.isfinite(rgba_3b)) and float(rgba_3b[:, :, :3].mean()) > 0.01
+
+    # 3c. Backlit Principled BSDF with extreme/+Inf SSS radius and NaN anisotropy.
+    scene, _, slab = build_sss_slab_scene(denoiser='NONE', denoise=False, use_sss=True)
+    mat = bpy.data.materials.new('ExtremeSSS')
+    bsdf = mat.node_tree.nodes['Principled BSDF']
+    bsdf.inputs['Base Color'].default_value = (0.9, 0.8, 0.75, 1.0)
+    bsdf.inputs['Subsurface Weight'].default_value = 1.0
+    bsdf.inputs['Subsurface Scale'].default_value = 1e6
+    bsdf.inputs['Subsurface Radius'].default_value = (float('inf'), 1e9, 0.1)
+    bsdf.inputs['Subsurface Anisotropy'].default_value = float('nan')
+    slab.data.materials.append(mat)
+    rgba_3c = render_single_exr(scene, out_dir / 'guard_sss_extreme.exr')
+    print(f'  GUARD_SSS_EXTREME mean={float(rgba_3c[:, :, :3].mean()):.4f}', flush=True)
+    assert np.all(np.isfinite(rgba_3c))
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M3 Verification output dir: {out_dir}', flush=True)
@@ -355,6 +413,7 @@ def main():
     test_1b_overlapping_multivolume(out_dir)
     test_2a_sss_principled(out_dir)
     test_2b_sss_standalone_node_and_mirror(out_dir)
+    test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir)
     print('\nPT_M3_VERIFY_OK', flush=True)
 
 

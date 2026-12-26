@@ -31,10 +31,10 @@ bool depth_continuous(float a, float b)
 
 void unpack_warp(uint entry, out uint z_key, out bool is_quad, out int2 delta)
 {
-  z_key = entry >> 15u;
-  is_quad = ((entry >> 14u) & 1u) != 0u;
-  int dx = int((entry >> 7u) & 0x7fu) - 64;
-  int dy = int(entry & 0x7fu) - 64;
+  z_key = entry >> 17u;
+  is_quad = ((entry >> 16u) & 1u) != 0u;
+  int dx = int((entry >> 8u) & 0xffu) - 128;
+  int dy = int(entry & 0xffu) - 128;
   delta = int2(dx, dy);
 }
 
@@ -156,15 +156,19 @@ bool try_hole_fill(int2 p, int2 extent, out uint out_packed)
     /* Adopt the closer neighbor's source cell with delta adjusted to p. */
     if (za >= zb && za > best_z) {
       int2 nd = cell_a - p;
-      out_packed = (za << 15u) | ((qa ? 1u : 0u) << 14u) |
-                   (uint(clamp(nd.x + 64, 0, 127)) << 7u) | uint(clamp(nd.y + 64, 0, 127));
-      best_z = za;
+      if (abs(nd.x) <= 127 && abs(nd.y) <= 127) {
+        out_packed = (za << 17u) | ((qa ? 1u : 0u) << 16u) |
+                     (uint(nd.x + 128) << 8u) | uint(nd.y + 128);
+        best_z = za;
+      }
     }
     else if (zb > za && zb > best_z) {
       int2 nd = cell_b - p;
-      out_packed = (zb << 15u) | ((qb ? 1u : 0u) << 14u) |
-                   (uint(clamp(nd.x + 64, 0, 127)) << 7u) | uint(clamp(nd.y + 64, 0, 127));
-      best_z = zb;
+      if (abs(nd.x) <= 127 && abs(nd.y) <= 127) {
+        out_packed = (zb << 17u) | ((qb ? 1u : 0u) << 16u) |
+                     (uint(nd.x + 128) << 8u) | uint(nd.y + 128);
+        best_z = zb;
+      }
     }
   }
   return best_z > 0u;

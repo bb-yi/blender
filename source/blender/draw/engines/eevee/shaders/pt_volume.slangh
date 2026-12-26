@@ -320,10 +320,15 @@ float3 pt_eval_vdb_grad_normal(VolumeGridRecord vg, float3 pg, float3 fallback_n
 void pt_eval_vdb_props(
     VolumeGridRecord vg, float4 vox, out float3 out_ss, out float3 out_sa, out float3 out_emit)
 {
-  float density = max(vox.x, 0.0f);
-  float flame = max(vox.y, 0.0f);
-  float temp_val = max(vox.z, 0.0f);
-  float soot = saturate(vox.w);
+  float4 safe_vox = float4(
+      (isnan(vox.x) || isinf(vox.x)) ? 0.0f : max(vox.x, 0.0f),
+      (isnan(vox.y) || isinf(vox.y)) ? 0.0f : max(vox.y, 0.0f),
+      (isnan(vox.z) || isinf(vox.z)) ? 0.0f : max(vox.z, 0.0f),
+      (isnan(vox.w) || isinf(vox.w)) ? 0.0f : saturate(vox.w));
+  float density = safe_vox.x;
+  float flame = safe_vox.y;
+  float temp_val = safe_vox.z;
+  float soot = safe_vox.w;
 
   float soot_mix = saturate(soot * vg.phase_soot.z);
   out_ss = vg.scatter_g1.rgb * density * lerp(1.0f, 0.25f, soot_mix);
@@ -331,13 +336,18 @@ void pt_eval_vdb_props(
            float3(flame * vg.phase_soot.y, flame * vg.phase_soot.y, flame * vg.phase_soot.y);
 
   float3 bb = float3(0.0f, 0.0f, 0.0f);
-  if (vg.emission_bb.w > 1e-4f && (temp_val > 1e-3f || flame > 1e-3f)) {
+  if (vg.emission_bb.w > 1e-4f && !isinf(vg.emission_bb.w) &&
+      (temp_val > 1e-3f || flame > 1e-3f))
+  {
     float t_eff = (temp_val > 1e-3f) ? temp_val : flame;
     bb = pt_blackbody_planck_d65(t_eff * vg.bb_tint_temp.w) * vg.bb_tint_temp.rgb *
          vg.emission_bb.w * saturate(flame * 2.0f + temp_val);
   }
   float emit_mask = ((vg.link_pad.z & 1u) != 0u) ? flame : max(density, flame);
   out_emit = vg.emission_bb.rgb * emit_mask + bb;
+  if (any(isnan(out_ss)) || any(isinf(out_ss))) out_ss = float3(0.0f, 0.0f, 0.0f);
+  if (any(isnan(out_sa)) || any(isinf(out_sa))) out_sa = float3(0.0f, 0.0f, 0.0f);
+  if (any(isnan(out_emit)) || any(isinf(out_emit))) out_emit = float3(0.0f, 0.0f, 0.0f);
 }
 
 float3 pt_sample_volume_lpv(float3 wp, float3 ray_dir, float g_avg)

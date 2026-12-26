@@ -105,7 +105,9 @@ class Sampling {
 
   void set_sample_count(uint64_t count)
   {
-    sample_count_ = math::max(uint64_t(1), count);
+    const uint64_t min_count = math::max(uint64_t(1), count);
+    const uint64_t steps = math::max(uint64_t(1), motion_blur_steps_);
+    sample_count_ = ((min_count + steps - 1) / steps) * steps;
   }
 
   /* Viewport Only: true if an update happened in the scene and accumulation needs reset. */
@@ -221,7 +223,9 @@ class Sampling {
    * depsgraph was updated by MotionBlur::step(). */
   bool do_render_sync() const
   {
-    return ((sample_ % (sample_count_ / motion_blur_steps_)) == 0);
+    const uint64_t steps = math::max(uint64_t(1), motion_blur_steps_);
+    const uint64_t step_samples = math::max(uint64_t(1), sample_count_ / steps);
+    return ((sample_ % step_samples) == 0);
   }
 
   /**

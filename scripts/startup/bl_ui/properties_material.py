@@ -575,12 +575,37 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
                 if mat.surface_render_method != 'DITHERED':
                     body.label(text="Blended surfaces skip decals", icon='INFO')
                     return
+                uses_outline_control = False
+                if mat.node_tree:
+                    visited_trees = set()
+                    stack = [mat.node_tree]
+                    while stack and not uses_outline_control:
+                        nt = stack.pop()
+                        if nt in visited_trees:
+                            continue
+                        visited_trees.add(nt)
+                        for node in nt.nodes:
+                            if node.mute:
+                                continue
+                            if node.bl_idname == 'ShaderNodeOutlineControl':
+                                uses_outline_control = True
+                                break
+                            if node.type == 'GROUP' and node.node_tree is not None:
+                                stack.append(node.node_tree)
+                is_forward_surface = (
+                    not uses_outline_control and
+                    (not mat.use_depth_write or mat.ztest_mode != 'LESS_EQUAL')
+                )
+                if is_forward_surface:
+                    body.label(text="Forward surfaces skip decals", icon='INFO')
                 if not ob.receives_decals:
                     body.label(text="Decals disabled on this object", icon='INFO')
-                body.use_property_split = False
+                sub = body.column()
+                sub.enabled = not is_forward_surface
+                sub.use_property_split = False
                 for channel in DECAL_CHANNELS:
-                    body.prop(mat, "decal_receive_" + channel)
-                body.prop(mat, "decal_receive_final_color")
+                    sub.prop(mat, "decal_receive_" + channel)
+                sub.prop(mat, "decal_receive_final_color")
 
 
 class EEVEE_MATERIAL_PT_settings_outline_shell(MaterialButtonsPanel, Panel):

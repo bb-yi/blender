@@ -61,22 +61,68 @@ void GLQueryPool::get_occlusion_result(MutableSpan<uint32_t> r_values)
   }
 }
 
-int GLQueryPool::timestamp_write(bool /*serialize*/)
+int GLQueryPool::timestamp_write(bool serialize)
 {
   if (query_issued_ == query_ids_.size()) {
     query_ids_.resize(query_issued_ + QUERY_CHUNCK_LEN);
     glGenQueries(QUERY_CHUNCK_LEN, &query_ids_[query_issued_]);
   }
+  if (serialize) {
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  }
   glQueryCounter(query_ids_[query_issued_], GL_TIMESTAMP);
   return query_issued_++;
 }
 
+void GLQueryPool::timestamp_resolve(bool wait)
+{
+  if (query_issued_ == 0) {
+    return;
+  }
+  timestamps_.resize(query_issued_, {0, 0});
+  for (uint32_t i = 0; i < query_issued_; i++) {
+    if (timestamps_[i][1] != 0) {
+      continue;
+    }
+    if (!wait) {
+      GLuint available = 0;
+      glGetQueryObjectuiv(query_ids_[i], GL_QUERY_RESULT_AVAILABLE, &available);
+      if (available == 0) {
+        continue;
+      }
+    }
+    GLuint64 value = 0;
+    glGetQueryObjectui64v(query_ids_[i], GL_QUERY_RESULT, &value);
+    timestamps_[i] = {uint64_t(value), 1u};
+  }
+}
+
+bool GLQueryPool::timestamp_is_ready() const
+{
+  if (query_issued_ == 0) {
+    return true;
+  }
+  if (timestamps_.size() < int64_t(query_issued_)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < query_issued_; i++) {
+    if (timestamps_[i][1] == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool GLQueryPool::timestamp_duration(int begin, int end, double &ms) const
 {
-  GLuint64 start, finish;
-  glGetQueryObjectui64v(query_ids_[end], GL_QUERY_RESULT, &finish);
-  glGetQueryObjectui64v(query_ids_[begin], GL_QUERY_RESULT, &start);
-  ms = double(finish - start) * 1e-6;
+  if (begin < 0 || end < 0 || begin >= timestamps_.size() || end >= timestamps_.size() ||
+      !timestamps_[begin][1] || !timestamps_[end][1])
+  {
+    return false;
+  }
+  ms = (timestamps_[end][0] >= timestamps_[begin][0]) ?
+           double(timestamps_[end][0] - timestamps_[begin][0]) * 1e-6 :
+           0.0;
   return true;
 }
 
