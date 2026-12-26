@@ -402,6 +402,13 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
   if (inst_.is_viewport() && !viewport_object_velocity_enabled_) {
     return false;
   }
+  /* A still without a vector consumer has no adjacent time steps. Requesting a position
+   * buffer here would still evaluate every strand and copy the entire scene at render_sync. */
+  if (!inst_.is_viewport() && step_ == STEP_CURRENT && !inst_.motion_blur.postfx_enabled() &&
+      !(inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR))
+  {
+    return false;
+  }
   bool has_motion = object_has_velocity(ob_handle.object) ||
                     (ob_handle.recalc & ID_RECALC_TRANSFORM);
   /* NOTE: Fragile. This will only work with 1 frame of lag since we can't record every geometry
