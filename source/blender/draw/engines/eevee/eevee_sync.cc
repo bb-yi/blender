@@ -944,6 +944,13 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
   if (!inst_.use_curves) {
     return;
   }
+  if (!hair_particle) {
+    /* Geometry Nodes can output an empty curves component alongside a mesh. */
+    const Curves &curves = DRW_object_get_data_for_drawing<Curves>(*ob_ref.object);
+    if (curves.geometry.point_num <= curves.geometry.curve_num) {
+      return;
+    }
+  }
 
   int mat_nr = CURVES_MATERIAL_NR;
   if (hair_particle != nullptr) {
@@ -993,8 +1000,25 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
     }
   }
 
-  if (material.shadow.sub_pass) {
-    untraced_shadow_caster_ = ob_handle.object;
+  const bool hardware_caster = material.shadow.sub_pass && inst_.raytracing.use_hardware_shadows();
+  const bool traced = !hair_particle && (inst_.path_tracing.enabled() || hardware_caster) &&
+                      inst_.path_tracing.curves_sync(ob_ref);
+  if (hardware_caster) {
+    if (!traced || material.has_transparent_shadows) {
+      untraced_shadow_caster_ = ob_handle.object;
+    }
+    else {
+      /* The strand BLAS contains indexed ribbons. Only the raster handle is needed here,
+       * since these opaque casters have no mesh batch for material replay. */
+      for (const int instance : IndexRange(ob_handle.instances_count())) {
+        HardwareRaytraceSceneEntry entry{ObjectKey(ob_handle, instance)};
+        entry.resource_handle = ob_handle.res_handle.sub_handle(instance);
+        entry.object_to_world = ob_handle.object_to_world(instance);
+        entry.shadow_blocker_set = ob_ref.get_blocker_shadow_set();
+        entry.shadow_terminator_geometry_offset = 0.0f;
+        hardware_raytrace_scene_entries_.append(std::move(entry));
+      }
+    }
   }
   sync_common_passes(
       material, [&](const MaterialPass &pass) { drawcall_add(pass, ob_handle.res_handle); });

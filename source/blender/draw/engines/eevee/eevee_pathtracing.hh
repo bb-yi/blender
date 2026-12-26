@@ -690,6 +690,8 @@ class PathTracingModule {
   void complete_render_frame();
   void begin_sync();
   void object_sync(draw::ObjectRef &ob_ref);
+  /** Add the evaluated strands to the shared acceleration structure. */
+  bool curves_sync(const draw::ObjectRef &ob_ref);
   void end_sync();
   void render(draw::View &view,
               draw::View &main_view,
@@ -818,7 +820,6 @@ class PathTracingModule {
   void allocate_surfaces();
   void evaluate_surfaces(draw::View &view);
   void light_sync(draw::ObjectRef &ob_ref);
-  void curves_sync(draw::ObjectRef &ob_ref);
   void build_light_bvh(Span<LocalLightBounds> mesh_bounds);
   uint build_light_bvh_recursive(MutableSpan<LocalLightBounds> bounds,
                                  int start,

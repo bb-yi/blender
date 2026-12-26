@@ -2868,11 +2868,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     return;
   }
 
-  if (ob_ref.object->type == OB_CURVES) {
-    curves_sync(ob_ref);
-    return;
-  }
-
   if (ob_ref.object->type == OB_VOLUME) {
     const blender::Material *vmat = inst_.materials.material_override ?
                                         inst_.materials.material_override :
@@ -3759,18 +3754,22 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
 }
 
-void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
+bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
 {
-  const int feat_flags = path_tracing_features(inst_.scene->eevee);
-  if ((feat_flags & PATHTRACING_EEVEE_FEATURE_HAIR) == 0) {
-    return;
+  if (!scene_only_ &&
+      (!enabled_ || !(path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_HAIR)))
+  {
+    return false;
+  }
+  if (skip_sync_) {
+    return true;
   }
   Object *ob = ob_ref.object;
   const Curves *curves_id = (ob->runtime && ob->runtime->geometry_set_eval) ?
                                 ob->runtime->geometry_set_eval->get_curves() :
                                 id_cast<const Curves *>(ob->data);
   if (curves_id == nullptr) {
-    return;
+    return false;
   }
   const bke::CurvesGeometry &cg = curves_id->geometry.wrap();
   const Span<float3> pos = cg.evaluated_positions();
@@ -3786,7 +3785,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
   }
   const Span<float> radii = radii_eval.as_span();
   if (pos.size() < 2 || cg.curves_num() <= 0) {
-    return;
+    return false;
   }
 
   /* 统计总线段数，每段生成交叉双面带（4个三角形），所有角度均有光追交点 */
@@ -3798,7 +3797,7 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
     }
   }
   if (seg_count <= 0) {
-    return;
+    return false;
   }
   const int tri_count = seg_count * 4;
   const Object *orig_ob = ob->id.orig_id ? reinterpret_cast<const Object *>(ob->id.orig_id) : ob;
@@ -3853,8 +3852,8 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
         const int i1 = pts[k + 1];
         const float3 p0 = pos[i0];
         const float3 p1 = pos[i1];
-        const float r0 = std::max(radii.is_empty() ? 0.004f : radii[i0], 0.0015f);
-        const float r1 = std::max(radii.is_empty() ? 0.004f : radii[i1], 0.0015f);
+        const float r0 = std::max(radii[i0], 0.0f);
+        const float r1 = std::max(radii[i1], 0.0f);
         const float3 dir = p1 - p0;
         const float len = math::length(dir);
         const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
@@ -4017,10 +4016,11 @@ void PathTracingModule::curves_sync(draw::ObjectRef &ob_ref)
       has_light_linking_ = true;
     }
     instance_object_keys_.append(hkey);
-    instance_base_vis_masks_.append(irec.visibility_mask | 0x01u);
+    instance_base_vis_masks_.append(irec.visibility_mask);
     irec.material_offset = mat_base;
     instances_.append(irec);
   }
+  return true;
 }
 
 namespace {
@@ -4791,11 +4791,14 @@ void PathTracingModule::end_sync()
     hw_by_key.reserve(hw_entries.size());
     for (const int hw_i : hw_entries.index_range()) {
       const HardwareRaytraceSceneEntry &entry = hw_entries[hw_i];
-      if (entry.shell_batch != nullptr || entry.batch == nullptr) {
+      if (entry.shell_batch != nullptr) {
         continue;
       }
       if (use_hw_shadows && entry.casts_shadow) {
         hw_shadow_receiver_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
+      }
+      if (entry.batch == nullptr) {
+        continue;
       }
       if (use_hw_raycast && entry.visible_raycast) {
         hw_raycast_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
