@@ -73,6 +73,14 @@ float3 pt_eval_vdb_direct_nee(float3 x_vol,
   float3 total = float3(0.0f, 0.0f, 0.0f);
   uint nlights = min(pt.analytical_light_count, pt.light_count);
 
+  PtVolumeMeshSample mesh = pt_sample_volume_mesh_light(x_vol, receiver_light_set, rng);
+  if (pt_max3(mesh.irradiance) > 0.0f) {
+    float phase = pt_phase_dual_hg(dot(ray_dir, mesh.wi), g1, g2, g_blend);
+    float3 trans = pt_volume_light_transmittance(
+        x_vol, mesh.wi, mesh.shadow_distance, mesh.cast_shadow, mesh.excluded);
+    total += mesh.irradiance * trans * phase;
+  }
+
   for (uint s = 0u; s < pt.sun_light_count; s++) {
     uint sid = sun_light_indices_buf[s];
     if (sid >= pt.light_count) {

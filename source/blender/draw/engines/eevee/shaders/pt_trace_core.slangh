@@ -2977,6 +2977,41 @@ float3 pt_volume_light_transmittance(float3 origin,
   return trans;
 }
 
+struct PtVolumeMeshSample {
+  float3 irradiance;
+  float3 wi;
+  float shadow_distance;
+  bool cast_shadow;
+  uint2 excluded;
+};
+
+/* The mesh subtree is disjoint from the analytical lights. The receiving medium
+ * evaluates its own phase function before tracing the selected shadow ray. */
+PtVolumeMeshSample pt_sample_volume_mesh_light(float3 x_vol,
+                                               uint receiver_light_set,
+                                               inout PtRng rng)
+{
+  PtVolumeMeshSample result = (PtVolumeMeshSample)0;
+  uint mesh_id;
+  float mesh_pdf;
+  if (pt_cycles_aligned() && pt.light_count > pt.analytical_light_count &&
+      pt_neeat_sample_global(x_vol, pt.light_bvh_roots.z, rng, mesh_id, mesh_pdf) &&
+      mesh_pdf > 0.0f && mesh_id < pt.light_count)
+  {
+    LightRecord mesh = light_buf[mesh_id];
+    float3 mesh_irrad;
+    if (uint(mesh.position_type.w) == 5u && mesh.volume_factor > 0.0f &&
+        pt_light_affects_receiver(mesh.excluded_light_sets, receiver_light_set) &&
+        pt_eval_mesh_light(mesh, x_vol, rng, result.wi, mesh_irrad, result.shadow_distance))
+    {
+      result.irradiance = mesh_irrad * (mesh.volume_factor / mesh_pdf);
+      result.cast_shadow = mesh.influence_shadow.z > 0.5f;
+      result.excluded = mesh.excluded_shadow_sets;
+    }
+  }
+  return result;
+}
+
 [noinline]
 float3 pt_eval_volume_point_nee(float3 x_vol,
                                 float3 ray_dir,
@@ -2987,31 +3022,10 @@ float3 pt_eval_volume_point_nee(float3 x_vol,
   float3 total = float3(0.0f, 0.0f, 0.0f);
   uint nlights = min(pt.analytical_light_count, pt.light_count);
   bool ref_preset = (pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u;
-
-  /* Mesh emitters are outside analytical_light_count. Sample the disjoint mesh tree
-   * once and include that draw in the real-time reservoir without another shadow ray. */
+  PtVolumeMeshSample mesh = pt_sample_volume_mesh_light(x_vol, receiver_light_set, rng);
   float3 mesh_c = float3(0.0f);
-  float3 mesh_wi = float3(0.0f);
-  float mesh_sd = 0.0f;
-  uint2 mesh_excluded = uint2(0u);
-  bool mesh_shadow = false;
-  uint mesh_id;
-  float mesh_pdf;
-  if (pt_cycles_aligned() && pt.light_count > nlights &&
-      pt_neeat_sample_global(x_vol, pt.light_bvh_roots.z, rng, mesh_id, mesh_pdf) &&
-      mesh_pdf > 0.0f && mesh_id < pt.light_count)
-  {
-    LightRecord mesh = light_buf[mesh_id];
-    float3 mesh_irrad;
-    if (uint(mesh.position_type.w) == 5u && mesh.volume_factor > 0.0f &&
-        pt_light_affects_receiver(mesh.excluded_light_sets, receiver_light_set) &&
-        pt_eval_mesh_light(mesh, x_vol, rng, mesh_wi, mesh_irrad, mesh_sd))
-    {
-      float phase = pt_hg_phase(dot(ray_dir, mesh_wi), g_aniso);
-      mesh_c = mesh_irrad * (phase * mesh.volume_factor / mesh_pdf);
-      mesh_shadow = mesh.influence_shadow.z > 0.5f;
-      mesh_excluded = mesh.excluded_shadow_sets;
-    }
+  if (pt_max3(mesh.irradiance) > 0.0f) {
+    mesh_c = mesh.irradiance * pt_hg_phase(dot(ray_dir, mesh.wi), g_aniso);
   }
 
   /* Fast stochastic path (non-Reference): combine Sun + up to 64 local lights into a SINGLE WRS
@@ -3020,11 +3034,11 @@ float3 pt_eval_volume_point_nee(float3 x_vol,
     float w_sum = pt_max3(mesh_c);
     float win_w = w_sum;
     float3 win_c = mesh_c;
-    float3 win_wi = mesh_wi;
-    float win_sd = mesh_sd;
-    bool win_shadow = mesh_shadow;
+    float3 win_wi = mesh.wi;
+    float win_sd = mesh.shadow_distance;
+    bool win_shadow = mesh.cast_shadow;
     bool win_is_sun = false;
-    uint2 win_excluded = mesh_excluded;
+    uint2 win_excluded = mesh.excluded;
 
     for (uint s = 0u; s < pt.sun_light_count; s++) {
       uint sid = sun_light_indices_buf[s];
@@ -3135,7 +3149,7 @@ float3 pt_eval_volume_point_nee(float3 x_vol,
   /* Reference preset: evaluate all sun lights + up to 4 local lights directly. */
   if (pt_max3(mesh_c) > 0.0f) {
     total += mesh_c * pt_volume_light_transmittance(
-        x_vol, mesh_wi, mesh_sd, mesh_shadow, mesh_excluded);
+        x_vol, mesh.wi, mesh.shadow_distance, mesh.cast_shadow, mesh.excluded);
   }
   for (uint s = 0u; s < pt.sun_light_count; s++) {
     uint sid = sun_light_indices_buf[s];

@@ -4,6 +4,7 @@
 """Verify OBJ_CURVES Principled Hair + UV packing, GPU froxel procedural volume, and shared PT_SURFACE instancing."""
 
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -160,6 +161,18 @@ def test_gpu_froxel_procedural_volume(directory):
     assert np.allclose(arr, arr2, atol=0.1), 'Warm froxel render diverged unexpectedly'
 
 
+def _mesh_emitter(x, color, strength):
+    bpy.ops.mesh.primitive_plane_add(size=2.0, location=(x, 0, 0), rotation=(0, -np.pi * .5, 0))
+    emitter = bpy.context.object
+    light = bpy.data.materials.new('Mesh light')
+    light.pt_emission_mode = 'PHYSICAL'
+    bsdf = light.node_tree.nodes['Principled BSDF']
+    bsdf.inputs['Emission Color'].default_value = (*color, 1.0)
+    bsdf.inputs['Emission Strength'].default_value = strength
+    emitter.data.materials.append(light)
+    return emitter, bsdf
+
+
 def test_volume_mesh_light(directory):
     """An off-camera emissive mesh is the only light in a thin procedural mist."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -188,14 +201,7 @@ def test_volume_mesh_light(directory):
     tree.links.new(scatter.outputs[0], out.inputs['Volume'])
     mist.data.materials.append(mat)
 
-    bpy.ops.mesh.primitive_plane_add(size=2.0, location=(2.0, 0.0, 0.0), rotation=(0.0, -np.pi * 0.5, 0.0))
-    emitter = bpy.context.object
-    light = bpy.data.materials.new('Mesh light')
-    light.pt_emission_mode = 'PHYSICAL'
-    bsdf = light.node_tree.nodes['Principled BSDF']
-    bsdf.inputs['Emission Color'].default_value = (0.1, 0.3, 1.0, 1.0)
-    bsdf.inputs['Emission Strength'].default_value = 30.0
-    emitter.data.materials.append(light)
+    emitter, _ = _mesh_emitter(2, (.1, .3, 1), 30)
 
     lit, _ = _render_np(scene, directory / 'volume_mesh_light.exr')
     emitter.visible_diffuse = False
@@ -269,6 +275,62 @@ def test_volume_light_transmittance(directory):
         np.testing.assert_allclose(means[1], means[0], rtol=.04)
 
 
+def test_vdb_mesh_light(directory):
+    """Sparse VDB scattering must receive the same textured emitters as a homogeneous box."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pathtracing_m3_volume_sss import base_scene, make_vdb_sphere_volume, make_volume_mat
+
+    scene, ee = base_scene(64, 64, samples=16)
+    ee.pathtracing_preset = 'REFERENCE'
+    ee.pathtracing_volume_steps = 4
+    ee.use_shadows = True
+    ee.use_pathtracing_cycles_alignment = True
+    bpy.ops.object.camera_add(location=(0, -4, 0), rotation=(np.pi * .5, 0, 0))
+    scene.camera = bpy.context.object
+    medium, _ = make_volume_mat('Neutral mist', (1, 1, 1), density=.7, anisotropy=0)
+    make_vdb_sphere_volume('Mist', radius=1, density=1, voxel_amount=32, mat=medium)
+    emitter, bsdf = _mesh_emitter(2.5, (.1, .4, 1), 8)
+    emitter.visible_camera = emitter.visible_diffuse = emitter.visible_glossy = False
+    emitter.visible_volume_scatter = False
+
+    def sample(name):
+        image, _ = _render_np(scene, directory / f'vdb_emitter_{name}.exr')
+        rgb = image[24:40, 24:40, :3].mean(axis=(0, 1))
+        print('PT_VDB_MESH_LIGHT', name, rgb, flush=True)
+        return rgb
+
+    # A point-light control distinguishes missing geometry from missing mesh sampling.
+    bpy.ops.object.light_add(type='POINT', location=(2.5, 0, 0))
+    point = bpy.context.object
+    point.data.energy = 180
+    point.data.use_shadow = False
+    assert sample('point').min() > .001, 'No VDB scattering from point light'
+    point.hide_render = True
+    assert sample('hidden').max() < .003, 'Volume visibility ignored'
+    emitter.visible_volume_scatter = True
+    rgb = sample('mesh')
+    assert rgb[2] > .01 and rgb[2] > 3 * rgb[0], f'Missing mesh-lit VDB scattering: {rgb}'
+    bsdf.inputs['Emission Strength'].default_value = 16
+    np.testing.assert_allclose(sample('double'), 2 * rgb, rtol=.10, atol=.001)
+
+    image = bpy.data.images.new('Linear RGB', width=4, height=4, float_buffer=True)
+    image.pixels.foreach_set(np.tile(np.array([.5, .25, .125, 1], np.float32), 16))
+    image.update()
+    tree = emitter.active_material.node_tree
+    texture = tree.nodes.new('ShaderNodeTexImage')
+    texture.image = image
+    texture.interpolation = 'Closest'
+    tree.links.new(texture.outputs['Color'], bsdf.inputs['Emission Color'])
+    np.testing.assert_allclose(sample('texture'), rgb[2] * np.array([1, .5, .25]), rtol=.13, atol=.002)
+
+    bpy.ops.mesh.primitive_plane_add(size=6, location=(1.4, 0, 0), rotation=(0, -np.pi * .5, 0))
+    blocker = bpy.context.object
+    blocker.visible_camera = False
+    blocker.visible_shadow = True
+    blocker.data.materials.append(bpy.data.materials.new('Opaque blocker'))
+    assert sample('blocked').max() < .003, 'Mesh light leaked through an opaque blocker'
+
+
 def test_shared_pt_surface_instances(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -306,6 +368,7 @@ def main():
         test_gpu_froxel_procedural_volume(d)
         test_volume_mesh_light(d)
         test_volume_light_transmittance(d)
+        test_vdb_mesh_light(d)
         test_shared_pt_surface_instances(d)
     print('PT_CURVES_HAIR_AND_FROXEL_VOLUME_OK', flush=True)
 
