@@ -22,6 +22,8 @@ def main():
     directory = Path(os.environ["BLENDER_TEST_OUTPUT_DIR"])
     directory.mkdir(parents=True, exist_ok=True)
     scene = fixture(96, mode='NATIVE_BSDF')
+    # The brightness floor must be met by the sun alone.
+    scene.world = None
     scene.render.hair_type = 'STRIP'
     bpy.data.objects['Blocker'].hide_render = True
     mesh = bpy.data.objects['Receiver']

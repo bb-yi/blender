@@ -194,10 +194,62 @@ def check_scene(directory, forward):
     assert window[0] > .95 and window[1] < .05, window
     tree.links.new(coordinate.outputs['UV'], separate.inputs[0])
     transparent = tree.nodes.new('ShaderNodeBsdfTransparent')
-    transparent.inputs['Color'].default_value = (.9, .25, .05, 1)
+    transparent.inputs['Color'].default_value = (1, 1, 1, 1)
     tree.links.new(transparent.outputs[0], mix.inputs[1])
-    tree.links.new(threshold.outputs[0], mix.inputs[0])
     tree.links.new(mix.outputs[0], surface)
+
+    # The scalar Mix can extrapolate before Mix Shader chooses transparent or opaque.
+    factor = tree.nodes.new('ShaderNodeValue')
+    scalar = tree.nodes.new('ShaderNodeMix')
+    scalar.data_type = 'FLOAT'
+    tree.links.new(factor.outputs[0], scalar.inputs['Factor'])
+    tree.links.new(scalar.outputs[0], mix.inputs[0])
+    for t, a, b, clamp, expected in (
+            (-1, 0, -1, False, 0),
+            (2, 2, 1, True, 0),
+            (2, 2, 1, False, 1)):
+        factor.outputs[0].default_value = t
+        scalar.inputs['A'].default_value = a
+        scalar.inputs['B'].default_value = b
+        scalar.clamp_factor = clamp
+        result = sample(f'mix_float_{t}_{clamp}') / reference
+        assert np.allclose(result, expected, atol=.035), (t, clamp, result)
+
+    # At t=2 and B=1, A=1+threshold inverts the cutout.
+    offset = tree.nodes.new('ShaderNodeMath')
+    offset.operation = 'ADD'
+    offset.inputs[1].default_value = 1
+    tree.links.new(threshold.outputs[0], offset.inputs[0])
+    tree.links.new(offset.outputs[0], scalar.inputs['A'])
+    extrapolated = sample('mix_float_dynamic') / reference
+    assert np.allclose(extrapolated, [0, 1], atol=.035), extrapolated
+
+    mapping = tree.nodes.new('ShaderNodeMapRange')
+    mapping.clamp = False
+    mapping.inputs['Value'].default_value = 1
+    mapping.inputs['From Max'].default_value = 2 ** -20
+    mapping.inputs['To Max'].default_value = 2 ** -20
+    tree.links.new(mapping.outputs[0], mix.inputs[0])
+    narrow = sample('map_range_narrow') / reference
+    assert max(narrow) < .05, narrow
+    mapping.inputs['From Max'].default_value = 0
+    mapping.inputs['To Min'].default_value = 1
+    mapping.inputs['To Max'].default_value = 1
+    degenerate = sample('map_range_degenerate') / reference
+    assert min(degenerate) > .95, degenerate
+
+    bounds = tree.nodes.new('ShaderNodeClamp')
+    bounds.inputs['Value'].default_value = 1
+    bounds.inputs['Min'].default_value = 1
+    bounds.inputs['Max'].default_value = 0
+    tree.links.new(bounds.outputs[0], mix.inputs[0])
+    for mode, expected in (('MINMAX', 1), ('RANGE', 0)):
+        bounds.clamp_type = mode
+        result = sample('clamp_reversed_' + mode) / reference
+        assert np.allclose(result, expected, atol=.035), (mode, result)
+
+    transparent.inputs['Color'].default_value = (.9, .25, .05, 1)
+    tree.links.new(threshold.outputs[0], mix.inputs[0])
     settings.hardware_raytracing_shadow_color_intensity = 1
     sample('colored_transmission')
     tinted = bpy.data.images.load(str(directory / 'colored_transmission.exr'), check_existing=False)

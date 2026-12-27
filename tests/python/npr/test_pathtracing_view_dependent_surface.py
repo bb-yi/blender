@@ -319,6 +319,60 @@ def check_ortho_incoming(directory):
     assert center[:, :, 2].min() > 0.9 and center[:, :, :2].max() < 0.02
 
 
+def check_view_only_light_path():
+    scene, eevee, cam = setup_scene()
+    cam.data.type = 'ORTHO'
+    cam.data.ortho_scale = 10
+    cam.location = (0, 0, 15)
+    cam.rotation_euler = (0, 0, 0)
+    eevee.pathtracing_use_psr = True
+    eevee.taa_samples = 1
+    eevee.taa_render_samples = 1
+    eevee.use_taa_reprojection = False
+
+    # The mirror sees the card's emission. Selecting the camera branch on a view
+    # refresh would instead bake transparency into the reflected surface.
+    card = build_window_xy_card('Camera-transparent ceiling', 16, 20)
+    tree = card.active_material.node_tree
+    path = tree.nodes.new('ShaderNodeLightPath')
+    transparent = tree.nodes.new('ShaderNodeBsdfTransparent')
+    mix = tree.nodes.new('ShaderNodeMixShader')
+    tree.links.new(path.outputs['Is Camera Ray'], mix.inputs[0])
+    tree.links.new(tree.nodes['Emission'].outputs[0], mix.inputs[1])
+    tree.links.new(transparent.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    # Red and green follow the view. Blue follows the card, proving the view moved.
+    generated = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(tree.nodes['Texture Coordinate'].outputs['Generated'], generated.inputs[0])
+    tree.links.new(generated.outputs['X'], tree.nodes['Combine Color'].inputs['Blue'])
+
+    area = next(area for area in bpy.context.screen.areas if area.type == 'VIEW_3D')
+    region = next(region for region in area.regions if region.type == 'WINDOW')
+    space = area.spaces.active
+    space.shading.type = 'RENDERED'
+    space.shading.use_scene_world_render = True
+    space.shading.use_scene_lights_render = True
+    space.overlay.show_overlays = False
+    bpy.context.view_layer.update()
+    size = surface.SIZE
+    projection = cam.calc_matrix_camera(bpy.context.evaluated_depsgraph_get(), x=size, y=size)
+    view = cam.matrix_world.inverted()
+    target = gpu.types.GPUOffScreen(size, size, format='RGBA32F')
+    try:
+        # Reuse one viewport and change only its view matrix so the depsgraph
+        # and TLAS stay unchanged across the pans.
+        for x in (0, 4, -4, 0):
+            view[0][3] = -x
+            target.draw_view3d(scene, bpy.context.view_layer, space, region, view, projection,
+                               do_color_management=False, draw_background=True)
+            pixels = np.array(target.texture_color.read(), dtype=np.float32).reshape(size, size, 4)
+            center = pixels[40:56, 40:56, :3].mean(axis=(0, 1))
+            print('PT_VIEW_LIGHT_PATH', x, center, flush=True)
+            np.testing.assert_allclose(center, (0.5, 0.5, 0.5 + x / 20), atol=0.06)
+    finally:
+        target.free()
+
+
 def check_shadow_coordinates(directory):
     from test_shadow_precision_penumbra import fixture, render_mask
 
@@ -373,6 +427,7 @@ def check(directory):
     check_ortho_incoming(directory)
     check_window_texture_footprint(directory)
     check_shadow_coordinates(directory)
+    check_view_only_light_path()
 
 
 if __name__ == '__main__':

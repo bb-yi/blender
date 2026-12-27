@@ -850,6 +850,8 @@ def test_multi_slot_alpha_proxy(directory):
     scene.eevee.use_raytracing = True
     scene.eevee.ray_tracing_method = "SCREEN"
     scene.eevee.ray_tracing_options.use_hardware_shadows = True
+    scene.eevee.hardware_raytracing_shadow_transparency = 1.0
+    scene.eevee.hardware_raytracing_shadow_color_intensity = 1.0
     scene.eevee.taa_render_samples = 4
     bpy.data.objects["Blocker"].hide_render = True
     bpy.data.objects["Receiver"].active_material = bpy.data.materials.new("WhiteFloor")

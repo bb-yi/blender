@@ -288,13 +288,131 @@ def repeat_roundtrip():
     near(pixel("repeat_restored"), reference)
 
 
+def muted_link_and_portal_cycle_validation():
+    def refresh(tree):
+        tree.update_tag()
+        bpy.context.view_layer.update()
+
+    # 1. Reverse-created acyclic muted link (matches SH-gouache_shader in Blender 5.3 splash).
+    mat = bpy.data.materials.new("Muted Link Validation")
+    tree = mat.node_tree
+    tree.nodes.clear()
+    vec_rot = tree.nodes.new('ShaderNodeVectorRotate')
+    math_node = tree.nodes.new('ShaderNodeMath')
+    muted_link = tree.links.new(math_node.outputs['Value'], vec_rot.inputs['Angle'])
+    muted_link.is_muted = True
+    refresh(tree)
+    assert muted_link.is_muted is True
+    assert muted_link.is_valid is True, "Acyclic muted link was falsely marked invalid"
+
+    # 2. Reverse-created type-invalid link stays invalid whether unmuted or muted.
+    tree.nodes.clear()
+    target_math = tree.nodes.new('ShaderNodeMath')
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    bad_link = tree.links.new(diffuse.outputs['BSDF'], target_math.inputs[0])
+    refresh(tree)
+    assert bad_link.is_valid is False, "Shader->Float link must be invalid"
+    bad_link.is_muted = True
+    refresh(tree)
+    assert bad_link.is_valid is False, "Muted Shader->Float link must remain invalid"
+
+    # 3. Direct cycle detection and mute-to-break-cycle.
+    tree.nodes.clear()
+    math_a = tree.nodes.new('ShaderNodeMath')
+    math_b = tree.nodes.new('ShaderNodeMath')
+    link_ab = tree.links.new(math_a.outputs['Value'], math_b.inputs[0])
+    link_ba = tree.links.new(math_b.outputs['Value'], math_a.inputs[0])
+    refresh(tree)
+    assert not (link_ab.is_valid and link_ba.is_valid), "Direct cycle was not detected"
+    link_ba.is_muted = True
+    refresh(tree)
+    assert link_ab.is_valid is True and link_ba.is_valid is True, (
+        "Muting one link in a direct cycle should validate both links"
+    )
+    link_ba.is_muted = False
+    refresh(tree)
+    assert not (link_ab.is_valid and link_ba.is_valid), "Unmuting link did not restore cycle"
+
+    # 4. Shader Portal implicit cycle is reported via node errors (not link.is_valid on explicit
+    # wires) and breaks cleanly when muted. Verify actual evaluation via a tiny emission render.
+    portal_mat = bpy.data.materials.new("Portal Cycle Mute Validation")
+    tree = portal_mat.node_tree
+    tree.nodes.clear()
+    portal_in, portal_out = make_portal(tree, "Loop", 'FLOAT')
+    step = tree.nodes.new('ShaderNodeMath')
+    step.operation = 'ADD'
+    step.inputs[1].default_value = 0.75
+    link_out_step = tree.links.new(socket(portal_out.outputs), step.inputs[0])
+    link_step_in = tree.links.new(step.outputs['Value'], socket(portal_in.inputs))
+    emission = tree.nodes.new('ShaderNodeEmission')
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    tree.links.new(socket(portal_out.outputs), emission.inputs['Color'])
+    tree.links.new(emission.outputs[0], output.inputs['Surface'])
+    scene = bpy.context.scene
+    old_res = (scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage)
+    old_fmt = (scene.render.image_settings.file_format, scene.render.image_settings.color_depth)
+    old_samples = scene.eevee.taa_render_samples
+    old_mats = list(bpy.data.objects["Cube"].data.materials)
+    try:
+        scene.render.resolution_x = scene.render.resolution_y = 32
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'OPEN_EXR'
+        scene.render.image_settings.color_depth = '32'
+        scene.camera.location = (0, 0, 6)
+        scene.camera.rotation_euler = (0, 0, 0)
+        scene.camera.data.type = 'ORTHO'
+        scene.camera.data.ortho_scale = 4
+        scene.eevee.taa_render_samples = 1
+        bpy.data.objects["Cube"].data.materials.clear()
+        bpy.data.objects["Cube"].data.materials.append(portal_mat)
+
+        # Active cycle: portal evaluates to black (0, 0, 0).
+        refresh(tree)
+        near(pixel("portal_cycle_active"), (0.0, 0.0, 0.0))
+
+        # Mute link inside cycle: cycle is broken, both links remain valid, PortalIn gets 0.75.
+        link_step_in.is_muted = True
+        refresh(tree)
+        assert link_out_step.is_valid is True and link_step_in.is_valid is True, (
+            "Muting link in Portal cycle should keep both links valid"
+        )
+        near(pixel("portal_cycle_muted_link"), (0.0, 0.0, 0.0))
+
+        # Unmute link, mute PortalIn node: links remain valid and cycle does not evaluate.
+        link_step_in.is_muted = False
+        portal_in.mute = True
+        refresh(tree)
+        assert link_out_step.is_valid is True and link_step_in.is_valid is True, (
+            "Muting PortalIn node should keep both links valid"
+        )
+        near(pixel("portal_cycle_muted_node"), (0.0, 0.0, 0.0))
+
+        # Unmute PortalIn node: explicit wires are valid while shader_node_errors handles the cycle.
+        portal_in.mute = False
+        refresh(tree)
+        near(pixel("portal_cycle_restored"), (0.0, 0.0, 0.0))
+    finally:
+        scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = old_res
+        scene.render.image_settings.file_format, scene.render.image_settings.color_depth = old_fmt
+        scene.eevee.taa_render_samples = old_samples
+        bpy.data.objects["Cube"].data.materials.clear()
+        for m in old_mats:
+            bpy.data.objects["Cube"].data.materials.append(m)
+        bpy.data.materials.remove(portal_mat)
+
+    bpy.data.materials.remove(mat)
+
+
 if mode == "legacy_write":
     make_legacy_fixture()
 elif mode == "legacy_mismatch_write":
     make_legacy_fixture(mismatched=True)
 elif mode == "legacy_read":
     verify_legacy()
+elif mode == "validation":
+    muted_link_and_portal_cycle_validation()
 elif mode == "editor":
+    muted_link_and_portal_cycle_validation()
     navigation_and_binding()
     wire_roundtrip('BLENDER_EEVEE')
     repeat_roundtrip()

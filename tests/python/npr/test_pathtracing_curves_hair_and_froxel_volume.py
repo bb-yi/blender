@@ -1,0 +1,203 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""Verify OBJ_CURVES Principled Hair + UV packing, GPU froxel procedural volume, and shared PT_SURFACE instancing."""
+
+from pathlib import Path
+import tempfile
+import time
+
+import bpy
+import numpy as np
+
+
+def _configure_pt(scene, size=96, samples=4):
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = size
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.render.image_settings.color_mode = 'RGBA'
+    scene.render.image_settings.color_depth = '32'
+    scene.render.film_transparent = False
+    scene.view_settings.view_transform = 'Raw'
+    scene.view_settings.look = 'None'
+    scene.world = bpy.data.worlds.new('BlackWorld')
+    scene.world.use_nodes = True
+    bg = scene.world.node_tree.nodes.get('Background')
+    if bg:
+        bg.inputs['Color'].default_value = (0.1, 0.1, 0.1, 1.0)
+        bg.inputs['Strength'].default_value = 0.2
+    eevee = scene.eevee
+    eevee.use_raytracing = True
+    eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_res_scale_mode = '100'
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_neeat = False
+    eevee.pathtracing_use_caustics = False
+    eevee.taa_render_samples = samples
+    eevee.taa_samples = samples
+
+
+def _render_np(scene, path):
+    scene.render.filepath = str(path)
+    t0 = time.perf_counter()
+    assert bpy.ops.render.render(write_still=True) == {'FINISHED'}
+    dt = time.perf_counter() - t0
+    img = bpy.data.images.load(str(path), check_existing=False)
+    arr = np.asarray(img.pixels[:], dtype=np.float32).reshape(img.size[1], img.size[0], 4)
+    bpy.data.images.remove(img)
+    assert np.isfinite(arr).all(), 'Non-finite pixels rendered'
+    return arr, dt
+
+
+def test_curves_hair_and_uv(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=64, samples=4)
+    bpy.ops.object.camera_add(location=(0.0, -3.5, 0.5), rotation=(np.pi * 0.5, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='SUN', location=(2.0, -2.0, 4.0), rotation=(0.6, 0.3, 0.4))
+    bpy.context.object.data.energy = 3.0
+
+    # Create a small hair patch of OBJ_CURVES with per-curve surface_uv_coordinate.
+    curves = bpy.data.curves.new('HairTest', type='CURVES') if False else bpy.data.hair_curves.new('HairTest')
+    num_curves = 64
+    pts_per = 4
+    curves.add_curves([pts_per] * num_curves)
+    pos = np.zeros((num_curves * pts_per, 3), dtype=np.float32)
+    rad = np.full(num_curves * pts_per, 0.04, dtype=np.float32)
+    uv_attr = curves.attributes.new('surface_uv_coordinate', 'FLOAT_VECTOR', 'CURVE')
+    uvs = np.zeros((num_curves, 3), dtype=np.float32)
+    for ci in range(num_curves):
+        gx = (ci % 8) / 7.0
+        gz = (ci // 8) / 7.0
+        x0 = (gx - 0.5) * 1.4
+        z0 = (gz - 0.5) * 1.4 + 0.5
+        uvs[ci] = (gx, gz, 0.0)
+        for pi in range(pts_per):
+            idx = ci * pts_per + pi
+            pos[idx] = (x0 + pi * 0.03, pi * 0.12, z0 - pi * 0.06)
+    curves.attributes['position'].data.foreach_set('vector', pos.ravel())
+    rad_attr = curves.attributes.get('radius') or curves.attributes.new('radius', 'FLOAT', 'POINT')
+    rad_attr.data.foreach_set('value', rad)
+    uv_attr.data.foreach_set('vector', uvs.ravel())
+    obj = bpy.data.objects.new('HairObj', curves)
+    scene.collection.objects.link(obj)
+
+    mat = bpy.data.materials.new('HairMat')
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    hair = tree.nodes.new('ShaderNodeBsdfHairPrincipled')
+    hair.parametrization = 'COLOR'
+    tex = tree.nodes.new('ShaderNodeTexImage')
+    img = bpy.data.images.new('HairUV', 8, 8, alpha=True, float_buffer=True)
+    img.pixels[:] = ([0.1, 0.9, 0.2, 1.0] * 64)
+    img.update()
+    tex.image = img
+    attr = tree.nodes.new('ShaderNodeAttribute')
+    attr.attribute_name = 'surface_uv_coordinate'
+    tree.links.new(attr.outputs['Vector'], tex.inputs['Vector'])
+    tree.links.new(tex.outputs['Color'], hair.inputs['Color'])
+    tree.links.new(hair.outputs[0], out.inputs['Surface'])
+    obj.data.materials.append(mat)
+
+    arr1, dt1 = _render_np(scene, directory / 'hair1.exr')
+    arr2, dt2 = _render_np(scene, directory / 'hair2.exr')
+    center = arr1[16:48, 16:48, :3].mean(axis=(0, 1))
+    print('PT_CURVES_HAIR', center, f'dt1={dt1:.2f}s dt2={dt2:.2f}s', flush=True)
+    assert center.max() > 0.01, f'Hair rendered completely black: {center}'
+    assert np.allclose(arr1, arr2, atol=0.05), 'Second render diverged (BLAS cache issue)'
+
+
+def test_gpu_froxel_procedural_volume(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=96, samples=4)
+    scene.eevee.pathtracing_volume_mode = 'SPARSE_LPV'
+    scene.eevee.volumetric_tile_size = '8'
+    scene.eevee.volumetric_samples = 32
+    bpy.ops.object.camera_add(location=(0.0, -8.0, 0.0), rotation=(np.pi * 0.5, 0.0, 0.0))
+    scene.camera = bpy.context.object
+
+    bpy.ops.mesh.primitive_cube_add(size=12.0, location=(0.0, 0.0, 0.0))
+    vol = bpy.context.object
+    mat = bpy.data.materials.new('ProcMist')
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    add = tree.nodes.new('ShaderNodeAddShader')
+    emis = tree.nodes.new('ShaderNodeEmission')
+    emis.inputs['Color'].default_value = (0.2, 0.4, 0.8, 1.0)
+    abs_n = tree.nodes.new('ShaderNodeVolumeAbsorption')
+    abs_n.inputs['Color'].default_value = (0.8, 0.8, 0.8, 1.0)
+    noise = tree.nodes.new('ShaderNodeTexNoise')
+    noise.inputs['Scale'].default_value = 0.5
+    ramp = tree.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].position = 0.2
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.color_ramp.elements[1].position = 0.8
+    ramp.color_ramp.elements[1].color = (0.15, 0.15, 0.15, 1.0)
+    tree.links.new(noise.outputs['Fac'], ramp.inputs['Fac'])
+    tree.links.new(ramp.outputs['Color'], emis.inputs['Strength'])
+    tree.links.new(ramp.outputs['Color'], abs_n.inputs['Density'])
+    tree.links.new(emis.outputs[0], add.inputs[0])
+    tree.links.new(abs_n.outputs[0], add.inputs[1])
+    tree.links.new(add.outputs[0], out.inputs['Volume'])
+    vol.data.materials.append(mat)
+
+    arr, dt1 = _render_np(scene, directory / 'froxel_mist.exr')
+    arr2, dt2 = _render_np(scene, directory / 'froxel_mist_warm.exr')
+    mean_rgb = arr[:, :, :3].mean(axis=(0, 1))
+    print('PT_FROXEL_VOLUME', mean_rgb, f'dt1={dt1:.2f}s dt2={dt2:.2f}s', flush=True)
+    assert dt1 < 120.0, f'Procedural volume initial render too slow (CPU fallback?): {dt1:.2f}s'
+    assert dt2 < 10.0, f'Procedural volume steady-state render too slow: {dt2:.2f}s'
+    assert mean_rgb.max() > 0.02 and mean_rgb.max() < 5.0, f'Unexpected mist radiance: {mean_rgb}'
+    assert mean_rgb[2] > mean_rgb[0], f'Blue mist emission tint lost: {mean_rgb}'
+    assert np.allclose(arr, arr2, atol=0.1), 'Warm froxel render diverged unexpectedly'
+
+
+def test_shared_pt_surface_instances(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=64, samples=2)
+    bpy.ops.object.camera_add(location=(0.0, -10.0, 2.0), rotation=(np.pi * 0.45, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 6.0))
+    bpy.context.object.data.energy = 2.0
+
+    bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0.0, 0.0, 0.0))
+    base = bpy.context.object
+    mat = bpy.data.materials.new('SharedProc')
+    mat.use_nodes = True
+    tree = mat.node_tree
+    bsdf = tree.nodes['Principled BSDF']
+    coord = tree.nodes.new('ShaderNodeTexCoord')
+    noise = tree.nodes.new('ShaderNodeTexNoise')
+    tree.links.new(coord.outputs['UV'], noise.inputs['Vector'])
+    tree.links.new(noise.outputs['Color'], bsdf.inputs['Base Color'])
+    base.data.materials.append(mat)
+    for i in range(48):
+        dup = base.copy()
+        dup.location = ((i % 8) - 3.5, (i // 8) - 2.5, 0.0)
+        scene.collection.objects.link(dup)
+
+    arr, dt = _render_np(scene, directory / 'shared_inst.exr')
+    print('PT_SHARED_SURFACE_INSTANCES', arr[:, :, :3].mean(axis=(0, 1)), f'dt={dt:.2f}s', flush=True)
+    assert arr[:, :, :3].mean() > 0.01
+
+
+def main():
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        test_curves_hair_and_uv(d)
+        test_gpu_froxel_procedural_volume(d)
+        test_shared_pt_surface_instances(d)
+    print('PT_CURVES_HAIR_AND_FROXEL_VOLUME_OK', flush=True)
+
+
+if __name__ == '__main__':
+    main()

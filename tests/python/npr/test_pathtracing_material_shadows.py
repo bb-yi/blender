@@ -122,6 +122,7 @@ def run(directory):
 
 def check_direct(directory, kind):
     scene = fixture(96, mode='NATIVE_BSDF', kind=kind)
+    scene.world = None
     eevee = scene.eevee
     eevee.use_raytracing = True
     eevee.ray_tracing_method = 'PATH_TRACING'
@@ -140,13 +141,13 @@ def check_direct(directory, kind):
     ray_output = tree.nodes.new('ShaderNodeOutputRaySurface')
     tree.links.new(opaque.outputs[0], ray_output.inputs['Surface'])
 
-    def check(label, expected):
+    def check(label, expected, *, atol=0.05):
         pixels, _ = render_mask(scene, directory / 'direct.exr')
         lit = pixels[48, 24, :3]
         shadow = pixels[48, 72, :3]
         print('PT_DIRECT', kind, label, lit, shadow, flush=True)
         assert lit.min() > 0.05, lit
-        np.testing.assert_allclose(shadow / lit, expected, atol=0.05)
+        np.testing.assert_allclose(shadow / lit, expected, atol=atol)
 
     blockers = bpy.data.collections.new('PT shadow linking')
     blockers.objects.link(blocker)
@@ -167,6 +168,34 @@ def check_direct(directory, kind):
     transparent.inputs['Color'].default_value = (1, 0.5, 0.25, 1)
     tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
     check('colored transmission', [1, 0.5, 0.25])
+
+    if kind == 'SUN':
+        # A miss after the last allowed transparent hit must let the sun through.
+        # An opaque hit at the same boundary must still block it.
+        tint = np.array([1.0, 0.95, 0.9])
+        transparent.inputs['Color'].default_value = (*tint, 1.0)
+        layers = []
+        for index in range(1, 13):
+            layer = blocker.copy()
+            layer.location.z += index * 0.02
+            scene.collection.objects.link(layer)
+            layers.append(layer)
+            if index == 11:
+                check('twelve transparent layers', tint ** 12, atol=0.015)
+                # The old fixed 5e-4 ray advance jumped over closely spaced sheets.
+                for offset, sheet in enumerate(layers, start=1):
+                    sheet.location.z = blocker.location.z + offset * 0.0002
+                check('twelve closely spaced layers', tint ** 12, atol=0.015)
+        cap = layers[-1]
+        cap.material_slots[0].link = 'OBJECT'
+        cap.active_material = blocker.active_material.copy()
+        cap_tree = cap.active_material.node_tree
+        cap_tree.links.new(cap_tree.nodes[opaque.name].outputs[0],
+                           cap_tree.nodes[ray_output.name].inputs['Surface'])
+        check('opaque behind twelve layers', 0, atol=0.015)
+        for layer in layers:
+            bpy.data.objects.remove(layer, do_unlink=True)
+        transparent.inputs['Color'].default_value = (1, 0.5, 0.25, 1)
 
     # Hardware shadow replay must evaluate procedural Ray Surface inputs instead
     # of falling back to the CPU average. The two receiver samples see different
@@ -212,10 +241,12 @@ def check_direct(directory, kind):
     tree.links.new(opaque.outputs[0], bf_mix.inputs[1])
     tree.links.new(bf_trans.outputs[0], bf_mix.inputs[2])
     tree.links.new(bf_mix.outputs[0], ray_output.inputs['Surface'])
+    # Blocker's default +Z normal faces away from the receiver (z=0 -> light z=4).
+    # Flip normals in place so both front and back shadow hits intersect Blocker at z=1.
+    blocker.data.flip_normals()
     bf_front, _ = render_mask(scene, directory / 'backfacing_front.exr')
-    blocker.rotation_euler.y += np.pi
+    blocker.data.flip_normals()
     bf_back, _ = render_mask(scene, directory / 'backfacing_back.exr')
-    blocker.rotation_euler.y -= np.pi
     print('PT_DIRECT_BACKFACING', kind, bf_front[48, 72, :3], bf_back[48, 72, :3], flush=True)
     np.testing.assert_allclose(bf_front[48, 72, :3] / bf_front[48, 24, :3], [0, 0, 0], atol=0.05)
     np.testing.assert_allclose(bf_back[48, 72, :3] / bf_back[48, 24, :3], [1, 1, 1], atol=0.05)

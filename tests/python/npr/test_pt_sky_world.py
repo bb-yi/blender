@@ -49,13 +49,11 @@ def main():
     eevee.pathtracing_res_scale_mode = '100'
     eevee.pathtracing_use_denoise = False
     eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_restir_gi = False
     eevee.pathtracing_max_bounces = 2
     eevee.taa_render_samples = 16
 
-    def evaluate(label, strength, saturation, use_sun):
-        hue.inputs["Saturation"].default_value = saturation
-        sky.sun_disc = use_sun
-        background.inputs["Strength"].default_value = strength
+    def measure(label):
         pixels, _ = render_mask(scene, out_dir / f"{label}.exr")
         assert gpu.platform.backend_type_get() == 'VULKAN'
         report = eevee.performance_profiler_render_report
@@ -63,6 +61,12 @@ def main():
         rgb = pixels[16:-16, 16:-16].mean(axis=(0, 1), dtype=np.float64)
         print("PT_WORLD", label, rgb.tolist(), flush=True)
         return rgb
+
+    def evaluate(label, strength, saturation, use_sun):
+        hue.inputs["Saturation"].default_value = saturation
+        sky.sun_disc = use_sun
+        background.inputs["Strength"].default_value = strength
+        return measure(label)
 
     full = evaluate("splash", 0.2, 0.6, True)
     half = evaluate("half", 0.1, 0.6, True)
@@ -75,6 +79,27 @@ def main():
     assert np.ptp(gray) < 0.015 * gray.mean(), gray
     assert np.ptp(no_disc) > 0.03 * no_disc.mean(), no_disc
     assert full.mean() > 1.02 * no_disc.mean(), (full, no_disc)
+
+    # On this open plane the second segment can only reach the same sky.
+    # With no continuation, environment sampling must carry the entire estimate.
+    eevee.pathtracing_max_bounces = 1
+    direct = evaluate("direct-only", 0.2, 0.6, False)
+    np.testing.assert_allclose(direct, no_disc, rtol=0.08)
+
+    # A constant environment has no HDRI importance table. Keep the same
+    # diffuse irradiance, including visibility, on the final segment.
+    color = background.inputs["Color"]
+    tree.links.remove(color.links[0])
+    color.default_value = (0.1, 0.35, 0.6, 1.0)
+    background.inputs["Strength"].default_value = 1.0
+    flat = measure("constant-direct")
+    np.testing.assert_allclose(flat, color.default_value[:3], atol=0.015)
+    eevee.pathtracing_max_bounces = 2
+    bounced = measure("constant-bounce")
+    np.testing.assert_allclose(bounced, flat, atol=0.015)
+    scene.world = None
+    empty = measure("no-world")
+    np.testing.assert_allclose(empty, 0.0, atol=0.001)
     print("PT_SKY_WORLD_OK", flush=True)
 
 

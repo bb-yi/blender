@@ -52,6 +52,13 @@ def main():
     eevee.ray_tracing_method = 'SCREEN'
     pixels, _ = render_mask(scene, directory / "empty.exr")
     np.testing.assert_allclose(pixels[48, [24, 48, 72], 0], [1, 0, 1], atol=0.02)
+    # A straight centerline still needs geometry for its varying width.
+    curves.set_types(type='POLY')
+    for i, point in enumerate(curves.points):
+        point.radius = 0.000125 if i in (1, 2) else 0.000001
+    curves.update_tag()
+    pixels, _ = render_mask(scene, directory / "profile.exr")
+    np.testing.assert_allclose(pixels[48, [24, 48, 72], 0], [1, 0, 1], atol=0.02)
     print("HWRT_CURVE_SHADOWS_OK", flush=True)
 
 
