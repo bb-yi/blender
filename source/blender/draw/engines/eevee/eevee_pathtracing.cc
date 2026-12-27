@@ -3386,6 +3386,8 @@ void PathTracingModule::begin_sync()
   }
   if (prev_scene_only != scene_only_) {
     last_depsgraph_update_ = 0;
+    /* The same material can use a different output in PT and SCREEN shadow replay. */
+    persistent_material_cache_.clear();
   }
 
   /* Static-scene caching: only rebuild the TLAS / upload scene buffers when the dependency
