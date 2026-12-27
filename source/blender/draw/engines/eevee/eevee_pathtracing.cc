@@ -120,6 +120,8 @@ static_assert(offsetof(PrimitiveRecord, normal2_packed) == 24);
 static_assert(offsetof(PrimitiveRecord, tangent_packed) == 28);
 static_assert(sizeof(TriAuxRecord) == 24);
 static_assert(offsetof(TriAuxRecord, uv2) == 16);
+static_assert((PT_MAT_FLAG_APPEARANCE_ONLY & (PT_MAT_FLAG_SHADOW_THIN_WALLED | PT_MAT_FLAG_UNLIT)) ==
+              0u);
 
 static uint32_t pt_pack_oct_normal_snorm16x2(const float3 &n)
 {

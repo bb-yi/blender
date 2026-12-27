@@ -73,6 +73,25 @@ def run(path):
     tree.links.new(shader.outputs[0], output.inputs['Surface'])
     physical = measure('ordinary-auto')
     assert physical > 0.4
+    # Shadow thickness and the visibility of emitted light are independent controls.
+    mat.pt_emission_mode = 'PHYSICAL'
+    mat.thickness_mode = 'SLAB'
+    slab = measure('slab-physical')
+    mat.pt_emission_mode = 'APPEARANCE'
+    assert measure('slab-appearance') < 1e-5
+    mat.thickness_mode = 'SPHERE'
+    mat.pt_emission_mode = 'PHYSICAL'
+    thin = tree.nodes['Principled BSDF']
+    thin.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    thin.inputs['Specular IOR Level'].default_value = 0
+    thin.inputs['Emission Color'].default_value = shader.inputs['Color'].default_value
+    thin.inputs['Emission Strength'].default_value = shader.inputs['Strength'].default_value
+    thin.inputs['Thin Wall'].default_value = True
+    tree.links.new(thin.outputs[0], output.inputs['Surface'])
+    thin_wall = measure('thin-wall-physical')
+    np.testing.assert_allclose([slab, thin_wall], physical, rtol=0.08)
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
+    mat.pt_emission_mode = 'AUTO'
     # A negative determinant flips triangle winding but not the emitting side of the shader.
     facing = tree.nodes.new('ShaderNodeNewGeometry')
     dark = tree.nodes.new('ShaderNodeEmission')
