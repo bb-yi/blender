@@ -16,6 +16,7 @@
 
 #include "BKE_camera.h"
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
@@ -309,8 +310,13 @@ void Instance::init(const int2 &output_res,
   const bool was_compiling = path_tracing.pipeline_pending();
   const bool path_tracing_ready = path_tracing.init();
   pt_preview_ended_ = was_compiling && path_tracing.enabled();
-  if (!path_tracing_ready && render) {
-    RE_engine_report(render, RPT_ERROR, info_.c_str());
+  if (!path_tracing_ready) {
+    if (render) {
+      RE_engine_report(render, RPT_ERROR, info_.c_str());
+    }
+    else if (is_viewport()) {
+      info_append_i18n("Falling back to Screen Trace in viewport");
+    }
   }
   sampling.init(scene);
   camera.init();
@@ -359,13 +365,17 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_hardware_shadows(), HARDWARE_SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
+  const bool use_probe_hwrt_shadows = raytracing.use_hardware_shadows();
+  const bool use_deferred_light_hwrt_shadows =
+      raytracing.use_hardware_shadows() && !path_tracing.enabled();
   loaded_shaders = ShaderGroups::NONE;
-  loaded_shaders |= shaders.static_shaders_load_async(shader_request);
+  loaded_shaders |= shaders.static_shaders_load_async(shader_request, use_probe_hwrt_shadows);
   loaded_shaders |= materials.default_materials_load_async();
 
   if (is_image_render) {
     /* Ensure all deferred shaders have been compiled to kick-start asynchronous specialization. */
-    loaded_shaders |= shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS);
+    loaded_shaders |= shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS,
+                                                        use_probe_hwrt_shadows);
   }
 
   if (loaded_shaders & DEFERRED_LIGHTING_SHADERS) {
@@ -375,12 +385,13 @@ void Instance::init(const int2 &output_res,
         shadows.get_data().ray_count,
         shadows.get_data().step_count,
         DeferredLayer::do_split_direct_indirect_radiance(*this),
-        DeferredLayer::do_merge_direct_indirect_eval(*this));
+        DeferredLayer::do_merge_direct_indirect_eval(*this),
+        use_deferred_light_hwrt_shadows);
     SET_FLAG_FROM_TEST(loaded_shaders, ready, DEFERRED_LIGHTING_SHADERS);
   }
 
   if (is_image_render) {
-    loaded_shaders |= shaders.static_shaders_wait_ready(shader_request);
+    loaded_shaders |= shaders.static_shaders_wait_ready(shader_request, use_probe_hwrt_shadows);
     loaded_shaders |= materials.default_materials_wait_ready();
   }
 
@@ -390,7 +401,8 @@ void Instance::init(const int2 &output_res,
   if (is_image_render && shaders.static_shaders_has_failed(shader_request)) {
     info_append_i18n("Error: Failed to compile EEVEE engine shaders");
   }
-  skip_render_ = !path_tracing_ready || !is_loaded(needed_shaders) || !film.is_valid_render_extent();
+  skip_render_ = (!path_tracing_ready && !is_viewport()) || !is_loaded(needed_shaders) ||
+                 !film.is_valid_render_extent();
   /* A disk cache hit takes only a few redraws. Avoid building a second scene and its
    * shadow acceleration structures for a preview that would not be presented. */
   if (path_tracing.pipeline_pending() && BLI_time_now_seconds() - pt_compile_start_ < 0.2) {
@@ -706,7 +718,8 @@ void Instance::end_sync()
     SET_FLAG_FROM_TEST(request_bits, use_sss, SUBSURFACE_SHADERS);
     SET_FLAG_FROM_TEST(request_bits, use_volume, VOLUME_EVAL_SHADERS);
     SET_FLAG_FROM_TEST(request_bits,
-                       use_volume && raytracing.use_hardware_shadows(),
+                       use_volume && raytracing.use_hardware_shadows() &&
+                           volume.use_raster_volume(),
                        VOLUME_HWRT_SHADERS);
     loaded_shaders |= shaders.static_shaders_load_async(request_bits);
     needed_shaders |= request_bits;
@@ -803,6 +816,7 @@ void Instance::end_sync()
     SET_FLAG_FROM_TEST(draw_context, is_playback, DRAW_CONTEXT_PLAYBACK);
     SET_FLAG_FROM_TEST(draw_context, is_navigating, DRAW_CONTEXT_NAVIGATING);
     SET_FLAG_FROM_TEST(draw_context, pipelines.needs_pt_colors, DRAW_CONTEXT_PT_COMPONENTS);
+    SET_FLAG_FROM_TEST(draw_context, path_tracing.enabled(), DRAW_CONTEXT_PATH_TRACING);
     if (assign_if_different(pipelines.data.draw_context, draw_context) && is_viewport()) {
       sampling.reset();
     }
@@ -960,6 +974,34 @@ void Instance::render_sample()
   motion_blur.step();
 }
 
+static bool eevee_cycles_view_layer_bool(const ViewLayer *view_layer, const char *prop_name)
+{
+  if (view_layer == nullptr) {
+    return false;
+  }
+  const IDProperty *roots[2] = {view_layer->system_properties, view_layer->id_properties};
+  for (const IDProperty *root : roots) {
+    if (root == nullptr || root->type != IDP_GROUP) {
+      continue;
+    }
+    const IDProperty *cycles = IDP_GetPropertyFromGroup(root, "cycles");
+    if (cycles == nullptr || cycles->type != IDP_GROUP) {
+      continue;
+    }
+    const IDProperty *prop = IDP_GetPropertyFromGroup(cycles, prop_name);
+    if (prop == nullptr) {
+      continue;
+    }
+    if (prop->type == IDP_BOOLEAN) {
+      return IDP_bool_get(prop);
+    }
+    if (prop->type == IDP_INT) {
+      return IDP_int_get(prop) != 0;
+    }
+  }
+  return false;
+}
+
 void Instance::render_read_result(RenderLayer *render_layer, const char *view_name)
 {
   ScopedTelemetrySample telemetry_sample(telemetry, TelemetryStageId::ReadResult);
@@ -1095,6 +1137,57 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
       BLI_mutex_lock(&render->update_render_passes_mutex);
       RE_pass_set_buffer_data(rp, result);
       BLI_mutex_unlock(&render->update_render_passes_mutex);
+    }
+  }
+
+  /* Zero-fill Cycles-authored compatibility passes so compositor pass-merge graphs never fall back
+   * to grey/white (0.8) group-input defaults when rendering with EEVEE. */
+  const char *zero_compat_passes[] = {
+      (view_layer->passflag & SCE_PASS_DIFFUSE_INDIRECT) ? RE_PASSNAME_DIFFUSE_INDIRECT : nullptr,
+      (view_layer->passflag & SCE_PASS_GLOSSY_INDIRECT) ? RE_PASSNAME_GLOSSY_INDIRECT : nullptr,
+      (view_layer->passflag & SCE_PASS_TRANSM_DIRECT) ? RE_PASSNAME_TRANSM_DIRECT : nullptr,
+      (view_layer->passflag & SCE_PASS_TRANSM_INDIRECT) ? RE_PASSNAME_TRANSM_INDIRECT : nullptr,
+      (view_layer->passflag & SCE_PASS_TRANSM_COLOR) ? RE_PASSNAME_TRANSM_COLOR : nullptr,
+      (view_layer->passflag & SCE_PASS_SUBSURFACE_DIRECT) ? RE_PASSNAME_SUBSURFACE_DIRECT :
+                                                            nullptr,
+      (view_layer->passflag & SCE_PASS_SUBSURFACE_INDIRECT) ? RE_PASSNAME_SUBSURFACE_INDIRECT :
+                                                              nullptr,
+      (view_layer->passflag & SCE_PASS_SUBSURFACE_COLOR) ? RE_PASSNAME_SUBSURFACE_COLOR : nullptr,
+      eevee_cycles_view_layer_bool(view_layer, "use_pass_volume_indirect") ? "Volume Indirect" :
+                                                                             nullptr,
+  };
+  for (const char *compat_name : zero_compat_passes) {
+    if (compat_name == nullptr) {
+      continue;
+    }
+    if (RenderPass *rp = RE_pass_find_by_name(render_layer, compat_name, view_name)) {
+      if (rp->ibuf && rp->ibuf->float_data_for_write()) {
+        memset(rp->ibuf->float_data_for_write(),
+               0,
+               sizeof(float) * size_t(rp->channels) * size_t(rp->rectx) * size_t(rp->recty));
+      }
+    }
+  }
+
+  /* Populate Cycles denoising albedo alias from EEVEE's denoising diffuse albedo pass. */
+  if (eevee_cycles_view_layer_bool(view_layer, "denoising_store_passes")) {
+    if (RenderPass *rp = RE_pass_find_by_name(render_layer, "Denoising Albedo", view_name)) {
+      const double readback_start_time = record_readbacks ? BLI_time_now_seconds() : 0.0;
+      float *result = film.read_pass(EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO, 0);
+      if (result) {
+        record_readback(TelemetryPassReadbackType::RenderPass,
+                        "Denoising Albedo",
+                        rp,
+                        readback_start_time);
+        BLI_mutex_lock(&render->update_render_passes_mutex);
+        RE_pass_set_buffer_data(rp, result);
+        BLI_mutex_unlock(&render->update_render_passes_mutex);
+      }
+      else if (rp->ibuf && rp->ibuf->float_data_for_write()) {
+        memset(rp->ibuf->float_data_for_write(),
+               0,
+               sizeof(float) * size_t(rp->channels) * size_t(rp->rectx) * size_t(rp->recty));
+      }
     }
   }
 
@@ -1489,10 +1582,26 @@ void Instance::update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view
   CHECK_PASS_LEGACY(POSITION, SOCK_VECTOR, 3, "XYZ");
   CHECK_PASS_LEGACY(VECTOR, SOCK_VECTOR, 4, "XYZW");
   CHECK_PASS_LEGACY(DIFFUSE_DIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(DIFFUSE_INDIRECT, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_LEGACY(DIFFUSE_COLOR, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_LEGACY(GLOSSY_DIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(GLOSSY_INDIRECT, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_LEGACY(GLOSSY_COLOR, SOCK_RGBA, 3, "RGB");
-  CHECK_PASS_EEVEE(VOLUME_LIGHT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(TRANSM_DIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(TRANSM_INDIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(TRANSM_COLOR, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(SUBSURFACE_DIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(SUBSURFACE_INDIRECT, SOCK_RGBA, 3, "RGB");
+  CHECK_PASS_LEGACY(SUBSURFACE_COLOR, SOCK_RGBA, 3, "RGB");
+  const bool cycles_vol_direct = eevee_cycles_view_layer_bool(view_layer,
+                                                              "use_pass_volume_direct");
+  if ((view_layer->eevee.render_passes & EEVEE_RENDER_PASS_VOLUME_LIGHT) || cycles_vol_direct) {
+    RE_engine_register_pass(
+        engine, scene, view_layer, RE_PASSNAME_VOLUME_LIGHT, 3, "RGB", SOCK_RGBA);
+  }
+  if (eevee_cycles_view_layer_bool(view_layer, "use_pass_volume_indirect")) {
+    RE_engine_register_pass(engine, scene, view_layer, "Volume Indirect", 3, "RGB", SOCK_RGBA);
+  }
   CHECK_PASS_LEGACY(EMIT, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_LEGACY(ENVIRONMENT, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_LEGACY(SHADOW, SOCK_RGBA, 3, "RGB");
@@ -1506,6 +1615,15 @@ void Instance::update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view
   CHECK_PASS_DENOISING(DENOISING_ROUGHNESS, SOCK_FLOAT, 1, "X");
   CHECK_PASS_DENOISING(DENOISING_DIFFUSE_ALBEDO, SOCK_RGBA, 3, "RGB");
   CHECK_PASS_DENOISING(DENOISING_SPECULAR_ALBEDO, SOCK_RGBA, 3, "RGB");
+  if (eevee_cycles_view_layer_bool(view_layer, "denoising_store_passes")) {
+    RE_engine_register_pass(engine, scene, view_layer, "Denoising Albedo", 3, "RGB", SOCK_RGBA);
+    if ((view_layer->eevee.denoising_pass_flags & EEVEE_DENOISING_PASS_STORE) == 0) {
+      RE_engine_register_pass(
+          engine, scene, view_layer, RE_PASSNAME_DENOISING_NORMAL, 3, "XYZ", SOCK_VECTOR);
+      RE_engine_register_pass(
+          engine, scene, view_layer, RE_PASSNAME_DENOISING_SPECULAR_ALBEDO, 3, "RGB", SOCK_RGBA);
+    }
+  }
 
   for (ViewLayerAOV &aov : view_layer->aovs) {
     if ((aov.flag & AOV_CONFLICT) != 0) {

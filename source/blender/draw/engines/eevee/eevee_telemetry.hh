@@ -313,6 +313,12 @@ struct TelemetryFrameRecord {
   double total_gpu_ms = 0.0;
   bool has_gpu_timings = false;
   bool gpu_timings_strict = false;
+  bool has_cross_engine_gpu = false;
+  double gpu_total_viewport_ms = 0.0;
+  double gpu_eevee_ms = 0.0;
+  double gpu_overlay_ms = 0.0;
+  double gpu_compositor_ms = 0.0;
+  double gpu_gpencil_ms = 0.0;
   std::string pt_backend;
   std::string pt_denoiser;
   std::string pt_res_scale;
@@ -354,6 +360,7 @@ struct TelemetrySourceState {
   /* Text is kept per source so a paused viewport never reads another source's Scene-level writer. */
   std::string last_published_viewport_summary;
   std::string last_published_viewport_report;
+  double last_outliner_notify_time = 0.0;
   std::array<Vector<TelemetryFrameRecord>, int(TelemetryRuntimeMode::Count)> history;
   std::array<TelemetryFrameRecord, int(TelemetryRuntimeMode::Count)> last_records = {};
   std::array<bool, int(TelemetryRuntimeMode::Count)> has_last_record = {};

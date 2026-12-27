@@ -145,7 +145,7 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
       result.position = origin;
       result.geometric = dot(gn, dir) < 0.0f ? -gn : gn;
       result.normal = dot(result.geometric, sn) < 0.0f ? -sn : sn;
-      result.color = weight;
+      result.color = pt_safe_rgb(weight);
       return result;
     }
     weight *= alpha;

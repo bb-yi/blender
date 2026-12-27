@@ -7,6 +7,7 @@ options.use_hardware_shadows = False
 eevee.hardware_raytracing_shadow_samples = 2
 eevee.hardware_raytracing_shadow_color_intensity = 0.5
 eevee.hardware_raytracing_shadow_transparency = 0.5
+eevee.use_pathtracing_cycles_alignment = True
 options.resolution_scale = '2'
 options.trace_max_roughness = 0.5
 options.screen_trace_quality = 0.25

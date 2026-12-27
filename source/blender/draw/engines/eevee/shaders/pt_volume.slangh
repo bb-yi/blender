@@ -19,14 +19,11 @@ struct VolumeGridRecord {
 [[vk::binding(36)]] StructuredBuffer<VolumeGridRecord> volume_grid_buf;
 [[vk::binding(38)]] Sampler3D vol_brick_atlas; /* RGBA16F: R=density, G=flame, B=temp, A=soot */
 [[vk::binding(39)]] Sampler3D vol_indirection; /* RGBA32F: R=brick_id, G=sigma_t_max, B=emit_max, A=valid */
-[[vk::binding(40)]] Sampler3D vol_lpv_sh_r;
-[[vk::binding(41)]] Sampler3D vol_lpv_sh_g;
-[[vk::binding(42)]] Sampler3D vol_lpv_sh_b;
 [[vk::binding(43)]] Sampler3D vol_vel_atlas;   /* RGBA16F: xyz=velocity */
 
 float3 pt_blackbody_planck_d65(float temp_k)
 {
-  if (temp_k <= 400.0f) {
+  if (isnan(temp_k) || isinf(temp_k) || temp_k <= 400.0f) {
     return float3(0.0f, 0.0f, 0.0f);
   }
   const float t = clamp(temp_k, 400.0f, 12000.0f);
@@ -46,7 +43,7 @@ float pt_phase_dual_hg(float cos_theta, float g1, float g2, float blend)
 
 float3 pt_sample_dual_hg(float3 dir, float g1, float g2, float blend, inout PtRng rng)
 {
-  float g = (rng.next() < blend) ? g2 : g1;
+  float g = clamp((rng.next() < blend) ? g2 : g1, -0.99f, 0.99f);
   float cos_t;
   if (abs(g) < 1e-3f) {
     cos_t = 1.0f - 2.0f * rng.next();
@@ -193,7 +190,7 @@ float3 pt_eval_vdb_direct_nee(float3 x_vol,
     float3 str = pt_trace_shadow_trans(x_vol, sky_wi, 1.0e20f, 1e-3f, false);
     total += str * pt.background.rgb;
   }
-  return total;
+  return pt_safe_rgb(total);
 }
 
 /* Sigg & Hadwiger 8-tap 硬件三次 B 样条 (C² 连续，适配 12³ pad=2 砖块，严格不串砖) */
@@ -317,8 +314,12 @@ float3 pt_eval_vdb_grad_normal(VolumeGridRecord vg, float3 pg, float3 fallback_n
   return (dot(grad_w, grad_w) > 1e-8f) ? pt_safe_normalize(-grad_w, fallback_n) : fallback_n;
 }
 
-void pt_eval_vdb_props(
-    VolumeGridRecord vg, float4 vox, out float3 out_ss, out float3 out_sa, out float3 out_emit)
+void pt_eval_vdb_props(VolumeGridRecord vg,
+                       float4 vox,
+                       bool is_primary_ray,
+                       out float3 out_ss,
+                       out float3 out_sa,
+                       out float3 out_emit)
 {
   float4 safe_vox = float4(
       (isnan(vox.x) || isinf(vox.x)) ? 0.0f : max(vox.x, 0.0f),
@@ -345,6 +346,9 @@ void pt_eval_vdb_props(
   }
   float emit_mask = ((vg.link_pad.z & 1u) != 0u) ? flame : max(density, flame);
   out_emit = vg.emission_bb.rgb * emit_mask + bb;
+  if (!is_primary_ray && (vg.link_pad.z & PT_VDB_FLAG_EMIT_CAMERA_ONLY) != 0u) {
+    out_emit = float3(0.0f, 0.0f, 0.0f);
+  }
   if (any(isnan(out_ss)) || any(isinf(out_ss))) out_ss = float3(0.0f, 0.0f, 0.0f);
   if (any(isnan(out_sa)) || any(isinf(out_sa))) out_sa = float3(0.0f, 0.0f, 0.0f);
   if (any(isnan(out_emit)) || any(isinf(out_emit))) out_emit = float3(0.0f, 0.0f, 0.0f);
@@ -400,6 +404,7 @@ bool pt_intersect_grid_box(VolumeGridRecord vg,
   return true;
 }
 
+[noinline]
 float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, inout PtRng rng)
 {
   uint gcnt = min(pt.vol_lpv_dims_count.w, 16u);
@@ -441,7 +446,7 @@ float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, in
             if (t_rt >= t_brick_exit) break;
             float4 vox = pt_sample_vdb_brick_fast(vg, ro_g + rd_g * t_rt);
             float3 ss, sa, em;
-            pt_eval_vdb_props(vg, vox, ss, sa, em);
+            pt_eval_vdb_props(vg, vox, false, ss, sa, em);
             tr *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - (ss + sa) / sig_maj);
             const float tr_cut = ((pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u) ? 0.005f : 0.02f;
             if (pt_max3(tr) < tr_cut) {
@@ -542,16 +547,22 @@ void pt_integrate_vdb_single_span(uint gi,
     if (b.x >= 0 && b.y >= 0 && b.z >= 0 && b.x < b_dims.x && b.y < b_dims.y && b.z < b_dims.z) {
       float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
       float sig_maj = max(ind.y, 0.0f);
-      float em_maj = max(ind.z, 0.0f);
+      float em_maj = (!is_primary_ray && (vg.link_pad.z & PT_VDB_FLAG_EMIT_CAMERA_ONLY) != 0u) ?
+                         0.0f :
+                         max(ind.z, 0.0f);
 
       if (is_primary_ray && eval_lighting) {
         if (ind.w > 0.5f && (sig_maj > 1e-5f || em_maj > 1e-5f)) {
           float span_t = t_brick_exit - t_cur;
           if (span_t > 1e-6f) {
             const bool is_ref_v = (pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u;
+            const float step_quality = clamp(float(pt.pt_tuning.w) * 0.5f, 0.5f, 4.0f);
             float opt_dt = (sig_maj > 1e-4f) ? ((is_ref_v ? 0.15f : 0.25f) / sig_maj) : vox_dt;
-            float step_target = clamp(min(vox_dt * 0.5f, opt_dt), vox_dt * 0.0625f, vox_dt * 0.5f);
-            int n_steps = clamp(int(ceil(span_t / step_target)), 1, is_ref_v ? 96 : 32);
+            float step_target = clamp(min(vox_dt * 0.5f, opt_dt) / step_quality,
+                                      vox_dt * 0.03125f,
+                                      vox_dt * 0.5f);
+            int max_steps = int((is_ref_v ? 96.0f : 32.0f) * min(step_quality, 2.0f));
+            int n_steps = clamp(int(ceil(span_t / step_target)), 1, max_steps);
             float dt = span_t / float(n_steps);
             for (int k = 0; k < n_steps; k++) {
               float t_s = t_cur + (float(k) + rng.next()) * dt;
@@ -560,7 +571,7 @@ void pt_integrate_vdb_single_span(uint gi,
               float4 vox = is_ref_v ? pt_sample_vdb_brick_smooth(vg, pg, rng, vel_l) :
                                       pt_sample_vdb_brick_fast(vg, pg);
               float3 ss, sa, em;
-              pt_eval_vdb_props(vg, vox, ss, sa, em);
+              pt_eval_vdb_props(vg, vox, true, ss, sa, em);
               float3 st = ss + sa;
               float3 step_tr = exp(-st * dt);
               float3 ext_f = float3(
@@ -628,7 +639,7 @@ void pt_integrate_vdb_single_span(uint gi,
             float3 pg = ro_g + rd_g * t_dt;
             float4 vox = pt_sample_vdb_brick_fast(vg, pg);
             float3 ss, sa, em;
-            pt_eval_vdb_props(vg, vox, ss, sa, em);
+            pt_eval_vdb_props(vg, vox, is_primary_ray, ss, sa, em);
             float3 st = ss + sa;
 
             if (pt_max3(em) > 1e-5f) {
@@ -714,10 +725,13 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
       t_step_exit = min(t_step_exit, max(t_ex_k, t_cur + 1e-4f));
 
       float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
-      if (ind.w > 0.5f && (ind.y > 1e-5f || ind.z > 1e-5f)) {
+      float vg_em_maj = (!is_primary_ray && (vg.link_pad.z & PT_VDB_FLAG_EMIT_CAMERA_ONLY) != 0u) ?
+                            0.0f :
+                            max(ind.z, 0.0f);
+      if (ind.w > 0.5f && (ind.y > 1e-5f || vg_em_maj > 1e-5f)) {
         active_mask |= (1u << ai);
         sig_maj_sum += max(ind.y, 0.0f);
-        em_maj_sum += max(ind.z, 0.0f);
+        em_maj_sum += vg_em_maj;
       }
     }
 
@@ -755,7 +769,7 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
                              pt_sample_vdb_brick_smooth(vg, pg, rng, vel_l) :
                              pt_sample_vdb_brick_fast(vg, pg);
             float3 ssk, sak, emk;
-            pt_eval_vdb_props(vg, vox, ssk, sak, emk);
+            pt_eval_vdb_props(vg, vox, true, ssk, sak, emk);
             ss += ssk;
             sa += sak;
             em += emk;
@@ -851,7 +865,7 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
             float3 rd_g = vg.w2g_c0.xyz * rd.x + vg.w2g_c1.xyz * rd.y + vg.w2g_c2.xyz * rd.z;
             float4 vox = pt_sample_vdb_brick_fast(vg, ro_g + rd_g * t_dt);
             float3 ssk, sak, emk;
-            pt_eval_vdb_props(vg, vox, ssk, sak, emk);
+            pt_eval_vdb_props(vg, vox, is_primary_ray, ssk, sak, emk);
             ss += ssk;
             sa += sak;
             em += emk;
@@ -897,6 +911,7 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
   }
 }
 
+[noinline]
 PtVolumeOut pt_integrate_vdb_segment(float3 ro,
                                      float3 rd,
                                      float max_dist,
@@ -918,6 +933,9 @@ PtVolumeOut pt_integrate_vdb_segment(float3 ro,
   uint hit_cnt = 0u;
   for (uint gi = 0u; gi < gcnt; gi++) {
     VolumeGridRecord vg = volume_grid_buf[gi];
+    if (is_primary_ray && (vg.link_pad.z & PT_VDB_FLAG_HIDE_CAMERA) != 0u) {
+      continue;
+    }
     float t0, t1;
     float3 ro_g, rd_g;
     if (pt_intersect_grid_box(vg, ro, rd, max_dist, t0, t1, ro_g, rd_g)) {
@@ -1061,20 +1079,25 @@ PtVolumeOut pt_integrate_vdb_segment(float3 ro,
     }
   }
 
+  out_v.inscatter = pt_safe_rgb(out_v.inscatter);
+  out_v.transmittance = saturate(pt_safe_vec3(out_v.transmittance, float3(1.0f, 1.0f, 1.0f)));
   float mean_tr = (out_v.transmittance.x + out_v.transmittance.y + out_v.transmittance.z) * (1.0f / 3.0f);
   out_v.opacity_w = saturate(1.0f - mean_tr);
   if (is_primary_ray && wrs.sum_t_w > 1e-5f) {
     out_v.has_guide = true;
-    out_v.expected_t = wrs.sum_t_val / wrs.sum_t_w;
-    out_v.guide_albedo = saturate(wrs.sum_alb_w / wrs.sum_t_w);
+    out_v.expected_t = pt_safe_float(wrs.sum_t_val / wrs.sum_t_w, 0.0f);
+    out_v.guide_albedo = saturate(pt_safe_rgb(wrs.sum_alb_w / wrs.sum_t_w));
     out_v.prev_world_pt = ro + rd * out_v.expected_t;
     if (wrs.best_gi < gcnt) {
       VolumeGridRecord dvg = volume_grid_buf[wrs.best_gi];
-      out_v.guide_normal = pt_eval_vdb_grad_normal(dvg, wrs.best_gi_pg, -rd);
-      float3 vel_l = pt_sample_vdb_vel(dvg, wrs.best_gi_pg);
+      out_v.guide_normal = pt_safe_normalize(
+          pt_safe_vec3(pt_eval_vdb_grad_normal(dvg, wrs.best_gi_pg, -rd), -rd), -rd);
+      float3 vel_l = pt_safe_vec3(pt_sample_vdb_vel(dvg, wrs.best_gi_pg));
       float3 pg_prev = wrs.best_gi_pg - vel_l * dvg.phase_soot.w;
-      out_v.prev_world_pt = pt_mul_mat4(
-          dvg.g2pw_c0, dvg.g2pw_c1, dvg.g2pw_c2, dvg.g2pw_c3, float4(pg_prev, 1.0f)).xyz;
+      out_v.prev_world_pt = pt_safe_vec3(
+          pt_mul_mat4(dvg.g2pw_c0, dvg.g2pw_c1, dvg.g2pw_c2, dvg.g2pw_c3, float4(pg_prev, 1.0f))
+              .xyz,
+          ro + rd * out_v.expected_t);
     }
   }
   return out_v;

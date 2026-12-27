@@ -25,6 +25,7 @@
 
 namespace blender {
 struct Light;
+struct Material;
 }
 
 namespace blender::eevee {
@@ -196,15 +197,7 @@ enum eShaderType {
   RAY_GENERATE,
   RAY_TILE_CLASSIFY,
   RAY_TILE_COMPACT,
-  RAY_HIT_EVAL_PREFIX,
-  RAY_SHADOW_TINT_BOUNDS,
-  RAY_SHADOW_TINT_DISPATCH,
-  RAY_SHADOW_TINT_COUNT,
-  RAY_SHADOW_TINT_COMPACT,
-  RAY_SHADOW_TINT_RESOLVE,
   RAY_FORWARD_RECEIVERS,
-  RAY_MATERIAL_SHADOW_INDEX,
-  RAY_MATERIAL_SHADOW_INDEX_INDIRECT,
   RAY_MATERIAL_SHADOW_COPY,
   RAY_RECEIVER_MASK,
   RAY_TRACE_FALLBACK,
@@ -355,7 +348,8 @@ class ShaderModule {
                        int shadow_ray_count,
                        int shadow_ray_step_count,
                        bool use_split_indirect,
-                       bool use_lightprobe_eval)
+                       bool use_lightprobe_eval,
+                       bool use_hardware_rt_shadows)
     {
       BLI_assert(render_buffers_shadow_id >= -1);
       BLI_assert(shadow_ray_count >= 1 && shadow_ray_count <= 4);
@@ -366,6 +360,7 @@ class ShaderModule {
       hash_value_ = (hash_value_ << 4) | (shadow_ray_step_count - 1);
       hash_value_ = (hash_value_ << 1) | uint64_t(use_split_indirect);
       hash_value_ = (hash_value_ << 1) | uint64_t(use_lightprobe_eval);
+      hash_value_ = (hash_value_ << 1) | uint64_t(use_hardware_rt_shadows);
     }
 
     uint64_t hash() const
@@ -379,8 +374,29 @@ class ShaderModule {
     }
   };
 
+  class ProbePipelineKey {
+   private:
+    uint64_t hash_value_;
+
+   public:
+    ProbePipelineKey(eShaderType shader, bool use_hardware_rt_shadows)
+        : hash_value_((uint64_t(shader) << 1) | uint64_t(use_hardware_rt_shadows))
+    {
+    }
+
+    uint64_t hash() const
+    {
+      return hash_value_;
+    }
+
+    bool operator==(const ProbePipelineKey &k) const
+    {
+      return hash_value_ == k.hash_value_;
+    }
+  };
+
   Map<SpecializationsKey, Vector<AsyncSpecializationHandle>> specialization_handles_;
-  Map<eShaderType, AsyncSpecializationHandle> probe_pipeline_handles_;
+  Map<ProbePipelineKey, AsyncSpecializationHandle> probe_pipeline_handles_;
 
   static gpu::StaticShaderCache<ShaderModule> &get_static_cache()
   {
@@ -394,15 +410,17 @@ class ShaderModule {
   ~ShaderModule();
 
   /* Trigger async compilation for the given shaders groups. */
-  ShaderGroups static_shaders_load_async(ShaderGroups request_bits)
+  ShaderGroups static_shaders_load_async(ShaderGroups request_bits,
+                                         bool use_hardware_rt_shadows = false)
   {
-    return static_shaders_load(request_bits, false);
+    return static_shaders_load(request_bits, false, use_hardware_rt_shadows);
   }
   /* Wait for async compilation to finish for the given shaders groups.
    * If shaders are not scheduled to async compile, this will do blocking compilation. */
-  ShaderGroups static_shaders_wait_ready(ShaderGroups request_bits)
+  ShaderGroups static_shaders_wait_ready(ShaderGroups request_bits,
+                                         bool use_hardware_rt_shadows = false)
   {
-    return static_shaders_load(request_bits, true);
+    return static_shaders_load(request_bits, true, use_hardware_rt_shadows);
   }
 
   bool static_shaders_has_failed(ShaderGroups request_bits);
@@ -412,7 +430,8 @@ class ShaderModule {
                                int shadow_ray_count,
                                int shadow_ray_step_count,
                                bool use_split_indirect,
-                               bool use_lightprobe_eval);
+                               bool use_lightprobe_eval,
+                               bool use_hardware_rt_shadows = false);
 
   struct MaterialShaderRequest {
     eMaterialPipeline pipeline_type = MAT_PIPE_DEFERRED;
@@ -460,9 +479,16 @@ class ShaderModule {
 
  private:
   const char *static_shader_create_info_name_get(eShaderType shader_type);
-  ShaderGroups static_shaders_load(ShaderGroups request_bits, bool block_until_ready);
+  ShaderGroups static_shaders_load(ShaderGroups request_bits,
+                                   bool block_until_ready,
+                                   bool use_hardware_rt_shadows);
   void material_create_info_pipelines_amend(eMaterialGeometry geometry_type,
                                             eMaterialPipeline pipeline_type,
+                                            eMaterialProbe probe_capture,
+                                            const blender::Material *blender_mat,
+                                            bool outline_shell,
+                                            bool stencil_writer_surface,
+                                            bool use_transparency,
                                             gpu::shader::ShaderCreateInfo &r_info);
 };
 

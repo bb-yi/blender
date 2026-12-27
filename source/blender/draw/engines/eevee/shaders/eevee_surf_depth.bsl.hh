@@ -29,19 +29,8 @@ float4 closure_to_rgba_depth(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
 
 namespace eevee {
 
-bool planar_shadow_quad_is_clipped(KernelGlobals &kg, float clip_distance, float inv_w)
+bool planar_shadow_quad_is_clipped(KernelGlobals & /*kg*/, float /*clip_distance*/, float /*inv_w*/)
 {
-#ifdef MAT_PLANAR_EARLY_SHADOW_CLIP
-  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
-    /* The smooth varying divided by clip W is affine in window coordinates. Keep a
-     * quad-width margin on both sides of a derivative pair: visible lanes must keep
-     * their helper lanes for implicit texture LOD and bump derivatives. */
-    float distance = clip_distance * inv_w;
-    float margin = 2.0f * gpu_fwidth(distance) + 1.0e-7f;
-    return kg.material_shadow.material_shadow_phase != 0 && kg.material_shadow.is_enabled() &&
-           distance > margin;
-  }
-#endif
   return false;
 }
 

@@ -283,43 +283,28 @@ class RayTraceModule {
   bool has_hardware_raycast_ = false;
   bool has_forward_hardware_shadows_ = false;
   Set<gpu::Shader *> material_shadow_shaders_;
-  /* Only a scheduling hint for persistent pipeline passes. Hit lists never cross draws. */
-  Map<const PassMain *, int64_t> material_shadow_tile_pixels_;
-  int material_shadow_phase_ = 0;
   PassMain shell_geometry_ps_{"Shadow.ShellGeometry"};
   Framebuffer shell_geometry_fb_{"Shadow.ShellGeometry"};
-  draw::StorageScratchBuffer<HardwareShadowTintHit, 4> material_shadow_hits_{"Shadow.MaterialHits"};
-  draw::StorageScratchBuffer<uint, 4> material_shadow_heads_{"Shadow.MaterialHitIndex"};
-  draw::StorageArrayBuffer<uint, 4> material_shadow_count_{"Shadow.MaterialHitCount"};
-  draw::StorageArrayBuffer<HardwareShadowTintRay, 1> material_shadow_ray_{"Shadow.MaterialHitRay"};
-  Map<uint64_t, bool> material_shadow_zero_confirmed_;
-  size_t material_shadow_tint_count_ = 0;
-  static constexpr int kMaterialShadowAsyncSlots = 12;
-  draw::StorageArrayBuffer<uint, 4, true> material_shadow_async_count_[kMaterialShadowAsyncSlots] = {
-      {"Shadow.MaterialAsyncCount0"},
-      {"Shadow.MaterialAsyncCount1"},
-      {"Shadow.MaterialAsyncCount2"},
-      {"Shadow.MaterialAsyncCount3"},
-      {"Shadow.MaterialAsyncCount4"},
-      {"Shadow.MaterialAsyncCount5"},
-      {"Shadow.MaterialAsyncCount6"},
-      {"Shadow.MaterialAsyncCount7"},
-      {"Shadow.MaterialAsyncCount8"},
-      {"Shadow.MaterialAsyncCount9"},
-      {"Shadow.MaterialAsyncCount10"},
-      {"Shadow.MaterialAsyncCount11"}};
-  bool material_shadow_async_in_flight_[kMaterialShadowAsyncSlots] = {};
-  bool material_shadow_async_pending_flush_[kMaterialShadowAsyncSlots] = {};
-  uint64_t material_shadow_async_pass_[kMaterialShadowAsyncSlots] = {};
-  int material_shadow_async_cursor_ = 0;
-  void poll_async_material_shadow_counts();
+  static constexpr int kForwardHeaderAsyncSlots = 6;
+  draw::StorageArrayBuffer<uint, 4, true> forward_header_async_ring_[kForwardHeaderAsyncSlots] = {
+      {"Forward.HeaderAsync0"},
+      {"Forward.HeaderAsync1"},
+      {"Forward.HeaderAsync2"},
+      {"Forward.HeaderAsync3"},
+      {"Forward.HeaderAsync4"},
+      {"Forward.HeaderAsync5"}};
+  bool forward_header_async_in_flight_[kForwardHeaderAsyncSlots] = {};
+  bool forward_header_async_pending_flush_[kForwardHeaderAsyncSlots] = {};
+  int forward_header_async_cursor_ = 0;
+  int64_t forward_receiver_peak_ = 0;
+  void poll_async_forward_headers();
   struct PTForwardBindings {
     gpu::TopLevelAS *tlas = nullptr;
     gpu::StorageBuf *instances = nullptr;
     gpu::StorageBuf *primitives = nullptr;
     gpu::StorageBuf *tri_aux = nullptr;
     gpu::StorageBuf *materials = nullptr;
-    gpu::StorageBuf *shadow_replay_map = nullptr;
+    gpu::StorageBuf *surface_samples = nullptr;
     gpu::StorageBuf *shadow_alpha = nullptr;
     uint32_t shadow_geometry_flags = 0u;
   } pt_forward_bindings_;
@@ -329,7 +314,6 @@ class RayTraceModule {
   draw::StorageScratchBuffer<uint, 4> forward_receiver_words_{"Forward.ShadowReceivers"};
   draw::StorageArrayBuffer<uint, 8> forward_receiver_header_{"Forward.ShadowReceiverHeader"};
   Texture forward_visibility_dummy_{"Forward.ShadowDummy"};
-  Texture forward_header_dummy_{"Forward.HeaderDummy"};
   gpu::Texture *forward_visibility_ref_ = nullptr;
   gpu::Texture *forward_overlap_ref_ = nullptr;
   Texture forward_overlap_tx_{"Forward.ShadowOverlap"};
@@ -341,6 +325,7 @@ class RayTraceModule {
   Texture hardware_shadow_visibility_tx_ = {"hardware_shadow_visibility_tx"};
   Texture hardware_shadow_overlap_tx_ = {"hardware_shadow_overlap_tx"};
   bool hardware_shadow_ready_ = false;
+  bool prev_hwrt_nav_throttled_ = false;
   struct ForwardShadowReceivers {
     TextureFromPool normal = {"hwrt_hit_normal"};
     TextureFromPool world_position = {"hwrt_hit_world_position"};
@@ -349,83 +334,6 @@ class RayTraceModule {
     bool shadows_valid = false;
   };
   ForwardShadowReceivers forward_hit_;
-  draw::PassSimple hit_eval_prefix_ps_ = {"Trace.HitEvalPrefix"};
-  draw::PassSimple hit_eval_ps_ = {"Trace.HitEval"};
-  draw::StorageArrayBuffer<uint, 64, true> hit_eval_count_buf_ = {"hit_eval_count_buf"};
-  draw::StorageArrayBuffer<uint, 64, true> hit_eval_offset_buf_ = {"hit_eval_offset_buf"};
-  draw::StorageArrayBuffer<uint, 64, true> hit_eval_cursor_buf_ = {"hit_eval_cursor_buf"};
-  draw::StorageArrayBuffer<DrawCommandArray, 16, true> hit_eval_indirect_buf_ = {
-      "hit_eval_indirect_buf"};
-  draw::Framebuffer hit_eval_fb_ = {"Trace.HitEvalFB"};
-
-  draw::StorageScratchBuffer<HardwareShadowTintHit, 1024> shadow_tint_hits_ = {
-      "shadow_tint_hits"};
-  draw::StorageScratchBuffer<HardwareShadowTintRay, 1024> shadow_tint_rays_ = {
-      "shadow_tint_rays"};
-  draw::StorageArrayBuffer<uint, 4, true> shadow_tint_count_ = {"shadow_tint_count"};
-  draw::StorageScratchBuffer<HardwareShadowTintHit, 1024> shadow_tint_batch_hits_ = {
-      "shadow_tint_batch_hits"};
-  draw::StorageScratchBuffer<HardwareShadowTintRay, 1024> shadow_tint_batch_rays_ = {
-      "shadow_tint_batch_rays"};
-  draw::StorageArrayBuffer<uint, 4, true> shadow_tint_batch_count_ = {"shadow_tint_batch_count"};
-  gpu::StorageBuf *shadow_tint_replay_hits_ = nullptr;
-  gpu::StorageBuf *shadow_tint_replay_rays_ = nullptr;
-  gpu::StorageBuf *shadow_tint_replay_count_ = nullptr;
-  draw::StorageScratchBuffer<uint, 1024> shadow_tint_order_ = {"shadow_tint_order"};
-  draw::StorageArrayBuffer<uint2, 64> shadow_tint_entries_ = {"shadow_tint_entries"};
-  DispatchIndirectBuf shadow_tint_hit_dispatch_ = {"Shadow.TintHitDispatch"};
-  DispatchIndirectBuf shadow_tint_resolve_dispatch_ = {"Shadow.TintResolveDispatch"};
-  static constexpr int kShadowTintOverflowMaxTiles = 128;
-  draw::StorageArrayBuffer<uint, kShadowTintOverflowMaxTiles, true> shadow_tint_tile_overflow_ = {
-      "Shadow.TintTileOverflow"};
-  draw::StorageArrayBuffer<uint, kShadowTintOverflowMaxTiles, true> shadow_tint_overflow_ring_[6] = {
-      {"Shadow.TintOverflowRing0"},
-      {"Shadow.TintOverflowRing1"},
-      {"Shadow.TintOverflowRing2"},
-      {"Shadow.TintOverflowRing3"},
-      {"Shadow.TintOverflowRing4"},
-      {"Shadow.TintOverflowRing5"}};
-  bool shadow_tint_overflow_in_flight_[6] = {};
-  bool shadow_tint_overflow_pending_flush_[6] = {};
-  int shadow_tint_overflow_cursor_ = 0;
-  int shadow_tint_force_sync_frames_ = 0;
-  void poll_async_shadow_tint_overflows();
-  draw::StorageArrayBuffer<uint, 4, true> volume_shadow_overflow_ring_[6] = {
-      {"Shadow.VolumeOverflowRing0"},
-      {"Shadow.VolumeOverflowRing1"},
-      {"Shadow.VolumeOverflowRing2"},
-      {"Shadow.VolumeOverflowRing3"},
-      {"Shadow.VolumeOverflowRing4"},
-      {"Shadow.VolumeOverflowRing5"}};
-  bool volume_shadow_overflow_in_flight_[6] = {};
-  bool volume_shadow_overflow_pending_flush_[6] = {};
-  int volume_shadow_overflow_cursor_ = 0;
-  int volume_shadow_force_sync_frames_ = 0;
-  uint volume_shadow_hit_capacity_ = 65536u;
-  Map<uint64_t, bool> volume_shadow_indirect_confirmed_;
-  void poll_async_volume_shadow_overflows();
-  draw::StorageArrayBuffer<int4, 1, true> shadow_tint_bounds_buf_ = {"Shadow.TintBounds"};
-  draw::StorageArrayBuffer<uint, 4, true> shadow_tint_bounds_overflow_ = {
-      "Shadow.TintBoundsOverflow"};
-  draw::PassSimple shadow_tint_dispatch_ps_ = {"Shadow.TintDispatch"};
-  draw::PassSimple shadow_tint_count_ps_ = {"Shadow.TintCount"};
-  draw::PassSimple shadow_tint_compact_ps_ = {"Shadow.TintCompact"};
-  draw::PassSimple shadow_tint_resolve_ps_ = {"Shadow.TintResolve"};
-
-  Texture shadow_tint_overlap_dummy_ = {"Shadow.TintOverlapDummy"};
-  void evaluate_shadow_tint(View &view,
-                            gpu::Texture *depth,
-                            gpu::Texture *visibility,
-                            int2 full_extent,
-                            Span<int> entries,
-                            const GPUHardwareRaytraceShadowTintCapture &capture,
-                            int layer,
-                            float saturation,
-                            int tile_index = -1,
-                            bool reuse_passes = false,
-                            gpu::Texture *overlap = nullptr,
-                            bool use_indirect_bounds = false,
-                            gpu::StorageBuf **overflow_buf = nullptr);
 
  public:
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};
@@ -457,7 +365,6 @@ class RayTraceModule {
   template<typename Pass>
   void submit_material_pass(Pass &pass, View &view, bool depth_test = true, uint64_t pass_key = 0);
   void bind_hardware_material_scene(PassMain::Sub &pass, GPUMaterial *material);
-  void bind_hardware_shadow_replay(PassSimple &pass);
   void flush_async_readbacks();
   void submit_volume_scatter_pass(View &view, PassSimple &pass, int3 grid_size, int depth_start = 0);
   template<typename Pass> void bind_hardware_scene(Pass &pass, bool use_shadows)
@@ -467,7 +374,7 @@ class RayTraceModule {
     pass.bind_ssbo("pt_primitive_buf", &pt_forward_bindings_.primitives);
     pass.bind_ssbo("pt_tri_aux_buf", &pt_forward_bindings_.tri_aux);
     pass.bind_ssbo("pt_material_buf", &pt_forward_bindings_.materials);
-    pass.bind_ssbo("pt_shadow_replay_map", &pt_forward_bindings_.shadow_replay_map);
+    pass.bind_ssbo("pt_surface_samples", &pt_forward_bindings_.surface_samples);
     pass.bind_ssbo("pt_shadow_alpha_buf", &pt_forward_bindings_.shadow_alpha);
     if (use_shadows) {
       pass.push_constant("forward_shadow_options", &hardware_forward_shadow_options_);
@@ -499,7 +406,6 @@ class RayTraceModule {
                                bool from_prepass = false,
                                ForwardShadowReceivers *hit = nullptr,
                                bool batch_deferred_tiles = false,
-                               PassMain *pt_receivers = nullptr,
                                gpu::Texture *receiver_mask_tx = nullptr);
   void init();
 

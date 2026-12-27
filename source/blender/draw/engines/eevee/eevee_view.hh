@@ -85,6 +85,15 @@ class ShadingView {
 
   ~ShadingView() {};
 
+  bool is_enabled() const
+  {
+    return is_enabled_;
+  }
+  View &main_view()
+  {
+    return main_view_;
+  }
+
   void init();
 
   void sync();
@@ -159,6 +168,16 @@ class MainView {
     for (auto i : IndexRange(6)) {
       shading_views_[i].render();
     }
+  }
+
+  View &surface_eval_view()
+  {
+    for (auto i : IndexRange(6)) {
+      if (shading_views_[i].is_enabled()) {
+        return shading_views_[i].main_view();
+      }
+    }
+    return shading_views_0.main_view();
   }
 
   void render_dlss_guides(Film &film)

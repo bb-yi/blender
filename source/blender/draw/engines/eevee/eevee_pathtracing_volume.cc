@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,7 @@
 
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "GPU_context.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
 
@@ -180,6 +182,7 @@ struct CachedVdbSource {
   float3 mesh_lmax = float3(0.0f);
   uint64_t proc_hash = 0;
   bool proc_em_linked = false;
+  bool proc_em_camera_only = false;
 
   Vector<int3> active_brick_coords;
   Vector<float3> active_brick_max_dft;
@@ -207,8 +210,15 @@ PTVolumeSubsystem::~PTVolumeSubsystem()
   for (int i = 0; i < kRingSlots && !has_gpu_res; i++) {
     has_gpu_res |= (indirection_tx_[i] && indirection_tx_[i]->gpu_texture() != nullptr);
   }
-  if (has_gpu_res) {
+  if (has_gpu_res && GPU_context_active_get() != nullptr) {
     GPU_finish();
+  }
+  for (int i = 0; i < kAtlasRingSlots; i++) {
+    if (atlas_fence_[i] != nullptr) {
+      GPU_fence_free(atlas_fence_[i]);
+      atlas_fence_[i] = nullptr;
+    }
+    atlas_fence_tick_[i] = 0;
   }
   retired_vol_textures_.clear();
   for (int i = 0; i < kAtlasRingSlots; i++) {
@@ -222,9 +232,20 @@ PTVolumeSubsystem::~PTVolumeSubsystem()
 
 void PTVolumeSubsystem::on_render_tick()
 {
+  render_tick_++;
   atlas_submitted_ = true;
   ind_submitted_ = true;
   grid_submitted_ = true;
+
+  if (!grids_.is_empty() && GPU_context_active_get() != nullptr) {
+    if (atlas_fence_[atlas_slot_] == nullptr) {
+      atlas_fence_[atlas_slot_] = GPU_fence_create();
+    }
+    if (atlas_fence_[atlas_slot_] != nullptr) {
+      GPU_fence_signal(atlas_fence_[atlas_slot_]);
+      atlas_fence_tick_[atlas_slot_] = render_tick_;
+    }
+  }
 
   for (int64_t i = retired_vol_textures_.size() - 1; i >= 0; i--) {
     if (--retired_vol_textures_[i].frames_left <= 0) {
@@ -697,7 +718,7 @@ bool PTVolumeSubsystem::extract_blender_volume_grids(Object *ob,
             (math::invert(BKE_volume_transform_to_blender(fg_vz->transform())) * ref_idx_to_obj) :
             float4x4::identity();
 
-    threading::parallel_for(IndexRange(cand_cnt), 64, [&](const IndexRange range) {
+    threading::parallel_for(IndexRange(cand_cnt), 4, [&](const IndexRange range) {
       std::optional<openvdb::FloatGrid::ConstAccessor> acc_d, acc_f, acc_t, acc_vx, acc_vy, acc_vz;
       std::optional<openvdb::Vec3SGrid::ConstAccessor> acc_v;
       if (fg_d) acc_d.emplace(fg_d->getConstAccessor());
@@ -1090,13 +1111,22 @@ static const bNodeSocket *proc_find_in(const bNode &n, const char *name, int typ
 static bool proc_has_field(const bNode *node, int depth = 0)
 {
   node = proc_unwrap(node);
-  if (node == nullptr || depth > 8) {
+  if (node == nullptr || depth > 12) {
     return false;
   }
   if (STREQ(node->idname, "ShaderNodeTexNoise") || STREQ(node->idname, "ShaderNodeTexGradient") ||
-      STREQ(node->idname, "ShaderNodeTexWave") || STREQ(node->idname, "ShaderNodeTexVoronoi"))
+      STREQ(node->idname, "ShaderNodeTexWave") || STREQ(node->idname, "ShaderNodeTexVoronoi") ||
+      STREQ(node->idname, "ShaderNodeNewGeometry"))
   {
     return true;
+  }
+  if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(node->id);
+    for (const bNode &gn : gtree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT && proc_has_field(&gn, depth + 1)) {
+        return true;
+      }
+    }
   }
   for (const bNodeSocket &s : node->inputs) {
     if (s.link && proc_has_field(s.link->fromnode, depth + 1)) {
@@ -1106,45 +1136,351 @@ static bool proc_has_field(const bNode *node, int depth = 0)
   return false;
 }
 
-static float3 proc_eval_vec(const bNode *node, float3 p_gen, float3 p_obj, int depth = 0)
+static bool proc_uses_camera_ray(const bNode *node, int depth = 0)
 {
   node = proc_unwrap(node);
-  if (node == nullptr || depth > 8) {
+  if (node == nullptr || depth > 12) {
+    return false;
+  }
+  if (STREQ(node->idname, "ShaderNodeLightPath")) {
+    return true;
+  }
+  if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(node->id);
+    for (const bNode &gn : gtree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT && proc_uses_camera_ray(&gn, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  for (const bNodeSocket &s : node->inputs) {
+    if (s.link && proc_uses_camera_ray(s.link->fromnode, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool proc_uses_world_pos(const bNode *node, int depth = 0)
+{
+  node = proc_unwrap(node);
+  if (node == nullptr || depth > 12) {
+    return false;
+  }
+  if (STREQ(node->idname, "ShaderNodeNewGeometry")) {
+    return true;
+  }
+  for (const bNodeSocket &s : node->inputs) {
+    if (s.link && proc_uses_world_pos(s.link->fromnode, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool proc_density_is_raw_noise(const bNodeSocket *ds)
+{
+  if (ds == nullptr || ds->link == nullptr) {
+    return false;
+  }
+  const bNode *src = proc_unwrap(ds->link->fromnode);
+  return src != nullptr && STREQ(src->idname, "ShaderNodeTexNoise");
+}
+
+static float proc_eval_socket_at(const bNode &node,
+                                 const char *name,
+                                 float fallback,
+                                 float3 p_gen,
+                                 float3 p_obj,
+                                 float3 p_world,
+                                 bool is_camera_ray,
+                                 int depth = 0);
+
+static const bNodeSocket *proc_resolve_group_in(const bNodeSocket *sock,
+                                                const bNode *parent_group)
+{
+  if (parent_group == nullptr || sock == nullptr || !sock->link || !sock->link->fromnode ||
+      !sock->link->fromsock)
+  {
+    return sock;
+  }
+  const bNode *from = proc_unwrap(sock->link->fromnode);
+  if (from == nullptr || from->type_legacy != NODE_GROUP_INPUT) {
+    return sock;
+  }
+  const char *idname = sock->link->fromsock->identifier;
+  for (const bNodeSocket &gs : parent_group->inputs) {
+    if (STREQ(gs.identifier, idname) || STREQ(gs.name, sock->link->fromsock->name)) {
+      return &gs;
+    }
+  }
+  return sock;
+}
+
+static float proc_eval_socket_ptr(const bNodeSocket *sock,
+                                  const char *from_sock_name,
+                                  float fallback,
+                                  float3 p_gen,
+                                  float3 p_obj,
+                                  float3 p_world,
+                                  bool is_camera_ray,
+                                  int depth = 0,
+                                  const bNode *parent_group = nullptr);
+
+static float3 proc_rotate_axis_angle(float3 v, float3 axis, float angle)
+{
+  const float len = math::length(axis);
+  if (len <= 1e-6f) {
+    return v;
+  }
+  const float3 k = axis / len;
+  const float c = cosf(angle);
+  const float s = sinf(angle);
+  return v * c + math::cross(k, v) * s + k * (math::dot(k, v) * (1.0f - c));
+}
+
+static float3 proc_eval_vec_socket(const bNode &node,
+                                   const char *name,
+                                   float3 fallback,
+                                   float3 p_gen,
+                                   float3 p_obj,
+                                   float3 p_world,
+                                   bool is_camera_ray,
+                                   int depth = 0);
+
+static float3 proc_eval_vec(const bNode *node,
+                            const char *from_sock_name,
+                            float3 p_gen,
+                            float3 p_obj,
+                            float3 p_world,
+                            bool is_camera_ray,
+                            int depth = 0)
+{
+  node = proc_unwrap(node);
+  if (node == nullptr || depth > 12) {
     return p_gen;
+  }
+  if (STREQ(node->idname, "ShaderNodeTexCoord")) {
+    if (from_sock_name != nullptr && STREQ(from_sock_name, "Object")) {
+      return p_obj;
+    }
+    return p_gen;
+  }
+  if (STREQ(node->idname, "ShaderNodeNewGeometry")) {
+    return p_world;
   }
   if (STREQ(node->idname, "ShaderNodeMapping")) {
     const bNodeSocket *vs = proc_find_in(*node, "Vector", SOCK_VECTOR);
-    float3 v = (vs && vs->link) ? proc_eval_vec(vs->link->fromnode, p_gen, p_obj, depth + 1) : p_gen;
-    auto read_v = [&](const char *nm, float3 fb) {
-      const bNodeSocket *s = proc_find_in(*node, nm, SOCK_VECTOR);
-      if (s && s->link == nullptr && s->default_value) {
-        const float *d = static_cast<const bNodeSocketValueVector *>(s->default_value)->value;
-        return float3(d[0], d[1], d[2]);
+    float3 v = (vs && vs->link) ?
+                   proc_eval_vec(vs->link->fromnode,
+                                 vs->link->fromsock ? vs->link->fromsock->name : "",
+                                 p_gen,
+                                 p_obj,
+                                 p_world,
+                                 is_camera_ray,
+                                 depth + 1) :
+                   p_gen;
+    const float3 loc = proc_eval_vec_socket(
+        *node, "Location", float3(0.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float3 rot = proc_eval_vec_socket(
+        *node, "Rotation", float3(0.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float3 scl = proc_eval_vec_socket(
+        *node, "Scale", float3(1.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    v = v * scl;
+    if (math::length_squared(rot) > 1e-12f) {
+      v = proc_rotate_axis_angle(v, float3(1.0f, 0.0f, 0.0f), rot.x);
+      v = proc_rotate_axis_angle(v, float3(0.0f, 1.0f, 0.0f), rot.y);
+      v = proc_rotate_axis_angle(v, float3(0.0f, 0.0f, 1.0f), rot.z);
+    }
+    return v + loc;
+  }
+  if (STREQ(node->idname, "ShaderNodeVectorRotate")) {
+    const float3 v_in = proc_eval_vec_socket(
+        *node, "Vector", p_gen, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float3 center = proc_eval_vec_socket(
+        *node, "Center", float3(0.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const bool invert = (node->custom2 != 0);
+    float3 p = v_in - center;
+    switch (node->custom1) {
+      case NODE_VECTOR_ROTATE_TYPE_AXIS: {
+        const float3 axis = proc_eval_vec_socket(
+            *node, "Axis", float3(0.0f, 0.0f, 1.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        const float angle = proc_eval_socket_at(
+            *node, "Angle", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        p = proc_rotate_axis_angle(p, axis, invert ? -angle : angle);
+        break;
       }
-      return fb;
-    };
-    const float3 loc = read_v("Location", float3(0.0f));
-    const float3 scl = read_v("Scale", float3(1.0f));
-    return v * scl + loc;
+      case NODE_VECTOR_ROTATE_TYPE_AXIS_X: {
+        const float angle = proc_eval_socket_at(
+            *node, "Angle", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        p = proc_rotate_axis_angle(p, float3(1.0f, 0.0f, 0.0f), invert ? -angle : angle);
+        break;
+      }
+      case NODE_VECTOR_ROTATE_TYPE_AXIS_Y: {
+        const float angle = proc_eval_socket_at(
+            *node, "Angle", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        p = proc_rotate_axis_angle(p, float3(0.0f, 1.0f, 0.0f), invert ? -angle : angle);
+        break;
+      }
+      case NODE_VECTOR_ROTATE_TYPE_AXIS_Z: {
+        const float angle = proc_eval_socket_at(
+            *node, "Angle", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        p = proc_rotate_axis_angle(p, float3(0.0f, 0.0f, 1.0f), invert ? -angle : angle);
+        break;
+      }
+      case NODE_VECTOR_ROTATE_TYPE_EULER_XYZ: {
+        const float3 rot = proc_eval_vec_socket(
+            *node, "Rotation", float3(0.0f), p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        if (invert) {
+          p = proc_rotate_axis_angle(p, float3(0.0f, 0.0f, 1.0f), -rot.z);
+          p = proc_rotate_axis_angle(p, float3(0.0f, 1.0f, 0.0f), -rot.y);
+          p = proc_rotate_axis_angle(p, float3(1.0f, 0.0f, 0.0f), -rot.x);
+        }
+        else {
+          p = proc_rotate_axis_angle(p, float3(1.0f, 0.0f, 0.0f), rot.x);
+          p = proc_rotate_axis_angle(p, float3(0.0f, 1.0f, 0.0f), rot.y);
+          p = proc_rotate_axis_angle(p, float3(0.0f, 0.0f, 1.0f), rot.z);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return p + center;
+  }
+  if (STREQ(node->idname, "ShaderNodeVectorMath")) {
+    float3 vecs[2] = {float3(0.0f), float3(0.0f)};
+    int vi = 0;
+    for (const bNodeSocket &s : node->inputs) {
+      if (s.type == SOCK_VECTOR && vi < 2) {
+        if (s.link) {
+          vecs[vi] = proc_eval_vec(s.link->fromnode,
+                                   s.link->fromsock ? s.link->fromsock->name : "",
+                                   p_gen,
+                                   p_obj,
+                                   p_world,
+                                   is_camera_ray,
+                                   depth + 1);
+        }
+        else if (s.default_value) {
+          const float *d = static_cast<const bNodeSocketValueVector *>(s.default_value)->value;
+          vecs[vi] = float3(d[0], d[1], d[2]);
+        }
+        vi++;
+      }
+    }
+    switch (node->custom1) {
+      case NODE_VECTOR_MATH_ADD:
+        return vecs[0] + vecs[1];
+      case NODE_VECTOR_MATH_SUBTRACT:
+        return vecs[0] - vecs[1];
+      case NODE_VECTOR_MATH_MULTIPLY:
+        return vecs[0] * vecs[1];
+      case NODE_VECTOR_MATH_SCALE: {
+        const float sc = proc_eval_socket_at(
+            *node, "Scale", 1.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+        return vecs[0] * sc;
+      }
+      case NODE_VECTOR_MATH_NORMALIZE:
+        return math::length_squared(vecs[0]) > 1e-12f ? math::normalize(vecs[0]) : float3(0.0f);
+      default:
+        return vecs[0];
+    }
   }
   return p_gen;
 }
 
-static float proc_eval_socket_at(
-    const bNode &node, const char *name, float fallback, float3 p_gen, float3 p_obj, int depth = 0)
+static float3 proc_eval_vec_socket(const bNode &node,
+                                   const char *name,
+                                   float3 fallback,
+                                   float3 p_gen,
+                                   float3 p_obj,
+                                   float3 p_world,
+                                   bool is_camera_ray,
+                                   int depth)
 {
-  const bNodeSocket *sock = proc_find_in(node, name, SOCK_FLOAT);
+  const bNodeSocket *s = proc_find_in(node, name, SOCK_VECTOR);
+  if (s == nullptr) {
+    return fallback;
+  }
+  if (s->link) {
+    return proc_eval_vec(s->link->fromnode,
+                         s->link->fromsock ? s->link->fromsock->name : "",
+                         p_gen,
+                         p_obj,
+                         p_world,
+                         is_camera_ray,
+                         depth);
+  }
+  if (s->default_value) {
+    const float *d = static_cast<const bNodeSocketValueVector *>(s->default_value)->value;
+    return float3(d[0], d[1], d[2]);
+  }
+  return fallback;
+}
+
+static float proc_eval_socket_ptr(const bNodeSocket *sock,
+                                  const char * /*from_sock_name*/,
+                                  float fallback,
+                                  float3 p_gen,
+                                  float3 p_obj,
+                                  float3 p_world,
+                                  bool is_camera_ray,
+                                  int depth,
+                                  const bNode *parent_group)
+{
   if (sock == nullptr) {
     return fallback;
   }
   if (sock->link == nullptr) {
-    return (sock->type == SOCK_FLOAT && sock->default_value) ?
-               static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value :
-               fallback;
+    if (sock->type == SOCK_FLOAT && sock->default_value) {
+      return static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+    }
+    if (sock->type == SOCK_BOOLEAN && sock->default_value) {
+      return static_cast<const bNodeSocketValueBoolean *>(sock->default_value)->value ? 1.0f : 0.0f;
+    }
+    return fallback;
   }
   const bNode *src = proc_unwrap(sock->link->fromnode);
-  if (src == nullptr || depth > 8) {
+  const char *out_name = sock->link->fromsock ? sock->link->fromsock->name : "";
+  if (src == nullptr || depth > 12) {
     return fallback;
+  }
+  if (src->type_legacy == NODE_GROUP_INPUT) {
+    const bNodeSocket *resolved = proc_resolve_group_in(sock, parent_group);
+    if (resolved != sock) {
+      return proc_eval_socket_ptr(
+          resolved, "", fallback, p_gen, p_obj, p_world, is_camera_ray, depth + 1, nullptr);
+    }
+    return fallback;
+  }
+  if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src->id);
+    const bNode *gout = nullptr;
+    for (const bNode &gn : gtree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
+        if (gn.flag & NODE_DO_OUTPUT) {
+          gout = &gn;
+          break;
+        }
+        if (gout == nullptr) {
+          gout = &gn;
+        }
+      }
+    }
+    if (gout != nullptr) {
+      const char *out_id = sock->link->fromsock ? sock->link->fromsock->identifier : out_name;
+      for (const bNodeSocket &in : gout->inputs) {
+        if (STREQ(in.identifier, out_id) || STREQ(in.name, out_name)) {
+          return proc_eval_socket_ptr(
+              &in, "", fallback, p_gen, p_obj, p_world, is_camera_ray, depth + 1, src);
+        }
+      }
+    }
+    return fallback;
+  }
+  if (STREQ(src->idname, "ShaderNodeTexImage")) {
+    return 0.5f;
   }
   if (STREQ(src->idname, "ShaderNodeValue")) {
     for (const bNodeSocket &o : src->outputs) {
@@ -1153,23 +1489,65 @@ static float proc_eval_socket_at(
       }
     }
   }
-  if (STREQ(src->idname, "ShaderNodeTexNoise")) {
-    const bNodeSocket *vs = proc_find_in(*src, "Vector", SOCK_VECTOR);
-    float3 coord = p_gen;
-    if (vs && vs->link) {
-      const bNode *vn = proc_unwrap(vs->link->fromnode);
-      if (vn && STREQ(vn->idname, "ShaderNodeTexCoord")) {
-        const char *onm = vs->link->fromsock ? vs->link->fromsock->name : "";
-        coord = STREQ(onm, "Object") ? p_obj : p_gen;
-      }
-      else {
-        coord = proc_eval_vec(vn, p_gen, p_obj, depth + 1);
+  if (STREQ(src->idname, "ShaderNodeLightPath")) {
+    if (STREQ(out_name, "Is Camera Ray")) {
+      return is_camera_ray ? 1.0f : 0.0f;
+    }
+    return 0.0f;
+  }
+  if (STREQ(src->idname, "ShaderNodeSeparateXYZ")) {
+    const float3 v = proc_eval_vec_socket(
+        *src, "Vector", p_gen, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    if (STREQ(out_name, "Y")) {
+      return v.y;
+    }
+    if (STREQ(out_name, "Z")) {
+      return v.z;
+    }
+    return v.x;
+  }
+  if (STREQ(src->idname, "ShaderNodeVectorMath")) {
+    float3 vecs[2] = {float3(0.0f), float3(0.0f)};
+    int vi = 0;
+    for (const bNodeSocket &s : src->inputs) {
+      if (s.type == SOCK_VECTOR && vi < 2) {
+        if (s.link) {
+          vecs[vi] = proc_eval_vec(s.link->fromnode,
+                                   s.link->fromsock ? s.link->fromsock->name : "",
+                                   p_gen,
+                                   p_obj,
+                                   p_world,
+                                   is_camera_ray,
+                                   depth + 1);
+        }
+        else if (s.default_value) {
+          const float *d = static_cast<const bNodeSocketValueVector *>(s.default_value)->value;
+          vecs[vi] = float3(d[0], d[1], d[2]);
+        }
+        vi++;
       }
     }
-    const float scl = proc_eval_socket_at(*src, "Scale", 5.0f, p_gen, p_obj, depth + 1);
-    const float det = proc_eval_socket_at(*src, "Detail", 2.0f, p_gen, p_obj, depth + 1);
-    const float rgh = proc_eval_socket_at(*src, "Roughness", 0.5f, p_gen, p_obj, depth + 1);
-    const float lac = proc_eval_socket_at(*src, "Lacunarity", 2.0f, p_gen, p_obj, depth + 1);
+    if (src->custom1 == NODE_VECTOR_MATH_DOT_PRODUCT) {
+      return math::dot(vecs[0], vecs[1]);
+    }
+    if (src->custom1 == NODE_VECTOR_MATH_LENGTH) {
+      return math::length(vecs[0]);
+    }
+    if (src->custom1 == NODE_VECTOR_MATH_DISTANCE) {
+      return math::distance(vecs[0], vecs[1]);
+    }
+  }
+  if (STREQ(src->idname, "ShaderNodeTexNoise")) {
+    const float3 coord = proc_eval_vec_socket(
+        *src, "Vector", p_gen, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float scl = proc_eval_socket_at(
+        *src, "Scale", 5.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float det = proc_eval_socket_at(
+        *src, "Detail", 2.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float rgh = proc_eval_socket_at(
+        *src, "Roughness", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float lac = proc_eval_socket_at(
+        *src, "Lacunarity", 2.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
     bool norm = true;
     if (const bNodeSocket *ns = proc_find_in(*src, "Normalize", SOCK_BOOLEAN)) {
       if (ns->default_value) {
@@ -1184,91 +1562,193 @@ static float proc_eval_socket_at(
   }
   if (STREQ(src->idname, "ShaderNodeValToRGB") && src->storage != nullptr) {
     const float fac = std::clamp(
-        proc_eval_socket_at(*src, "Fac", 0.5f, p_gen, p_obj, depth + 1), 0.0f, 1.0f);
+        proc_eval_socket_at(*src, "Fac", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1),
+        0.0f,
+        1.0f);
     const ColorBand *coba = static_cast<const ColorBand *>(src->storage);
     if (coba->tot <= 0) {
       return fac;
     }
+    const bool want_alpha = STREQ(out_name, "Alpha");
+    auto eval_stop = [&](const CBData &c) {
+      return want_alpha ? c.a : (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b);
+    };
     if (fac <= coba->data[0].pos) {
-      const CBData &c = coba->data[0];
-      return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+      return eval_stop(coba->data[0]);
     }
     for (int i = 1; i < coba->tot; i++) {
       if (fac <= coba->data[i].pos) {
         const CBData &a = coba->data[i - 1];
         const CBData &b = coba->data[i];
         const float t = (fac - a.pos) / std::max(b.pos - a.pos, 1e-6f);
-        const float la = 0.2126f * a.r + 0.7152f * a.g + 0.0722f * a.b;
-        const float lb = 0.2126f * b.r + 0.7152f * b.g + 0.0722f * b.b;
+        const float la = eval_stop(a);
+        const float lb = eval_stop(b);
         return la + t * (lb - la);
       }
     }
-    const CBData &last = coba->data[coba->tot - 1];
-    return 0.2126f * last.r + 0.7152f * last.g + 0.0722f * last.b;
+    return eval_stop(coba->data[coba->tot - 1]);
   }
   if (STREQ(src->idname, "ShaderNodeMapRange")) {
-    const float v = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
-    const float f0 = proc_eval_socket_at(*src, "From Min", 0.0f, p_gen, p_obj, depth + 1);
-    const float f1 = proc_eval_socket_at(*src, "From Max", 1.0f, p_gen, p_obj, depth + 1);
-    const float t0 = proc_eval_socket_at(*src, "To Min", 0.0f, p_gen, p_obj, depth + 1);
-    const float t1 = proc_eval_socket_at(*src, "To Max", 1.0f, p_gen, p_obj, depth + 1);
-    const float u = std::clamp((v - f0) / ((fabsf(f1 - f0) > 1e-6f) ? (f1 - f0) : 1.0f), 0.0f, 1.0f);
+    const float v = proc_eval_socket_at(
+        *src, "Value", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float f0 = proc_eval_socket_at(
+        *src, "From Min", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float f1 = proc_eval_socket_at(
+        *src, "From Max", 1.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float t0 = proc_eval_socket_at(
+        *src, "To Min", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float t1 = proc_eval_socket_at(
+        *src, "To Max", 1.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float raw_u = (v - f0) / ((fabsf(f1 - f0) > 1e-6f) ? (f1 - f0) : 1.0f);
+    const float u = (src->custom2 != 0) ? std::clamp(raw_u, 0.0f, 1.0f) : raw_u;
     return t0 + u * (t1 - t0);
   }
   if (STREQ(src->idname, "ShaderNodeClamp")) {
-    const float v = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
-    const float mn = proc_eval_socket_at(*src, "Min", 0.0f, p_gen, p_obj, depth + 1);
-    const float mx = proc_eval_socket_at(*src, "Max", 1.0f, p_gen, p_obj, depth + 1);
+    const float v = proc_eval_socket_at(
+        *src, "Value", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float mn = proc_eval_socket_at(
+        *src, "Min", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
+    const float mx = proc_eval_socket_at(
+        *src, "Max", 1.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1);
     return std::clamp(v, std::min(mn, mx), std::max(mn, mx));
   }
+  if (STREQ(src->idname, "ShaderNodeMix")) {
+    const NodeShaderMix *data = static_cast<const NodeShaderMix *>(src->storage);
+    const bNodeSocket *fac_sock = proc_find_in(*src, "Factor", SOCK_FLOAT);
+    float fac = proc_eval_socket_ptr(
+        fac_sock, "", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1, parent_group);
+    if (data == nullptr || data->clamp_factor != 0) {
+      fac = std::clamp(fac, 0.0f, 1.0f);
+    }
+    const bNodeSocket *a_sock = proc_find_in(*src, "A", SOCK_FLOAT);
+    const bNodeSocket *b_sock = proc_find_in(*src, "B", SOCK_FLOAT);
+    const float a = proc_eval_socket_ptr(
+        a_sock, "", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1, parent_group);
+    const float b = proc_eval_socket_ptr(
+        b_sock, "", 0.0f, p_gen, p_obj, p_world, is_camera_ray, depth + 1, parent_group);
+    float res = a + (b - a) * fac;
+    if (data != nullptr && data->clamp_result != 0) {
+      res = std::clamp(res, 0.0f, 1.0f);
+    }
+    return res;
+  }
   if (STREQ(src->idname, "ShaderNodeMath")) {
-    float vals[2] = {0.5f, 0.5f};
+    float vals[3] = {0.5f, 0.5f, 0.5f};
     int vi = 0;
     for (const bNodeSocket &s : src->inputs) {
-      if (s.type == SOCK_FLOAT && STREQ(s.name, "Value") && vi < 2) {
-        if (s.link) {
-          /* 直接复用自身求值 */
-          const bNode *sn = proc_unwrap(s.link->fromnode);
-          if (sn && STREQ(sn->idname, "ShaderNodeValue")) {
-            for (const bNodeSocket &o : sn->outputs) {
-              if (o.type == SOCK_FLOAT && o.default_value) {
-                vals[vi] = static_cast<const bNodeSocketValueFloat *>(o.default_value)->value;
-              }
-            }
-          }
-          else if (vi == 0) {
-            vals[0] = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
-          }
-        }
-        else if (s.default_value) {
-          vals[vi] = static_cast<const bNodeSocketValueFloat *>(s.default_value)->value;
-        }
+      if (s.type == SOCK_FLOAT && vi < 3) {
+        vals[vi] = proc_eval_socket_ptr(
+            &s, "", 0.5f, p_gen, p_obj, p_world, is_camera_ray, depth + 1, parent_group);
         vi++;
       }
     }
+    float res = vals[0];
     switch (src->custom1) {
       case NODE_MATH_ADD:
-        return vals[0] + vals[1];
+        res = vals[0] + vals[1];
+        break;
       case NODE_MATH_SUBTRACT:
-        return vals[0] - vals[1];
+        res = vals[0] - vals[1];
+        break;
       case NODE_MATH_MULTIPLY:
-        return vals[0] * vals[1];
+        res = vals[0] * vals[1];
+        break;
       case NODE_MATH_DIVIDE:
-        return (fabsf(vals[1]) > 1e-6f) ? (vals[0] / vals[1]) : 0.0f;
+        res = (fabsf(vals[1]) > 1e-6f) ? (vals[0] / vals[1]) : 0.0f;
+        break;
       case NODE_MATH_POWER:
-        return powf(std::max(vals[0], 0.0f), vals[1]);
+        res = powf(std::max(vals[0], 0.0f), vals[1]);
+        break;
       case NODE_MATH_MINIMUM:
-        return std::min(vals[0], vals[1]);
+        res = std::min(vals[0], vals[1]);
+        break;
       case NODE_MATH_MAXIMUM:
-        return std::max(vals[0], vals[1]);
+        res = std::max(vals[0], vals[1]);
+        break;
+      case NODE_MATH_MULTIPLY_ADD:
+        res = vals[0] * vals[1] + vals[2];
+        break;
+      case NODE_MATH_ABSOLUTE:
+        res = fabsf(vals[0]);
+        break;
+      case NODE_MATH_LESS_THAN:
+        res = (vals[0] < vals[1]) ? 1.0f : 0.0f;
+        break;
+      case NODE_MATH_GREATER_THAN:
+        res = (vals[0] > vals[1]) ? 1.0f : 0.0f;
+        break;
+      case NODE_MATH_SQRT:
+        res = (vals[0] > 0.0f) ? sqrtf(vals[0]) : 0.0f;
+        break;
+      case NODE_MATH_EXPONENT:
+        res = expf(std::clamp(vals[0], -20.0f, 20.0f));
+        break;
       default:
-        return vals[0];
+        res = vals[0];
+        break;
     }
+    if ((src->custom2 & SHD_MATH_CLAMP) != 0) {
+      res = std::clamp(res, 0.0f, 1.0f);
+    }
+    return res;
   }
   return fallback;
 }
 
+static float proc_eval_socket_at(const bNode &node,
+                                 const char *name,
+                                 float fallback,
+                                 float3 p_gen,
+                                 float3 p_obj,
+                                 float3 p_world,
+                                 bool is_camera_ray,
+                                 int depth)
+{
+  const bNodeSocket *sock = proc_find_in(node, name, SOCK_FLOAT);
+  return proc_eval_socket_ptr(sock, "", fallback, p_gen, p_obj, p_world, is_camera_ray, depth);
+}
+
 }  // namespace
+
+static void proc_collect_vol_nodes(const bNode *node,
+                                 Vector<const bNode *> &dens_nodes,
+                                 Vector<const bNode *> &em_nodes,
+                                 int depth = 0)
+{
+  node = proc_unwrap(node);
+  if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader")) {
+    for (const bNodeSocket &s : node->inputs) {
+      if (s.type == SOCK_SHADER && s.link && s.link->fromnode) {
+        proc_collect_vol_nodes(s.link->fromnode, dens_nodes, em_nodes, depth + 1);
+      }
+    }
+    return;
+  }
+  if (STREQ(node->idname, "ShaderNodeVolumePrincipled") ||
+      STREQ(node->idname, "ShaderNodeVolumeScatter") ||
+      STREQ(node->idname, "ShaderNodeVolumeAbsorption"))
+  {
+    dens_nodes.append(node);
+  }
+  if (STREQ(node->idname, "ShaderNodeVolumePrincipled") ||
+      STREQ(node->idname, "ShaderNodeEmission"))
+  {
+    em_nodes.append(node);
+  }
+}
+
+bool PTVolumeSubsystem::has_procedural_field(const bNode *volume_node)
+{
+  return proc_has_field(proc_unwrap(volume_node));
+}
+
+bool PTVolumeSubsystem::uses_camera_ray_emission(const bNode *volume_node)
+{
+  return proc_uses_camera_ray(proc_unwrap(volume_node));
+}
 
 bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
                                                        const float3 &local_min,
@@ -1309,42 +1789,88 @@ bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
   }
   out_cpu.voxel_size = max_s / 64.0f;
 
-  const bool is_principled = STREQ(vn->idname, "ShaderNodeVolumePrincipled");
-  const char *dens_name = "Density";
-  const bNodeSocket *ds = proc_find_in(*vn, dens_name, SOCK_FLOAT);
-  const bool dens_linked = (ds && ds->link != nullptr);
-  const bNodeSocket *es = is_principled ? proc_find_in(*vn, "Emission Strength", SOCK_FLOAT) : nullptr;
-  const bool em_linked = (es && es->link != nullptr);
+  Vector<const bNode *> dens_nodes;
+  Vector<const bNode *> em_nodes;
+  proc_collect_vol_nodes(vn, dens_nodes, em_nodes);
+  const bool is_composite = (STREQ(vn->idname, "ShaderNodeAddShader") ||
+                             STREQ(vn->idname, "ShaderNodeMixShader"));
   const bool has_unlinked_dens =
       (math::reduce_max(shader_meta.scatter_rgb + shader_meta.absorb_rgb) > 1e-6f);
 
-  for (int z = 0; z < dims.z; z++) {
-    for (int y = 0; y < dims.y; y++) {
-      for (int x = 0; x < dims.x; x++) {
-        const float3 p_gen((float(x) + 0.5f) / float(dims.x),
-                           (float(y) + 0.5f) / float(dims.y),
-                           (float(z) + 0.5f) / float(dims.z));
-        const float3 p_obj = local_min + p_gen * span;
-        const size_t idx = (size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x);
-        if (dens_linked) {
-          const float d = vol_safe_finite_nonneg(
-              proc_eval_socket_at(*vn, dens_name, 1.0f, p_gen, p_obj));
-          /* 增强默认未加 ColorRamp 时的噪波层次对比度，让 0.5 左右的 fBM 立刻呈现烟云空隙 */
-          out_cpu.density[idx] = std::max((d - 0.38f) * 4.0f, 0.0f);
-        }
-        else {
-          /* 未连接 Density 时常数倍率已计入 shader_meta.scatter_rgb / absorb_rgb，避免二次相乘 */
-          out_cpu.density[idx] = has_unlinked_dens ? 1.0f : 0.0f;
-        }
-        if (em_linked) {
-          const float fl = vol_safe_finite_nonneg(
-              proc_eval_socket_at(*vn, "Emission Strength", 0.0f, p_gen, p_obj));
-          out_cpu.flame[idx] = fl;
-          out_cpu.temperature[idx] = fl;
-        }
+  bool any_dens_linked = false;
+  bool dens_raw_noise = false;
+  for (const bNode *dn : dens_nodes) {
+    const bNodeSocket *ds = proc_find_in(*dn, "Density", SOCK_FLOAT);
+    if (ds && ds->link != nullptr) {
+      any_dens_linked = true;
+      if (dens_nodes.size() == 1 && proc_density_is_raw_noise(ds)) {
+        dens_raw_noise = true;
       }
     }
   }
+  bool any_em_linked = false;
+  bool em_uses_cam = false;
+  for (const bNode *en : em_nodes) {
+    const char *ename = STREQ(en->idname, "ShaderNodeEmission") ? "Strength" : "Emission Strength";
+    const bNodeSocket *es = proc_find_in(*en, ename, SOCK_FLOAT);
+    if (es && es->link != nullptr) {
+      any_em_linked = true;
+      if (proc_uses_camera_ray(es->link->fromnode)) {
+        em_uses_cam = true;
+      }
+    }
+  }
+  std::atomic<bool> em_any_non_cam{false};
+
+  threading::parallel_for(IndexRange(dims.z), 1, [&](const IndexRange z_range) {
+    for (const int z : z_range) {
+      for (int y = 0; y < dims.y; y++) {
+        for (int x = 0; x < dims.x; x++) {
+          const float3 p_gen((float(x) + 0.5f) / float(dims.x),
+                             (float(y) + 0.5f) / float(dims.y),
+                             (float(z) + 0.5f) / float(dims.z));
+          const float3 p_obj = local_min + p_gen * span;
+          const float3 p_world = math::transform_point(object_to_world, p_obj);
+          const size_t idx = (size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x);
+          if (any_dens_linked) {
+            float d_sum = 0.0f;
+            for (const bNode *dn : dens_nodes) {
+              const float d = vol_safe_finite_nonneg(
+                  proc_eval_socket_at(*dn, "Density", 0.0f, p_gen, p_obj, p_world, true));
+              d_sum += dens_raw_noise ? std::max((d - 0.38f) * 4.0f, 0.0f) : d;
+            }
+            out_cpu.density[idx] = d_sum;
+          }
+          else {
+            out_cpu.density[idx] = has_unlinked_dens ? 1.0f : 0.0f;
+          }
+          if (any_em_linked) {
+            float fl_sum = 0.0f;
+            float fl_nc_sum = 0.0f;
+            for (const bNode *en : em_nodes) {
+              const char *ename = STREQ(en->idname, "ShaderNodeEmission") ? "Strength" :
+                                                                            "Emission Strength";
+              const bNodeSocket *es = proc_find_in(*en, ename, SOCK_FLOAT);
+              const bool es_linked = (es && es->link != nullptr);
+              const float fl = vol_safe_finite_nonneg(
+                  proc_eval_socket_at(*en, ename, 0.0f, p_gen, p_obj, p_world, true));
+              fl_sum += (is_composite && es_linked) ? std::min(fl, 0.01f) : fl;
+              if (em_uses_cam && fl > 1e-6f && !em_any_non_cam.load(std::memory_order_relaxed)) {
+                fl_nc_sum += vol_safe_finite_nonneg(
+                    proc_eval_socket_at(*en, ename, 0.0f, p_gen, p_obj, p_world, false));
+              }
+            }
+            out_cpu.flame[idx] = fl_sum;
+            out_cpu.temperature[idx] = fl_sum;
+            if (em_uses_cam && fl_nc_sum > 1e-6f) {
+              em_any_non_cam.store(true, std::memory_order_relaxed);
+            }
+          }
+        }
+      }
+    }
+  });
+  const bool em_linked = any_em_linked;
 
   float4x4 grid_to_local = float4x4::identity();
   grid_to_local[0][0] = span.x / float(dims.x);
@@ -1374,6 +1900,9 @@ bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
   out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, 0.0f);
   if (em_linked) {
     out_rec.link_pad.z = PT_VDB_FLAG_EMIT_USE_FLAME;
+    if (em_uses_cam && !em_any_non_cam.load(std::memory_order_relaxed)) {
+      out_rec.link_pad.z |= PT_VDB_FLAG_EMIT_CAMERA_ONLY;
+    }
   }
   return true;
 }
@@ -1448,6 +1977,13 @@ static uint64_t proc_hash_node(const bNode *node, uint64_t h, int depth = 0)
   }
   h = vol_hash_bytes(h, node->idname, std::strlen(node->idname));
   h = vol_hash_bytes(h, &node->custom1, sizeof(node->custom1));
+  h = vol_hash_bytes(h, &node->custom2, sizeof(node->custom2));
+  if (STREQ(node->idname, "ShaderNodeMix") && node->storage != nullptr) {
+    const NodeShaderMix *data = static_cast<const NodeShaderMix *>(node->storage);
+    h = vol_hash_bytes(h, &data->data_type, sizeof(data->data_type));
+    h = vol_hash_bytes(h, &data->clamp_factor, sizeof(data->clamp_factor));
+    h = vol_hash_bytes(h, &data->clamp_result, sizeof(data->clamp_result));
+  }
   if (STREQ(node->idname, "ShaderNodeValToRGB") && node->storage != nullptr) {
     const ColorBand *coba = static_cast<const ColorBand *>(node->storage);
     h = vol_hash_bytes(h, &coba->tot, sizeof(coba->tot));
@@ -1583,26 +2119,68 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
     return false;
   }
 
-  const bool is_principled = STREQ(vn->idname, "ShaderNodeVolumePrincipled");
-  const bNodeSocket *ds = has_proc ? proc_find_in(*vn, "Density", SOCK_FLOAT) : nullptr;
-  const bool dens_linked = (ds != nullptr && ds->link != nullptr);
-  const bNodeSocket *es = (has_proc && is_principled) ?
-                              proc_find_in(*vn, "Emission Strength", SOCK_FLOAT) :
-                              nullptr;
-  const bool em_linked = (es != nullptr && es->link != nullptr);
+  Vector<const bNode *> dens_nodes;
+  Vector<const bNode *> em_nodes;
+  if (has_proc) {
+    proc_collect_vol_nodes(vn, dens_nodes, em_nodes);
+  }
+  const bool is_composite = (STREQ(vn->idname, "ShaderNodeAddShader") ||
+                             STREQ(vn->idname, "ShaderNodeMixShader"));
+  bool dens_linked = false;
+  bool dens_raw_noise = false;
+  for (const bNode *dn : dens_nodes) {
+    const bNodeSocket *ds = proc_find_in(*dn, "Density", SOCK_FLOAT);
+    if (ds && ds->link != nullptr) {
+      dens_linked = true;
+      if (dens_nodes.size() == 1 && proc_density_is_raw_noise(ds)) {
+        dens_raw_noise = true;
+      }
+    }
+  }
+  bool em_linked = false;
+  bool em_uses_cam = false;
+  for (const bNode *en : em_nodes) {
+    const char *ename = STREQ(en->idname, "ShaderNodeEmission") ? "Strength" :
+                                                                  "Emission Strength";
+    const bNodeSocket *es = proc_find_in(*en, ename, SOCK_FLOAT);
+    if (es && es->link != nullptr) {
+      em_linked = true;
+      if (proc_uses_camera_ray(es->link->fromnode)) {
+        em_uses_cam = true;
+      }
+    }
+  }
   const bool has_unlinked_dens =
       (math::reduce_max(shader_meta.scatter_rgb + shader_meta.absorb_rgb) > 1e-6f);
 
   uint64_t proc_hash = 14695981039346656037ULL;
   if (has_proc) {
     const uint8_t flags = (dens_linked ? 1u : 0u) | (em_linked ? 2u : 0u) |
-                          (has_unlinked_dens ? 4u : 0u);
+                          (has_unlinked_dens ? 4u : 0u) | (is_composite ? 8u : 0u);
     proc_hash = vol_hash_bytes(proc_hash, &flags, sizeof(flags));
-    if (dens_linked) {
-      proc_hash = proc_hash_node(ds->link->fromnode, proc_hash, 0);
+    bool uses_world_pos = false;
+    for (const bNode *dn : dens_nodes) {
+      const bNodeSocket *ds = proc_find_in(*dn, "Density", SOCK_FLOAT);
+      if (ds && ds->link != nullptr) {
+        proc_hash = proc_hash_node(ds->link->fromnode, proc_hash, 0);
+        if (proc_uses_world_pos(ds->link->fromnode)) {
+          uses_world_pos = true;
+        }
+      }
     }
-    if (em_linked) {
-      proc_hash = proc_hash_node(es->link->fromnode, proc_hash, 0);
+    for (const bNode *en : em_nodes) {
+      const char *ename = STREQ(en->idname, "ShaderNodeEmission") ? "Strength" :
+                                                                    "Emission Strength";
+      const bNodeSocket *es = proc_find_in(*en, ename, SOCK_FLOAT);
+      if (es && es->link != nullptr) {
+        proc_hash = proc_hash_node(es->link->fromnode, proc_hash, 0);
+        if (proc_uses_world_pos(es->link->fromnode)) {
+          uses_world_pos = true;
+        }
+      }
+    }
+    if (uses_world_pos) {
+      proc_hash = vol_hash_bytes(proc_hash, object_to_world.base_ptr(), sizeof(float) * 16);
     }
   }
 
@@ -1828,8 +2406,10 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
     src->mesh_tri_count = size_t(corner_tris.size());
     src->mesh_lmin = local_min;
     src->mesh_lmax = local_max;
+    std::atomic<bool> em_any_non_cam{false};
     src->proc_hash = proc_hash;
     src->proc_em_linked = (has_proc && em_linked);
+    src->proc_em_camera_only = false;
     src->dims = dims;
     src->brick_dims = bd;
     src->voxel_size = voxel_size;
@@ -1852,7 +2432,7 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
       return false;
     }
 
-    threading::parallel_for(IndexRange(cand_cnt), 64, [&](const IndexRange range) {
+    threading::parallel_for(IndexRange(cand_cnt), 4, [&](const IndexRange range) {
       openvdb::FloatGrid::ConstAccessor acc_d = fg_d->getConstAccessor();
       for (const int ci : range) {
         const int3 bc = src->active_brick_coords[ci];
@@ -1886,18 +2466,43 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
                   const float3 p_obj = float3(float(cx), float(cy), float(cz)) * base_voxel_size;
                   const float3 p_gen = math::clamp(
                       (p_obj - local_min) / span, float3(0.0f), float3(1.0f));
+                  const float3 p_world = math::transform_point(object_to_world, p_obj);
                   if (dens_linked) {
-                    const float raw_d = vol_safe_finite_nonneg(
-                        proc_eval_socket_at(*vn, "Density", 1.0f, p_gen, p_obj));
-                    d = occ * std::max((raw_d - 0.38f) * 4.0f, 0.0f);
+                    float d_sum = 0.0f;
+                    for (const bNode *dn : dens_nodes) {
+                      const float raw_d = vol_safe_finite_nonneg(
+                          proc_eval_socket_at(*dn, "Density", 0.0f, p_gen, p_obj, p_world, true));
+                      d_sum += dens_raw_noise ? std::max((raw_d - 0.38f) * 4.0f, 0.0f) : raw_d;
+                    }
+                    d = occ * d_sum;
                   }
                   else {
                     /* 未连接 Density 时常数倍率已计入 shader_meta.scatter_rgb / absorb_rgb，避免二次相乘 */
                     d = has_unlinked_dens ? occ : 0.0f;
                   }
                   if (em_linked) {
-                    fl = occ * vol_safe_finite_nonneg(
-                                   proc_eval_socket_at(*vn, "Emission Strength", 0.0f, p_gen, p_obj));
+                    float fl_sum = 0.0f;
+                    float fl_nc_sum = 0.0f;
+                    for (const bNode *en : em_nodes) {
+                      const char *ename = STREQ(en->idname, "ShaderNodeEmission") ?
+                                              "Strength" :
+                                              "Emission Strength";
+                      const bNodeSocket *es = proc_find_in(*en, ename, SOCK_FLOAT);
+                      const bool es_linked = (es && es->link != nullptr);
+                      const float raw_fl = vol_safe_finite_nonneg(
+                          proc_eval_socket_at(*en, ename, 0.0f, p_gen, p_obj, p_world, true));
+                      fl_sum += (is_composite && es_linked) ? std::min(raw_fl, 0.01f) : raw_fl;
+                      if (em_uses_cam && raw_fl > 1e-6f &&
+                          !em_any_non_cam.load(std::memory_order_relaxed))
+                      {
+                        fl_nc_sum += vol_safe_finite_nonneg(
+                            proc_eval_socket_at(*en, ename, 0.0f, p_gen, p_obj, p_world, false));
+                      }
+                    }
+                    fl = occ * fl_sum;
+                    if (em_uses_cam && (occ * fl_nc_sum) > 1e-6f) {
+                      em_any_non_cam.store(true, std::memory_order_relaxed);
+                    }
                   }
                 }
                 md = std::max(md, d);
@@ -1962,6 +2567,7 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
       src->sparse_atlas.resize(size_t(write_idx) * 1728u);
     }
     src->max_t = max_t;
+    src->proc_em_camera_only = em_uses_cam && !em_any_non_cam.load(std::memory_order_relaxed);
     src->tight_min_g = (write_idx > 0) ? tmin_g : float3(0.0f);
     src->tight_max_g = (write_idx > 0) ? tmax_g : float3(dims);
 
@@ -2014,6 +2620,9 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
   out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, 0.0f);
   if (cached_entry->proc_em_linked) {
     out_rec.link_pad.z = PT_VDB_FLAG_EMIT_USE_FLAME;
+    if (cached_entry->proc_em_camera_only) {
+      out_rec.link_pad.z |= PT_VDB_FLAG_EMIT_CAMERA_ONLY;
+    }
   }
   return true;
 #endif
@@ -2616,16 +3225,28 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
             size_t(bc.b_coord.x);
         scratch_ind_px_[iidx] = float4(float(bid), sig_maj, em_maj, 1.0f);
 
-        if (emit_vvl && bc.sum_flame > 8.0f && out_vvl_lights.size() < 32) {
-          const float4x4 g2w = math::invert(cpu_grids[bc.grid_idx].world_to_grid);
-          const float3 cw = math::transform_point(
-              g2w, float3(float(bc.b_coord.x * 8 + 4), float(bc.b_coord.y * 8 + 4), float(bc.b_coord.z * 8 + 4)));
-          LightRecord vvl = {};
-          vvl.position_type = float4(cw, 0.0f);
-          vvl.direction_power = float4(0.0f, 0.0f, -1.0f, bc.sum_flame * 0.15f);
-          vvl.color_radius = float4(1.0f, 0.42f, 0.12f, cpu_grids[bc.grid_idx].voxel_size * 4.0f);
-          vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
-          out_vvl_lights.append(vvl);
+        const bool allow_vvl =
+            emit_vvl && bc.sum_flame > 8.0f && out_vvl_lights.size() < 32 &&
+            ((rec.link_pad.z & (PT_VDB_FLAG_EMIT_CAMERA_ONLY | PT_VDB_FLAG_HIDE_CAMERA)) == 0u);
+        if (allow_vvl) {
+          const bool is_blackbody = rec.emission_bb.w > 1e-4f;
+          const float3 em_rgb(rec.emission_bb.x, rec.emission_bb.y, rec.emission_bb.z);
+          if (is_blackbody || math::reduce_max(em_rgb) > 1e-4f) {
+            const float3 vvl_col = is_blackbody ? float3(1.0f, 0.42f, 0.12f) : em_rgb;
+            const float4x4 g2w = math::invert(cpu_grids[bc.grid_idx].world_to_grid);
+            const float3 cw = math::transform_point(
+                g2w,
+                float3(float(bc.b_coord.x * 8 + 4),
+                       float(bc.b_coord.y * 8 + 4),
+                       float(bc.b_coord.z * 8 + 4)));
+            LightRecord vvl = {};
+            vvl.position_type = float4(cw, 0.0f);
+            vvl.direction_power = float4(0.0f, 0.0f, -1.0f, bc.sum_flame * 0.15f);
+            vvl.color_radius = float4(
+                vvl_col.x, vvl_col.y, vvl_col.z, cpu_grids[bc.grid_idx].voxel_size * 4.0f);
+            vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
+            out_vvl_lights.append(vvl);
+          }
         }
       }
 
@@ -2655,11 +3276,20 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
           size_t(384) * size_t(384) * size_t(ab_z_needed * 12) * (any_fire ? 8u : 2u);
       const bool single_slot_mode = est_atlas_bytes > (size_t(1024u) * 1024u * 1024u);
 
+      auto wait_slot_fence = [&](int slot) {
+        if (atlas_fence_[slot] != nullptr && atlas_fence_tick_[slot] != 0 &&
+            (render_tick_ - atlas_fence_tick_[slot]) < 4u)
+        {
+          GPU_fence_wait(atlas_fence_[slot]);
+          atlas_fence_tick_[slot] = 0;
+        }
+      };
+
       if (single_slot_mode) {
         atlas_slot_ = 0;
         atlas_submitted_ = false;
         if (brick_atlas_tx_[1] || vel_atlas_tx_[1]) {
-          GPU_finish();
+          wait_slot_fence(1);
           brick_atlas_tx_[1].reset();
           vel_atlas_tx_[1].reset();
           atlas_dims_[1] = int3(0);
@@ -2672,12 +3302,12 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
         atlas_submitted_ = false;
       }
 
-      /* 2 槽复用覆盖前等待该槽前帧读取完成，同时允许即时释放旧纹理（零 retired 翻倍） */
+      /* 2 槽复用覆盖前仅等待该槽对应 GPU fence 完成，避免全局 GPU_finish() 管线气泡 */
       const bool slot_has_tex =
           (brick_atlas_tx_[atlas_slot_] && brick_atlas_tx_[atlas_slot_]->gpu_texture() != nullptr) ||
           (vel_atlas_tx_[atlas_slot_] && vel_atlas_tx_[atlas_slot_]->gpu_texture() != nullptr);
       if (slot_has_tex) {
-        GPU_finish();
+        wait_slot_fence(atlas_slot_);
       }
 
       const int3 upload_dims(32 * 12, 32 * 12, ab_z_needed * 12);

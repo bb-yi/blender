@@ -42,36 +42,36 @@ void node_bsdf_hair_principled(float4 color,
                                float /*melanin_redness*/,
                                float4 /*tint*/,
                                float3 /*absorption_coefficient*/,
-                               float /*roughness*/,
-                               float /*radial_roughness*/,
-                               float /*coat*/,
-                               float /*ior*/,
-                               float /*offset*/,
                                float /*aspect_ratio*/,
-                               float /*R*/,
-                               float /*TT*/,
-                               float /*TRT*/,
+                               float roughness,
+                               float radial_roughness,
+                               float /*coat*/,
+                               float ior,
+                               float offset,
                                float /*random_color*/,
                                float /*random_roughness*/,
                                float /*random*/,
                                float weight,
+                               float /*R*/,
+                               float /*TT*/,
+                               float /*TRT*/,
+                               float chiang_reflectance,
                                KernelGlobals &kg,
                                ShadingData &sd,
                                Closure &result)
 {
-  /* Placeholder closure.
-   * Some computation will have to happen here just like the Principled BSDF.
-   * For now fall back to a simpler diffuse surface so that we have at least a color feedback. */
-#if 0
-  ClosureHair hair_data;
-  hair_data.color = color.rgb * weight;
-  hair_data.offset = offset;
-  hair_data.roughness = float2(0.0f);
-  hair_data.T = sd.curve_B;
-#else
+  if (chiang_reflectance != 0.0f && sd.is_strand) {
+    ClosureHair hair;
+    hair.color = color.rgb * weight;
+    hair.offset = offset;
+    hair.roughness = float2(roughness, radial_roughness);
+    hair.T = sd.curve_T;
+    hair.ior = ior;
+    result = closure_eval(kg, sd, hair);
+    return;
+  }
   ClosureDiffuse hair_data;
   hair_data.color = color.rgb * weight;
   hair_data.N = sd.N;
-#endif
   result = closure_eval(kg, sd, hair_data);
 }

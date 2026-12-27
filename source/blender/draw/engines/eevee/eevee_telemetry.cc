@@ -26,6 +26,7 @@
 
 #include "DNA_scene_types.h"
 
+#include "GPU_compile_telemetry.hh"
 #include "GPU_context.hh"
 #include "GPU_state.hh"
 
@@ -717,7 +718,7 @@ bool TelemetryModule::use_time_sort() const
 bool TelemetryModule::gpu_timings_enabled() const
 {
   return inst_.scene != nullptr &&
-         (inst_.scene->eevee.performance_profiler_viewport_pause & 2) != 0 &&
+         (inst_.scene->eevee.performance_profiler_viewport_pause & 2) == 0 &&
          GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_context_active_get() != nullptr;
 }
 
@@ -978,7 +979,7 @@ void TelemetryModule::frame_end()
             any_ok = true;
           }
         }
-        if (any_ok && (ready || pf.age >= 6)) {
+        if (any_ok && (ready || pf.age >= 12)) {
           for (const auto &[path, val] : resolved) {
             source_state_->last_resolved_gpu[path] = val;
             Vector<double> &hist = source_state_->gpu_history[path];
@@ -994,7 +995,7 @@ void TelemetryModule::frame_end()
         }
       }
       pf.age++;
-      if (pf.age > 6) {
+      if (pf.age > 12) {
         source_state_->pending_gpu_frames.remove(i);
         continue;
       }
@@ -1053,6 +1054,14 @@ void TelemetryModule::frame_end()
       current_frame_.total_gpu_ms = last_rendered.total_gpu_ms;
       current_frame_.has_gpu_timings = last_rendered.has_gpu_timings;
       current_frame_.gpu_timings_strict = last_rendered.gpu_timings_strict;
+      if (!current_frame_.has_cross_engine_gpu && last_rendered.has_cross_engine_gpu) {
+        current_frame_.has_cross_engine_gpu = true;
+        current_frame_.gpu_total_viewport_ms = last_rendered.gpu_total_viewport_ms;
+        current_frame_.gpu_eevee_ms = last_rendered.gpu_eevee_ms;
+        current_frame_.gpu_overlay_ms = last_rendered.gpu_overlay_ms;
+        current_frame_.gpu_compositor_ms = last_rendered.gpu_compositor_ms;
+        current_frame_.gpu_gpencil_ms = last_rendered.gpu_gpencil_ms;
+      }
       if (current_frame_.pt_backend.empty()) {
         current_frame_.pt_backend = last_rendered.pt_backend;
         current_frame_.pt_denoiser = last_rendered.pt_denoiser;
@@ -1347,12 +1356,21 @@ void TelemetryModule::maybe_publish_cached_viewport()
   publish_viewport_snapshot(*record, viewport_summary, viewport_report);
 
   if (BLI_thread_is_main()) {
-    /* Capture sequence and sample progress change even when rounded timing text does not. */
     Scene *notify_scene = DEG_get_original(inst_.scene);
     if (notify_scene == nullptr) {
       notify_scene = inst_.scene;
     }
-    WM_main_add_notifier(NC_SPACE | ND_SPACE_OUTLINER | NA_EDITED, notify_scene);
+    const double now = BLI_time_now_seconds();
+    const bool sample_just_started = record->sample_index <= 1;
+    const bool sample_complete = (record->sample_count < 0xFFFFFFu) &&
+                                 (uint64_t(record->sample_index) >= record->sample_count);
+    const bool elapsed = (source_state_->last_outliner_notify_time == 0.0) ||
+                         ((now - source_state_->last_outliner_notify_time) >= 0.35);
+    /* Throttle Outliner rebuilds to ~3 Hz during continuous sampling so rows remain readable. */
+    if (sample_just_started || sample_complete || elapsed) {
+      source_state_->last_outliner_notify_time = now;
+      WM_main_add_notifier(NC_SPACE | ND_SPACE_OUTLINER | NA_EDITED, notify_scene);
+    }
   }
 }
 
@@ -1386,6 +1404,7 @@ void TelemetryModule::reset_epoch(const bool clear_source_session)
   source_state_->last_resolved_gpu.clear();
   source_state_->gpu_history.clear();
   source_state_->last_gpu_strict = false;
+  source_state_->last_outliner_notify_time = 0.0;
   if (clear_source_session) {
     source_state_->last_published_viewport_summary.clear();
     source_state_->last_published_viewport_report.clear();
@@ -1420,6 +1439,14 @@ void TelemetryModule::merge_draw_performance(const blender::DrawPerformanceMetri
   current_frame_.draw_sync_ms = metrics.sync_total_ms;
   current_frame_.draw_submission_ms = metrics.submission_total_ms;
   current_frame_.total_cpu_ms = metrics.sync_total_ms + metrics.submission_total_ms;
+  if (metrics.has_cross_engine_gpu) {
+    current_frame_.has_cross_engine_gpu = true;
+    current_frame_.gpu_total_viewport_ms = metrics.gpu_total_viewport_ms;
+    current_frame_.gpu_eevee_ms = metrics.gpu_eevee_ms;
+    current_frame_.gpu_overlay_ms = metrics.gpu_overlay_ms;
+    current_frame_.gpu_compositor_ms = metrics.gpu_compositor_ms;
+    current_frame_.gpu_gpencil_ms = metrics.gpu_gpencil_ms;
+  }
   instance_cache_stats_set(metrics.instance_cache);
 
   auto add_flat_sample = [&](const TelemetryStageId stage, const double cpu_ms) {
@@ -1878,14 +1905,6 @@ std::shared_ptr<const bke::SceneEeveePerformanceSnapshot> TelemetryModule::build
   snapshot->kind = kind;
   snapshot->mode = telemetry_mode_label(record.runtime_mode);
   snapshot->status = record.is_playback ? "Playback Active" : sample_status_string(record);
-  snapshot->timing_domain = "CPU wall time";
-  snapshot->timing_scope = snapshot->kind.rfind("viewport", 0) == 0 ?
-                               "Shared 3D draw cycle (Draw Sync + Draw/Submission; excludes "
-                               "depsgraph evaluation, viewport unbind, and post-draw UI overlay)" :
-                               (snapshot->kind == "final_render" ?
-                                    "EEVEE render samples + sync/submission/readback (excludes "
-                                    "Instance init and shader setup)" :
-                                    "EEVEE frame");
   snapshot->source_label = snapshot->kind.rfind("viewport", 0) == 0 ?
                                fmt::format("Viewport {} ({}x{}, Samples {})",
                                            record.source_id,
@@ -1935,6 +1954,68 @@ std::shared_ptr<const bke::SceneEeveePerformanceSnapshot> TelemetryModule::build
   snapshot->draw_sync_ms = record.draw_sync_ms;
   snapshot->draw_submission_ms = record.draw_submission_ms;
   snapshot->profiler_accounting_ms = record.profiler_accounting_ms;
+
+  /* Merge window-level non-draw timings, swapchain wait/latency, and cross-engine GPU breakdown. */
+  if (snapshot->kind.rfind("viewport", 0) == 0 && inst_.scene != nullptr) {
+    Scene *scene_orig = DEG_get_original(inst_.scene);
+    const bke::SceneEeveePerformanceRuntime *rt = scene_eevee_performance_runtime(
+        scene_orig ? scene_orig : inst_.scene);
+    if (rt != nullptr) {
+      bke::ViewportFrameTiming ft = rt->window_timing_get();
+      double pending_eval = 0.0, pending_py = 0.0;
+      int pending_runs = 0;
+      rt->scene_update_peek(pending_eval, pending_py, pending_runs);
+      if (pending_eval > 0.0 || pending_py > 0.0) {
+        ft.depsgraph_eval_ms = std::max(ft.depsgraph_eval_ms, pending_eval);
+        ft.python_handlers_ms = std::max(ft.python_handlers_ms, pending_py);
+        ft.python_handler_count = std::max(ft.python_handler_count, pending_runs);
+      }
+      ft.is_navigating = ft.is_navigating || inst_.is_navigating;
+
+      if (record.has_cross_engine_gpu) {
+        ft.has_cross_engine_gpu = true;
+        ft.total_viewport_gpu_ms = record.gpu_total_viewport_ms;
+        ft.eevee_gpu_ms = (record.gpu_eevee_ms > 0.0) ? record.gpu_eevee_ms : record.total_gpu_ms;
+        ft.overlay_gpu_ms = record.gpu_overlay_ms;
+        ft.compositor_gpu_ms = record.gpu_compositor_ms;
+        ft.gpencil_gpu_ms = record.gpu_gpencil_ms;
+      }
+      else if (record.has_gpu_timings) {
+        ft.total_viewport_gpu_ms = record.total_gpu_ms;
+        ft.eevee_gpu_ms = record.total_gpu_ms;
+      }
+
+      int pending_comp = 0;
+      double comp_wall_ms = 0.0;
+      gpu::compile_telemetry::active_compile_summary(pending_comp, comp_wall_ms);
+
+      const double cpu_total_ms = ft.input_ops_ms + ft.depsgraph_eval_ms + ft.python_handlers_ms +
+                                  record.draw_sync_ms + ft.other_ui_cpu_ms;
+      if (pending_comp > 0) {
+        ft.bottleneck = "Compiling";
+      }
+      else if (ft.total_viewport_gpu_ms > std::max(cpu_total_ms, 16.7)) {
+        ft.bottleneck = "GPU Bound";
+      }
+      else if (ft.python_handlers_ms >= 5.0 && ft.python_handlers_ms >= ft.depsgraph_eval_ms) {
+        ft.bottleneck = "Addon Bound";
+      }
+      else if (ft.depsgraph_eval_ms >= record.draw_sync_ms && ft.depsgraph_eval_ms >= 5.0) {
+        ft.bottleneck = "Eval Bound";
+      }
+      else if (record.draw_sync_ms >= 8.0) {
+        ft.bottleneck = "Sync Bound";
+      }
+      else if (ft.other_ui_cpu_ms >= 8.0) {
+        ft.bottleneck = "UI Bound";
+      }
+      else {
+        ft.bottleneck = "Balanced";
+      }
+      snapshot->frame_timing = std::move(ft);
+    }
+  }
+
   snapshot->summary = summary;
   snapshot->report = report;
   snapshot->root.id = snapshot->kind + "/root";
@@ -2004,6 +2085,9 @@ void TelemetryModule::publish_viewport_snapshot(const TelemetryFrameRecord &reco
   source.closed = source_state_->closed;
   source.latest = latest;
   runtime->viewport_source_publish(std::move(source), summary, report);
+  if (latest->frame_timing.is_navigating) {
+    runtime->nav_snapshot_publish(latest);
+  }
   source_state_->last_published_viewport_summary = summary;
   source_state_->last_published_viewport_report = report;
 }
@@ -2079,40 +2163,129 @@ std::string TelemetryModule::viewport_summary_line() const
     return "";
   }
 
-  const double total_cpu_ms = averaged_total_cpu_ms(record->runtime_mode);
-  const auto averages = averaged_stage_values(record->runtime_mode);
-  const double sync_ms = record->has_shared_draw_timing ?
-                             averages[int(TelemetryStageId::DrawSyncShared)] :
-                             (averages[int(TelemetryStageId::SyncBegin)] +
-                              averages[int(TelemetryStageId::SyncObjects)] +
-                              averages[int(TelemetryStageId::SyncEnd)]);
-  const double main_ms = averages[int(TelemetryStageId::MainView)];
-  const double deferred_ms = averages[int(TelemetryStageId::MainDeferred)];
-  const double dof_ms = averages[int(TelemetryStageId::PostDepthOfField)];
-  const double filter_ms = averages[int(TelemetryStageId::MainFilterBeforeVolumeFog)] +
-                           averages[int(TelemetryStageId::MainFilterBeforePostFX)] +
-                           averages[int(TelemetryStageId::PostFilterBeforeDepthOfField)] +
-                           averages[int(TelemetryStageId::PostFilterBeforeComposite)];
+  bke::ViewportFrameTiming ft;
+  if (inst_.scene != nullptr) {
+    Scene *scene_orig = DEG_get_original(inst_.scene);
+    if (const bke::SceneEeveePerformanceRuntime *rt = scene_eevee_performance_runtime(
+            scene_orig ? scene_orig : inst_.scene))
+    {
+      ft = rt->window_timing_get();
+      double pending_eval = 0.0, pending_py = 0.0;
+      int pending_runs = 0;
+      rt->scene_update_peek(pending_eval, pending_py, pending_runs);
+      if (pending_eval > 0.0 || pending_py > 0.0) {
+        ft.depsgraph_eval_ms = std::max(ft.depsgraph_eval_ms, pending_eval);
+        ft.python_handlers_ms = std::max(ft.python_handlers_ms, pending_py);
+        ft.python_handler_count = std::max(ft.python_handler_count, pending_runs);
+      }
+    }
+  }
+  const bool is_nav = ft.is_navigating || inst_.is_navigating;
 
-  const std::string gpu_part = record->has_gpu_timings ?
-                                   fmt::format(" | GPU {:.2f} ms{}",
-                                               record->total_gpu_ms,
-                                               record->gpu_timings_strict ? " (Strict)" : "") :
-                                   std::string();
-  return fmt::format("Perf Draw CPU {:.2f} ms{} | Avg {:.2f} | Prof {:.2f} | Eval {} | Sample {} ({}) | Avg Sync {:.2f} | Main {:.2f} | Deferred {:.2f} | DOF {:.2f} | Filter {:.2f}",
-                     record->total_cpu_ms,
-                     gpu_part,
-                     total_cpu_ms,
-                     record->profiler_accounting_ms,
-                     record->has_last_evaluation ? fmt::format("{:.2f} ms", record->last_evaluation_ms) :
-                                                   std::string("n/a"),
-                     sample_progress_string(*record),
-                     sample_status_string(*record),
-                     sync_ms,
-                     main_ms,
-                     deferred_ms,
-                     dof_ms,
-                     filter_ms);
+  const double gpu_eevee = record->has_cross_engine_gpu && record->gpu_eevee_ms > 0.0 ?
+                               record->gpu_eevee_ms :
+                               record->total_gpu_ms;
+  const double gpu_total = record->has_cross_engine_gpu ? record->gpu_total_viewport_ms :
+                                                          record->total_gpu_ms;
+  const bool has_gpu = record->has_cross_engine_gpu || record->has_gpu_timings;
+  const double cpu_sync = record->draw_sync_ms;
+  const double cpu_total = ft.input_ops_ms + ft.depsgraph_eval_ms + ft.python_handlers_ms +
+                           cpu_sync + ft.other_ui_cpu_ms;
+
+  int pending_comp = 0;
+  double comp_wall_ms = 0.0;
+  gpu::compile_telemetry::active_compile_summary(pending_comp, comp_wall_ms);
+
+  std::string bottleneck = "Balanced";
+  if (pending_comp > 0) {
+    bottleneck = "Compiling";
+  }
+  else if (has_gpu && gpu_total > std::max(cpu_total, 16.7)) {
+    bottleneck = "GPU Bound";
+  }
+  else if (ft.python_handlers_ms >= 5.0 && ft.python_handlers_ms >= ft.depsgraph_eval_ms) {
+    bottleneck = "Addon Bound";
+  }
+  else if (ft.depsgraph_eval_ms >= cpu_sync && ft.depsgraph_eval_ms >= 5.0) {
+    bottleneck = "Eval Bound";
+  }
+  else if (cpu_sync >= 8.0) {
+    bottleneck = "Sync Bound";
+  }
+  else if (ft.other_ui_cpu_ms >= 8.0) {
+    bottleneck = "UI Bound";
+  }
+
+  std::string line1;
+  if (pending_comp > 0) {
+    line1 = fmt::format("Compiling {} shaders ({:.0f} ms)", pending_comp, comp_wall_ms);
+    if (ft.avg_frame_interval_ms > 0.01) {
+      line1 += fmt::format(
+          " | Frame {:.1f} ms ({:.1f} FPS)", ft.avg_frame_interval_ms, ft.real_fps);
+    }
+  }
+  else {
+    const std::string frame_part =
+        (ft.avg_frame_interval_ms > 0.01) ?
+            fmt::format("Frame {:.1f} ms ({:.1f} FPS | P95 {:.1f})",
+                        ft.avg_frame_interval_ms,
+                        ft.real_fps,
+                        ft.p95_frame_interval_ms) :
+            (has_gpu ? fmt::format("Frame ~{:.1f} ms (GPU)", gpu_total) :
+                       fmt::format("Frame ~{:.1f} ms", cpu_total));
+    const std::string hand_part =
+        ft.has_hand_latency ?
+            fmt::format("Hand {:.0f} ms (Q{})", ft.hand_latency_ms, ft.in_flight_frames) :
+            fmt::format("Hand Idle (Q{})", ft.in_flight_frames);
+    const std::string mode_part = is_nav ? "Nav" :
+                                           fmt::format("S {}", sample_progress_string(*record));
+    line1 = fmt::format("{} | {} | [{}] [{}]", frame_part, hand_part, bottleneck, mode_part);
+  }
+
+  std::string gpu_part;
+  if (has_gpu) {
+    std::string gpu_sub = fmt::format("EEVEE {:.1f}", gpu_eevee);
+    if (record->has_cross_engine_gpu && record->gpu_overlay_ms >= 0.1) {
+      gpu_sub += fmt::format(" + OVL {:.1f}", record->gpu_overlay_ms);
+    }
+    if (record->has_cross_engine_gpu && record->gpu_compositor_ms >= 0.1) {
+      gpu_sub += fmt::format(" + Comp {:.1f}", record->gpu_compositor_ms);
+    }
+    if (record->has_cross_engine_gpu && record->gpu_gpencil_ms >= 0.1) {
+      gpu_sub += fmt::format(" + GP {:.1f}", record->gpu_gpencil_ms);
+    }
+    gpu_part = fmt::format("GPU {:.1f} ms ({})", gpu_total, gpu_sub);
+  }
+  else {
+    gpu_part = (GPU_backend_get_type() == GPU_BACKEND_VULKAN) ? "GPU Pending" :
+                                                                 "GPU N/A (OpenGL)";
+  }
+
+  std::string cpu_sub;
+  auto append_cpu = [&](const char *label, const double ms) {
+    if (ms < 0.5) {
+      return;
+    }
+    if (!cpu_sub.empty()) {
+      cpu_sub += " + ";
+    }
+    cpu_sub += fmt::format("{} {:.1f}", label, ms);
+  };
+  append_cpu("Sync", cpu_sync);
+  append_cpu("Eval", ft.depsgraph_eval_ms);
+  append_cpu("Addons", ft.python_handlers_ms);
+  append_cpu("UI", ft.other_ui_cpu_ms);
+  append_cpu("Ops", ft.input_ops_ms);
+
+  std::string line2 = cpu_sub.empty() ?
+                          fmt::format("{} | CPU {:.1f} ms", gpu_part, cpu_total) :
+                          fmt::format("{} | CPU {:.1f} ms ({})", gpu_part, cpu_total, cpu_sub);
+  if (ft.has_swapchain_stats) {
+    const double wait_ms = ft.fence_wait_ms + ft.acquire_wait_ms;
+    line2 += fmt::format(" | Wait {:.1f} ms", wait_ms);
+  }
+
+  return line1 + "\n" + line2;
 }
 
 Vector<int> TelemetryModule::sorted_stage_indices(const TelemetryFrameRecord &record) const
@@ -2410,54 +2583,76 @@ Vector<std::string> TelemetryModule::viewport_overlay_lines(const bool include_s
     return {};
   }
 
-  const auto averages = averaged_stage_values(record->runtime_mode);
-  Vector<std::string> lines;
-  lines.append(viewport_summary_line());
-  lines.append(fmt::format("Feat AO={} DOF={} MB={} Vol={} RT={}",
-                           record->features.has_ao ? "On" : "Off",
-                           record->features.has_dof ? "On" : "Off",
-                           record->features.has_motion_blur ? "On" : "Off",
-                           record->features.has_volume ? "On" : "Off",
-                           record->features.has_raytracing ? "On" : "Off"));
-  lines.append(fmt::format("Cnt F={} RTex={} L={} P={} NPR={} Ray={} GLSL={}",
-                           record->features.filter_material_count,
-                           record->features.render_texture_count,
-                           record->features.light_count,
-                           record->features.probe_count,
-                           record->features.npr_material_count,
-                           record->features.raycast_material_count,
-                           record->features.glsl_function_material_count));
-
+  Vector<std::string> lines = split_overlay_text(viewport_summary_line());
   if (!include_stage_list) {
     return lines;
   }
 
-  {
-    const int stage_index = int(TelemetryStageId::MainUpdateView);
-    const TelemetryStageSample &stage = record->stages[stage_index];
-    const double avg_ms = averages[stage_index];
-    lines.append(fmt::format("MV.Update               {:>6.3f} | {:>6.3f} | c{}",
-                             stage.cpu_ms,
-                             avg_ms,
-                             stage.call_count));
+  struct TopEntry {
+    std::string label;
+    const char *domain;
+    double ms;
+  };
+  Vector<TopEntry> entries;
+
+  /* Add top leaf GPU scopes from EEVEE (no CPU column). */
+  for (const TelemetryScopeNode &node : record->scope_nodes) {
+    if (node.gpu_calls <= 0 || node.stage == TelemetryStageId::Count || node.gpu_ms < 0.5) {
+      continue;
+    }
+    if (node.children.is_empty()) {
+      entries.append({stage_label(node.stage), "GPU", node.gpu_ms});
+    }
+  }
+  if (record->has_cross_engine_gpu) {
+    if (record->gpu_overlay_ms >= 0.5) {
+      entries.append({"Overlay", "GPU", record->gpu_overlay_ms});
+    }
+    if (record->gpu_compositor_ms >= 0.5) {
+      entries.append({"Compositor", "GPU", record->gpu_compositor_ms});
+    }
+    if (record->gpu_gpencil_ms >= 0.5) {
+      entries.append({"Grease Pencil", "GPU", record->gpu_gpencil_ms});
+    }
+  }
+  if (record->draw_sync_ms >= 0.5) {
+    entries.append({"Draw Sync", "CPU", record->draw_sync_ms});
+  }
+  if (inst_.scene != nullptr) {
+    Scene *scene_orig = DEG_get_original(inst_.scene);
+    if (const bke::SceneEeveePerformanceRuntime *rt = scene_eevee_performance_runtime(
+            scene_orig ? scene_orig : inst_.scene))
+    {
+      const bke::ViewportFrameTiming ft = rt->window_timing_get();
+      double pending_eval = 0.0, pending_py = 0.0;
+      int pending_runs = 0;
+      rt->scene_update_peek(pending_eval, pending_py, pending_runs);
+      const double eval_ms = std::max(ft.depsgraph_eval_ms, pending_eval);
+      const double py_ms = std::max(ft.python_handlers_ms, pending_py);
+      if (eval_ms >= 0.5) {
+        entries.append({"Depsgraph Eval", "CPU", eval_ms});
+      }
+      if (py_ms >= 0.5) {
+        entries.append({"Python Handlers", "CPU", py_ms});
+      }
+      if (ft.other_ui_cpu_ms >= 0.5) {
+        entries.append({"Other UI", "CPU", ft.other_ui_cpu_ms});
+      }
+      const double wait_ms = ft.fence_wait_ms + ft.acquire_wait_ms;
+      if (ft.has_swapchain_stats && wait_ms >= 0.5) {
+        entries.append({"Fence/Acquire Wait", "WAIT", wait_ms});
+      }
+    }
   }
 
-  int display_index = 1;
-  for (const int stage_index : sorted_stage_indices(*record)) {
-    if (stage_index == int(TelemetryStageId::MainUpdateView)) {
-      continue;
-    }
-    const TelemetryStageSample &stage = record->stages[stage_index];
-    const double avg_ms = averages[stage_index];
-    if (stage.cpu_ms <= 0.1 && avg_ms <= 0.05) {
-      continue;
-    }
-    lines.append(fmt::format("{:>2}. {:<22} {:>6.3f} | {:>6.3f} | c{}",
-                             display_index++,
-                             stage_label(TelemetryStageId(stage_index)),
-                             stage.cpu_ms,
-                             avg_ms,
-                             stage.call_count));
+  std::sort(entries.begin(), entries.end(), [](const TopEntry &a, const TopEntry &b) {
+    return a.ms > b.ms;
+  });
+
+  const int max_show = std::min(5, int(entries.size()));
+  for (int i = 0; i < max_show; i++) {
+    const TopEntry &e = entries[i];
+    lines.append(fmt::format("{}. {:<22} {:>6.1f} ms ({})", i + 1, e.label, e.ms, e.domain));
   }
   return lines;
 }

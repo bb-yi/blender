@@ -57,15 +57,12 @@ enum eMaterialPipeline {
   MAT_PIPE_OUTLINE_FREESTYLE,
   /* Undithered body coverage for the optional outline shell self-occlusion test. */
   MAT_PIPE_OUTLINE_SHELL_SELF_DEPTH,
-  MAT_PIPE_SHADOW_TINT,
   MAT_PIPE_HARDWARE_SHELL_GEOMETRY,
   /* The zero-depth portion of a World G-buffer output. */
   MAT_PIPE_WORLD_SURFACE_SKY,
   MAT_PIPE_DECAL,
   MAT_PIPE_MESH_DECAL,
   MAT_PIPE_ORTHO_DECAL,
-  /* Uses the same replay shader with the Ray Surface closure graph as its root. */
-  MAT_PIPE_RAY_SHADOW_TINT,
   MAT_PIPE_PT_SURFACE,
 };
 

@@ -23,6 +23,7 @@
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_object.hh"
+#include "BKE_subdiv_modifier.hh"
 #include "BLI_map.hh"
 #include "BLI_set.hh"
 #include "BLI_time.hh"
@@ -63,9 +64,10 @@ static int64_t velocity_buffer_capacity(const int64_t used,
                                         const int64_t capacity,
                                         const int64_t minimum,
                                         const int64_t maximum,
-                                        uint32_t &low_usage_count)
+                                        uint32_t &low_usage_count,
+                                        const int64_t max_growth = std::numeric_limits<int64_t>::max())
 {
-  BLI_assert(used >= 0 && used <= maximum && minimum <= maximum);
+  BLI_assert(used >= 0 && used <= maximum && minimum > 0 && minimum <= maximum && max_growth > 0);
   const int64_t required = std::max(used, minimum);
   bool resize = required > capacity;
   if (resize || used >= capacity / 4 + int64_t(capacity % 4 != 0)) {
@@ -80,8 +82,8 @@ static int64_t velocity_buffer_capacity(const int64_t used,
   }
   int64_t target = minimum;
   while (target < required) {
-    /* The device limit need not be a power of two. Do not round past it or overflow. */
-    target = target > maximum / 2 ? maximum : target * 2;
+    /* Bound the increment before adding it, including for non-power-of-two device limits. */
+    target += std::min({target, max_growth, maximum - target});
   }
   return target;
 }
@@ -124,7 +126,7 @@ void VelocityModule::init()
   runtime_stats_ = {};
   if (runtime_stats_enabled_) {
     for (const VelocityGeometryBuf *buffer : geometry_steps) {
-      runtime_stats_.geometry_capacity_bytes += uint64_t(buffer->size()) * sizeof(float4);
+      runtime_stats_.geometry_capacity_bytes += uint64_t(buffer->capacity()) * sizeof(float4);
     }
     runtime_stats_.indirection_capacity_bytes = uint64_t(indirection_buf.size()) *
                                                 sizeof(VelocityIndex);
@@ -385,10 +387,9 @@ void VelocityModule::ensure_dummy_buffers()
   indirection_initialized_size_ = std::max<int64_t>(indirection_initialized_size_, 1);
   velocity_buffer_upload(indirection_buf, 0);
 
-  const float4 dummy(0.0f);
-  for (VelocityGeometryBuf *buffer : geometry_steps) {
-    buffer->resize(std::max<int64_t>(buffer->size(), 16));
-    if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    const float4 dummy(0.0f);
+    for (VelocityGeometryBuf *buffer : geometry_steps) {
       GPU_storagebuf_usage_size_set(*buffer, sizeof(float4));
       GPU_storagebuf_update(*buffer, &dummy);
     }
@@ -440,9 +441,23 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
         case OB_POINTCLOUD:
           data.pos_buf = DRW_pointcloud_position_and_radius_buffer_get(ob_handle.object);
           break;
-        case OB_MESH:
+        case OB_MESH: {
+          /* Position extraction expands the same local vertices in corner order. Loose
+           * geometry, edit cages and GPU subdivision have additional inputs. */
+          const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*ob_handle.object);
+          if (!mesh.runtime->edit_mesh && !BKE_subsurf_modifier_has_gpu_subdiv(&mesh) &&
+              mesh.corners_num > 0 && mesh.loose_edges().is_empty() && mesh.loose_verts().is_empty())
+          {
+            const uint64_t owner = mesh_positions_.lookup_or_add(
+                MeshPositionKey{mesh.vert_positions(), mesh.corner_verts(), {}}, velocity_id);
+            if (owner != velocity_id) {
+              data.shared_id = owner;
+              return data;
+            }
+          }
           data.pos_buf = DRW_cache_mesh_surface_get(ob_handle.object);
           break;
+        }
         default:
           break;
       }
@@ -450,7 +465,10 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
     };
 
     const VelocityGeometryData &data = geometry_map.lookup_or_add_cb(velocity_id, add_cb);
-    has_deform = data.has_data();
+    if (data.shared_id) {
+      velocity_id = data.shared_id;
+    }
+    has_deform = data.shared_id || data.has_data();
   }
 
   bool any_instance_has_motion = false;
@@ -526,6 +544,11 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
 
 void VelocityModule::geometry_steps_fill()
 {
+  mesh_positions_.clear();
+  /* Offline blur reads PREVIOUS and NEXT only. CURRENT is rasterized directly and
+   * only its length is needed to reject topology changes. Keep the actual copy for
+   * backward-only animation where CURRENT becomes the next frame's history. */
+  const bool length_only = step_ == STEP_CURRENT && !inst_.is_viewport() && !backward_only_;
   const double start_time = runtime_stats_enabled_ ? BLI_time_now_seconds() : 0.0;
   /* Offsets/lengths are signed shader integers; the copy API has unsigned byte offsets/sizes. */
   const uint64_t maximum = std::min({uint64_t(GPU_max_storage_buffer_size() / sizeof(float4)),
@@ -545,7 +568,9 @@ void VelocityModule::geometry_steps_fill()
     }
     geom.len = int(src_len);
     geom.ofs = int(dst_ofs);
-    dst_ofs += src_len;
+    if (!length_only) {
+      dst_ofs += src_len;
+    }
   }
 
   /* Fallback when velocity buffer could not be allocated.  */
@@ -564,16 +589,24 @@ void VelocityModule::geometry_steps_fill()
     }
     return;
   }
-  const int64_t old_capacity = geometry_steps[step_]->size();
-  const int64_t capacity = velocity_buffer_capacity(
-      int64_t(dst_ofs), old_capacity, 16, int64_t(maximum), geometry_low_usage_count_[step_]);
-  geometry_steps[step_]->resize(capacity);
+  const int64_t old_capacity = geometry_steps[step_]->capacity();
+  /* Keep doubling small snapshots. Above 64 MiB, bound the unused tail per shutter step
+   * on allocation, even when several large deformed meshes cross a power of two. */
+  constexpr int64_t max_growth = (64 * 1024 * 1024) / sizeof(float4);
+  const int64_t capacity = velocity_buffer_capacity(int64_t(dst_ofs),
+                                                    old_capacity,
+                                                    16,
+                                                    int64_t(maximum),
+                                                    geometry_low_usage_count_[step_],
+                                                    max_growth);
+  /* The current step is filled from scratch. Other steps retain their own snapshots. */
+  geometry_steps[step_]->set_capacity(capacity);
   if (runtime_stats_enabled_) {
     runtime_stats_.geometry_reallocations += capacity != old_capacity;
     runtime_stats_.geometry_shrinks += capacity < old_capacity;
-    runtime_stats_.geometry_capacity_bytes = uint64_t(geometry_steps[0]->size() +
-                                                      geometry_steps[1]->size() +
-                                                      geometry_steps[2]->size()) *
+    runtime_stats_.geometry_capacity_bytes = uint64_t(geometry_steps[0]->capacity() +
+                                                      geometry_steps[1]->capacity() +
+                                                      geometry_steps[2]->capacity()) *
                                              sizeof(float4);
     runtime_stats_.snapshot_vertices += dst_ofs;
     runtime_stats_.snapshot_copy_bytes += dst_ofs * sizeof(float4);
@@ -602,7 +635,7 @@ void VelocityModule::geometry_steps_fill()
 
   for (VelocityGeometryData &geom : geometry_map.values()) {
     gpu::VertBuf *pos_buf = geom.pos_buf_get();
-    if (!pos_buf || geom.len == 0) {
+    if (length_only || !pos_buf || geom.len == 0) {
       continue;
     }
     const GPUVertFormat *format = GPU_vertbuf_get_format(pos_buf);
@@ -619,9 +652,8 @@ void VelocityModule::geometry_steps_fill()
       copy_ps.push_constant("start_offset", geom.ofs);
       copy_ps.push_constant("vertex_stride", int(format->stride / 4));
       copy_ps.push_constant("vertex_count", geom.len);
-      uint group_len_x = divide_ceil_u(geom.len, VERTEX_COPY_GROUP_SIZE);
-      uint verts_per_thread = divide_ceil_u(group_len_x, GPU_max_work_group_count(0));
-      copy_ps.dispatch(int3(group_len_x / verts_per_thread, 1, 1));
+      const int group_len_x = int(divide_ceil_u(geom.len, VERTEX_COPY_GROUP_SIZE));
+      copy_ps.dispatch(int3(std::min(group_len_x, GPU_max_work_group_count(0)), 1, 1));
     }
   }
 
@@ -736,6 +768,7 @@ void VelocityModule::end_sync()
   if (inst_.is_viewport() && !viewport_object_velocity_enabled_) {
     velocity_map.clear();
     geometry_map.clear();
+    mesh_positions_.clear();
     object_steps_usage[STEP_PREVIOUS] = 0;
     object_steps_usage[STEP_CURRENT] = 0;
     camera_steps[STEP_PREVIOUS]->push_update();

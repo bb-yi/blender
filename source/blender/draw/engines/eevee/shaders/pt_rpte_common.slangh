@@ -136,13 +136,6 @@ float pt_rpte_target_pdf(float3 c)
   return pt_luma(pt_clamp_luma(max(c, float3(0.0f, 0.0f, 0.0f)), cap));
 }
 
-float pt_rpte_power_heur(float a, float b)
-{
-  float a2 = a * a;
-  float b2 = b * b;
-  return a2 / max(a2 + b2, 1e-20f);
-}
-
 float3 pt_from_prev_world(InstanceRecord inst, float3 prev_wp)
 {
   float3 p = prev_wp - inst.prev_o2w_c3.xyz;
@@ -223,14 +216,10 @@ bool pt_rpte_visibility_ok(float3 a, float3 n_a, float3 dir, float max_dist, flo
   if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) {
     return pt_max3(pt_trace_shadow_trans(ro, dir, max_dist, eps, false)) > 0.25f;
   }
-  PtHit vh = pt_trace_ray_ser(scene_as,
-                              RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-                              0xFFu,
-                              ro,
-                              1e-4f,
-                              dir,
-                              min(max(max_dist - eps * 2.0f, 0.0f), max_dist * 0.9985f),
-                              false,
-                              0u);
+  float tmax = min(max(max_dist - eps * 2.0f, 0.0f), max_dist * 0.9985f);
+  if (tmax <= 1e-4f) {
+    return true;
+  }
+  PtHit vh = pt_shadow_hit(ro, dir, 1e-4f, tmax, uint2(0u), true);
   return !vh.hit;
 }

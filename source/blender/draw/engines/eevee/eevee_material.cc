@@ -570,7 +570,8 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
   has_time_dependent_materials_ |= GPU_material_is_time_dependent(matpass.gpumat);
   /* Read the active graph flag before substituting a queued material. Depth and shadow passes
    * can reuse a default shader without pruning inactive branches. */
-  if (!has_planar_probe_reader_ && !(ob->visibility_flag & OB_HIDE_CAMERA) &&
+  if (!has_planar_probe_reader_ &&
+      !((ob->visibility_flag & OB_HIDE_CAMERA) || (ob->base_flag & BASE_INDIRECT_ONLY)) &&
       probe_capture == MAT_PROBE_NONE &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED_NPR))
   {
@@ -629,7 +630,8 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
       material_failed = true;
       if (GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_RAW_SHADOW_MAP) &&
           ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD) &&
-          probe_capture == MAT_PROBE_NONE && !(ob->visibility_flag & OB_HIDE_CAMERA))
+          probe_capture == MAT_PROBE_NONE &&
+          !((ob->visibility_flag & OB_HIDE_CAMERA) || (ob->base_flag & BASE_INDIRECT_ONLY)))
       {
         inst_.pipelines.require_native_shadows("custom shader reads shadow-map texels", blender_mat->id.name + 2);
       }
@@ -832,7 +834,9 @@ MaterialPass MaterialModule::stencil_writer_surface_get(Object *ob,
                                                         blender::Material *material,
                                                         eMaterialGeometry geometry_type)
 {
-  if (inst_.is_baking() || (ob->visibility_flag & OB_HIDE_CAMERA) || !material->stencil_enabled ||
+  if (inst_.is_baking() ||
+      ((ob->visibility_flag & OB_HIDE_CAMERA) || (ob->base_flag & BASE_INDIRECT_ONLY)) ||
+      !material->stencil_enabled ||
       (material->stencil_write_mask & 15) == 0 || !geometry_type_has_surface(geometry_type) ||
       (material->stencil_pass_op == MA_STENCIL_OP_KEEP &&
        material->stencil_fail_op == MA_STENCIL_OP_KEEP &&
@@ -863,14 +867,17 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                         bool has_motion)
 {
   Object *ob = ob_handle.object;
-  bool hide_on_camera = ob->visibility_flag & OB_HIDE_CAMERA;
+  bool hide_on_camera = (ob->visibility_flag & OB_HIDE_CAMERA) ||
+                        (ob->base_flag & BASE_INDIRECT_ONLY);
+  const short effective_vis = short(ob->visibility_flag |
+                                    ((ob->base_flag & BASE_INDIRECT_ONLY) ? OB_HIDE_CAMERA : 0));
   const bool hide_from_raycast = ob->visibility_flag & OB_HIDE_RAYCAST;
 
   if (geometry_type == MAT_GEOM_VOLUME) {
     MaterialKey material_key(blender_mat,
                              geometry_type,
                              MAT_PIPE_VOLUME_MATERIAL,
-                             ob->visibility_flag,
+                             effective_vis,
                              0,
                              inst_.scene->eevee.use_outline != 0);
     Material &mat = material_map_.lookup_or_add_cb(material_key, [&]() {
@@ -922,7 +929,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
   MaterialKey material_key(blender_mat,
                            geometry_type,
                            prepass_pipe,
-                           ob->visibility_flag,
+                           effective_vis,
                            ob->refraction_layer_index,
                            use_outline,
                            ob->use_npr_refraction_background &&
@@ -969,7 +976,9 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         }
       }
       mat.stencil_writer_surface = stencil_writer_surface_get(ob, blender_mat, geometry_type);
-      material_telemetry_features_update(mat);
+      if (inst_.telemetry.enabled()) {
+        material_telemetry_features_update(mat);
+      }
       return mat;
     }
     auto mat_reads_hwrt_shadow = [](GPUMaterial *gpumat) -> bool {
@@ -991,7 +1000,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       gpu::Shader *shader = GPU_material_get_shader(gpumat);
       return shader != nullptr &&
              (GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0 ||
-              GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0);
+              GPU_shader_get_uniform(shader, "forward_shadow_options") >= 0);
     };
 
     if (inst_.is_baking()) {
@@ -1000,7 +1009,12 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
       /* TODO(fclem): Still need the shading pass for correct attribute extraction. Would be better
        * to avoid this shader compilation in another context. */
-      mat.shading = material_pass_get(ob, blender_mat, surface_pipe, geometry_type);
+      mat.shading = material_pass_get(ob,
+                                      blender_mat,
+                                      surface_pipe,
+                                      geometry_type,
+                                      MAT_PROBE_NONE,
+                                      !(hide_on_camera || !color_write));
       mat.npr = MaterialPass();
       mat.overlap_masking = MaterialPass();
       mat.outline_occlusion = MaterialPass();
@@ -1022,7 +1036,12 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
         mat.prepass = material_pass_get(ob, blender_mat, prepass_pipe, geometry_type);
       }
 
-      mat.shading = material_pass_get(ob, blender_mat, surface_pipe, geometry_type);
+      mat.shading = material_pass_get(ob,
+                                      blender_mat,
+                                      surface_pipe,
+                                      geometry_type,
+                                      MAT_PROBE_NONE,
+                                      !(hide_on_camera || !color_write));
       if (!hide_on_camera && color_write && use_outline && mat.uses_outline_control &&
           geometry_type_is_mesh(geometry_type))
       {
@@ -1244,20 +1263,6 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
     }
     if (is_shadow_caster && !disable_depth_offset_shadow) {
       mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
-      /* Mesh extraction runs before end_sync. A textured Ray Surface can require UVs or
-       * attributes that are completely absent from the camera material. */
-      if (geometry_type == MAT_GEOM_MESH && inst_.raytracing.use_hardware_shadows()) {
-        mat.has_ray_surface = inst_.path_tracing.ray_surface_get(blender_mat,
-                                                                 mat.ray_shadow_material);
-        if (mat.ray_shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)
-        {
-          mat.ray_shadow = shadow_shader_get(blender_mat, MAT_PIPE_RAY_SHADOW_TINT);
-          if (!mat.ray_shadow) {
-            /* Keep native shadowing until the current or next viewport sync can install the
-             * replay shader and its alpha or tint textures together. */
-          }
-        }
-      }
     }
 
     if (geometry_type == MAT_GEOM_MESH) {
@@ -1422,7 +1427,9 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
     }
 
-    material_telemetry_features_update(mat);
+    if (inst_.telemetry.enabled()) {
+      material_telemetry_features_update(mat);
+    }
     return mat;
   });
 
@@ -1480,7 +1487,7 @@ MaterialArray &MaterialModule::material_array_get(const ObjectHandle &ob_handle,
 
   bool shell_self_occlusion = false;
   if (ob->type == OB_MESH && !inst_.is_baking() &&
-      (ob->visibility_flag & OB_HIDE_CAMERA) == 0)
+      !((ob->visibility_flag & OB_HIDE_CAMERA) || (ob->base_flag & BASE_INDIRECT_ONLY)))
   {
     for (const int i : IndexRange(materials_len)) {
       if (used_slots != nullptr && !used_slots->contains(i)) {

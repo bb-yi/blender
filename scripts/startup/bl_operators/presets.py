@@ -652,6 +652,7 @@ class AddPresetEEVEERaytracing(AddPresetBase, Operator):
         "eevee.pathtracing_light_sampling",
         "eevee.pathtracing_neeat_candidates",
         "eevee.pathtracing_max_emissive_triangles",
+        "eevee.use_pathtracing_cycles_alignment",
         "eevee.pathtracing_use_caustics",
         "eevee.pathtracing_caustic_grid",
         "eevee.pathtracing_use_restir_gi",

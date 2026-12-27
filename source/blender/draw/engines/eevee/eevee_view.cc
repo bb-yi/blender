@@ -278,7 +278,7 @@ void ShadingView::render()
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(render_view_, extent_, TelemetryShadowContext::MainView);
 
-  if (inst_.volume.use_raster_volume()) {
+  if (inst_.volume.use_raster_volume() || inst_.path_tracing.needs_gpu_froxel_volume()) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumePrepass);
     inst_.volume.draw_prepass(main_view_);
   }

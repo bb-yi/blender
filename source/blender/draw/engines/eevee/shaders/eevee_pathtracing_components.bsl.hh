@@ -308,11 +308,11 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     float shadow = 1.0f;
     if (srt.shared_lighting && highlight.a > 0.5f) {
       const float sigma = srt.sigma_sun ? texelFetch(srt.shadow_tx, nrd_px, 0).r : 0.0f;
-      shadow = srt.sigma_sun ? sigma * sigma : direct.a;
+      shadow = (isnan(sigma) || isinf(sigma)) ? 1.0f : (srt.sigma_sun ? sigma * sigma : direct.a);
     }
-    visibility += (highlight.a > 0.5f ? shadow : direct.a) * dw;
-    const float3 dd = direct.rgb * diff_scale * shadow;
-    const float3 sd = highlight.rgb * spec_scale * shadow;
+    visibility += clamp((highlight.a > 0.5f ? shadow : direct.a), 0.0f, 1.0f) * dw;
+    const float3 dd = pt_safe_linear_rgb(direct.rgb) * diff_scale * shadow;
+    const float3 sd = pt_safe_linear_rgb(highlight.rgb) * spec_scale * shadow;
     light.diffuse_direct += dd * dw;
     light.specular_direct += sd * sw;
     const float2 energy = float2(reduce_add(dd), reduce_add(sd));
@@ -322,12 +322,16 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       float3 si;
       if (srt.shared_lighting) {
         const PathTracingAux aux = srt.in_aux_buf[uint(p.y * trace_size.x + p.x)];
-        di = ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) * aux.diff_factor.rgb;
-        si = ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) * aux.spec_factor.rgb;
+        di = pt_safe_linear_rgb(
+            ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) *
+            pt_safe_linear_rgb(aux.diff_factor.rgb));
+        si = pt_safe_linear_rgb(
+            ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) *
+            pt_safe_linear_rgb(aux.spec_factor.rgb));
       }
       else {
-        di = texelFetch(srt.diffuse_indirect_tx, p, 0).rgb;
-        si = texelFetch(srt.specular_indirect_tx, p, 0).rgb;
+        di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);
+        si = pt_safe_linear_rgb(texelFetch(srt.specular_indirect_tx, p, 0).rgb);
       }
       light.diffuse_indirect += di * diff_scale * iw;
       light.specular_indirect += si * spec_scale * rw;
@@ -339,10 +343,10 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   }
   const float4 inv = 1.0f / max(weights, float4(1e-8f));
   passes.store_value(px, rp.shadow_id, weights.x > 0.0f ? visibility * inv.x : 1.0f);
-  light.diffuse_direct *= inv.x;
-  light.diffuse_indirect *= inv.y;
-  light.specular_direct *= inv.z;
-  light.specular_indirect *= inv.w;
+  light.diffuse_direct = pt_safe_linear_rgb(light.diffuse_direct * inv.x);
+  light.diffuse_indirect = pt_safe_linear_rgb(light.diffuse_indirect * inv.y);
+  light.specular_direct = pt_safe_linear_rgb(light.specular_direct * inv.z);
+  light.specular_indirect = pt_safe_linear_rgb(light.specular_indirect * inv.w);
 
   /* For a surface without a spatial kernel the family sums are the final radiance.
    * Replace only the share owned by NPR closures. Apply the response before temporal

@@ -11,6 +11,7 @@
 #include "eevee_pathtracing_shared.hh"
 
 struct Depsgraph;
+struct GPUFence;
 struct Object;
 struct bNode;
 
@@ -100,6 +101,9 @@ class PTVolumeSubsystem {
   bool ind_submitted_ = false;
   bool grid_submitted_ = false;
   bool lpv_dirty_ = true;
+  GPUFence *atlas_fence_[kAtlasRingSlots] = {nullptr, nullptr};
+  uint64_t atlas_fence_tick_[kAtlasRingSlots] = {0, 0};
+  uint64_t render_tick_ = 0;
   Vector<RetiredVolTexture> retired_vol_textures_;
 
   /* 源缓存与三层脏标记追踪 */
@@ -159,6 +163,9 @@ class PTVolumeSubsystem {
 
   void ensure_dummy_3d();
   void reset_sync();
+
+  static bool has_procedural_field(const bNode *volume_node);
+  static bool uses_camera_ray_emission(const bNode *volume_node);
 
   /* 基于真实 BKE_volume API 从 OB_VOLUME 提取（带源缓存，材质/灯光/物体改动时 0 ms 命中） */
   bool extract_blender_volume_grids(Object *ob,

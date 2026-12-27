@@ -919,6 +919,15 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  if (!DNA_struct_member_exists(
+          fd->filesdna, "SceneEEVEE", "char", "pathtracing_cycles_alignment"))
+  {
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.pathtracing_cycles_alignment = defaults.pathtracing_cycles_alignment;
+    }
+  }
+
   /* Migrate legacy NPR Image Sample Value/Vector outputs so older .blend links stay intact. */
   FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
     if (ntree->type != NTREE_SHADER) {

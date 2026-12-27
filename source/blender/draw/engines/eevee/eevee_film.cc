@@ -22,6 +22,7 @@
 #include "DNA_layer_types.h"
 
 #include "BKE_compositor.hh"
+#include "BKE_idprop.hh"
 #include "BKE_main.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -293,6 +294,34 @@ inline bool operator!=(const FilmData &a, const FilmData &b)
 /** \name Film
  * \{ */
 
+static bool film_cycles_view_layer_bool(const ViewLayer *view_layer, const char *prop_name)
+{
+  if (view_layer == nullptr) {
+    return false;
+  }
+  const IDProperty *roots[2] = {view_layer->system_properties, view_layer->id_properties};
+  for (const IDProperty *root : roots) {
+    if (root == nullptr || root->type != IDP_GROUP) {
+      continue;
+    }
+    const IDProperty *cycles = IDP_GetPropertyFromGroup(root, "cycles");
+    if (cycles == nullptr || cycles->type != IDP_GROUP) {
+      continue;
+    }
+    const IDProperty *prop = IDP_GetPropertyFromGroup(cycles, prop_name);
+    if (prop == nullptr) {
+      continue;
+    }
+    if (prop->type == IDP_BOOLEAN) {
+      return IDP_bool_get(prop);
+    }
+    if (prop->type == IDP_INT) {
+      return IDP_int_get(prop) != 0;
+    }
+  }
+  return false;
+}
+
 static eViewLayerEEVEEPassType enabled_passes(const ViewLayer *view_layer)
 {
   eViewLayerEEVEEPassType result = eViewLayerEEVEEPassType(view_layer->eevee.render_passes);
@@ -333,11 +362,19 @@ static eViewLayerEEVEEPassType enabled_passes(const ViewLayer *view_layer)
                      EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
 
   SET_FLAG_FROM_TEST(result,
-                     view_layer->eevee.denoising_pass_flags & EEVEE_DENOISING_PASS_STORE,
+                     (view_layer->eevee.denoising_pass_flags & EEVEE_DENOISING_PASS_STORE) != 0,
                      EEVEE_RENDER_PASS_DENOISING_DEPTH | EEVEE_RENDER_PASS_DENOISING_NORMAL |
                          EEVEE_RENDER_PASS_DENOISING_ROUGHNESS |
                          EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO |
                          EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
+
+  if (film_cycles_view_layer_bool(view_layer, "use_pass_volume_direct")) {
+    result |= EEVEE_RENDER_PASS_VOLUME_LIGHT;
+  }
+  if (film_cycles_view_layer_bool(view_layer, "denoising_store_passes")) {
+    result |= EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO |
+              EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO;
+  }
 
   return result;
 }

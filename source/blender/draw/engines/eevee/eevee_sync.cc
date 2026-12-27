@@ -9,8 +9,10 @@
  */
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 
+#include "BLI_hash_mm3.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 
@@ -34,6 +36,29 @@
 
 namespace blender::eevee {
 
+uint64_t MeshPositionKey::hash() const
+{
+  /* Only filter candidates here. Equality checks all bytes, including unsampled vertices. */
+  const Span<unsigned char> bytes = positions.cast<unsigned char>();
+  const int64_t sample = std::min<int64_t>(bytes.size(), 64);
+  return get_default_hash(positions.size(),
+                          corner_verts.size(),
+                          corner_tris.size(),
+                          BLI_hash_mm3(bytes.data(), sample, 0u),
+                          BLI_hash_mm3(bytes.data() + bytes.size() - sample, sample, 0u));
+}
+
+bool MeshPositionKey::operator==(const MeshPositionKey &other) const
+{
+  auto same = [](const auto a, const auto b) {
+    return a.size() == b.size() &&
+           (a.is_empty() || a.data() == b.data() ||
+            std::memcmp(a.data(), b.data(), a.size_in_bytes()) == 0);
+  };
+  return same(positions, other.positions) && same(corner_verts, other.corner_verts) &&
+         same(corner_tris, other.corner_tris);
+}
+
 static Vector<GPUMaterial *> non_null_materials(Span<GPUMaterial *> materials)
 {
   Vector<GPUMaterial *> filtered;
@@ -51,7 +76,6 @@ static void append_npr_and_probe_materials(Vector<GPUMaterial *> &materials,
 {
   for (const Material *material : npr_materials) {
     for (GPUMaterial *gpumat : {material->npr.gpumat,
-                                material->ray_shadow,
                                 material->pt_surface,
                                 material->planar_probe_npr.gpumat,
                                 material->lightprobe_sphere_npr.gpumat,
@@ -349,7 +373,8 @@ void SyncModule::sync_alpha_blended_passes(const ObjectHandle &ob_handle,
                                            FunctionRef<void(const MaterialPass &, int)> sync_cb,
                                            bool outline_shell)
 {
-  const bool hide_on_camera = ob_handle.object->visibility_flag & OB_HIDE_CAMERA;
+  const bool hide_on_camera = (ob_handle.object->visibility_flag & OB_HIDE_CAMERA) ||
+                              (ob_handle.object->base_flag & BASE_INDIRECT_ONLY);
   if (hide_on_camera || !(outline_shell ? material.is_outline_shell_blended :
                                          material.is_alpha_blend_transparent))
   {
@@ -391,7 +416,8 @@ void SyncModule::sync_outline_occlusion_passes(const ObjectHandle &ob_handle,
                                                const Material &material,
                                                FunctionRef<void(const MaterialPass &)> sync_cb)
 {
-  const bool hide_on_camera = ob_handle.object->visibility_flag & OB_HIDE_CAMERA;
+  const bool hide_on_camera = (ob_handle.object->visibility_flag & OB_HIDE_CAMERA) ||
+                              (ob_handle.object->base_flag & BASE_INDIRECT_ONLY);
   if (hide_on_camera || material.outline_occlusion.gpumat == nullptr) {
     return;
   }
@@ -547,9 +573,6 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     }
   }
   for (const Material &material : material_array.materials) {
-    if (material.ray_shadow) {
-      attribute_materials.add(material.ray_shadow);
-    }
     if (material.pt_surface) {
       attribute_materials.add(material.pt_surface);
     }
@@ -639,12 +662,14 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
 
     capture_hardware_raytrace_scene_entry(
         ob_handle, ob_ref.get_blocker_shadow_set(), material, geom, i, false);
-    if (!(ob_handle.object->visibility_flag & OB_HIDE_CAMERA) &&
+    if (!((ob_handle.object->visibility_flag & OB_HIDE_CAMERA) ||
+          (ob_handle.object->base_flag & BASE_INDIRECT_ONLY)) &&
         (material.shading.sub_pass || material.is_alpha_blend_transparent))
     {
       inst_.raytracing.add_forward_receiver(material.shading.gpumat, geom, ob_handle.res_handle);
     }
-    if (!(ob_handle.object->visibility_flag & OB_HIDE_CAMERA) &&
+    if (!((ob_handle.object->visibility_flag & OB_HIDE_CAMERA) ||
+          (ob_handle.object->base_flag & BASE_INDIRECT_ONLY)) &&
         (material.outline_shell_shading.sub_pass || material.is_outline_shell_blended))
     {
       inst_.raytracing.add_forward_receiver(
@@ -760,7 +785,8 @@ bool SyncModule::sync_sculpt(const ObjectRef &ob_ref)
 
     capture_hardware_raytrace_scene_entry(
         ob_handle, ob_ref.get_blocker_shadow_set(), material, geom, batch.material_slot, true);
-    if (!(ob_handle.object->visibility_flag & OB_HIDE_CAMERA) &&
+    if (!((ob_handle.object->visibility_flag & OB_HIDE_CAMERA) ||
+          (ob_handle.object->base_flag & BASE_INDIRECT_ONLY)) &&
         (material.shading.sub_pass || material.is_alpha_blend_transparent))
     {
       inst_.raytracing.add_forward_receiver(material.shading.gpumat, geom, ob_handle.res_handle);
@@ -1001,8 +1027,9 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
   }
 
   const bool hardware_caster = material.shadow.sub_pass && inst_.raytracing.use_hardware_shadows();
-  const bool traced = !hair_particle && (inst_.path_tracing.enabled() || hardware_caster) &&
-                      inst_.path_tracing.curves_sync(ob_ref);
+  /* Use the particle sub-key for both TLAS lookup and the hardware caster entry. */
+  const bool traced = (inst_.path_tracing.enabled() || hardware_caster) &&
+                      inst_.path_tracing.curves_sync(ob_handle, hair_particle);
   if (hardware_caster) {
     if (!traced || material.has_transparent_shadows) {
       untraced_shadow_caster_ = ob_handle.object;

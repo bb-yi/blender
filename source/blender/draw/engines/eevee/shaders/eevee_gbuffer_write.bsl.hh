@@ -58,6 +58,12 @@ ClosurePacking pack_closure(const PackParameters &srt, ClosureUndetermined cl)
   cl_packed.data0 = gbuffer::closure_color_pack(cl.color);
   /* Some closures require additional packing. */
   switch (cl_packed.mode) {
+    case GBUF_DIFFUSE:
+      if (cl.data.w > 0.0f) {
+        cl_packed.mode = GBUF_HAIR;
+        cl_packed.data1 = float4(cl.data.x, gbuffer::ior_pack(cl.data.y), cl.data.z, 0.0f);
+      }
+      break;
     case GBUF_REFLECTION:
       if (srt.gbuffer_has_reflection) [[static_branch]] {
         if (srt.gbuffer_reflection_colorless) [[static_branch]] {

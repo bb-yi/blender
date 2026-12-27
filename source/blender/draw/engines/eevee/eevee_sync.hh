@@ -51,13 +51,22 @@ struct ObjectHandle : ObjectRef, BaseHandle {
 
 struct WorldHandle : public BaseHandle {};
 
+/** Non-owning, valid only while synchronizing one evaluated time step. Position snapshots
+ * need corner order. Acceleration structures additionally require identical triangulation. */
+struct MeshPositionKey {
+  Span<float3> positions;
+  Span<int> corner_verts;
+  Span<int3> corner_tris;
+
+  uint64_t hash() const;
+  bool operator==(const MeshPositionKey &other) const;
+};
+
 struct Material;
 struct MaterialPass;
 
 struct HardwareRaytraceSceneEntry {
   ObjectKey object_key;
-  /* Stable evaluated object for triangle attributes and shadow replay. */
-  Object *hit_eval_object = nullptr;
   blender::gpu::Batch *batch = nullptr;
   int recalc = 0;
   ResourceHandleRange resource_handle = {};
@@ -75,7 +84,6 @@ struct HardwareRaytraceSceneEntry {
   bool hardware_shadow_receiver = true;
   bool needs_surface_normals = true;
   GPUHardwareRaytraceShadowAlpha shadow_alpha;
-  GPUMaterial *shadow_tint_material = nullptr;
   const blender::Material *raycast_alpha_material = nullptr;
   int raycast_batch_id = 0;
   std::shared_ptr<gpu::Batch> shell_batch;

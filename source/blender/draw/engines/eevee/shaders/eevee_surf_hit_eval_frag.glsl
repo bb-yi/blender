@@ -7,8 +7,6 @@
 FRAGMENT_SHADER_CREATE_INFO(eevee_geom_hit_mesh)
 #ifdef MAT_PT_SURFACE
 FRAGMENT_SHADER_CREATE_INFO(eevee_surf_pt_surface)
-#elif defined(MAT_SHADOW_TINT)
-FRAGMENT_SHADER_CREATE_INFO(eevee_surf_shadow_tint)
 #endif
 
 #include "eevee_gbuffer_types.bsl.hh"
@@ -56,39 +54,11 @@ void hit_eval_init_globals(ShadingData &sd, float3 P, float3 N)
   sd.Ng = uni.pipeline_buf.is_main_view_inverted ? -float3(sd.N) : float3(sd.N);
 }
 
-ClosureUndetermined hit_eval_closure_select_type(const ShadingData &sd,
-                                                 ClosureType wanted_type)
-{
-  [[resource_table]] const eevee::PipelineConstants &pipe =
-      resource_table_get(eevee::PipelineConstants);
-  ClosureUndetermined best = closure_new(CLOSURE_NONE_ID);
-  best.N = sd.N;
-
-  float best_score = 0.0f;
-  for (int i = 0; i < pipe.closure_bin_count; i++) {
-    ClosureUndetermined candidate = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
-    if (candidate.type != wanted_type || candidate.weight() <= CLOSURE_WEIGHT_CUTOFF) {
-      continue;
-    }
-
-    float score = average(abs(candidate.color));
-    if (score > best_score) {
-      best = candidate;
-      best_score = score;
-    }
-  }
-
-  return best;
-}
-
-/* PT surfaces and shadow replay use the draw buffers and the same generated node graph. */
+/* PT surfaces evaluate the draw buffers using the generated node graph. */
 void hit_eval_surface_at_triangle(KernelGlobals kg,
                                   ShadingData &sd,
                                   uint primitive_id,
                                   float2 barycentric_coords,
-                                  float3 object_P,
-                                  float3 traced_world_P,
-                                  bool interpolate_position,
                                   float2 footprint)
 {
   float3 barycentric = hit_eval_barycentric_expand(barycentric_coords);
@@ -137,23 +107,16 @@ void hit_eval_surface_at_triangle(KernelGlobals kg,
       }
     }
   }
-  if (interpolate_position) {
-    object_P = pos0 * barycentric.x + pos1 * barycentric.y + pos2 * barycentric.z;
-  }
+  float3 object_P = pos0 * barycentric.x + pos1 * barycentric.y + pos2 * barycentric.z;
   float3 world_P = obj.point_object_to_world(object_P);
-  if (!interpolate_position && dot(traced_world_P, traced_world_P) > 1.0e-10f) {
-    world_P = traced_world_P;
-    object_P = obj.point_world_to_object(traced_world_P);
-  }
   float3 object_N = nor0 * barycentric.x + nor1 * barycentric.y + nor2 * barycentric.z;
   if (!(dot(object_N, object_N) > 1.0e-10f)) {
     object_N = cross(pos1 - pos0, pos2 - pos0);
   }
   hit_eval_init_globals(sd, world_P, safe_normalize(obj.normal_object_to_world(object_N)));
-#ifdef MAT_SHADOW_TINT
-  sd.ray_type = RAY_TYPE_SHADOW;
-#endif
-#if defined(MAT_SHADOW_TINT) || defined(MAT_PT_SURFACE)
+#ifdef MAT_PT_SURFACE
+  sd.ray_type = uint(pt_surface_ray_type);
+  sd.ray_length = (sd.ray_type == RAY_TYPE_SHADOW) ? 1.0e4f : 0.0f;
   const float4 clip = kg.view_matrices_get(sd).point_world_to_homogenous(world_P);
   const float denom = hit_eval_clip_denom(clip);
   const float2 screen_xy = hit_eval_clip_to_screen_xy(clip);
@@ -189,7 +152,7 @@ void hit_eval_pt_surface(
   sd.bake_color_weight = 0.0f;
   sd.bake_principled_depth = 0;
   sd.pt_surface_params = float3(0.0f);
-  hit_eval_surface_at_triangle(kg, sd, triangle, bary, float3(0.0f), float3(0.0f), true, footprint);
+  hit_eval_surface_at_triangle(kg, sd, triangle, bary, footprint);
   if (any(notEqual(footprint, float2(0.0f)))) {
     return;
   }
@@ -221,40 +184,5 @@ void hit_eval_pt_surface(
                                     packHalf2x16(float2(color.z, emission.x)),
                                     packHalf2x16(emission.yz),
                                     encoded);
-}
-#elif defined(MAT_SHADOW_TINT)
-void hit_eval_shadow_tint(KernelGlobals kg, ShadingData &sd, uint hit_index, float2 footprint)
-{
-  const HardwareShadowTintHit hit = shadow_tint_hits[hit_index];
-  /* The direct order includes rays that were fully blocked later in the walk. */
-  if (shadow_tint_rays[hit.identity.z >> 2u].range.x == 0u) {
-    return;
-  }
-  sd.resource_id_raw = shadow_tint_entries[hit.identity.x].y;
-  sd.front_facing = (hit.identity.z & SHADOW_TINT_HIT_FRONT_FACING) != 0u;
-  sd.hit_view_origin = hit.origin.xyz;
-  hit_eval_surface_at_triangle(
-      kg, sd, hit.identity.y, hit.barycentric.xy, float3(0.0f), float3(0.0f), true, footprint);
-
-  ClosureUndetermined transmission = hit_eval_closure_select_type(
-      sd, CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID);
-  if (transmission.type == CLOSURE_NONE_ID) {
-    transmission = hit_eval_closure_select_type(sd, CLOSURE_BSDF_TRANSLUCENT_ID);
-  }
-  if (hit.barycentric.w < 0.0f) {
-    float3 visibility = saturate(float3(sd.transmittance));
-    if (transmission.type != CLOSURE_NONE_ID) {
-      visibility += (-1.0f - hit.barycentric.w) * transmission.color;
-    }
-    shadow_tint_hits[hit_index].transmission = float4(saturate(visibility), 0.0f);
-    return;
-  }
-  float3 tint = (transmission.type == CLOSURE_NONE_ID) ?
-                    float3(sd.transmittance) : transmission.color;
-  if (any(isnan(tint)) || any(isinf(tint))) {
-    return;
-  }
-  shadow_tint_hits[hit_index].transmission = float4(
-      hit.barycentric.z + hit.barycentric.w * saturate(tint), 0.0f);
 }
 #endif

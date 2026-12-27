@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "BKE_attribute.hh"
 #include "BKE_curves.hh"
@@ -32,17 +33,20 @@
 #include "DNA_curves_types.h"
 
 #include "BLI_bounds.hh"
+#include "BLI_hash_mm3.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_task.hh"
 #include "BLI_time.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector_set.hh"
 
 #include "DNA_color_types.h"
 #include "DNA_light_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
+#include "DNA_particle_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_world_types.h"
 
@@ -63,6 +67,7 @@
 #include "WM_types.hh"
 
 #include "draw_cache.hh"
+#include "draw_common.hh"
 #include "draw_manager.hh"
 
 #include "eevee_instance.hh"
@@ -111,9 +116,9 @@ static_assert(offsetof(PrimitiveRecord, area) == 4);
 static_assert(offsetof(PrimitiveRecord, material_id) == 12);
 static_assert(offsetof(PrimitiveRecord, material_triangle_and_sign) == 20);
 static_assert(offsetof(PrimitiveRecord, normal2_packed) == 24);
-static_assert(offsetof(PrimitiveRecord, tangent_z) == 28);
-static_assert(sizeof(TriAuxRecord) == 32);
-static_assert(offsetof(TriAuxRecord, tangent_xy) == 24);
+static_assert(offsetof(PrimitiveRecord, tangent_packed) == 28);
+static_assert(sizeof(TriAuxRecord) == 24);
+static_assert(offsetof(TriAuxRecord, uv2) == 16);
 
 static uint32_t pt_pack_oct_normal_snorm16x2(const float3 &n)
 {
@@ -372,18 +377,28 @@ float4 image_average_linear_color(blender::Image *ima,
   return avg;
 }
 
+float eval_float_socket_ptr(const bNodeSocket *socket,
+                            const float fallback,
+                            ImageAverageCache &cache,
+                            int depth = 0,
+                            const bNode *parent_group = nullptr,
+                            bool *out_resolved = nullptr);
+
 float eval_float_socket(const bNode &node,
                         const char *name,
                         const float fallback,
                         ImageAverageCache &cache,
-                        int depth = 0);
+                        int depth = 0,
+                        const bNode *parent_group = nullptr,
+                        bool *out_resolved = nullptr);
 
 float4 eval_color_socket(const bNode &node,
                          const char *name,
                          const float4 fallback,
                          ImageAverageCache &cache,
                          int depth = 0,
-                         bool *out_resolved = nullptr)
+                         bool *out_resolved = nullptr,
+                         const bNode *parent_group = nullptr)
 {
   if (out_resolved) {
     *out_resolved = true;
@@ -414,16 +429,34 @@ float4 eval_color_socket(const bNode &node,
     return fallback;
   }
   const bNode &src = *src_ptr;
+  if (src.type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && socket->link->fromsock) {
+    const char *in_id = socket->link->fromsock->identifier;
+    for (const bNodeSocket &gs : parent_group->inputs) {
+      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, socket->link->fromsock->name)) {
+        return eval_color_socket(*parent_group, gs.name, fallback, cache, depth + 1, out_resolved, nullptr);
+      }
+    }
+  }
   if (STREQ(src.idname, "ShaderNodeAmbientOcclusion")) {
-    return eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    return eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved, parent_group);
   }
   if (STREQ(src.idname, "ShaderNodeGroup") && src.id != nullptr) {
     const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src.id);
     const char *out_name = (socket->link->fromsock != nullptr) ? socket->link->fromsock->name : "Color";
+    const bNode *gout = nullptr;
     for (const bNode &gn : gtree->nodes) {
       if (STREQ(gn.idname, "NodeGroupOutput")) {
-        return eval_color_socket(gn, out_name, fallback, cache, depth + 1, out_resolved);
+        if (gn.flag & NODE_DO_OUTPUT) {
+          gout = &gn;
+          break;
+        }
+        if (gout == nullptr) {
+          gout = &gn;
+        }
       }
+    }
+    if (gout != nullptr) {
+      return eval_color_socket(*gout, out_name, fallback, cache, depth + 1, out_resolved, &src);
     }
   }
   if (STREQ(src.idname, "ShaderNodeTexImage")) {
@@ -532,14 +565,20 @@ float4 eval_color_socket(const bNode &node,
   return fallback;
 }
 
-float eval_float_socket(const bNode &node,
-                        const char *name,
-                        const float fallback,
-                        ImageAverageCache &cache,
-                        int depth)
+float eval_float_socket_ptr(const bNodeSocket *socket,
+                            const float fallback,
+                            ImageAverageCache &cache,
+                            int depth,
+                            const bNode *parent_group,
+                            bool *out_resolved)
 {
-  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
+  if (out_resolved) {
+    *out_resolved = true;
+  }
   if (socket == nullptr) {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
     return fallback;
   }
   if (socket->link == nullptr) {
@@ -547,13 +586,59 @@ float eval_float_socket(const bNode &node,
       return sanitize_finite(
           static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value, fallback);
     }
+    if (out_resolved) {
+      *out_resolved = false;
+    }
     return fallback;
   }
   const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
   if (depth > 8 || src_ptr == nullptr) {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
     return fallback;
   }
   const bNode &src = *src_ptr;
+  if (src.type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && socket->link->fromsock) {
+    const char *in_id = socket->link->fromsock->identifier;
+    for (const bNodeSocket &gs : parent_group->inputs) {
+      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, socket->link->fromsock->name)) {
+        return eval_float_socket_ptr(&gs, fallback, cache, depth + 1, nullptr, out_resolved);
+      }
+    }
+    if (out_resolved) {
+      *out_resolved = false;
+    }
+    return fallback;
+  }
+  if (src.type_legacy == NODE_GROUP && src.id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src.id);
+    const bNode *gout = nullptr;
+    for (const bNode &gn : gtree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
+        if (gn.flag & NODE_DO_OUTPUT) {
+          gout = &gn;
+          break;
+        }
+        if (gout == nullptr) {
+          gout = &gn;
+        }
+      }
+    }
+    if (gout != nullptr && socket->link->fromsock != nullptr) {
+      const char *out_id = socket->link->fromsock->identifier;
+      const char *out_name = socket->link->fromsock->name;
+      for (const bNodeSocket &in : gout->inputs) {
+        if (STREQ(in.identifier, out_id) || STREQ(in.name, out_name)) {
+          return eval_float_socket_ptr(&in, fallback, cache, depth + 1, &src, out_resolved);
+        }
+      }
+    }
+    if (out_resolved) {
+      *out_resolved = false;
+    }
+    return fallback;
+  }
   if (STREQ(src.idname, "ShaderNodeValue")) {
     for (const bNodeSocket &out : src.outputs) {
       if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
@@ -570,65 +655,99 @@ float eval_float_socket(const bNode &node,
     return 0.2126f * col.x + 0.7152f * col.y + 0.0722f * col.z;
   }
   if (STREQ(src.idname, "ShaderNodeMath") && src.storage == nullptr) {
-    /* 兼容常用 Math 节点（Add/Subtract/Multiply/Divide/Power/Min/Max）。 */
-    const float a = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
-    float b = 0.5f;
-    int val_idx = 0;
+    float vals[3] = {0.5f, 0.5f, 0.5f};
+    bool res_ok = true;
+    int vi = 0;
     for (const bNodeSocket &sock : src.inputs) {
-      if (sock.type == SOCK_FLOAT && STREQ(sock.name, "Value")) {
-        if (val_idx == 1) {
-          if (sock.link && sock.link->fromnode) {
-            /* 复用同名插槽查找第二个 Value。 */
-            const bNodeSocket *s1 = &sock;
-            if (s1->link->fromnode && STREQ(s1->link->fromnode->idname, "ShaderNodeValue")) {
-              for (const bNodeSocket &out : s1->link->fromnode->outputs) {
-                if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
-                  b = static_cast<const bNodeSocketValueFloat *>(out.default_value)->value;
-                }
-              }
-            }
-          }
-          else if (sock.default_value != nullptr) {
-            b = static_cast<const bNodeSocketValueFloat *>(sock.default_value)->value;
-          }
-          break;
-        }
-        val_idx++;
+      if (sock.type == SOCK_FLOAT && vi < 3) {
+        bool ok = true;
+        vals[vi] = eval_float_socket_ptr(&sock, 0.5f, cache, depth + 1, parent_group, &ok);
+        res_ok &= ok;
+        vi++;
       }
     }
+    if (out_resolved) {
+      *out_resolved = res_ok;
+    }
+    float out_v = vals[0];
     switch (src.custom1) {
       case NODE_MATH_ADD:
-        return sanitize_finite(a + b, fallback);
+        out_v = vals[0] + vals[1];
+        break;
       case NODE_MATH_SUBTRACT:
-        return sanitize_finite(a - b, fallback);
+        out_v = vals[0] - vals[1];
+        break;
       case NODE_MATH_MULTIPLY:
-        return sanitize_finite(a * b, fallback);
+        out_v = vals[0] * vals[1];
+        break;
       case NODE_MATH_DIVIDE:
-        return (fabsf(b) > 1e-6f) ? sanitize_finite(a / b, 0.0f) : 0.0f;
+        out_v = (fabsf(vals[1]) > 1e-6f) ? (vals[0] / vals[1]) : 0.0f;
+        break;
       case NODE_MATH_POWER:
-        return sanitize_finite(powf(std::max(a, 0.0f), b), fallback);
+        out_v = powf(std::max(vals[0], 0.0f), vals[1]);
+        break;
       case NODE_MATH_MINIMUM:
-        return sanitize_finite(std::min(a, b), fallback);
+        out_v = std::min(vals[0], vals[1]);
+        break;
       case NODE_MATH_MAXIMUM:
-        return sanitize_finite(std::max(a, b), fallback);
+        out_v = std::max(vals[0], vals[1]);
+        break;
+      case NODE_MATH_MULTIPLY_ADD:
+        out_v = vals[0] * vals[1] + vals[2];
+        break;
+      case NODE_MATH_ABSOLUTE:
+        out_v = fabsf(vals[0]);
+        break;
+      case NODE_MATH_LESS_THAN:
+        out_v = (vals[0] < vals[1]) ? 1.0f : 0.0f;
+        break;
+      case NODE_MATH_GREATER_THAN:
+        out_v = (vals[0] > vals[1]) ? 1.0f : 0.0f;
+        break;
       default:
-        return sanitize_finite(a, fallback);
+        out_v = vals[0];
+        break;
     }
+    if ((src.custom2 & SHD_MATH_CLAMP) != 0) {
+      out_v = std::clamp(out_v, 0.0f, 1.0f);
+    }
+    return sanitize_finite(out_v, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMapRange")) {
-    const float val = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
-    const float fmin = eval_float_socket(src, "From Min", 0.0f, cache, depth + 1);
-    const float fmax = eval_float_socket(src, "From Max", 1.0f, cache, depth + 1);
-    const float tmin = eval_float_socket(src, "To Min", 0.0f, cache, depth + 1);
-    const float tmax = eval_float_socket(src, "To Max", 1.0f, cache, depth + 1);
-    const float t = (fabsf(fmax - fmin) > 1e-6f) ? ((val - fmin) / (fmax - fmin)) : 0.0f;
-    return sanitize_finite(tmin + std::clamp(t, 0.0f, 1.0f) * (tmax - tmin), fallback);
+    bool ok = true;
+    const float val = eval_float_socket(src, "Value", 0.5f, cache, depth + 1, parent_group, &ok);
+    const float fmin = eval_float_socket(src, "From Min", 0.0f, cache, depth + 1, parent_group);
+    const float fmax = eval_float_socket(src, "From Max", 1.0f, cache, depth + 1, parent_group);
+    const float tmin = eval_float_socket(src, "To Min", 0.0f, cache, depth + 1, parent_group);
+    const float tmax = eval_float_socket(src, "To Max", 1.0f, cache, depth + 1, parent_group);
+    if (out_resolved) {
+      *out_resolved = ok;
+    }
+    const auto *storage = static_cast<const NodeMapRange *>(src.storage);
+    const bool clamp_out = (storage != nullptr) ? (storage->clamp != 0) : (src.custom2 != 0);
+    float out_v = 0.0f;
+    if (fmax != fmin) {
+      const float t = (val - fmin) / (fmax - fmin);
+      out_v = tmin + t * (tmax - tmin);
+    }
+    if (clamp_out) {
+      out_v = std::clamp(out_v, std::min(tmin, tmax), std::max(tmin, tmax));
+    }
+    return sanitize_finite(out_v, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMix")) {
-    const float fac = std::clamp(
-        eval_float_socket(src, "Factor", 0.5f, cache, depth + 1), 0.0f, 1.0f);
-    const float a = eval_float_socket(src, "A", fallback, cache, depth + 1);
-    const float b = eval_float_socket(src, "B", fallback, cache, depth + 1);
+    bool f_ok = true, a_ok = true, b_ok = true;
+    const auto *storage = static_cast<const NodeShaderMix *>(src.storage);
+    const bool clamp_fac = (storage != nullptr) ? (storage->clamp_factor != 0) : true;
+    float fac = eval_float_socket(src, "Factor", 0.5f, cache, depth + 1, parent_group, &f_ok);
+    if (clamp_fac) {
+      fac = std::clamp(fac, 0.0f, 1.0f);
+    }
+    const float a = eval_float_socket(src, "A", fallback, cache, depth + 1, parent_group, &a_ok);
+    const float b = eval_float_socket(src, "B", fallback, cache, depth + 1, parent_group, &b_ok);
+    if (out_resolved) {
+      *out_resolved = f_ok && a_ok && b_ok;
+    }
     return sanitize_finite(a * (1.0f - fac) + b * fac, fallback);
   }
   /* ColorRamp：取所有色标亮度的均值（Alpha 输出取 alpha 均值），避免程序化
@@ -644,17 +763,28 @@ float eval_float_socket(const bNode &node,
                             (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
                              0.0722f * coba->data[i].b);
       }
+      if (out_resolved) {
+        *out_resolved = false;
+      }
       return sanitize_finite(sum / float(coba->tot), fallback);
     }
   }
   if (STREQ(src.idname, "ShaderNodeClamp")) {
-    const float v = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
-    const float mn = eval_float_socket(src, "Min", 0.0f, cache, depth + 1);
-    const float mx = eval_float_socket(src, "Max", 1.0f, cache, depth + 1);
-    return sanitize_finite(std::clamp(v, std::min(mn, mx), std::max(mn, mx)), fallback);
+    bool ok = true;
+    const float v = eval_float_socket(src, "Value", 0.5f, cache, depth + 1, parent_group, &ok);
+    const float mn = eval_float_socket(src, "Min", 0.0f, cache, depth + 1, parent_group);
+    const float mx = eval_float_socket(src, "Max", 1.0f, cache, depth + 1, parent_group);
+    if (out_resolved) {
+      *out_resolved = ok;
+    }
+    const float out_v = (src.custom1 == NODE_CLAMP_RANGE && mn > mx) ?
+                            std::clamp(v, mx, mn) :
+                            std::min(std::max(v, mn), mx);
+    return sanitize_finite(out_v, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeRGBToBW")) {
-    const float4 c = eval_color_socket(src, "Color", float4(fallback), cache, depth + 1);
+    const float4 c = eval_color_socket(
+        src, "Color", float4(fallback), cache, depth + 1, out_resolved, parent_group);
     return sanitize_finite(0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeSeparateColor") ||
@@ -665,7 +795,9 @@ float eval_float_socket(const bNode &node,
         STREQ(src.idname, "ShaderNodeSeparateRGB") ? "Image" : "Color",
         float4(0.5f),
         cache,
-        depth + 1);
+        depth + 1,
+        out_resolved,
+        parent_group);
     const char *out_name = socket->link->fromsock ? socket->link->fromsock->name : "Red";
     if (STREQ(out_name, "Green") || STREQ(out_name, "G")) {
       return sanitize_finite(c.y, fallback);
@@ -678,24 +810,48 @@ float eval_float_socket(const bNode &node,
     }
     return sanitize_finite(c.x, fallback);
   }
-  /* 程序化纹理无法在 CPU 侧求逐像素值，用中性 0.5 让参数保持在可用区间。 */
+  /* 程序化纹理无法在 CPU 侧求逐像素值，用中性 0.5 让参数保持在可用区间并标记未解析。 */
   if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
       STREQ(src.idname, "ShaderNodeTexWave") || STREQ(src.idname, "ShaderNodeTexChecker") ||
       STREQ(src.idname, "ShaderNodeTexGradient") || STREQ(src.idname, "ShaderNodeTexMusgrave") ||
-      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise"))
+      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise") ||
+      STREQ(src.idname, "ShaderNodeNewGeometry") || STREQ(src.idname, "ShaderNodeTexCoord") ||
+      STREQ(src.idname, "ShaderNodeAttribute"))
   {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
     return 0.5f;
   }
   if (STREQ(src.idname, "ShaderNodeFresnel") || STREQ(src.idname, "ShaderNodeLayerWeight")) {
+    if (out_resolved) {
+      *out_resolved = false;
+    }
     return 0.15f;
   }
+  if (out_resolved) {
+    *out_resolved = false;
+  }
   return fallback;
+}
+
+float eval_float_socket(const bNode &node,
+                        const char *name,
+                        const float fallback,
+                        ImageAverageCache &cache,
+                        int depth,
+                        const bNode *parent_group,
+                        bool *out_resolved)
+{
+  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
+  return eval_float_socket_ptr(socket, fallback, cache, depth, parent_group, out_resolved);
 }
 
 struct TexSlotInfo {
   const blender::Image *image = nullptr;
   ImageUser iuser = {};
   bool has_iuser = false;
+  bool closest = false;
   int channel = 4; /* 0=R, 1=G, 2=B, 3=A, 4=RGB/Luma */
   float2 uv_scale = float2(1.0f);
   float2 uv_offset = float2(0.0f);
@@ -753,8 +909,10 @@ TexSlotInfo find_socket_image(const bNode &node,
   if (STREQ(src->idname, "ShaderNodeTexImage")) {
     out.image = reinterpret_cast<const blender::Image *>(src->id);
     if (src->storage != nullptr) {
-      out.iuser = static_cast<const NodeTexImage *>(src->storage)->iuser;
+      const auto *tex = static_cast<const NodeTexImage *>(src->storage);
+      out.iuser = tex->iuser;
       out.has_iuser = true;
+      out.closest = (tex->interpolation == SHD_INTERP_CLOSEST);
     }
     out.channel = link_channel;
     extract_uv_mapping(*src, out);
@@ -800,6 +958,9 @@ TexSlotInfo find_socket_image(const bNode &node,
   {
     return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
   }
+  if (STREQ(src->idname, "ShaderNodeRGBCurve") || STREQ(src->idname, "ShaderNodeRGBCurves")) {
+    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+  }
   if (STREQ(src->idname, "ShaderNodeMix") || STREQ(src->idname, "ShaderNodeMixRGB")) {
     const bool is_legacy = STREQ(src->idname, "ShaderNodeMixRGB");
     TexSlotInfo a = find_socket_image(*src, is_legacy ? "Color1" : "A", preferred_type, cache, depth + 1);
@@ -812,6 +973,8 @@ TexSlotInfo find_socket_image(const bNode &node,
 }
 
 struct ExtractedMaterial {
+  float chiang_weight = 0.0f;
+  float radial_roughness = 0.3f;
   float4 base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
   float roughness = 0.5f;
   float diffuse_roughness = 0.0f;
@@ -848,7 +1011,14 @@ struct ExtractedMaterial {
   bool transparent_closure = false;
   bool base_color_resolved = true;
   bool is_unlit = false;
+  bool camera_ray_transparent = false;
+  bool shadow_ray_transparent = false;
+  bool diffuse_ray_transparent = false;
+  bool glossy_ray_transparent = false;
+  bool transmission_ray_transparent = false;
   uint surface_channels = 0;
+  const bNode *ray_length_map_node = nullptr;
+  bool ray_length_invert = false;
 
   TexSlotInfo base_color_tex;
   TexSlotInfo roughness_tex;
@@ -890,7 +1060,784 @@ struct ExtractedVolume {
   float3 blackbody_tint = float3(1.0f);
   float temperature_kelvin = 1000.0f;
   bool valid = false;
+  bool hide_camera = false;
 };
+
+enum PtLightPathRayType {
+  PT_LP_CAMERA = 0,
+  PT_LP_SHADOW = 1,
+  PT_LP_DIFFUSE = 2,
+  PT_LP_GLOSSY = 3,
+  PT_LP_TRANSMISSION = 4,
+};
+
+struct FloatInterval {
+  float lo;
+  float hi;
+};
+
+static bool node_tree_is_instance_dependent(const bNodeTree *ntree, int depth = 0)
+{
+  if (ntree == nullptr || depth > 8) {
+    return false;
+  }
+  ntree->ensure_topology_cache();
+  for (const bNode &n : ntree->nodes) {
+    if (n.flag & NODE_MUTED) {
+      continue;
+    }
+    if (ELEM(n.type_legacy,
+             SH_NODE_OBJECT_INFO,
+             SH_NODE_AMBIENT_OCCLUSION,
+             SH_NODE_BEVEL,
+             SH_NODE_CAMERA,
+             SH_NODE_FRESNEL,
+             SH_NODE_LAYER_WEIGHT,
+             SH_NODE_WORLD_TO_TANGENT,
+             SH_NODE_SHADERTORGB,
+             SH_NODE_NPR_INPUT,
+             SH_NODE_RENDER_INFO,
+             SH_NODE_SCREENSPACE_INFO))
+    {
+      return true;
+    }
+    if (STREQ(n.idname, "ShaderNodeLightProbeColor")) {
+      return true;
+    }
+    if (n.type_legacy == SH_NODE_NEW_GEOMETRY) {
+      for (const bNodeSocket &o : n.outputs) {
+        if (!o.is_directly_linked()) {
+          continue;
+        }
+        if (STREQ(o.identifier, "Position") || STREQ(o.identifier, "Normal") ||
+            STREQ(o.identifier, "True Normal") || STREQ(o.identifier, "Incoming") ||
+            STREQ(o.identifier, "Tangent"))
+        {
+          return true;
+        }
+      }
+    }
+    if (n.type_legacy == SH_NODE_TEX_COORD) {
+      for (const bNodeSocket &o : n.outputs) {
+        if (!o.is_directly_linked()) {
+          continue;
+        }
+        if (STREQ(o.identifier, "Object") || STREQ(o.identifier, "Camera") ||
+            STREQ(o.identifier, "Window") || STREQ(o.identifier, "Reflection"))
+        {
+          return true;
+        }
+      }
+    }
+    if (n.type_legacy == SH_NODE_LIGHT_PATH) {
+      for (const bNodeSocket &o : n.outputs) {
+        if (o.is_directly_linked() && STREQ(o.identifier, "Ray Length")) {
+          return true;
+        }
+      }
+    }
+    if (n.type_legacy == SH_NODE_VECT_TRANSFORM) {
+      return true;
+    }
+    if (n.type_legacy == SH_NODE_ATTRIBUTE && n.storage != nullptr) {
+      const auto *attr = static_cast<const NodeShaderAttribute *>(n.storage);
+      if (ELEM(attr->type, SHD_ATTRIBUTE_INSTANCER, SHD_ATTRIBUTE_VIEW_LAYER)) {
+        return true;
+      }
+    }
+    if (n.type_legacy == NODE_GROUP && n.id != nullptr) {
+      if (node_tree_is_instance_dependent(reinterpret_cast<const bNodeTree *>(n.id), depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool node_tree_socket_is_camera_view_dependent(const bNodeTree &ntree,
+                                                     Span<const bNodeSocket *> start_sockets,
+                                                     const int depth,
+                                                     Set<const bNodeTree *> &active_trees,
+                                                     Set<StringRef> *r_used_group_inputs)
+{
+  if (depth > 32 || start_sockets.is_empty() || !active_trees.add(&ntree)) {
+    return false;
+  }
+  ntree.ensure_topology_cache();
+
+  Vector<const bNodeSocket *> pending;
+  Set<const bNodeSocket *> visited_sockets;
+  for (const bNodeSocket *sock : start_sockets) {
+    if (sock != nullptr) {
+      pending.append(sock);
+    }
+  }
+
+  bool result = false;
+  while (!pending.is_empty()) {
+    const bNodeSocket *input = pending.pop_last();
+    if (!input->is_available() || !visited_sockets.add(input)) {
+      continue;
+    }
+    for (const bNodeLink *link : input->directly_linked_links()) {
+      if (link == nullptr || link->is_muted() || link->fromnode == nullptr ||
+          link->fromsock == nullptr)
+      {
+        continue;
+      }
+      const bNode *node = link->fromnode;
+      const bNodeSocket *from_sock = link->fromsock;
+      if (node->flag & NODE_MUTED) {
+        for (const bNodeInternalLink &internal_link : node->internal_links()) {
+          if (internal_link.out == from_sock && internal_link.in != nullptr) {
+            pending.append(internal_link.in);
+          }
+        }
+        continue;
+      }
+      if (node->type_legacy == NODE_REROUTE) {
+        if (!node->inputs.is_empty()) {
+          pending.append(node->inputs.first());
+        }
+        continue;
+      }
+      if (node->type_legacy == NODE_GROUP_INPUT) {
+        if (r_used_group_inputs != nullptr) {
+          r_used_group_inputs->add(from_sock->identifier);
+        }
+        continue;
+      }
+      if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
+        const auto *group_tree = reinterpret_cast<const bNodeTree *>(node->id);
+        group_tree->ensure_topology_cache();
+        Vector<const bNodeSocket *> group_outputs;
+        for (const bNode *gnode : group_tree->all_nodes()) {
+          if (gnode->type_legacy == NODE_GROUP_OUTPUT && (gnode->flag & NODE_DO_OUTPUT)) {
+            for (const bNodeSocket *gsock : gnode->input_sockets()) {
+              if (StringRef(gsock->identifier) == StringRef(from_sock->identifier)) {
+                group_outputs.append(gsock);
+              }
+            }
+          }
+        }
+        Set<StringRef> used_inputs;
+        if (node_tree_socket_is_camera_view_dependent(
+                *group_tree, group_outputs, depth + 1, active_trees, &used_inputs))
+        {
+          result = true;
+          break;
+        }
+        for (const bNodeSocket *gsock : node->input_sockets()) {
+          if (used_inputs.contains(StringRef(gsock->identifier))) {
+            pending.append(gsock);
+          }
+        }
+        continue;
+      }
+      if (ELEM(node->type_legacy,
+               SH_NODE_CAMERA,
+               SH_NODE_RENDER_INFO,
+               SH_NODE_SCREENSPACE_INFO,
+               SH_NODE_NPR_INPUT,
+               SH_NODE_NPR_RIM,
+               SH_NODE_CUSTOM_NPR_SURFACE,
+               SH_NODE_PRINCIPLED_NPR))
+      {
+        result = true;
+        break;
+      }
+      if (STREQ(node->idname, "ShaderNodeObjectTransform") ||
+          STREQ(node->idname, "ShaderNodeLightProbeColor") ||
+          STREQ(node->idname, "ShaderNodePrincipledNPRV2"))
+      {
+        result = true;
+        break;
+      }
+      if (node->type_legacy == SH_NODE_TEX_COORD) {
+        if (STREQ(from_sock->identifier, "Camera") || STREQ(from_sock->identifier, "Window") ||
+            STREQ(from_sock->identifier, "Reflection"))
+        {
+          result = true;
+          break;
+        }
+        continue;
+      }
+      if (node->type_legacy == SH_NODE_VECT_TRANSFORM) {
+        if (node->storage != nullptr) {
+          const auto *vt = static_cast<const NodeShaderVectTransform *>(node->storage);
+          if (vt->convert_from == SHD_VECT_TRANSFORM_SPACE_CAMERA ||
+              vt->convert_to == SHD_VECT_TRANSFORM_SPACE_CAMERA)
+          {
+            result = true;
+            break;
+          }
+        }
+        /* Non-camera vector transforms still depend on their input vector. */
+      }
+      for (const bNodeSocket *child_in : node->input_sockets()) {
+        pending.append(child_in);
+      }
+    }
+    if (result) {
+      break;
+    }
+  }
+  active_trees.remove(&ntree);
+  return result;
+}
+
+static bool node_tree_is_camera_view_dependent(const bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return false;
+  }
+  ntree->ensure_topology_cache();
+  Vector<const bNodeSocket *> root_sockets;
+  if (const bNodeSocket *ray_sock = ray_surface_socket(*ntree)) {
+    root_sockets.append(ray_sock);
+  }
+  if (const bNode *output = ntreeShaderOutputNode(const_cast<bNodeTree *>(ntree), SHD_OUTPUT_EEVEE))
+  {
+    if (output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
+      if (const bNodeSocket *surf_sock = bke::node_find_socket(
+              *output, SOCK_IN, UString("Surface")))
+      {
+        if (surf_sock->link && !surf_sock->link->is_muted()) {
+          root_sockets.append(surf_sock);
+        }
+      }
+    }
+  }
+  if (root_sockets.is_empty()) {
+    return false;
+  }
+  Set<const bNodeTree *> active_trees;
+  return node_tree_socket_is_camera_view_dependent(*ntree, root_sockets, 0, active_trees, nullptr);
+}
+
+static bool node_tree_reads_ray_length(const bNodeTree *ntree, int depth = 0)
+{
+  if (ntree == nullptr || depth > 8) {
+    return false;
+  }
+  ntree->ensure_topology_cache();
+  for (const bNode &n : ntree->nodes) {
+    if (n.flag & NODE_MUTED) {
+      continue;
+    }
+    if (n.type_legacy == SH_NODE_LIGHT_PATH) {
+      for (const bNodeSocket &o : n.outputs) {
+        if (o.is_directly_linked() && STREQ(o.identifier, "Ray Length")) {
+          return true;
+        }
+      }
+    }
+    if (n.type_legacy == NODE_GROUP && n.id != nullptr) {
+      if (node_tree_reads_ray_length(reinterpret_cast<const bNodeTree *>(n.id), depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool socket_reads_ray_length_direct(const bNodeSocket *sock, int depth = 0)
+{
+  if (sock == nullptr || sock->link == nullptr || depth > 8) {
+    return false;
+  }
+  const bNode *src = unwrap_reroute(sock->link->fromnode);
+  if (src == nullptr) {
+    return false;
+  }
+  if (src->type_legacy == SH_NODE_LIGHT_PATH && sock->link->fromsock != nullptr) {
+    return STREQ(sock->link->fromsock->identifier, "Ray Length");
+  }
+  return false;
+}
+
+static const bNode *find_ray_length_map_range(const bNodeSocket *sock, int depth = 0)
+{
+  if (sock == nullptr || sock->link == nullptr || depth > 12) {
+    return nullptr;
+  }
+  const bNode *src = unwrap_reroute(sock->link->fromnode);
+  if (src == nullptr) {
+    return nullptr;
+  }
+  if (STREQ(src->idname, "ShaderNodeMapRange")) {
+    if (socket_reads_ray_length_direct(find_input_socket_typed(*src, "Value", SOCK_FLOAT))) {
+      return src;
+    }
+    return nullptr;
+  }
+  if (STREQ(src->idname, "ShaderNodeMath") &&
+      (src->custom1 == NODE_MATH_MULTIPLY || src->custom1 == NODE_MATH_MINIMUM))
+  {
+    for (const bNodeSocket &in : src->inputs) {
+      if (in.type == SOCK_FLOAT) {
+        if (const bNode *mr = find_ray_length_map_range(&in, depth + 1)) {
+          return mr;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+static float eval_mesh_attr_float_socket(const bNodeSocket *sock,
+                                         const Mesh *mesh,
+                                         ImageAverageCache &cache,
+                                         int depth = 0)
+{
+  if (sock == nullptr || depth > 10) {
+    return 0.0f;
+  }
+  if (sock->link == nullptr) {
+    if (sock->type == SOCK_FLOAT && sock->default_value != nullptr) {
+      return sanitize_finite(
+          static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value, 0.0f);
+    }
+    return 0.0f;
+  }
+  const bNode *src = unwrap_reroute(sock->link->fromnode);
+  if (src == nullptr) {
+    return 0.0f;
+  }
+  if (STREQ(src->idname, "ShaderNodeValue")) {
+    for (const bNodeSocket &o : src->outputs) {
+      if (o.type == SOCK_FLOAT && o.default_value != nullptr) {
+        return sanitize_finite(
+            static_cast<const bNodeSocketValueFloat *>(o.default_value)->value, 0.0f);
+      }
+    }
+    return 0.0f;
+  }
+  if (STREQ(src->idname, "ShaderNodeAttribute") && src->storage != nullptr && mesh != nullptr) {
+    const auto *attr = static_cast<const NodeShaderAttribute *>(src->storage);
+    if (attr->name[0] != '\0') {
+      const bke::AttributeAccessor attrs = mesh->attributes();
+      const bke::AttributeReader<float> va = attrs.lookup<float>(attr->name);
+      if (va && !va.varray.is_empty()) {
+        const int64_t n = std::min<int64_t>(va.varray.size(), 16);
+        float sum = 0.0f;
+        for (int64_t i = 0; i < n; i++) {
+          sum += sanitize_finite(va.varray[i], 0.0f);
+        }
+        return sum / float(n);
+      }
+    }
+    return 0.0f;
+  }
+  if (STREQ(src->idname, "ShaderNodeMath")) {
+    float vals[2] = {0.0f, 0.0f};
+    int vi = 0;
+    for (const bNodeSocket &in : src->inputs) {
+      if (in.type == SOCK_FLOAT && vi < 2) {
+        vals[vi++] = eval_mesh_attr_float_socket(&in, mesh, cache, depth + 1);
+      }
+    }
+    switch (src->custom1) {
+      case NODE_MATH_ADD:
+        return vals[0] + vals[1];
+      case NODE_MATH_SUBTRACT:
+        return vals[0] - vals[1];
+      case NODE_MATH_MULTIPLY:
+        return vals[0] * vals[1];
+      case NODE_MATH_MINIMUM:
+        return std::min(vals[0], vals[1]);
+      case NODE_MATH_MAXIMUM:
+        return std::max(vals[0], vals[1]);
+      default:
+        return vals[0];
+    }
+  }
+  return eval_float_socket_ptr(sock, 0.0f, cache, depth + 1);
+}
+
+static bool eval_volume_emission_color_sum(const bNode *node,
+                                           ImageAverageCache &cache,
+                                           float3 &acc,
+                                           int &count,
+                                           bool &any_linked_strength,
+                                           int depth = 0)
+{
+  node = unwrap_reroute(node);
+  if (node == nullptr || depth > 8) {
+    return false;
+  }
+  if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader")) {
+    for (const bNodeSocket &s : node->inputs) {
+      if (s.type == SOCK_SHADER && s.link && s.link->fromnode) {
+        eval_volume_emission_color_sum(
+            s.link->fromnode, cache, acc, count, any_linked_strength, depth + 1);
+      }
+    }
+    return count > 0;
+  }
+  if (STREQ(node->idname, "ShaderNodeEmission") ||
+      STREQ(node->idname, "ShaderNodeVolumePrincipled"))
+  {
+    const char *cname = STREQ(node->idname, "ShaderNodeEmission") ? "Color" : "Emission Color";
+    const char *sname = STREQ(node->idname, "ShaderNodeEmission") ? "Strength" :
+                                                                    "Emission Strength";
+    const bNodeSocket *es = find_input_socket_typed(*node, sname, SOCK_FLOAT);
+    if (es && es->link != nullptr) {
+      any_linked_strength = true;
+    }
+    const float4 col = sanitize_finite4(eval_color_socket(*node, cname, float4(1.0f), cache),
+                                        float4(1.0f));
+    acc += math::max(float3(col.x, col.y, col.z), float3(0.0f));
+    count++;
+    return true;
+  }
+  return false;
+}
+
+static std::optional<FloatInterval> eval_light_path_factor_interval(
+    const bNodeSocket *sock,
+    const PtLightPathRayType ray_type,
+    ImageAverageCache &cache,
+    bool &used_light_path,
+    const bNode *parent_group = nullptr,
+    int depth = 0)
+{
+  if (sock == nullptr || depth > 12) {
+    return std::nullopt;
+  }
+  if (sock->link == nullptr || !sock->link->is_used()) {
+    if (sock->type == SOCK_FLOAT && sock->default_value != nullptr) {
+      const float v = sanitize_finite(
+          static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value, 0.5f);
+      return FloatInterval{v, v};
+    }
+    return std::nullopt;
+  }
+  const bNode *src = unwrap_reroute(sock->link->fromnode);
+  if (src == nullptr) {
+    return std::nullopt;
+  }
+  if (src->type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && sock->link->fromsock) {
+    const char *in_id = sock->link->fromsock->identifier;
+    for (const bNodeSocket &gs : parent_group->inputs) {
+      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, sock->link->fromsock->name)) {
+        return eval_light_path_factor_interval(
+            &gs, ray_type, cache, used_light_path, nullptr, depth + 1);
+      }
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
+    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src->id);
+    const bNode *gout = nullptr;
+    for (const bNode &gn : gtree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
+        if (gn.flag & NODE_DO_OUTPUT) {
+          gout = &gn;
+          break;
+        }
+        if (gout == nullptr) {
+          gout = &gn;
+        }
+      }
+    }
+    if (gout != nullptr && sock->link->fromsock != nullptr) {
+      const char *out_id = sock->link->fromsock->identifier;
+      const char *out_name = sock->link->fromsock->name;
+      for (const bNodeSocket &in : gout->inputs) {
+        if (STREQ(in.identifier, out_id) || STREQ(in.name, out_name)) {
+          return eval_light_path_factor_interval(
+              &in, ray_type, cache, used_light_path, src, depth + 1);
+        }
+      }
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (src->type_legacy == SH_NODE_LIGHT_PATH && sock->link->fromsock != nullptr) {
+    const char *id = sock->link->fromsock->identifier;
+    if (STREQ(id, "Is Camera Ray")) {
+      used_light_path = true;
+      const float v = (ray_type == PT_LP_CAMERA) ? 1.0f : 0.0f;
+      return FloatInterval{v, v};
+    }
+    if (STREQ(id, "Is Shadow Ray")) {
+      used_light_path = true;
+      const float v = (ray_type == PT_LP_SHADOW) ? 1.0f : 0.0f;
+      return FloatInterval{v, v};
+    }
+    if (STREQ(id, "Is Diffuse Ray")) {
+      used_light_path = true;
+      const float v = (ray_type == PT_LP_DIFFUSE) ? 1.0f : 0.0f;
+      return FloatInterval{v, v};
+    }
+    if (STREQ(id, "Is Glossy Ray")) {
+      used_light_path = true;
+      const float v = (ray_type == PT_LP_GLOSSY) ? 1.0f : 0.0f;
+      return FloatInterval{v, v};
+    }
+    if (STREQ(id, "Is Transmission Ray")) {
+      used_light_path = true;
+      const float v = (ray_type == PT_LP_TRANSMISSION) ? 1.0f : 0.0f;
+      return FloatInterval{v, v};
+    }
+    if (STREQ(id, "Is Singular Ray") || STREQ(id, "Is Reflection Ray")) {
+      used_light_path = true;
+      return (ray_type == PT_LP_GLOSSY) ? FloatInterval{0.0f, 1.0f} : FloatInterval{0.0f, 0.0f};
+    }
+    if (STREQ(id, "Is Volume Scatter Ray")) {
+      return FloatInterval{0.0f, 0.0f};
+    }
+    if (STREQ(id, "Ray Length") || STREQ(id, "Ray Depth") || STREQ(id, "Diffuse Depth") ||
+        STREQ(id, "Glossy Depth") || STREQ(id, "Transparent Depth") ||
+        STREQ(id, "Transmission Depth"))
+    {
+      return FloatInterval{0.0f, 1.0e6f};
+    }
+  }
+  if (src->type_legacy == SH_NODE_VALUE) {
+    for (const bNodeSocket &o : src->outputs) {
+      if (o.type == SOCK_FLOAT && o.default_value != nullptr) {
+        const float v = sanitize_finite(
+            static_cast<const bNodeSocketValueFloat *>(o.default_value)->value, 0.0f);
+        return FloatInterval{v, v};
+      }
+    }
+    return std::nullopt;
+  }
+  if (STREQ(src->idname, "ShaderNodeValToRGB") && src->storage != nullptr) {
+    const ColorBand *coba = static_cast<const ColorBand *>(src->storage);
+    if (coba->tot > 0) {
+      const bool want_alpha = (sock->link->fromsock != nullptr) &&
+                              STREQ(sock->link->fromsock->name, "Alpha");
+      float lo = 1e30f;
+      float hi = -1e30f;
+      for (int i = 0; i < coba->tot; i++) {
+        const float v = want_alpha ? coba->data[i].a :
+                                     (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
+                                      0.0722f * coba->data[i].b);
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+      }
+      return FloatInterval{lo, hi};
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeFloatCurve")) {
+    eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Value", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    if (src->storage != nullptr) {
+      const CurveMapping *cm = static_cast<const CurveMapping *>(src->storage);
+      if ((cm->flag & CUMA_DO_CLIP) != 0) {
+        return FloatInterval{cm->clipr.ymin, cm->clipr.ymax};
+      }
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeTexImage") || STREQ(src->idname, "ShaderNodeTexNoise") ||
+      STREQ(src->idname, "ShaderNodeTexVoronoi") || STREQ(src->idname, "ShaderNodeTexWave") ||
+      STREQ(src->idname, "ShaderNodeTexMusgrave") || STREQ(src->idname, "ShaderNodeTexChecker") ||
+      STREQ(src->idname, "ShaderNodeTexGradient") || STREQ(src->idname, "ShaderNodeAttribute") ||
+      STREQ(src->idname, "ShaderNodeObjectInfo"))
+  {
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeClamp")) {
+    const auto v = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Value", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto mn = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Min", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto mx = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Max", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    if (v && mn && mx) {
+      const float lo_b = std::min(mn->lo, mx->lo);
+      const float hi_b = std::max(mn->hi, mx->hi);
+      return FloatInterval{std::clamp(v->lo, lo_b, hi_b), std::clamp(v->hi, lo_b, hi_b)};
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeInvert")) {
+    const auto c = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Color", SOCK_RGBA),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    if (c) {
+      return FloatInterval{1.0f - c->hi, 1.0f - c->lo};
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeMapRange")) {
+    const auto v = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Value", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto t0 = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "To Min", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto t1 = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "To Max", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto *storage = static_cast<const NodeMapRange *>(src->storage);
+    const bool clamp_out = (storage != nullptr) ? (storage->clamp != 0) : (src->custom2 != 0);
+    if (v && t0 && t1) {
+      const auto f0 = eval_light_path_factor_interval(
+          find_input_socket_typed(*src, "From Min", SOCK_FLOAT),
+          ray_type, cache, used_light_path, parent_group, depth + 1);
+      const auto f1 = eval_light_path_factor_interval(
+          find_input_socket_typed(*src, "From Max", SOCK_FLOAT),
+          ray_type, cache, used_light_path, parent_group, depth + 1);
+      if (f0 && f1 && f0->lo == f0->hi && f1->lo == f1->hi) {
+        FloatInterval out_iv{0.0f, 0.0f};
+        if (f1->lo != f0->lo) {
+          const float u0 = (v->lo - f0->lo) / (f1->lo - f0->lo);
+          const float u1 = (v->hi - f0->lo) / (f1->lo - f0->lo);
+          const float t0v[2] = {t0->lo, t0->hi};
+          const float t1v[2] = {t1->lo, t1->hi};
+          const float uv[2] = {u0, u1};
+          float lo = std::numeric_limits<float>::infinity();
+          float hi = -std::numeric_limits<float>::infinity();
+          for (float a : t0v) {
+            for (float b : t1v) {
+              for (float u : uv) {
+                const float r = a + u * (b - a);
+                lo = std::min(lo, r);
+                hi = std::max(hi, r);
+              }
+            }
+          }
+          out_iv = {lo, hi};
+        }
+        if (clamp_out) {
+          const float cmin = std::min(t0->lo, t1->lo);
+          const float cmax = std::max(t0->hi, t1->hi);
+          out_iv = {std::clamp(out_iv.lo, cmin, cmax), std::clamp(out_iv.hi, cmin, cmax)};
+        }
+        return out_iv;
+      }
+    }
+    if (clamp_out && t0 && t1) {
+      return FloatInterval{std::min(t0->lo, t1->lo), std::max(t0->hi, t1->hi)};
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeMix")) {
+    const auto a = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "A", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto b = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "B", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto f = eval_light_path_factor_interval(
+        find_input_socket_typed(*src, "Factor", SOCK_FLOAT),
+        ray_type, cache, used_light_path, parent_group, depth + 1);
+    const auto *storage = static_cast<const NodeShaderMix *>(src->storage);
+    const bool clamp_fac = (storage != nullptr) ? (storage->clamp_factor != 0) : true;
+    if (a && b) {
+      if (f && f->lo == f->hi) {
+        const float t = clamp_fac ? std::clamp(f->lo, 0.0f, 1.0f) : f->lo;
+        const float c0 = a->lo * (1.0f - t) + b->lo * t;
+        const float c1 = a->lo * (1.0f - t) + b->hi * t;
+        const float c2 = a->hi * (1.0f - t) + b->lo * t;
+        const float c3 = a->hi * (1.0f - t) + b->hi * t;
+        return FloatInterval{std::min({c0, c1, c2, c3}), std::max({c0, c1, c2, c3})};
+      }
+      if (clamp_fac) {
+        return FloatInterval{std::min(a->lo, b->lo), std::max(a->hi, b->hi)};
+      }
+      return std::nullopt;
+    }
+    return FloatInterval{0.0f, 1.0f};
+  }
+  if (STREQ(src->idname, "ShaderNodeMath")) {
+    std::optional<FloatInterval> vals[2];
+    int vi = 0;
+    for (const bNodeSocket &s : src->inputs) {
+      if (s.type == SOCK_FLOAT && vi < 2) {
+        vals[vi] = eval_light_path_factor_interval(
+            &s, ray_type, cache, used_light_path, parent_group, depth + 1);
+        vi++;
+      }
+    }
+    if (!vals[0].has_value() && !vals[1].has_value()) {
+      return std::nullopt;
+    }
+    const FloatInterval a = vals[0].value_or(FloatInterval{0.0f, 1.0f});
+    const FloatInterval b = vals[1].value_or(FloatInterval{0.0f, 1.0f});
+    FloatInterval out_iv{0.0f, 1.0f};
+    switch (src->custom1) {
+      case NODE_MATH_ADD:
+        out_iv = {a.lo + b.lo, a.hi + b.hi};
+        break;
+      case NODE_MATH_SUBTRACT:
+        out_iv = {a.lo - b.hi, a.hi - b.lo};
+        break;
+      case NODE_MATH_MULTIPLY: {
+        const float p0 = a.lo * b.lo;
+        const float p1 = a.lo * b.hi;
+        const float p2 = a.hi * b.lo;
+        const float p3 = a.hi * b.hi;
+        out_iv = {std::min({p0, p1, p2, p3}), std::max({p0, p1, p2, p3})};
+        break;
+      }
+      case NODE_MATH_MINIMUM:
+        out_iv = {std::min(a.lo, b.lo), std::min(a.hi, b.hi)};
+        break;
+      case NODE_MATH_MAXIMUM:
+        out_iv = {std::max(a.lo, b.lo), std::max(a.hi, b.hi)};
+        break;
+      case NODE_MATH_LESS_THAN:
+        if (a.hi < b.lo) {
+          out_iv = {1.0f, 1.0f};
+        }
+        else if (a.lo >= b.hi) {
+          out_iv = {0.0f, 0.0f};
+        }
+        else {
+          out_iv = {0.0f, 1.0f};
+        }
+        break;
+      case NODE_MATH_GREATER_THAN:
+        if (a.lo > b.hi) {
+          out_iv = {1.0f, 1.0f};
+        }
+        else if (a.hi <= b.lo) {
+          out_iv = {0.0f, 0.0f};
+        }
+        else {
+          out_iv = {0.0f, 1.0f};
+        }
+        break;
+      default:
+        return std::nullopt;
+    }
+    if ((src->custom2 & SHD_MATH_CLAMP) != 0) {
+      out_iv.lo = std::clamp(out_iv.lo, 0.0f, 1.0f);
+      out_iv.hi = std::clamp(out_iv.hi, 0.0f, 1.0f);
+    }
+    return out_iv;
+  }
+  return std::nullopt;
+}
+
+static std::optional<float> eval_light_path_camera_factor(const bNodeSocket *sock,
+                                                          const bool is_camera_ray,
+                                                          ImageAverageCache &cache,
+                                                          bool &used_camera_ray,
+                                                          int depth = 0)
+{
+  const auto iv = eval_light_path_factor_interval(
+      sock, is_camera_ray ? PT_LP_CAMERA : PT_LP_SHADOW, cache, used_camera_ray, nullptr, depth);
+  if (!iv.has_value()) {
+    return std::nullopt;
+  }
+  const float clo = std::clamp(iv->lo, 0.0f, 1.0f);
+  const float chi = std::clamp(iv->hi, 0.0f, 1.0f);
+  if (fabsf(clo - chi) <= 1e-5f) {
+    return clo;
+  }
+  return std::nullopt;
+}
 
 void extract_full_volume_node(const bNode *node,
                               ExtractedVolume &out,
@@ -909,7 +1856,7 @@ void extract_full_volume_node(const bNode *node,
         sanitize_finite(eval_float_socket(*node, "Density", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
     out.anisotropy = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.95f, 0.95f);
+        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.99f, 0.99f);
     out.sigma_s += sanitize_finite3(math::max(float3(col.x, col.y, col.z), float3(0.0f)) * dens,
                                     float3(0.0f));
     out.valid |= (dens > 1e-6f || (ds && ds->link != nullptr));
@@ -934,7 +1881,7 @@ void extract_full_volume_node(const bNode *node,
     const bNodeSocket *ds = find_input_socket_typed(*node, "Density", SOCK_FLOAT);
     const bNodeSocket *es = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
     out.anisotropy = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.95f, 0.95f);
+        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.99f, 0.99f);
     const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
     const float4 abs_col = sanitize_finite4(
         eval_color_socket(*node, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache),
@@ -966,9 +1913,17 @@ void extract_full_volume_node(const bNode *node,
   else if (STREQ(node->idname, "ShaderNodeEmission")) {
     const float4 em_col = sanitize_finite4(
         eval_color_socket(*node, "Color", float4(1.0f), cache), float4(1.0f));
-    const float em_str = std::max(
-        sanitize_finite(eval_float_socket(*node, "Strength", 1.0f, cache), 1.0f), 0.0f);
     const bNodeSocket *es = find_input_socket_typed(*node, "Strength", SOCK_FLOAT);
+    bool str_resolved = true;
+    float em_str = std::max(
+        sanitize_finite(eval_float_socket(*node, "Strength", 0.0f, cache, 0, nullptr, &str_resolved),
+                        0.0f),
+        0.0f);
+    if (!str_resolved && es && es->link != nullptr) {
+      /* Unresolved heterogeneous volume emission (e.g. 5.1 mist Group/Noise) must never bake
+       * a giant homogeneous box to 1.0 radiance/meter. */
+      em_str = std::min(em_str, 0.005f);
+    }
     out.emission += sanitize_finite3(
         math::max(float3(em_col.x, em_col.y, em_col.z), float3(0.0f)) * em_str, float3(0.0f));
     out.valid |= (em_str > 1e-6f || (es && es->link != nullptr));
@@ -992,9 +1947,43 @@ void extract_full_volume_node(const bNode *node,
         idx++;
       }
     }
+    const bNodeSocket *fac_sock = is_mix ? find_input_socket_typed(*node, "Fac", SOCK_FLOAT) : nullptr;
+    bool used_cam_ray = false;
+    const std::optional<float> fac_cam =
+        is_mix ? eval_light_path_camera_factor(fac_sock, true, cache, used_cam_ray) : std::nullopt;
+    const std::optional<float> fac_non_cam =
+        is_mix ? eval_light_path_camera_factor(fac_sock, false, cache, used_cam_ray) : std::nullopt;
     ExtractedVolume v1, v2;
     extract_full_volume_node(n1, v1, cache, depth + 1);
     extract_full_volume_node(n2, v2, cache, depth + 1);
+    if (is_mix && used_cam_ray && fac_cam.has_value() && fac_non_cam.has_value()) {
+      const float fc = std::clamp(*fac_cam, 0.0f, 1.0f);
+      const float fn = std::clamp(*fac_non_cam, 0.0f, 1.0f);
+      if (fc >= 1.0f - 1e-5f && fn <= 1e-5f && !v2.valid && v1.valid) {
+        out.sigma_s += v1.sigma_s;
+        out.sigma_a += v1.sigma_a;
+        out.emission += v1.emission;
+        out.anisotropy = v1.anisotropy;
+        out.blackbody_intensity = v1.blackbody_intensity;
+        out.blackbody_tint = v1.blackbody_tint;
+        out.temperature_kelvin = v1.temperature_kelvin;
+        out.valid = true;
+        out.hide_camera = true;
+        return;
+      }
+      if (fc <= 1e-5f && fn >= 1.0f - 1e-5f && !v1.valid && v2.valid) {
+        out.sigma_s += v2.sigma_s;
+        out.sigma_a += v2.sigma_a;
+        out.emission += v2.emission;
+        out.anisotropy = v2.anisotropy;
+        out.blackbody_intensity = v2.blackbody_intensity;
+        out.blackbody_tint = v2.blackbody_tint;
+        out.temperature_kelvin = v2.temperature_kelvin;
+        out.valid = true;
+        out.hide_camera = true;
+        return;
+      }
+    }
     const float w1 = is_mix ? (1.0f - fac) : 1.0f;
     const float w2 = is_mix ? fac : 1.0f;
     out.sigma_s += v1.sigma_s * w1 + v2.sigma_s * w2;
@@ -1003,6 +1992,7 @@ void extract_full_volume_node(const bNode *node,
     out.anisotropy = (math::length(v2.sigma_s) > math::length(v1.sigma_s)) ? v2.anisotropy :
                                                                              v1.anisotropy;
     out.valid |= v1.valid || v2.valid;
+    out.hide_camera |= (v1.hide_camera && v2.hide_camera);
   }
 }
 
@@ -1048,10 +2038,41 @@ static bool appearance_only(const blender::Material &material,
           (surface.transparent_closure && material.surface_render_method == MA_SURFACE_METHOD_FORWARD));
 }
 
+static bool node_has_shader_output(const bNode &node)
+{
+  for (const bNodeSocket &o : node.outputs) {
+    if (o.type == SOCK_SHADER) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static const bNodeSocket *resolve_group_input_socket(const bNodeSocket &socket,
+                                                     const bNode *parent_group)
+{
+  if (parent_group == nullptr || !socket.link || !socket.link->fromnode || !socket.link->fromsock) {
+    return &socket;
+  }
+  const bNode *from = unwrap_reroute(socket.link->fromnode);
+  if (from == nullptr || from->type_legacy != NODE_GROUP_INPUT) {
+    return &socket;
+  }
+  const char *idname = socket.link->fromsock->identifier;
+  for (const bNodeSocket &gs : parent_group->inputs) {
+    if (STREQ(gs.identifier, idname) || STREQ(gs.name, socket.link->fromsock->name)) {
+      return &gs;
+    }
+  }
+  return &socket;
+}
+
 void extract_surface_node(const bNode *node,
                           ExtractedMaterial &out,
                           ImageAverageCache &cache,
-                          int depth = 0)
+                          int depth = 0,
+                          const bNode *parent_group = nullptr,
+                          const bNodeSocket *group_output_socket = nullptr)
 {
   node = unwrap_reroute(node);
   if (node == nullptr || depth > 8) {
@@ -1059,31 +2080,35 @@ void extract_surface_node(const bNode *node,
   }
   /* Principled NPR shares the physical inputs. Ramps, light loops and the NPR Tree belong
    * to the camera material, so secondary rays only use the physical lobe parameters. */
-  for (const bNodeSocket &socket : node->inputs) {
+  for (const bNodeSocket &raw_socket : node->inputs) {
+    if (!raw_socket.link || !raw_socket.link->is_used() || !raw_socket.link->fromnode) {
+      continue;
+    }
+    const bNodeSocket &socket = *resolve_group_input_socket(raw_socket, parent_group);
     if (!socket.link || !socket.link->is_used() || !socket.link->fromnode) {
       continue;
     }
-    const bool emission = STREQ(socket.name, "Emission Color") ||
-                          STREQ(socket.name, "Emission Strength") ||
+    const bool emission = STREQ(raw_socket.name, "Emission Color") ||
+                          STREQ(raw_socket.name, "Emission Strength") ||
                           (node->type_legacy == SH_NODE_EMISSION &&
-                           ELEM(socket.type, SOCK_RGBA, SOCK_FLOAT));
-    const bool base = STREQ(socket.name, "Base Color") || STREQ(socket.name, "Color");
+                           ELEM(raw_socket.type, SOCK_RGBA, SOCK_FLOAT));
+    const bool base = STREQ(raw_socket.name, "Base Color") || STREQ(raw_socket.name, "Color");
     const bNode &source = *socket.link->fromnode;
     if (ELEM(source.type_legacy, SH_NODE_RGB, SH_NODE_VALUE)) {
       continue;
     }
     uint channel = emission ? PT_SURFACE_EMISSION : base ? PT_SURFACE_COLOR : 0u;
     if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
-      if (STREQ(socket.name, "Alpha")) {
+      if (STREQ(raw_socket.name, "Alpha")) {
         channel = PT_SURFACE_ALPHA;
       }
-      else if (STREQ(socket.name, "Roughness")) {
+      else if (STREQ(raw_socket.name, "Roughness")) {
         channel = PT_SURFACE_ROUGHNESS;
       }
-      else if (STREQ(socket.name, "Metallic")) {
+      else if (STREQ(raw_socket.name, "Metallic")) {
         channel = PT_SURFACE_METALLIC;
       }
-      else if (STREQ(socket.name, "Transmission Weight")) {
+      else if (STREQ(raw_socket.name, "Transmission Weight")) {
         channel = PT_SURFACE_TRANSMISSION;
       }
     }
@@ -1310,6 +2335,45 @@ void extract_surface_node(const bNode *node,
     out.metallic = 0.0f;
     out.is_fallback = false;
   }
+  else if (STREQ(node->idname, "ShaderNodeBsdfHairPrincipled")) {
+    const auto &hair = *static_cast<const NodeShaderHairPrincipled *>(node->storage);
+    const int param_mode = hair.parametrization;
+    if (hair.model == SHD_PRINCIPLED_HAIR_CHIANG) {
+      out.chiang_weight = 1.0f;
+      out.radial_roughness = std::clamp(
+          eval_float_socket(*node, "Radial Roughness", 0.3f, cache), 0.0f, 1.0f);
+    }
+    if (param_mode == SHD_PRINCIPLED_HAIR_REFLECTANCE) {
+      out.base_color = eval_color_socket(
+          *node, "Color", float4(0.6f, 0.55f, 0.5f, 1.0f), cache, 0, &out.base_color_resolved);
+      out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    }
+    else if (param_mode == SHD_PRINCIPLED_HAIR_PIGMENT_CONCENTRATION) {
+      const float melanin = std::clamp(eval_float_socket(*node, "Melanin", 0.8f, cache), 0.0f, 0.995f);
+      const float redness = std::clamp(eval_float_socket(*node, "Melanin Redness", 1.0f, cache), 0.0f, 1.0f);
+      const float4 tint = eval_color_socket(*node, "Tint", float4(1.0f), cache);
+      const float eumelanin = melanin * (1.0f - redness);
+      const float pheomelanin = melanin * redness;
+      const float e_log = -logf(std::max(1.0f - eumelanin, 1e-4f));
+      const float p_log = -logf(std::max(1.0f - pheomelanin, 1e-4f));
+      const float3 sigma = float3(0.506f, 0.841f, 1.653f) * e_log +
+                           float3(0.343f, 0.733f, 1.924f) * p_log;
+      out.base_color = float4(expf(-sqrtf(sigma.x)) * tint.x,
+                              expf(-sqrtf(sigma.y)) * tint.y,
+                              expf(-sqrtf(sigma.z)) * tint.z,
+                              1.0f);
+    }
+    else {
+      const float3 abs_c = math::max(
+          eval_vector_socket(*node, "Absorption Coefficient", float3(0.245f, 0.52f, 1.365f)),
+          float3(0.0f));
+      out.base_color = float4(expf(-sqrtf(abs_c.x)), expf(-sqrtf(abs_c.y)), expf(-sqrtf(abs_c.z)), 1.0f);
+    }
+    out.roughness = std::clamp(eval_float_socket(*node, "Roughness", 0.3f, cache), 0.05f, 1.0f);
+    out.ior = std::max(eval_float_socket(*node, "IOR", 1.55f, cache), 1.0f);
+    out.metallic = 0.0f;
+    out.is_fallback = false;
+  }
   else if (STREQ(node->idname, "ShaderNodeMixShader") ||
            STREQ(node->idname, "ShaderNodeAddShader"))
   {
@@ -1318,32 +2382,123 @@ void extract_surface_node(const bNode *node,
                                std::clamp(eval_float_socket(*node, "Fac", 0.5f, cache), 0.0f, 1.0f);
     const bNode *n1 = nullptr;
     const bNode *n2 = nullptr;
+    const bNodeSocket *s1 = nullptr;
+    const bNodeSocket *s2 = nullptr;
     int idx = 0;
     for (const bNodeSocket &sock : node->inputs) {
       if (sock.type == SOCK_SHADER) {
         if (idx == 0 && sock.link) {
           n1 = sock.link->fromnode;
+          s1 = sock.link->fromsock;
         }
         else if (idx == 1 && sock.link) {
           n2 = sock.link->fromnode;
+          s2 = sock.link->fromsock;
         }
         idx++;
       }
     }
-    /* Camera visibility has already been evaluated by the rasterized first hit. */
+    /* Camera & secondary ray visibility may be gated directly or through Math/Group on Light Path. */
     const bNodeSocket *factor = is_add ? nullptr : find_input_socket_typed(*node, "Fac", SOCK_FLOAT);
-    if (factor && factor->link && factor->link->is_used() &&
-        factor->link->fromnode->type_legacy == SH_NODE_LIGHT_PATH &&
-        STREQ(factor->link->fromsock->identifier, "Is Camera Ray"))
-    {
-      extract_surface_node(n1, out, cache, depth + 1);
-      return;
+    bool used_lp = false;
+    std::optional<FloatInterval> iv_ray[5];
+    if (factor != nullptr) {
+      for (int rt = 0; rt < 5; rt++) {
+        iv_ray[rt] = eval_light_path_factor_interval(
+            factor, PtLightPathRayType(rt), cache, used_lp, parent_group);
+      }
     }
     ExtractedMaterial m1 = out;
     ExtractedMaterial m2 = out;
-    extract_surface_node(n1, m1, cache, depth + 1);
-    extract_surface_node(n2, m2, cache, depth + 1);
+    extract_surface_node(n1, m1, cache, depth + 1, parent_group, s1);
+    extract_surface_node(n2, m2, cache, depth + 1, parent_group, s2);
+    auto is_pure_invisible = [](const ExtractedMaterial &m) -> bool {
+      return m.transparent_closure && m.alpha <= 1e-5f && math::reduce_max(m.emission) <= 1e-5f;
+    };
+    auto is_rt_transparent = [&](int rt) -> bool {
+      if (!iv_ray[rt].has_value()) {
+        return false;
+      }
+      const float clo = std::clamp(iv_ray[rt]->lo, 0.0f, 1.0f);
+      const float chi = std::clamp(iv_ray[rt]->hi, 0.0f, 1.0f);
+      return (clo >= 1.0f - 1e-5f && is_pure_invisible(m2)) ||
+             (chi <= 1e-5f && is_pure_invisible(m1));
+    };
+    const bool cam_transparent = used_lp && is_rt_transparent(PT_LP_CAMERA);
+    const bool shd_transparent = used_lp && is_rt_transparent(PT_LP_SHADOW);
+    const bool dif_transparent = used_lp && is_rt_transparent(PT_LP_DIFFUSE);
+    const bool gls_transparent = used_lp && is_rt_transparent(PT_LP_GLOSSY);
+    const bool trn_transparent = used_lp && is_rt_transparent(PT_LP_TRANSMISSION);
+    const bool all_cam_t = cam_transparent || (m1.camera_ray_transparent && m2.camera_ray_transparent);
+    const bool all_shd_t = shd_transparent || (m1.shadow_ray_transparent && m2.shadow_ray_transparent);
+    const bool all_dif_t = dif_transparent || (m1.diffuse_ray_transparent && m2.diffuse_ray_transparent);
+    const bool all_gls_t = gls_transparent || (m1.glossy_ray_transparent && m2.glossy_ray_transparent);
+    const bool all_trn_t = trn_transparent || (m1.transmission_ray_transparent && m2.transmission_ray_transparent);
+    if (used_lp && iv_ray[PT_LP_SHADOW].has_value()) {
+      const float slo = std::clamp(iv_ray[PT_LP_SHADOW]->lo, 0.0f, 1.0f);
+      const float shi = std::clamp(iv_ray[PT_LP_SHADOW]->hi, 0.0f, 1.0f);
+      if (fabsf(slo - shi) <= 1e-5f) {
+        if (slo <= 1e-5f && !is_pure_invisible(m1) && is_pure_invisible(m2) &&
+            iv_ray[PT_LP_CAMERA].has_value() && std::clamp(iv_ray[PT_LP_CAMERA]->lo, 0.0f, 1.0f) >= 1.0f - 1e-5f)
+        {
+          out = m1;
+          out.camera_ray_transparent = all_cam_t;
+          out.shadow_ray_transparent = all_shd_t;
+          out.diffuse_ray_transparent = all_dif_t;
+          out.glossy_ray_transparent = all_gls_t;
+          out.transmission_ray_transparent = all_trn_t;
+          return;
+        }
+        if (shi >= 1.0f - 1e-5f && !is_pure_invisible(m2) && is_pure_invisible(m1) &&
+            iv_ray[PT_LP_CAMERA].has_value() && std::clamp(iv_ray[PT_LP_CAMERA]->hi, 0.0f, 1.0f) <= 1e-5f)
+        {
+          out = m2;
+          out.camera_ray_transparent = all_cam_t;
+          out.shadow_ray_transparent = all_shd_t;
+          out.diffuse_ray_transparent = all_dif_t;
+          out.glossy_ray_transparent = all_gls_t;
+          out.transmission_ray_transparent = all_trn_t;
+          return;
+        }
+      }
+    }
+    out.camera_ray_transparent = all_cam_t;
+    out.shadow_ray_transparent = all_shd_t;
+    out.diffuse_ray_transparent = all_dif_t;
+    out.glossy_ray_transparent = all_gls_t;
+    out.transmission_ray_transparent = all_trn_t;
+    if (factor != nullptr && (is_pure_invisible(m1) != is_pure_invisible(m2))) {
+      if (const bNode *mr = find_ray_length_map_range(factor)) {
+        const bool inv = is_pure_invisible(m2) && !is_pure_invisible(m1);
+        out = inv ? m1 : m2;
+        out.camera_ray_transparent = out.camera_ray_transparent || all_cam_t;
+        out.shadow_ray_transparent = out.shadow_ray_transparent || all_shd_t;
+        out.diffuse_ray_transparent = out.diffuse_ray_transparent || all_dif_t;
+        out.glossy_ray_transparent = out.glossy_ray_transparent || all_gls_t;
+        out.transmission_ray_transparent = out.transmission_ray_transparent || all_trn_t;
+        out.ray_length_map_node = mr;
+        out.ray_length_invert = inv;
+        return;
+      }
+    }
+    if (out.ray_length_map_node == nullptr) {
+      if (m1.ray_length_map_node != nullptr) {
+        out.ray_length_map_node = m1.ray_length_map_node;
+        out.ray_length_invert = m1.ray_length_invert;
+      }
+      else if (m2.ray_length_map_node != nullptr) {
+        out.ray_length_map_node = m2.ray_length_map_node;
+        out.ray_length_invert = m2.ray_length_invert;
+      }
+    }
     out.surface_channels |= m1.surface_channels | m2.surface_channels;
+    const float hair1 = m1.chiang_weight * (is_add ? 1.0f : 1.0f - fac);
+    const float hair2 = m2.chiang_weight * (is_add ? 1.0f : fac);
+    out.chiang_weight = std::min(hair1 + hair2, 1.0f);
+    if (out.chiang_weight > 0.0f) {
+      out.radial_roughness = math::interpolate(
+          m1.radial_roughness, m2.radial_roughness, hair2 / (hair1 + hair2));
+    }
     out.uses_principled_npr = m1.uses_principled_npr || m2.uses_principled_npr;
     out.preshaded = m1.preshaded || m2.preshaded;
     out.dynamic_emission = m1.dynamic_emission || m2.dynamic_emission;
@@ -1455,19 +2610,75 @@ void extract_surface_node(const bNode *node,
     out.base_color_resolved = m1.base_color_resolved && m2.base_color_resolved;
     out.is_fallback = m1.is_fallback && m2.is_fallback;
   }
+  else if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
+    const bNodeTree *group_ntree = reinterpret_cast<const bNodeTree *>(node->id);
+    const bNode *active_out = nullptr;
+    for (const bNode &gn : group_ntree->nodes) {
+      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
+        if ((gn.flag & NODE_DO_OUTPUT) != 0) {
+          active_out = &gn;
+          break;
+        }
+        if (active_out == nullptr) {
+          active_out = &gn;
+        }
+      }
+    }
+    const bNode *shader_src = nullptr;
+    const bNodeSocket *shader_src_sock = nullptr;
+    if (active_out != nullptr) {
+      if (group_output_socket != nullptr) {
+        for (const bNodeSocket &in : active_out->inputs) {
+          if (STREQ(in.identifier, group_output_socket->identifier)) {
+            if (in.type == SOCK_SHADER && in.link && in.link->is_used() && in.link->fromnode) {
+              shader_src = in.link->fromnode;
+              shader_src_sock = in.link->fromsock;
+            }
+            break;
+          }
+        }
+      }
+      else {
+        for (const bNodeSocket &in : active_out->inputs) {
+          if (in.type == SOCK_SHADER && in.link && in.link->is_used() && in.link->fromnode) {
+            shader_src = in.link->fromnode;
+            shader_src_sock = in.link->fromsock;
+            break;
+          }
+        }
+      }
+    }
+    if (shader_src != nullptr) {
+      extract_surface_node(shader_src, out, cache, depth + 1, node, shader_src_sock);
+    }
+    else {
+      out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION | PT_SURFACE_ROUGHNESS |
+                              PT_SURFACE_METALLIC | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA;
+    }
+  }
+  else if (node->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION) {
+    out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION;
+    out.preshaded = true;
+  }
+  else if (!node_has_shader_output(*node)) {
+    /* Implicit color/value-to-closure cast directly linked to Material Output.Surface:
+     * in Blender this is an opaque unlit emission surface, never alpha/transmissive.
+     * Leave out.is_unlit false so secondary rays still read per-sample pt_surface_samples
+     * (where eevee_surf_hit_eval_frag.glsl encodes unlit from sd.bake_color_weight). */
+    out.surface_channels |= PT_SURFACE_EMISSION;
+    out.dynamic_emission = true;
+  }
   else {
-    /* Node groups and implicit color-to-closure casts are evaluated by the GPU node
-     * compiler. The material viewport swatch contains no information about their result. */
+    /* Unrecognized shader node evaluated by the GPU node compiler. */
     out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION | PT_SURFACE_ROUGHNESS |
                             PT_SURFACE_METALLIC | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA;
-    out.preshaded = node->type_legacy == SH_NODE_NPR_SURFACE_DIFFUSION;
   }
 }
 /* Extract World Background (supports MixShader + LightPath IsCameraRay, Mapping rotation,
  * and Environment Texture HDRI for indirect bounces). */
 struct ExtractedWorld {
   bool use_capture = false;
-  float3 fallback_color = float3(0.05f);
+  float3 fallback_color = float3(0.0f);
   blender::Image *env_image = nullptr;
   ImageUser env_iuser = {};
   bool has_env_iuser = false;
@@ -1531,7 +2742,8 @@ const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
 void extract_world_node(const bNode *node,
                         ExtractedWorld &out,
                         ImageAverageCache &cache,
-                        int depth = 0)
+                        int depth = 0,
+                        bool cycles_align = false)
 {
   node = unwrap_reroute(node);
   if (node == nullptr || depth > 8) {
@@ -1558,10 +2770,10 @@ void extract_world_node(const bNode *node,
                                 unwrap_reroute(fac_sock->link->fromnode) :
                                 nullptr;
     if (fac_node && STREQ(fac_node->idname, "ShaderNodeLightPath")) {
-      extract_world_node(n1, out, cache, depth + 1);
+      extract_world_node(n1, out, cache, depth + 1, cycles_align);
       return;
     }
-    extract_world_node(n2 ? n2 : n1, out, cache, depth + 1);
+    extract_world_node(n2 ? n2 : n1, out, cache, depth + 1, cycles_align);
     return;
   }
   if (STREQ(node->idname, "ShaderNodeBackground")) {
@@ -1613,8 +2825,15 @@ void extract_world_node(const bNode *node,
         return;
       }
     }
-    const float4 c = eval_color_socket(*node, "Color", float4(0.05f, 0.05f, 0.05f, 1.0f), cache);
+    bool col_resolved = true;
+    const float4 c = eval_color_socket(
+        *node, "Color", float4(0.05f, 0.05f, 0.05f, 1.0f), cache, 0, &col_resolved);
     out.fallback_color = float3(c.x, c.y, c.z) * out.env_strength;
+    if (cycles_align && col_src != nullptr && !col_resolved) {
+      /* Capture procedural world graphs (Noise/Gradient/Voronoi) into the directional HDR dome. */
+      out.use_capture = true;
+      out.env_strength = 1.0f;
+    }
   }
 }
 
@@ -1673,9 +2892,10 @@ void PathTracingModule::retire_gpu_resources_tick()
 
 PathTracingModule::~PathTracingModule()
 {
-  if (!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
-      !retired_geometry_.is_empty() || !geometry_.is_empty() ||
-      world_env_gpu_tx_ != nullptr || !active_mat_textures_.is_empty())
+  if ((!retired_tlas_.is_empty() || !retired_textures_.is_empty() ||
+       !retired_geometry_.is_empty() || !geometry_.is_empty() ||
+       world_env_gpu_tx_ != nullptr || !active_mat_textures_.is_empty()) &&
+      GPU_context_active_get() != nullptr)
   {
     GPU_finish();
   }
@@ -1683,8 +2903,6 @@ PathTracingModule::~PathTracingModule()
   retired_geometry_.clear();
   geometry_.clear();
   shell_geometry_.clear();
-  shadow_replay_entries_.clear();
-  base_shadow_replay_map_.clear();
   empty_tlas_.reset();
   for (RetiredTexture &rt : retired_textures_) {
     if (rt.tex != nullptr) {
@@ -1705,6 +2923,7 @@ PathTracingModule::~PathTracingModule()
     gpu::nrd_destroy_viewport(this);
   }
 #endif
+#ifdef WITH_VULKAN_BACKEND
   if (rt_pipeline_) {
     gpu::GPU_rt_pipeline_free(rt_pipeline_);
     rt_pipeline_ = nullptr;
@@ -1747,16 +2966,23 @@ PathTracingModule::~PathTracingModule()
   free_rpte(rpte_temporal_pipe_);
   free_rpte(rpte_spatial_pipe_);
   free_rpte(rpte_resolve_pipe_);
+#endif
 }
 
 static int path_tracing_features(const SceneEEVEE &settings)
 {
-  const int features = settings.pathtracing_feature_initialized ?
-             settings.pathtracing_feature_flags :
-             (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-              PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
-              PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
-              PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  int features = settings.pathtracing_feature_initialized ?
+                     settings.pathtracing_feature_flags :
+                     (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
+                      PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
+                      PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
+                      PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
+  /* Keep viewport shader requests and dispatches consistent for direct-only renders.
+   * A zero value in older files selects the default segment count. */
+  if (settings.pathtracing_max_bounces == 1) {
+    features &= ~(PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_RESTIR_GI |
+                  PATHTRACING_EEVEE_FEATURE_PSR);
+  }
   /* There is no temporal checkerboard reconstruction in this pipeline yet.
    * Keep old DNA values readable, but never let the dormant flag affect PT. */
   return features & ~PATHTRACING_EEVEE_FEATURE_CHECKERBOARD;
@@ -1769,15 +2995,30 @@ static bool sharc_enabled(const SceneEEVEE &settings)
 }
 
 #ifdef WITH_EEVEE_PT_SER
+bool PathTracingModule::needs_gpu_froxel_volume() const
+{
+  return enabled_ && has_gpu_froxel_volumes_ && !has_real_vdb_volumes_ && inst_.volume.enabled();
+}
+
 bool PathTracingModule::use_surface_shader() const
 {
   /* VDB shadow rays test the grid count independently of the volume scattering flag. */
-  return !has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u;
+  if (!has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u) {
+    return true;
+  }
+  /* When raster volume handles primary camera scattering and there are no VDB or procedural
+   * GPU froxel volumes, secondary bounces only need lightweight analytic Beer-Lambert
+   * attenuation (b_vsteps == 0), so viewport AUTO can stay on the fast Compute Surface kernel. */
+  const bool is_ref_preset =
+      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE) ||
+      sequence_unbiased_final();
+  return !is_ref_preset && data_buf_.vol_lpv_dims_count.w == 0u && !has_gpu_froxel_volumes_ &&
+         inst_.volume.enabled() && inst_.volume.use_raster_volume();
 }
 
 bool PathTracingModule::use_simple_vol_shader() const
 {
-  return has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u;
+  return !use_surface_shader() && has_volumes_ && data_buf_.vol_lpv_dims_count.w == 0u;
 }
 
 bool PathTracingModule::use_ser_pipeline() const
@@ -1792,6 +3033,26 @@ bool PathTracingModule::use_ser_pipeline() const
     return !inst_.is_viewport() || inst_.is_viewport_image_render || !use_surface_shader();
   }
   return settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
+}
+
+PathTracingModule::SerShader PathTracingModule::trace_ser_shader()
+{
+  if (use_surface_shader()) {
+    return {"EEVEE_PT_SER_SURFACE",
+            {reinterpret_cast<const uint32_t *>(&datatoc_pt_raygen_ser_surface_spv[0][0]),
+             datatoc_pt_raygen_ser_surface_spv_size / 4},
+            rt_ser_surface_pipeline_};
+  }
+  if (use_simple_vol_shader()) {
+    return {"EEVEE_PT_SER_SIMPLE_VOL",
+            {reinterpret_cast<const uint32_t *>(&datatoc_pt_raygen_ser_simple_vol_spv[0][0]),
+             datatoc_pt_raygen_ser_simple_vol_spv_size / 4},
+            rt_ser_simple_vol_pipeline_};
+  }
+  return {"EEVEE_PT_SER",
+          {reinterpret_cast<const uint32_t *>(&datatoc_pt_raygen_ser_spv[0][0]),
+           datatoc_pt_raygen_ser_spv_size / 4},
+          rt_pipeline_};
 }
 
 PathTracingModule::ComputeShader PathTracingModule::trace_compute_shader()
@@ -1841,20 +3102,49 @@ void PathTracingModule::ensure_shadow_pipeline(bool wait_ready)
   const Span<uint32_t> spv = shadow_spv(pos_fetch);
   if (wait_ready) {
     rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create(pipe_name, spv);
+    if (shadow_pipeline_pending_ && rt_shadow_pipeline_ != nullptr) {
+      shadow_pipeline_pending_ = false;
+      inst_.sampling.reset();
+    }
   }
   else if (gpu::GPU_rt_compute_pipeline_request(pipe_name, spv)) {
     rt_shadow_pipeline_ = gpu::GPU_rt_compute_pipeline_create(pipe_name, spv);
+    if (rt_shadow_pipeline_ != nullptr) {
+      if (shadow_pipeline_pending_) {
+        shadow_pipeline_pending_ = false;
+        inst_.sampling.reset();
+      }
+    }
+    else {
+      shadow_pipeline_pending_ = false;
+    }
+  }
+  else {
+    shadow_pipeline_pending_ = true;
+    if (inst_.is_viewport()) {
+      DRW_viewport_request_redraw();
+    }
   }
 }
 
 bool PathTracingModule::request_viewport_pipelines()
 {
-  if (!inst_.is_viewport() || inst_.is_viewport_image_render) {
-    return true;
-  }
+  const bool defer_wait = inst_.is_viewport() && !inst_.is_viewport_image_render;
   const SceneEEVEE &settings = inst_.scene->eevee;
   bool ready = true;
-  if (!use_ser_pipeline()) {
+  if (use_ser_pipeline()) {
+    const SerShader shader = trace_ser_shader();
+    if (!shader.pipeline) {
+      ready = gpu::GPU_rt_pipeline_request(
+          shader.name,
+          shader.raygen_spv,
+          {reinterpret_cast<const uint32_t *>(&datatoc_pt_miss_spv[0][0]),
+           datatoc_pt_miss_spv_size / 4},
+          {reinterpret_cast<const uint32_t *>(&datatoc_pt_closesthit_spv[0][0]),
+           datatoc_pt_closesthit_spv_size / 4});
+    }
+  }
+  else {
     const ComputeShader shader = trace_compute_shader();
     if (!shader.pipeline) {
       ready = gpu::GPU_rt_compute_pipeline_request(shader.name, shader.spv);
@@ -1878,7 +3168,9 @@ bool PathTracingModule::request_viewport_pipelines()
     req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size);
     req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
   }
-  return ready;
+  /* Final renders prewarm RT/Compute pipelines asynchronously in parallel with shader compilation,
+   * without deferring the actual render frame. */
+  return defer_wait ? ready : true;
 }
 #endif
 
@@ -1918,7 +3210,7 @@ bool PathTracingModule::init()
   if (!enabled_) {
     use_captured_world_ = false;
     request_world_capture_ = false;
-    const bool keep_scene_cache = scene_only_ && !was_enabled;
+    const bool keep_scene_cache = pipeline_pending_ || (scene_only_ && !was_enabled);
     if (!keep_scene_cache) {
       last_depsgraph_update_ = 0;
       persistent_material_cache_.clear();
@@ -2098,6 +3390,8 @@ void PathTracingModule::capture_world(gpu::Texture *cubemap)
 
 void PathTracingModule::begin_sync()
 {
+  sync_curve_triangles_ = 0;
+  static_mesh_inputs_.clear();
   retire_gpu_resources_tick();
   const bool prev_scene_only = scene_only_;
   pending_raycast_objects_.clear();
@@ -2114,8 +3408,9 @@ void PathTracingModule::begin_sync()
   if ((!enabled_ && !scene_only_) || inst_.scene == nullptr || inst_.view_layer == nullptr ||
       inst_.depsgraph == nullptr)
   {
-    if (last_depsgraph_update_ != 0 || !persistent_material_cache_.is_empty() ||
-        !active_mat_textures_.is_empty())
+    if (!pipeline_pending_ &&
+        (last_depsgraph_update_ != 0 || !persistent_material_cache_.is_empty() ||
+         !active_mat_textures_.is_empty()))
     {
       last_depsgraph_update_ = 0;
       has_moving_instance_ = false;
@@ -2140,11 +3435,21 @@ void PathTracingModule::begin_sync()
    * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
   const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
   if (scene_only_) {
-    skip_sync_ = (tlas_ != nullptr) && (last_depsgraph_update_ != 0) &&
-                 (deg_update == last_depsgraph_update_) && !has_moving_instance_;
+    const bool surface_compile_finished =
+        surface_compile_pending_ &&
+        (!inst_.is_viewport() ||
+         surface_compile_generation_ != GPU_pass_global_compilation_count());
+    skip_sync_ = !surface_compile_finished && (tlas_ != nullptr) &&
+                 (last_depsgraph_update_ != 0) && (deg_update == last_depsgraph_update_) &&
+                 !has_moving_instance_;
+    if (surface_compile_finished) {
+      inst_.sampling.reset();
+    }
     if (skip_sync_) {
       return;
     }
+    surface_compile_pending_ = false;
+    surface_compile_generation_ = GPU_pass_global_compilation_count();
     last_depsgraph_update_ = deg_update;
     has_moving_instance_ = false;
     has_transparent_shadows_ = false;
@@ -2155,16 +3460,26 @@ void PathTracingModule::begin_sync()
     current_object_to_world_.clear();
     instances_.clear();
     active_meshes_.clear();
+    surface_batches_.clear();
+    synced_surface_material_indices_.clear();
+    surface_object_map_.clear();
+    has_view_dependent_surfaces_ = false;
+    refresh_view_surfaces_ = false;
+    surface_global_dirty_ = !has_surface_view_ || surface_compile_finished;
+    surface_lighting_dirty_ = false;
     instance_meshes_.clear();
     instance_object_keys_.clear();
     instance_base_vis_masks_.clear();
     primitives_layout_dirty_ = !prim_buf_valid_;
     primitives_dirty_ = primitives_layout_dirty_;
+    curve_segs_layout_dirty_ = !curve_seg_buf_valid_;
+    curve_segs_dirty_ = curve_segs_layout_dirty_;
     mat_cache_hits_ = 0;
     mat_cache_misses_ = 0;
     mat_tex_list_.clear();
     mat_tex_slices_.clear();
     synced_material_cache_.clear();
+    shared_material_tables_.clear();
     materials_.clear();
     MaterialRecord default_material = {};
     default_material.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
@@ -2194,13 +3509,14 @@ void PathTracingModule::begin_sync()
     sharc_reset_pending_ = true;
   }
   const int budget = inst_.scene->eevee.pathtracing_max_emissive_triangles;
-  const bool budget_changed = mesh_light_budget_ != budget;
+  const bool budget_changed = (mesh_light_budget_ != budget);
   mesh_light_budget_ = budget;
   image_avg_cache_.current_frame = inst_.scene->r.cfra;
   const bool animated_frame_changed = has_animated_image_tex_ &&
                                       (inst_.scene->r.cfra != last_sync_frame_);
   skip_sync_ = !budget_changed && !animated_frame_changed && (tlas_ != nullptr) &&
-               (deg_update == last_depsgraph_update_) && !has_moving_instance_ &&
+               (last_depsgraph_update_ != 0) && (deg_update == last_depsgraph_update_) &&
+               !has_moving_instance_ &&
                !vol_mode_changed && !shadows_changed;
   const bool loaded_images = images_pending();
   if (loaded_images) {
@@ -2215,7 +3531,8 @@ void PathTracingModule::begin_sync()
    * pointers to queued shaders across edits, or upload the scene on every redraw. */
   const bool surface_compile_finished =
       surface_compile_pending_ &&
-      surface_compile_generation_ != GPU_pass_global_compilation_count();
+      (!inst_.is_viewport() ||
+       surface_compile_generation_ != GPU_pass_global_compilation_count());
   if (surface_compile_finished) {
     skip_sync_ = false;
     inst_.sampling.reset();
@@ -2292,6 +3609,59 @@ void PathTracingModule::begin_sync()
     return;
   }
 
+  /* Transform-only incremental sync: when only ID_OB transforms updated (e.g. rigid object
+   * animation in a 17M+ tri scene), update matching TLAS instance transforms & InstanceRecord
+   * without rebuilding BLAS, triangle buffers, materials, or the Light BVH. */
+  const bool non_ob_updated =
+      DEG_id_type_updated(inst_.depsgraph, ID_ME) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_MA) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_LA) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_WO) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_VO) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_IM) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_NT) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_CU_LEGACY) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_CV) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_PA) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_AR) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_KE) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_GR) ||
+      DEG_id_type_updated(inst_.depsgraph, ID_LT);
+  blender::World *world_chk = inst_.scene->world;
+  if (blender::World *wo_chk = DEG_get_evaluated(inst_.depsgraph, inst_.view_layer->world_override))
+  {
+    world_chk = wo_chk;
+  }
+  const bool world_dirty_chk = (world_chk != nullptr) && (inst_.get_recalc_flags(*world_chk) != 0);
+  const bool can_try_incremental =
+      !scene_only_ && !budget_changed && !animated_frame_changed && !vol_mode_changed &&
+      !shadows_changed && !loaded_images && !surface_compile_finished && !non_ob_updated &&
+      !world_dirty_chk && !last_sync_had_curves_ && !has_volumes_ && !has_shell_instances_ &&
+      !has_view_dependent_surfaces_ && (tlas_ != nullptr) && prim_buf_valid_ &&
+      (base_instance_count_ > 0) && (base_instance_count_ == int(instance_object_keys_.size())) &&
+      !object_to_instance_idx_.is_empty() && (inst_.materials.queued_shaders_count == 0) &&
+      (inst_.materials.queued_textures_count == 0);
+  if (can_try_incremental) {
+    incremental_transform_sync_ = true;
+    incremental_aborted_ = false;
+    synced_incremental_instances_ = 0;
+    incremental_replay_order_.clear();
+    incremental_replay_objects_.clear();
+    incremental_replay_surfaces_.clear();
+    incremental_replay_curves_.clear();
+    has_moving_instance_ = false;
+    sync_id_++;
+    return;
+  }
+  incremental_transform_sync_ = false;
+  incremental_aborted_ = false;
+  begin_full_sync_state(deg_update, loaded_images, surface_compile_finished);
+}
+
+void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
+                                              const bool loaded_images,
+                                              const bool surface_compile_finished)
+{
   has_animated_image_tex_ = false;
   last_sync_frame_ = inst_.scene->r.cfra;
 
@@ -2308,15 +3678,19 @@ void PathTracingModule::begin_sync()
     bl_world = world_override;
   }
   ExtractedVolume world_vol;
+  const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
   if (bl_world != nullptr && bl_world->nodetree != nullptr) {
     if (const bNode *w_node = surface_shader_node(*bl_world->nodetree, SH_NODE_OUTPUT_WORLD)) {
-      extract_world_node(w_node, world_info, image_avg_cache_);
+      extract_world_node(w_node, world_info, image_avg_cache_, 0, cycles_align);
     }
     if (const bNode *wv_node = output_socket_node(
             *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume"))
     {
       extract_full_volume_node(wv_node, world_vol, image_avg_cache_);
     }
+  }
+  else if (bl_world != nullptr) {
+    world_info.fallback_color = float3(bl_world->horr, bl_world->horg, bl_world->horb);
   }
   data_buf_.background = float4(world_info.fallback_color, 1.0f);
   data_buf_.world_to_env = world_info.world_to_env;
@@ -2512,6 +3886,11 @@ void PathTracingModule::begin_sync()
   has_transparent_shadows_ = false;
   has_shadow_catcher_ = false;
   has_light_linking_ = false;
+  has_gpu_froxel_volumes_ = false;
+  gpu_froxel_emit_cam_only_ = false;
+  has_real_vdb_volumes_ = false;
+  gpu_froxel_anisotropy_sum_ = 0.0f;
+  gpu_froxel_anisotropy_count_ = 0;
   max_shadow_terminator_cutoff_ = 0.0f;
   has_caustic_glass_ = false;
   caustic_bounds_min_ = float3(1e30f);
@@ -2525,14 +3904,19 @@ void PathTracingModule::begin_sync()
   instances_.clear();
   active_meshes_.clear();
   surface_batches_.clear();
+  synced_surface_material_indices_.clear();
   surface_object_map_.clear();
   has_view_dependent_surfaces_ = false;
   refresh_view_surfaces_ = false;
   instance_meshes_.clear();
   instance_object_keys_.clear();
   instance_base_vis_masks_.clear();
+  dupli_proto_slots_.clear();
+  dupli_proto_counts_.clear();
   primitives_layout_dirty_ = !prim_buf_valid_;
   primitives_dirty_ = primitives_layout_dirty_;
+  curve_segs_layout_dirty_ = !curve_seg_buf_valid_;
+  curve_segs_dirty_ = curve_segs_layout_dirty_;
   if (loaded_images) {
     persistent_material_cache_.clear();
     mat_textures_dirty_ = true;
@@ -2547,13 +3931,14 @@ void PathTracingModule::begin_sync()
   const bool world_updated = (inst_.scene->world != nullptr) &&
                              (inst_.get_recalc_flags(*inst_.scene->world) != 0);
   const bool probes_updated = DEG_id_type_updated(inst_.depsgraph, ID_LP);
-  surface_global_dirty_ = loaded_images || !has_surface_view_ || surface_compile_finished ||
-                          world_updated || probes_updated;
+  surface_global_dirty_ = loaded_images || !has_surface_view_ || surface_compile_finished;
+  surface_lighting_dirty_ = world_updated || probes_updated;
   mat_cache_hits_ = 0;
   mat_cache_misses_ = 0;
   mat_tex_list_.clear();
   mat_tex_slices_.clear();
   synced_material_cache_.clear();
+  shared_material_tables_.clear();
   materials_.clear();
   lights_.clear();
   volumes_.clear();
@@ -2838,74 +4223,15 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
   }
 }
 
-bool PathTracingModule::ray_surface_get(const blender::Material *material,
-                                        GPUHardwareRaytraceShadowMaterial &shadow)
-{
-  if (!material || !material->nodetree) {
-    return false;
-  }
-  bool dynamic_alpha, dynamic_color, thin, transparent;
-  float4 params, color_alpha;
-  if (enabled_) {
-    const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(material);
-    if (!entry || !entry->has_ray_surface) {
-      return false;
-    }
-    const MaterialRecord &ray = entry->record;
-    params = ray.params;
-    color_alpha = float4(ray.base_color.xyz(), ray.extra_params.w);
-    thin = (ray.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
-    transparent = (ray.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u;
-    /* Texture indices cover only direct image inputs. Procedural Alpha and
-     * Transmission are recorded in the evaluated surface channels and need
-     * the same replay path for hardware shadows. */
-    dynamic_alpha = ray.tex_indices1.y >= 0 || ray.tex_indices1.z >= 0 ||
-                    (transparent &&
-                     (ray.surface_grid.z & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)));
-    /* A procedural Ray Surface can have varying tint without a direct image.
-     * Match the raster path's decision to replay that graph at the shadow hit. */
-    dynamic_color = transparent &&
-                    (ray.tex_indices0.x >= 0 || (ray.surface_grid.z & PT_SURFACE_COLOR));
-  }
-  else {
-    /* Resolve only the shadow closure. Raster views never allocate a PT scene or texture atlas. */
-    const bNodeSocket *ray_sock = ray_surface_socket(*material->nodetree);
-    const bNode *node = ray_sock ? unwrap_reroute(ray_sock->link->fromnode) : nullptr;
-    if (!node) {
-      return false;
-    }
-    ExtractedMaterial em;
-    extract_surface_node(node, em, image_avg_cache_);
-    params = float4(em.roughness, em.metallic, em.transmission, em.ior);
-    color_alpha = float4(em.base_color.xyz(), em.alpha);
-    thin = em.thin_walled || material->thickness_mode == MA_THICKNESS_SLAB;
-    transparent = casts_transparent_shadow(*material, em);
-    dynamic_alpha = em.alpha_tex.image || em.transmission_tex.image || em.is_fallback ||
-                    (transparent &&
-                     (em.surface_channels & (PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)));
-    dynamic_color = transparent &&
-                    (em.base_color_tex.image || (em.surface_channels & PT_SURFACE_COLOR));
-  }
-  if (transparent || dynamic_alpha) {
-    shadow.color_alpha = color_alpha;
-    shadow.params = params;
-    shadow.flags = thin ? GPU_HARDWARE_RAYTRACE_THIN_WALLED : 0u;
-    if (dynamic_alpha || dynamic_color) {
-      shadow.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
-    }
-    if (dynamic_alpha) {
-      shadow.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
-    }
-  }
-  return true;
-}
-
 static uint ray_visibility_mask(const Object &object, const bool transparent)
 {
   const int hidden = object.visibility_flag;
-  /* The low two bits are reserved for opaque and transparent shadow queries. Keep a
-   * geometry bit for G-buffer and subsurface lookups even when every ray is hidden. */
-  uint mask = 0x04u;
+  /* Bit 0: opaque shadow, Bit 1: transparent shadow, Bit 2: PT_RAY_CAMERA.
+   * Respect OB_HIDE_CAMERA and BASE_INDIRECT_ONLY so hidden/indirect-only casters
+   * are hardware-culled on camera rays without affecting shadows or GI. */
+  const bool hide_camera = ((hidden & OB_HIDE_CAMERA) != 0) ||
+                           ((object.base_flag & BASE_INDIRECT_ONLY) != 0);
+  uint mask = hide_camera ? 0u : PT_RAY_CAMERA;
   if (!(hidden & OB_HIDE_SHADOW)) {
     mask |= transparent ? 0x02u : 0x01u;
     if (hidden & OB_SHADOW_CATCHER) {
@@ -2930,6 +4256,65 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     return;
   }
   if (skip_sync_) {
+    return;
+  }
+  if (incremental_transform_sync_) {
+    const int replay_idx = incremental_replay_objects_.size();
+    incremental_replay_objects_.append(ob_ref);
+    incremental_replay_order_.append({IncrementalReplayKind::Object, replay_idx});
+    if (incremental_aborted_ || ob_ref.object == nullptr) {
+      return;
+    }
+    if (ob_ref.object->type == OB_LAMP) {
+      if (inst_.get_recalc_flags(ob_ref) != 0u) {
+        incremental_aborted_ = true;
+      }
+      return;
+    }
+    if (ob_ref.object->type == OB_VOLUME) {
+      incremental_aborted_ = true;
+      return;
+    }
+    if (ob_ref.object->type != OB_MESH) {
+      return;
+    }
+    const uint recalc = inst_.get_recalc_flags(ob_ref);
+    if ((recalc & ~(ID_RECALC_TRANSFORM | ID_RECALC_SELECT)) != 0u) {
+      incremental_aborted_ = true;
+      return;
+    }
+    const int inst_count = ob_ref.instances_count();
+    for (int i = 0; i < inst_count; i++) {
+      const draw::ObjectKey hkey(ob_ref, i);
+      const int *idx_ptr = object_to_instance_idx_.lookup_ptr(hkey);
+      if (idx_ptr == nullptr) {
+        incremental_aborted_ = true;
+        return;
+      }
+      const int idx = *idx_ptr;
+      if (idx < 0 || idx >= base_instance_count_) {
+        incremental_aborted_ = true;
+        return;
+      }
+      synced_incremental_instances_++;
+      const float4x4 o2w = ob_ref.object_to_world(i);
+      InstanceRecord &ir = instance_buf_[idx];
+      if (o2w != ir.object_to_world) {
+        if (ir.emissive_end > 0u) {
+          incremental_aborted_ = true;
+          return;
+        }
+        ir.prev_object_to_world = ir.object_to_world;
+        ir.object_to_world = o2w;
+        current_object_to_world_.add_overwrite(hkey, o2w);
+        tlas_->update_instance({idx}, o2w, uint8_t(ir.visibility_mask & 0xFFu));
+        has_moving_instance_ = true;
+      }
+      else if (ir.prev_object_to_world != ir.object_to_world) {
+        ir.prev_object_to_world = ir.object_to_world;
+        current_object_to_world_.add_overwrite(hkey, o2w);
+      }
+    }
     return;
   }
   if (scene_only_ && ob_ref.object->type != OB_MESH) {
@@ -3006,6 +4391,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
       }
       if (vdb_ok) {
+        has_real_vdb_volumes_ = true;
         return;
       }
     }
@@ -3026,7 +4412,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         vr.sigma_s = float4(ev.sigma_s, 0.0f);
         vr.sigma_a = float4(ev.sigma_a, 0.0f);
         vr.emission = float4(ev.emission, 0.0f);
-        vr.link_pad = uint4(recv_ls, world_off, 0u, 0u);
+        const uint vol_hide_cam = (ev.hide_camera || (ob_ref.object->visibility_flag & OB_HIDE_CAMERA) ||
+                                   (ob_ref.object->base_flag & BASE_INDIRECT_ONLY)) ?
+                                      PT_VOL_FLAG_HIDE_CAMERA :
+                                      0u;
+        vr.link_pad = uint4(recv_ls, world_off, vol_hide_cam, 0u);
         volumes_.append(vr);
       }
     }
@@ -3062,6 +4452,32 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
             for (const float3 &p : pos) {
               lmin = math::min(lmin, p);
               lmax = math::max(lmax, p);
+            }
+            const bool pt_vol_enabled =
+                inst_.use_volumes &&
+                ((path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_VOLUME) !=
+                 0);
+            const bool use_gpu_froxel =
+                pt_vol_enabled &&
+                PTVolumeSubsystem::has_procedural_field(vn) &&
+                !has_real_vdb_volumes_ &&
+                (std::getenv("EEVEE_PT_FORCE_CPU_PROC_VOLUME") == nullptr);
+            if (use_gpu_froxel) {
+              for (int i = 0; i < ob_ref.instances_count(); i++) {
+                const float4x4 o2w = ob_ref.object_to_world(i);
+                const draw::ObjectKey hkey(ob_ref, i);
+                const float4x4 *prev_tf = history_.prev_object_to_world.lookup_ptr(hkey);
+                if (prev_tf && *prev_tf != o2w) {
+                  has_moving_instance_ = true;
+                }
+                current_object_to_world_.add_overwrite(hkey, o2w);
+              }
+              has_gpu_froxel_volumes_ = true;
+              gpu_froxel_emit_cam_only_ |= PTVolumeSubsystem::uses_camera_ray_emission(vn);
+              has_volumes_ = true;
+              gpu_froxel_anisotropy_sum_ += ev.anisotropy;
+              gpu_froxel_anisotropy_count_++;
+              return;
             }
             const bool use_sparse_vdb =
                 (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
@@ -3112,6 +4528,22 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 smeta.emission_rgb = math::max(
                     float3(em_col.x, em_col.y, em_col.z), float3(0.0f));
               }
+              else if (STREQ(vn->idname, "ShaderNodeAddShader") ||
+                       STREQ(vn->idname, "ShaderNodeMixShader"))
+              {
+                float3 col_acc(0.0f);
+                int col_cnt = 0;
+                bool any_em_lnk = false;
+                if (eval_volume_emission_color_sum(
+                        vn, image_avg_cache_, col_acc, col_cnt, any_em_lnk) &&
+                    any_em_lnk && col_cnt > 0)
+                {
+                  smeta.emission_rgb = col_acc / float(col_cnt);
+                }
+                else {
+                  smeta.emission_rgb = ev.emission;
+                }
+              }
               else {
                 smeta.emission_rgb = ev.emission;
               }
@@ -3152,6 +4584,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                   const uint recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
                   grecord.link_pad.x = recv_ls;
                   grecord.link_pad.y = world_off;
+                  if (ev.hide_camera || (ob->visibility_flag & OB_HIDE_CAMERA) ||
+                      (ob->base_flag & BASE_INDIRECT_ONLY))
+                  {
+                    grecord.link_pad.z |= PT_VDB_FLAG_HIDE_CAMERA;
+                  }
                   if (recv_ls != 0u || world_off != 0u) {
                     has_light_linking_ = true;
                   }
@@ -3179,7 +4616,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
               vr.sigma_s = float4(ev.sigma_s, 0.0f);
               vr.sigma_a = float4(ev.sigma_a, 0.0f);
               vr.emission = float4(ev.emission, 0.0f);
-              vr.link_pad = uint4(recv_ls, world_off, 0u, 0u);
+              const uint vol_hide_cam = (ev.hide_camera || (ob->visibility_flag & OB_HIDE_CAMERA) ||
+                                         (ob->base_flag & BASE_INDIRECT_ONLY)) ?
+                                            PT_VOL_FLAG_HIDE_CAMERA :
+                                            0u;
+              vr.link_pad = uint4(recv_ls, world_off, vol_hide_cam, 0u);
               volumes_.append(vr);
             }
           }
@@ -3198,10 +4639,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
 
   const Span<float3> positions = mesh->vert_positions();
-  const Span<int> corner_verts = mesh->corner_verts();
 
   /* The draw manager's BLAS is built from the face-sorted final IBO, while the primitive
-   * table below follows `corner_tris()`. Build a dedicated triangle-soup BLAS in the same
+   * table below follows `corner_tris()`. Build a dedicated triangle BLAS in the same
    * order so `primitive_index` from the ray query indexes the matching normal/material.
    * Keyed by stable GeometryKey: static shared meshes reuse one BLAS, while modified or
    * shape-keyed objects keep a stable object-level key so eval Mesh* churn hits BLAS refit
@@ -3215,22 +4655,106 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   const bool ob_has_deform_or_mod = !BLI_listbase_is_empty(&orig_ob->modifiers) ||
                                     (orig_mesh != nullptr && orig_mesh->key != nullptr);
   const uint32_t ob_uid = orig_ob->id.session_uid;
-  const GeometryKey geom_key =
-      (ob_has_deform_or_mod || !has_orig_match) ?
-          (ob_uid != 0u ? GeometryKey{1u, uint64_t(ob_uid)} :
-                          GeometryKey{0u, uint64_t(reinterpret_cast<uintptr_t>(mesh))}) :
-          GeometryKey{0u,
-                      orig_mesh->id.session_uid != 0u ?
-                          uint64_t(orig_mesh->id.session_uid) :
-                          uint64_t(reinterpret_cast<uintptr_t>(orig_mesh))};
+  GeometryKey geom_key;
+  if (ob_ref.is_dupli()) {
+    if (has_orig_match && !ob_has_deform_or_mod && orig_mesh->id.session_uid != 0u) {
+      geom_key = GeometryKey{0u, uint64_t(orig_mesh->id.session_uid)};
+    }
+    else {
+      const Object *dp = ob_ref.dupli_parent();
+      const Object *orig_dp = (dp && dp->id.orig_id) ? reinterpret_cast<const Object *>(dp->id.orig_id) : dp;
+      const uint32_t parent_uid = orig_dp ? orig_dp->id.session_uid : 0u;
+      if (parent_uid != 0u) {
+        const std::pair<uint32_t, uintptr_t> pkey{parent_uid, reinterpret_cast<uintptr_t>(mesh)};
+        uint32_t slot = 0u;
+        if (const uint32_t *existing_slot = dupli_proto_slots_.lookup_ptr(pkey)) {
+          slot = *existing_slot;
+        }
+        else {
+          uint32_t &next_slot = dupli_proto_counts_.lookup_or_add(parent_uid, 0u);
+          slot = next_slot++;
+          dupli_proto_slots_.add_new(pkey, slot);
+        }
+        geom_key = GeometryKey{7u, (uint64_t(parent_uid) << 32u) | uint64_t(slot)};
+      }
+      else {
+        geom_key = GeometryKey{4u, uint64_t(reinterpret_cast<uintptr_t>(mesh))};
+      }
+    }
+  }
+  else {
+    geom_key = (ob_has_deform_or_mod || !has_orig_match) ?
+                   (ob_uid != 0u ? GeometryKey{1u, uint64_t(ob_uid)} :
+                                   GeometryKey{0u, uint64_t(reinterpret_cast<uintptr_t>(mesh))}) :
+                   GeometryKey{0u,
+                               orig_mesh->id.session_uid != 0u ?
+                                   uint64_t(orig_mesh->id.session_uid) :
+                                   uint64_t(reinterpret_cast<uintptr_t>(orig_mesh))};
+  }
+  if (const ObjectGeometry *existing = geometry_.lookup_ptr(geom_key);
+      existing != nullptr && existing->last_used_sync == sync_id_ && existing->mesh != mesh)
+  {
+    /* Guard against a single orig_ob emitting multiple distinct evaluated Mesh* in one sync. */
+    geom_key = GeometryKey{4u, uint64_t(reinterpret_cast<uintptr_t>(mesh))};
+  }
   ObjectGeometry &geometry = geometry_.lookup_or_add(geom_key, ObjectGeometry{});
   const bool first_use_this_sync = geometry.last_used_sync != sync_id_;
   const bool geometry_dirty = first_use_this_sync &&
                               (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY);
-  const bool update_geometry = geometry_dirty || geometry.mesh != mesh ||
-                               geometry.positions != positions.data() ||
-                               geometry.corner_tris != corner_tris.data() ||
-                               geometry.cached_tri_count != triangle_count || !geometry.blas;
+  bool update_geometry = geometry_dirty || geometry.mesh != mesh ||
+                         geometry.positions != positions.data() ||
+                         geometry.corner_tris != corner_tris.data() ||
+                         geometry.cached_tri_count != triangle_count || !geometry.blas;
+  bool content_hashed = false;
+  uint64_t content_h0 = 0;
+  uint64_t content_h1 = 0;
+  if (update_geometry && geom_key.kind == 7u && triangle_count <= 8192) {
+    auto hash_span = [&](const unsigned char *data, const size_t byte_len) {
+      const uint32_t m0 = BLI_hash_mm3(data, byte_len, 0u);
+      const uint32_t m1 = BLI_hash_mm3(data, byte_len, 0x9e3779b9u);
+      content_h0 = (content_h0 * 1315423911ULL) ^ (uint64_t(m0) | (uint64_t(m1) << 32u));
+      content_h1 = (content_h1 ^ (uint64_t(m1) + 0x9e3779b97f4a7c15ULL + (content_h1 << 6u) +
+                                  (content_h1 >> 2u))) ^
+                   (uint64_t(m0) * 0xbf58476d1ce4e5b9ULL);
+    };
+    const Span<int> corner_verts = mesh->corner_verts();
+    hash_span(reinterpret_cast<const unsigned char *>(positions.data()),
+              positions.size() * sizeof(float3));
+    hash_span(reinterpret_cast<const unsigned char *>(corner_verts.data()),
+              corner_verts.size() * sizeof(int));
+    hash_span(reinterpret_cast<const unsigned char *>(corner_tris.data()),
+              corner_tris.size() * sizeof(int3));
+    if (const bke::AttributeReader<int> mat_reader = mesh->attributes().lookup<int>(
+            "material_index", bke::AttrDomain::Face))
+    {
+      const VArraySpan<int> mat_span(*mat_reader);
+      hash_span(reinterpret_cast<const unsigned char *>(mat_span.data()),
+                mat_span.size() * sizeof(int));
+    }
+    const StringRef uv_name = mesh->default_uv_map_name().is_empty() ? mesh->active_uv_map_name() :
+                                                                       mesh->default_uv_map_name();
+    if (!uv_name.is_empty()) {
+      if (const bke::AttributeReader<float2> uv_reader = mesh->attributes().lookup<float2>(
+              uv_name, bke::AttrDomain::Corner))
+      {
+        const VArraySpan<float2> uv_span(*uv_reader);
+        hash_span(reinterpret_cast<const unsigned char *>(uv_span.data()),
+                  uv_span.size() * sizeof(float2));
+      }
+    }
+    content_hashed = true;
+    if (geometry.blas && !geometry.is_curves && geometry.has_content_hash &&
+        geometry.cached_tri_count == triangle_count &&
+        geometry.cached_vert_count == int(positions.size()) &&
+        geometry.cached_content_hash0 == content_h0 &&
+        geometry.cached_content_hash1 == content_h1)
+    {
+      geometry.mesh = mesh;
+      geometry.positions = positions.data();
+      geometry.corner_tris = corner_tris.data();
+      update_geometry = false;
+    }
+  }
   double vertices_end = mesh_start;
   if (update_geometry) {
   const bool promote_to_dynamic = geometry.blas && !geometry.blas_allow_update &&
@@ -3254,57 +4778,47 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     geometry.positions = positions.data();
     geometry.corner_tris = corner_tris.data();
     geometry.geometry_update_sync = sync_id_;
-    const int vertex_count = triangle_count * 3;
-    const GPUVertFormat format = GPU_vertformat_from_attribute(
-        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
-    vertices->allocate(vertex_count);
-    MutableSpan<float3> verts = vertices->data<float3>();
-    /* Only bound vertices referenced by triangles. Each worker fills the same BLAS indices as
-     * the primitive table below, regardless of the order in which the ranges finish. */
-    const Bounds<float3> local_bounds = threading::parallel_reduce(
-        corner_tris.index_range(),
-        512,
-        Bounds<float3>(float3(1e30f), float3(-1e30f)),
-        [&](const IndexRange range, Bounds<float3> local) {
-          for (const int tri_index : range) {
-            const int3 &tri = corner_tris[tri_index];
-            for (int k = 0; k < 3; k++) {
-              const float3 &p = positions[corner_verts[tri[k]]];
-              verts[tri_index * 3 + k] = p;
-              local.min = math::min(local.min, p);
-              local.max = math::max(local.max, p);
-            }
-          }
-          return local;
-        },
-        [](const Bounds<float3> &a, const Bounds<float3> &b) { return bounds::merge(a, b); });
-    geometry.local_min = local_bounds.min;
-    geometry.local_max = local_bounds.max;
-    if (debug_mesh) {
-      vertices_end = BLI_time_now_seconds();
+    upload_mesh_geometry(geometry, geom_key, *mesh, debug_mesh ? &vertices_end : nullptr);
+    if (content_hashed) {
+      geometry.cached_vert_count = int(positions.size());
+      geometry.cached_content_hash0 = content_h0;
+      geometry.cached_content_hash1 = content_h1;
+      geometry.has_content_hash = true;
     }
-    geometry.upload_triangles(*vertices, triangle_count, geometry.blas_allow_update);
   }
   const double geometry_end = debug_mesh ? BLI_time_now_seconds() : 0.0;
   /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
   geometry.mesh = mesh;
   geometry.last_used_sync = sync_id_;
   if (first_use_this_sync) {
+    geometry.needs_tri_aux = false;
     active_meshes_.append(geom_key);
   }
-  /* Geometry Nodes 的 Set Material 把材质挂在 evaluated mesh->totcol 上，
-   * ob->totcol 可能为 0 或更小，取两者最大值避免面被夹回默认槽。 */
-  const int material_slot_count = std::max<int>(ob->totcol, mesh->totcol);
-  const uint material_base = materials_.size();
+  /* Match the draw cache's per-material triangle batches. Evaluated faces can use
+   * indices beyond the assigned slots. The material lookup clamps those indices, but
+   * each batch still has its own triangle numbering for surface and shadow replay. */
+  const int material_slot_count = BKE_id_material_used_with_fallback_eval(mesh->id);
+  uint material_base = materials_.size();
   const blender::Material *mat_override = inst_.materials.material_override;
   /* 只要物体任一材质槽含透射/透明阴影，该实例即用 0x02u 遮罩交由透射阴影步进器判断：
    * 实心部分（如石头）继续完全挡光，玻璃部分则按颜色透出彩色阴影！ */
   bool has_transmissive_or_alpha = false;
+  bool mesh_needs_tangents = false;
+  bool all_slots_camera_transparent = true;
+  bool all_slots_shadow_transparent = true;
+  bool all_slots_diffuse_transparent = true;
+  bool all_slots_glossy_transparent = true;
+  bool all_slots_transmission_transparent = true;
   /* 只有实心折射玻璃才参与焦散包围盒，薄壁窗片/纯 Alpha 面不算，否则 65536 颗光子
    * 会被摊到整扇窗户上，真正产生聚焦亮斑的玻璃物体反而分不到光子。 */
   bool has_solid_refractive = false;
   bool has_surface_samples = false;
+  bool has_instanced_surface_samples = false;
+  bool any_ray_length_map = false;
+  Vector<MaterialRecord, 4> slot_records;
+  Vector<const blender::Material *, 4> slot_mat_ptrs;
+  Vector<std::string, 4> slot_names;
+  Vector<int, 4> slot_fallbacks;
   Vector<MeshLightSlot, 1> light_slots;
   const bool dump_mats = std::getenv("EEVEE_PT_DUMP_MATERIALS") != nullptr;
   for (int slot = 0; slot < material_slot_count; slot++) {
@@ -3312,6 +4826,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     float3 proposal_color(0.0f);
     const blender::Material *material = mat_override ? mat_override :
                                                        BKE_object_material_get_eval(ob, slot + 1);
+    slot_mat_ptrs.append(material);
     bool is_fallback = true;
     if (material) {
       auto make_tex_entry = [&](const TexSlotInfo &slot) -> MatTexSlotEntry {
@@ -3351,8 +4866,40 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       };
       auto apply_cached_material = [&](const SyncedMaterialEntry &cached) {
         material_record = cached.record;
+        if (cached.ray_length_map_node != nullptr) {
+          any_ray_length_map = true;
+          const float f0 = eval_mesh_attr_float_socket(
+              find_input_socket_typed(*cached.ray_length_map_node, "From Min", SOCK_FLOAT),
+              mesh,
+              image_avg_cache_);
+          const float f1 = eval_mesh_attr_float_socket(
+              find_input_socket_typed(*cached.ray_length_map_node, "From Max", SOCK_FLOAT),
+              mesh,
+              image_avg_cache_);
+          const float t0 = eval_mesh_attr_float_socket(
+              find_input_socket_typed(*cached.ray_length_map_node, "To Min", SOCK_FLOAT),
+              mesh,
+              image_avg_cache_);
+          const float t1 = eval_mesh_attr_float_socket(
+              find_input_socket_typed(*cached.ray_length_map_node, "To Max", SOCK_FLOAT),
+              mesh,
+              image_avg_cache_);
+          if (f1 > f0 && f1 > 0.0f) {
+            const float z0 = cached.ray_length_invert ? (1.0f - t0) : t0;
+            const float z1 = cached.ray_length_invert ? (1.0f - t1) : t1;
+            material_record.ray_length_fade = float4(f0, f1, z0, z1);
+          }
+        }
         proposal_color = cached.proposal_color;
         is_fallback = cached.is_fallback;
+        all_slots_camera_transparent &= cached.camera_ray_transparent;
+        all_slots_shadow_transparent &= cached.shadow_ray_transparent;
+        all_slots_diffuse_transparent &= cached.diffuse_ray_transparent;
+        all_slots_glossy_transparent &= cached.glossy_ray_transparent;
+        all_slots_transmission_transparent &= cached.transmission_ray_transparent;
+        if (cached.record.surface_grid.z != 0 && cached.instance_dependent) {
+          has_instanced_surface_samples = true;
+        }
         if ((material_record.flags & (PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_TRANSLUCENT)) !=
                 0u ||
             (enabled_ && (material_record.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u))
@@ -3367,7 +4914,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           has_solid_refractive = true;
         }
         if (dump_mats) {
-          material_names_.append(cached.name);
+          slot_names.append(cached.name);
         }
       };
       const uint32_t mat_uid = material->id.orig_id ? material->id.orig_id->session_uid :
@@ -3411,7 +4958,13 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         if (const bNode *surface_node = surface_shader_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface, &input_socket))
         {
-          extract_surface_node(surface_node, em, image_avg_cache_);
+          extract_surface_node(surface_node,
+                               em,
+                               image_avg_cache_,
+                               0,
+                               nullptr,
+                               (input_socket && input_socket->link) ? input_socket->link->fromsock :
+                                                                      nullptr);
           if (em.is_fallback && input_socket && input_socket->link &&
               input_socket->link->fromsock)
           {
@@ -3420,6 +4973,28 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
         else {
           set_unconnected_black(em);
+        }
+        if (has_ray_surface) {
+          const bNode *eevee_out = ntreeShaderOutputNode(material->nodetree, SHD_OUTPUT_EEVEE);
+          const bNodeSocket *cam_sock =
+              (eevee_out && eevee_out->type_legacy == SH_NODE_OUTPUT_MATERIAL) ?
+                  bke::node_find_socket(*eevee_out, SOCK_IN, UString("Surface")) :
+                  nullptr;
+          if (cam_sock && cam_sock->link && !cam_sock->link->is_muted() &&
+              cam_sock->link->fromnode)
+          {
+            ExtractedMaterial cam_em;
+            extract_surface_node(unwrap_reroute(cam_sock->link->fromnode),
+                                 cam_em,
+                                 image_avg_cache_,
+                                 0,
+                                 nullptr,
+                                 cam_sock->link->fromsock);
+            em.camera_ray_transparent = cam_em.camera_ray_transparent;
+          }
+          else {
+            em.camera_ray_transparent = false;
+          }
         }
         if (const bNode *vol_node = output_socket_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
@@ -3455,8 +5030,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           has_transparent_shadows_ = true;
         }
       }
-      if (material->thickness_mode == MA_THICKNESS_SLAB || em.thin_walled) {
+      if (em.thin_walled) {
         mat_flags |= PT_MAT_FLAG_THIN_WALLED;
+      }
+      if (em.thin_walled || material->thickness_mode == MA_THICKNESS_SLAB) {
+        mat_flags |= PT_MAT_FLAG_SHADOW_THIN_WALLED;
       }
       if (em.transmission > 0.25f && (mat_flags & PT_MAT_FLAG_THIN_WALLED) == 0u &&
           em.ior > 1.005f)
@@ -3488,6 +5066,25 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION | PT_MAT_FLAG_TRANSPARENT_SHADOW;
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;
+      }
+      if (em.shadow_ray_transparent) {
+        mat_flags |= PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP | PT_MAT_FLAG_TRANSPARENT_SHADOW;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      if (em.ray_length_map_node != nullptr) {
+        mat_flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_HAS_ALPHA;
+        has_transmissive_or_alpha = true;
+        has_transparent_shadows_ = true;
+      }
+      if (em.diffuse_ray_transparent) {
+        mat_flags |= PT_MAT_FLAG_TRANSPARENT_DIFFUSE;
+      }
+      if (em.glossy_ray_transparent) {
+        mat_flags |= PT_MAT_FLAG_TRANSPARENT_GLOSSY;
+      }
+      if (em.transmission_ray_transparent) {
+        mat_flags |= PT_MAT_FLAG_TRANSPARENT_TRANSMISSION;
       }
       const uint dom_b = uint(std::clamp(int(material->pt_dominant_bounce), 0, 3));
       const uint prio = (material->pt_flags & MA_PT_PRIORITY_INIT) ?
@@ -3573,7 +5170,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       const uint packed_ch = (uint(em.roughness_tex.channel & 0xF)) |
                              (uint(em.metallic_tex.channel & 0xF) << 4u) |
                              (uint(em.alpha_tex.channel & 0xF) << 8u) |
-                             (uint(em.transmission_tex.channel & 0xF) << 12u);
+                             (uint(em.transmission_tex.channel & 0xF) << 12u) |
+                             (em.base_color_tex.closest ? (1u << 16u) : 0u) |
+                             (em.alpha_tex.closest ? (1u << 17u) : 0u) |
+                             (em.transmission_tex.closest ? (1u << 18u) : 0u);
 
       material_record.tex_indices0 = int4(idx_base, idx_rough, idx_metal, idx_norm);
       material_record.tex_indices1 = int4(idx_emis, idx_alpha, idx_trans, int(packed_ch));
@@ -3598,15 +5198,67 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
       material_record.tex_tint = tex_tint;
       std::string mname(material->id.name + 2);
+      const bool mat_instance_dependent = node_tree_is_instance_dependent(material->nodetree);
+      const bool mat_camera_view_dependent = node_tree_is_camera_view_dependent(
+          material->nodetree);
+      all_slots_camera_transparent &= em.camera_ray_transparent;
+      all_slots_shadow_transparent &= em.shadow_ray_transparent;
+      all_slots_diffuse_transparent &= em.diffuse_ray_transparent;
+      all_slots_glossy_transparent &= em.glossy_ray_transparent;
+      all_slots_transmission_transparent &= em.transmission_ray_transparent;
+      if (material_record.surface_grid.z != 0 && mat_instance_dependent) {
+        has_instanced_surface_samples = true;
+      }
+      if (em.ray_length_map_node != nullptr) {
+        any_ray_length_map = true;
+        const float f0 = eval_mesh_attr_float_socket(
+            find_input_socket_typed(*em.ray_length_map_node, "From Min", SOCK_FLOAT),
+            mesh,
+            image_avg_cache_);
+        const float f1 = eval_mesh_attr_float_socket(
+            find_input_socket_typed(*em.ray_length_map_node, "From Max", SOCK_FLOAT),
+            mesh,
+            image_avg_cache_);
+        const float t0 = eval_mesh_attr_float_socket(
+            find_input_socket_typed(*em.ray_length_map_node, "To Min", SOCK_FLOAT),
+            mesh,
+            image_avg_cache_);
+        const float t1 = eval_mesh_attr_float_socket(
+            find_input_socket_typed(*em.ray_length_map_node, "To Max", SOCK_FLOAT),
+            mesh,
+            image_avg_cache_);
+        if (f1 > f0 && f1 > 0.0f) {
+          const float z0 = em.ray_length_invert ? (1.0f - t0) : t0;
+          const float z1 = em.ray_length_invert ? (1.0f - t1) : t1;
+          material_record.ray_length_fade = float4(f0, f1, z0, z1);
+        }
+      }
       SyncedMaterialEntry synced_entry{
-          material_record, proposal_color, mname, is_fallback, has_ray_surface, false, true};
+          material_record,
+          proposal_color,
+          mname,
+          is_fallback,
+          has_ray_surface,
+          false,
+          mat_camera_view_dependent,
+          true,
+          em.camera_ray_transparent,
+          em.shadow_ray_transparent,
+          em.diffuse_ray_transparent,
+          em.glossy_ray_transparent,
+          em.transmission_ray_transparent,
+          mat_instance_dependent,
+          em.ray_length_map_node,
+          em.ray_length_invert};
       synced_material_cache_.add_new(material, synced_entry);
       if (idx_base >= 0 || idx_rough >= 0 || idx_metal >= 0 || idx_norm >= 0 || idx_emis >= 0 ||
           idx_alpha >= 0 || idx_trans >= 0)
       {
         mat_textures_dirty_ = true;
       }
-      if (mat_uid != 0u && image_avg_cache_.pending.size() == pending_before) {
+      if (mat_uid != 0u && em.ray_length_map_node == nullptr &&
+          image_avg_cache_.pending.size() == pending_before)
+      {
         SyncedMaterialEntry pers_entry = synced_entry;
         pers_entry.material_dirty = false;
         const bool mat_has_anim = is_animated_image(em.base_color_tex.image) ||
@@ -3634,7 +5286,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                                  });
       }
       if (dump_mats) {
-        material_names_.append(mname);
+        slot_names.append(mname);
       }
       }
     }
@@ -3654,18 +5306,61 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.tex_indices0 = int4(-1, -1, -1, -1);
       material_record.tex_indices1 = int4(-1, -1, -1, 0);
       if (dump_mats) {
-        material_names_.append("<none>");
+        slot_names.append("<none>");
       }
+      all_slots_camera_transparent = false;
+      all_slots_shadow_transparent = false;
+      all_slots_diffuse_transparent = false;
+      all_slots_glossy_transparent = false;
+      all_slots_transmission_transparent = false;
     }
     const float luma = std::bit_cast<float>(material_record.surface_grid.w);
     if (luma > 1e-2f) {
       light_slots.append({slot, proposal_color, luma, 0.0});
     }
     if (dump_mats) {
-      material_is_fallback_.append(is_fallback ? 1 : 0);
+      slot_fallbacks.append(is_fallback ? 1 : 0);
+    }
+    /* Shared geometry must retain attributes requested by any instance's material.
+     * The shadow-only pass has separate alpha/replay requirements resolved in end_sync. */
+    mesh_needs_tangents |= material_record.tex_indices0.w >= 0 ||
+                           material_record.specular_tint.w > 1e-4f;
+    if (enabled_) {
+      geometry.needs_tri_aux |= mesh_needs_tangents ||
+                                math::reduce_max(material_record.tex_indices0) >= 0 ||
+                                math::reduce_max(material_record.tex_indices1.xyz()) >= 0 ||
+                                (material_record.flags & PT_MAT_FLAG_IS_HAIR) != 0u;
     }
     has_surface_samples |= material_record.surface_grid.z != 0;
-    materials_.append(material_record);
+    slot_records.append(material_record);
+  }
+  const bool can_share_table = !has_instanced_surface_samples && !any_ray_length_map;
+  bool reused_table = false;
+  SharedSurfaceTableKey table_key;
+  if (can_share_table) {
+    table_key.geom_key = geom_key;
+    table_key.materials = slot_mat_ptrs;
+    if (const uint *existing_base = shared_material_tables_.lookup_ptr(table_key)) {
+      material_base = *existing_base;
+      reused_table = true;
+    }
+  }
+  if (!reused_table) {
+    material_base = uint(materials_.size());
+    for (const MaterialRecord &mr : slot_records) {
+      materials_.append(mr);
+    }
+    if (dump_mats) {
+      for (const std::string &nm : slot_names) {
+        material_names_.append(nm);
+      }
+      for (const int fb : slot_fallbacks) {
+        material_is_fallback_.append(fb);
+      }
+    }
+    if (can_share_table) {
+      shared_material_tables_.add_new(table_key, material_base);
+    }
   }
 
   /* 仅当网格几何或材质槽数量发生实质变化时才重建该 Mesh 的局部三角形表；
@@ -3675,19 +5370,17 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                   geometry.cached_totcol == material_slot_count;
   const bool rebuild_local_primitives =
       update_geometry || (geometry.cached_totcol != material_slot_count) ||
+      (mesh_needs_tangents && !geometry.cached_mesh_needs_tangents) ||
       (!geometry.cpu_data_released && geometry.local_primitives.is_empty()) ||
       (geometry.cpu_data_released && !has_valid_gpu_data);
   const double materials_end = debug_mesh ? BLI_time_now_seconds() : 0.0;
   if (rebuild_local_primitives) {
-    bool mesh_needs_tangents = false;
-    for (int slot = 0; slot < material_slot_count; slot++) {
-      const MaterialRecord &mr = materials_[material_base + slot];
-      if (mr.tex_indices0.w >= 0 || mr.specular_tint.w > 1e-4f) {
-        mesh_needs_tangents = true;
-        break;
-      }
-    }
-    rebuild_mesh_primitives(geometry, *mesh, material_slot_count, mesh_needs_tangents, true);
+    /* Never invalidate previously requested tangents while syncing other instances. */
+    rebuild_mesh_primitives(geometry,
+                            *mesh,
+                            material_slot_count,
+                            mesh_needs_tangents || geometry.cached_mesh_needs_tangents,
+                            true);
     geometry.primitives_dirty = true;
     primitives_dirty_ = true;
     if (!geometry.has_gpu_offset || geometry.gpu_primitive_count != triangle_count) {
@@ -3720,7 +5413,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   /* Hit shaders address a contiguous slot table. Only evaluated surfaces carry per-instance
    * offsets (e.g. Object Info, world position). Keep plain BSDF tables shared. */
   sync_mesh_instance_ = int(instances_.size());
-  if (has_surface_samples && ob_ref.instances_count() > 1) {
+  if (has_instanced_surface_samples && ob_ref.instances_count() > 1) {
     const int64_t total = material_base + int64_t(ob_ref.instances_count()) * material_slot_count;
     materials_.reserve(total);
     if (dump_mats) {
@@ -3728,7 +5421,65 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_is_fallback_.reserve(total);
     }
   }
-  for (int i = 0; i < ob_ref.instances_count(); i++) {
+  const int inst_count = ob_ref.instances_count();
+  uint vis_mask = ray_visibility_mask(*ob, has_transmissive_or_alpha);
+  if (all_slots_camera_transparent) {
+    vis_mask &= ~PT_RAY_CAMERA;
+  }
+  if (all_slots_shadow_transparent) {
+    vis_mask &= ~0x03u;
+  }
+  if (all_slots_diffuse_transparent) {
+    vis_mask &= ~PT_RAY_DIFFUSE;
+  }
+  if (all_slots_glossy_transparent) {
+    vis_mask &= ~PT_RAY_GLOSSY;
+  }
+  if (all_slots_transmission_transparent) {
+    vis_mask &= ~PT_RAY_TRANSMISSION;
+  }
+  const uint ob_id = ob->index + 1;
+  const float term_off = std::clamp(ob->shadow_terminator_geometry_offset, 0.0f, 1.0f);
+  uint inst_extra = 0u;
+  if (ob->visibility_flag & OB_SHADOW_CATCHER) {
+    inst_extra |= PT_INST_FLAG_SHADOW_CATCHER;
+  }
+  if ((ob->visibility_flag & OB_HOLDOUT) || (ob->base_flag & BASE_HOLDOUT)) {
+    inst_extra |= PT_INST_FLAG_HOLDOUT;
+  }
+  const uint packed_vis_mask = (vis_mask & 0xFFu) | inst_extra |
+                               (uint(term_off * 65535.0f + 0.5f) << 16u);
+  const uint base_vis_mask_with_shadow = packed_vis_mask |
+                                         (has_transmissive_or_alpha ? 0x02u : 0x01u);
+  const uint inst_flags = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0xFFFFFFFFu : 0u;
+  const LightLinking *ll = ob_ref.light_linking();
+  const uint world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ? 1u : 0u;
+  const uint recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
+  const uint blocker_ss = uint(ob_ref.get_blocker_shadow_set()) & 0xFFu;
+  const uint packed_blocker_ss = blocker_ss | (recv_ls << 8u) | (world_off << 16u);
+  const uint64_t excl_sl = ~ob_ref.get_shadow_set_membership();
+  const uint64_t excl_ll = ~ob_ref.get_light_set_membership();
+  const uint2 emissive_excl = uint2(uint(excl_ll), uint(excl_ll >> 32));
+  const float3 local_center = (geometry.local_min + geometry.local_max) * 0.5f;
+  const float3 local_half = (geometry.local_max - geometry.local_min) * 0.5f;
+  const bool has_solid_refr = has_solid_refractive;
+  if (inst_count > 0) {
+    max_shadow_terminator_cutoff_ = std::max(max_shadow_terminator_cutoff_, term_off);
+    if (ob->visibility_flag & OB_SHADOW_CATCHER) {
+      has_shadow_catcher_ = true;
+    }
+    if (recv_ls != 0u || world_off != 0u || excl_ll != 0u) {
+      has_light_linking_ = true;
+    }
+    if (has_solid_refr) {
+      has_caustic_glass_ = true;
+    }
+    instances_.reserve(instances_.size() + inst_count);
+    instance_meshes_.reserve(instance_meshes_.size() + inst_count);
+    instance_object_keys_.reserve(instance_object_keys_.size() + inst_count);
+    instance_base_vis_masks_.reserve(instance_base_vis_masks_.size() + inst_count);
+  }
+  for (int i = 0; i < inst_count; i++) {
     const uint instance_id = instances_.size();
     if (instance_id >= (1u << 24u)) {
       break;
@@ -3742,27 +5493,22 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       has_moving_instance_ = true;
     }
     current_object_to_world_.add_overwrite(history_key, object_to_world);
-    const uint vis_mask = ray_visibility_mask(*ob, has_transmissive_or_alpha);
-    if (has_solid_refractive) {
-      has_caustic_glass_ = true;
-      for (int c = 0; c < 8; c++) {
-        const float3 corner(
-            (c & 1) ? geometry.local_max.x : geometry.local_min.x,
-            (c & 2) ? geometry.local_max.y : geometry.local_min.y,
-            (c & 4) ? geometry.local_max.z : geometry.local_min.z);
-        const float3 wc = math::transform_point(object_to_world, corner);
-        caustic_bounds_min_ = math::min(caustic_bounds_min_, wc);
-        caustic_bounds_max_ = math::max(caustic_bounds_max_, wc);
-      }
-    }
-    for (int c = 0; c < 8; c++) {
-      const float3 corner(
-          (c & 1) ? geometry.local_max.x : geometry.local_min.x,
-          (c & 2) ? geometry.local_max.y : geometry.local_min.y,
-          (c & 4) ? geometry.local_max.z : geometry.local_min.z);
-      const float3 wc = math::transform_point(object_to_world, corner);
-      scene_bounds_min_ = math::min(scene_bounds_min_, wc);
-      scene_bounds_max_ = math::max(scene_bounds_max_, wc);
+    const float3 wc = math::transform_point(object_to_world, local_center);
+    const float3 we(
+        math::abs(object_to_world[0][0]) * local_half.x +
+            math::abs(object_to_world[1][0]) * local_half.y +
+            math::abs(object_to_world[2][0]) * local_half.z,
+        math::abs(object_to_world[0][1]) * local_half.x +
+            math::abs(object_to_world[1][1]) * local_half.y +
+            math::abs(object_to_world[2][1]) * local_half.z,
+        math::abs(object_to_world[0][2]) * local_half.x +
+            math::abs(object_to_world[1][2]) * local_half.y +
+            math::abs(object_to_world[2][2]) * local_half.z);
+    scene_bounds_min_ = math::min(scene_bounds_min_, wc - we);
+    scene_bounds_max_ = math::max(scene_bounds_max_, wc + we);
+    if (has_solid_refr) {
+      caustic_bounds_min_ = math::min(caustic_bounds_min_, wc - we);
+      caustic_bounds_max_ = math::max(caustic_bounds_max_, wc + we);
     }
     instance_meshes_.append(geom_key);
 
@@ -3771,36 +5517,15 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     instance.prev_object_to_world = prev_object_to_world;
     instance.primitive_offset = geometry.primitive_offset;
     instance.primitive_count = triangle_count;
-    instance.object_id = ob->index + 1;
-    const float term_off = std::clamp(ob->shadow_terminator_geometry_offset, 0.0f, 1.0f);
-    max_shadow_terminator_cutoff_ = std::max(max_shadow_terminator_cutoff_, term_off);
-    uint inst_extra = 0u;
-    if (ob->visibility_flag & OB_SHADOW_CATCHER) {
-      inst_extra |= PT_INST_FLAG_SHADOW_CATCHER;
-      has_shadow_catcher_ = true;
-    }
-    if ((ob->visibility_flag & OB_HOLDOUT) || (ob->base_flag & BASE_HOLDOUT)) {
-      inst_extra |= PT_INST_FLAG_HOLDOUT;
-    }
-    instance.visibility_mask = (vis_mask & 0xFFu) | inst_extra |
-                               (uint(term_off * 65535.0f + 0.5f) << 16u);
-    instance.flags = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0xFFFFFFFFu : 0u;
-    const LightLinking *ll = ob_ref.light_linking();
-    const uint world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ? 1u : 0u;
-    const uint recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
-    const uint blocker_ss = uint(ob_ref.get_blocker_shadow_set()) & 0xFFu;
-    instance.blocker_shadow_set = blocker_ss | (recv_ls << 8u) | (world_off << 16u);
-    const uint64_t excl_sl = ~ob_ref.get_shadow_set_membership();
-    const uint64_t excl_ll = ~ob_ref.get_light_set_membership();
-    instance.emissive_excluded_light_sets = uint2(uint(excl_ll), uint(excl_ll >> 32));
-    if (recv_ls != 0u || world_off != 0u || excl_ll != 0u) {
-      has_light_linking_ = true;
-    }
+    instance.object_id = ob_id;
+    instance.visibility_mask = packed_vis_mask;
+    instance.flags = inst_flags;
+    instance.blocker_shadow_set = packed_blocker_ss;
+    instance.emissive_excluded_light_sets = emissive_excl;
     instance_object_keys_.append(history_key);
-    instance_base_vis_masks_.append(instance.visibility_mask |
-                                    (has_transmissive_or_alpha ? 0x02u : 0x01u));
-    instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
-    if (has_surface_samples && i > 0) {
+    instance_base_vis_masks_.append(base_vis_mask_with_shadow);
+    instance.material_offset = material_base;
+    if (has_instanced_surface_samples && i > 0) {
       instance.material_offset = materials_.size();
       for (const int slot : IndexRange(material_slot_count)) {
         materials_.append(materials_[material_base + slot]);
@@ -3811,7 +5536,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
     }
     instances_.append(instance);
-    if (enabled_ && has_surface_samples) {
+    if ((enabled_ || scene_only_) && has_surface_samples) {
       surface_object_map_.add_overwrite(
           history_key, SyncedSurfaceObject{geom_key, instance.material_offset});
     }
@@ -3827,7 +5552,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
 }
 
-bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
+bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
+                                    const HairParticleInfo *hair_particle)
 {
   if (!scene_only_ &&
       (!enabled_ || !(path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_HAIR)))
@@ -3837,65 +5563,218 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
   if (skip_sync_) {
     return true;
   }
-  Object *ob = ob_ref.object;
-  const Curves *curves_id = (ob->runtime && ob->runtime->geometry_set_eval) ?
-                                ob->runtime->geometry_set_eval->get_curves() :
-                                id_cast<const Curves *>(ob->data);
-  if (curves_id == nullptr) {
-    return false;
+  if (incremental_transform_sync_) {
+    const int replay_idx = incremental_replay_curves_.size();
+    IncrementalReplayCurves item = {ob_ref};
+    if (hair_particle != nullptr) {
+      item.md = &hair_particle->md;
+      item.psys = &hair_particle->psys;
+      item.recalc_flags = hair_particle->recalc_flags;
+      item.sub_key = hair_particle->sub_key;
+      item.has_hair_particle = true;
+    }
+    incremental_replay_curves_.append(item);
+    incremental_replay_order_.append({IncrementalReplayKind::Curves, replay_idx});
+    incremental_aborted_ = true;
+    return true;
   }
-  const bke::CurvesGeometry &cg = curves_id->geometry.wrap();
-  const Span<float3> pos = cg.evaluated_positions();
-  const OffsetIndices points_by_curve = cg.evaluated_points_by_curve();
-  Vector<float> radii_eval(cg.evaluated_points_num(), 0.0f);
-  const VArray<float> radius = cg.radius();
-  if (const std::optional<float> radius_single = radius.get_if_single()) {
-    std::fill(radii_eval.begin(), radii_eval.end(), *radius_single);
+  Object *ob = ob_ref.object;
+  const Curves *curves_id = nullptr;
+  std::optional<bke::CurvesGeometry> particle_curves;
+  if (hair_particle) {
+    particle_curves.emplace(draw::hair_particle_curves(
+        *inst_.scene, ob, &hair_particle->psys, &hair_particle->md));
+    if (particle_curves->curves_num() == 0) {
+      return true;
+    }
   }
   else {
-    cg.ensure_can_interpolate_to_evaluated();
-    cg.interpolate_to_evaluated(radius.get_internal_span(), radii_eval.as_mutable_span());
+    curves_id = (ob->runtime && ob->runtime->geometry_set_eval) ?
+                    ob->runtime->geometry_set_eval->get_curves() :
+                    id_cast<const Curves *>(ob->data);
+    if (curves_id == nullptr) {
+      return false;
+    }
   }
-  const Span<float> radii = radii_eval.as_span();
-  if (pos.size() < 2 || cg.curves_num() <= 0) {
+  const bke::CurvesGeometry &cg = particle_curves ? *particle_curves : curves_id->geometry.wrap();
+  const Span<float3> positions = cg.positions();
+  if (positions.size() < 2 || cg.curves_num() <= 0) {
     return false;
   }
+  const OffsetIndices points_by_curve = cg.evaluated_points_by_curve();
 
-  /* 统计总线段数，每段生成交叉双面带（4个三角形），所有角度均有光追交点 */
-  int seg_count = 0;
+  /* 统计总线段数（64-bit 防溢出），并按单物体/全场景三角形预算自适应选择单/双十字带与确定性抽稀。 */
+  int64_t total_seg_count = 0;
   for (const int ci : cg.curves_range()) {
     const int n = points_by_curve[ci].size();
     if (n >= 2) {
-      seg_count += (n - 1);
+      total_seg_count += int64_t(n - 1);
     }
   }
-  if (seg_count <= 0) {
+  if (total_seg_count <= 0) {
     return false;
   }
-  const int tri_count = seg_count * 4;
+  constexpr int64_t kMaxCurveTrisPerObject = 4'000'000;
+  constexpr int64_t kMaxCurveTrisPerScene = 8'000'000;
+  const int64_t obj_tri_budget = std::min(
+      kMaxCurveTrisPerObject, std::max<int64_t>(0, kMaxCurveTrisPerScene - sync_curve_triangles_));
+  if (obj_tri_budget < 2) {
+    std::fprintf(stderr,
+                 "EEVEE PT Curves: scene budget (%lld tris) exhausted; skipping '%s' (%lld segs).\n",
+                 static_cast<long long>(kMaxCurveTrisPerScene),
+                 ob->id.name + 2,
+                 static_cast<long long>(total_seg_count));
+    return false;
+  }
+
+  auto pt_float_to_half_bits = [](float f) -> uint32_t {
+    uint32_t x = std::bit_cast<uint32_t>(f);
+    uint32_t sign = (x >> 16u) & 0x8000u;
+    int32_t exp = int32_t((x >> 23u) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+      if (exp < -10) {
+        return sign;
+      }
+      mant = (mant | 0x00800000u) >> (1 - exp);
+      return sign | (mant >> 13u);
+    }
+    if (exp >= 31) {
+      return sign | 0x7BFFu;
+    }
+    return sign | (uint32_t(exp) << 10u) | (mant >> 13u);
+  };
+
+  /* 屏幕空间发丝 LOD：计算中位半径在当前相机距离下的像素宽度。 */
+  const VArray<float> radius = cg.radius();
+  const float4x4 &object_to_world = ob_ref.object_to_world(0);
+  const float object_scale = math::reduce_max(math::to_scale(object_to_world));
+  const float median_r = radius[positions.size() / 2] * object_scale;
+  const float3 ob_pos = object_to_world.location();
+  const CameraData &cam = inst_.camera.data_get();
+  const float cam_dist = std::max(math::length(ob_pos - cam.viewinv.location()), 0.1f);
+  const float focal_px = std::max(float(inst_.film.render_extent_original_get().x) * 0.5f *
+                                      fabsf(cam.winmat[0][0]),
+                                  100.0f);
+  const float px_width = median_r * focal_px / cam_dist;
+  const double lod_keep_ratio = (px_width < 0.25f) ?
+                                    std::clamp(double(px_width) / 0.25, 0.25, 1.0) :
+                                    1.0;
+
+  const int planes = (total_seg_count * 4 <= obj_tri_budget) ? 2 : 1;
+  double keep_ratio = lod_keep_ratio;
+  if (double(total_seg_count) * keep_ratio * double(planes * 2) > double(obj_tri_budget)) {
+    keep_ratio = std::clamp(
+        double(obj_tri_budget) / double(total_seg_count * int64_t(planes * 2)), 1e-4, 1.0);
+  }
+
+  auto curve_selected = [&](int ci) -> bool {
+    if (keep_ratio >= 0.999999) {
+      return true;
+    }
+    uint32_t h = uint32_t(ci) * 2654435761u;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return (double(h) / 4294967296.0) < keep_ratio;
+  };
+
+  int64_t planned_tris = 0;
+  int64_t planned_verts = 0;
+  Vector<int> selected_curves;
+  selected_curves.reserve(size_t(std::min<int64_t>(cg.curves_num(), 65536)));
+  for (const int ci : cg.curves_range()) {
+    const int n = points_by_curve[ci].size();
+    if (n < 2 || !curve_selected(ci)) {
+      continue;
+    }
+    const int64_t segs = int64_t(n - 1);
+    const int64_t c_tris = segs * int64_t(planes * 2);
+    if (planned_tris + c_tris > obj_tri_budget) {
+      continue;
+    }
+    planned_tris += c_tris;
+    planned_verts += int64_t(n) * 2 * int64_t(planes);
+    selected_curves.append(ci);
+  }
+  if (planned_tris <= 0 || planned_verts <= 0) {
+    /* Fallback: keep the first valid curve clipped to obj_tri_budget. */
+    for (const int ci : cg.curves_range()) {
+      const int n = points_by_curve[ci].size();
+      if (n >= 2) {
+        const int max_segs = int(std::min<int64_t>(int64_t(n - 1), obj_tri_budget / int64_t(planes * 2)));
+        if (max_segs >= 1) {
+          selected_curves.append(ci);
+          planned_tris = int64_t(max_segs) * int64_t(planes * 2);
+          planned_verts = int64_t(max_segs + 1) * 2 * int64_t(planes);
+        }
+        break;
+      }
+    }
+  }
+  if (planned_tris <= 0 || planned_verts <= 0 || planned_tris > INT32_MAX ||
+      planned_verts > INT32_MAX)
+  {
+    return false;
+  }
+  const int tri_count = int(planned_tris);
+  const int vert_count = int(planned_verts);
+  /* Compensate only for strands actually dropped. A fixed object-space minimum turns
+   * tapered hairs into opaque strips and scales up their shadows on instanced objects. */
+  const float radius_scale = float(std::min(
+      std::sqrt(double(total_seg_count * int64_t(planes * 2)) / double(planned_tris)), 4.0));
   const Object *orig_ob = ob->id.orig_id ? reinterpret_cast<const Object *>(ob->id.orig_id) : ob;
   const Curves *orig_curves = (orig_ob->data != nullptr && orig_ob->type == OB_CURVES) ?
                                   id_cast<const Curves *>(orig_ob->data) :
                                   nullptr;
   const bool ob_has_mod = !BLI_listbase_is_empty(&orig_ob->modifiers);
   const uint32_t ob_uid = orig_ob->id.session_uid;
-  const GeometryKey geom_key =
-      (ob_has_mod || orig_curves == nullptr || curves_id != orig_curves) ?
-          (ob_uid != 0u ? GeometryKey{3u, uint64_t(ob_uid)} :
-                          GeometryKey{2u, uint64_t(reinterpret_cast<uintptr_t>(curves_id))}) :
-          GeometryKey{2u,
-                      orig_curves->id.session_uid != 0u ?
-                          uint64_t(orig_curves->id.session_uid) :
-                          uint64_t(reinterpret_cast<uintptr_t>(orig_curves))};
+  /* A particle system and its emitter, or two systems on the same emitter, have
+   * distinct geometries. The temporary control-point array never becomes a cache key. */
+  const void *curve_key = hair_particle ? static_cast<const void *>(&hair_particle->psys) :
+                                          static_cast<const void *>(curves_id);
+  const void *position_key = positions.data();
+  GeometryKey geom_key;
+  if (hair_particle) {
+    const ParticleSystem &psys = hair_particle->psys;
+    position_key = psys.childcache ? psys.childcache : psys.pathcache;
+    geom_key = GeometryKey{6u, uint64_t(reinterpret_cast<uintptr_t>(curve_key))};
+  }
+  else if (ob_ref.is_dupli()) {
+    geom_key = (!ob_has_mod && orig_curves != nullptr && curves_id == orig_curves &&
+                orig_curves->id.session_uid != 0u) ?
+                   GeometryKey{2u, uint64_t(orig_curves->id.session_uid)} :
+                   GeometryKey{5u, uint64_t(reinterpret_cast<uintptr_t>(curves_id))};
+  }
+  else {
+    geom_key = (ob_has_mod || orig_curves == nullptr || curves_id != orig_curves) ?
+                   (ob_uid != 0u ? GeometryKey{3u, uint64_t(ob_uid)} :
+                                   GeometryKey{2u, uint64_t(reinterpret_cast<uintptr_t>(curves_id))}) :
+                   GeometryKey{2u,
+                               orig_curves->id.session_uid != 0u ?
+                                   uint64_t(orig_curves->id.session_uid) :
+                                   uint64_t(reinterpret_cast<uintptr_t>(orig_curves))};
+  }
+  if (const ObjectGeometry *existing = geometry_.lookup_ptr(geom_key);
+      existing != nullptr && existing->last_used_sync == sync_id_ && existing->curve_key != curve_key)
+  {
+    geom_key = GeometryKey{5u, uint64_t(reinterpret_cast<uintptr_t>(curves_id))};
+  }
   ObjectGeometry &geometry = geometry_.lookup_or_add(geom_key, ObjectGeometry{});
   const bool first_use = geometry.last_used_sync != sync_id_;
-  const bool geometry_dirty = first_use && (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY);
-  if (geometry_dirty || geometry.curve_key != curves_id || geometry.positions != pos.data() ||
-      geometry.cached_tri_count != tri_count || !geometry.blas)
+  const bool geometry_dirty = first_use && ((inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY) ||
+                                             (hair_particle && hair_particle->recalc_flags));
+  if (geometry_dirty || geometry.curve_key != curve_key || geometry.positions != position_key ||
+      geometry.planned_curve_tri_count != tri_count || geometry.cached_tri_count <= 0 ||
+      !geometry.blas)
   {
     const bool promote_to_dynamic = geometry.blas && !geometry.blas_allow_update &&
-                                    geometry.cached_tri_count == tri_count;
-    if (geometry.cached_tri_count != tri_count || !geometry.blas || promote_to_dynamic) {
+                                    geometry.planned_curve_tri_count == tri_count;
+    if (geometry.planned_curve_tri_count != tri_count || geometry.cached_tri_count <= 0 ||
+        !geometry.blas || promote_to_dynamic)
+    {
       if (geometry.blas) {
         retired_geometry_.append({std::move(geometry.blas), 4});
       }
@@ -3903,100 +5782,266 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
       geometry.blas_allow_update = promote_to_dynamic;
       primitives_layout_dirty_ = true;
     }
-    geometry.curve_key = curves_id;
-    geometry.positions = pos.data();
+    geometry.curve_key = curve_key;
+    geometry.positions = position_key;
     geometry.geometry_update_sync = sync_id_;
 
-    const int vert_count = tri_count * 3;
-    const GPUVertFormat format = GPU_vertformat_from_attribute(
-        "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
-    vertices->allocate(vert_count);
-    MutableSpan<float3> verts = vertices->data<float3>();
-    geometry.local_primitives.resize(tri_count);
-    geometry.local_tri_aux.resize(tri_count);
+    gpu::VertBufPtr vertices;
+    Vector<uint32_t> indices_vec;
+    MutableSpan<float3> verts;
+    const int max_segs_budget = tri_count / (planes * 2);
+    try {
+      const GPUVertFormat format = GPU_vertformat_from_attribute(
+          "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+      vertices = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
+      vertices->allocate(vert_count);
+      verts = vertices->data<float3>();
+      indices_vec.resize(size_t(tri_count) * 3u);
+      geometry.local_primitives.clear_and_shrink();
+      geometry.local_tri_aux.clear_and_shrink();
+      geometry.local_curve_segs.resize(max_segs_budget);
+    }
+    catch (const std::bad_alloc &) {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: out of memory allocating '%s' (%d tris, %d verts); skipped.\n",
+                   ob->id.name + 2,
+                   tri_count,
+                   vert_count);
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
+    }
+    if (verts.data() == nullptr || indices_vec.data() == nullptr ||
+        geometry.local_curve_segs.data() == nullptr)
+    {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: null buffer allocation for '%s' (%d tris); skipped.\n",
+                   ob->id.name + 2,
+                   tri_count);
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
+    }
 
+    const bke::AttributeAccessor attrs = cg.attributes();
+    bke::AttributeReader<float2> curve_uvs = attrs.lookup<float2>(
+        "surface_uv_coordinate", bke::AttrDomain::Curve);
+    if (!curve_uvs) {
+      curve_uvs = attrs.lookup<float2>("UVMap", bke::AttrDomain::Curve);
+    }
+    const bool has_curve_uv = bool(curve_uvs);
+
+    int v_idx = 0;
     int t_idx = 0;
+    int seg_idx = 0;
     float3 lmin(1e30f), lmax(-1e30f);
-    for (const int ci : cg.curves_range()) {
-      const IndexRange pts = points_by_curve[ci];
-      for (int k = 0; k + 1 < pts.size(); k++) {
-        const int i0 = pts[k];
-        const int i1 = pts[k + 1];
-        const float3 p0 = pos[i0];
-        const float3 p1 = pos[i1];
-        const float r0 = std::max(radii[i0], 0.0f);
-        const float r1 = std::max(radii[i1], 0.0f);
-        const float3 dir = p1 - p0;
+    Vector<int, 32> kept_pts;
+    /* Evaluate only the strands that fit the budget. Building the full evaluated position
+     * cache and radius array first can cost gigabytes even for a small selected subset. */
+    cg.ensure_can_interpolate_to_evaluated();
+    const OffsetIndices control_points = cg.points_by_curve();
+    const VArray<int8_t> types = cg.curve_types();
+    const std::optional<float> uniform_radius = radius.get_if_single();
+    Vector<float3, 64> pos;
+    Vector<float, 64> radii;
+    /* Limit subpixel tessellation error independently of the physical strand width. */
+    const float pixel_size = cam_dist / (focal_px * std::max(object_scale, 1e-8f));
+    for (const int ci : selected_curves) {
+      const IndexRange pts(points_by_curve[ci].size());
+      const int remain_segs = max_segs_budget - seg_idx;
+      if (remain_segs < 1 || pts.size() < 2) {
+        break;
+      }
+      const IndexRange src = control_points[ci];
+      pos.resize(pts.size());
+      if (types[ci] == CURVE_TYPE_BEZIER) {
+        bke::curves::bezier::calculate_evaluated_positions(
+            positions.slice(src),
+            cg.handle_positions_left()->slice(src),
+            cg.handle_positions_right()->slice(src),
+            cg.bezier_evaluated_offsets_for_curve(ci),
+            pos.as_mutable_span());
+      }
+      else {
+        cg.interpolate_to_evaluated(ci, positions.slice(src), pos.as_mutable_span());
+      }
+      radii.resize(pts.size());
+      if (uniform_radius) {
+        radii.fill(*uniform_radius);
+      }
+      else {
+        cg.interpolate_to_evaluated(
+            ci, radius.get_internal_span().slice(src), radii.as_mutable_span());
+      }
+      kept_pts.clear();
+      kept_pts.append(pts[0]);
+      if (pts.size() > 3) {
+        for (int k = 1; k + 1 < pts.size(); k++) {
+          const float3 &p_prev = pos[kept_pts.last()];
+          const float3 &p_cur = pos[pts[k]];
+          const float3 &p_next = pos[pts[k + 1]];
+          const float3 seg = p_next - p_prev;
+          const float seg_len_sq = math::length_squared(seg);
+          const float tolerance = std::max(0.08f * radii[pts[k]], 0.05f * pixel_size);
+          if (seg_len_sq > 1e-10f) {
+            const float t_proj = std::clamp(math::dot(p_cur - p_prev, seg) / seg_len_sq, 0.0f, 1.0f);
+            const float dist_sq = math::length_squared(p_cur - (p_prev + seg * t_proj));
+            const float interpolated_radius = math::interpolate(
+                radii[kept_pts.last()], radii[pts[k + 1]], t_proj);
+            if (dist_sq < tolerance * tolerance &&
+                std::abs(interpolated_radius - radii[pts[k]]) < tolerance)
+            {
+              continue;
+            }
+          }
+          kept_pts.append(pts[k]);
+        }
+      }
+      else {
+        for (int k = 1; k + 1 < pts.size(); k++) {
+          kept_pts.append(pts[k]);
+        }
+      }
+      kept_pts.append(pts[pts.size() - 1]);
+      const int max_pts = std::min<int>(int(kept_pts.size()), remain_segs + 1);
+      if (max_pts < 2) {
+        break;
+      }
+
+      /* Deterministic golden-angle twist for single-plane ribbons so dense fur stays volumetric. */
+      const float curve_ang = float(ci) * 2.39996323f;
+      const float ca = cosf(curve_ang);
+      const float sa = sinf(curve_ang);
+      int base_v[2] = {0, 0};
+      for (int s = 0; s < planes; s++) {
+        base_v[s] = v_idx;
+        for (int k = 0; k < max_pts; k++) {
+          const int i_cur = kept_pts[k];
+          const int i_prev = kept_pts[std::max(0, k - 1)];
+          const int i_next = kept_pts[std::min(max_pts - 1, k + 1)];
+          const float3 p = pos[i_cur];
+          const float3 dir = pos[i_next] - pos[i_prev];
+          const float len = math::length(dir);
+          const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
+          const float3 up = fabsf(tang.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) :
+                                                    float3(1.0f, 0.0f, 0.0f);
+          const float3 ax = math::normalize(math::cross(up, tang));
+          const float3 ay = math::cross(tang, ax);
+          const float3 side = (planes == 2) ? ((s == 0) ? ax : ay) : (ax * ca + ay * sa);
+          const float r = std::max(radii[i_cur], 0.0f) * radius_scale;
+          const float3 q0 = p - side * r;
+          const float3 q1 = p + side * r;
+          verts[v_idx++] = q0;
+          verts[v_idx++] = q1;
+          lmin = math::min(lmin, math::min(q0, q1));
+          lmax = math::max(lmax, math::max(q0, q1));
+        }
+      }
+      /* 严格按段序发射三角形：1-plane 每段 2 三角，2-plane 每段 4 三角，
+       * 令 shader 可直接用 prim_idx >> 1 或 prim_idx >> 2 O(1) 索引 CurveSegRecord！ */
+      const float inv_pts = 1.0f / float(std::max(max_pts - 1, 1));
+      const float2 cuv = has_curve_uv ? curve_uvs.varray[ci] : float2(0.0f);
+      for (int k = 0; k + 1 < max_pts; k++) {
+        const int i0 = kept_pts[k];
+        const int i1 = kept_pts[k + 1];
+        const float3 dir = pos[i1] - pos[i0];
         const float len = math::length(dir);
         const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
-        const float3 up = fabsf(tang.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-        const float3 ax = math::normalize(math::cross(up, tang));
-        const float3 ay = math::cross(tang, ax);
-
-        const float3 sides[2] = {ax, ay};
-        for (int s = 0; s < 2; s++) {
-          const float3 off0 = sides[s] * r0;
-          const float3 off1 = sides[s] * r1;
-          const float3 q0 = p0 - off0;
-          const float3 q1 = p0 + off0;
-          const float3 q2 = p1 + off1;
-          const float3 q3 = p1 - off1;
-          const float3 fn = sides[1 - s];
-
-          auto push_tri = [&](const float3 &a, const float3 &b, const float3 &c) {
-            verts[t_idx * 3 + 0] = a;
-            verts[t_idx * 3 + 1] = b;
-            verts[t_idx * 3 + 2] = c;
-            lmin = math::min(lmin, math::min(a, math::min(b, c)));
-            lmax = math::max(lmax, math::max(a, math::max(b, c)));
-            PrimitiveRecord &pr = geometry.local_primitives[t_idx];
-            pr = {};
-            const uint packed_fn = pt_pack_oct_normal_snorm16x2(fn);
-            pr.normal_packed = packed_fn;
-            pr.normal0_packed = packed_fn;
-            pr.normal1_packed = packed_fn;
-            pr.normal2_packed = packed_fn;
-            pr.area = 0.5f * math::length(math::cross(b - a, c - a));
-            TriAuxRecord &ta = geometry.local_tri_aux[t_idx];
-            ta = {};
-            ta.uv0 = float2(0.0f, float(k) / float(pts.size()));
-            ta.uv1 = ta.uv0;
-            ta.uv2 = ta.uv0;
-            ta.tangent_xy = tang.xy();
-            pr.tangent_z = tang.z;
-            t_idx++;
-          };
-          push_tri(q0, q1, q2);
-          push_tri(q0, q2, q3);
+        const float r0 = std::max(radii[i0], 0.0f) * radius_scale;
+        const float u0 = float(k) * inv_pts;
+        const float u1 = float(k + 1) * inv_pts;
+        CurveSegRecord &cs = geometry.local_curve_segs[seg_idx++];
+        cs.tangent_packed = pt_pack_oct_normal_snorm16x2(tang);
+        if (has_curve_uv) {
+          cs.uv_packed = pt_float_to_half_bits(cuv.x) | (pt_float_to_half_bits(cuv.y) << 16u);
+          cs.flags_radius = pt_float_to_half_bits(r0) | (1u << 16u);
+        }
+        else {
+          cs.uv_packed = pt_float_to_half_bits(u0) | (pt_float_to_half_bits(u1) << 16u);
+          cs.flags_radius = pt_float_to_half_bits(r0);
+        }
+        cs.material_id = 0u;
+        for (int s = 0; s < planes; s++) {
+          const uint32_t v0 = uint32_t(base_v[s] + k * 2 + 0);
+          const uint32_t v1 = uint32_t(base_v[s] + k * 2 + 1);
+          const uint32_t v2 = uint32_t(base_v[s] + (k + 1) * 2 + 0);
+          const uint32_t v3 = uint32_t(base_v[s] + (k + 1) * 2 + 1);
+          indices_vec[size_t(t_idx) * 3u + 0u] = v0;
+          indices_vec[size_t(t_idx) * 3u + 1u] = v1;
+          indices_vec[size_t(t_idx) * 3u + 2u] = v3;
+          t_idx++;
+          indices_vec[size_t(t_idx) * 3u + 0u] = v0;
+          indices_vec[size_t(t_idx) * 3u + 1u] = v3;
+          indices_vec[size_t(t_idx) * 3u + 2u] = v2;
+          t_idx++;
         }
       }
     }
+    const int actual_tris = t_idx;
+    const int actual_segs = seg_idx;
+    if (actual_tris <= 0 || actual_segs <= 0 || v_idx <= 0) {
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
+    }
+    if (v_idx < vert_count) {
+      vertices->resize(v_idx);
+    }
+    if (actual_tris != tri_count) {
+      indices_vec.resize(size_t(actual_tris) * 3u);
+    }
+    if (actual_segs != max_segs_budget) {
+      geometry.local_curve_segs.resize(actual_segs);
+    }
     geometry.local_min = lmin;
     geometry.local_max = lmax;
-    geometry.upload_triangles(*vertices, tri_count, geometry.blas_allow_update);
-    geometry.is_curves = true;
-    geometry.cpu_data_released = false;
-    geometry.tri_aux_dirty = true;
-    geometry.primitives_dirty = true;
-    primitives_dirty_ = true;
-    if (!geometry.has_gpu_offset || geometry.gpu_primitive_count != tri_count) {
+    gpu::IndexBufPtr ibuf(GPU_indexbuf_build_from_memory(GPU_PRIM_TRIS,
+                                                        indices_vec.data(),
+                                                        int32_t(actual_tris),
+                                                        0,
+                                                        int32_t(v_idx - 1),
+                                                        false));
+    if (geometry.blas && geometry.cached_tri_count != actual_tris) {
+      retired_geometry_.append({std::move(geometry.blas), 4});
+      geometry.blas.reset();
       primitives_layout_dirty_ = true;
+      curve_segs_layout_dirty_ = true;
+    }
+    geometry.upload_indexed_triangles(*ibuf, *vertices, actual_tris, geometry.blas_allow_update);
+    primitives_dirty_ = true;
+    geometry.planned_curve_tri_count = tri_count;
+    if (planes == 1 || keep_ratio < 0.999999) {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: object '%s' (%lld segs) budgeted to %lld planned / %d actual tris "
+                   "(planes=%d, keep=%.3f, radius_scale=%.2fx).\n",
+                   ob->id.name + 2,
+                   static_cast<long long>(total_seg_count),
+                   static_cast<long long>(planned_tris),
+                   actual_tris,
+                   planes,
+                   keep_ratio,
+                   radius_scale);
+    }
+    geometry.is_curves = true;
+    geometry.is_two_plane_curves = (planes == 2);
+    geometry.cpu_data_released = false;
+    geometry.curve_segs_dirty = true;
+    curve_segs_dirty_ = true;
+    if (!geometry.has_gpu_offset || geometry.gpu_curve_seg_count != actual_segs) {
+      curve_segs_layout_dirty_ = true;
     }
   }
   else {
     if (!geometry.has_gpu_offset ||
-        geometry.gpu_primitive_count != int(geometry.local_primitives.size()))
+        geometry.gpu_curve_seg_count != int(geometry.local_curve_segs.size()))
     {
-      primitives_layout_dirty_ = true;
-      primitives_dirty_ = true;
+      curve_segs_layout_dirty_ = true;
+      curve_segs_dirty_ = true;
     }
-    else if (geometry.primitives_dirty) {
-      primitives_dirty_ = true;
+    else if (geometry.curve_segs_dirty) {
+      curve_segs_dirty_ = true;
     }
   }
+  sync_curve_triangles_ += geometry.cached_tri_count;
 
-  geometry.curve_key = curves_id;
+  geometry.curve_key = curve_key;
   geometry.last_used_sync = sync_id_;
   if (first_use) {
     active_meshes_.append(geom_key);
@@ -4004,19 +6049,31 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
 
   const uint mat_base = materials_.size();
   MaterialRecord mrec = {};
+  mrec.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
+  mrec.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  mrec.tex_indices0 = int4(-1, -1, -1, -1);
+  mrec.tex_indices1 = int4(-1, -1, -1, 0);
+  const int material_slot = hair_particle ? hair_particle->psys.part->omat : 1;
   const blender::Material *mat = inst_.materials.material_override ?
                                      inst_.materials.material_override :
-                                     BKE_object_material_get_eval(ob, 1);
+                                     BKE_object_material_get_eval(ob, material_slot);
   if (mat) {
     ExtractedMaterial em;
     em.base_color = float4(mat->r, mat->g, mat->b, 1.0f);
     em.roughness = mat->roughness;
     bool has_ray_surface = false;
     if (mat->nodetree) {
+      const bNodeSocket *curve_in_sock = nullptr;
       if (const bNode *sn = surface_shader_node(
-              *mat->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface))
+              *mat->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface, &curve_in_sock))
       {
-        extract_surface_node(sn, em, image_avg_cache_);
+        extract_surface_node(sn,
+                             em,
+                             image_avg_cache_,
+                             0,
+                             nullptr,
+                             (curve_in_sock && curve_in_sock->link) ? curve_in_sock->link->fromsock :
+                                                                      nullptr);
       }
       else {
         set_unconnected_black(em);
@@ -4029,9 +6086,54 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
       mrec.flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
     }
     mrec.base_color = em.base_color;
-    mrec.params = float4(em.roughness, 0.0f, 0.0f, 1.5f);
+    mrec.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
     mrec.emission = float4(em.emission, 0.0f);
     mrec.extra_params = float4(0.0f, 0.03f, em.specular_ior_level, 1.0f);
+    if (em.chiang_weight > 0.0f) {
+      mrec.flags |= PT_MAT_FLAG_IS_HAIR;
+      mrec.emission.w = em.chiang_weight;
+      mrec.extra_params.y = em.radial_roughness;
+    }
+    if (em.base_color_tex.image != nullptr) {
+      MatTexSlotEntry entry;
+      entry.image = em.base_color_tex.image;
+      if (em.base_color_tex.has_iuser) {
+        ImageUser resolved = em.base_color_tex.iuser;
+        BKE_image_user_frame_calc(
+            const_cast<blender::Image *>(entry.image), &resolved, inst_.scene->r.cfra);
+        entry.iuser = resolved;
+        entry.has_iuser = true;
+        entry.framenr = resolved.framenr;
+      }
+      if (ELEM(entry.image->source, IMA_SRC_SEQUENCE, IMA_SRC_MOVIE)) {
+        has_animated_image_tex_ = true;
+      }
+      const ImageAvgKey key{entry.image, entry.framenr};
+      int slot = -1;
+      if (int *existing = mat_tex_slices_.lookup_ptr(key)) {
+        slot = *existing;
+      }
+      else if (mat_tex_list_.size() < 256) {
+        slot = int(mat_tex_list_.size());
+        mat_tex_slices_.add_new(key, slot);
+        mat_tex_list_.append(entry);
+        mat_textures_dirty_ = true;
+      }
+      if (slot >= 0) {
+        mrec.tex_indices0.x = slot;
+        mrec.tex_uv_st = float4(em.base_color_tex.uv_scale, em.base_color_tex.uv_offset);
+        mrec.tex_uv_rot = em.base_color_tex.uv_rot;
+        if (em.base_color_resolved) {
+          const float4 avg = image_average_linear_color(
+              const_cast<blender::Image *>(em.base_color_tex.image),
+              em.base_color_tex.has_iuser ? &em.base_color_tex.iuser : nullptr,
+              image_avg_cache_);
+          mrec.tex_tint.x = std::clamp(em.base_color.x / std::max(avg.x, 1e-3f), 0.1f, 3.0f);
+          mrec.tex_tint.y = std::clamp(em.base_color.y / std::max(avg.y, 1e-3f), 0.1f, 3.0f);
+          mrec.tex_tint.z = std::clamp(em.base_color.z / std::max(avg.z, 1e-3f), 0.1f, 3.0f);
+        }
+      }
+    }
   }
   else {
     mrec.base_color = float4(0.18f, 0.12f, 0.08f, 1.0f);
@@ -4044,11 +6146,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
   mrec.sss_params = float4(1.0f, 0.2f, 0.1f, 0.0f);
   mrec.film_params = float4(0.0f, 1.33f, 0.5f, 0.0f);
   mrec.volume_params = float4(1.0f, 1.0f, 1.0f, 1e6f);
-  mrec.flags |= PT_MAT_FLAG_IS_HAIR | (14u << PT_MAT_NESTED_SHIFT);
-  mrec.tex_tint = float4(1.0f, 1.0f, 1.0f, 1.0f);
-  mrec.tex_uv_st = float4(1.0f, 1.0f, 0.0f, 0.0f);
-  mrec.tex_indices0 = int4(-1, -1, -1, -1);
-  mrec.tex_indices1 = int4(-1, -1, -1, 0);
+  mrec.flags |= 14u << PT_MAT_NESTED_SHIFT;
   materials_.append(mrec);
   if (std::getenv("EEVEE_PT_DUMP_MATERIALS") != nullptr) {
     material_names_.append(mat ? (mat->id.name + 2) : "<hair>");
@@ -4073,10 +6171,11 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref)
     InstanceRecord irec = {};
     irec.object_to_world = o2w;
     irec.prev_object_to_world = prev_o2w;
-    irec.primitive_offset = geometry.primitive_offset;
-    irec.primitive_count = tri_count;
+    irec.primitive_offset = geometry.curve_seg_offset;
+    irec.primitive_count = uint(geometry.gpu_curve_seg_count);
     irec.object_id = ob->index + 1;
-    irec.visibility_mask = vis_mask & 0xFFu;
+    irec.visibility_mask = (vis_mask & 0xFFu) | PT_INST_FLAG_CURVES |
+                           (geometry.is_two_plane_curves ? PT_INST_FLAG_CURVES_2PLANE : 0u);
     irec.flags = (ob->visibility_flag & OB_HIDE_SHADOW) ? 0xFFFFFFFFu : 0u;
     const LightLinking *ll = ob_ref.light_linking();
     const uint world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ? 1u : 0u;
@@ -4190,7 +6289,8 @@ uint PathTracingModule::build_light_bvh_recursive(MutableSpan<LocalLightBounds> 
   node.bbox_max = float4(bmax, cosf(node_cone.theta_e));
   node.cone_axis = float4(node_cone.axis, cosf(node_cone.theta_o));
 
-  if (count <= 4 || depth >= PT_LIGHT_BVH_MAX_DEPTH - 1) {
+  constexpr int leaf_cap = 4;
+  if (count <= leaf_cap || depth >= PT_LIGHT_BVH_MAX_DEPTH - 1) {
     node.is_leaf = 1u;
     node.left_or_first = uint(light_bvh_indices_.size());
     node.right_or_count = uint(count);
@@ -4467,6 +6567,8 @@ void PathTracingModule::end_sync()
         instance_meshes_.clear();
         instance_object_keys_.clear();
         instance_base_vis_masks_.clear();
+        dupli_proto_slots_.clear();
+        dupli_proto_counts_.clear();
         primitives_layout_dirty_ = !prim_buf_valid_;
         primitives_dirty_ = primitives_layout_dirty_;
         mat_cache_hits_ = 0;
@@ -4506,7 +6608,70 @@ void PathTracingModule::end_sync()
       return;
     }
   }
+  /* All deferred mesh syncs are complete. Drop the non-owning evaluated mesh spans. */
+  static_mesh_inputs_.clear();
   ScopedTelemetrySample pt_sync_sample(inst_.telemetry, TelemetryStageId::PTSyncBegin);
+
+  if (incremental_transform_sync_) {
+    incremental_transform_sync_ = false;
+    const uint64_t inc_hwrt_sig = inst_.sync.hardware_raytrace_scene_signature();
+    const bool incremental_ok =
+        !incremental_aborted_ && (synced_incremental_instances_ == base_instance_count_) &&
+        (inc_hwrt_sig == last_hwrt_scene_signature_);
+    if (incremental_ok) {
+      if (has_moving_instance_) {
+        {
+          ScopedTelemetrySample tlas_sample(inst_.telemetry, TelemetryStageId::PTSyncTLAS, "Refit");
+          tlas_->build();
+        }
+        instance_buf_.push_update();
+        if (!surface_batches_.is_empty()) {
+          surface_global_dirty_ = true;
+        }
+        inst_.sampling.reset();
+      }
+      else if (prev_motion_valid_) {
+        instance_buf_.push_update();
+      }
+      last_depsgraph_update_ = DEG_get_update_count(inst_.depsgraph);
+      skip_sync_ = true;
+      incremental_replay_order_.clear_and_shrink();
+      incremental_replay_objects_.clear_and_shrink();
+      incremental_replay_surfaces_.clear_and_shrink();
+      incremental_replay_curves_.clear_and_shrink();
+    }
+    else {
+      begin_full_sync_state(DEG_get_update_count(inst_.depsgraph), false, false);
+      for (const IncrementalReplayOrder &ord : incremental_replay_order_) {
+        switch (ord.kind) {
+          case IncrementalReplayKind::Object:
+            object_sync(incremental_replay_objects_[ord.index]);
+            break;
+          case IncrementalReplayKind::Surface: {
+            const IncrementalReplaySurface &s = incremental_replay_surfaces_[ord.index];
+            sync_surface(s.handle, s.slot, s.batch, s.material);
+            break;
+          }
+          case IncrementalReplayKind::Curves: {
+            const IncrementalReplayCurves &c = incremental_replay_curves_[ord.index];
+            if (c.has_hair_particle) {
+              HairParticleInfo info{*c.md, *c.psys, c.recalc_flags, c.sub_key};
+              curves_sync(c.ob_ref, &info);
+            }
+            else {
+              curves_sync(c.ob_ref, nullptr);
+            }
+            break;
+          }
+        }
+      }
+      incremental_replay_order_.clear_and_shrink();
+      incremental_replay_objects_.clear_and_shrink();
+      incremental_replay_surfaces_.clear_and_shrink();
+      incremental_replay_curves_.clear_and_shrink();
+      skip_sync_ = false;
+    }
+  }
 
   if (enabled_ && !inst_.pipelines.needs_pt_components) {
     prev_components_tx_.free();
@@ -4530,7 +6695,9 @@ void PathTracingModule::end_sync()
     hw_shadow_map.reserve(hw_entries.size());
     hw_raycast_map.reserve(hw_entries.size());
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
-      if (use_hw_shadows && entry.casts_shadow) {
+      if (use_hw_shadows && entry.casts_shadow &&
+          (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_NO_SHADOW) == 0u)
+      {
         hw_shadow_map.add(entry.object_key, &entry);
       }
       if (use_hw_raycast && entry.visible_raycast) {
@@ -4594,36 +6761,6 @@ void PathTracingModule::end_sync()
       tlas_->build();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
-    Map<std::pair<uint32_t, int>, const HardwareRaytraceSceneEntry *> replay_lookup;
-    Set<uint64_t> matched_replay_keys;
-    for (int i = 0; i < inst_count; i++) {
-      for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
-        if (entry.object_key == instance_object_keys_[i] && entry.casts_shadow &&
-            entry.shadow_tint_material != nullptr && entry.shell_batch == nullptr &&
-            entry.batch != nullptr)
-        {
-          replay_lookup.add({uint32_t(i), entry.material_slot}, &entry);
-        }
-      }
-    }
-    for (int ri = 0; ri < base_replay_entry_count_ && ri < int(shadow_replay_entries_.size()); ri++) {
-      ShadowReplayEntry &re = shadow_replay_entries_[ri];
-      if (const HardwareRaytraceSceneEntry *const *ep =
-              replay_lookup.lookup_ptr({re.pt_instance_id, re.material_slot}))
-      {
-        re.batch = (*ep)->batch;
-        re.material = (*ep)->shadow_tint_material;
-        re.resource_handle = (*ep)->resource_handle;
-        re.triangles = re.batch->elem ? int(re.batch->elem->index_len_get() / 3u) : 8;
-        matched_replay_keys.add(get_default_hash(re.pt_instance_id, re.material_slot));
-      }
-    }
-    for (const auto &item : replay_lookup.items()) {
-      if (!matched_replay_keys.contains(get_default_hash(item.key.first, item.key.second))) {
-        last_depsgraph_update_ = 0;
-        break;
-      }
-    }
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
       if ((entry.casts_shadow || entry.visible_raycast) && !known_keys.contains(entry.object_key)) {
         last_depsgraph_update_ = 0;
@@ -4641,17 +6778,24 @@ void PathTracingModule::end_sync()
       }
     }
     if (!unused_meshes.is_empty()) {
+      int64_t removed_tris = 0;
       for (const GeometryKey &unused_mesh : unused_meshes) {
         if (ObjectGeometry *ug = geometry_.lookup_ptr(unused_mesh)) {
+          if (!ug->is_curves && ug->has_gpu_offset) {
+            removed_tris += ug->gpu_primitive_count;
+          }
           if (ug->blas) {
             retired_geometry_.append({std::move(ug->blas), 4});
           }
         }
         geometry_.remove(unused_mesh);
       }
-      /* 有网格被删除/隐藏时重新紧凑打包 primitive_buf_，释放显存。 */
-      primitives_layout_dirty_ = true;
-      primitives_dirty_ = true;
+      wasted_primitive_tris_ += removed_tris;
+      /* 仅当失效三角形碎片达到一定比例时才重排整张 primitive_buf_，避免瞬态网格抖动触发全量重建。 */
+      if (wasted_primitive_tris_ > std::max<int64_t>(4096, primitive_buf_.size() / 16)) {
+        primitives_layout_dirty_ = true;
+        primitives_dirty_ = true;
+      }
     }
 
     Vector<uint32_t> unused_materials;
@@ -4671,6 +6815,7 @@ void PathTracingModule::end_sync()
       if (primitives_dirty_) {
         prim_buf_valid_ = false;
         primitives_layout_dirty_ = true;
+        wasted_primitive_tris_ = 0;
       }
       for (blender::Image *image : image_avg_cache_.pending) {
         inst_.manager->add_texture_deferred(image, nullptr, false);
@@ -4679,14 +6824,95 @@ void PathTracingModule::end_sync()
       return;
     }
 
+    /* Retire BLAS scratch, temporary positions and staging before allocating the scene-wide
+     * primitive buffers. Never compact two references to the same BLAS independently. */
+    VectorSet<gpu::BottomLevelAS *> to_compact;
+    for (const auto &item : geometry_.items()) {
+      if (item.value.blas && item.value.blas->can_compact()) {
+        to_compact.add(item.value.blas.get());
+      }
+    }
+    if (!to_compact.is_empty()) {
+      GPU_ray_tracing_blas_compact(to_compact.as_span());
+    }
+
     const bool debug_pt = std::getenv("EEVEE_PT_DEBUG_RESET") != nullptr;
+    /* Never submit a TLAS that refers to a partially uploaded scene. Invalidate both
+     * layouts together, since the next sync may otherwise reuse the previous offsets. */
+    auto fail_upload = [&](const char *reason) {
+      last_depsgraph_update_ = 0;
+      prim_buf_valid_ = false;
+      wasted_primitive_tris_ = 0;
+      curve_seg_buf_valid_ = false;
+      primitive_buf_.discard();
+      tri_aux_buf_.discard();
+      curve_seg_buf_.discard();
+      inst_.raytracing.report_hardware_shadow_error(reason);
+    };
+    /* Shadow terminator correction reads primitive normals even for opaque casters.
+     * UVs and tangents are only read by alpha/transparent material hits, PT and raycast.
+     * Accumulate demand across all instances before assigning offsets to shared geometry. */
+    Set<draw::ObjectKey> material_casters;
+    for (const HardwareRaytraceSceneEntry &entry : inst_.sync.hardware_raytrace_scene_entries()) {
+      if (entry.shadow_alpha.image ||
+          (entry.shadow_material.flags &
+           (GPU_HARDWARE_RAYTRACE_NO_SHADOW | GPU_HARDWARE_RAYTRACE_SHADOW_BACKFACE_SKIP |
+            GPU_HARDWARE_RAYTRACE_SHADOW_FRONTFACE_SKIP)))
+      {
+        material_casters.add(entry.object_key);
+      }
+    }
+    for (const int i : instances_.index_range()) {
+      if ((!enabled_ && (instance_base_vis_masks_[i] & 0x02u)) ||
+          material_casters.contains(instance_object_keys_[i]))
+      {
+        geometry_.lookup(instance_meshes_[i]).needs_tri_aux = true;
+      }
+    }
+    for (const GeometryKey &key : active_meshes_) {
+      const ObjectGeometry &geom = geometry_.lookup(key);
+      if (!geom.is_curves && (geom.has_tri_aux != geom.needs_tri_aux ||
+                              (geom.shares_gpu_records && geom.primitives_dirty)))
+      {
+        primitives_layout_dirty_ = true;
+      }
+    }
+    auto upload_mesh = [&](ObjectGeometry &geom, bool include_primitives, bool include_aux) {
+      const int64_t offset = geom.primitive_offset;
+      const int64_t count = geom.local_primitives.size();
+      if ((include_primitives &&
+           !primitive_buf_.update_sub(offset, count, geom.local_primitives.data())) ||
+          (include_aux && geom.needs_tri_aux &&
+           !tri_aux_buf_.update_sub(geom.tri_aux_offset, count, geom.local_tri_aux.data())))
+      {
+        fail_upload("failed to upload mesh geometry to GPU memory");
+        return false;
+      }
+      geom.has_tri_aux = geom.needs_tri_aux;
+      geom.primitives_dirty = false;
+      geom.tri_aux_dirty = false;
+      return true;
+    };
+    auto upload_curves = [&](ObjectGeometry &geom) {
+      if (!curve_seg_buf_.update_sub(
+              geom.curve_seg_offset, geom.local_curve_segs.size(), geom.local_curve_segs.data()))
+      {
+        fail_upload("failed to upload curve segments to GPU memory");
+        return false;
+      }
+      geom.curve_segs_dirty = false;
+      return true;
+    };
     if (!primitives_layout_dirty_ && primitives_dirty_) {
-      if (!prim_buf_valid_ || primitive_buf_.size() != tri_aux_buf_.size()) {
+      if (!prim_buf_valid_) {
         primitives_layout_dirty_ = true;
       }
       else {
         for (const GeometryKey &active_mesh : active_meshes_) {
           const ObjectGeometry &geom = geometry_.lookup(active_mesh);
+          if (geom.is_curves) {
+            continue;
+          }
           if (geom.cpu_data_released) {
             if (!geom.has_gpu_offset ||
                 int64_t(geom.primitive_offset) + geom.gpu_primitive_count > primitive_buf_.size())
@@ -4711,46 +6937,142 @@ void PathTracingModule::end_sync()
     if (primitives_layout_dirty_ || !prim_buf_valid_) {
       const double upload_start = debug_pt ? BLI_time_now_seconds() : 0.0;
       int64_t count = 0;
+      int64_t aux_count = 0;
+      int64_t input_count = 0;
+      int64_t input_aux_count = 0;
+      /* Evaluated meshes may differ in geometry, materials or attributes while still
+       * producing identical shader records. Share immutable byte ranges only, leaving
+       * BLAS, raycast attributes, lights and instance material tables independent. */
+      struct RecordKey {
+        Span<unsigned char> bytes;
+        uint64_t hash() const
+        {
+          /* Only sample to find candidates. Always compare every byte on a match. */
+          const int64_t len = bytes.size();
+          const int64_t sample = std::min<int64_t>(len, 64);
+          return get_default_hash(len,
+                                  BLI_hash_mm3(bytes.data(), sample, 0u),
+                                  BLI_hash_mm3(bytes.data() + len - sample, sample, 0u));
+        }
+        bool operator==(const RecordKey &other) const
+        {
+          return bytes.size() == other.bytes.size() &&
+                 std::memcmp(bytes.data(), other.bytes.data(), bytes.size()) == 0;
+        }
+      };
+      struct RecordRange {
+        ObjectGeometry *owner;
+        uint offset;
+      };
+      Map<RecordKey, RecordRange> prim_ranges;
+      Map<RecordKey, RecordRange> aux_ranges;
+      auto assign_range = [](Map<RecordKey, RecordRange> &ranges,
+                             ObjectGeometry &geom,
+                             Span<unsigned char> bytes,
+                             int64_t &total) -> uint {
+        const uint offset = uint(total);
+        if (!geom.blas_allow_update) {
+          const RecordRange &range = ranges.lookup_or_add(RecordKey{bytes},
+                                                          RecordRange{&geom, offset});
+          if (range.owner != &geom) {
+            range.owner->shares_gpu_records = true;
+            geom.shares_gpu_records = true;
+            return range.offset;
+          }
+        }
+        total += geom.gpu_primitive_count;
+        return offset;
+      };
       for (const GeometryKey &active_mesh : active_meshes_) {
         ObjectGeometry &geom = geometry_.lookup(active_mesh);
-        if (geom.cpu_data_released && !geom.is_curves && geom.mesh != nullptr) {
+        if (geom.is_curves) {
+          continue;
+        }
+        if (geom.cpu_data_released && geom.mesh != nullptr) {
           rebuild_mesh_primitives(
               geom, *geom.mesh, geom.cached_totcol, geom.cached_mesh_needs_tangents, false);
         }
-        geom.primitive_offset = uint(count);
-        geom.gpu_primitive_count = int(geom.local_primitives.size());
-        geom.has_gpu_offset = true;
+        BLI_assert(!geom.local_primitives.is_empty());
         BLI_assert(geom.local_primitives.size() == geom.local_tri_aux.size());
-        count += geom.local_primitives.size();
+        geom.gpu_primitive_count = int(geom.local_primitives.size());
+        geom.shares_gpu_records = false;
+        input_count += geom.gpu_primitive_count;
+        geom.primitive_offset = assign_range(
+            prim_ranges, geom, geom.local_primitives.as_span().cast<unsigned char>(), count);
+        geom.tri_aux_offset = 0xFFFFFFFFu;
+        if (geom.needs_tri_aux) {
+          input_aux_count += geom.gpu_primitive_count;
+          geom.tri_aux_offset = assign_range(
+              aux_ranges, geom, geom.local_tri_aux.as_span().cast<unsigned char>(), aux_count);
+        }
+        geom.has_gpu_offset = true;
+        if (size_t(count) > GPU_max_storage_buffer_size() / sizeof(PrimitiveRecord) ||
+            size_t(aux_count) > GPU_max_storage_buffer_size() / sizeof(TriAuxRecord))
+        {
+          fail_upload("mesh geometry exceeds the GPU storage buffer size limit");
+          return;
+        }
       }
       for (int i = 0; i < instances_.size(); i++) {
         if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
-          instances_[i].primitive_offset = geom->primitive_offset;
+          if (!geom->is_curves) {
+            instances_[i].primitive_offset = geom->primitive_offset;
+          }
         }
       }
 
       primitive_buf_.resize(std::max<int64_t>(1, count));
-      tri_aux_buf_.resize(std::max<int64_t>(1, count));
+      tri_aux_buf_.resize(std::max<int64_t>(1, aux_count));
+      if (debug_pt) {
+        printf("PTDBG tri_aux triangles=%lld total=%lld input=%lld input_aux=%lld saved_MB=%.1f\n",
+               static_cast<long long>(aux_count),
+               static_cast<long long>(count),
+               static_cast<long long>(input_count),
+               static_cast<long long>(input_aux_count),
+               double((input_count - count) * sizeof(PrimitiveRecord) +
+                      (input_aux_count - aux_count) * sizeof(TriAuxRecord)) /
+                   (1024.0 * 1024.0));
+      }
+      if (!aux_count) {
+        const TriAuxRecord empty_aux = {};
+        if (!tri_aux_buf_.update_sub(0, 1, &empty_aux)) {
+          fail_upload("failed to initialize mesh attributes in GPU memory");
+          return;
+        }
+      }
       if (!count) {
-        primitive_buf_.clear_to_zero();
-        tri_aux_buf_.clear_to_zero();
+        const PrimitiveRecord empty_primitive = {};
+        if (!primitive_buf_.update_sub(0, 1, &empty_primitive)) {
+          fail_upload("failed to initialize mesh geometry in GPU memory");
+          return;
+        }
       }
       else {
+        /* Both buffers are packed in first-appearance order. Upload every range once. */
+        int64_t prim_end = 0;
+        int64_t aux_end = 0;
         for (const GeometryKey &active_mesh : active_meshes_) {
           ObjectGeometry &geom = geometry_.lookup(active_mesh);
-          const int64_t tri_len = geom.local_primitives.size();
-          if (tri_len > 0) {
-            primitive_buf_.update_sub(
-                int64_t(geom.primitive_offset), tri_len, geom.local_primitives.data());
-            tri_aux_buf_.update_sub(
-                int64_t(geom.primitive_offset), tri_len, geom.local_tri_aux.data());
+          if (geom.is_curves) {
+            continue;
           }
-          geom.primitives_dirty = false;
-          geom.tri_aux_dirty = false;
+          const bool write_prim = geom.primitive_offset == prim_end;
+          const bool write_aux = geom.needs_tri_aux && geom.tri_aux_offset == aux_end;
+          if (!upload_mesh(geom, write_prim, write_aux)) {
+            return;
+          }
+          if (write_prim) {
+            prim_end += geom.gpu_primitive_count;
+          }
+          if (write_aux) {
+            aux_end += geom.gpu_primitive_count;
+          }
         }
+        BLI_assert(prim_end == count && aux_end == aux_count);
       }
       prim_buf_valid_ = true;
       primitives_layout_dirty_ = false;
+      wasted_primitive_tris_ = 0;
       if (debug_pt) {
         printf(
             "PTDBG prim_upload=full dirty_meshes=%d uploaded_tris=%lld total_tris=%lld "
@@ -4768,36 +7090,25 @@ void PathTracingModule::end_sync()
       int dirty_meshes = 0;
       int64_t uploaded_tris = 0;
       int64_t uploaded_aux_tris = 0;
-      bool sub_ok = true;
       for (const GeometryKey &active_mesh : active_meshes_) {
         ObjectGeometry &geom = geometry_.lookup(active_mesh);
-        if (!geom.primitives_dirty || geom.cpu_data_released) {
+        if (geom.is_curves || !geom.primitives_dirty || geom.cpu_data_released) {
           continue;
         }
         const int64_t tri_len = geom.local_primitives.size();
-        if (sub_ok && tri_len > 0) {
-          sub_ok &= primitive_buf_.update_sub(
-              int64_t(geom.primitive_offset), tri_len, geom.local_primitives.data());
-          if (geom.tri_aux_dirty) {
-            sub_ok &= tri_aux_buf_.update_sub(
-                int64_t(geom.primitive_offset), tri_len, geom.local_tri_aux.data());
-            uploaded_aux_tris += tri_len;
-          }
+        if (geom.tri_aux_dirty && geom.needs_tri_aux) {
+          uploaded_aux_tris += tri_len;
         }
-        geom.primitives_dirty = false;
-        geom.tri_aux_dirty = false;
+        if (!upload_mesh(geom, true, geom.tri_aux_dirty)) {
+          return;
+        }
         dirty_meshes++;
         uploaded_tris += tri_len;
       }
-      if (!sub_ok) {
-        primitives_layout_dirty_ = true;
-        prim_buf_valid_ = false;
-      }
       if (debug_pt) {
         printf(
-            "PTDBG prim_upload=%s dirty_meshes=%d uploaded_tris=%lld aux_tris=%lld total_tris=%lld "
+            "PTDBG prim_upload=sub dirty_meshes=%d uploaded_tris=%lld aux_tris=%lld total_tris=%lld "
             "upload_ms=%.3f mat_cache_hits=%d mat_cache_misses=%d\n",
-            sub_ok ? "sub" : "sub_failed",
             dirty_meshes,
             static_cast<long long>(uploaded_tris),
             static_cast<long long>(uploaded_aux_tris),
@@ -4806,6 +7117,63 @@ void PathTracingModule::end_sync()
             mat_cache_hits_,
             mat_cache_misses_);
       }
+    }
+    /* Upload compact 16B CurveSegRecord buffer separately from mesh primitives. */
+    if (curve_segs_layout_dirty_ || !curve_seg_buf_valid_) {
+      int64_t seg_count = 0;
+      for (const GeometryKey &active_mesh : active_meshes_) {
+        ObjectGeometry &geom = geometry_.lookup(active_mesh);
+        if (!geom.is_curves) {
+          continue;
+        }
+        geom.curve_seg_offset = uint(seg_count);
+        geom.gpu_curve_seg_count = int(geom.local_curve_segs.size());
+        geom.has_gpu_offset = true;
+        seg_count += geom.local_curve_segs.size();
+        if (size_t(seg_count) > GPU_max_storage_buffer_size() / sizeof(CurveSegRecord)) {
+          fail_upload("curve geometry exceeds the GPU storage buffer size limit");
+          return;
+        }
+      }
+      for (int i = 0; i < instances_.size(); i++) {
+        if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
+          if (geom->is_curves) {
+            instances_[i].primitive_offset = geom->curve_seg_offset;
+            instances_[i].primitive_count = uint(geom->gpu_curve_seg_count);
+          }
+        }
+      }
+      curve_seg_buf_.resize(std::max<int64_t>(1, seg_count));
+      if (!seg_count) {
+        const CurveSegRecord empty_segment = {};
+        if (!curve_seg_buf_.update_sub(0, 1, &empty_segment)) {
+          fail_upload("failed to initialize curve geometry in GPU memory");
+          return;
+        }
+      }
+      else {
+        for (const GeometryKey &active_mesh : active_meshes_) {
+          ObjectGeometry &geom = geometry_.lookup(active_mesh);
+          if (geom.is_curves && !upload_curves(geom)) {
+            return;
+          }
+        }
+      }
+      curve_seg_buf_valid_ = true;
+      curve_segs_layout_dirty_ = false;
+      curve_segs_dirty_ = false;
+    }
+    else if (curve_segs_dirty_) {
+      for (const GeometryKey &active_mesh : active_meshes_) {
+        ObjectGeometry &geom = geometry_.lookup(active_mesh);
+        if (!geom.is_curves || !geom.curve_segs_dirty || geom.cpu_data_released) {
+          continue;
+        }
+        if (!upload_curves(geom)) {
+          return;
+        }
+      }
+      curve_segs_dirty_ = false;
     }
     else if (debug_pt) {
       printf(
@@ -4840,6 +7208,7 @@ void PathTracingModule::end_sync()
     }
     /* Release CPU primitive mirrors for static meshes now that GPU SSBOs and mesh light CDFs are built. */
     if (prim_buf_valid_) {
+      /* Curve offsets are rebuilt from the compact segment records on layout changes. */
       for (const GeometryKey &active_mesh : active_meshes_) {
         ObjectGeometry &geom = geometry_.lookup(active_mesh);
         if (!geom.blas_allow_update && !geom.is_curves && !geom.cpu_data_released) {
@@ -4867,7 +7236,9 @@ void PathTracingModule::end_sync()
       if (entry.shell_batch != nullptr) {
         continue;
       }
-      if (use_hw_shadows && entry.casts_shadow) {
+      if (use_hw_shadows && entry.casts_shadow &&
+          (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_NO_SHADOW) == 0u)
+      {
         hw_shadow_receiver_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
       }
       if (entry.batch == nullptr) {
@@ -4876,12 +7247,16 @@ void PathTracingModule::end_sync()
       if (use_hw_raycast && entry.visible_raycast) {
         hw_raycast_ids.lookup_or_add(entry.object_key, entry.resource_handle.index());
       }
-      const bool has_replay = use_hw_shadows && entry.casts_shadow &&
-                              entry.shadow_tint_material != nullptr;
       const bool has_alpha = entry.shadow_alpha.image != nullptr &&
                              ((use_hw_shadows && entry.casts_shadow) ||
                               (use_hw_raycast && entry.visible_raycast));
-      if (has_replay || has_alpha) {
+      const bool has_shadow_flags =
+          use_hw_shadows && entry.casts_shadow &&
+          (entry.shadow_material.flags &
+           (GPU_HARDWARE_RAYTRACE_NO_SHADOW | GPU_HARDWARE_RAYTRACE_THIN_WALLED |
+            GPU_HARDWARE_RAYTRACE_SHADOW_BACKFACE_SKIP |
+            GPU_HARDWARE_RAYTRACE_SHADOW_FRONTFACE_SKIP)) != 0u;
+      if (has_alpha || has_shadow_flags) {
         hw_by_key.lookup_or_add(entry.object_key, Vector<int, 2>{}).append(hw_i);
       }
     }
@@ -4945,8 +7320,6 @@ void PathTracingModule::end_sync()
       return "";
     };
 
-    shadow_replay_entries_.clear();
-    base_shadow_replay_map_.clear();
     pt_shadow_has_alpha_ = false;
     pt_shadow_has_hidden_ = false;
     bool tlas_masks_dirty = false;
@@ -4979,8 +7352,8 @@ void PathTracingModule::end_sync()
     Vector<uint32_t> alpha_payload;
     bool any_alpha_entry = false;
 
+    Vector<std::pair<uint, uint>> cloned_material_sources;
     if (!materials_.is_empty()) {
-      base_shadow_replay_map_.resize(materials_.size(), 0xFFFFFFFFu);
       Vector<bool> mat_claimed(materials_.size(), false);
       Vector<bool> alpha_claimed(materials_.size(), false);
 
@@ -5046,13 +7419,14 @@ void PathTracingModule::end_sync()
               const uint new_base = uint(materials_.size());
               for (uint s = 0u; s < slot_count; s++) {
                 MaterialRecord cloned = materials_[old_base + s];
-                cloned.flags &= ~(PT_MAT_FLAG_SHADOW_REPLAY_TINT |
-                                  PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA |
-                                  PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA);
+                cloned.flags &= ~(PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA |
+                                  PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP |
+                                  PT_MAT_FLAG_SHADOW_BACKFACE_SKIP |
+                                  PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP);
                 materials_.append(cloned);
-                base_shadow_replay_map_.append(0xFFFFFFFFu);
                 mat_claimed.append(false);
                 alpha_claimed.append(false);
+                cloned_material_sources.append({uint(materials_.size() - 1), old_base + s});
               }
               ir.material_offset = new_base;
             }
@@ -5064,40 +7438,42 @@ void PathTracingModule::end_sync()
               if (mi >= uint(materials_.size())) {
                 continue;
               }
-              if (entry.casts_shadow && entry.shadow_tint_material != nullptr) {
-                const bool mat_alpha =
-                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA) !=
+              if (entry.casts_shadow &&
+                  (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_NO_SHADOW) != 0u)
+              {
+                if ((ir.visibility_mask & 0x03u) != 0u) {
+                  materials_[mi].flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW |
+                                          PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP;
+                  mat_claimed[mi] = true;
+                  has_transparent_shadows_ = true;
+                  if (ir.visibility_mask & 0x01u) {
+                    ir.visibility_mask = (ir.visibility_mask & ~0x01u) | 0x02u;
+                    if (i < instance_base_vis_masks_.size()) {
+                      instance_base_vis_masks_[i] = (instance_base_vis_masks_[i] & ~0x01u) | 0x02u;
+                    }
+                  }
+                }
+                continue;
+              }
+              if (entry.casts_shadow) {
+                if ((entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_THIN_WALLED) != 0u) {
+                  materials_[mi].flags |= PT_MAT_FLAG_SHADOW_THIN_WALLED;
+                }
+                const bool skip_back =
+                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_SHADOW_BACKFACE_SKIP) !=
                     0u;
-                const bool dyn_tint =
-                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT) !=
+                const bool skip_front =
+                    (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_SHADOW_FRONTFACE_SKIP) !=
                     0u;
-                if (mat_alpha || dyn_tint) {
-                  const uint32_t replay_id = uint32_t(shadow_replay_entries_.size());
-                  ShadowReplayEntry re;
-                  re.batch = entry.batch;
-                  re.material = entry.shadow_tint_material;
-                  re.resource_handle = entry.resource_handle;
-                  re.pt_instance_id = uint32_t(i);
-                  re.material_slot = entry.material_slot;
-                  re.triangles = entry.batch->elem ? int(entry.batch->elem->index_len_get() / 3u) :
-                                                     8;
-                  re.is_shell = false;
-                  re.material_alpha = mat_alpha;
-                  re.dynamic_tint = dyn_tint;
-                  shadow_replay_entries_.append(re);
-
+                if (skip_back || skip_front) {
                   MaterialRecord &mr = materials_[mi];
                   mr.flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
-                  if (mat_alpha) {
-                    mr.flags |= PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA;
+                  if (skip_back) {
+                    mr.flags |= PT_MAT_FLAG_SHADOW_BACKFACE_SKIP;
                   }
-                  if (dyn_tint) {
-                    mr.flags |= PT_MAT_FLAG_SHADOW_REPLAY_TINT;
+                  if (skip_front) {
+                    mr.flags |= PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP;
                   }
-                  if ((entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_THIN_WALLED) != 0u) {
-                    mr.flags |= PT_MAT_FLAG_THIN_WALLED;
-                  }
-                  base_shadow_replay_map_[mi] = replay_id;
                   mat_claimed[mi] = true;
                   has_transparent_shadows_ = true;
                   if (ir.visibility_mask & 0x01u) {
@@ -5193,6 +7569,7 @@ void PathTracingModule::end_sync()
     const int64_t inst_buf_len = std::max<int64_t>(1, instances_.size());
     instance_buf_.resize(inst_buf_len);
     for (int i = 0; i < instances_.size(); i++) {
+      instances_[i]._pad_emissive_link.y = geometry_.lookup(instance_meshes_[i]).tri_aux_offset;
       instance_buf_[i] = instances_[i];
     }
     if (instances_.is_empty()) {
@@ -5205,54 +7582,75 @@ void PathTracingModule::end_sync()
       ScopedTelemetrySample upload_sample(inst_.telemetry, TelemetryStageId::PTSyncUpload);
       instance_buf_.push_update();
       pt_forward_dummy_u32_buf_.push_update();
-      pt_forward_dummy_surf_buf_.push_update();
     }
     last_hwrt_scene_signature_ = hwrt_sig;
 
-    if (!materials_.is_empty()) {
-      shadow_replay_map_.resize(std::max<int64_t>(1, base_shadow_replay_map_.size()));
-      std::copy_n(base_shadow_replay_map_.data(),
-                  base_shadow_replay_map_.size(),
-                  shadow_replay_map_.data());
-      shadow_replay_map_.push_update();
-    }
-
+    uint64_t alpha_sig = 14695981039346656037ULL;
+    auto hash_u64 = [&](uint64_t v) {
+      alpha_sig ^= v;
+      alpha_sig *= 1099511628211ULL;
+    };
+    hash_u64(uint64_t(materials_.size()));
+    hash_u64(uint64_t(any_alpha_entry ? 1u : 0u));
     if (any_alpha_entry) {
-      const uint32_t mat_count = uint32_t(materials_.size());
-      const uint32_t payload_base = 1u + mat_count * 12u;
-      pt_shadow_alpha_buf_.resize(size_t(payload_base) + alpha_payload.size());
-      std::fill_n(pt_shadow_alpha_buf_.data(), payload_base, 0u);
-      pt_shadow_alpha_buf_[0] = mat_count;
-      if (!alpha_payload.is_empty()) {
-        std::copy_n(alpha_payload.data(),
-                    alpha_payload.size(),
-                    pt_shadow_alpha_buf_.data() + payload_base);
-      }
       for (const PendingAlphaMeta &m : pending_alpha_metas) {
-        const size_t base = 1u + size_t(m.mat_index) * 12u;
-        pt_shadow_alpha_buf_[base + 0u] = payload_base + m.img_offset;
-        pt_shadow_alpha_buf_[base + 1u] = (m.uv_offset == 0u) ? 0u :
-                                                                (payload_base + (m.uv_offset - 1u));
-        pt_shadow_alpha_buf_[base + 2u] = m.extension;
-        pt_shadow_alpha_buf_[base + 3u] = m.flags;
-        for (int k = 0; k < 4; k++) {
-          pt_shadow_alpha_buf_[base + 4u + k] = std::bit_cast<uint32_t>(m.uv_x[k]);
-          pt_shadow_alpha_buf_[base + 8u + k] = std::bit_cast<uint32_t>(m.uv_y[k]);
+        const uint8_t *mb = reinterpret_cast<const uint8_t *>(&m);
+        for (size_t k = 0; k < sizeof(PendingAlphaMeta); k++) {
+          hash_u64(uint64_t(mb[k]));
         }
       }
+      for (const uint32_t v : alpha_payload) {
+        hash_u64(uint64_t(v));
+      }
     }
-    else {
-      pt_shadow_alpha_buf_.resize(1);
-      pt_shadow_alpha_buf_[0] = 0u;
+    if (static_cast<gpu::StorageBuf *>(pt_shadow_alpha_buf_) == nullptr ||
+        alpha_sig != shadow_alpha_cache_sig_)
+    {
+      if (any_alpha_entry) {
+        const uint32_t mat_count = uint32_t(materials_.size());
+        const uint32_t payload_base = 1u + mat_count * 12u;
+        pt_shadow_alpha_buf_.resize(size_t(payload_base) + alpha_payload.size());
+        std::fill_n(pt_shadow_alpha_buf_.data(), payload_base, 0u);
+        pt_shadow_alpha_buf_[0] = mat_count;
+        if (!alpha_payload.is_empty()) {
+          std::copy_n(alpha_payload.data(),
+                      alpha_payload.size(),
+                      pt_shadow_alpha_buf_.data() + payload_base);
+        }
+        for (const PendingAlphaMeta &m : pending_alpha_metas) {
+          const size_t base = 1u + size_t(m.mat_index) * 12u;
+          pt_shadow_alpha_buf_[base + 0u] = payload_base + m.img_offset;
+          pt_shadow_alpha_buf_[base + 1u] = (m.uv_offset == 0u) ? 0u :
+                                                                  (payload_base + (m.uv_offset - 1u));
+          pt_shadow_alpha_buf_[base + 2u] = m.extension;
+          pt_shadow_alpha_buf_[base + 3u] = m.flags;
+          for (int k = 0; k < 4; k++) {
+            pt_shadow_alpha_buf_[base + 4u + k] = std::bit_cast<uint32_t>(m.uv_x[k]);
+            pt_shadow_alpha_buf_[base + 8u + k] = std::bit_cast<uint32_t>(m.uv_y[k]);
+          }
+        }
+      }
+      else {
+        pt_shadow_alpha_buf_.resize(1);
+        pt_shadow_alpha_buf_[0] = 0u;
+      }
+      pt_shadow_alpha_buf_.push_update();
+      shadow_alpha_cache_sig_ = alpha_sig;
     }
-    pt_shadow_alpha_buf_.push_update();
 
     base_material_count_ = int(materials_.size());
-    base_replay_entry_count_ = int(shadow_replay_entries_.size());
     base_has_transparent_shadows_ = has_transparent_shadows_;
     data_buf_.material_count = uint(materials_.size());
 
     if (scene_only_) {
+      allocate_surfaces();
+      for (const std::pair<uint, uint> &pair : cloned_material_sources) {
+        if (pair.first < uint(materials_.size()) && pair.second < uint(materials_.size()) &&
+            materials_[pair.first].surface_grid.y == 0u)
+        {
+          materials_[pair.first].surface_grid = materials_[pair.second].surface_grid;
+        }
+      }
       material_buf_.resize(std::max<size_t>(1, materials_.size()));
       for (int i = 0; i < materials_.size(); i++) {
         material_buf_[i] = materials_[i];
@@ -5297,6 +7695,13 @@ void PathTracingModule::end_sync()
     /* 不在 end_sync 额外 push：render() 每帧会统一 push data_buf_（含 jitter/矩阵），省一次上传。 */
 
     allocate_surfaces();
+    for (const std::pair<uint, uint> &pair : cloned_material_sources) {
+      if (pair.first < uint(materials_.size()) && pair.second < uint(materials_.size()) &&
+          materials_[pair.first].surface_grid.y == 0u)
+      {
+        materials_[pair.first].surface_grid = materials_[pair.second].surface_grid;
+      }
+    }
     material_buf_.resize(std::max<size_t>(1, materials_.size()));
     for (int i = 0; i < materials_.size(); i++) {
       material_buf_[i] = materials_[i];
@@ -5401,6 +7806,12 @@ void PathTracingModule::end_sync()
       sharc_reset_pending_ = true;
     }
     history_.last_visibility_hash = visibility_hash;
+    object_to_instance_idx_.clear();
+    object_to_instance_idx_.reserve(instance_object_keys_.size());
+    for (int i = 0; i < instance_object_keys_.size(); i++) {
+      object_to_instance_idx_.add_overwrite(instance_object_keys_[i], i);
+    }
+    last_sync_had_curves_ = (sync_curve_triangles_ > 0);
     instances_.clear_and_shrink();
     if (!materials_.is_empty()) {
       lighting_hash = hash_bytes(
@@ -5429,7 +7840,7 @@ void PathTracingModule::end_sync()
     if (has_surface_view_ && (lighting_hash != history_.last_lighting_hash ||
                               sharc_light_hash != history_.last_sharc_light_hash))
     {
-      surface_global_dirty_ = true;
+      surface_lighting_dirty_ = true;
     }
     if (history_.nrd_session_started && lighting_hash != history_.last_lighting_hash) {
       /* 仅当灯光数量变化（增/删灯）时才重置 NRD/DLSS 历史；调亮度/色温/Volume 滑块时只快速衰减 SHaRC，避免拖滑块沸腾。 */
@@ -5453,7 +7864,9 @@ void PathTracingModule::end_sync()
   }
 #ifdef WITH_EEVEE_PT_SER
   if (inst_.raytracing.use_hardware_shadows() && tlas_ != nullptr) {
-    ensure_shadow_pipeline(true);
+    const bool wait_shadow_ready = !inst_.is_viewport() || inst_.is_viewport_image_render ||
+                                   inst_.is_image_render;
+    ensure_shadow_pipeline(wait_shadow_ready);
   }
 #endif
   if (scene_only_) {
@@ -5474,7 +7887,8 @@ void PathTracingModule::end_sync()
   const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==
                         PATHTRACING_EEVEE_VOLUME_SPARSE_LPV) &&
                        !pt_volume_.grids_.is_empty();
-  has_volumes_ = use_volume && (has_world_vol || !volumes_.is_empty() || has_vdb);
+  has_volumes_ = use_volume &&
+                 (has_world_vol || !volumes_.is_empty() || has_vdb || has_gpu_froxel_volumes_);
   if (!has_vdb) {
     data_buf_.vol_lpv_dims_count.w = 0u;
     data_buf_.vol_lpv_params = uint4(0u);
@@ -5583,6 +7997,7 @@ bool PathTracingModule::use_dlss_rr_get() const
   if (!denoise_enabled() || dlss_rr_runtime_failed_) {
     return false;
   }
+#ifdef WITH_VULKAN_BACKEND
   const int backend = inst_.scene->eevee.pathtracing_feature_initialized ?
                           inst_.scene->eevee.pathtracing_denoiser_backend :
                           PATHTRACING_EEVEE_DENOISER_AUTO;
@@ -5590,6 +8005,9 @@ bool PathTracingModule::use_dlss_rr_get() const
   return (backend == PATHTRACING_EEVEE_DENOISER_DLSS_RR ||
           (backend == PATHTRACING_EEVEE_DENOISER_AUTO && !inst_.pipelines.needs_pt_components)) &&
          gpu::dlss_rr_is_supported();
+#else
+  return false;
+#endif
 }
 
 bool PathTracingModule::use_shared_lighting() const
@@ -5648,29 +8066,18 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
 #ifdef WITH_EEVEE_PT_SER
   /* pt_raygen_ser is compiled with the NV invocation reorder SPIR-V capability. */
   if (use_ser_pipeline()) {
-    gpu::RTPipeline *&ser_slot = use_surface_shader()    ? rt_ser_surface_pipeline_ :
-                                 use_simple_vol_shader() ? rt_ser_simple_vol_pipeline_ :
-                                                           rt_pipeline_;
-    const char *ser_name = use_surface_shader()    ? "EEVEE_PT_SER_SURFACE" :
-                           use_simple_vol_shader() ? "EEVEE_PT_SER_SIMPLE_VOL" :
-                                                     "EEVEE_PT_SER";
-    const char *ser_spv = use_surface_shader()    ? &datatoc_pt_raygen_ser_surface_spv[0][0] :
-                          use_simple_vol_shader() ? &datatoc_pt_raygen_ser_simple_vol_spv[0][0] :
-                                                    &datatoc_pt_raygen_ser_spv[0][0];
-    const int ser_sz = use_surface_shader()    ? datatoc_pt_raygen_ser_surface_spv_size :
-                       use_simple_vol_shader() ? datatoc_pt_raygen_ser_simple_vol_spv_size :
-                                                 datatoc_pt_raygen_ser_spv_size;
-    if (ser_slot == nullptr) {
-      ser_slot = gpu::GPU_rt_pipeline_create(
-          ser_name,
-          Span<uint32_t>(reinterpret_cast<const uint32_t *>(ser_spv), ser_sz / 4),
+    const SerShader shader = trace_ser_shader();
+    if (shader.pipeline == nullptr) {
+      shader.pipeline = gpu::GPU_rt_pipeline_create(
+          shader.name,
+          shader.raygen_spv,
           Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_miss_spv[0][0]),
                          datatoc_pt_miss_spv_size / 4),
           Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_closesthit_spv[0][0]),
                          datatoc_pt_closesthit_spv_size / 4));
     }
-    if (ser_slot != nullptr && ser_slot->is_valid()) {
-      active_rt = ser_slot;
+    if (shader.pipeline != nullptr && shader.pipeline->is_valid()) {
+      active_rt = shader.pipeline;
     }
   }
   if (active_rt == nullptr && GPU_ray_query_support()) {
@@ -5740,6 +8147,7 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
 gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr)
 {
   const bool has_vdb = data_buf_.vol_lpv_dims_count.w != 0u;
+  const bool use_froxel = needs_gpu_froxel_volume();
   gpu::RTDispatchBindings b;
   b.tlas = tlas_.get();
   b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
@@ -5750,7 +8158,8 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
              world_env_cdf_buf_, regir_onion_buf_, primary_surface_buf_, pt_volume_.current_grid_buf(),
              surface_samples_,
              rpte_res_curr_buf_, ensure_rpte_res_prev_buf(), rpte_shift_buf_,
-             ensure_rpte_temporal_buf(), rpte_dup_map_buf_, rpte_pairing_buf_, rpte_dual_mv_buf_};
+             ensure_rpte_temporal_buf(), rpte_dup_map_buf_, rpte_pairing_buf_, rpte_dual_mv_buf_,
+             curve_seg_buf_};
   b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
                 gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
                 world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
@@ -5761,9 +8170,15 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool use_dlss_rr
   b.volume_samplers = {
       has_vdb ? pt_volume_.current_brick_atlas() : b.dummy_3d_texture,
       has_vdb ? pt_volume_.current_indirection() : b.dummy_3d_texture,
-      b.dummy_3d_texture,
-      b.dummy_3d_texture,
-      b.dummy_3d_texture,
+      (use_froxel && inst_.volume.properties.scattering_tx_) ?
+          inst_.volume.properties.scattering_tx_ :
+          b.dummy_3d_texture,
+      (use_froxel && inst_.volume.properties.extinction_tx_) ?
+          inst_.volume.properties.extinction_tx_ :
+          b.dummy_3d_texture,
+      (use_froxel && inst_.volume.properties.emission_tx_) ?
+          inst_.volume.properties.emission_tx_ :
+          b.dummy_3d_texture,
       (has_vdb && pt_volume_.current_has_vel_atlas()) ? pt_volume_.current_vel_atlas() :
                                                         b.dummy_3d_texture};
   /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
@@ -6005,15 +8420,32 @@ void PathTracingModule::render(draw::View &view,
     caustic_buf_initialized_ = true;
   }
 
-  const size_t needed_sharc = use_sharc ? PT_SHARC_CAPACITY : 1u;
+  const uint sharc_tw = (uint(trace_extent.x) + 3u) / 4u;
+  const uint sharc_th = (uint(trace_extent.y) + 3u) / 4u;
+  uint target_sharc_cap = 1u;
+  if (use_sharc) {
+    const uint64_t tile_budget = uint64_t(sharc_tw) * uint64_t(sharc_th) * 8ull;
+    const uint64_t geo_budget = std::max<uint64_t>(65536ull, uint64_t(primitive_buf_.size()) * 2ull);
+    const uint64_t wanted = std::clamp<uint64_t>(
+        std::max(tile_budget, std::min<uint64_t>(geo_budget, PT_SHARC_CAPACITY)),
+        65536ull,
+        uint64_t(PT_SHARC_CAPACITY));
+    target_sharc_cap = 65536u;
+    while (target_sharc_cap < uint(wanted) && target_sharc_cap < PT_SHARC_CAPACITY) {
+      target_sharc_cap <<= 1u;
+    }
+  }
+  const size_t needed_sharc = size_t(target_sharc_cap);
   auto &sharc_buf = ensure_sharc_buf();
-  if (!sharc_buf_initialized_ || sharc_buf.size() != needed_sharc) {
+  if (!sharc_buf_initialized_ || sharc_buf.size() != needed_sharc ||
+      active_sharc_capacity_ != target_sharc_cap)
+  {
     sharc_buf.resize(needed_sharc);
     sharc_buf.clear_to_zero();
     sharc_buf_initialized_ = true;
+    active_sharc_capacity_ = target_sharc_cap;
+    sharc_reset_pending_ = true;
   }
-  const uint sharc_tw = (uint(trace_extent.x) + 3u) / 4u;
-  const uint sharc_th = (uint(trace_extent.y) + 3u) / 4u;
   if (sharc_scratch_gpu_size_ != 1) {
     sharc_scratch_buf_.resize(1);
     sharc_scratch_buf_.clear_to_zero();
@@ -6048,7 +8480,13 @@ void PathTracingModule::render(draw::View &view,
    * denoised image never converges and stays noisy. The old "red halo" this workaround hid was
    * actually the emission-proxy demodulation bug, now fixed at the shader level. */
   const bool pending_reset = history_reset_pending_;
-  const bool lighting_reset = lighting_reset_pending_;
+  /* Changing path depth invalidates both the denoised image and reused paths,
+   * even if no material, light or geometry has changed. */
+  const uint2 bounce_limits(data_buf_.max_bounces, data_buf_.pt_tuning.x);
+  const bool depth_changed = history_.bounce_limits != bounce_limits;
+  const bool lighting_reset = lighting_reset_pending_ || depth_changed;
+  sharc_reset_pending_ |= depth_changed;
+  history_.bounce_limits = bounce_limits;
   const bool sampling_reset = eevee_sample_index == 1 || pending_reset;
   history_reset_pending_ = false;
   lighting_reset_pending_ = false;
@@ -6112,9 +8550,8 @@ void PathTracingModule::render(draw::View &view,
                                   size_t(rpte_temporal.size()) != needed_rpte ||
                                   size_t(rpte_shift_buf_.size()) != needed_rpte * 3u;
   if (rpte_size_mismatch) {
-    if (rpte_px_size_ > 0) {
-      GPU_finish();
-    }
+    /* VKStorageBuffer / VKTexture already retire old GPU handles via device.resources.deref_resource
+     * until timeline completion, so no mid-frame GPU_finish() stall is needed here. */
     const bool keep_restored_rpte =
         rpte_history_restored_ && use_restir_gi &&
         size_t(rpte_prev.size()) == needed_rpte &&
@@ -6394,8 +8831,13 @@ void PathTracingModule::render(draw::View &view,
   }
 
   data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), history_.frame_counter);
-  data_buf_.regir_counts = uint4(use_regir ? onion_cell_count_ : 0u, 8u, 0u, 0u);
-  data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
+  const float clamp_vol_dir = max_ff(inst_.scene->eevee.clamp_volume_direct, 0.0f);
+  const float clamp_vol_ind = max_ff(inst_.scene->eevee.clamp_volume_indirect, 0.0f);
+  data_buf_.regir_counts = uint4(use_regir ? onion_cell_count_ : 0u,
+                                 8u,
+                                 std::bit_cast<uint>(clamp_vol_dir),
+                                 std::bit_cast<uint>(clamp_vol_ind));
+  data_buf_.sharc_capacity = use_sharc ? active_sharc_capacity_ : 1u;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
   const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
   const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
@@ -6446,12 +8888,48 @@ void PathTracingModule::render(draw::View &view,
   components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
                                !sharc_reset_pending_ && !denoiser_switched;
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
+  const bool use_froxel = needs_gpu_froxel_volume();
+  const bool use_volumetric_shadows = (inst_.scene->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
+  const bool is_navigating = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                               (inst_.is_navigating || inst_.is_transforming);
+  const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
   data_buf_.vol_pad2 =
       (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
       (film_transparent ? PT_DATA_FLAG2_FILM_TRANSPARENT : 0u) |
       (has_shadow_catcher_ ? PT_DATA_FLAG2_HAS_SHADOW_CATCHER : 0u) |
       (has_light_linking_ ? PT_DATA_FLAG2_HAS_LIGHT_LINKING : 0u) |
-      ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u);
+      ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u) |
+      (!inst_.is_viewport() ? PT_DATA_FLAG2_FINAL_RENDER : 0u) |
+      (use_froxel ? PT_DATA_FLAG2_GPU_FROXEL_VOLUME : 0u) |
+      (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
+      (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |
+      (use_froxel && use_volumetric_shadows ? PT_DATA_FLAG2_VOLUMETRIC_SHADOWS : 0u) |
+      (cycles_align ? PT_DATA_FLAG2_CYCLES_ALIGNMENT : 0u);
+  if (use_froxel) {
+    const VolumesInfoData &vdata = inst_.volume.data_get();
+    const float ortho_z_off = main_view.is_persp() ? 0.0f : main_view.near_clip();
+    data_buf_.froxel_winmat_finite = vdata.winmat_finite;
+    data_buf_.froxel_depth_params = float4(
+        vdata.depth_near - ortho_z_off,
+        main_view.is_persp() ? vdata.depth_far : (vdata.depth_far - ortho_z_off),
+        vdata.depth_distribution,
+        main_view.is_persp() ? 1.0f : 0.0f);
+    const float em_z_scale = float(std::max(1, vdata.tex_size.z)) /
+                             float(std::max(1, inst_.volume.prop_emission_depth()));
+    const float g_avg = (gpu_froxel_anisotropy_count_ > 0) ?
+                            (gpu_froxel_anisotropy_sum_ / float(gpu_froxel_anisotropy_count_)) :
+                            0.0f;
+    data_buf_.froxel_info = float4(std::clamp(g_avg, -0.95f, 0.95f),
+                                   em_z_scale,
+                                   std::max(fabsf(vdata.view_z_end), 1.0f),
+                                   float(std::max(1, vdata.tex_size.z)));
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  }
+  else {
+    data_buf_.froxel_winmat_finite = float4x4::identity();
+    data_buf_.froxel_depth_params = float4(0.0f);
+    data_buf_.froxel_info = float4(0.0f);
+  }
   data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
                    (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
                    (prev_mv_ready ? PT_DATA_FLAG_PREV_MOTION_VALID : 0u) |
@@ -6542,9 +9020,6 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.sub_sample_params = float4(1.0f, 0.0f, float(pt_spp), 1.0f);
   data_buf_.push_update();
 
-  const bool use_caustics = !is_ref_preset &&
-                            ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
-
   /* Resolve point-independent nodes once for every consumer, including secondary hits,
    * ReGIR, participating media and photon emission. Never read the results back to the CPU. */
   if (inst_.lights.has_uniform_light_shaders() && data_buf_.analytical_light_count > 0) {
@@ -6558,7 +9033,7 @@ void PathTracingModule::render(draw::View &view,
     pass.barrier(GPU_BARRIER_SHADER_STORAGE);
     inst_.manager->submit(pass, view);
   }
-  if (has_caustic_glass_ && use_caustics) {
+  if (caustic_active) {
     ScopedTelemetrySample caust_sample(inst_.telemetry, TelemetryStageId::PTCaustics);
     inst_.manager->submit(caustic_pass_, view);
   }
@@ -6571,7 +9046,7 @@ void PathTracingModule::render(draw::View &view,
     sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
     sharc_resolve_pass_.bind_ssbo("sharc_buf", &ensure_sharc_buf());
     sharc_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
-    sharc_resolve_pass_.dispatch(int3(PT_SHARC_CAPACITY / 64u, 1, 1));
+    sharc_resolve_pass_.dispatch(int3(int(std::max(1u, active_sharc_capacity_ / 64u)), 1, 1));
     sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
   }
   const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
@@ -6583,6 +9058,31 @@ void PathTracingModule::render(draw::View &view,
   if (active_rt == nullptr) {
     inst_.raytracing.report_hardware_shadow_error("failed to create the PT ray tracing pipeline");
     return;
+  }
+  {
+    /* Pooled NRD/trace textures can carry stale NaNs or HDR values from prior compositor or
+     * refraction passes; clear them before unpack/trace/NRD so sky and edge texels stay clean. */
+    const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto clear_pooled = [&](draw::TextureFromPool &tex) {
+      if (gpu::Texture *gpu_tex = tex) {
+        GPU_texture_clear(gpu_tex, GPU_DATA_FLOAT, zero4);
+      }
+    };
+    clear_pooled(inst_.render_buffers.nrd_normal_roughness_tx);
+    clear_pooled(inst_.render_buffers.dlss_normal_roughness_tx);
+    clear_pooled(inst_.render_buffers.nrd_viewz_tx);
+    clear_pooled(inst_.render_buffers.nrd_diffuse_tx);
+    clear_pooled(inst_.render_buffers.nrd_specular_tx);
+    clear_pooled(inst_.render_buffers.nrd_motion_tx);
+    clear_pooled(inst_.render_buffers.nrd_output_tx);
+    clear_pooled(inst_.render_buffers.nrd_output_specular_tx);
+    clear_pooled(inst_.render_buffers.nrd_direct_tx);
+    clear_pooled(inst_.render_buffers.nrd_shadow_tx);
+    clear_pooled(inst_.render_buffers.nrd_shadow_output_tx);
+    clear_pooled(inst_.render_buffers.nrd_direct_diffuse_tx);
+    clear_pooled(inst_.render_buffers.nrd_direct_specular_tx);
+    clear_pooled(inst_.render_buffers.nrd_indirect_diffuse_tx);
+    clear_pooled(inst_.render_buffers.nrd_indirect_specular_tx);
   }
   {
     {
@@ -7069,6 +9569,36 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
     }
   };
 
+  auto write_tangent = [](PrimitiveRecord &primitive,
+                          const TriAuxRecord &aux_tri,
+                          const float3 &e1,
+                          const float3 &e2,
+                          const float3 &fn) {
+    primitive.material_triangle_and_sign &= ~(1u << 31u);
+    const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
+    const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
+    const float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    float3 tang(1.0f, 0.0f, 0.0f);
+    if (fabsf(det) > 1e-10f) {
+      const float inv_det = 1.0f / det;
+      const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
+      const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
+      const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
+      if (math::length_squared(t_orth) > 1e-12f) {
+        tang = math::normalize(t_orth);
+        if (math::dot(math::cross(fn, tang), b_raw) < 0.0f) {
+          primitive.material_triangle_and_sign |= 1u << 31u;
+        }
+      }
+    }
+    else {
+      const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
+                                               float3(1.0f, 0.0f, 0.0f);
+      tang = math::normalize(math::cross(up, fn));
+    }
+    primitive.tangent_packed = pt_pack_oct_normal_snorm16x2(tang);
+  };
+
   if (can_fast_update) {
     threading::parallel_for(corner_tris.index_range(), 512, [&](const IndexRange range) {
       for (const int tri_index : range) {
@@ -7084,41 +9614,16 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
         write_normals(primitive, tri, pt_pack_oct_normal_snorm16x2(fn));
         primitive.area = 0.5f * math::length(face_normal);
         if (mesh_needs_tangents) {
-          TriAuxRecord &aux_tri = geometry.local_tri_aux[tri_index];
-          const float3 e1 = v1 - v0;
-          const float3 e2 = v2 - v0;
-          const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
-          const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
-          const float det = duv1.x * duv2.y - duv1.y * duv2.x;
-          float3 tang(1.0f, 0.0f, 0.0f);
-          primitive.material_triangle_and_sign &= ~(1u << 31u);
-          if (fabsf(det) > 1e-10f) {
-            const float inv_det = 1.0f / det;
-            const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
-            const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
-            const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
-            if (math::length_squared(t_orth) > 1e-12f) {
-              tang = math::normalize(t_orth);
-              if (math::dot(math::cross(fn, tang), b_raw) < 0.0f) {
-                primitive.material_triangle_and_sign |= 1u << 31u;
-              }
-            }
-          }
-          else {
-            const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
-                                                     float3(1.0f, 0.0f, 0.0f);
-            tang = math::normalize(math::cross(up, fn));
-          }
-          aux_tri.tangent_xy = tang.xy();
-          primitive.tangent_z = tang.z;
+          write_tangent(primitive, geometry.local_tri_aux[tri_index], v1 - v0, v2 - v0, fn);
         }
       }
     });
-    geometry.tri_aux_dirty = mesh_needs_tangents;
+    /* The UV buffer is unchanged when only the positions and tangent frame move. */
     return;
   }
 
   const Span<int> tri_faces = single_slot ? Span<int>() : mesh.corner_tri_faces();
+  const uint default_tangent = pt_pack_oct_normal_snorm16x2(float3(1.0f, 0.0f, 0.0f));
   geometry.local_tri_aux.resize(triangle_count);
   geometry.local_primitives.resize(triangle_count);
   threading::parallel_for(corner_tris.index_range(), 512, [&](const IndexRange range) {
@@ -7146,35 +9651,10 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
       aux_tri.uv1 = uv_attr[tri.y];
       aux_tri.uv2 = uv_attr[tri.z];
       if (mesh_needs_tangents) {
-        const float3 e1 = v1 - v0;
-        const float3 e2 = v2 - v0;
-        const float2 duv1 = aux_tri.uv1 - aux_tri.uv0;
-        const float2 duv2 = aux_tri.uv2 - aux_tri.uv0;
-        const float det = duv1.x * duv2.y - duv1.y * duv2.x;
-        float3 tang(1.0f, 0.0f, 0.0f);
-        if (fabsf(det) > 1e-10f) {
-          const float inv_det = 1.0f / det;
-          const float3 t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
-          const float3 b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
-          const float3 t_orth = t_raw - fn * math::dot(fn, t_raw);
-          if (math::length_squared(t_orth) > 1e-12f) {
-            tang = math::normalize(t_orth);
-            if (math::dot(math::cross(fn, tang), b_raw) < 0.0f) {
-              primitive.material_triangle_and_sign |= 1u << 31u;
-            }
-          }
-        }
-        else {
-          const float3 up = fabsf(fn.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
-                                                   float3(1.0f, 0.0f, 0.0f);
-          tang = math::normalize(math::cross(up, fn));
-        }
-        aux_tri.tangent_xy = tang.xy();
-        primitive.tangent_z = tang.z;
+        write_tangent(primitive, aux_tri, v1 - v0, v2 - v0, fn);
       }
       else {
-        aux_tri.tangent_xy = float2(1.0f, 0.0f);
-        primitive.tangent_z = 0.0f;
+        primitive.tangent_packed = default_tangent;
       }
       geometry.local_primitives[tri_index] = primitive;
       geometry.local_tri_aux[tri_index] = aux_tri;
@@ -7201,31 +9681,11 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
   geometry.cpu_data_released = false;
 }
 
-PathTracingModule::ShadowProxyHint PathTracingModule::material_shadow_proxy_hint(
-    const blender::Material *mat) const
-{
-  ShadowProxyHint hint;
-  if (!enabled_ || mat == nullptr) {
-    return hint;
-  }
-  const SyncedMaterialEntry *entry = synced_material_cache_.lookup_ptr(mat);
-  if (entry == nullptr) {
-    return hint;
-  }
-  hint.valid = true;
-  hint.has_ray_surface = entry->has_ray_surface;
-  hint.color_alpha = float4(entry->record.base_color.xyz(), entry->record.extra_params.w);
-  hint.roughness = entry->record.params.x;
-  hint.metallic = entry->record.params.y;
-  hint.transmission = entry->record.params.z;
-  hint.ior = entry->record.params.w;
-  hint.thin_walled = (entry->record.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
-  hint.has_alpha_tex = (entry->record.tex_indices1.y >= 0);
-  return hint;
-}
-
-static int4 pt_local_shadow_receiver_rect(
-    const draw::View &view, int2 extent, float3 center, float radius)
+static int4 pt_local_shadow_receiver_rect(const draw::View &view,
+                                           int2 extent,
+                                           float3 center,
+                                           float radius,
+                                           const LightData *area_light = nullptr)
 {
   const int4 full(int2(0), extent);
   for (const float4 &plane : view.frustum_planes_get()) {
@@ -7235,15 +9695,38 @@ static int4 pt_local_shadow_receiver_rect(
   }
   const float4x4 matrix = view.persmat();
   float2 lo(1.0f), hi(-1.0f);
-  for (const int corner : IndexRange(8)) {
-    const float3 sign((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
-    const float4 clip = matrix * float4(center + sign * radius, 1.0f);
-    if (!(clip.w > 1e-6f)) {
-      return full;
+  if (area_light != nullptr && is_area_light(area_light->type)) {
+    const float3 ax = math::normalize(area_light->x_axis());
+    const float3 ay = math::normalize(area_light->y_axis());
+    const float3 az = math::normalize(area_light->z_axis());
+    for (const int corner : IndexRange(8)) {
+      const float sx = (corner & 1) ? radius : -radius;
+      const float sy = (corner & 2) ? radius : -radius;
+      const float sz = (corner & 4) ? 0.0f : -radius;
+      const float3 world_pt = center + ax * sx + ay * sy + az * sz;
+      const float4 clip = matrix * float4(world_pt, 1.0f);
+      if (!(clip.w > 1e-6f)) {
+        return full;
+      }
+      const float2 ndc = clip.xy() / clip.w;
+      lo = math::min(lo, ndc);
+      hi = math::max(hi, ndc);
     }
-    const float2 ndc = clip.xy() / clip.w;
-    lo = math::min(lo, ndc);
-    hi = math::max(hi, ndc);
+  }
+  else {
+    for (const int corner : IndexRange(8)) {
+      const float3 sign((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
+      const float4 clip = matrix * float4(center + sign * radius, 1.0f);
+      if (!(clip.w > 1e-6f)) {
+        return full;
+      }
+      const float2 ndc = clip.xy() / clip.w;
+      lo = math::min(lo, ndc);
+      hi = math::max(hi, ndc);
+    }
+  }
+  if (hi.x < -1.0f || lo.x > 1.0f || hi.y < -1.0f || lo.y > 1.0f) {
+    return int4(0);
   }
   const float2 scale = float2(extent) * 0.5f;
   const int2 begin = math::clamp(
@@ -7300,10 +9783,8 @@ bool PathTracingModule::fill_pt_shadow_forward_bindings(PTShadowForwardBindings 
     material_buf_[0] = {};
     material_buf_.push_update();
   }
-  if (static_cast<gpu::StorageBuf *>(shadow_replay_map_) == nullptr) {
-    shadow_replay_map_.resize(1);
-    shadow_replay_map_[0] = 0xFFFFFFFFu;
-    shadow_replay_map_.push_update();
+  if (surface_samples_.capacity() <= 0) {
+    surface_samples_.set_capacity(1);
   }
   if (static_cast<gpu::StorageBuf *>(pt_shadow_alpha_buf_) == nullptr) {
     pt_shadow_alpha_buf_.resize(1);
@@ -7315,12 +9796,20 @@ bool PathTracingModule::fill_pt_shadow_forward_bindings(PTShadowForwardBindings 
   r_bindings.primitives = primitive_buf_;
   r_bindings.tri_aux = tri_aux_buf_;
   r_bindings.materials = material_buf_;
-  r_bindings.shadow_replay_map = shadow_replay_map_;
+  r_bindings.surface_samples = surface_samples_;
   r_bindings.shadow_alpha = pt_shadow_alpha_buf_;
   r_bindings.shadow_geometry_flags = (pt_shadow_has_alpha_ ? 1u : 0u) |
                                      (has_transparent_shadows_ ? 2u : 0u) | 4u |
                                      (pt_shadow_has_hidden_ ? 8u : 0u);
   return true;
+}
+
+void PathTracingModule::ensure_surfaces_evaluated()
+{
+  if (!surface_batches_.is_empty()) {
+    ScopedTelemetrySample surf_sample(inst_.telemetry, TelemetryStageId::PTSurfaceEval);
+    evaluate_surfaces(inst_.main_view.surface_eval_view());
+  }
 }
 
 bool PathTracingModule::render_hardware_shadows(draw::View &view,
@@ -7333,10 +9822,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                                 gpu::Texture *hit_normal_tx,
                                                 gpu::Texture *hit_identity_tx,
                                                 bool request_overlap,
-                                                const GPUHardwareRaytraceShadowTintCapture *tint_capture,
-                                                int single_light_index,
-                                                int4 single_receiver_rect,
-                                                float single_influence_radius,
                                                 gpu::Texture *receiver_mask_tx)
 {
 #ifndef WITH_EEVEE_PT_SER
@@ -7350,10 +9835,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
               hit_normal_tx,
               hit_identity_tx,
               request_overlap,
-              tint_capture,
-              single_light_index,
-              single_receiver_rect,
-              single_influence_radius,
               receiver_mask_tx);
   return false;
 #else
@@ -7362,9 +9843,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   {
     return false;
   }
-  const bool capture_tint = (tint_capture != nullptr && tint_capture->hits != nullptr &&
-                             tint_capture->rays != nullptr && tint_capture->count != nullptr &&
-                             tint_capture->hit_capacity > 0);
   const bool hit_receiver = (hit_world_pos_tx != nullptr && hit_normal_tx != nullptr &&
                              hit_identity_tx != nullptr);
   const int lights_len = inst_.lights.light_count();
@@ -7372,26 +9850,22 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   int max_w = 0;
   int max_h = 0;
   const bool tight_rect = !hit_receiver && !inst_.raytracing.has_material_shadow_shaders() &&
-                          !inst_.pipelines.has_hardware_receiver_depth &&
-                          !inst_.pipelines.has_raycast;
-  const int first_l = (single_light_index >= 0) ? single_light_index : 0;
-  const int end_l = (single_light_index >= 0) ? std::min(single_light_index + 1, lights_len) :
-                                                lights_len;
-  for (int i = first_l; i < end_l; i++) {
+                          !inst_.pipelines.has_hardware_receiver_depth && !from_prepass &&
+                          !inst_.pipelines.deferred.uses_hardware_shadow_prepass();
+  ensure_surfaces_evaluated();
+  for (int i = 0; i < lights_len; i++) {
     const LightData &light = inst_.lights.sync_light(i);
     if (light.hwrt_shadow_layer < 0) {
       continue;
     }
-    int4 rect = (single_light_index >= 0 && single_receiver_rect.z > 0 &&
-                 single_receiver_rect.w > 0) ?
-                    single_receiver_rect :
-                    int4(int2(0), extent);
-    float influence_radius = (single_light_index >= 0) ? single_influence_radius : 0.0f;
-    if (single_light_index < 0 && !is_sun_light(light.type) && tight_rect) {
+    int4 rect(int2(0), extent);
+    float influence_radius = 0.0f;
+    if (!is_sun_light(light.type) && tight_rect) {
       const float radius = light.local.local.influence_radius_max;
       if (radius > 0.0f && std::isfinite(radius)) {
         influence_radius = radius * (1.0f + 1e-5f) + 1e-6f;
-        rect = pt_local_shadow_receiver_rect(view, extent, light.position(), influence_radius);
+        rect = pt_local_shadow_receiver_rect(
+            view, extent, light.position(), influence_radius, &light);
         if (rect.z == 0 || rect.w == 0) {
           continue;
         }
@@ -7417,11 +9891,19 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                                    light.y_axis() * light.local.local.shadow_position.y +
                                    light.z_axis() * light.local.local.shadow_position.z;
       rec.shadow_offset_infl = float4(shadow_offset, influence_radius);
+      const float3 z_ax = math::normalize(light.z_axis());
+      const float spot_tan_v = is_spot_light(light.type) ? light.spot.spot_tan : -1.0f;
+      rec.z_axis_spot_tan = float4(z_ax, spot_tan_v);
+      const float2 s_inv = is_spot_light(light.type) ? light.spot.spot_size_inv : float2(1.0f);
+      const float sh_rad = is_area_light(light.type) ?
+                               math::length(light.area.size) :
+                               light.local.local.shape_radius;
+      rec.spot_size_inv_pad = float4(s_inv.x, s_inv.y, sh_rad, 0.0f);
     }
     rec.link_mask_pad = uint4(light.shadow_set_membership.x, light.shadow_set_membership.y, 0u, 0u);
     rec.receiver_rect = rect;
-    max_w = std::max(max_w, capture_tint ? tint_capture->extent.x : rect.z);
-    max_h = std::max(max_h, capture_tint ? tint_capture->extent.y : rect.w);
+    max_w = std::max(max_w, rect.z);
+    max_h = std::max(max_h, rect.w);
     active_lights.append(rec);
   }
   if (active_lights.is_empty() || max_w <= 0 || max_h <= 0) {
@@ -7460,14 +9942,20 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   ensure_active_mat_textures();
   data_buf_.push_update();
 
-  gpu::Texture *prepass_normal = (from_prepass && !inst_.pipelines.has_raycast) ?
+  const bool prepass_normal_complete = !inst_.pipelines.has_raycast ||
+                                       !inst_.pipelines.deferred.has_raycast_hidden_prepass();
+  gpu::Texture *prepass_normal = (from_prepass && prepass_normal_complete) ?
                                      inst_.render_buffers.prepass_normal_tx.gpu_texture() :
                                      nullptr;
   const int receiver_source = hit_receiver ? 3 : (!from_prepass ? 0 : (prepass_normal ? 1 : 2));
   const SceneEEVEE &options = inst_.scene->eevee;
   const float saturation = enabled_ ? 1.0f : options.hardware_raytracing_shadow_color_intensity;
   const float transparency = enabled_ ? 1.0f : options.hardware_raytracing_shadow_transparency;
-  const int sample_count = clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
+  const bool nav_throttle = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                            (inst_.is_navigating || inst_.is_transforming);
+  /* Reduce samples while navigating, keeping visibility through layered casters stable. */
+  const int sample_count = nav_throttle ? 1 :
+                                          clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
   const bool write_overlap = request_overlap && overlap_tx != nullptr;
   const char *soft_term_env = std::getenv("BLENDER_EEVEE_HWRT_SOFT_TERMINATOR");
   const bool soft_term_requested =
@@ -7489,7 +9977,6 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                          (has_transparent_shadows_ ? (1u << 4u) : 0u) |
                          (allow_soft_terminator ? (1u << 5u) : 0u) |
                          (use_receiver_mask ? (1u << 6u) : 0u) |
-                         (capture_tint ? (1u << 7u) : 0u) |
                          ((receiver_mask_tx != nullptr && !hit_receiver) ? (1u << 8u) : 0u);
 
   PTShadowPassHeader hdr = {};
@@ -7502,26 +9989,12 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
                       opt_flags,
                       data_buf_.instance_count,
                       data_buf_.primitive_count);
-  if (capture_tint) {
-    hdr.tint_rect = int4(tint_capture->offset, tint_capture->extent);
-    hdr.tint_params = uint4(uint(tint_capture->hit_capacity),
-                            tint_capture->indirect_bounds != nullptr ? 1u : 0u,
-                            uint(std::max(1, tint_capture->samples)),
-                            0u);
-  }
-  else {
-    hdr.tint_rect = int4(0);
-    hdr.tint_params = uint4(0u);
-  }
 
   gpu::StorageBuf *world_sun_buf = inst_.lights.culled_lights_for_shadows();
-  gpu::StorageBuf *surf_buf = (enabled_ && surface_samples_.size() > 0) ?
-                                  static_cast<gpu::StorageBuf *>(surface_samples_) :
-                                  static_cast<gpu::StorageBuf *>(pt_forward_dummy_surf_buf_);
   gpu::StorageBuf *dummy_u32 = pt_forward_dummy_u32_buf_;
-  gpu::StorageBuf *bounds_buf = (capture_tint && tint_capture->indirect_bounds != nullptr) ?
-                                    tint_capture->indirect_bounds :
-                                    dummy_u32;
+  gpu::StorageBuf *curve_buf = (curve_seg_buf_.size() > 0) ?
+                                   static_cast<gpu::StorageBuf *>(curve_seg_buf_) :
+                                   dummy_u32;
 
   gpu::RTDispatchBindings b;
   b.tlas = tlas_.get();
@@ -7535,26 +10008,34 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
       dummy_u32, /* inline shadow lights (binding 7) */
       tri_aux_buf_,
       world_sun_buf ? world_sun_buf : dummy_u32,
-      bounds_buf,
-      static_cast<gpu::StorageBuf *>(shadow_replay_map_),
+      dummy_u32, /* unused slot (binding 10) */
+      dummy_u32, /* unused slot (binding 11) */
       dummy_u32,
-      capture_tint ? tint_capture->hits : dummy_u32,
+      dummy_u32, /* unused slot (binding 13) */
       dummy_u32,
-      capture_tint ? tint_capture->count : dummy_u32,
-      capture_tint ? tint_capture->rays : dummy_u32,
-      dummy_u32,
-      dummy_u32,
+      dummy_u32, /* unused slot (binding 15) */
+      dummy_u32, /* unused slot (binding 32) */
       dummy_u32,
       dummy_u32,
-      surf_buf,
+      dummy_u32,
+      dummy_u32,
+      surface_samples_,
+      dummy_u32, /* 20 -> binding 49 */
+      dummy_u32, /* 21 -> binding 50 */
+      dummy_u32, /* 22 -> binding 51 */
+      dummy_u32, /* 23 -> binding 52 */
+      dummy_u32, /* 24 -> binding 53 */
+      dummy_u32, /* 25 -> binding 54 */
+      dummy_u32, /* 26 -> binding 55 */
+      curve_buf, /* 27 -> binding 56 */
   };
   b.inline_ssbos.append({4u, &hdr, sizeof(hdr)});
   if (!active_lights.is_empty()) {
     b.inline_ssbos.append(
         {5u, active_lights.data(), size_t(active_lights.size()) * sizeof(PTShadowLightRecord)});
   }
-  /* Only bindings 13, 15, and 32 are written in pt_hardware_shadows.slang; bindings 6 & 7 are RO. */
-  b.rw_ssbo_binding_mask = (1ULL << 13u) | (1ULL << 15u) | (1ULL << 32u);
+  /* All SSBO bindings are read-only now that legacy shadow tint capture is removed. */
+  b.rw_ssbo_binding_mask = 0ULL;
   b.samplers = {
       hit_receiver ? hit_world_pos_tx :
                      (depth_tx ? depth_tx : pt_shadow_dummy_2d_tx_.gpu_texture()),

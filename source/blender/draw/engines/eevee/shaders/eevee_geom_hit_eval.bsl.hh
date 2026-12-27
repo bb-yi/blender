@@ -44,31 +44,4 @@ struct PTSurfaceVertexResources {
                         0.0f, 1.0f);
 }
 
-struct ShadowTintInterp {
-  [[flat]] uint hit_index;
-  [[smooth]] float2 footprint;
-};
-
-struct ShadowTintVertexResources {
-  [[storage(12, read)]] const uint (&shadow_tint_order)[];
-  [[push_constant]] int2 shadow_tint_grid;
-  [[push_constant]] bool shadow_tint_direct_order;
-};
-
-[[vertex]] void geom_shadow_tint([[resource_table]] const ShadowTintVertexResources &srt,
-                                 [[vertex_id]] const int vertex_id,
-                                 [[out]] ShadowTintInterp &interp,
-                                 [[position]] float4 &out_position)
-{
-  uint index = uint(vertex_id) / 3u;
-  uint corner = uint(vertex_id) % 3u;
-  interp.hit_index = srt.shadow_tint_direct_order ? index : srt.shadow_tint_order[index];
-  const uint2 grid = uint2(srt.shadow_tint_grid);
-  float2 texel = float2(index % grid.x, (index / grid.x) % grid.y);
-  /* The proxy covers one pixel center, even where the grid is reused for later records. */
-  const float2 corner_offset = float2(corner == 1u ? 1.5f : 0.0f, corner == 2u ? 1.5f : 0.0f);
-  interp.footprint = corner_offset - 0.5f;
-  out_position = float4((texel + corner_offset) * (2.0f / float2(grid)) - 1.0f, 0.0f, 1.0f);
-}
-
 }  // namespace eevee

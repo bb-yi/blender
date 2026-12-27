@@ -358,11 +358,7 @@ float2 render_info_samples()
 
 float3 coordinate_incoming(KernelGlobals &kg, const ShadingData &sd, float3 P)
 {
-#ifdef MAT_SHADOW_TINT
-  return safe_normalize(sd.hit_view_origin - P);
-#else
   return kg.view_matrices_get(sd).world_incident_vector(P);
-#endif
 }
 
 float3 lightprobe_world_sample(KernelGlobals &kg, ShadingData &sd, float3 L, float lod)
@@ -978,10 +974,28 @@ Closure closure_eval(KernelGlobals & /*kg*/,
   return Closure(0);
 }
 
-Closure closure_eval(KernelGlobals & /*kg*/, ShadingData & /*sd*/, ClosureHair /*hair*/)
+Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureHair hair)
 {
-  /* TODO */
-  return Closure(0);
+  ClosureDiffuse diffuse;
+  diffuse.color = hair.color;
+  diffuse.N = sd.N;
+  if (kg.pipe.is_curves) [[static_branch]] {
+    constexpr uint mask = DRAW_CONTEXT_PATH_TRACING | DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE |
+                          DRAW_CONTEXT_SPHERE_PROBE_CAPTURE | DRAW_CONTEXT_PLANAR_PROBE_CAPTURE;
+    if ((kg.uniforms.pipeline_buf.draw_context & mask) == DRAW_CONTEXT_PATH_TRACING) {
+      /* Keep the selected lobe's parameters with it through reservoir sampling. */
+      ClosureUndetermined cl;
+      closure_base_copy(cl, diffuse);
+      cl.N = sd.curve_N;
+      /* The raster normal follows the cylinder, while curve_N points toward the viewer
+       * in its cross section. Their cosine is Chiang's cos(gamma_o). */
+      cl.data = float4(saturate(hair.roughness.y), max(hair.ior, 1.001f),
+                       saturate(dot(sd.N, sd.curve_N)), 1.0f);
+      closure_select_diffuse(kg, sd, cl);
+      return Closure(0);
+    }
+  }
+  return closure_eval(kg, sd, diffuse);
 }
 
 /* Glass BSDF. */
@@ -2148,11 +2162,6 @@ void output_aov(KernelGlobals &kg,
                 float3 source_material)
 {
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
-  if (kg.pipe.use_material_shadow_query) [[static_branch]] {
-    if (kg.material_shadow.material_shadow_phase == 1) {
-      return;
-    }
-  }
   if (kg.pipe.use_aov_output) [[static_branch]] {
 #ifdef MAT_FILTER
   /* Filter passes render at a potentially reduced pass extent, but the render-pass buffers

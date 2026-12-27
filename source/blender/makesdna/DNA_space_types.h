@@ -203,7 +203,8 @@ struct SpaceOutliner {
   eSpaceOutliner_LibOverrideViewMode lib_override_view_mode = SO_LIB_OVERRIDE_VIEW_PROPERTIES;
   eSpaceOutliner_StoreFlag storeflag = {};
   eSpaceOutliner_Search_Flags search_flags = {};
-  char _pad[6] = {};
+  char eevee_performance_view = 0; /* 0: Runtime, 1: Compile, 2: Materials */
+  char _pad[5] = {};
 
   /** Selection syncing flag (#WM_OUTLINER_SYNC_SELECT_FROM_OBJECT and similar flags). */
   char sync_select_dirty = 0;

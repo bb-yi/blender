@@ -3032,6 +3032,10 @@ struct SceneEEVEE {
   int pathtracing_viewport_samples = 16;
   int pathtracing_render_samples = 16;
   int pathtracing_samples_per_pixel = 1;
+
+  /* Cycles alignment toggle (8-byte aligned tail). */
+  char pathtracing_cycles_alignment = 1; /* 0=Legacy, 1=Cycles-Aligned BSDF/Shadow/Terminator */
+  char _pad_pathtracing_align[7] = {};
 };
 
 struct SceneGpencil {

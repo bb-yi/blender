@@ -29,20 +29,68 @@
 #define PT_MAT_FLAG_PSD_EXCLUDE (1u << 16u)
 #define PT_MAT_FLAG_BLOCK_MV (1u << 17u)
 #define PT_MAT_FLAG_SSS_LEGACY (1u << 18u)
-#ifndef PT_MAT_FLAG_SHADOW_REPLAY_TINT
-#  define PT_MAT_FLAG_SHADOW_REPLAY_TINT (1u << 21u)
-#endif
-#ifndef PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA
-#  define PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA (1u << 22u)
+#ifndef PT_MAT_FLAG_SHADOW_THIN_WALLED
+#  define PT_MAT_FLAG_SHADOW_THIN_WALLED (1u << 19u)
 #endif
 #ifndef PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA
 #  define PT_MAT_FLAG_SHADOW_RAYCAST_ONLY_ALPHA (1u << 23u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP
+#  define PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP (1u << 24u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_BACKFACE_SKIP
+#  define PT_MAT_FLAG_SHADOW_BACKFACE_SKIP (1u << 25u)
+#endif
+#ifndef PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP
+#  define PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP (1u << 26u)
+#endif
+#ifndef PT_MAT_FLAG_TRANSPARENT_DIFFUSE
+#  define PT_MAT_FLAG_TRANSPARENT_DIFFUSE (1u << 27u)
+#endif
+#ifndef PT_MAT_FLAG_TRANSPARENT_GLOSSY
+#  define PT_MAT_FLAG_TRANSPARENT_GLOSSY (1u << 28u)
+#endif
+#ifndef PT_MAT_FLAG_TRANSPARENT_TRANSMISSION
+#  define PT_MAT_FLAG_TRANSPARENT_TRANSMISSION (1u << 29u)
 #endif
 #ifndef PT_RAY_RAYCAST
 #  define PT_RAY_RAYCAST (1u << 7u)
 #endif
 #ifndef PT_INST_FLAG_SHADOW_SHELL
 #  define PT_INST_FLAG_SHADOW_SHELL (1u << 10u)
+#endif
+#ifndef PT_INST_FLAG_CURVES
+#  define PT_INST_FLAG_CURVES (1u << 11u)
+#endif
+#ifndef PT_INST_FLAG_CURVES_2PLANE
+#  define PT_INST_FLAG_CURVES_2PLANE (1u << 12u)
+#endif
+#ifndef PT_SURFACE_COLOR
+#  define PT_SURFACE_COLOR (1u << 0u)
+#endif
+#ifndef PT_SURFACE_EMISSION
+#  define PT_SURFACE_EMISSION (1u << 1u)
+#endif
+#ifndef PT_SURFACE_ROUGHNESS
+#  define PT_SURFACE_ROUGHNESS (1u << 2u)
+#endif
+#ifndef PT_SURFACE_METALLIC
+#  define PT_SURFACE_METALLIC (1u << 3u)
+#endif
+#ifndef PT_SURFACE_TRANSMISSION
+#  define PT_SURFACE_TRANSMISSION (1u << 4u)
+#endif
+#ifndef PT_SURFACE_ALPHA
+#  define PT_SURFACE_ALPHA (1u << 5u)
+#endif
+#ifndef PT_SURFACE_TWO_SIDED
+#  define PT_SURFACE_TWO_SIDED (1u << 6u)
+#endif
+#ifndef PT_SURFACE_VIEW_DEPENDENT
+#  define PT_SURFACE_VIEW_DEPENDENT (1u << 7u)
+#endif
+#ifndef PT_SURFACE_PER_OBJECT
+#  define PT_SURFACE_PER_OBJECT (1u << 8u)
 #endif
 
 /* PathTracingData::pad0 标志位（低位保留给 debug_flags）。 */
@@ -77,8 +125,17 @@
 #define PT_DATA_FLAG2_HAS_SHADOW_CATCHER (1u << 2u)
 #define PT_DATA_FLAG2_HAS_LIGHT_LINKING (1u << 3u)
 #define PT_DATA_FLAG2_REFERENCE_PRESET (1u << 4u)
+#define PT_DATA_FLAG2_FINAL_RENDER (1u << 5u)
+#define PT_DATA_FLAG2_GPU_FROXEL_VOLUME (1u << 6u)
+#define PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY (1u << 7u)
+#define PT_DATA_FLAG2_NAVIGATING (1u << 8u)
+#define PT_DATA_FLAG2_VOLUMETRIC_SHADOWS (1u << 9u)
+#define PT_DATA_FLAG2_CYCLES_ALIGNMENT (1u << 10u)
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
+#define PT_VDB_FLAG_EMIT_CAMERA_ONLY (1u << 1u)
+#define PT_VDB_FLAG_HIDE_CAMERA (1u << 2u)
+#define PT_VOL_FLAG_HIDE_CAMERA (1u << 0u)
 
 #define PT_SHARC_CAPACITY (1u << 20u)    /* 1,048,576 slots (~80MB VRAM) */
 #define PT_SHARC_KEY_EMPTY 0u
@@ -102,7 +159,7 @@
 
 #define PT_BVH_ROOT_INVALID 0xFFFFFFFFu
 #define PT_MAX_ENUM_UNSHADOWED_LIGHTS 64u
-#define PT_MAX_ENUM_SHADOWED_LIGHTS 24u
+#define PT_MAX_ENUM_SHADOWED_LIGHTS 4u
 
 #ifndef GPU_SHADER
 namespace blender::eevee {
@@ -155,7 +212,7 @@ struct [[host_shared]] PathTracingData {
   float4 sharc_auto_params;  /* x = auto_scene_scale, y = has_env_cdf (1/0), z = 64, w = 32 */
   float4 regir_center_cell;  /* xyz = world-snapped onion origin, w = cell_size */
   float4 regir_onion_factors;/* x = numLayerGroups, y = cubicRootFactor, z = linearFactor, w = samplingJitter */
-  uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = reserved (0), w = reserved (0) */
+  uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = clamp_vol_direct_bits, w = clamp_vol_indirect_bits */
   float4 vol_lpv_min_voxel;  /* xyz = LPV 世界原点(按体素对齐), w = lpv_voxel_size */
   uint4  vol_lpv_dims_count; /* xyz = LPV 分辨率 (64,64,64), w = vdb_grid_count (>0 才走 VDB 路径) */
   float4 vol_atlas_inv_size; /* xyz = 1.0 / brick_atlas_tex_dims, w = 10.0 */
@@ -165,6 +222,9 @@ struct [[host_shared]] PathTracingData {
   uint4  light_domain_counts;/* x=local_unshadowed, y=local_shadowed, z=surface_local_analytic, w=rr_sparse_mode (0=dense) */
   float4 light_bvh_fluxes;   /* x=primary_ris_flux, y=all_surface_flux, z=mesh_flux, w=regir_flux */
   float4 camera_pos_pad;     /* xyz=true main_view.location(), w=0 */
+  float4x4 froxel_winmat_finite;
+  float4 froxel_depth_params; /* x=depth_near, y=depth_far, z=depth_distribution, w=is_persp(1/0) */
+  float4 froxel_info;         /* x=anisotropy_g, y=emission_z_scale, z=max_dist, w=froxel_slices */
 };
 
 struct [[host_shared]] PTShadowPassHeader {
@@ -172,9 +232,7 @@ struct [[host_shared]] PTShadowPassHeader {
   float4x4 wininv;
   int4 resolution_receiver;   /* xy = extent, z = receiver_source (0=gbuf,1=prepass,2=prepass_smooth,3=hit_receiver), w = light_count */
   float4 shadow_params;       /* x = sample_count, y = color_intensity, z = shadow_transparency, w = max_cutoff */
-  uint4 options;              /* x = sample_index, y = flags (bit0=classify, bit1=overlap, bit2=use_receiver_surface_depth, bit3=has_position_fetch, bit4=has_transparent_shadows, bit5=soft_terminator, bit6=receiver_mask, bit7=capture_tint), z = instance_count, w = primitive_count */
-  int4 tint_rect;             /* xy = offset, zw = size */
-  uint4 tint_params;          /* x = hit_capacity, y = use_indirect_bounds, z = replay_samples, w = pad */
+  uint4 options;              /* x = sample_index, y = flags (bit0=classify, bit1=overlap, bit2=use_receiver_surface_depth, bit3=has_position_fetch, bit4=has_transparent_shadows, bit5=soft_terminator, bit6=receiver_mask, bit8=layer_mask), z = instance_count, w = primitive_count */
 };
 
 struct [[host_shared]] PTShadowLightRecord {
@@ -185,6 +243,8 @@ struct [[host_shared]] PTShadowLightRecord {
   float4 x_axis_size_x;       /* xyz = light x_axis, w = area_size_x */
   float4 y_axis_size_y;       /* xyz = light y_axis, w = area_size_y */
   float4 shadow_offset_infl;  /* xyz = local shadow_offset, w = influence_radius */
+  float4 z_axis_spot_tan;     /* xyz = normalized light z_axis, w = spot_tan (<= 0 for non-spot) */
+  float4 spot_size_inv_pad;   /* xy = spot_size_inv, z = shape_radius, w = 0 */
 };
 
 struct [[host_shared]] EnvAliasRecord {
@@ -206,10 +266,10 @@ struct [[host_shared]] InstanceRecord {
   uint blocker_shadow_set; /* [0..7]=blocker_shadow_set, [8..15]=receiver_light_set, [16]=world_env_disabled */
   uint emissive_end; /* Exclusive primitive limit for the mesh light sampler. */
   uint2 emissive_excluded_light_sets;
-  uint2 _pad_emissive_link;
+  uint2 _pad_emissive_link; /* Hardware raycast source ID and shadow triangle attribute offset. */
 };
 
-/* Pack four unit normals as octahedral SNORM16x2 to keep PrimitiveRecord in two 16-byte rows.
+/* Pack the normals and tangent as octahedral SNORM16x2 to keep PrimitiveRecord in two 16-byte rows.
  * Match the StructuredBuffer layout in pt_trace_core.slangh. */
 struct [[host_shared]] PrimitiveRecord {
   uint normal_packed;
@@ -220,21 +280,27 @@ struct [[host_shared]] PrimitiveRecord {
   /* Triangle indices are non-negative ints. Bit 31 marks a negative tangent frame. */
   uint material_triangle_and_sign;
   uint normal2_packed;
-  float tangent_z;
+  uint tangent_packed;
 };
 
 struct [[host_shared]] TriAuxRecord {
   float2 uv0;
   float2 uv1;
   float2 uv2;
-  float2 tangent_xy; /* See PrimitiveRecord for Z and handedness. */
+};
+
+struct [[host_shared]] CurveSegRecord {
+  uint tangent_packed; /* Octahedral SNORM16x2 unit tangent */
+  uint uv_packed;      /* packHalf2x16(u_start, u_end) along strand [0..1] */
+  uint material_id;    /* material slot index (0 for curves) */
+  uint flags_radius;   /* low 16 = half-float radius, high 16 = flags */
 };
 
 struct [[host_shared]] MaterialRecord {
   float4 base_color;     /* rgb = base color, a = alpha */
   float4 params;         /* x = roughness, y = metallic, z = transmission, w = ior */
-  float4 emission;       /* rgb = emission radiance, a = diffuse_roughness */
-  float4 extra_params;   /* x = coat_weight, y = coat_roughness, z = specular_ior_level, w = alpha */
+  float4 emission;       /* rgb = emission, a = diffuse roughness or Chiang hair weight */
+  float4 extra_params;   /* x = coat weight, y = coat or hair radial roughness, z = specular IOR level, w = alpha */
   float4 specular_tint;  /* rgb = specular_tint, a = anisotropic */
   float4 coat_tint;      /* rgb = coat_tint, a = coat_ior */
   float4 sheen_params;   /* rgb = sheen_tint, a = sheen_weight */
@@ -250,6 +316,7 @@ struct [[host_shared]] MaterialRecord {
   float tex_uv_rot;
   float sss_anisotropy;
   uint4 surface_grid; /* Offset, samples per edge, evaluated channels, proposal luminance bits. */
+  float4 ray_length_fade; /* x=from_min, y=from_max, z=to_min, w=to_max; inactive when y <= x || y <= 0. */
 };
 
 struct [[host_shared]] SharcSlot {

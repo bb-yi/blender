@@ -41,6 +41,10 @@ void node_bsdf_metallic(float4 base_color,
                         ShadingData &sd,
                         Closure &result)
 {
+  if (weight <= 1e-5f) {
+    result = CLOSURE_DEFAULT;
+    return;
+  }
   float3 F0 = base_color.rgb;
   float3 F82 = edge_tint.rgb;
   if (use_complex_ior != 0.0f) {

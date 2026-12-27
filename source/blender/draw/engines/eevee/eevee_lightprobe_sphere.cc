@@ -153,7 +153,7 @@ void SphereProbeModule::end_sync()
       /* Last minute tagging. */
       probe.do_render = true;
     }
-    if (probe.do_render) {
+    if (probe.do_render && !instance_.path_tracing.pipeline_pending()) {
       /* Tag the next redraw to warm up the probe pipeline.
        * Keep doing this until there is no update.
        * This avoids stuttering when moving a light-probe. */

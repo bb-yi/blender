@@ -362,6 +362,7 @@ struct ClosureHair {
   packed_float3 T;
   float offset;
   packed_float2 roughness;
+  float ior;
 };
 
 struct ClosureVolumeScatter {

@@ -38,6 +38,9 @@ ClosureUndetermined unpack_closure(ClosurePacking cl_in)
   cl.N = cl_in.N;
   /* Some closures require additional unpacking. */
   switch (cl_in.mode) {
+    case GBUF_HAIR:
+        cl.data = float4(cl_in.data1.x, gbuffer::ior_unpack(cl_in.data1.y), cl_in.data1.z, 1.0f);
+      break;
     case GBUF_REFLECTION:
       gbuffer::Reflection::unpack_additional(cl, cl_in.data1);
       break;

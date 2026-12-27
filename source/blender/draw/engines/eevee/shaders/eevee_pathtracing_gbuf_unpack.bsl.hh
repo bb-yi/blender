@@ -12,6 +12,10 @@
 
 namespace eevee::pathtracing {
 
+/* Mirror eevee_pathtracing_ray_flags.h (BSL preprocessor does not track .h files). */
+static constexpr uint PT_RAY_CAMERA_MASK = 0x04u;
+static constexpr uint PT_INST_FLAG_HOLDOUT_MASK = (1u << 9u);
+
 uint unpack_regir_hash(uint x)
 {
   x ^= x >> 16u;
@@ -103,17 +107,13 @@ struct UnpackResources {
       }
     }
     if (any_geo) {
-      float t_q_min = 1e-4f;
-      float t_q_max = 1.0e20f;
-      if (is_refraction_layer) {
-        const float tol_r = view.is_perspective() ? max(0.015f, max_t * 0.005f) :
-                                                    max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
-        t_q_min = max(1e-4f, min_t - tol_r);
-        t_q_max = max_t + tol_r;
-      }
+      const float tol_r = view.is_perspective() ? max(0.015f, max_t * 0.005f) :
+                                                  max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+      float t_q_min = max(1e-4f, min_t - tol_r);
+      float t_q_max = max_t + tol_r;
       if (t_q_min < t_q_max) {
         rayQuery sq;
-        rayQueryInitialize(sq, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro, t_q_min, ray_dir_trace, t_q_max);
+        rayQueryInitialize(sq, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, t_q_min, ray_dir_trace, t_q_max);
         while (rayQueryProceed(sq)) {
         }
         if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
@@ -162,8 +162,11 @@ struct UnpackResources {
 
   const bool has_trans_objs =
       !is_refraction_layer &&
-      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u);
-  const bool raster_sky = (raw_d <= 0.0f || gbuf.header.is_empty());
+      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) &&
+      ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_NPR_COMPONENTS)) ==
+       0u);
+  const bool raster_holdout = (raw_d > 0.0f) && gbuf.header.is_empty();
+  const bool raster_sky = (raw_d <= 0.0f) || raster_holdout;
   if (raster_sky) {
     if (is_refraction_layer) {
       imageStore(srt.out_pos_t_img, px, float4(0.0f, 0.0f, 0.0f, -1.0f));
@@ -177,26 +180,37 @@ struct UnpackResources {
       return;
     }
     /* Dithered alpha can leave the raster sample empty. Recover foreground
-     * transparent geometry with the exact trace ray instead of falling back to sky. */
-    if (has_trans_objs) {
+     * transparent geometry with the exact trace ray instead of falling back to sky.
+     * Holdout pixels have valid depth and must never recover geometry or leak sky. */
+    const bool recover_from_sky = has_trans_objs && !raster_holdout;
+    if (recover_from_sky) {
       rayQuery tq;
       rayQueryInitialize(
-          tq, srt.scene_as, gpu_RayFlagsNone, 0x02u, ro, 1e-4f, ray_dir_trace, 1.0e20f);
+          tq, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, 1e-4f, ray_dir_trace, 1.0e20f);
       while (rayQueryProceed(tq)) {
       }
       if (rayQueryGetIntersectionType(tq, true) != gpu_RayQueryCommittedIntersectionNone) {
-        has_pre_hit = true;
-        const float qt_tr = rayQueryGetIntersectionT(tq, true);
-        pre_wp = ro + ray_dir_trace * qt_tr;
-        pre_hit_t = qt_tr;
-        pre_inst_id = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
-        pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(tq, true);
+        const uint cand_inst = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
+        if (cand_inst < srt.pathtracing_data.instance_count &&
+            (srt.instance_buf[cand_inst].visibility_mask & 0x02u) != 0u &&
+            (srt.instance_buf[cand_inst].visibility_mask & PT_INST_FLAG_HOLDOUT_MASK) == 0u)
+        {
+          has_pre_hit = true;
+          const float qt_tr = rayQueryGetIntersectionT(tq, true);
+          pre_wp = ro + ray_dir_trace * qt_tr;
+          pre_hit_t = qt_tr;
+          pre_inst_id = cand_inst;
+          pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(tq, true);
+        }
+        else {
+          has_pre_hit = false;
+        }
       }
       else {
         has_pre_hit = false;
       }
     }
-    if (!has_trans_objs || !has_pre_hit) {
+    if (!recover_from_sky || !has_pre_hit) {
     const float3 far_wp = view.point_screen_to_world(float3(uv_trace, 1.0f));
     const float3 sky_dir = (length(far_wp - ro) > 1e-6f) ? normalize(far_wp - ro) :
                                                            float3(0.0f, 0.0f, -1.0f);
@@ -216,7 +230,7 @@ struct UnpackResources {
     imageStore(srt.out_norm_rough_img, px, float4(0.0f, 0.0f, 1.0f, 1.0f));
     imageStore(srt.out_diff_img, px, float4(0.0f));
     imageStore(srt.out_spec_img, px, float4(0.0f));
-    imageStore(srt.out_emis_trans_img, px, float4(sky_or_em, 0.0f));
+    imageStore(srt.out_emis_trans_img, px, float4(raster_holdout ? float3(0.0f) : sky_or_em, 0.0f));
     imageStore(srt.out_motion_img, px, float4(sky_mv, 0.0f, 1.0e10f));
     imageStore(srt.out_trans_img, px, float4(0.0f));
     imageStore(srt.out_hist_age_img, px, float4(0.0f));
@@ -258,12 +272,12 @@ struct UnpackResources {
      * viewport clip range, not on distance to the subject. */
     const float tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
                                               max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
-    const float t_cur = has_trans_objs ? 1e-4f : max(0.0f, t_approx - tol);
+    const float t_cur = max(0.0f, t_approx - tol);
     const float t_max_q = t_approx + tol;
     if (t_cur < t_max_q) {
       rayQuery snap_q;
       rayQueryInitialize(
-          snap_q, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro_snap, t_cur, ray_dir, t_max_q);
+          snap_q, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro_snap, t_cur, ray_dir, t_max_q);
       while (rayQueryProceed(snap_q)) {
       }
       if (rayQueryGetIntersectionType(snap_q, true) != gpu_RayQueryCommittedIntersectionNone) {
@@ -277,14 +291,37 @@ struct UnpackResources {
   }
   const float snap_tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
                                                  max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
-  const bool recovered_trans = raster_sky || (has_trans_objs && (hit_t + snap_tol < t_approx));
+  bool has_fg_trans_in_front = false;
+  if (!raster_sky && has_trans_objs && (t_approx - snap_tol) > 1e-4f) {
+    rayQuery fg_q;
+    rayQueryInitialize(fg_q,
+                       srt.scene_as,
+                       gpu_RayFlagsNone,
+                       0x04u,
+                       ro_snap,
+                       1e-4f,
+                       ray_dir_trace,
+                       t_approx - snap_tol);
+    while (rayQueryProceed(fg_q)) {
+    }
+    if (rayQueryGetIntersectionType(fg_q, true) != gpu_RayQueryCommittedIntersectionNone) {
+      const uint fg_inst = rayQueryGetIntersectionInstanceCustomIndex(fg_q, true);
+      if (fg_inst < srt.pathtracing_data.instance_count &&
+          (srt.instance_buf[fg_inst].visibility_mask & 0x02u) != 0u &&
+          (srt.instance_buf[fg_inst].visibility_mask & PT_INST_FLAG_HOLDOUT_MASK) == 0u)
+      {
+        has_fg_trans_in_front = true;
+      }
+    }
+  }
+  const bool recovered_trans = raster_sky;
   const bool has_vel = !recovered_trans && allow_obj_mv && (vp.x != VELOCITY_INVALID) &&
                        !isnan(vp.x) && !isnan(vp.y);
-  const float vz = (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f)).z;
 
   float3 diff_col = float3(0.0f);
   float3 sss_radius = float3(0.0f);
   float sss_energy = 0.0f;
+  uint hair_params = 0u;
   float3 spec_col = float3(0.0f);
   float3 trans_col = float3(0.0f);
   float3 n_out = recovered_trans ? -ray_dir_trace : float3(0.0f, 0.0f, 1.0f);
@@ -341,6 +378,12 @@ struct UnpackResources {
       }
       if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
         diff_col += cl.color;
+        if (cl.type == CLOSURE_BSDF_DIFFUSE_ID && cl.data.w > 0.0f) {
+          /* Reuse the existing primary record. Keep the IOR in half precision and
+           * the two bounded parameters in the low bytes. */
+          hair_params = packHalf2x16(float2(0.0f, cl.data.y)) |
+                        uint(round(cl.data.x * 255.0f)) | (uint(round(cl.data.z * 255.0f)) << 8u);
+        }
         if (cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
           sss_radius = cl.data.rgb;
           sss_energy += reduce_add(cl.color);
@@ -378,6 +421,17 @@ struct UnpackResources {
       }
     }
   }
+  /* A coarse ray proxy can place a mesh behind the strand within the snap tolerance.
+   * Never inherit its motion, normals or material flags on a rasterized hair pixel. */
+  if (hair_params != 0u && snapped_inst_id < srt.pathtracing_data.instance_count &&
+      (srt.instance_buf[snapped_inst_id].visibility_mask & PT_INST_FLAG_CURVES) == 0u)
+  {
+    wp = wp_approx;
+    hit_t = t_approx;
+    snapped_inst_id = 0xFFFFFFFFu;
+    snapped_prim_idx = 0xFFFFFFFFu;
+  }
+  const float vz = (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f)).z;
   const bool npr_skip_direct =
       ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u) &&
       ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) &&
@@ -400,6 +454,9 @@ struct UnpackResources {
   }
   if (recovered_trans) {
     npr_pixel_flags |= 16u;
+  }
+  if (has_fg_trans_in_front) {
+    npr_pixel_flags |= 32u;
   }
   const float r_spec = has_spec ? (r_spec_sum / max(w_spec_sum, 1e-5f)) : 1.0f;
   const float r_out = has_trans ? (has_spec ? min(r_spec, r_trans) : r_trans) : r_spec;
@@ -492,7 +549,8 @@ struct UnpackResources {
   }
   imageStore(srt.out_hist_age_img, px, float4(hist_age, 0.0f, 0.0f, 0.0f));
   PrimarySurfaceRecord hit_ps;
-  hit_ps.disocc_age_flags_pad = float4(prev_disoccluded, hist_age, float(npr_pixel_flags), 0.0f);
+  hit_ps.disocc_age_flags_pad = float4(
+      prev_disoccluded, hist_age, float(npr_pixel_flags), uintBitsToFloat(hair_params));
   /* EEVEE expresses Random Walk radii in Burley units. Undo the 4*pi scale before
    * sampling path lengths. The trace stage consumes this immutable record without overwriting it. */
   hit_ps.sss_params = float4(sss_radius * (0.25f / M_PI),

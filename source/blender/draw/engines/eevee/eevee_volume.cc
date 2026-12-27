@@ -417,6 +417,15 @@ void VolumeModule::end_sync()
 
   /* Update references for bindings. */
   compute_resources_select(true);
+  const ShaderGroups required_volume_shaders =
+      VOLUME_EVAL_SHADERS | (use_hardware_shadows() ? VOLUME_HWRT_SHADERS : ShaderGroups::NONE);
+  if (!inst_.is_loaded(required_volume_shaders)) {
+    /* Avoid blocking the viewport main thread on volume shader compilation; the viewport skips
+     * rendering and redraws automatically once async static compilation completes. */
+    result.scattering_tx_ = dummy_scatter_tx_;
+    result.transmittance_tx_ = dummy_transmit_tx_;
+    return;
+  }
   properties.scattering_tx_ = prop_scattering_tx_;
   properties.extinction_tx_ = prop_extinction_tx_;
   properties.emission_tx_ = prop_emission_tx_;
@@ -485,7 +494,6 @@ void VolumeModule::end_sync()
     pass.bind_resources(inst_.volume_probes);
     if (hardware_shadows) {
       inst_.raytracing.bind_hardware_scene(pass, true);
-      inst_.raytracing.bind_hardware_shadow_replay(pass);
     }
     else {
       pass.bind_resources(inst_.shadows);
@@ -565,12 +573,31 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
                                     float2(1.0f);
   data_.main_view_extent = float2(extent);
   data_.main_view_extent_inv = 1.0f / float2(extent);
+  /* Cull froxels strictly behind opaque HiZ only when raster volume serves camera resolve
+   * directly (not when PT secondary bounce rays sample the GPU froxel volume behind walls,
+   * nor when NPR refraction / layered forward layers overwrite foreground depth before volume
+   * compute). */
+  data_.use_hiz_cull = (use_history && !inst_.path_tracing.needs_gpu_froxel_volume() &&
+                        !inst_.pipelines.deferred.has_refraction_layers() &&
+                        !inst_.pipelines.forward.layered_active() &&
+                        !inst_.camera.is_panoramic() && !data_.use_diffusion) ?
+                           1 :
+                           0;
 
   const SceneEEVEE &settings = inst_.scene->eevee;
   const CameraData &camera = inst_.camera.data_get();
   const bool custom_range = settings.flag & SCE_EEVEE_VOLUME_CUSTOM_RANGE;
   float integration_start = custom_range ? settings.volumetric_start : camera.clip_near;
   float integration_end = custom_range ? settings.volumetric_end : camera.clip_far;
+  if (inst_.path_tracing.needs_gpu_froxel_volume() && !this->use_raster_volume() &&
+      !inst_.world.has_volume() && !inst_.camera.is_panoramic())
+  {
+    const float4x4 *capture_view = use_history ? nullptr : &main_view.viewmat();
+    if (const auto bounds = inst_.pipelines.volume.object_integration_range(capture_view)) {
+      integration_start = math::max(camera.clip_near, -bounds->max);
+      integration_end = math::min(camera.clip_far, -bounds->min);
+    }
+  }
   if (!inst_.camera.is_camera_object() && inst_.camera.is_orthographic()) {
     integration_start = -integration_end;
   }

@@ -45,7 +45,7 @@ void PathTracingModule::sync_mesh_lights()
       }
       for (const int i : geometry.local_primitives.index_range()) {
         const PrimitiveRecord &prim = geometry.local_primitives[i];
-        if (prim.area > 0.0f) {
+        if (prim.area > 0.0f && prim.material_id < uint(geometry.light_triangles.size())) {
           auto &tris = geometry.light_triangles[prim.material_id];
           const double area = tris.is_empty() ? 0.0 : tris.last().cumulative_area;
           tris.append({area + prim.area, i});
@@ -54,6 +54,10 @@ void PathTracingModule::sync_mesh_lights()
     }
     double flux = 0.0;
     for (MeshLightSlot &slot : light.slots) {
+      if (slot.slot < 0 || slot.slot >= geometry.light_triangles.size()) {
+        slot.cumulative_flux = flux;
+        continue;
+      }
       const auto &tris = geometry.light_triangles[slot.slot];
       if (!tris.is_empty()) {
         flux += tris.last().cumulative_area * slot.luminance;
@@ -65,7 +69,8 @@ void PathTracingModule::sync_mesh_lights()
   }
 
   /* Divide the global cap proportionally, carrying the rounding remainder between instances. */
-  int64_t remaining = std::min<int64_t>(requested, 65536);
+  const int64_t global_emissive_cap = 65536;
+  int64_t remaining = std::min<int64_t>(requested, global_emissive_cap);
   emissive_lights_.resize(remaining);
   for (MeshLightInstance &light : mesh_light_instances_) {
     if (light.count == 0 || requested == 0) {
@@ -114,9 +119,18 @@ void PathTracingModule::sync_mesh_lights()
 void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
 {
   const uint instance_id = light.instance_id;
+  if (int(instance_id) >= instances_.size() || int(instance_id) >= instance_meshes_.size()) {
+    light.draws = 0;
+    return;
+  }
   InstanceRecord &instance = instances_[instance_id];
   const uint vis_mask = instance.visibility_mask;
-  const ObjectGeometry &geometry = geometry_.lookup(instance_meshes_[instance_id]);
+  const ObjectGeometry *geometry_ptr = geometry_.lookup_ptr(instance_meshes_[instance_id]);
+  if (geometry_ptr == nullptr || geometry_ptr->mesh == nullptr) {
+    light.draws = 0;
+    return;
+  }
+  const ObjectGeometry &geometry = *geometry_ptr;
   const Mesh &mesh = *geometry.mesh;
   const Span<float3> positions = mesh.vert_positions();
   const Span<int3> corner_tris = mesh.corner_tris();
@@ -158,6 +172,9 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
   };
   if (draws == light.count) {
     for (const MeshLightSlot &slot : light.slots) {
+      if (slot.slot < 0 || slot.slot >= geometry.light_triangles.size()) {
+        continue;
+      }
       for (const auto &tri : geometry.light_triangles[slot.slot]) {
         emit(slot, tri.index, 1.0);
       }
@@ -178,7 +195,13 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
         offset = light.slots[slot_index++].cumulative_flux;
       }
       const MeshLightSlot &slot = light.slots[slot_index];
+      if (slot.slot < 0 || slot.slot >= geometry.light_triangles.size()) {
+        continue;
+      }
       const auto &tris = geometry.light_triangles[slot.slot];
+      if (tris.is_empty() || slot.luminance <= 0.0) {
+        continue;
+      }
       const double luma = slot.luminance;
       const double area = (target - offset) / luma;
       const auto *tri = std::upper_bound(tris.begin(),
@@ -221,9 +244,9 @@ void PathTracingModule::cluster_mesh_lights(const uint inst_em_start, const uint
     }
   }
   else {
-    constexpr uint kClusterSize = 64u;
-    for (uint c_off = 0u; c_off < inst_em_count; c_off += kClusterSize) {
-      const uint cnt = std::min(kClusterSize, inst_em_count - c_off);
+    constexpr uint cluster_size = 64u;
+    for (uint c_off = 0u; c_off < inst_em_count; c_off += cluster_size) {
+      const uint cnt = std::min(cluster_size, inst_em_count - c_off);
       float3 bmin(1e30f), bmax(-1e30f), axis_sum(0.0f), em_area_sum(0.0f);
       float flux_sum = 0.0f, area_sum = 0.0f;
       for (uint k = 0u; k < cnt; k++) {

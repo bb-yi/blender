@@ -18,7 +18,9 @@
 
 #include "IMB_colormanagement.hh"
 #include "GPU_capabilities.hh"
-#include "GPU_dlss_rr.hh"
+#ifdef WITH_VULKAN_BACKEND
+#  include "GPU_dlss_rr.hh"
+#endif
 
 #include "MOV_enums.hh"
 
@@ -1949,7 +1951,11 @@ static std::string rna_SceneEEVEE_performance_string(
       if (!status.empty()) {
         return status;
       }
+#ifdef WITH_VULKAN_BACKEND
       return gpu::dlss_rr_is_supported() ? "DLSS-RR (Pending)" : "NRD (Pending)";
+#else
+      return "NRD (Pending)";
+#endif
     }
     case SceneEEVEEPerformanceString::PtActiveResScale: {
       const std::string status = scene->runtime->eevee_performance.pt_active_res_scale_get();
@@ -10068,11 +10074,22 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
 
   prop = RNA_def_property(srna, "use_performance_profiler_gpu", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 2);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "performance_profiler_viewport_pause", 2);
   RNA_def_property_ui_text(
       prop,
       "GPU Timings",
       "Collect non-blocking asynchronous Vulkan GPU timestamps in viewport and final render");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
+
+  prop = RNA_def_property(srna, "use_performance_profiler_nav_hold", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "performance_profiler_viewport_pause", 16);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "Nav Hold",
+      "Hold the latest interactive navigation snapshot in the profiler while the viewport is idle");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_update(
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
@@ -10121,8 +10138,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_boolean_default(prop, false);
   RNA_def_property_ui_text(
       prop,
-      "Show Stage List",
-      "Show the detailed per-stage timing list in the viewport overlay and profiler panels");
+      "HUD Top Stages",
+      "Show the top 5 bottleneck stages in the viewport HUD");
   RNA_def_property_update(
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
 
@@ -10131,7 +10148,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop, nullptr, "flag", SCE_EEVEE_PERFORMANCE_PROFILER_SORT_BY_TIME);
   RNA_def_property_boolean_default(prop, false);
   RNA_def_property_ui_text(
-      prop, "Sort by Time", "Sort profiler stage lists by current frame CPU cost instead of pipeline order");
+      prop, "Sort by Time", "Sort runtime stage lists by measured cost descending");
   RNA_def_property_update(
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_Scene_eevee_profiler_view_update");
 
@@ -10730,6 +10747,15 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop,
       "Paths per Sample",
       "Path tracing rays accumulated per EEVEE TAA sample (reuses GBuffer, NPR, shadows, and denoiser)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_pathtracing_cycles_alignment", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_cycles_alignment", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Cycles Alignment",
+      "Align BSDF, shadow terminator, and transmission behavior with Cycles reference");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 

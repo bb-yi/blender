@@ -13,6 +13,8 @@
 #include "GPU_shader_shared_utils.hh"
 
 #ifndef GPU_SHADER
+#  include <cstddef>
+
 namespace blender::eevee {
 #endif
 
@@ -105,35 +107,6 @@ struct [[host_shared]] RayTraceData {
   struct ScreenThicknessParameters ray_thickness;
 };
 
-/* Material shadow replay uses phases 1 and 2 for hit collection and shading. */
-#define MATERIAL_SHADOW_PHASE_RECEIVER_BOUNDS 3
-
-enum [[host_shared]] eHardwareShadowHitFlag : uint32_t {
-  SHADOW_TINT_HIT_FRONT_FACING = 1u << 0,
-  SHADOW_TINT_HIT_SELF = 1u << 1,
-};
-
-/** Dynamic transmissive hit and the constant attenuation since the preceding dynamic hit. */
-struct [[host_shared]] HardwareShadowTintHit {
-  /* Scene entry, primitive, ray index with flags in the low two bits, next hit (one-based). */
-  uint4 identity;
-  /* Barycentric coordinates, uncovered fraction, transmission scale. */
-  float4 barycentric;
-  /* World-space ray origin. */
-  float4 origin;
-  float4 before_visibility;
-  float4 before_self;
-  float4 transmission;
-};
-
-struct [[host_shared]] HardwareShadowTintRay {
-  /* First hit (one-based), effective sample count. */
-  uint4 range;
-  float4 tail_visibility;
-  float4 tail_self;
-  float4 fallback;
-};
-
 struct [[host_shared]] AOData {
   float2 pixel_size;
   float distance;
@@ -151,6 +124,9 @@ struct [[host_shared]] AOData {
 };
 
 #ifndef GPU_SHADER
+static_assert(sizeof(ScreenThicknessParameters) == 16);
+static_assert(sizeof(RayTraceData) == 256);
+static_assert(sizeof(AOData) == 48);
 }  // namespace blender::eevee
 
 namespace blender {
@@ -174,31 +150,15 @@ struct GPUHardwareRaytraceShadowAlpha {
 };
 
 static constexpr uint32_t GPU_HARDWARE_RAYTRACE_THIN_WALLED = 1u << 0;
-/** The primary shadow pass can replay the GPU material at this transmissive hit. */
-static constexpr uint32_t GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT = 1u << 8;
-static constexpr uint32_t GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA = 1u << 9;
-static constexpr uint32_t GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA = 1u << 10;
-static constexpr uint32_t GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL = 1u << 11;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_NO_SHADOW = 1u << 12;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_SHADOW_BACKFACE_SKIP = 1u << 13;
+static constexpr uint32_t GPU_HARDWARE_RAYTRACE_SHADOW_FRONTFACE_SKIP = 1u << 14;
 
 struct GPUHardwareRaytraceShadowMaterial {
-  float4 color_alpha = float4(1.0f);
-  float4 params = float4(1.0f, 0.0f, 0.0f, 1.0f); /* Roughness, metallic, transmission, IOR. */
+  float alpha = 1.0f;
   uint32_t flags = 0u;
 
   bool operator==(const GPUHardwareRaytraceShadowMaterial &) const = default;
-};
-
-struct GPUHardwareRaytraceShadowTintCapture {
-  gpu::StorageBuf *hits = nullptr;
-  gpu::StorageBuf *rays = nullptr;
-  gpu::StorageBuf *count = nullptr;
-  int2 offset = int2(0);
-  int2 extent = int2(0);
-  int samples = 1;
-  int hit_capacity = 0;
-  bool allow_batch = false;
-  gpu::StorageBuf *indirect_dispatch = nullptr;
-  gpu::StorageBuf *indirect_bounds = nullptr;
 };
 
 }  // namespace blender

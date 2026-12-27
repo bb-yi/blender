@@ -82,7 +82,11 @@ struct SurfaceForwardFragOut {
 };
 
 #if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
-bool forward_collect_receiver(LightEvalData &light_eval, float4 frag_co, ShadingData &sd, uint resource_id)
+bool forward_collect_receiver(LightEvalData &light_eval,
+                              const PipelineConstants &pipe,
+                              float4 frag_co,
+                              ShadingData &sd,
+                              uint resource_id)
 {
   if (light_eval.constants.use_hardware_forward_shadow) [[static_branch]] {
     const ForwardHardwareShadow &rt = light_eval.forward_shadow;
@@ -93,6 +97,21 @@ bool forward_collect_receiver(LightEvalData &light_eval, float4 frag_co, Shading
       uint receiver_id = 0xffffffffu;
 #  ifdef SHADOW_CASTER_CLASSIFY
       receiver_id = resource_id;
+#  endif
+#  ifdef MAT_FORWARD_CLOSURE_RECEIVER
+      /* Match forward_lighting_eval's combine. Even a fully transparent output can have
+       * a lit add shader, so opacity by itself is not a valid receiver test. */
+      bool needs_shadow = false;
+      for (uint i = 0u; i < 3; i++) [[unroll]] {
+        if (light_eval.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+          ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
+          needs_shadow = needs_shadow || cl.weight() > CLOSURE_WEIGHT_CUTOFF;
+        }
+      }
+      if (!needs_shadow) {
+        forward_receiver_index = 0xffffffffu;
+        return collect;
+      }
 #  endif
       forward_receiver_index = rt.find_receiver(int2(frag_co.xy), sd.P, sd.Ng, receiver_id, collect);
       return collect;
@@ -130,8 +149,8 @@ void surf_forward_impl([[resource_table]] KernelGlobals &kg,
   const uint resource_id = id.resource_id<1>();
   const ViewMatrices view = views.get(0);
 
-#if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER)
-  if (forward_collect_receiver(lights.inner, frag_co, sd, resource_id)) {
+#if defined(MAT_FORWARD_RECEIVER_REPLAY) && defined(GPU_FRAGMENT_SHADER) && !defined(MAT_FORWARD_CLOSURE_RECEIVER)
+  if (forward_collect_receiver(lights.inner, pipe, frag_co, sd, resource_id)) {
     gpu_discard_fragment();
     return;
   }
@@ -164,6 +183,13 @@ void surf_forward_impl([[resource_table]] KernelGlobals &kg,
 
   outline_output_reset();
   nodetree_surface(kg, sd, closure_rand);
+
+#if defined(MAT_FORWARD_CLOSURE_RECEIVER) && defined(GPU_FRAGMENT_SHADER)
+  if (forward_collect_receiver(lights.inner, pipe, frag_co, sd, resource_id)) {
+    gpu_discard_fragment();
+    return;
+  }
+#endif
 
 #ifdef MAT_OUTLINE_SHELL
   const float shell_transparency = average(sd.transmittance);

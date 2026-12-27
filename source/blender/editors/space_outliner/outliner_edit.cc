@@ -43,6 +43,8 @@
 #include "BKE_lib_remap.hh"
 #include "BKE_library.hh"
 #include "BKE_main.hh"
+
+#include "GPU_compile_telemetry.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
@@ -1946,6 +1948,26 @@ void OUTLINER_OT_show_hierarchy(wmOperatorType *ot)
   ot->poll = ED_operator_region_outliner_active;
 
   /* no undo or registry, UI option */
+}
+
+static wmOperatorStatus outliner_eevee_performance_clear_exec(bContext *C, wmOperator * /*op*/)
+{
+  gpu::compile_telemetry::clear_engine_history();
+  gpu::compile_telemetry::clear_material_history();
+  if (ScrArea *area = CTX_wm_area(C)) {
+    ED_area_tag_redraw(area);
+  }
+  WM_event_add_notifier(C, NC_SPACE | ND_SPACE_OUTLINER, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+void OUTLINER_OT_eevee_performance_clear(wmOperatorType *ot)
+{
+  ot->name = "Clear Compile History";
+  ot->idname = "OUTLINER_OT_eevee_performance_clear";
+  ot->description = "Clear recorded engine and material compilation timing history";
+  ot->exec = outliner_eevee_performance_clear_exec;
+  ot->poll = ED_operator_region_outliner_active;
 }
 
 /** \} */

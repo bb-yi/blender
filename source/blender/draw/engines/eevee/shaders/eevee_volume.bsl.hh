@@ -104,7 +104,6 @@ struct Scatter {
   [[resource_table]] LightRenderData light_data;
   [[resource_table, condition(!use_volume_hwrt)]] ShadowRenderData shadow_data;
   [[resource_table, condition(use_volume_hwrt)]] HardwareShadowScene shadow_scene;
-  [[resource_table, condition(use_volume_hwrt)]] HardwareShadowReplay shadow_replay;
   [[resource_table, condition(use_volume_light)]] LightShaderEvalData light_shader_data;
   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
 
@@ -225,9 +224,8 @@ struct LightEvalCtx {
          * volume integration and reprojection accumulate one emitter sample per light. */
         uint2 texel = uint2(froxel.xy);
         texel.y += uint(froxel.z * uni.uniform_buf.volumes.tex_size.y);
-        transmission = srt.shadow_scene.visibility_replay(
-            light, lv, is_directional, P, forward_shadow_origin(P, lv.L), 0xFFFFFFFFu, texel, 1,
-            srt.shadow_replay).rgb;
+        transmission = srt.shadow_scene.visibility(
+            light, lv, is_directional, P, forward_shadow_origin(P, lv.L), 0xFFFFFFFFu, texel, 1).rgb;
         if (hwrt_shadow_extinguished(transmission)) {
           return float3(0);
         }
@@ -302,6 +300,7 @@ namespace eevee::volume {
 [[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
 void scatter_main([[resource_table]] Scatter &srt,
                   [[resource_table]] const Uniform &uni,
+                  [[resource_table]] const HiZ &hiz,
                   [[resource_table]] const draw::View &views,
                   [[resource_table]] const Sampling &sampling,
                   [[resource_table]] UnifiedVolumeProperties &props,
@@ -340,6 +339,28 @@ void scatter_main([[resource_table]] Scatter &srt,
   }
 
   const ViewMatrices view = views.get(0);
+  if (!refine && uni.uniform_buf.volumes.use_hiz_cull != 0 && froxel.z > 0) {
+    float2 extent = uni.uniform_buf.volumes.main_view_extent;
+    float2 tile_uv = (float2(froxel.xy) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size.xy;
+    float2 pixel = min(tile_uv / uni.uniform_buf.volumes.coord_scale * extent, extent - 0.5f);
+    int bias = uni.uniform_buf.volumes.tile_size_lod;
+    int2 hiz_texel = min(int2(pixel) >> bias, textureSize(hiz.hiz_tx, bias) - 1);
+    float max_scene_depth = texelFetch(hiz.hiz_tx, hiz_texel, bias).r;
+    float z_near_u = max(0.0f, (float(froxel.z) - 1.0f) * uni.uniform_buf.volumes.inv_tex_size.z);
+    float front_view_z = volume_z_to_view_z(uni, view, z_near_u);
+    if (max_scene_depth < view.depth_view_to_screen(front_view_z)) {
+      if (detail) {
+        imageStoreFast(props.in_phase_weight_img, cell, float4(0.0f));
+        if (imageSize(props.in_phase_weight_img).z > 2 * depth) {
+          imageStoreFast(props.in_phase_weight_img, cell + int3(0, 0, 2 * depth), float4(0.0f));
+        }
+        imageStoreFast(props.in_emission_img, cell + int3(0, 0, depth), float4(0.0f));
+      }
+      imageStoreFast(srt.out_scattering_img, froxel, float4(0.0f));
+      imageStoreFast(srt.out_extinction_img, froxel, float4(0.0f));
+      return;
+    }
+  }
 
   /* Emission. */
   float3 scattering = imageLoadFast(props.in_emission_img, cell).rgb;
@@ -471,6 +492,13 @@ void scatter_main([[resource_table]] Scatter &srt,
       float3 scattering_history = texture(srt.scattering_history_tx, uvw_history).rgb;
       float3 extinction_history = texture(srt.extinction_history_tx, uvw_history).rgb;
       float opacity = uni.uniform_buf.volumes.history_opacity;
+      if (uni.uniform_buf.volumes.use_hiz_cull != 0 &&
+          reduce_max(extinction) > 1e-6f &&
+          reduce_max(extinction_history) < 0.5f * reduce_max(extinction))
+      {
+        opacity *= saturate(reduce_max(extinction_history) /
+                            max(0.5f * reduce_max(extinction), 1e-6f));
+      }
       float indirect_opacity = opacity;
       if (hybrid) {
         float change = reduce_max(abs(scattering - scattering_history));

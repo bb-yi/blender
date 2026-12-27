@@ -252,6 +252,7 @@ class Prepass {
   DRWState common_state_{};
   bool supports_motion_vectors_ = false;
   bool supports_raycast_visibility_ = false;
+  bool has_raycast_hidden_draws_ = false;
 
   /* These are never read in practice,
    * only needed for GPU API correctness without extra shader variants. */
@@ -282,6 +283,11 @@ class Prepass {
                      bool force_write_id = false);
 
   void end_sync(bool needs_receiver_normals = false, bool write_hwrt_receiver_id = false);
+
+  bool has_raycast_hidden_draws() const
+  {
+    return has_raycast_hidden_draws_;
+  }
 
   void render(View &view,
               gpu::Texture *fb_depth_tx,
@@ -707,9 +713,6 @@ class DeferredLayer : DeferredLayerBase {
  private:
   Instance &inst_;
 
-  /* Every shadow texture reader must participate in the bounds pass. */
-  bool can_bound_shadow_receivers_ = true;
-
   static constexpr int max_lighting_tile_count_ = 128 * 128;
 
   /* Evaluate all light objects contribution. */
@@ -910,6 +913,18 @@ class DeferredPipeline {
   bool has_world_surface() const
   {
     return !opaque_layer_.world_surface_prepass_ps_.is_empty();
+  }
+  bool has_raycast_hidden_prepass() const
+  {
+    if (opaque_layer_.prepass_.has_raycast_hidden_draws()) {
+      return true;
+    }
+    for (const auto &[index, layer] : refraction_layers_) {
+      if (layer->prepass_.has_raycast_hidden_draws()) {
+        return true;
+      }
+    }
+    return false;
   }
   void world_surface_sync(blender::Material *material,
                           GPUMaterial *prepass,

@@ -536,6 +536,9 @@ class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
         custom_col.prop(props, "pathtracing_viewport_samples", text="Viewport Samples")
         custom_col.prop(props, "pathtracing_render_samples", text="Render Samples")
 
+        col = layout.column(align=True)
+        col.prop(props, "use_pathtracing_cycles_alignment", text="Cycles Alignment")
+
         col = layout.column()
         col.prop(props, "pathtracing_use_rr")
         sub = col.column()
@@ -1333,15 +1336,16 @@ class RENDER_PT_eevee_performance_profiler(RenderButtonsPanel, Panel):
         eevee = context.scene.eevee
         col = layout.column(align=True)
         col.active = eevee.use_performance_profiler
-        col.prop(eevee, "use_performance_profiler_gpu", text="Async GPU Timings")
+        col.prop(eevee, "use_performance_profiler_gpu", text="GPU Timings (Vulkan)")
         sub = col.column(align=True)
         sub.active = eevee.use_performance_profiler_gpu
         sub.prop(eevee, "use_performance_profiler_gpu_strict", text="Strict GPU Barriers")
         col.separator()
+        col.prop(eevee, "use_performance_profiler_nav_hold", text="Hold Last Nav Snapshot")
         col.prop(eevee, "use_performance_profiler_pause", text="Pause Viewport")
         col.prop(eevee, "use_performance_profiler_time_sort", text="Sort by Time")
-        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample Timing")
-        col.prop(eevee, "use_performance_profiler_stage_list", text="Viewport Stage List")
+        col.prop(eevee, "use_performance_profiler_stage_list", text="HUD Top 5 Bottlenecks")
+        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample (Final Render)")
 
         avg_row = layout.row(align=True)
         avg_row.active = eevee.use_performance_profiler
@@ -1352,31 +1356,9 @@ class RENDER_PT_eevee_performance_profiler(RenderButtonsPanel, Panel):
             if summary:
                 box = layout.box()
                 bcol = box.column(align=True)
-                parts = [
-                    p.strip()
-                    .replace("Perf Draw CPU ", "CPU ")
-                    .replace(" (Complete)", " (Done)")
-                    .replace(" (In Progress)", " (Run)")
-                    .replace(" (Continuous)", " (Cont.)")
-                    for p in summary.split("|")
-                    if p.strip()
-                ]
-                # Keep Sample progress on its own line so narrow sidebars never clip it.
-                rows = []
-                buf = []
-                for p in parts:
-                    if p.startswith("Sample ") or len(buf) == 2:
-                        if buf:
-                            rows.append(" | ".join(buf))
-                            buf = []
-                    if p.startswith("Sample "):
-                        rows.append(p)
-                    else:
-                        buf.append(p)
-                if buf:
-                    rows.append(" | ".join(buf))
-                for idx, line in enumerate(rows):
-                    bcol.label(text=line, icon='TIME' if idx == 0 else 'NONE')
+                for idx, line in enumerate(summary.splitlines()):
+                    if line.strip():
+                        bcol.label(text=line.strip(), icon='TIME' if idx == 0 else 'NONE')
 
 
 class RENDER_PT_eevee_performance_viewport(RenderButtonsPanel, Panel):

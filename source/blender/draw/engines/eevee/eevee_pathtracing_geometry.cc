@@ -6,8 +6,17 @@
  * \ingroup eevee
  */
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+
+#include "BKE_mesh.hh"
+#include "BLI_bounds.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_task.hh"
+#include "BLI_time.hh"
+
+#include "GPU_vertex_format.hh"
 
 #include "eevee_instance.hh"
 #include "eevee_pathtracing.hh"
@@ -36,6 +45,111 @@ void PathTracingModule::ObjectGeometry::upload_triangles(gpu::VertBuf &vertices,
   cached_tri_count = triangle_count;
 }
 
+void PathTracingModule::ObjectGeometry::upload_indexed_triangles(gpu::IndexBuf &indices,
+                                                                 gpu::VertBuf &vertices,
+                                                                 const int triangle_count,
+                                                                 const bool allow_update)
+{
+  /* Indexed triangle buffers preserve sequential triangle order so primitive_index matches
+   * local_primitives/local_tri_aux 1:1 while cutting ribbon vertex storage by ~3x. */
+  GPU_vertbuf_use(&vertices);
+  GPU_indexbuf_use(&indices);
+  if (blas) {
+    BLI_assert(blas_allow_update);
+    BLI_assert(cached_tri_count == triangle_count);
+    blas->update(indices, vertices);
+    return;
+  }
+
+  blas_allow_update = allow_update;
+  blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingIndexedBLAS"));
+  blas->add_geometry(indices, vertices, allow_update);
+  blas->build();
+  cached_tri_count = triangle_count;
+}
+
+void PathTracingModule::upload_mesh_geometry(ObjectGeometry &geometry,
+                                            const GeometryKey &key,
+                                            const Mesh &mesh,
+                                            double *r_vertices_end)
+{
+  const Span<float3> positions = mesh.vert_positions();
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<int3> corner_tris = mesh.corner_tris();
+  const int triangle_count = int(corner_tris.size());
+  if (!geometry.blas_allow_update) {
+    const GeometryKey owner_key = static_mesh_inputs_.lookup_or_add(
+        MeshPositionKey{positions, corner_verts, corner_tris}, key);
+    if (owner_key != key) {
+      const ObjectGeometry &owner = geometry_.lookup(owner_key);
+      BLI_assert(owner.blas && !owner.blas_allow_update);
+      geometry.blas = owner.blas;
+      geometry.cached_tri_count = owner.cached_tri_count;
+      geometry.local_min = owner.local_min;
+      geometry.local_max = owner.local_max;
+      if (r_vertices_end) {
+        *r_vertices_end = BLI_time_now_seconds();
+      }
+      return;
+    }
+  }
+  /* A static indexed BLAS uses 12 bytes per vertex plus at most 12 per triangle.
+   * Refit uses the fixed non-indexed format, since the connectivity and index width can
+   * change even if triangle_count stays constant. Promotion always recreates the BLAS. */
+  const bool indexed = !geometry.blas_allow_update &&
+                       positions.size() < int64_t(triangle_count) * 2;
+  const int vertex_count = indexed ? int(positions.size()) : triangle_count * 3;
+  const GPUVertFormat format = GPU_vertformat_from_attribute(
+      "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  gpu::VertBufPtr vertices(GPU_vertbuf_create_with_format(format));
+  vertices->allocate(vertex_count);
+  MutableSpan<float3> verts = vertices->data<float3>();
+  GPUIndexBufBuilder builder;
+  MutableSpan<uint32_t> indices;
+  if (indexed) {
+    verts.copy_from(positions);
+    GPU_indexbuf_init(&builder, GPU_PRIM_TRIS, triangle_count, vertex_count);
+    indices = GPU_indexbuf_get_data(&builder);
+  }
+  /* Only bound vertices referenced by triangles. Each worker fills the same BLAS indices as
+   * the primitive table below, regardless of the order in which the ranges finish. */
+  const Bounds<float3> local_bounds = threading::parallel_reduce(
+      corner_tris.index_range(),
+      512,
+      Bounds<float3>(float3(1e30f), float3(-1e30f)),
+      [&](const IndexRange range, Bounds<float3> local) {
+        for (const int tri_index : range) {
+          const int3 &tri = corner_tris[tri_index];
+          for (int k = 0; k < 3; k++) {
+            const int vi = corner_verts[tri[k]];
+            const float3 &p = positions[vi];
+            if (indexed) {
+              indices[tri_index * 3 + k] = uint32_t(vi);
+            }
+            else {
+              verts[tri_index * 3 + k] = p;
+            }
+            local.min = math::min(local.min, p);
+            local.max = math::max(local.max, p);
+          }
+        }
+        return local;
+      },
+      [](const Bounds<float3> &a, const Bounds<float3> &b) { return bounds::merge(a, b); });
+  geometry.local_min = local_bounds.min;
+  geometry.local_max = local_bounds.max;
+  if (r_vertices_end) {
+    *r_vertices_end = BLI_time_now_seconds();
+  }
+  if (indexed) {
+    gpu::IndexBufPtr ibuf(GPU_indexbuf_build_ex(&builder, 0, vertex_count - 1, false));
+    geometry.upload_indexed_triangles(*ibuf, *vertices, triangle_count, false);
+  }
+  else {
+    geometry.upload_triangles(*vertices, triangle_count, geometry.blas_allow_update);
+  }
+}
+
 bool PathTracingModule::sync_acceleration_structure()
 {
   /* An instance index is also its shader-visible material/primitive record index. Refit only
@@ -55,18 +169,6 @@ bool PathTracingModule::sync_acceleration_structure()
                 (prev.visibility_mask & 0xFFu) != (curr.visibility_mask & 0xFFu);
     }
   }
-  /* Compact all newly built static BLASes in one batch before building the TLAS
-   * or sharing handles with HWRT shadows. */
-  Vector<gpu::BottomLevelAS *> to_compact;
-  for (const auto &item : geometry_.items()) {
-    if (item.value.blas && item.value.blas->can_compact()) {
-      to_compact.append(item.value.blas.get());
-    }
-  }
-  if (!to_compact.is_empty()) {
-    GPU_ray_tracing_blas_compact(to_compact);
-  }
-
   if (rebuild) {
     if (tlas_) {
       retired_tlas_.append({std::move(tlas_), 4});
@@ -133,14 +235,6 @@ void PathTracingModule::sync_shadow_shells()
         material_buf_.push_update();
         data_buf_.material_count = uint(base_material_count_);
       }
-      shadow_replay_entries_.resize(base_replay_entry_count_);
-      if (!base_shadow_replay_map_.is_empty()) {
-        shadow_replay_map_.resize(std::max<int64_t>(1, base_shadow_replay_map_.size()));
-        std::copy_n(base_shadow_replay_map_.data(),
-                    base_shadow_replay_map_.size(),
-                    shadow_replay_map_.data());
-        shadow_replay_map_.push_update();
-      }
       has_transparent_shadows_ = base_has_transparent_shadows_;
       if (tlas_) {
         retired_tlas_.append({std::move(tlas_), 4});
@@ -164,11 +258,6 @@ void PathTracingModule::sync_shadow_shells()
   shell_sync_id_++;
   const int total_instances = base_instance_count_ + int(shells.size());
   instance_buf_.resize(std::max(1, total_instances));
-  shadow_replay_entries_.resize(base_replay_entry_count_);
-  Vector<uint32_t> replay_map = base_shadow_replay_map_;
-  if (replay_map.size() < base_material_count_) {
-    replay_map.resize(base_material_count_, 0xFFFFFFFFu);
-  }
   Vector<MaterialRecord> shell_materials;
   bool any_transparent_shell = false;
 
@@ -223,34 +312,21 @@ void PathTracingModule::sync_shadow_shells()
     shell_blases.append(sg.blas.get());
 
     const int dst = base_instance_count_ + i;
-    const bool transparent_shell = (entry.shadow_tint_material != nullptr) ||
-                                   ((entry.shadow_material.flags &
-                                     (GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA |
-                                      GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT)) != 0u);
+    const bool skip_shell = (entry.shadow_material.flags & GPU_HARDWARE_RAYTRACE_NO_SHADOW) != 0u;
+    const float shell_alpha = std::clamp(entry.shadow_material.alpha, 0.0f, 1.0f);
+    const bool transparent_shell = skip_shell || (shell_alpha < 0.999f);
     uint shell_mat_offset = 0u;
-    if (transparent_shell && entry.shadow_tint_material != nullptr) {
+    if (transparent_shell) {
       shell_mat_offset = uint(base_material_count_ + shell_materials.size());
       MaterialRecord sm = {};
       sm.base_color = float4(1.0f);
       sm.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
-      sm.extra_params = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      sm.extra_params = float4(0.0f, 0.0f, 0.0f, skip_shell ? 0.0f : shell_alpha);
       sm.tex_indices0 = int4(-1);
       sm.tex_indices1 = int4(-1);
-      sm.flags = PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA;
+      sm.flags = PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_HAS_ALPHA |
+                 (skip_shell ? PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP : 0u);
       shell_materials.append(sm);
-      const uint32_t replay_id = uint32_t(shadow_replay_entries_.size());
-      ShadowReplayEntry re;
-      re.batch = batch;
-      re.material = entry.shadow_tint_material;
-      re.resource_handle = entry.resource_handle;
-      re.pt_instance_id = uint32_t(dst);
-      re.material_slot = entry.material_slot;
-      re.triangles = has_elem ? int(index_count / 3u) : int(vertex_count / 3u);
-      re.is_shell = true;
-      re.material_alpha = true;
-      re.dynamic_tint = false;
-      shadow_replay_entries_.append(re);
-      replay_map.append(replay_id);
       any_transparent_shell = true;
     }
     InstanceRecord ir = {};
@@ -282,14 +358,6 @@ void PathTracingModule::sync_shadow_shells()
     material_buf_.push_update();
     data_buf_.material_count = uint(base_material_count_);
   }
-  shadow_replay_map_.resize(std::max<int64_t>(1, replay_map.size()));
-  if (!replay_map.is_empty()) {
-    std::copy_n(replay_map.data(), replay_map.size(), shadow_replay_map_.data());
-  }
-  else {
-    shadow_replay_map_[0] = 0xFFFFFFFFu;
-  }
-  shadow_replay_map_.push_update();
 
   /* Retire stale shell BLASes. */
   Vector<ShellKey> stale_shells;

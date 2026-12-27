@@ -35,7 +35,7 @@ namespace blender::eevee {
  * \{ */
 
 using CameraDataBuf = draw::UniformBuffer<CameraData>;
-using VelocityGeometryBuf = draw::StorageArrayBuffer<float4, 16, true>;
+using VelocityGeometryBuf = draw::StorageScratchBuffer<float4, 16>;
 using VelocityIndexBuf = draw::StorageArrayBuffer<VelocityIndex, 16>;
 using VelocityObjectBuf = draw::StorageArrayBuffer<float4x4, 16>;
 
@@ -62,6 +62,8 @@ class VelocityModule {
   struct VelocityGeometryData {
     /** VertBuf not yet ready to be copied to the #VelocityGeometryBuf. */
     std::variant<std::monostate, gpu::Batch *, gpu::VertBuf *> pos_buf;
+    /** An identical evaluated mesh already owns the position stream for this step. */
+    uint64_t shared_id = 0;
     /* Offset in the #VelocityGeometryBuf to the start of the data. In vertex. */
     int ofs = 0;
     /* Length of the vertex buffer. In vertex. */
@@ -112,6 +114,7 @@ class VelocityModule {
   Map<ObjectKey, VelocityObjectData> velocity_map;
   /** Geometry to be copied to VelocityGeometryBuf. Indexed by evaluated ID hash. Empty after */
   Map<uint64_t, VelocityGeometryData> geometry_map;
+  Map<MeshPositionKey, uint64_t> mesh_positions_;
   /** Contains all objects matrices for each time step. */
   std::array<VelocityObjectBuf *, 3> object_steps;
   /** Contains all Geometry steps from deforming objects for each time step. */

@@ -141,9 +141,14 @@ bool filter_graph_input_counts_valid(const NodeEeveeFilterGraphFilterMaterial &s
 static bool filter_channel_passthrough(const bNodeSocket &socket)
 {
   const bNodeLink *link = filter_graph_socket_used_link(socket);
-  return link && link->fromnode->type_legacy == EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR &&
-         !link->fromnode->is_muted() &&
-         link->fromsock->identifier_ustr() == socket.identifier_ustr();
+  if (!link || link->fromnode->type_legacy != EEVEE_FILTER_GRAPH_NODE_SCENE_COLOR ||
+      link->fromnode->is_muted())
+  {
+    return false;
+  }
+  return link->fromsock->identifier_ustr() == socket.identifier_ustr() ||
+         (socket.identifier_ustr() == "Image"_ustr &&
+          link->fromsock->identifier_ustr() == "Color Image"_ustr);
 }
 
 /* Each invocation owns a distinct socket namespace. A boundary step forwards one live
@@ -645,7 +650,7 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       for (const bool native : {true, false}) {
         for (const FilterGraphImageHandle &input : inputs) {
           if (!input.is_texture() ||
-              native == filter_graph_extent_matches(input.extent, target_extent))
+              native != filter_graph_extent_matches(input.extent, target_extent))
           {
             continue;
           }
@@ -898,7 +903,12 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
       return black_graph_output();
     }
 
-    const FilterGraphImageHandle resolved_handle = resample_filter_graph_handle(handle, extent);
+    /* Texture handles already carry their GPU texture at handle.extent; FILTER_GRAPH_RESOLVE
+     * samples filter_graph_input_tx at normalized UVs directly, avoiding a full-res copy pass. */
+    const FilterGraphImageHandle resolved_handle =
+        (handle.is_texture() || filter_graph_extent_matches(handle.extent, extent)) ?
+            handle :
+            resample_filter_graph_handle(handle, extent);
     Vector<FilterGraphImageHandle> resolve_inputs;
     resolve_inputs.append(resolved_handle);
     Texture *graph_input_tx = prepare_filter_graph_inputs(resolve_inputs, extent);
@@ -1444,8 +1454,11 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
             continue;
           }
 
-          const FilterGraphImageHandle resampled_handle = resample_filter_graph_handle(
-              input_handle, extent);
+          const FilterGraphImageHandle resampled_handle =
+              (input_handle.is_texture() ||
+               filter_graph_extent_matches(input_handle.extent, extent)) ?
+                  input_handle :
+                  resample_filter_graph_handle(input_handle, extent);
           Texture *graph_input_tx = prepare_filter_graph_inputs({resampled_handle}, extent);
           if (graph_input_tx == nullptr) {
             continue;
@@ -1668,8 +1681,13 @@ gpu::Texture *FilterMaterialModule::render_stage(draw::View &view,
     /* An AOV-only graph has no Stage Output and does not own Combined. */
     gpu::Texture *result = input_tx;
     if (stage_output) {
-      result = stage_link ? resolve_filter_graph_handle(instances[0].image_input(*stage_input)) :
-                            black_graph_output();
+      if (stage_input && filter_channel_passthrough(*stage_input)) {
+        result = input_tx;
+      }
+      else {
+        result = stage_link ? resolve_filter_graph_handle(instances[0].image_input(*stage_input)) :
+                              black_graph_output();
+      }
     }
     /* Materialize native sources before any destination is changed. This also makes
      * swaps and fan-out independent of socket order. Graph textures are already isolated. */

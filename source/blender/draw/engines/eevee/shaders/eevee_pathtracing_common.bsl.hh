@@ -9,22 +9,35 @@
 
 namespace eevee::pathtracing {
 
+float3 pt_safe_linear_rgb(float3 c)
+{
+  if (any(isnan(c)) || any(isinf(c))) {
+    return float3(0.0f);
+  }
+  return clamp(c, float3(0.0f), float3(65504.0f));
+}
+
 float3 ycocg_to_linear(float3 color)
 {
+  if (any(isnan(color)) || any(isinf(color))) {
+    return float3(0.0f);
+  }
   // 当 NRD 滤波单独钳制 Y 而导致 Co/Cg 越界产生负 RGB 时，按比例向灰度轴回拉 (Co, Cg)，
   // 保持亮度 Y 和原始色相不变，彻底杜绝暖光边缘炸出纯红 #FF0000 伪影
-  const float y = max(color.x, 0.0f);
-  const float t = y - color.z;
-  const float3 rgb = float3(t + color.y, y + color.z, t - color.y);
+  const float y = clamp(color.x, 0.0f, 65504.0f);
+  const float co = clamp(color.y, -65504.0f, 65504.0f);
+  const float cg = clamp(color.z, -65504.0f, 65504.0f);
+  const float t = y - cg;
+  const float3 rgb = float3(t + co, y + cg, t - co);
   const float c_min = min(rgb.r, min(rgb.g, rgb.b));
   if (c_min < 0.0f) {
     if (y <= 1e-6f) {
       return float3(0.0f);
     }
     const float scale = clamp(y / max(y - c_min, 1e-6f), 0.0f, 1.0f);
-    return max(float3(y) + (rgb - float3(y)) * scale, float3(0.0f));
+    return pt_safe_linear_rgb(float3(y) + (rgb - float3(y)) * scale);
   }
-  return rgb;
+  return pt_safe_linear_rgb(rgb);
 }
 
 float3 pt_safe_norm(float3 v, float3 fb)

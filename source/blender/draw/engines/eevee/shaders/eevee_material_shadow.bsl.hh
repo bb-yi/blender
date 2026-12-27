@@ -69,10 +69,6 @@ struct MaterialShadowTap {
 struct MaterialShadowQuery {
   [[resource_table]] HardwareShadowScene hardware;
   [[resource_table]] LightRenderData lights;
-  [[storage(29, read_write)]] HardwareShadowTintHit (&material_shadow_hits)[];
-  [[storage(30, read)]] const uint (&material_shadow_heads)[];
-  [[storage(31, read_write)]] uint (&material_shadow_count)[];
-  [[push_constant]] int material_shadow_phase;
 
   bool is_enabled() const
   {
@@ -81,42 +77,6 @@ struct MaterialShadowQuery {
   int samples() const
   {
     return hardware.forward_shadow_samples;
-  }
-
-  float3 hit_transmission(uint entry,
-                          uint primitive,
-                          bool front,
-                          float2 bary,
-                          float3 origin,
-                          float uncovered,
-                          float tint,
-                          float3 fallback) const
-  {
-    const uint flags = front ? 1u : 0u;
-    uint hash = (entry * 19349663u) ^ (primitive * 83492791u) ^ floatBitsToUint(bary.x);
-    hash = (hash ^ (hash >> 16u) ^ floatBitsToUint(bary.y)) * 2246822519u;
-    hash ^= hash >> 13u;
-    uint head = material_shadow_count[3] == 0u ?
-                    0u :
-                    material_shadow_heads[hash & material_shadow_count[2]];
-    while (head != 0u) {
-      const HardwareShadowTintHit cached = material_shadow_hits[head - 1u];
-      if (all(equal(cached.identity.xyz, uint3(entry, primitive, flags))) &&
-          all(equal(cached.barycentric, float4(bary, uncovered, tint))) &&
-          all(equal(cached.origin.xyz, origin)))
-      {
-        return cached.transmission.xyz;
-      }
-      head = cached.identity.w;
-    }
-    const uint offset = atomicAdd(material_shadow_count[0], 1u);
-    if (material_shadow_phase == 1 && offset < material_shadow_count[1]) {
-      material_shadow_hits[offset].identity = uint4(entry, primitive, flags, hash);
-      material_shadow_hits[offset].barycentric = float4(bary, uncovered, tint);
-      material_shadow_hits[offset].origin = float4(origin, 0.0f);
-      material_shadow_hits[offset].transmission = float4(fallback, 0.0f);
-    }
-    return fallback;
   }
 
   MaterialShadowTap trace(float3 origin,
@@ -172,51 +132,84 @@ struct MaterialShadowQuery {
         transmitted = true;
       }
       else {
-        const bool is_shell = (inst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) != 0u;
-        const uint pid = is_shell ? 0u : (inst.primitive_offset + primitive);
+        const bool is_non_mesh =
+            (inst.visibility_mask & (PT_INST_FLAG_SHADOW_SHELL | PT_INST_FLAG_CURVES)) != 0u;
+        const bool front_facing = rayQueryGetIntersectionFrontFace(query, true);
+        const uint pid = is_non_mesh ? 0u : (inst.primitive_offset + primitive);
         uint mat_idx = inst.material_offset;
-        uint replay_prim = primitive;
-        if (!is_shell) {
-          PrimitiveRecord prim = hardware.scene.pt_primitive_buf[pid];
+        PrimitiveRecord prim = {};
+        if (!is_non_mesh) {
+          prim = hardware.scene.pt_primitive_buf[pid];
           mat_idx = inst.material_offset + prim.material_id;
-          replay_prim = prim.material_triangle_and_sign & 0x7FFFFFFFu;
         }
         MaterialRecord mat = hardware.scene.pt_material_buf[mat_idx];
-        bool material_alpha = (mat.flags & PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA) != 0u;
-        bool replay_tint = (mat.flags & PT_MAT_FLAG_SHADOW_REPLAY_TINT) != 0u;
-        uint replay_entry = hardware.scene.pt_shadow_replay_map[mat_idx];
-        bool has_replay = (replay_entry != 0xFFFFFFFFu) && (material_alpha || replay_tint);
-        if (material_alpha || (mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u) {
-          refracts = mat.params.z > 0.0f;
-          const bool textured_alpha = !is_shell && !material_alpha &&
-                                      hardware.scene.has_alpha(mat_idx, false);
-          const bool cutout = textured_alpha ||
-                              ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u && mat.params.z <= 1.0e-4f);
-          uint flags = ((mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u ? 1u : 0u) |
-                       (cutout && !textured_alpha ? (1u << 10u) : 0u);
-          float alpha = textured_alpha ?
-                            hardware.scene.opacity(mat_idx, pid, primitive, bary, false) :
-                            saturate(mat.extra_params.w);
-          float2 weights = hwrt_shadow_weights(mat.params,
-                                               alpha,
-                                               flags,
-                                               cutout,
-                                               transmitted && !cutout ? 1.0f : strength);
-          float uncovered = material_alpha ? 0.0f : weights.x;
-          float tint = material_alpha ? -1.0f - strength : weights.y;
-          through = material_alpha ? float3(1.0f) :
-                                     float3(uncovered) + tint * saturate(mat.base_color.rgb);
-          transmitted = transmitted || (!cutout && !material_alpha);
-          if (has_replay && (material_alpha || (tint > 0.0f && replay_tint))) {
-            through = this->hit_transmission(replay_entry,
-                                             replay_prim,
-                                             rayQueryGetIntersectionFrontFace(query, true),
-                                             bary,
-                                             origin,
-                                             uncovered,
-                                             tint,
-                                             through);
+        if ((mat.flags & PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP) != 0u) {
+          continue;
+        }
+        if ((mat.flags & (PT_MAT_FLAG_SHADOW_BACKFACE_SKIP | PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP)) !=
+            0u)
+        {
+          if (((mat.flags & PT_MAT_FLAG_SHADOW_BACKFACE_SKIP) != 0u && !front_facing) ||
+              ((mat.flags & PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP) != 0u && front_facing))
+          {
+            continue;
           }
+        }
+        float rl_fade = hwrt_eval_ray_length_fade(mat.ray_length_fade, distance);
+        if (rl_fade <= 1.0e-5f) {
+          continue;
+        }
+        if ((mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u) {
+          const bool textured_alpha = !is_non_mesh && hardware.scene.has_alpha(mat_idx, false);
+          float mt = saturate(mat.params.z);
+          float alpha = textured_alpha ?
+                            hardware.scene.opacity(mat_idx, inst._pad_emissive_link.y, primitive, bary, false) :
+                            saturate(mat.extra_params.w);
+          float3 base_c = mat.base_color.rgb;
+          bool atlas_unlit = false;
+          float3 atlas_tr = float3(1.0f);
+          uint surf_channels = mat.surface_grid.z;
+          if (!is_non_mesh && mat.surface_grid.y > 0u &&
+              (surf_channels & (PT_SURFACE_COLOR | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)) != 0u)
+          {
+            PTSurfaceSample ss = hardware.scene.surface_sample(
+                mat, prim.material_triangle_and_sign, bary, front_facing);
+            if (ss.unlit) {
+              atlas_unlit = true;
+              atlas_tr = mix(float3(1.0f), ss.transmittance, rl_fade);
+            }
+            else {
+              if ((surf_channels & PT_SURFACE_COLOR) != 0u) {
+                base_c = ss.color;
+              }
+              if ((surf_channels & PT_SURFACE_TRANSMISSION) != 0u) {
+                mt = ss.params.z;
+              }
+              if ((surf_channels & PT_SURFACE_ALPHA) != 0u) {
+                alpha = saturate(1.0f - max(ss.transmittance.x, max(ss.transmittance.y, ss.transmittance.z)));
+              }
+            }
+          }
+          alpha *= rl_fade;
+          refracts = !atlas_unlit && (mt > 0.0f);
+          const bool cutout = textured_alpha ||
+                              ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u && mt <= 1.0e-4f);
+          float eff_strength = (transmitted && !cutout) ? 1.0f : strength;
+          if (atlas_unlit) {
+            through = cutout ? atlas_tr : (atlas_tr * eff_strength);
+          }
+          else {
+            float4 params = mat.params;
+            params.z = mt;
+            uint flags =
+                ((mat.flags & (PT_MAT_FLAG_THIN_WALLED | PT_MAT_FLAG_SHADOW_THIN_WALLED)) != 0u ?
+                     1u :
+                     0u) |
+                (cutout && !textured_alpha ? (1u << 10u) : 0u);
+            float2 weights = hwrt_shadow_weights(params, alpha, flags, cutout, eff_strength);
+            through = float3(weights.x) + weights.y * saturate(base_c);
+          }
+          transmitted = transmitted || !cutout;
         }
       }
       float3 next_visibility = visibility * through;

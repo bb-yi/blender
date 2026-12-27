@@ -97,15 +97,22 @@ class OUTLINER_HT_header(Header):
 
         elif display_mode == 'EEVEE_PERFORMANCE':
             eevee = scene.eevee
+            space = context.space_data
 
             row = layout.row(align=True)
-            row.prop(eevee, "use_performance_profiler", text="Profiler", icon='TEMP')
+            row.prop(eevee, "use_performance_profiler", text="", icon='TEMP')
+
+            tab_row = row.row(align=True)
+            tab_row.prop(space, "eevee_performance_view", expand=True)
 
             sub = row.row(align=True)
             sub.active = eevee.use_performance_profiler
-            sub.prop(eevee, "use_performance_profiler_gpu", text="GPU", icon='SHADING_RENDERED')
-            sub.prop(eevee, "use_performance_profiler_pause", text="Pause", icon='PAUSE')
-            sub.prop(eevee, "use_performance_profiler_time_sort", text="Sort", icon='SORTTIME')
+            if space.eevee_performance_view == 'RUNTIME':
+                sub.prop(eevee, "use_performance_profiler_nav_hold", text="", icon='VIEW_CAMERA')
+                sub.prop(eevee, "use_performance_profiler_pause", text="", icon='PAUSE')
+            sub.prop(eevee, "use_performance_profiler_time_sort", text="", icon='SORTTIME')
+            if space.eevee_performance_view in {'COMPILE', 'MATERIALS'}:
+                row.operator("outliner.eevee_performance_clear", text="", icon='TRASH')
 
             row = layout.row(align=True)
             row.popover(panel="OUTLINER_PT_eevee_performance", text="", icon='PREFERENCES')
@@ -688,15 +695,16 @@ class OUTLINER_PT_eevee_performance(Panel):
 
         col = layout.column(align=True)
         col.active = eevee.use_performance_profiler
-        col.prop(eevee, "use_performance_profiler_gpu", text="Async GPU Timings", icon='SHADING_RENDERED')
+        col.prop(eevee, "use_performance_profiler_gpu", text="GPU Timings (Vulkan)", icon='SHADING_RENDERED')
         sub = col.column(align=True)
         sub.active = eevee.use_performance_profiler_gpu
         sub.prop(eevee, "use_performance_profiler_gpu_strict", text="Strict GPU Barriers")
         col.separator()
+        col.prop(eevee, "use_performance_profiler_nav_hold", text="Hold Last Nav Snapshot")
         col.prop(eevee, "use_performance_profiler_pause", text="Pause Viewport", icon='PAUSE')
         col.prop(eevee, "use_performance_profiler_time_sort", text="Sort by Time", icon='SORTTIME')
-        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample Timing")
-        col.prop(eevee, "use_performance_profiler_stage_list", text="Viewport Stage List")
+        col.prop(eevee, "use_performance_profiler_stage_list", text="HUD Top 5 Bottlenecks")
+        col.prop(eevee, "use_performance_profiler_per_sample", text="Per-Sample (Final Render)")
 
         split_col = layout.column()
         split_col.active = eevee.use_performance_profiler

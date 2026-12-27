@@ -64,7 +64,7 @@ struct [[host_shared]] VolumesInfoData {
   int detail_begin;
   float view_z_end;
   int use_diffusion;
-  int _pad1;
+  int use_hiz_cull;
 };
 
 #ifndef GPU_SHADER

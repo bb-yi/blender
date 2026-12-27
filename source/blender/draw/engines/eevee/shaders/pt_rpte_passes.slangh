@@ -50,7 +50,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     float pdf0 = cos0 * PT_INV_PI;
     float3 sky_raw = (cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
     float mis_w = (cached_nee > 0.0f && pt.sharc_auto_params.y > 0.5f) ?
-                      pt_rpte_power_heur(pdf0, cached_nee) :
+                      pt_power_heuristic(pdf0, cached_nee) :
                       1.0f;
     res_out.contrib = sky_raw * mis_w;
     res_out.jacobian = pdf0 / jac_denom;
@@ -74,11 +74,16 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
 
   /* The current frame owns the acceleration structure. A retained instance ID
    * or a triangle from an old topology must not index another mesh's records. */
-  if (inst_id >= pt.instance_count || prim_idx >= instance_buf[inst_id].primitive_count) {
+  if (inst_id >= pt.instance_count) {
+    return res_out;
+  }
+  InstanceRecord inst = instance_buf[inst_id];
+  uint record_idx = (inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u ?
+                        pt_curve_segment_index(inst.visibility_mask, prim_idx) : prim_idx;
+  if ((inst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) != 0u || record_idx >= inst.primitive_count) {
     return res_out;
   }
   if (is_temporal_fwd) {
-    InstanceRecord inst = instance_buf[inst_id];
     x1 = pt_from_prev_world(inst, x1);
   }
 
@@ -88,17 +93,19 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     r_rng.state = src.tail.z;
     float3 rp_dir = pt_sample_cosine_hemisphere(r_rng.next(), r_rng.next(), dst_n0);
     float3 rp_orig = dst_x0 + dst_n0 * eps0;
+    uint rp_mask = PT_RAY_DIFFUSE;
     PtInteriorList rp_il = PtInteriorList::empty();
     float rp_wl = 0.0f;
     bool prefix_ok = false;
 
     [loop] for (uint b = 1u; b + 1u < rc_idx; b++) {
-      PtHit ph = pt_trace_ray_ser(scene_as, 0u, 0xFFu, rp_orig, 1e-4f, rp_dir, 1.0e20f, false, 0u);
+      PtHit ph = pt_trace_ray_ser(scene_as, 0u, rp_mask, rp_orig, 1e-4f, rp_dir, 1.0e20f, false, 0u);
       if (!ph.hit) {
         break;
       }
       PtHitSurface ps;
-      if (!pt_decode_fast_guide_surface(ph, rp_orig, rp_dir, 0.02f, ps)) {
+      if (!pt_decode_fast_guide_surface(ph, rp_orig, rp_dir, 0.02f, ps) ||
+          pt_ray_skips_material(rp_mask, ps.mat.flags)) {
         break;
       }
       if (b + 2u == rc_idx) {
@@ -133,6 +140,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
       }
       PtBsdfSample bs;
       pt_sample_surface_bsdf(ps, -rp_dir, rp_dir, false, rp_wl, rp_il, r_rng, bs);
+      rp_mask = pt_bsdf_ray_mask(bs);
       prefix_thp *= bs.step_w;
       if (pt_max3(prefix_thp) <= 1e-4f) {
         break;
@@ -181,7 +189,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   if (k_is_d) {
     float3 em_raw = (cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
     float nee_sa = (cached_nee > 0.0f) ? (cached_nee * dist2 / cos1) : 0.0f;
-    float mis_w = (nee_sa > 0.0f) ? pt_rpte_power_heur(pdf0_new, nee_sa) : 1.0f;
+    float mis_w = (nee_sa > 0.0f) ? pt_power_heuristic(pdf0_new, nee_sa) : 1.0f;
     res_out.contrib = prefix_thp * em_raw * mis_w;
     float jac_num = pdf0_new * geom_new;
     res_out.jacobian = jac_num / jac_denom;
@@ -247,8 +255,8 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float3 L_in1 = (k_is_dm1 && cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
   float mis_w = 1.0f;
   if (k_is_dm1 && cached_nee > 0.0f) {
-    mis_w = is_nee_p ? pt_rpte_power_heur(cached_nee, pdf1_marg) :
-                       pt_rpte_power_heur(pdf1_marg, cached_nee);
+    mis_w = is_nee_p ? pt_power_heuristic(cached_nee, pdf1_marg) :
+                       pt_power_heuristic(pdf1_marg, cached_nee);
   }
 
   res_out.contrib = prefix_thp * (f1_eval * ndotl1 / pdf1_lobe) * L_in1 * mis_w;
@@ -723,35 +731,34 @@ void pt_rpte_resolve_main(uint2 px)
   PathTracingAux aux = out_aux_buf[self_idx];
   float3 tr_pack = pt_unpack_unorm10x3(asuint(aux.spec_factor.w));
   float indirect_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 16.0f;
-  float3 irr_clean = pt_clamp_luma(max(shading_vec, float3(0.0f, 0.0f, 0.0f)), indirect_cap);
-  float3 true_diff_alb = max(gbuf_diff.Load(int3(px, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
-  float3 diff_alb_eff = dlss_rr_mode ? aux.spec_factor.rgb : true_diff_alb;
-  float3 new_indir_diff = irr_clean * diff_alb_eff * tr_pack;
+  float3 irr_clean = pt_clamp_luma(pt_safe_rgb(shading_vec), indirect_cap);
+  float3 true_diff_alb = pt_safe_rgb(gbuf_diff.Load(int3(px, 0)).rgb);
+  float3 diff_alb_eff = pt_safe_rgb(dlss_rr_mode ? aux.spec_factor.rgb : true_diff_alb);
+  float3 new_indir_diff = pt_safe_rgb(irr_clean * diff_alb_eff * tr_pack);
 
   if ((pt.pad0 & (PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_SHARED_LIGHTING)) ==
       PT_DATA_FLAG_NPR_COMPONENTS)
   {
-    float3 npr_extra_diff = dlss_rr_mode ? max(aux.emission.rgb, float3(0.0f, 0.0f, 0.0f)) :
-                                           max(aux.psr_throughput.rgb, float3(0.0f, 0.0f, 0.0f));
+    float3 npr_extra_diff = pt_safe_rgb(dlss_rr_mode ? aux.emission.rgb : aux.psr_throughput.rgb);
     out_pt_npr_diffuse_indirect_img[px] =
         float4(pt_clamp_fp16_preserving_hue(new_indir_diff + npr_extra_diff), 1.0f);
   }
 
   if (dlss_rr_mode) {
     float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
-    float3 base_hdr = aux.psr_throughput.rgb;
-    float3 final_hdr = base_hdr + new_indir_diff * pt.indirect_scale;
+    float3 base_hdr = pt_safe_rgb(aux.psr_throughput.rgb);
+    float3 final_hdr = pt_safe_rgb(base_hdr + new_indir_diff * pt.indirect_scale);
     out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(final_hdr * dlss_exp), 1.0f);
   }
   else {
     float nrd_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
     bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
-    float3 diff_factor = max(aux.diff_factor.rgb,
+    float3 diff_factor = max(pt_safe_rgb(aux.diff_factor.rgb),
                              shared_lighting ? float3(1e-6f, 1e-6f, 1e-6f) :
                                                float3(0.05f, 0.05f, 0.05f));
-    float3 diff_tot = new_indir_diff + max(aux.psr_throughput.rgb, float3(0.0f, 0.0f, 0.0f));
+    float3 diff_tot = new_indir_diff + pt_safe_rgb(aux.psr_throughput.rgb);
     float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(diff_tot / diff_factor, nrd_lim));
-    out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(diff_in), aux.psr_throughput.w);
+    out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(diff_in), pt_safe_float(aux.psr_throughput.w));
   }
 }
 #endif

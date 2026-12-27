@@ -4676,6 +4676,21 @@ static void rna_def_space_outliner(BlenderRNA *brna)
                            "Choose different visualizations of library override data");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_OUTLINER, nullptr);
 
+  static const EnumPropertyItem eevee_performance_view_items[] = {
+      {0, "RUNTIME", 0, "Runtime", "End-to-end viewport and render timing"},
+      {1, "COMPILE", 0, "Compile", "Engine shader, raytracing, and pipeline compilation timing"},
+      {2, "MATERIALS", 0, "Materials", "Per-material shader compilation timing list"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "eevee_performance_view", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "eevee_performance_view");
+  RNA_def_property_enum_items(prop, eevee_performance_view_items);
+  RNA_def_property_ui_text(prop,
+                           "Performance View",
+                           "Choose between runtime timings, engine compilation waves, and "
+                           "per-material compilation timings");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_OUTLINER, nullptr);
+
   prop = RNA_def_property(srna, "filter_text", PROP_STRING, PROP_NONE);
   RNA_def_property_string_sdna(prop, nullptr, "search_string");
   RNA_def_property_ui_text(prop, "Display Filter", "Live search filtering string");

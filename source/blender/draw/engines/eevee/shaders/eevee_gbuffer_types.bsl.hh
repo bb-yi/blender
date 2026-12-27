@@ -68,6 +68,8 @@ enum GBufferMode : uchar {
 
   /** Used for surfaces that have no lit closure and just encode a normal layer. */
   GBUF_UNLIT = 4u,
+  /** PT hair uses the diffuse bin with radial roughness and IOR in data1. */
+  GBUF_HAIR = 5u,
 
   /**
    * Special bit that marks all closures with refraction.
@@ -112,6 +114,7 @@ ClosureType mode_to_closure_type(uint mode)
 {
   switch (mode) {
     case GBUF_DIFFUSE:
+    case GBUF_HAIR:
       return ClosureType(CLOSURE_BSDF_DIFFUSE_ID);
     case GBUF_TRANSLUCENT:
       return ClosureType(CLOSURE_BSDF_TRANSLUCENT_ID);
@@ -635,7 +638,7 @@ struct ClosurePacking {
 
   bool use_data1() const
   {
-    return this->mode == GBUF_REFLECTION || this->mode == GBUF_REFRACTION ||
+    return this->mode == GBUF_HAIR || this->mode == GBUF_REFLECTION || this->mode == GBUF_REFRACTION ||
            this->mode == GBUF_THIN_REFRACTION || this->mode == GBUF_SUBSURFACE;
   }
 

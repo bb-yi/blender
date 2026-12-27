@@ -1527,11 +1527,18 @@ template<enum TextureWriteFormat combined_format> struct Film {
                      volume_light_accum);
         sample_accum(
             src, uni.film.emission_id, uni.render_pass.emission_id, rp_color_tx, emission_accum);
-        sample_accum(src,
-                     uni.film.environment_id,
-                     uni.render_pass.environment_id,
-                     rp_color_tx,
-                     environment_accum);
+        if (uni.film.environment_id >= 0 && uni.render_pass.environment_id >= 0 &&
+            !sample_is_black(src))
+        {
+          /* Match Cycles Environment pass semantics: exclude pixels occluded by opaque geometry.
+           * EEVEE renders the world background before opaque passes for NPR refraction. */
+          float env_depth = reverse_z::read(texelFetch(depth_tx, src.texel, 0).x);
+          if (env_depth >= 1.0f) {
+            float4 env_val = texelFetch(
+                rp_color_tx, int3(src.texel, uni.render_pass.environment_id), 0);
+            environment_accum += env_val * src.weight;
+          }
+        }
         sample_accum(
             src, uni.film.shadow_id, uni.render_pass.shadow_id, rp_value_tx, shadow_accum);
         sample_accum(src,

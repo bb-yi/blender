@@ -17,6 +17,10 @@ void node_bsdf_refraction(float4 color,
                           ShadingData &sd,
                           Closure &result)
 {
+  if (weight <= 1e-5f) {
+    result = CLOSURE_DEFAULT;
+    return;
+  }
   color = max(color, float4(0.0f));
   roughness = saturate(roughness);
   ior = max(ior, 1e-5f);

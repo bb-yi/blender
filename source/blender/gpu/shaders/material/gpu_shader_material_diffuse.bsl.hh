@@ -16,6 +16,10 @@ void node_bsdf_diffuse(float4 color,
                        ShadingData &sd,
                        Closure &result)
 {
+  if (weight <= 1e-5f) {
+    result = CLOSURE_DEFAULT;
+    return;
+  }
   ClosureDiffuse diffuse_data;
   diffuse_data.color = color.rgb * weight;
   diffuse_data.N = safe_normalize(N);

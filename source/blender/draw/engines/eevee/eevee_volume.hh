@@ -194,6 +194,16 @@ class VolumeModule {
     return data_.lighting_size;
   }
 
+  const VolumesInfoData &data_get() const
+  {
+    return data_;
+  }
+
+  int prop_emission_depth() const
+  {
+    return prop_emission_tx_.is_valid() ? prop_emission_tx_.depth() : 1;
+  }
+
   gpu::Batch *unit_cube_batch_get()
   {
     return cube_batch_;

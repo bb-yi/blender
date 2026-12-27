@@ -29,14 +29,13 @@
 #include "eevee_instance.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 namespace blender::eevee {
 
 struct HardwareMaterialProxy : GPUHardwareRaytraceShadowMaterial {
-  bool dynamic_shadow_alpha = false;
-  bool dynamic_shadow_tint = false;
   GPUHardwareRaytraceShadowAlpha shadow_alpha;
 };
 
@@ -154,12 +153,6 @@ static std::optional<float3> static_socket_color_value(const bNodeSocket *socket
   return inferencer.get_socket_value({nullptr, socket}).get_if_primitive<float3>();
 }
 
-static float3 inferred_socket_color_value(const bNodeSocket *socket,
-                                          nodes::SocketValueInferencer &inferencer)
-{
-  return static_socket_color_value(socket, inferencer).value_or(socket_color_value(socket));
-}
-
 static float inferred_socket_float_value(const bNodeSocket *socket,
                                          nodes::SocketValueInferencer &inferencer)
 {
@@ -273,6 +266,266 @@ static Vector<const bNode *> linked_shader_nodes_from_surface(const blender::Mat
   return nodes;
 }
 
+static Vector<const bNode *> linked_shader_nodes_from_socket(const bNodeSocket *shader_socket,
+                                                            nodes::SocketValueInferencer &inferencer)
+{
+  Vector<LinkedShaderNode> weighted;
+  linked_shader_nodes_append(shader_socket, inferencer, 0, 1.0f, weighted);
+  Vector<const bNode *> nodes;
+  for (const LinkedShaderNode &linked : weighted) {
+    nodes.append(linked.node);
+  }
+  return nodes;
+}
+
+/* Read-only scalar constant folder evaluated strictly under RAY_TYPE_SHADOW semantics
+ * matching gpu_shader_material_light_path.bsl.hh. Returns std::nullopt if dynamic. */
+static std::optional<float> shadow_ray_constant_float(const bNodeSocket *socket,
+                                                      nodes::SocketValueInferencer &inferencer,
+                                                      const int depth = 0)
+{
+  if (socket == nullptr || depth > 16) {
+    return std::nullopt;
+  }
+  if (socket->link == nullptr) {
+    return socket_float_value(socket);
+  }
+  const bNodeLink *link = shadow_alpha_input_link(socket);
+  if (link == nullptr) {
+    return socket_float_value(socket);
+  }
+  const bNode &node = *link->fromnode;
+  if (node.flag & NODE_MUTED) {
+    return std::nullopt;
+  }
+  switch (node.type_legacy) {
+    case SH_NODE_VALUE:
+      return socket_float_value(link->fromsock);
+    case SH_NODE_LIGHT_PATH: {
+      const StringRef output = link->fromsock->identifier;
+      if (output == "Is Shadow Ray") {
+        return 1.0f;
+      }
+      if (output == "Is Camera Ray" || output == "Is Diffuse Ray" || output == "Is Glossy Ray" ||
+          output == "Is Singular Ray" || output == "Is Reflection Ray" ||
+          output == "Is Transmission Ray" || output == "Is Volume Scatter Ray" ||
+          output == "Diffuse Depth" || output == "Glossy Depth" ||
+          output == "Transmission Depth" || output == "Transparent Depth" ||
+          output == "Portal Depth")
+      {
+        return 0.0f;
+      }
+      return std::nullopt;
+    }
+    case SH_NODE_MATH: {
+      const auto inputs = node.input_sockets();
+      if (inputs.is_empty()) {
+        return std::nullopt;
+      }
+      const std::optional<float> a = shadow_ray_constant_float(inputs[0], inferencer, depth + 1);
+      if (!a.has_value()) {
+        return std::nullopt;
+      }
+      const int op = node.custom1;
+      float res = 0.0f;
+      if (op == NODE_MATH_ABSOLUTE) {
+        res = std::fabs(*a);
+      }
+      else {
+        if (inputs.size() < 2) {
+          return std::nullopt;
+        }
+        const std::optional<float> b = shadow_ray_constant_float(inputs[1], inferencer, depth + 1);
+        if (!b.has_value()) {
+          return std::nullopt;
+        }
+        switch (op) {
+          case NODE_MATH_ADD:
+            res = *a + *b;
+            break;
+          case NODE_MATH_SUBTRACT:
+            res = *a - *b;
+            break;
+          case NODE_MATH_MULTIPLY:
+            res = *a * *b;
+            break;
+          case NODE_MATH_DIVIDE:
+            res = (*b != 0.0f) ? (*a / *b) : 0.0f;
+            break;
+          case NODE_MATH_MINIMUM:
+            res = std::min(*a, *b);
+            break;
+          case NODE_MATH_MAXIMUM:
+            res = std::max(*a, *b);
+            break;
+          case NODE_MATH_LESS_THAN:
+            res = (*a < *b) ? 1.0f : 0.0f;
+            break;
+          case NODE_MATH_GREATER_THAN:
+            res = (*a > *b) ? 1.0f : 0.0f;
+            break;
+          case NODE_MATH_POWER:
+            res = std::pow(*a, *b);
+            break;
+          case NODE_MATH_MODULO:
+            res = (*b != 0.0f) ? std::fmod(*a, *b) : 0.0f;
+            break;
+          case NODE_MATH_COMPARE: {
+            if (inputs.size() < 3) {
+              return std::nullopt;
+            }
+            const std::optional<float> c = shadow_ray_constant_float(
+                inputs[2], inferencer, depth + 1);
+            if (!c.has_value()) {
+              return std::nullopt;
+            }
+            res = ((*a == *b) || (std::fabs(*a - *b) <= std::max(*c, 1e-5f))) ? 1.0f : 0.0f;
+            break;
+          }
+          case NODE_MATH_MULTIPLY_ADD: {
+            if (inputs.size() < 3) {
+              return std::nullopt;
+            }
+            const std::optional<float> c = shadow_ray_constant_float(
+                inputs[2], inferencer, depth + 1);
+            if (!c.has_value()) {
+              return std::nullopt;
+            }
+            res = (*a) * (*b) + (*c);
+            break;
+          }
+          default:
+            return inferencer.get_socket_value({nullptr, socket}).get_if_primitive<float>();
+        }
+      }
+      if (!std::isfinite(res)) {
+        return std::nullopt;
+      }
+      if ((node.custom2 & SHD_MATH_CLAMP) != 0) {
+        res = math::clamp(res, 0.0f, 1.0f);
+      }
+      return res;
+    }
+    case SH_NODE_CLAMP: {
+      const std::optional<float> val = shadow_ray_constant_float(
+          node.input_by_identifier("Value"_ustr), inferencer, depth + 1);
+      const std::optional<float> lo = shadow_ray_constant_float(
+          node.input_by_identifier("Min"_ustr), inferencer, depth + 1);
+      const std::optional<float> hi = shadow_ray_constant_float(
+          node.input_by_identifier("Max"_ustr), inferencer, depth + 1);
+      if (!val.has_value() || !lo.has_value() || !hi.has_value()) {
+        return std::nullopt;
+      }
+      if (node.custom1 == NODE_CLAMP_RANGE && *lo > *hi) {
+        return math::clamp(*val, *hi, *lo);
+      }
+      /* Min Max applies both bounds in order, even when they are reversed. */
+      return std::min(std::max(*val, *lo), *hi);
+    }
+    case SH_NODE_MAP_RANGE: {
+      const auto *storage = static_cast<const NodeMapRange *>(node.storage);
+      if (!storage || eCustomDataType(storage->data_type) != CD_PROP_FLOAT ||
+          storage->interpolation_type != NODE_MAP_RANGE_LINEAR)
+      {
+        return inferencer.get_socket_value({nullptr, socket}).get_if_primitive<float>();
+      }
+      const std::optional<float> to_min = shadow_ray_constant_float(
+          node.input_by_identifier("To Min"_ustr), inferencer, depth + 1);
+      const std::optional<float> to_max = shadow_ray_constant_float(
+          node.input_by_identifier("To Max"_ustr), inferencer, depth + 1);
+      if (!to_min.has_value() || !to_max.has_value()) {
+        return std::nullopt;
+      }
+      if (storage->clamp && *to_min == *to_max) {
+        return *to_min;
+      }
+      const std::optional<float> from_min = shadow_ray_constant_float(
+          node.input_by_identifier("From Min"_ustr), inferencer, depth + 1);
+      const std::optional<float> from_max = shadow_ray_constant_float(
+          node.input_by_identifier("From Max"_ustr), inferencer, depth + 1);
+      if (!from_min.has_value() || !from_max.has_value()) {
+        return std::nullopt;
+      }
+      /* map_range_linear returns zero for an empty input interval before output clamping. */
+      float res = 0.0f;
+      if (*from_min != *from_max) {
+        if (*to_min == *to_max) {
+          return *to_min;
+        }
+        const std::optional<float> val = shadow_ray_constant_float(
+            node.input_by_identifier("Value"_ustr), inferencer, depth + 1);
+        if (!val.has_value()) {
+          return std::nullopt;
+        }
+        const float t = (*val - *from_min) / (*from_max - *from_min);
+        res = *to_min + t * (*to_max - *to_min);
+      }
+      if (storage->clamp) {
+        res = math::clamp(res, std::min(*to_min, *to_max), std::max(*to_min, *to_max));
+      }
+      return std::isfinite(res) ? std::optional<float>(res) : std::nullopt;
+    }
+    case SH_NODE_MIX: {
+      const auto *storage = static_cast<const NodeShaderMix *>(node.storage);
+      if (!storage || storage->data_type != SOCK_FLOAT) {
+        return inferencer.get_socket_value({nullptr, socket}).get_if_primitive<float>();
+      }
+      std::optional<float> fac = shadow_ray_constant_float(
+          node.input_by_identifier("Factor_Float"_ustr), inferencer, depth + 1);
+      if (!fac.has_value()) {
+        return std::nullopt;
+      }
+      if (storage->clamp_factor) {
+        *fac = math::clamp(*fac, 0.0f, 1.0f);
+      }
+      /* An unclamped Mix extrapolates outside [0, 1] and still needs both inputs. */
+      if (*fac == 0.0f) {
+        return shadow_ray_constant_float(
+            node.input_by_identifier("A_Float"_ustr), inferencer, depth + 1);
+      }
+      if (*fac == 1.0f) {
+        return shadow_ray_constant_float(
+            node.input_by_identifier("B_Float"_ustr), inferencer, depth + 1);
+      }
+      const std::optional<float> a = shadow_ray_constant_float(
+          node.input_by_identifier("A_Float"_ustr), inferencer, depth + 1);
+      const std::optional<float> b = shadow_ray_constant_float(
+          node.input_by_identifier("B_Float"_ustr), inferencer, depth + 1);
+      if (!a.has_value() || !b.has_value()) {
+        return std::nullopt;
+      }
+      const float res = math::interpolate(*a, *b, *fac);
+      return std::isfinite(res) ? std::optional<float>(res) : std::nullopt;
+    }
+    default:
+      return inferencer.get_socket_value({nullptr, socket}).get_if_primitive<float>();
+  }
+}
+
+static bool shadow_ray_is_known_opaque_node(const bNode &node,
+                                            nodes::SocketValueInferencer &inferencer)
+{
+  if (ELEM(node.type_legacy,
+           SH_NODE_EMISSION,
+           SH_NODE_BSDF_DIFFUSE,
+           SH_NODE_BSDF_GLOSSY,
+           SH_NODE_BSDF_SHEEN,
+           SH_NODE_BSDF_TOON,
+           SH_NODE_BSDF_METALLIC))
+  {
+    return true;
+  }
+  if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+    const std::optional<float> alpha = shadow_ray_constant_float(
+        node.input_by_identifier("Alpha"_ustr), inferencer);
+    const std::optional<float> transmission = shadow_ray_constant_float(
+        node.input_by_identifier("Transmission Weight"_ustr), inferencer);
+    return alpha.has_value() && *alpha >= 1.0f - 1.0e-4f && transmission.has_value() &&
+           *transmission <= 1.0e-4f;
+  }
+  return false;
+}
+
 static HardwareMaterialProxy material_hardware_proxy(const blender::Material *blender_mat,
                                                      const bool allow_linear_shadow_alpha = false)
 {
@@ -287,93 +540,154 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
   bke::ComputeContextCache compute_context_cache;
   nodes::SocketValueInferencer inferencer{
       *blender_mat->nodetree, scope, compute_context_cache};
-  /* A transparent camera branch says nothing about the shadow closure. Only bypass
-   * material replay when the active shadow path ends at a known opaque shader. */
-  const bNodeLink *surface = shadow_alpha_input_link(material_output_surface_socket(blender_mat));
+  const bool alpha_enabled = (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0;
+  /* Fold Light Path and scalar expressions under RAY_TYPE_SHADOW to prune camera-only
+   * branches and detect pure-white no-shadow or strictly opaque shadow leaves. */
+  const bNodeSocket *surface_sock = material_output_surface_socket(blender_mat);
+  const bNodeLink *surface = shadow_alpha_input_link(surface_sock);
   const bNodeLink *branch = surface;
-  while (branch && branch->fromnode->type_legacy == SH_NODE_MIX_SHADER &&
-         !(branch->fromnode->flag & NODE_MUTED))
+  for (int depth = 0; depth < 16 && branch &&
+                      branch->fromnode->type_legacy == SH_NODE_MIX_SHADER &&
+                      !(branch->fromnode->flag & NODE_MUTED);
+       depth++)
   {
     const auto inputs = branch->fromnode->input_sockets();
-    const bNodeLink *factor = shadow_alpha_input_link(inputs[0]);
-    if (!factor || factor->fromnode->type_legacy != SH_NODE_LIGHT_PATH ||
-        (factor->fromnode->flag & NODE_MUTED))
-    {
+    if (inputs.size() < 3) {
       break;
     }
-    const StringRef output = factor->fromsock->identifier;
-    if (output != "Is Camera Ray" && output != "Is Shadow Ray") {
+    const std::optional<float> fac = shadow_ray_constant_float(inputs[0], inferencer);
+    if (!fac.has_value()) {
       break;
     }
-    branch = shadow_alpha_input_link(inputs[output == "Is Shadow Ray" ? 2 : 1]);
+    if (*fac <= 0.0f) {
+      branch = shadow_alpha_input_link(inputs[1]);
+    }
+    else if (*fac >= 1.0f) {
+      branch = shadow_alpha_input_link(inputs[2]);
+    }
+    else {
+      break;
+    }
   }
-  if (branch && branch != surface && !(branch->fromnode->flag & NODE_MUTED)) {
+  if (branch && !(branch->fromnode->flag & NODE_MUTED)) {
     const bNode &node = *branch->fromnode;
-    bool opaque = ELEM(node.type_legacy, SH_NODE_EMISSION, SH_NODE_BSDF_DIFFUSE);
-    if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
-      const bNodeSocket *alpha = node.input_by_identifier("Alpha"_ustr);
-      const bNodeSocket *transmission = node.input_by_identifier("Transmission Weight"_ustr);
-      opaque = alpha && transmission && !alpha->link && !transmission->link &&
-               socket_float_value(alpha) == 1.0f && socket_float_value(transmission) == 0.0f;
+    if (node.type_legacy == SH_NODE_BSDF_TRANSPARENT && alpha_enabled) {
+      const std::optional<float3> color = static_socket_color_value(
+          node.input_by_identifier("Color"_ustr), inferencer);
+      if (color.has_value() && color->x >= 1.0f - 1.0e-4f && color->y >= 1.0f - 1.0e-4f &&
+          color->z >= 1.0f - 1.0e-4f)
+      {
+        proxy.flags |= GPU_HARDWARE_RAYTRACE_NO_SHADOW;
+        proxy.alpha = 0.0f;
+        return proxy;
+      }
     }
-    if (opaque) {
-      proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
+    if (branch != surface && shadow_ray_is_known_opaque_node(node, inferencer)) {
       return proxy;
     }
+    /* Detect MixShader(Fac = Geometry.Backfacing, s1, s2) where one side folds to pure white
+     * Transparent BSDF under RAY_TYPE_SHADOW (e.g. 5.3 Spikes Hedgehog 452k-tri fur). */
+    if (alpha_enabled && node.type_legacy == SH_NODE_MIX_SHADER &&
+        node.input_sockets().size() >= 3)
+    {
+      const auto inputs = node.input_sockets();
+      const bNodeLink *fac_link = shadow_alpha_input_link(inputs[0]);
+      if (fac_link && fac_link->fromnode->type_legacy == SH_NODE_NEW_GEOMETRY &&
+          !(fac_link->fromnode->flag & NODE_MUTED) && fac_link->fromsock != nullptr &&
+          StringRef(fac_link->fromsock->identifier) == "Backfacing")
+      {
+        auto folds_to_white_transparent = [&](const bNodeSocket *s_sock) -> bool {
+          const bNodeLink *sl = shadow_alpha_input_link(s_sock);
+          for (int d = 0; d < 8 && sl && sl->fromnode->type_legacy == SH_NODE_MIX_SHADER &&
+                          !(sl->fromnode->flag & NODE_MUTED);
+               d++)
+          {
+            const auto mi = sl->fromnode->input_sockets();
+            if (mi.size() < 3) {
+              break;
+            }
+            const std::optional<float> mf = shadow_ray_constant_float(mi[0], inferencer);
+            if (!mf.has_value()) {
+              break;
+            }
+            if (*mf <= 0.0f) {
+              sl = shadow_alpha_input_link(mi[1]);
+            }
+            else if (*mf >= 1.0f) {
+              sl = shadow_alpha_input_link(mi[2]);
+            }
+            else {
+              break;
+            }
+          }
+          if (!sl || (sl->fromnode->flag & NODE_MUTED) ||
+              sl->fromnode->type_legacy != SH_NODE_BSDF_TRANSPARENT)
+          {
+            return false;
+          }
+          const std::optional<float3> col = static_socket_color_value(
+              sl->fromnode->input_by_identifier("Color"_ustr), inferencer);
+          return col.has_value() && col->x >= 1.0f - 1.0e-4f && col->y >= 1.0f - 1.0e-4f &&
+                 col->z >= 1.0f - 1.0e-4f;
+        };
+        if (folds_to_white_transparent(inputs[2])) {
+          proxy.flags |= GPU_HARDWARE_RAYTRACE_SHADOW_BACKFACE_SKIP;
+        }
+        else if (folds_to_white_transparent(inputs[1])) {
+          proxy.flags |= GPU_HARDWARE_RAYTRACE_SHADOW_FRONTFACE_SKIP;
+        }
+      }
+    }
   }
-  const Vector<const bNode *> nodes = linked_shader_nodes_from_surface(blender_mat, inferencer);
-  const bool alpha_enabled = (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0;
+  Vector<const bNode *> nodes;
+  if (branch != surface && branch != nullptr && branch->fromnode != nullptr) {
+    if (ELEM(branch->fromnode->type_legacy, SH_NODE_MIX_SHADER, SH_NODE_ADD_SHADER)) {
+      const auto &inputs = branch->fromnode->input_sockets();
+      if (branch->fromnode->type_legacy == SH_NODE_MIX_SHADER && inputs.size() >= 3) {
+        const float fac = math::clamp(
+            inferred_socket_float_value(inputs[0], inferencer), 0.0f, 1.0f);
+        if (fac < 1.0f - 1.0e-3f) {
+          nodes.extend(linked_shader_nodes_from_socket(inputs[1], inferencer));
+        }
+        if (fac > 1.0e-3f) {
+          nodes.extend(linked_shader_nodes_from_socket(inputs[2], inferencer));
+        }
+      }
+      else {
+        for (const bNodeSocket *in_sock : inputs) {
+          nodes.extend(linked_shader_nodes_from_socket(in_sock, inferencer));
+        }
+      }
+    }
+    if (nodes.is_empty()) {
+      nodes.append(branch->fromnode);
+    }
+  }
+  else {
+    nodes = linked_shader_nodes_from_socket(surface_sock, inferencer);
+  }
   if (blender_mat->thickness_mode == MA_THICKNESS_SLAB) {
     proxy.flags |= GPU_HARDWARE_RAYTRACE_THIN_WALLED;
   }
 
   /* Camera cutouts retain raster coverage. Non-constant mixes are evaluated at the
-   * intersection. For glass the GPU uses the same optical parameters as PT. */
+   * intersection. */
   for (const bNode *node : nodes) {
     const bool principled = ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR);
-    const bool clear = node->type_legacy == SH_NODE_BSDF_TRANSPARENT;
-    const bool translucent = node->type_legacy == SH_NODE_BSDF_TRANSLUCENT;
-    if (!principled && !clear && !translucent &&
-        !ELEM(node->type_legacy, SH_NODE_BSDF_GLASS, SH_NODE_BSDF_REFRACTION))
-    {
+    if (!principled || !alpha_enabled) {
       continue;
     }
-    auto input = [&](const UString name) { return bke::node_find_socket(*node, SOCK_IN, name); };
-    auto scalar = [&](const UString name) {
-      return inferred_socket_float_value(input(name), inferencer);
-    };
-    if (principled && alpha_enabled) {
-      const bNodeSocket *alpha = input("Alpha"_ustr);
-      const bool direct = surface && surface->fromnode == node && !(node->flag & NODE_MUTED);
-      proxy.dynamic_shadow_alpha = inferred_socket_float_is_dynamic(alpha, inferencer);
-      if (direct && proxy.dynamic_shadow_alpha) {
-        proxy.shadow_alpha = shadow_alpha_texture(alpha);
-        if (!allow_linear_shadow_alpha && !proxy.shadow_alpha.nearest) {
-          proxy.shadow_alpha = {};
-        }
-      }
-      else if (direct && alpha) {
-        proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
-        proxy.color_alpha.w = math::clamp(scalar("Alpha"_ustr), 0.0f, 1.0f);
+    const bNodeSocket *alpha = bke::node_find_socket(*node, SOCK_IN, "Alpha"_ustr);
+    const bool direct = surface && surface->fromnode == node && !(node->flag & NODE_MUTED);
+    if (direct && inferred_socket_float_is_dynamic(alpha, inferencer)) {
+      proxy.shadow_alpha = shadow_alpha_texture(alpha);
+      if (!allow_linear_shadow_alpha && !proxy.shadow_alpha.nearest) {
+        proxy.shadow_alpha = {};
       }
     }
-    float transmission = translucent ? 0.5f : 1.0f;
-    if (principled) {
-      const bNodeSocket *weight = input("Transmission Weight"_ustr);
-      const bool dynamic = inferred_socket_float_is_dynamic(weight, inferencer);
-      transmission = dynamic ? 1.0f : inferred_socket_float_value(weight, inferencer);
-      if (transmission <= 1.0e-3f) {
-        continue;
-      }
-      proxy.dynamic_shadow_tint = dynamic;
+    else if (direct && alpha) {
+      proxy.alpha = math::clamp(inferred_socket_float_value(alpha, inferencer), 0.0f, 1.0f);
     }
-    const bNodeSocket *color = input(principled ? "Base Color"_ustr : "Color"_ustr);
-    proxy.dynamic_shadow_tint |= !static_socket_color_value(color, inferencer).has_value();
-    proxy.color_alpha = float4(inferred_socket_color_value(color, inferencer), proxy.color_alpha.w);
-    proxy.params = float4(scalar("Roughness"_ustr),
-                          principled ? scalar("Metallic"_ustr) : 0.0f,
-                          transmission,
-                          (clear || translucent) ? 1.0f : scalar("IOR"_ustr));
     break;
   }
   return proxy;
@@ -424,8 +738,8 @@ GPUMaterial *MaterialModule::shadow_shader_get(blender::Material *material,
                                                const eMaterialPipeline pipeline,
                                                const bool outline_shell)
 {
-  /* Only interactive views can resync the caster after its hit shader finishes compiling. */
-  const bool deferred = inst_.is_viewport() && !inst_.is_viewport_image_render;
+  /* Re-sync attaches the hit shaders once background compilation finishes. */
+  const bool deferred = !inst_.is_viewport_image_render;
   ShaderModule::MaterialShaderRequest request;
   request.pipeline_type = pipeline;
   request.geometry_type = MAT_GEOM_MESH;
@@ -449,9 +763,7 @@ GPUMaterial *MaterialModule::shadow_shader_get(blender::Material *material,
                    material->id.name + 2, std::string(GPU_material_error_message(shader)).c_str());
     }
     const char *reason = outline_shell ? "unable to evaluate the outline shell caster" :
-                         pipeline == MAT_PIPE_RAY_SHADOW_TINT ?
-                             "unable to compile Ray Surface visibility" :
-                             "unable to compile the shadow material";
+                                         "unable to compile the shadow material";
     inst_.pipelines.require_native_shadows(reason, material->id.name + 2);
     return nullptr;
   }
@@ -468,16 +780,35 @@ void SyncModule::capture_shadow_shell(const ObjectHandle &ob_handle, uint32_t bl
   blender::Material *blender_mat = GPU_material_get_material(material.outline_shell_shadow.gpumat);
   GPUMaterial *geometry = inst_.materials.shadow_shader_get(
       blender_mat, MAT_PIPE_HARDWARE_SHELL_GEOMETRY, true);
-  GPUMaterial *tint = material.has_outline_shell_transparent_shadows ?
-                          inst_.materials.shadow_shader_get(blender_mat, MAT_PIPE_SHADOW_TINT, true) :
-                          nullptr;
-  if (!geometry || (material.has_outline_shell_transparent_shadows && !tint)) {
+  if (!geometry) {
+    return;
+  }
+  float shell_alpha = 1.0f;
+  bool no_shadow = false;
+  if (material.has_outline_shell_transparent_shadows && blender_mat && blender_mat->nodetree) {
+    const bNodeTree &tree = *blender_mat->nodetree;
+    tree.ensure_topology_cache();
+    tree.ensure_interface_cache();
+    ResourceScope scope;
+    bke::ComputeContextCache compute_context_cache;
+    nodes::SocketValueInferencer inferencer{tree, scope, compute_context_cache};
+    for (const bNode *node : tree.nodes_by_type("ShaderNodeOutputOutlineShell"_ustr)) {
+      if (node->is_muted()) {
+        continue;
+      }
+      if (const bNodeSocket *alpha_sock = bke::node_find_socket(*node, SOCK_IN, "Alpha"_ustr)) {
+        shell_alpha = math::clamp(inferred_socket_float_value(alpha_sock, inferencer), 0.0f, 1.0f);
+      }
+      break;
+    }
+    no_shadow = (shell_alpha <= 1.0e-4f);
+  }
+  if (no_shadow) {
     return;
   }
   for (const int instance : IndexRange(ob_handle.instances_count())) {
     ResourceHandle handle = ob_handle.res_handle.sub_handle(instance);
     HardwareRaytraceSceneEntry entry{ObjectKey(ob_handle, instance)};
-    entry.hit_eval_object = ob_handle.stable_hit_eval_object();
     entry.batch = batch;
     entry.shell_geometry_material = geometry;
     entry.resource_handle = handle;
@@ -487,9 +818,8 @@ void SyncModule::capture_shadow_shell(const ObjectHandle &ob_handle, uint32_t bl
     entry.shadow_blocker_set = blocker_set;
     entry.casts_shadow = true;
     entry.visible_raycast = false;
-    entry.shadow_tint_material = tint;
-    entry.shadow_material.flags = GPU_HARDWARE_RAYTRACE_SHADOW_ONLY_SHELL |
-                        (tint ? GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA : 0u);
+    entry.shadow_material.alpha = shell_alpha;
+    entry.shadow_material.flags = 0u;
     hardware_raytrace_scene_entries_.append(std::move(entry));
     pending_shadow_shells_ = true;
   }
@@ -545,39 +875,6 @@ bool SyncModule::prepare_shadow_shell_batches()
   return have_draws;
 }
 
-static GPUMaterial *shadow_replay_material(Instance &inst,
-                                           GPUMaterial *gpu_material,
-                                           HardwareMaterialProxy &proxy,
-                                           bool supports_replay)
-{
-  blender::Material *material = GPU_material_get_material(gpu_material);
-  const bool alpha = material && (material->blend_flag & MA_BL_TRANSPARENT_SHADOW) &&
-                     !proxy.shadow_alpha.image &&
-                     !(proxy.flags & GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA) &&
-                     (proxy.dynamic_shadow_alpha ||
-                      GPU_material_flag_get(gpu_material, GPU_MATFLAG_TRANSPARENT));
-  const bool tint = proxy.dynamic_shadow_tint &&
-                    (inst.path_tracing.enabled() ||
-                     inst.scene->eevee.hardware_raytracing_shadow_transparency > 0.0f);
-  if (!alpha && !tint) {
-    return nullptr;
-  }
-  if (!supports_replay) {
-    inst.pipelines.require_native_shadows("shadow material replay requires a mesh",
-                                          material->id.name + 2);
-    return nullptr;
-  }
-  GPUMaterial *replay = inst.materials.shadow_shader_get(material, MAT_PIPE_SHADOW_TINT);
-  if (!replay) {
-    return nullptr;
-  }
-  proxy.flags |= GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT;
-  if (alpha) {
-    proxy.flags |= GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA;
-  }
-  return replay;
-}
-
 void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_handle,
                                                        uint32_t shadow_blocker_set,
                                                        const Material &material,
@@ -606,17 +903,11 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
   if (!hardware_shadow_caster && !visible_raycast) {
     return;
   }
-  if (hardware_shadow_caster && blender_mat && !material.has_ray_surface &&
-      ob_handle.instances_count() > 0)
-  {
+  if (hardware_shadow_caster && blender_mat && ob_handle.instances_count() > 0) {
     pending_shadow_materials_.append(
         {gpumat, IndexRange(hardware_raytrace_scene_entries_.size(), ob_handle.instances_count())});
   }
 
-  const uint64_t material_hash = material.has_ray_surface ?
-                                     gpu_material_runtime_hash(material.ray_shadow ?
-                                                                   material.ray_shadow : gpumat) :
-                                     0;
   const blender::Material *raycast_alpha_material =
       visible_raycast && !is_sculpt && gpumat &&
               GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) ?
@@ -641,19 +932,15 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
     }
     gpu::Shader *shader = GPU_material_get_shader(mat);
     return shader != nullptr &&
-           (GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0 ||
-            GPU_shader_get_ssbo_binding(shader, "material_shadow_hits") >= 0);
+           GPU_shader_get_sampler_binding(shader, "shader_info_hardware_visibility_tx") >= 0;
   };
   const bool hardware_shadow_receiver =
       (blender_mat && blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD) ||
       mat_reads_hwrt_shadow(gpumat) || mat_reads_hwrt_shadow(material.npr.gpumat);
 
-  /* 5.2 batches object instances into a resource range. Nuru's single object matrix cannot
-   * describe that range: retain one entry and replay handle per actual instance. */
   for (const int instance : IndexRange(ob_handle.instances_count())) {
     hardware_raytrace_scene_entries_.append(
         {ObjectKey(ob_handle, instance),
-         ob_handle.stable_hit_eval_object(),
          geom,
          int(ob_handle.recalc),
          ob_handle.res_handle.sub_handle(instance),
@@ -661,8 +948,8 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
          1,
          material_slot,
          is_sculpt,
-         material.ray_shadow_material,
-         material_hash,
+         {},
+         0,
          ob_handle.object->shadow_terminator_geometry_offset,
          shadow_blocker_set,
          casts_shadow,
@@ -671,60 +958,32 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
          hardware_shadow_receiver,
          true,
          {},
-         material.ray_shadow,
          raycast_alpha_material});
   }
 }
 
-/* Delay camera-surface classification until per-light demand is known. PT can
- * often use its own scene exclusively. Ray Surface resources were bound at mesh sync. */
 void SyncModule::resolve_shadow_materials()
 {
   if (pending_shadow_materials_.is_empty() || !inst_.raytracing.use_hardware_shadows()) {
     return;
   }
   const bool pt_enabled = inst_.path_tracing.enabled();
-  /* Socket inference, shader selection and the animated texture hash are material work.
-   * Limit reuse to this sync so edits, image sequences and queued shaders remain live. */
   struct ResolvedShadowMaterial {
     HardwareMaterialProxy proxy;
-    GPUMaterial *replay;
     uint64_t hash;
   };
-  Map<std::pair<GPUMaterial *, bool>, ResolvedShadowMaterial> resolved;
+  Map<GPUMaterial *, ResolvedShadowMaterial> resolved;
   for (const PendingShadowMaterial &pending : pending_shadow_materials_) {
     GPUMaterial *gpu_material = pending.material;
-    const bool supports_replay = !hardware_raytrace_scene_entries_[pending.instances.first()].is_sculpt;
-    const auto key = std::make_pair(gpu_material, supports_replay);
-    const ResolvedShadowMaterial &result = resolved.lookup_or_add_cb(key, [&]() {
+    const ResolvedShadowMaterial &result = resolved.lookup_or_add_cb(gpu_material, [&]() {
       blender::Material *material = GPU_material_get_material(gpu_material);
       HardwareMaterialProxy proxy = material_hardware_proxy(material, pt_enabled);
-      if (pt_enabled && proxy.shadow_alpha.image == nullptr) {
-        const PathTracingModule::ShadowProxyHint hint =
-            inst_.path_tracing.material_shadow_proxy_hint(material);
-        if (hint.valid && !hint.has_ray_surface) {
-          proxy.color_alpha = hint.color_alpha;
-          proxy.params = float4(hint.roughness, hint.metallic, hint.transmission, hint.ior);
-          proxy.flags &= ~(GPU_HARDWARE_RAYTRACE_THIN_WALLED |
-                           GPU_HARDWARE_RAYTRACE_DYNAMIC_SHADOW_TINT |
-                           GPU_HARDWARE_RAYTRACE_MATERIAL_SHADOW_ALPHA);
-          if (hint.thin_walled) {
-            proxy.flags |= GPU_HARDWARE_RAYTRACE_THIN_WALLED;
-          }
-          proxy.flags |= GPU_HARDWARE_RAYTRACE_CONSTANT_SHADOW_ALPHA;
-          proxy.dynamic_shadow_alpha = false;
-          proxy.dynamic_shadow_tint = false;
-        }
-      }
-      GPUMaterial *replay = shadow_replay_material(inst_, gpu_material, proxy, supports_replay);
-      return ResolvedShadowMaterial{
-          proxy, replay, gpu_material_runtime_hash(replay ? replay : gpu_material)};
+      return ResolvedShadowMaterial{proxy, gpu_material_runtime_hash(gpu_material)};
     });
     for (const int index : pending.instances) {
       HardwareRaytraceSceneEntry &entry = hardware_raytrace_scene_entries_[index];
       entry.shadow_material = result.proxy;
       entry.shadow_alpha = result.proxy.shadow_alpha;
-      entry.shadow_tint_material = result.replay;
       entry.material_runtime_hash = result.hash;
       if (result.proxy.shadow_alpha.image) {
         entry.raycast_alpha_material = nullptr;
@@ -779,7 +1038,7 @@ void SyncModule::finalize_hardware_raytrace_scene_entries()
         entry.batch,
         entry.material_slot,
         entry.is_sculpt,
-        get_default_hash(entry.material_runtime_hash,
+        get_default_hash(get_default_hash(entry.material_runtime_hash, entry.shadow_material.flags),
                          entry.casts_shadow,
                          entry.visible_raycast,
                          entry.needs_surface_normals,

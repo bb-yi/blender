@@ -8,6 +8,8 @@
  * Preserves sharp ray-traced shadows, self/cast classification, overlap mask, shadow linking,
  * transparent/colored shadows, soft emitter sampling, and position-fetch shadow terminator offset. */
 
+/* Host/Slang ABI parity: struct layouts and constants below are verified by static_assert
+ * size and offsetof checks in eevee_raytrace_shared.hh and eevee_raytrace_hardware.cc. */
 #include "eevee_pathtracing_ray_flags.h"
 
 static const float PT_PI = 3.14159265358979323846f;
@@ -19,6 +21,7 @@ static const float3 SHADOW_LUMA = float3(0.2126f, 0.7152f, 0.0722f);
 static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
 static const uint PT_MAT_FLAG_HAS_ALPHA = (1u << 4u);
+static const uint PT_MAT_FLAG_SHADOW_THIN_WALLED = (1u << 19u);
 
 static const uint PT_SH_OPT_CLASSIFY = (1u << 0u);
 static const uint PT_SH_OPT_OVERLAP = (1u << 1u);
@@ -27,8 +30,10 @@ static const uint PT_SH_OPT_POS_FETCH = (1u << 3u);
 static const uint PT_SH_OPT_TRANSPARENT = (1u << 4u);
 static const uint PT_SH_OPT_SOFT_TERMINATOR = (1u << 5u);
 static const uint PT_SH_OPT_RECEIVER_MASK = (1u << 6u);
-static const uint PT_SH_OPT_CAPTURE_TINT = (1u << 7u);
 static const uint PT_SH_OPT_LAYER_MASK = (1u << 8u);
+
+static const uint LIGHT_SPOT_SPHERE = 12u;
+static const uint LIGHT_SPOT_DISK = 13u;
 
 struct PathTracingDataStub {
   uint4 r0;
@@ -63,14 +68,13 @@ struct PrimitiveRecord {
   uint normal1_packed;
   uint material_triangle_and_sign;
   uint normal2_packed;
-  float tangent_z;
+  uint tangent_packed;
 };
 
 struct TriAuxRecord {
   float2 uv0;
   float2 uv1;
   float2 uv2;
-  float2 tangent_xy;
 };
 
 struct MaterialRecord {
@@ -93,6 +97,7 @@ struct MaterialRecord {
   float tex_uv_rot;
   float sss_anisotropy;
   uint4 surface_grid;
+  float4 ray_length_fade;
 };
 
 struct PTShadowPassHeader {
@@ -107,24 +112,6 @@ struct PTShadowPassHeader {
   int4 resolution_receiver;
   float4 shadow_params;
   uint4 options;
-  int4 tint_rect;
-  uint4 tint_params;
-};
-
-struct ShadowTintHit {
-  uint4 identity;
-  float4 barycentric;
-  float4 origin;
-  float4 before_visibility;
-  float4 before_self;
-  float4 transmission;
-};
-
-struct ShadowTintRay {
-  uint4 range;
-  float4 tail_visibility;
-  float4 tail_self;
-  float4 fallback;
 };
 
 struct PTShadowLightRecord {
@@ -135,6 +122,15 @@ struct PTShadowLightRecord {
   float4 x_axis_size_x;
   float4 y_axis_size_y;
   float4 shadow_offset_infl;
+  float4 z_axis_spot_tan;
+  float4 spot_size_inv_pad;
+};
+
+struct CurveSegRecord {
+  uint tangent_packed;
+  uint uv_packed;
+  uint material_id;
+  uint flags_radius;
 };
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene_as;
@@ -146,12 +142,8 @@ struct PTShadowLightRecord {
 [[vk::binding(7, 0)]] StructuredBuffer<PTShadowLightRecord> shadow_lights_buf;
 [[vk::binding(8, 0)]] StructuredBuffer<TriAuxRecord> tri_aux_buf;
 [[vk::binding(9, 0)]] StructuredBuffer<float> world_sunlight_dir_buf;
-[[vk::binding(10, 0)]] StructuredBuffer<int4> shadow_tint_bounds_buf;
-[[vk::binding(11, 0)]] StructuredBuffer<uint> shadow_replay_map;
-[[vk::binding(13, 0)]] RWStructuredBuffer<ShadowTintHit> shadow_tint_hits;
-[[vk::binding(15, 0)]] RWStructuredBuffer<uint> shadow_tint_count;
-[[vk::binding(32, 0)]] RWStructuredBuffer<ShadowTintRay> shadow_tint_rays;
 [[vk::binding(37, 0)]] StructuredBuffer<uint4> surface_samples;
+[[vk::binding(56, 0)]] StructuredBuffer<CurveSegRecord> curve_seg_buf;
 
 [[vk::binding(16, 0)]] Sampler2D depth_tx;
 [[vk::binding(17, 0)]] Sampler2DArray<uint4> gbuf_header_tx;
@@ -322,11 +314,6 @@ float3 prepass_shadow_smooth_normal(int2 texel, int source, float3 fallback)
   return any(encoded > float3(0.0f, 0.0f, 0.0f)) ? normalize(encoded * 2.0f - 1.0f) : fallback;
 }
 
-float shadow_ray_after_hit(float dist)
-{
-  return asfloat(max(asuint(abs(dist)) + 1u, 0x00800000u));
-}
-
 float shadow_receiver_front_depth(float reverse_depth, bool is_orthographic)
 {
   float depth = 1.0f - reverse_depth;
@@ -479,15 +466,22 @@ float2 transform_uv(float2 uv, float4 st, float rot)
 
 float pick_channel(float4 v, int ch)
 {
+  if (ch == 0) return v.x;
   if (ch == 1) return v.y;
   if (ch == 2) return v.z;
   if (ch == 3) return v.w;
-  return v.x;
+  return dot(v.rgb, SHADOW_LUMA);
 }
 
-float4 sample_mat_tex(int idx, float2 uv)
+float4 sample_mat_tex(int idx, float2 uv, bool closest = false)
 {
   int slot = clamp(idx, 0, 255);
+  if (closest) {
+    uint tw = 1u, th = 1u, mips = 1u;
+    mat_textures[NonUniformResourceIndex(slot)].GetDimensions(0, tw, th, mips);
+    float2 sz = float2(max(tw, 1u), max(th, 1u));
+    uv = (floor(uv * sz) + 0.5f) / sz;
+  }
   return mat_textures[NonUniformResourceIndex(slot)].SampleLevel(uv, 0.0f);
 }
 
@@ -547,7 +541,8 @@ TerminatorReceiver terminator_from_hit(float3 P,
   }
   InstanceRecord inst = instance_buf[inst_id];
   float cutoff = float(inst.visibility_mask >> 16u) * (1.0f / 65535.0f);
-  if (cutoff <= 0.0f || prim_idx >= inst.primitive_count) {
+  if (cutoff <= 0.0f || prim_idx >= inst.primitive_count ||
+      (inst.visibility_mask & (PT_INST_FLAG_CURVES | PT_INST_FLAG_SHADOW_SHELL)) != 0u) {
     return terminator_none();
   }
   uint pid = inst.primitive_offset + prim_idx;
@@ -742,106 +737,82 @@ bool shadow_link_includes(uint set_id, uint2 membership)
   return set_id < 64u && (membership[set_id >> 5u] & (1u << (set_id & 31u))) != 0u;
 }
 
-struct TintRayState {
-  bool active;
-  uint pixel_index;
-  uint ray_index;
-  uint first_hit;
-  uint last_hit;
-  int sample_count;
-  uint capacity;
-  bool overflow;
-  uint segment_events;
-  float3 segment_visibility;
-  float3 segment_self;
+/* Byte-identical to pt_trace_core.slangh: pt_surface_fetch / interpolate / sample. */
+struct PtSurfaceSample {
+  float3 color;
+  float3 emission;
+  float3 params;
+  float3 transmittance;
+  bool unlit;
 };
 
-void tint_ray_init(inout TintRayState state, int sample_index, int sample_count)
+PtSurfaceSample pt_surface_fetch(uint index)
 {
-  state.ray_index = state.pixel_index + uint(sample_index);
-  state.sample_count = sample_count;
-  state.first_hit = 0u;
-  state.last_hit = 0u;
-  state.overflow = false;
-  state.segment_events = 0u;
-  state.segment_visibility = float3(1.0f, 1.0f, 1.0f);
-  state.segment_self = float3(0.0f, 0.0f, 0.0f);
-}
-
-void tint_ray_record(inout TintRayState state,
-                     uint entry,
-                     uint primitive,
-                     float2 barycentric,
-                     bool front_facing,
-                     float3 origin,
-                     float3 fallback,
-                     float uncovered,
-                     float tint_weight,
-                     bool self_hit,
-                     bool opaque_eligible)
-{
-  uint index;
-  InterlockedAdd(shadow_tint_count[0], 1u, index);
-  if (index >= state.capacity) {
-    state.overflow = true;
-    return;
-  }
-  uint flags = (front_facing ? 1u : 0u) | (self_hit ? 2u : 0u);
-  ShadowTintHit hit;
-  hit.identity = uint4(entry, primitive, (state.ray_index << 2u) | flags, 0u);
-  hit.barycentric = float4(barycentric, uncovered, tint_weight);
-  hit.origin = float4(origin, 0.0f);
-  hit.before_visibility = float4(state.segment_visibility, float(state.segment_events));
-  hit.before_self = float4(state.segment_self, opaque_eligible ? 1.0f : 0.0f);
-  hit.transmission = float4(fallback, 0.0f);
-  shadow_tint_hits[index] = hit;
-  if (state.last_hit != 0u) {
-    shadow_tint_hits[state.last_hit - 1u].identity.w = index + 1u;
+  uint4 s = surface_samples[index];
+  PtSurfaceSample v;
+  v.color = float3(f16tof32(s.x), f16tof32(s.x >> 16), f16tof32(s.y));
+  v.emission = float3(f16tof32(s.y >> 16), f16tof32(s.z), f16tof32(s.z >> 16));
+  v.unlit = s.w == 0x40000000u;
+  v.transmittance = v.unlit ? v.color : float3(0.0f);
+  if (v.unlit) v.color = float3(0.0f);
+  if (s.w & 0x80000000u) {
+    v.params = float3(uint3(s.w, s.w >> 8, s.w >> 16) & 255u) * (1.0f / 255.0f);
+    v.transmittance = float3(float((s.w >> 24) & 127u) * (1.0f / 127.0f));
   }
   else {
-    state.first_hit = index + 1u;
+    v.params = float3(uint3(s.w, s.w >> 10, s.w >> 20) & 1023u) * (1.0f / 1023.0f);
   }
-  state.last_hit = index + 1u;
-  state.segment_visibility = float3(1.0f, 1.0f, 1.0f);
-  state.segment_self = float3(0.0f, 0.0f, 0.0f);
-  state.segment_events = 0u;
+  return v;
 }
 
-void tint_ray_finish(inout TintRayState state,
-                     float4 fallback,
-                     float3 upper_visibility,
-                     uint receiver_id,
-                     uint events,
-                     bool classify_overlap)
+PtSurfaceSample pt_surface_interpolate(uint offset, uint side, float2 bary)
 {
-  if (!state.active || state.first_hit == 0u || state.overflow ||
-      (receiver_id == SHADOW_UNKNOWN_RECEIVER_ID && all(upper_visibility == float3(0.0f, 0.0f, 0.0f))))
-  {
-    return;
+  if (side == 1u) {
+    return pt_surface_fetch(offset);
   }
-  ShadowTintRay ray;
-  ray.range = uint4(state.first_hit,
-                    uint(state.sample_count),
-                    uint(events == 5u),
-                    state.segment_events | (classify_overlap ? 8u : 0u));
-  ray.tail_visibility = float4(state.segment_visibility, 0.0f);
-  ray.tail_self = float4(state.segment_self, 0.0f);
-  ray.fallback = fallback;
-  shadow_tint_rays[state.ray_index] = ray;
+  float2 xy = saturate(bary) * float(side - 1u);
+  uint2 p = uint2(xy);
+  uint row_width = side - p.y;
+  uint index = offset + p.y * (side + row_width + 1u) / 2u + min(p.x, row_width - 1u);
+  if (p.x + 1u >= row_width) {
+    return pt_surface_fetch(index);
+  }
+  float2 f = xy - float2(p);
+  bool upper = f.x + f.y > 1.0f && p.x + 2u < row_width;
+  float3 w = float3(abs(1.0f - f.x - f.y), upper ? 1.0f - f.yx : f);
+  PtSurfaceSample a = pt_surface_fetch(upper ? index + row_width + 1u : index);
+  PtSurfaceSample b = pt_surface_fetch(index + 1u);
+  PtSurfaceSample c = pt_surface_fetch(index + row_width);
+  a.color = w.x * a.color + w.y * b.color + w.z * c.color;
+  a.emission = w.x * a.emission + w.y * b.emission + w.z * c.emission;
+  a.params = w.x * a.params + w.y * b.params + w.z * c.params;
+  a.transmittance = w.x * a.transmittance + w.y * b.transmittance + w.z * c.transmittance;
+  a.unlit = (a.unlit || w.x == 0.0f) && (b.unlit || w.y == 0.0f) && (c.unlit || w.z == 0.0f);
+  return a;
 }
 
-float4 sample_surface_atlas_trans(MaterialRecord mat, uint tri_bits, float2 bary, bool front)
+float eval_ray_length_fade(float4 rlf, float hit_t)
 {
-  uint edge = mat.surface_grid.y;
-  uint tri_id = tri_bits & 0x7FFFFFFFu;
-  uint sides = ((mat.surface_grid.z & PT_SURFACE_TWO_SIDED) != 0u) ? 2u : 1u;
-  uint side = (!front && sides == 2u) ? 1u : 0u;
-  float2 c = float2(bary.x, bary.y) * float(edge - 1u);
-  uint i = min(uint(c.x), edge - 1u);
-  uint j = min(uint(c.y), edge - 1u);
-  uint idx = mat.surface_grid.x + (tri_id * sides + side) * (edge * edge) + j * edge + i;
-  uint4 packed = surface_samples[idx];
-  return float4(unpack_half2(packed.x).xy, unpack_half2(packed.y).xy);
+  if (rlf.y <= rlf.x || rlf.y <= 0.0f) {
+    return 1.0f;
+  }
+  float u = saturate((hit_t - rlf.x) / max(rlf.y - rlf.x, 1e-6f));
+  return saturate(lerp(rlf.z, rlf.w, u));
+}
+
+PtSurfaceSample pt_surface_sample(MaterialRecord mat, uint triangle_and_sign, float2 bary, bool front)
+{
+  if ((mat.surface_grid.z & PT_SURFACE_PER_OBJECT) != 0u) {
+    uint face = ((mat.surface_grid.z & PT_SURFACE_TWO_SIDED) != 0u && !front) ? 1u : 0u;
+    return pt_surface_fetch(mat.surface_grid.x + face);
+  }
+  uint triangle = triangle_and_sign & ~0x80000000u;
+  uint side = mat.surface_grid.y;
+  if ((mat.surface_grid.z & PT_SURFACE_TWO_SIDED) != 0u) {
+    triangle = triangle * 2u + (front ? 0u : 1u);
+  }
+  uint offset = mat.surface_grid.x + triangle * (side * (side + 1u) / 2u);
+  return pt_surface_interpolate(offset, side, bary);
 }
 
 float4 trace_shadow_visibility(float3 origin,
@@ -854,15 +825,13 @@ float4 trace_shadow_visibility(float3 origin,
                                uint receiver_id,
                                bool include_overlap,
                                inout float overlap,
-                               inout TintRayState tint_state,
                                PTShadowPassHeader hdr)
 {
   bool restricted = any(membership != uint2(0xFFFFFFFFu, 0xFFFFFFFFu));
   bool has_trans = (hdr.options.y & PT_SH_OPT_TRANSPARENT) != 0u;
-  bool capture_tint = tint_state.active;
 
   /* Fast opaque path: single hardware ray query loop with zero material fetches. */
-  if (!restricted && !has_trans && !capture_tint) {
+  if (!restricted && !has_trans) {
     bool classify = receiver_id != SHADOW_UNKNOWN_RECEIVER_ID;
     uint flags = RAY_FLAG_FORCE_OPAQUE | (classify ? 0u : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH);
     bool self = false;
@@ -888,33 +857,40 @@ float4 trace_shadow_visibility(float3 origin,
       if (!include_overlap) {
         break;
       }
-      tmin = shadow_ray_after_hit(q.CommittedRayT());
+      float hit_t = q.CommittedRayT();
+      tmin = shadow_ray_after_hit(hit_t);
     }
     return self ? float4(0.0f, 0.0f, 0.0f, 1.0f) : float4(1.0f, 1.0f, 1.0f, 0.0f);
   }
 
   float3 visibility = float3(1.0f, 1.0f, 1.0f);
-  float3 upper_visibility = float3(1.0f, 1.0f, 1.0f);
   float self_shadow = 0.0f;
   bool transmitted = false;
   uint events = 0u;
-  uint max_steps = capture_tint ? 64u : 32u;
+  uint max_steps = 32u;
 
   bool split_fast = !restricted;
   bool opaque_hit = false;
   bool opaque_self = false;
   float trans_tmax = tmax;
   if (split_fast) {
+    bool opaque_early_out = (receiver_id == SHADOW_UNKNOWN_RECEIVER_ID);
+    uint opaque_flags = opaque_early_out ?
+        (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) :
+        RAY_FLAG_FORCE_OPAQUE;
     RayDesc oray;
     oray.Origin = origin;
     oray.Direction = direction;
     oray.TMin = tmin;
     oray.TMax = tmax;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> oq;
-    oq.TraceRayInline(scene_as, RAY_FLAG_FORCE_OPAQUE, 0x01u, oray);
+    oq.TraceRayInline(scene_as, opaque_flags, 0x01u, oray);
     while (oq.Proceed()) {
     }
     if (oq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+      if (opaque_early_out) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
       uint oiid = oq.CommittedInstanceID();
       opaque_self = (receiver_id != SHADOW_UNKNOWN_RECEIVER_ID &&
                      oiid < hdr.options.z && instance_buf[oiid].flags == receiver_id);
@@ -966,7 +942,8 @@ float4 trace_shadow_visibility(float3 origin,
     uint pidx = q.CommittedPrimitiveIndex();
     float2 bary = q.CommittedTriangleBarycentrics();
     bool front_facing = q.CommittedTriangleFrontFace();
-    tmin = shadow_ray_after_hit(q.CommittedRayT());
+    float hit_t = q.CommittedRayT();
+    tmin = shadow_ray_after_hit(hit_t);
     if (iid >= hdr.options.z) {
       visibility = float3(0.0f, 0.0f, 0.0f);
       extinguished = true;
@@ -985,19 +962,6 @@ float4 trace_shadow_visibility(float3 origin,
         self_shadow += dot(visibility, SHADOW_LUMA);
       }
       visibility = next_vis;
-      if (capture_tint) {
-        tint_state.segment_events = hwrt_shadow_append(tint_state.segment_events, ev);
-        if (self_hit) {
-          tint_state.segment_self += tint_state.segment_visibility;
-        }
-        tint_state.segment_visibility = float3(0.0f, 0.0f, 0.0f);
-        upper_visibility = float3(0.0f, 0.0f, 0.0f);
-        if (include_overlap && (events == 1u || (tint_state.first_hit != 0u && (events & 4u) == 0u))) {
-          continue;
-        }
-        extinguished = true;
-        break;
-      }
       if (events != 1u) {
         extinguished = true;
         break;
@@ -1005,38 +969,54 @@ float4 trace_shadow_visibility(float3 origin,
       continue;
     }
 
-    uint pid = is_shell ? 0u : (inst.primitive_offset + pidx);
-    if (!is_shell && pid >= hdr.options.w) {
+    bool is_curve = (inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u;
+    uint pid = (is_shell || is_curve) ? 0u : (inst.primitive_offset + pidx);
+    if (!is_shell && !is_curve && (pidx >= inst.primitive_count || pid >= hdr.options.w)) {
       visibility = float3(0.0f, 0.0f, 0.0f);
       extinguished = true;
       break;
     }
-    PrimitiveRecord prim;
+    PrimitiveRecord prim = (PrimitiveRecord)0;
     uint mat_idx = inst.material_offset;
-    uint replay_prim = pidx;
-    if (!is_shell) {
+    if (is_curve) {
+      uint seg_idx = pt_curve_segment_index(inst.visibility_mask, pidx);
+      if (seg_idx >= inst.primitive_count) {
+        visibility = float3(0.0f);
+        extinguished = true;
+        break;
+      }
+      CurveSegRecord cs = curve_seg_buf[inst.primitive_offset + seg_idx];
+      mat_idx = inst.material_offset + cs.material_id;
+    }
+    else if (!is_shell) {
       prim = primitive_buf[pid];
       mat_idx = inst.material_offset + prim.material_id;
-      replay_prim = prim.material_triangle_and_sign & 0x7FFFFFFFu;
     }
     MaterialRecord mat = material_buf[mat_idx];
-    bool material_alpha = (mat.flags & PT_MAT_FLAG_SHADOW_MATERIAL_ALPHA) != 0u;
-    bool replay_tint = (mat.flags & PT_MAT_FLAG_SHADOW_REPLAY_TINT) != 0u;
-    uint replay_entry = capture_tint ? shadow_replay_map[mat_idx] : 0xFFFFFFFFu;
-    bool has_replay = capture_tint && (replay_entry != 0xFFFFFFFFu) && (material_alpha || replay_tint);
+    if ((mat.flags & PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP) != 0u) {
+      continue;
+    }
+    if ((mat.flags & (PT_MAT_FLAG_SHADOW_BACKFACE_SKIP | PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP)) != 0u) {
+      if (((mat.flags & PT_MAT_FLAG_SHADOW_BACKFACE_SKIP) != 0u && !front_facing) ||
+          ((mat.flags & PT_MAT_FLAG_SHADOW_FRONTFACE_SKIP) != 0u && front_facing))
+      {
+        continue;
+      }
+    }
 
     float mt = clamp(mat.params.z, 0.0f, 1.0f);
     float ma = clamp(mat.extra_params.w, 0.0f, 1.0f);
     float3 base_c = mat.base_color.rgb;
-    bool has_alpha_tex = !is_shell && (mat.tex_indices1.y >= 0);
-    if (!is_shell && !material_alpha &&
+    bool has_alpha_tex = !is_shell && !is_curve && (mat.tex_indices1.y >= 0);
+    if (!is_shell && !is_curve &&
         (mat.tex_indices0.x >= 0 || has_alpha_tex || mat.tex_indices1.z >= 0))
     {
-      TriAuxRecord ta = tri_aux_buf[pid];
+      TriAuxRecord ta = tri_aux_buf[inst._pad_emissive_link.y + pidx];
       float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
       float2 suv = transform_uv(ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
       if (mat.tex_indices0.x >= 0) {
-        float4 btex = sample_mat_tex(mat.tex_indices0.x, suv);
+        float4 btex = sample_mat_tex(
+            mat.tex_indices0.x, suv, (mat.tex_indices1.w & (1u << 16u)) != 0u);
         base_c = saturate(btex.rgb * mat.tex_tint.rgb);
         if (!has_alpha_tex && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
             ((mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u))
@@ -1045,36 +1025,60 @@ float4 trace_shadow_visibility(float3 origin,
         }
       }
       if (has_alpha_tex) {
-        float4 atex = sample_mat_tex(mat.tex_indices1.y, suv);
+        float4 atex = sample_mat_tex(
+            mat.tex_indices1.y, suv, (mat.tex_indices1.w & (1u << 17u)) != 0u);
         ma = saturate(pick_channel(atex, (mat.tex_indices1.w >> 8u) & 0xFu));
       }
       if (mat.tex_indices1.z >= 0) {
-        float4 ttex = sample_mat_tex(mat.tex_indices1.z, suv);
+        float4 ttex = sample_mat_tex(
+            mat.tex_indices1.z, suv, (mat.tex_indices1.w & (1u << 18u)) != 0u);
         mt = saturate(pick_channel(ttex, (mat.tex_indices1.w >> 12u) & 0xFu));
       }
     }
+    /* Reuse PT surface_samples triangular lattice directly for procedural/Ray-Surface shadows. */
+    float rl_fade = eval_ray_length_fade(mat.ray_length_fade, hit_t);
+    if (rl_fade <= 1e-5f) {
+      continue;
+    }
+    bool atlas_unlit = false;
+    float3 atlas_tr = float3(1.0f, 1.0f, 1.0f);
+    uint surf_channels = mat.surface_grid.z;
+    if (!is_shell && !is_curve && mat.surface_grid.y > 0u &&
+        (surf_channels & (PT_SURFACE_COLOR | PT_SURFACE_TRANSMISSION | PT_SURFACE_ALPHA)) != 0u)
+    {
+      PtSurfaceSample ss = pt_surface_sample(mat, prim.material_triangle_and_sign, bary, front_facing);
+      if (ss.unlit) {
+        atlas_unlit = true;
+        atlas_tr = lerp(float3(1.0f, 1.0f, 1.0f), ss.transmittance, rl_fade);
+      }
+      else {
+        if ((surf_channels & PT_SURFACE_COLOR) != 0u) base_c = ss.color;
+        if ((surf_channels & PT_SURFACE_TRANSMISSION) != 0u) mt = ss.params.z;
+        if ((surf_channels & PT_SURFACE_ALPHA) != 0u) ma = saturate(1.0f - max(ss.transmittance.x, max(ss.transmittance.y, ss.transmittance.z)));
+      }
+    }
+    ma *= rl_fade;
     bool cutout = has_alpha_tex || ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u && mt <= 1.0e-4f);
-    bool opaque_eligible = (mt <= 1.0e-4f);
+    bool opaque_eligible = !atlas_unlit && (mt <= 1.0e-4f);
     bool is_opaque_slot = (mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) == 0u;
     float eff_strength = (transmitted && !cutout) ? 1.0f : transparency;
-    float uncovered = 0.0f;
-    float tint_weight = 0.0f;
     float3 through = float3(0.0f, 0.0f, 0.0f);
-    if (material_alpha) {
-      through = float3(1.0f, 1.0f, 1.0f);
-      tint_weight = -1.0f - eff_strength;
+    if (atlas_unlit && !is_opaque_slot) {
+      through = cutout ? atlas_tr : (atlas_tr * eff_strength);
+      transmitted = transmitted || !cutout;
     }
     else if (!is_opaque_slot) {
       float f_frac = max(mt * (1.0f - clamp(mat.params.y, 0.0f, 1.0f)), 1.0f - (cutout ? 1.0f : ma));
       float f_loss = 1.0f;
-      if (mt > 0.25f && (mat.flags & PT_MAT_FLAG_THIN_WALLED) == 0u) {
+      if (mt > 0.25f &&
+          (mat.flags & (PT_MAT_FLAG_THIN_WALLED | PT_MAT_FLAG_SHADOW_THIN_WALLED)) == 0u) {
         float bend = clamp((max(mat.params.w, 1.0f) - 1.0f) * 3.0f, 0.0f, 1.0f) *
                      (1.0f - smoothstep(0.05f, 0.35f, clamp(mat.params.x, 0.0f, 1.0f)));
         f_loss = lerp(1.0f, 0.55f, bend);
       }
       float weight = f_frac * f_loss * eff_strength * (cutout ? ma : 1.0f);
-      uncovered = (cutout ? (1.0f - ma) : 0.0f) + weight * (1.0f - f_frac);
-      tint_weight = weight * f_frac;
+      float uncovered = (cutout ? (1.0f - ma) : 0.0f) + weight * (1.0f - f_frac);
+      float tint_weight = weight * f_frac;
       through = float3(uncovered, uncovered, uncovered) + tint_weight * clamp(base_c, 0.0f, 1.0f);
       transmitted = transmitted || !cutout;
     }
@@ -1085,41 +1089,7 @@ float4 trace_shadow_visibility(float3 origin,
       self_shadow += dot(visibility - next_vis, SHADOW_LUMA);
     }
     visibility = next_vis;
-    if (capture_tint) {
-      bool dynamic_tint = has_replay && (material_alpha || (tint_weight > 0.0f && replay_tint));
-      if (dynamic_tint) {
-        tint_ray_record(tint_state,
-                        replay_entry,
-                        replay_prim,
-                        bary,
-                        front_facing,
-                        origin,
-                        through,
-                        uncovered,
-                        material_alpha ? (-1.0f - eff_strength) : tint_weight,
-                        self_hit,
-                        opaque_eligible);
-        upper_visibility *= material_alpha ? float3(1.0f, 1.0f, 1.0f) :
-                                             float3(uncovered + tint_weight, uncovered + tint_weight, uncovered + tint_weight);
-      }
-      else {
-        tint_state.segment_events = hwrt_shadow_append(tint_state.segment_events, ev);
-        float3 next_seg = tint_state.segment_visibility * through;
-        if (self_hit) {
-          tint_state.segment_self += tint_state.segment_visibility - next_seg;
-        }
-        tint_state.segment_visibility = next_seg;
-        upper_visibility *= through;
-      }
-      if (include_overlap && (events == 1u || (tint_state.first_hit != 0u && (events & 4u) == 0u))) {
-        continue;
-      }
-      if (hwrt_shadow_extinguished(upper_visibility)) {
-        extinguished = true;
-        break;
-      }
-    }
-    else if (events != 1u && hwrt_shadow_extinguished(visibility)) {
+    if (events != 1u && hwrt_shadow_extinguished(visibility)) {
       extinguished = true;
       break;
     }
@@ -1132,21 +1102,9 @@ float4 trace_shadow_visibility(float3 origin,
       self_shadow += dot(visibility, SHADOW_LUMA);
     }
     visibility = next_vis;
-    if (capture_tint) {
-      tint_state.segment_events = hwrt_shadow_append(tint_state.segment_events, ev);
-      if (opaque_self) {
-        tint_state.segment_self += tint_state.segment_visibility;
-      }
-      tint_state.segment_visibility = float3(0.0f, 0.0f, 0.0f);
-      upper_visibility = float3(0.0f, 0.0f, 0.0f);
-    }
   }
   overlap += float(events == 5u);
-  float4 result = float4(hwrt_shadow_apply_color_transmission(visibility, color_intensity), self_shadow);
-  if (capture_tint) {
-    tint_ray_finish(tint_state, result, upper_visibility, receiver_id, events, include_overlap);
-  }
-  return result;
+  return float4(hwrt_shadow_apply_color_transmission(visibility, color_intensity), self_shadow);
 }
 
 [shader("compute")]
@@ -1160,37 +1118,10 @@ void main(uint3 gid : SV_DispatchThreadID)
   }
   PTShadowLightRecord light = shadow_lights_buf[light_idx];
   int2 local = int2(gid.xy);
-  bool capture_tint = (hdr.options.y & PT_SH_OPT_CAPTURE_TINT) != 0u;
-  TintRayState tint_state;
-  tint_state.active = capture_tint;
-  tint_state.pixel_index = 0u;
-  tint_state.ray_index = 0u;
-  tint_state.first_hit = 0u;
-  tint_state.last_hit = 0u;
-  tint_state.sample_count = 1;
-  tint_state.capacity = hdr.tint_params.x;
-  tint_state.overflow = false;
-  tint_state.segment_events = 0u;
-  tint_state.segment_visibility = float3(1.0f, 1.0f, 1.0f);
-  tint_state.segment_self = float3(0.0f, 0.0f, 0.0f);
-  int2 tid;
-  if (capture_tint) {
-    int4 rect = (hdr.tint_params.y != 0u) ? shadow_tint_bounds_buf[0] : hdr.tint_rect;
-    if (any(local >= rect.zw)) {
-      return;
-    }
-    tid = rect.xy + local;
-    tint_state.pixel_index = uint(local.y * rect.z + local.x) * hdr.tint_params.z;
-    for (uint i = 0u; i < hdr.tint_params.z; i++) {
-      shadow_tint_rays[tint_state.pixel_index + i].range.x = 0u;
-    }
+  if (any(local >= light.receiver_rect.zw)) {
+    return;
   }
-  else {
-    if (any(local >= light.receiver_rect.zw)) {
-      return;
-    }
-    tid = light.receiver_rect.xy + local;
-  }
+  int2 tid = light.receiver_rect.xy + local;
   if ((hdr.options.y & PT_SH_OPT_LAYER_MASK) != 0u) {
     if (receiver_mask_tx.Load(int3(tid, 0)) < 0.5f) {
       return;
@@ -1230,6 +1161,32 @@ void main(uint3 gid : SV_DispatchThreadID)
     float3 from_light = P - light.dir_or_pos_radius.xyz;
     if (influence > 0.0f && dot(from_light, from_light) > influence * influence) {
       return;
+    }
+    uint ltype = uint(light.layer_type_slot_pad.y);
+    float3 z_ax = light.z_axis_spot_tan.xyz;
+    if (ltype >= LIGHT_RECT) {
+      /* Match EEVEE light_attenuation_common: area lights emit only for dot(L, z_axis) > 0. */
+      float3 to_l = light.dir_or_pos_radius.xyz - P;
+      float3 to_lc = (light.dir_or_pos_radius.xyz + light.shadow_offset_infl.xyz) - P;
+      if (dot(to_l, z_ax) <= -1.0e-4f && dot(to_lc, z_ax) <= -1.0e-4f) {
+        return;
+      }
+    }
+    else if (ltype == LIGHT_SPOT_SPHERE || ltype == LIGHT_SPOT_DISK) {
+      float spot_tan_v = light.z_axis_spot_tan.w;
+      float3 to_l = light.dir_or_pos_radius.xyz - P;
+      float l_z = dot(to_l, z_ax);
+      float margin = light.spot_size_inv_pad.z + light.dir_or_pos_radius.w;
+      if (l_z <= -margin) {
+        return;
+      }
+      if (spot_tan_v > 0.0f && spot_tan_v < 10.0f && l_z > 1.0e-5f) {
+        float2 l_xy = float2(dot(to_l, light.x_axis_size_x.xyz), dot(to_l, light.y_axis_size_y.xyz));
+        float2 scaled = l_xy * light.spot_size_inv_pad.xy;
+        if (length(scaled) > l_z * spot_tan_v + margin * 1.5f) {
+          return;
+        }
+      }
     }
   }
   float3 light_center = light.dir_or_pos_radius.xyz + light.shadow_offset_infl.xyz;
@@ -1317,9 +1274,6 @@ void main(uint3 gid : SV_DispatchThreadID)
   float4 visibility = float4(0.0f, 0.0f, 0.0f, 0.0f);
   float overlap = 0.0f;
   for (int s = 0; s < sample_count; s++) {
-    if (capture_tint) {
-      tint_ray_init(tint_state, s, sample_count);
-    }
     float3 sample_dir;
     float ray_tmax = 100000.0f;
     float3 origin = unshifted_origin;
@@ -1355,7 +1309,7 @@ void main(uint3 gid : SV_DispatchThreadID)
     }
     visibility += trace_shadow_visibility(
         origin, sample_dir, 0.0f, ray_tmax, light.link_mask_pad.xy,
-        transparency, color_intensity, receiver_id, include_overlap, overlap, tint_state, hdr);
+        transparency, color_intensity, receiver_id, include_overlap, overlap, hdr);
   }
   visibility /= float(sample_count);
   if (is_sun && cond_sun) {

@@ -188,6 +188,9 @@ bool pt_dlss_same_surface(CompositeResources &srt,
       radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
                  srt.in_aux_buf[aux_index].emission.rgb;
     }
+    if (!surface && !volume && film_transp) {
+      radiance = float3(0.0f);
+    }
     frag_out.color = float4(radiance, primary.a);
     return;
   }
@@ -271,16 +274,29 @@ bool pt_dlss_same_surface(CompositeResources &srt,
       frag_out.color = float4(sc_bounce, sc_tr);
       return;
     }
-    frag_out.color = float4(dlss_rgb, transmittance);
+    if (!surface && film_transp && !is_sc) {
+      if (!volume) {
+        dlss_rgb = float3(0.0f);
+      }
+      else {
+        const float3 raw_bg = imageLoad(srt.in_radiance_img, trace_nrd_texel).rgb;
+        if (max(max(raw_bg.r, raw_bg.g), raw_bg.b) <= 1e-6f &&
+            max(max(aux.emission.r, aux.emission.g), aux.emission.b) <= 1e-6f)
+        {
+          dlss_rgb = float3(0.0f);
+        }
+      }
+    }
+    frag_out.color = float4(pt_safe_linear_rgb(dlss_rgb), clamp(transmittance, 0.0f, 1.0f));
     return;
   }
 
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
   const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
-  const float3 diff_factor = aux.diff_factor.rgb;
-  const float3 spec_factor = aux.spec_factor.rgb;
-  const float3 direct_emission = aux.emission.rgb;
+  const float3 diff_factor = pt_safe_linear_rgb(aux.diff_factor.rgb);
+  const float3 spec_factor = pt_safe_linear_rgb(aux.spec_factor.rgb);
+  const float3 direct_emission = pt_safe_linear_rgb(aux.emission.rgb);
   const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
   const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
   const bool is_sky = abs(viewz) >= srt.denoising_range;
@@ -401,47 +417,57 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                                        imageLoad(srt.in_radiance_spec_img, st_nrd).rgb :
                                        imageLoad(srt.in_denoised_spec_img, st_nrd).rgb;
         const float st_sh_p = imageLoad(srt.in_shadow_img, st_nrd).r;
-        const float st_shadow = (force_raw || st_sky) ? 1.0f : (st_sh_p * st_sh_p);
+        const float st_shadow = (force_raw || st_sky || isnan(st_sh_p) || isinf(st_sh_p)) ?
+                                    1.0f :
+                                    clamp(st_sh_p * st_sh_p, 0.0f, 1.0f);
         /* 关键修复：sun_fraction 必须按邻域样本各自乘完阴影再混合！ */
-        const float3 st_dir_lit = imageLoad(srt.in_direct_img, st).rgb *
-                                  mix(1.0f, st_shadow, st_aux.diff_factor.a);
+        const float3 st_dir_lit = pt_safe_linear_rgb(imageLoad(srt.in_direct_img, st).rgb) *
+                                  mix(1.0f, st_shadow, clamp(st_aux.diff_factor.a, 0.0f, 1.0f));
+        const float3 st_diff_fac = pt_safe_linear_rgb(st_aux.diff_factor.rgb);
+        const float3 st_spec_fac = pt_safe_linear_rgb(st_aux.spec_factor.rgb);
 
-        acc_diff += ycocg_to_linear(st_diff_src) * st_aux.diff_factor.rgb * w;
-        acc_spec += ycocg_to_linear(st_spec_src) * st_aux.spec_factor.rgb * w;
-        acc_dir += st_dir_lit * w;
-        acc_emis += st_aux.emission.rgb * w;
+        acc_diff += pt_safe_linear_rgb(ycocg_to_linear(st_diff_src) * st_diff_fac) * w;
+        acc_spec += pt_safe_linear_rgb(ycocg_to_linear(st_spec_src) * st_spec_fac) * w;
+        acc_dir += pt_safe_linear_rgb(st_dir_lit) * w;
+        acc_emis += pt_safe_linear_rgb(st_aux.emission.rgb) * w;
         w_sum += w;
       }
     }
 
     if (w_sum > 1e-6f) {
       const float inv_w = 1.0f / w_sum;
-      composed_diff = acc_diff * inv_w;
-      composed_spec = acc_spec * inv_w;
-      upsampled_direct = acc_dir * inv_w;
-      upsampled_emission = acc_emis * inv_w;
+      composed_diff = pt_safe_linear_rgb(acc_diff * inv_w);
+      composed_spec = pt_safe_linear_rgb(acc_spec * inv_w);
+      upsampled_direct = pt_safe_linear_rgb(acc_dir * inv_w);
+      upsampled_emission = pt_safe_linear_rgb(acc_emis * inv_w);
     }
     else {
-      composed_diff = ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) *
-                      diff_factor;
-      composed_spec = ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb :
-                                                                     denoised_spec.rgb) *
-                      spec_factor;
+      composed_diff = pt_safe_linear_rgb(
+          ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) * diff_factor);
+      composed_spec = pt_safe_linear_rgb(
+          ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb : denoised_spec.rgb) *
+          spec_factor);
       const float sp = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-      const float sh_c = (force_raw || effective_sky) ? 1.0f : (sp * sp);
-      upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
+      const float sh_c = (force_raw || effective_sky || isnan(sp) || isinf(sp)) ?
+                             1.0f :
+                             clamp(sp * sp, 0.0f, 1.0f);
+      upsampled_direct = pt_safe_linear_rgb(direct.rgb) *
+                         mix(1.0f, sh_c, clamp(aux.diff_factor.a, 0.0f, 1.0f));
       upsampled_emission = direct_emission;
     }
   }
   else {
-    composed_diff = ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) *
-                    diff_factor;
-    composed_spec = ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb :
-                                                                   denoised_spec.rgb) *
-                    spec_factor;
+    composed_diff = pt_safe_linear_rgb(
+        ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) * diff_factor);
+    composed_spec = pt_safe_linear_rgb(
+        ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb : denoised_spec.rgb) *
+        spec_factor);
     const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-    const float sh_c = (force_raw || effective_sky) ? 1.0f : (shadow_packed * shadow_packed);
-    upsampled_direct = direct.rgb * mix(1.0f, sh_c, aux.diff_factor.a);
+    const float sh_c = (force_raw || effective_sky || isnan(shadow_packed) || isinf(shadow_packed)) ?
+                           1.0f :
+                           clamp(shadow_packed * shadow_packed, 0.0f, 1.0f);
+    upsampled_direct = pt_safe_linear_rgb(direct.rgb) *
+                       mix(1.0f, sh_c, clamp(aux.diff_factor.a, 0.0f, 1.0f));
     upsampled_emission = direct_emission;
   }
 
@@ -455,15 +481,30 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   if (srt.use_direct != 0.0f) {
     radiance += upsampled_direct * direct_scale + upsampled_emission;
   }
+  radiance = pt_safe_linear_rgb(radiance);
 
   if (is_sc && film_transp) {
     const float sc_tr = clamp(dot(composed_diff, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
-    const float3 sc_bounce = max(composed_spec, float3(0.0f));
+    const float3 sc_bounce = pt_safe_linear_rgb(composed_spec);
     frag_out.color = float4(sc_bounce, sc_tr);
     return;
   }
 
-  frag_out.color = float4(radiance, transmittance);
+  if (!surface && film_transp && !is_sc) {
+    if (!volume) {
+      radiance = float3(0.0f);
+    }
+    else {
+      const float3 raw_bg = ycocg_to_linear(raw.rgb);
+      if (max(max(raw_bg.r, raw_bg.g), raw_bg.b) <= 1e-6f &&
+          max(max(aux.emission.r, aux.emission.g), aux.emission.b) <= 1e-6f)
+      {
+        radiance = float3(0.0f);
+      }
+    }
+  }
+
+  frag_out.color = float4(pt_safe_linear_rgb(radiance), clamp(transmittance, 0.0f, 1.0f));
 }
 
 PipelineGraphic composite(composite_vert, composite_frag);

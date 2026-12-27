@@ -82,6 +82,7 @@ enum [[host_shared]] DrawContextFlag : uint32_t {
   DRAW_CONTEXT_SPHERE_PROBE_CAPTURE = 1u << 6,
   DRAW_CONTEXT_PLANAR_PROBE_CAPTURE = 1u << 7,
   DRAW_CONTEXT_PT_COMPONENTS = 1u << 8,
+  DRAW_CONTEXT_PATH_TRACING = 1u << 9,
 };
 
 struct [[host_shared]] PipelineInfoData {

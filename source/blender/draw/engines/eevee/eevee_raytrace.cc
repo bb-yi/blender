@@ -97,6 +97,7 @@ void RayTraceModule::init()
   if (!use_hardware_shadows()) {
     hardware_shadow_visibility_tx_.free();
     hardware_shadow_overlap_tx_.free();
+    forward_receiver_peak_ = 0;
   }
   if (!hardware_shadow_overlap_tx_.is_valid()) {
     const float zero = 0.0f;
@@ -123,7 +124,8 @@ bool RayTraceModule::material_hardware_shadows_supported() const
   if (use_hardware_shadows()) {
     return true;
   }
-  return inst_.scene != nullptr && inst_.path_tracing.enabled() &&
+  return inst_.scene != nullptr &&
+         (inst_.path_tracing.enabled() || inst_.path_tracing.pipeline_pending()) &&
          !inst_.camera.is_panoramic() &&
          (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
          GPU_viewport_hardware_raytracing_support();
@@ -141,7 +143,6 @@ void RayTraceModule::sync()
   forward_receiver_shaders_.clear();
   shell_geometry_ps_.init();
   material_shadow_shaders_.clear();
-  material_shadow_phase_ = 0;
   hardware_raycast_attribute_names_.clear();
   has_hardware_raycast_ = false;
   has_forward_hardware_shadows_ = false;
@@ -149,7 +150,6 @@ void RayTraceModule::sync()
   Texture &depth_tx = inst_.render_buffers.depth_tx;
 
   if (!use_raytracing_) {
-    material_shadow_tile_pixels_.clear();
     /* Do not request raytracing shaders if not needed. */
     return;
   }

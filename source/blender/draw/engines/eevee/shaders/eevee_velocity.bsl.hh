@@ -43,12 +43,10 @@ void vertex_copy([[resource_table]] VertexCopy &srt,
   uint vert_count = uint(srt.vertex_count);
   uint vert_stride = uint(srt.vertex_stride);
 
-  uint vertices_per_thread = divide_ceil(vert_count, uint(VERTEX_COPY_GROUP_SIZE)) /
-                             groups_count.x;
-  uint vertex_start = min(global_id.x * vertices_per_thread, vert_count);
-  uint vertex_end = min(vertex_start + vertices_per_thread, vert_count);
-
-  for (uint vertex_id = vertex_start; vertex_id < vertex_end; vertex_id++) {
+  /* A device-limited dispatch may cover only part of the input. Keep adjacent lanes
+   * on adjacent vertices, including the last partial batch. */
+  uint thread_count = groups_count.x * uint(VERTEX_COPY_GROUP_SIZE);
+  for (uint vertex_id = global_id.x; vertex_id < vert_count; vertex_id += thread_count) {
     srt.out_buf[vert_start + vertex_id] = float4(
         srt.in_buf[vertex_id * vert_stride + 0],
         srt.in_buf[vertex_id * vert_stride + 1],
