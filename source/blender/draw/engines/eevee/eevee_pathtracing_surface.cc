@@ -99,8 +99,8 @@ void PathTracingModule::sync_surface(const ObjectHandle &handle,
 {
   if (incremental_transform_sync_) {
     const int replay_idx = incremental_replay_surfaces_.size();
-    incremental_replay_surfaces_.append({handle, slot, batch, material});
-    incremental_replay_order_.append({IncrementalReplayKind::Surface, replay_idx});
+    incremental_replay_surfaces_.append({handle.res_handle, handle.recalc, slot, batch, material});
+    defer_sync(handle, ReplayKind::Surface, replay_idx);
     return;
   }
   if (skip_sync_ &&

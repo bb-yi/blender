@@ -3422,8 +3422,10 @@ void PathTracingModule::begin_sync()
   static_mesh_inputs_.clear();
   retire_gpu_resources_tick();
   const bool prev_scene_only = scene_only_;
-  pending_raycast_objects_.clear();
-  deferred_raycast_replay_ = false;
+  replay_commands_.clear();
+  replay_duplis_.clear();
+  incremental_replay_surfaces_.clear();
+  incremental_replay_curves_.clear();
 #ifdef WITH_EEVEE_PT_SER
   scene_only_ = !enabled_ &&
                 (inst_.raytracing.use_hardware_shadows() ||
@@ -3673,10 +3675,6 @@ void PathTracingModule::begin_sync()
     incremental_transform_sync_ = true;
     incremental_aborted_ = false;
     synced_incremental_instances_ = 0;
-    incremental_replay_order_.clear();
-    incremental_replay_objects_.clear();
-    incremental_replay_surfaces_.clear();
-    incremental_replay_curves_.clear();
     has_moving_instance_ = false;
     sync_id_++;
     return;
@@ -4297,14 +4295,84 @@ static uint ray_visibility_mask(const Object &object, const bool transparent)
   return mask;
 }
 
+void PathTracingModule::defer_sync(const draw::ObjectRef &ref, ReplayKind kind, int index)
+{
+  if (ref.is_dupli()) {
+    const int dupli = replay_duplis_.size();
+    replay_duplis_.append(ReplayKey(ref));
+    replay_commands_.append({nullptr, dupli, kind, index});
+  }
+  else {
+    replay_commands_.append({ref.object, -1, kind, index});
+  }
+}
+
+void PathTracingModule::replay_sync()
+{
+  BLI_assert((enabled_ || scene_only_) && !incremental_transform_sync_ && !skip_sync_);
+  auto replay = [&](draw::ObjectRef &ref, const ReplayCommand &command) {
+    switch (command.kind) {
+      case ReplayKind::Object:
+        object_sync(ref);
+        break;
+      case ReplayKind::Surface: {
+        const IncrementalReplaySurface &s = incremental_replay_surfaces_[command.index];
+        sync_surface(ObjectHandle(ref, s.res_handle, s.recalc), s.slot, s.batch, s.material);
+        break;
+      }
+      case ReplayKind::Curves: {
+        const IncrementalReplayCurves &c = incremental_replay_curves_[command.index];
+        if (c.has_hair_particle) {
+          HairParticleInfo info{*c.md, *c.psys, c.recalc_flags, c.sub_key};
+          curves_sync(draw::ObjectRef(ref, c.sub_key), &info);
+        }
+        else {
+          curves_sync(ref, nullptr);
+        }
+        break;
+      }
+    }
+  };
+  if (replay_duplis_.is_empty()) {
+    for (const ReplayCommand &command : replay_commands_) {
+      draw::ObjectRef ref(command.object);
+      replay(ref, command);
+    }
+    return;
+  }
+
+  /* Revisit only on a failed refit or a late hardware raycast request. Match the groups
+   * accepted by EEVEE in the first traversal, preserving slot and particle order within
+   * each group. Never rely on traversal order for resource handle assignment. */
+  Map<ReplayKey, Vector<int, 1>> commands;
+  for (const int i : replay_commands_.index_range()) {
+    const ReplayCommand &command = replay_commands_[i];
+    const ReplayKey key = command.object ? ReplayKey(draw::ObjectRef(command.object)) :
+                                           replay_duplis_[command.dupli];
+    commands.lookup_or_add_default(key).append(i);
+  }
+  DRW_foreach_visible_object([&](draw::ObjectRef &ref) {
+    const ReplayKey key(ref);
+    if (const auto *indices = commands.lookup_ptr(key)) {
+      for (const int i : *indices) {
+        replay(ref, replay_commands_[i]);
+      }
+      commands.remove(key);
+    }
+  });
+  if (!commands.is_empty()) {
+    inst_.info_append_i18n("Path tracing instance groups changed during sync");
+    last_depsgraph_update_ = 0;
+    invalidate_all_temporal_history();
+  }
+}
+
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
   sync_mesh_instance_ = -1;
   if (!enabled_ && !scene_only_) {
-    if (!deferred_raycast_replay_ && ob_ref.object != nullptr && ob_ref.object->type == OB_MESH &&
-        !inst_.is_light_bake)
-    {
-      pending_raycast_objects_.append(ob_ref);
+    if (ob_ref.object != nullptr && ob_ref.object->type == OB_MESH && !inst_.is_light_bake) {
+      defer_sync(ob_ref, ReplayKind::Object);
     }
     return;
   }
@@ -4312,9 +4380,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     return;
   }
   if (incremental_transform_sync_) {
-    const int replay_idx = incremental_replay_objects_.size();
-    incremental_replay_objects_.append(ob_ref);
-    incremental_replay_order_.append({IncrementalReplayKind::Object, replay_idx});
+    defer_sync(ob_ref, ReplayKind::Object);
     if (incremental_aborted_ || ob_ref.object == nullptr) {
       return;
     }
@@ -4365,7 +4431,6 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
       else if (ir.prev_object_to_world != ir.object_to_world) {
         ir.prev_object_to_world = ir.object_to_world;
-        current_object_to_world_.add_overwrite(hkey, o2w);
       }
     }
     return;
@@ -4759,13 +4824,36 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                          geometry.corner_tris != corner_tris.data() ||
                          geometry.cached_tri_count != triangle_count || !geometry.blas;
   bool content_hashed = false;
+  bool normals_changed = false;
   uint64_t content_h0 = 0;
   uint64_t content_h1 = 0;
-  if (update_geometry && geom_key.kind == 7u && triangle_count <= 8192) {
-    auto hash_span = [&](const unsigned char *data, const size_t byte_len) {
+  uint64_t normal_hash = 0;
+  if (geom_key.kind == 7u && triangle_count <= 8192 && (first_use_this_sync || update_geometry)) {
+    auto fingerprint = [](const unsigned char *data, const size_t byte_len) {
       const uint32_t m0 = BLI_hash_mm3(data, byte_len, 0u);
       const uint32_t m1 = BLI_hash_mm3(data, byte_len, 0x9e3779b9u);
-      content_h0 = (content_h0 * 1315423911ULL) ^ (uint64_t(m0) | (uint64_t(m1) << 32u));
+      return uint64_t(m0) | (uint64_t(m1) << 32u);
+    };
+    /* An instancer may keep the same evaluated pointers and geometry flags when
+     * only its source's normals change. Shading data can change without a BLAS refit. */
+    const bke::MeshNormalDomain domain = mesh->normals_domain();
+    Span<float3> normals;
+    if (domain == bke::MeshNormalDomain::Corner) {
+      normals = mesh->corner_normals();
+    }
+    else if (mesh->attributes().contains("custom_normal")) {
+      normals = domain == bke::MeshNormalDomain::Point ? mesh->vert_normals() :
+                                                        mesh->face_normals();
+    }
+    if (!normals.is_empty()) {
+      normal_hash = fingerprint(reinterpret_cast<const unsigned char *>(normals.data()),
+                                normals.size_in_bytes());
+    }
+    auto hash_span = [&](const unsigned char *data, const size_t byte_len) {
+      const uint64_t hash = fingerprint(data, byte_len);
+      const uint32_t m0 = uint32_t(hash);
+      const uint32_t m1 = uint32_t(hash >> 32u);
+      content_h0 = (content_h0 * 1315423911ULL) ^ hash;
       content_h1 = (content_h1 ^ (uint64_t(m1) + 0x9e3779b97f4a7c15ULL + (content_h1 << 6u) +
                                   (content_h1 >> 2u))) ^
                    (uint64_t(m0) * 0xbf58476d1ce4e5b9ULL);
@@ -4802,10 +4890,19 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         geometry.cached_content_hash0 == content_h0 &&
         geometry.cached_content_hash1 == content_h1)
     {
+      normals_changed = geometry.cached_normal_domain != domain ||
+                        geometry.cached_normal_hash != normal_hash;
+      if (normals_changed && enabled_ && inst_.is_viewport()) {
+        invalidate_lighting_history();
+        inst_.film.discard_history();
+      }
       geometry.mesh = mesh;
       geometry.positions = positions.data();
       geometry.corner_tris = corner_tris.data();
       update_geometry = false;
+    }
+    else {
+      update_geometry = true;
     }
   }
   double vertices_end = mesh_start;
@@ -4832,12 +4929,13 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     geometry.corner_tris = corner_tris.data();
     geometry.geometry_update_sync = sync_id_;
     upload_mesh_geometry(geometry, geom_key, *mesh, debug_mesh ? &vertices_end : nullptr);
-    if (content_hashed) {
-      geometry.cached_vert_count = int(positions.size());
-      geometry.cached_content_hash0 = content_h0;
-      geometry.cached_content_hash1 = content_h1;
-      geometry.has_content_hash = true;
-    }
+  }
+  if (content_hashed) {
+    geometry.cached_vert_count = int(positions.size());
+    geometry.cached_content_hash0 = content_h0;
+    geometry.cached_content_hash1 = content_h1;
+    geometry.cached_normal_hash = normal_hash;
+    geometry.has_content_hash = true;
   }
   const double geometry_end = debug_mesh ? BLI_time_now_seconds() : 0.0;
   /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
@@ -5411,7 +5509,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                   geometry.gpu_primitive_count == triangle_count &&
                                   geometry.cached_totcol == material_slot_count;
   const bool rebuild_local_primitives =
-      update_geometry || (geometry.cached_totcol != material_slot_count) ||
+      update_geometry || normals_changed || (geometry.cached_totcol != material_slot_count) ||
       (mesh_needs_tangents && !geometry.cached_mesh_needs_tangents) ||
       (!geometry.cpu_data_released && geometry.local_primitives.is_empty()) ||
       (geometry.cpu_data_released && !has_valid_gpu_data);
@@ -5607,7 +5705,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
   }
   if (incremental_transform_sync_) {
     const int replay_idx = incremental_replay_curves_.size();
-    IncrementalReplayCurves item = {ob_ref};
+    IncrementalReplayCurves item;
     if (hair_particle != nullptr) {
       item.md = &hair_particle->md;
       item.psys = &hair_particle->psys;
@@ -5616,7 +5714,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
       item.has_hair_particle = true;
     }
     incremental_replay_curves_.append(item);
-    incremental_replay_order_.append({IncrementalReplayKind::Curves, replay_idx});
+    defer_sync(ob_ref, ReplayKind::Curves, replay_idx);
     incremental_aborted_ = true;
     return true;
   }
@@ -6634,23 +6732,17 @@ void PathTracingModule::end_sync()
         default_material.tex_indices0 = int4(-1, -1, -1, -1);
         default_material.tex_indices1 = int4(-1, -1, -1, 0);
         materials_.append(default_material);
-        deferred_raycast_replay_ = true;
-        for (draw::ObjectRef &ob_ref : pending_raycast_objects_) {
-          object_sync(ob_ref);
-        }
-        deferred_raycast_replay_ = false;
+        replay_sync();
       }
-      pending_raycast_objects_.clear();
     }
     else
 #endif
     {
-      pending_raycast_objects_.clear();
+      replay_commands_.clear();
+      replay_duplis_.clear();
       return;
     }
   }
-  /* All deferred mesh syncs are complete. Drop the non-owning evaluated mesh spans. */
-  static_mesh_inputs_.clear();
   ScopedTelemetrySample pt_sync_sample(inst_.telemetry, TelemetryStageId::PTSyncBegin);
 
   if (incremental_transform_sync_) {
@@ -6676,43 +6768,19 @@ void PathTracingModule::end_sync()
       }
       last_depsgraph_update_ = DEG_get_update_count(inst_.depsgraph);
       skip_sync_ = true;
-      incremental_replay_order_.clear_and_shrink();
-      incremental_replay_objects_.clear_and_shrink();
-      incremental_replay_surfaces_.clear_and_shrink();
-      incremental_replay_curves_.clear_and_shrink();
     }
     else {
       begin_full_sync_state(DEG_get_update_count(inst_.depsgraph), false, false);
-      for (const IncrementalReplayOrder &ord : incremental_replay_order_) {
-        switch (ord.kind) {
-          case IncrementalReplayKind::Object:
-            object_sync(incremental_replay_objects_[ord.index]);
-            break;
-          case IncrementalReplayKind::Surface: {
-            const IncrementalReplaySurface &s = incremental_replay_surfaces_[ord.index];
-            sync_surface(s.handle, s.slot, s.batch, s.material);
-            break;
-          }
-          case IncrementalReplayKind::Curves: {
-            const IncrementalReplayCurves &c = incremental_replay_curves_[ord.index];
-            if (c.has_hair_particle) {
-              HairParticleInfo info{*c.md, *c.psys, c.recalc_flags, c.sub_key};
-              curves_sync(c.ob_ref, &info);
-            }
-            else {
-              curves_sync(c.ob_ref, nullptr);
-            }
-            break;
-          }
-        }
-      }
-      incremental_replay_order_.clear_and_shrink();
-      incremental_replay_objects_.clear_and_shrink();
-      incremental_replay_surfaces_.clear_and_shrink();
-      incremental_replay_curves_.clear_and_shrink();
       skip_sync_ = false;
+      replay_sync();
     }
   }
+  /* Drop non-owning mesh spans and pass resources only after both replay paths. */
+  static_mesh_inputs_.clear();
+  replay_commands_.clear();
+  replay_duplis_.clear();
+  incremental_replay_surfaces_.clear();
+  incremental_replay_curves_.clear();
 
   if (enabled_ && !inst_.pipelines.needs_pt_components) {
     prev_components_tx_.free();
@@ -8565,12 +8633,15 @@ void PathTracingModule::render(draw::View &view,
                            15;
   const bool use_dlss_rr = use_dlss_rr_get();
   const bool shared_lighting = use_shared_lighting();
-  const bool denoiser_switched = history_.has_denoiser_prev &&
-                                 (history_.prev_use_dlss_rr != use_dlss_rr ||
-                                  history_.prev_shared_lighting != shared_lighting);
+  const bool disable_nrd = !denoise_enabled();
+  /* A raw frame advances the camera and can consume a lighting change without
+   * updating the denoiser's history. Never reproject across that gap. */
+  const bool denoiser_switched = history_.has_denoiser_prev != !disable_nrd ||
+                                 history_.prev_use_dlss_rr != use_dlss_rr ||
+                                 history_.prev_shared_lighting != shared_lighting;
   history_.prev_use_dlss_rr = use_dlss_rr;
   history_.prev_shared_lighting = shared_lighting;
-  history_.has_denoiser_prev = true;
+  history_.has_denoiser_prev = false;
 
   const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
   const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
@@ -8908,7 +8979,6 @@ void PathTracingModule::render(draw::View &view,
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
   pt_volume_.ensure_dummy_3d();
 
-  const bool disable_nrd = !denoise_enabled();
   /* SIGMA can modulate both lobes with the same visibility only for a single sun.
    * Never apply a scalar shadow to unrelated local lights or colored transmission. */
   const bool sigma_sun = shared_lighting && lights_.size() == 1 &&
@@ -9423,6 +9493,7 @@ void PathTracingModule::render(draw::View &view,
       ScopedTelemetrySample nrd_sample(inst_.telemetry, TelemetryStageId::PTDenoiseNRD);
       denoised = !disable_nrd && gpu::nrd_denoise(nrd_input);
     }
+    history_.has_denoiser_prev = denoised;
     const bool force_raw_fallback = !denoised && !disable_nrd;
     const bool is_ser_active = (active_rt == rt_pipeline_ ||
                                 active_rt == rt_ser_surface_pipeline_ ||
@@ -9515,9 +9586,19 @@ void PathTracingModule::render(draw::View &view,
   }
 #endif
 
-  /* Publish this frame's transforms for the next frame's motion vectors. */
-  if (!skip_sync_) {
-    history_.prev_object_to_world = current_object_to_world_;
+  /* A successful incremental TLAS refit skips the full upload. Publish its changed
+   * transforms too, or the next full sync replays motion from before the refit.
+   * Consume the pending snapshot only once, even when rendering multiple samples. */
+  if (!current_object_to_world_.is_empty()) {
+    if (skip_sync_) {
+      for (const auto &item : current_object_to_world_.items()) {
+        history_.prev_object_to_world.add_overwrite(item.key, item.value);
+      }
+      current_object_to_world_.clear();
+    }
+    else {
+      history_.prev_object_to_world = std::move(current_object_to_world_);
+    }
   }
 }
 
@@ -9599,8 +9680,19 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
       (!mesh_needs_tangents || geometry.cached_mesh_needs_tangents);
 
   const bke::MeshNormalDomain norm_domain = mesh.normals_domain();
+  /* Changing normal interpolation leaves positions and motion vectors intact. Both
+   * denoisers can accept the previous lighting for many frames after a shading edit.
+   * Keep history for ordinary deformation within the same interpolation domain. */
+  if (enabled_ && inst_.is_viewport() && geometry.cached_normal_domain &&
+      *geometry.cached_normal_domain != norm_domain)
+  {
+    invalidate_lighting_history();
+    inst_.film.discard_history();
+  }
+  geometry.cached_normal_domain = norm_domain;
   Array<uint> packed_vert_normals;
   Span<float3> corner_normals;
+  Span<float3> custom_face_normals;
   if (norm_domain == bke::MeshNormalDomain::Point) {
     const Span<float3> vert_normals = mesh.vert_normals();
     packed_vert_normals.reinitialize(vert_normals.size());
@@ -9613,13 +9705,23 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
   else if (norm_domain == bke::MeshNormalDomain::Corner) {
     corner_normals = mesh.corner_normals();
   }
+  else if (mesh.attributes().contains("custom_normal")) {
+    custom_face_normals = mesh.face_normals();
+  }
 
-  auto write_normals = [&](PrimitiveRecord &primitive, const int3 &tri, const uint packed_fn) {
+  const Span<int> tri_faces = single_slot && custom_face_normals.is_empty() ?
+                                  Span<int>() :
+                                  mesh.corner_tri_faces();
+  auto write_normals = [&](PrimitiveRecord &primitive, const int tri_index, const uint packed_fn) {
+    const int3 &tri = corner_tris[tri_index];
     primitive.normal_packed = packed_fn;
     if (norm_domain == bke::MeshNormalDomain::Face) {
-      primitive.normal0_packed = packed_fn;
-      primitive.normal1_packed = packed_fn;
-      primitive.normal2_packed = packed_fn;
+      const uint shading = custom_face_normals.is_empty() ?
+                               packed_fn :
+                               pt_pack_oct_normal_snorm16x2(custom_face_normals[tri_faces[tri_index]]);
+      primitive.normal0_packed = shading;
+      primitive.normal1_packed = shading;
+      primitive.normal2_packed = shading;
     }
     else if (norm_domain == bke::MeshNormalDomain::Point) {
       primitive.normal0_packed = packed_vert_normals[corner_verts[tri.x]];
@@ -9675,7 +9777,7 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
                               math::normalize(face_normal) :
                               float3(0.0f, 0.0f, 1.0f);
         PrimitiveRecord &primitive = geometry.local_primitives[tri_index];
-        write_normals(primitive, tri, pt_pack_oct_normal_snorm16x2(fn));
+        write_normals(primitive, tri_index, pt_pack_oct_normal_snorm16x2(fn));
         primitive.area = 0.5f * math::length(face_normal);
         if (mesh_needs_tangents) {
           write_tangent(primitive, geometry.local_tri_aux[tri_index], v1 - v0, v2 - v0, fn);
@@ -9686,7 +9788,6 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
     return;
   }
 
-  const Span<int> tri_faces = single_slot ? Span<int>() : mesh.corner_tri_faces();
   const uint default_tangent = pt_pack_oct_normal_snorm16x2(float3(1.0f, 0.0f, 0.0f));
   geometry.local_tri_aux.resize(triangle_count);
   geometry.local_primitives.resize(triangle_count);
@@ -9708,7 +9809,7 @@ void PathTracingModule::rebuild_mesh_primitives(ObjectGeometry &geometry,
       const float3 fn = math::length_squared(face_normal) > 1e-20f ?
                             math::normalize(face_normal) :
                             float3(0.0f, 0.0f, 1.0f);
-      write_normals(primitive, tri, pt_pack_oct_normal_snorm16x2(fn));
+      write_normals(primitive, tri_index, pt_pack_oct_normal_snorm16x2(fn));
       primitive.area = 0.5f * math::length(face_normal);
       TriAuxRecord aux_tri = {};
       aux_tri.uv0 = uv_attr[tri.x];

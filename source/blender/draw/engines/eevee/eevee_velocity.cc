@@ -60,6 +60,17 @@ static ObjectKey velocity_object_key(const ObjectRef &object, int instance)
 
 /* Keep allocation decisions local to velocity. In particular, a snapshot buffer must not shrink
  * on every small topology change, and its history must never be discarded before consumption. */
+static bool velocity_buffer_should_shrink(const int64_t used,
+                                           const int64_t capacity,
+                                           uint32_t &low_usage_count)
+{
+  if (used >= capacity / 4 + int64_t(capacity % 4 != 0)) {
+    low_usage_count = 0;
+    return false;
+  }
+  return ++low_usage_count >= 120;
+}
+
 static int64_t velocity_buffer_capacity(const int64_t used,
                                         const int64_t capacity,
                                         const int64_t minimum,
@@ -69,17 +80,10 @@ static int64_t velocity_buffer_capacity(const int64_t used,
 {
   BLI_assert(used >= 0 && used <= maximum && minimum > 0 && minimum <= maximum && max_growth > 0);
   const int64_t required = std::max(used, minimum);
-  bool resize = required > capacity;
-  if (resize || used >= capacity / 4 + int64_t(capacity % 4 != 0)) {
-    low_usage_count = 0;
-  }
-  else if (++low_usage_count >= 120) {
-    resize = true;
-    low_usage_count = 0;
-  }
-  if (!resize) {
+  if (required <= capacity && !velocity_buffer_should_shrink(used, capacity, low_usage_count)) {
     return capacity;
   }
+  low_usage_count = 0;
   int64_t target = minimum;
   while (target < required) {
     /* Bound the increment before adding it, including for non-power-of-two device limits. */
@@ -415,8 +419,13 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
   /* NOTE: Fragile. This will only work with 1 frame of lag since we can't record every geometry
    * just in case there might be an update the next frame. */
   bool has_deform = object_is_deform(ob_handle.object) || (ob_handle.recalc & ID_RECALC_GEOMETRY);
+  /* A direct edit to strand positions has no animated modifier to request a snapshot
+   * before the first stroke. Keep the raster positions, without enabling the velocity
+   * shader on stationary strands. */
+  const bool retain_curves = ob_handle.object->type == OB_CURVES && inst_.is_viewport() &&
+                             inst_.path_tracing.enabled() && !inst_.is_viewport_image_render;
 
-  if (!has_motion && !has_deform) {
+  if (!has_motion && !has_deform && !retain_curves) {
     return false;
   }
 
@@ -426,7 +435,7 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
                                          uint64_t(ob_handle.object->data);
 
   /* Geometry motion. */
-  if (has_deform) {
+  if (has_deform || retain_curves) {
     auto add_cb = [&]() {
       VelocityGeometryData data;
       if (hair_particle) {
@@ -468,7 +477,7 @@ bool VelocityModule::step_object_sync(const ObjectHandle &ob_handle,
     if (data.shared_id) {
       velocity_id = data.shared_id;
     }
-    has_deform = data.shared_id || data.has_data();
+    has_deform = has_deform && (data.shared_id || data.has_data());
   }
 
   bool any_instance_has_motion = false;
@@ -590,6 +599,9 @@ void VelocityModule::geometry_steps_fill()
     return;
   }
   const int64_t old_capacity = geometry_steps[step_]->capacity();
+  if (inst_.is_viewport()) {
+    viewport_geometry_length_ = int64_t(dst_ofs);
+  }
   /* Keep doubling small snapshots. Above 64 MiB, bound the unused tail per shutter step
    * on allocation, even when several large deformed meshes cross a power of two. */
   constexpr int64_t max_growth = (64 * 1024 * 1024) / sizeof(float4);
@@ -678,11 +690,15 @@ void VelocityModule::geometry_steps_fill()
   }
 }
 
-void VelocityModule::swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b)
+void VelocityModule::swap_steps_pair(eVelocityStep step_a,
+                                     eVelocityStep step_b,
+                                     const bool reuse_geometry)
 {
   std::swap(object_steps[step_a], object_steps[step_b]);
-  std::swap(geometry_steps[step_a], geometry_steps[step_b]);
-  std::swap(geometry_low_usage_count_[step_a], geometry_low_usage_count_[step_b]);
+  if (!reuse_geometry) {
+    std::swap(geometry_steps[step_a], geometry_steps[step_b]);
+    std::swap(geometry_low_usage_count_[step_a], geometry_low_usage_count_[step_b]);
+  }
   std::swap(camera_steps[step_a], camera_steps[step_b]);
   std::swap(step_time[step_a], step_time[step_b]);
   std::swap(object_steps_usage[step_a], object_steps_usage[step_b]);
@@ -692,8 +708,10 @@ void VelocityModule::swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b)
   for (VelocityObjectData &vel : velocity_map.values()) {
     vel.obj.ofs[step_a] = vel.obj.ofs[step_b];
     vel.obj.ofs[step_b] = uint(-1);
-    vel.geo.ofs[step_a] = vel.geo.ofs[step_b];
-    vel.geo.len[step_a] = vel.geo.len[step_b];
+    if (!reuse_geometry) {
+      vel.geo.ofs[step_a] = vel.geo.ofs[step_b];
+      vel.geo.len[step_a] = vel.geo.len[step_b];
+    }
     vel.geo.ofs[step_b] = uint(-1);
     vel.geo.len[step_b] = uint(-1);
   }
@@ -703,18 +721,45 @@ void VelocityModule::step_swap()
 {
   if (inst_.is_viewport()) {
     if (!viewport_object_velocity_enabled_) {
+      viewport_geometry_update_ = 0;
       std::swap(camera_steps[eVelocityStep::STEP_PREVIOUS],
                 camera_steps[eVelocityStep::STEP_CURRENT]);
       std::swap(step_time[eVelocityStep::STEP_PREVIOUS],
                 step_time[eVelocityStep::STEP_CURRENT]);
       return;
     }
-    geometry_steps_fill();
+    /* Camera navigation and repeated PT samples do not evaluate new geometry.
+     * Keep the buffer together with its offsets, but always advance camera and
+     * object transforms. A new or resized stream must be copied before reuse. */
+    const uint64_t update = inst_.path_tracing.enabled() && !geometry_map.is_empty() ?
+                                DEG_get_update_count(inst_.depsgraph) :
+                                0;
+    bool reuse_geometry = update != 0 && update == viewport_geometry_update_;
+    /* A large scene can be replaced by a small static one. Keep ageing both allocations
+     * so that a cached snapshot cannot pin the old scene's buffers indefinitely. */
+    if (reuse_geometry) {
+      for (const eVelocityStep step : {STEP_PREVIOUS, STEP_CURRENT}) {
+        const int64_t capacity = geometry_steps[step]->capacity();
+        if (capacity > 16 && velocity_buffer_should_shrink(
+                                 viewport_geometry_length_, capacity, geometry_low_usage_count_[step]))
+        {
+          reuse_geometry = false;
+          break;
+        }
+      }
+    }
+    if (reuse_geometry) {
+      discard_pending_geometry();
+    }
+    else {
+      geometry_steps_fill();
+    }
+    viewport_geometry_update_ = update;
     /* For viewport we only use the last rendered redraw as previous frame.
      * We swap current with previous step at the end of a redraw.
      * We do not support motion blur as it is rendered to avoid conflicting motions
      * for temporal reprojection. */
-    swap_steps_pair(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_CURRENT);
+    swap_steps_pair(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_CURRENT, reuse_geometry);
   }
   else {
     /* Render case: The STEP_CURRENT is left untouched. */
@@ -767,8 +812,7 @@ void VelocityModule::end_sync()
 {
   if (inst_.is_viewport() && !viewport_object_velocity_enabled_) {
     velocity_map.clear();
-    geometry_map.clear();
-    mesh_positions_.clear();
+    discard_pending_geometry();
     object_steps_usage[STEP_PREVIOUS] = 0;
     object_steps_usage[STEP_CURRENT] = 0;
     camera_steps[STEP_PREVIOUS]->push_update();
@@ -792,6 +836,7 @@ void VelocityModule::end_sync()
 
   for (auto &key : deleted_obj) {
     velocity_map.remove(key);
+    viewport_geometry_update_ = 0;
   }
 
   const int64_t indirection_used = int64_t(max_resource_index_) + 1;
@@ -837,6 +882,9 @@ void VelocityModule::end_sync()
           geometry_map.lookup_default(vel.id, VelocityGeometryData()).pos_buf_get();
       vel.geo.do_deform = pos_buf != nullptr &&
                           (vel.geo.len[STEP_PREVIOUS] == GPU_vertbuf_get_vertex_len(pos_buf));
+      if (!vel.geo.do_deform && (pos_buf || vel.geo.len[STEP_PREVIOUS] > 0)) {
+        viewport_geometry_update_ = 0;
+      }
     }
     else {
       if (backward_only_) {

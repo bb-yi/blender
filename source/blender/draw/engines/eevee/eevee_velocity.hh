@@ -112,9 +112,6 @@ class VelocityModule {
    * geometry offset.
    */
   Map<ObjectKey, VelocityObjectData> velocity_map;
-  /** Geometry to be copied to VelocityGeometryBuf. Indexed by evaluated ID hash. Empty after */
-  Map<uint64_t, VelocityGeometryData> geometry_map;
-  Map<MeshPositionKey, uint64_t> mesh_positions_;
   /** Contains all objects matrices for each time step. */
   std::array<VelocityObjectBuf *, 3> object_steps;
   /** Contains all Geometry steps from deforming objects for each time step. */
@@ -134,6 +131,10 @@ class VelocityModule {
  private:
   Instance &inst_;
 
+  /** Pending copies and their borrowed evaluated mesh keys live for one sync only. */
+  Map<uint64_t, VelocityGeometryData> geometry_map;
+  Map<MeshPositionKey, uint64_t> mesh_positions_;
+
   /** Step being synced. */
   eVelocityStep step_ = STEP_CURRENT;
   /** Step referenced as next step. */
@@ -150,10 +151,18 @@ class VelocityModule {
   bool has_previous_render_step_ = false;
   float last_render_step_time_ = 0.0f;
   bool viewport_object_velocity_enabled_ = true;
+  uint64_t viewport_geometry_update_ = 0;
+  int64_t viewport_geometry_length_ = 0;
   bool dummy_buffers_initialized_ = false;
   std::array<Map<ObjectKey, GeometryLineStep>, 3> geometry_line_steps_;
 
  public:
+  void discard_pending_geometry()
+  {
+    mesh_positions_.clear();
+    geometry_map.clear();
+  }
+
   VelocityModule(Instance &inst) : inst_(inst)
   {
     for (VelocityObjectBuf *&step_buf : object_steps) {
@@ -238,7 +247,7 @@ class VelocityModule {
   void geometry_steps_fill();
 
  private:
-  void swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b);
+  void swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b, bool reuse_geometry = false);
   bool needs_viewport_object_velocity() const;
   void ensure_dummy_buffers();
   bool object_has_velocity(const Object *ob);

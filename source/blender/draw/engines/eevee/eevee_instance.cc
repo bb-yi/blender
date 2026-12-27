@@ -1372,7 +1372,7 @@ void Instance::draw_viewport()
     info_append_i18n("Compiling EEVEE Path Tracing pipelines (Screen Trace preview)");
     DRW_viewport_request_redraw();
     if (skip_render_ && is_loaded(needed_shaders)) {
-      velocity.geometry_map.clear();
+      velocity.discard_pending_geometry();
       return;
     }
   }
@@ -1392,7 +1392,7 @@ void Instance::draw_viewport()
     if (materials.queued_shaders_count > 0 || materials.queued_textures_count > 0) {
       DRW_viewport_request_redraw();
     }
-    velocity.geometry_map.clear();
+    velocity.discard_pending_geometry();
     return;
   }
 
@@ -1400,7 +1400,7 @@ void Instance::draw_viewport()
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
     info_append_i18n("Loading textures ({} remaining)", materials.queued_textures_count);
     DRW_viewport_request_redraw();
-    velocity.geometry_map.clear();
+    velocity.discard_pending_geometry();
     return;
   }
   render_sample();
@@ -1472,7 +1472,7 @@ void Instance::draw_viewport_image_render()
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
     DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
     GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
-    velocity.geometry_map.clear();
+    velocity.discard_pending_geometry();
   };
 
   if (!raytracing.hardware_shadow_error().empty()) {

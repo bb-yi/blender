@@ -12,6 +12,7 @@
 
 #include <climits>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "BLI_map.hh"
@@ -20,6 +21,7 @@
 
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
+#include "DNA_mesh_types.h"
 #include "GPU_dlss_rr.hh"
 #include "GPU_index_buffer.hh"
 #include "GPU_ray_tracing.hh"
@@ -233,8 +235,10 @@ class PathTracingModule {
     const void *curve_key = nullptr;
     int cached_tri_count = -1;
     int cached_vert_count = -1;
+    std::optional<bke::MeshNormalDomain> cached_normal_domain;
     uint64_t cached_content_hash0 = 0;
     uint64_t cached_content_hash1 = 0;
+    uint64_t cached_normal_hash = 0;
     bool has_content_hash = false;
     int planned_curve_tri_count = -1;
     /* 缓存每网格的局部三角形表与偏移，拖动/旋转物体时完全跳过全场景三角形遍历与上传。 */
@@ -459,8 +463,6 @@ class PathTracingModule {
   Vector<const Mesh *> pt_raycast_attr_meshes_;
   Vector<uint64_t> pt_raycast_attr_syncs_;
   Vector<bool> pt_raycast_attr_vis_;
-  Vector<draw::ObjectRef> pending_raycast_objects_;
-  bool deferred_raycast_replay_ = false;
   draw::StorageArrayBuffer<uint, 4> pt_forward_dummy_u32_buf_{"PTForwardDummyU32Buf"};
   draw::Texture pt_shadow_dummy_2d_tx_{"PTShadowDummy2D"};
   draw::Texture pt_shadow_dummy_uint_tx_{"PTShadowDummyUint"};
@@ -592,31 +594,47 @@ class PathTracingModule {
   uint64_t shadow_alpha_cache_sig_ = 0;
   uint active_sharc_capacity_ = PT_SHARC_CAPACITY;
   Map<draw::ObjectKey, int> object_to_instance_idx_;
-  enum class IncrementalReplayKind : uint8_t {
-    Object = 0,
-    Surface = 1,
-    Curves = 2,
+  /* Draw reuses a temporary Object and instance lists for duplis. Only ordinary
+   * evaluated Object pointers remain valid until end_sync. */
+  struct ReplayKey {
+    draw::ObjectKey first;
+    const void *data;
+    int count;
+
+    explicit ReplayKey(const draw::ObjectRef &ref)
+        : first(draw::ObjectRef(ref, 0), 0), data(ref.object->data), count(ref.instances_count())
+    {
+    }
+
+    bool operator==(const ReplayKey &) const = default;
+    uint64_t hash() const
+    {
+      return get_default_hash(first.hash(), data, count);
+    }
   };
-  struct IncrementalReplayOrder {
-    IncrementalReplayKind kind = IncrementalReplayKind::Object;
-    int index = 0;
+  enum class ReplayKind : uint8_t { Object, Surface, Curves };
+  struct ReplayCommand {
+    Object *object;
+    int dupli;
+    ReplayKind kind;
+    int index;
   };
   struct IncrementalReplaySurface {
-    ObjectHandle handle;
+    draw::ResourceHandleRange res_handle;
+    uint recalc;
     int slot = 0;
     gpu::Batch *batch = nullptr;
     GPUMaterial *material = nullptr;
   };
   struct IncrementalReplayCurves {
-    draw::ObjectRef ob_ref;
     ModifierData *md = nullptr;
     ParticleSystem *psys = nullptr;
     uint recalc_flags = 0;
     uint sub_key = 0;
     bool has_hair_particle = false;
   };
-  Vector<IncrementalReplayOrder> incremental_replay_order_;
-  Vector<draw::ObjectRef> incremental_replay_objects_;
+  Vector<ReplayCommand> replay_commands_;
+  Vector<ReplayKey> replay_duplis_;
   Vector<IncrementalReplaySurface> incremental_replay_surfaces_;
   Vector<IncrementalReplayCurves> incremental_replay_curves_;
   bool has_moving_instance_ = false;
@@ -932,6 +950,8 @@ class PathTracingModule {
                                  int depth = 0);
   void ensure_active_mat_textures();
   void ensure_shadow_pipeline(bool wait_ready);
+  void defer_sync(const draw::ObjectRef &ref, ReplayKind kind, int index = 0);
+  void replay_sync();
   void begin_full_sync_state(uint64_t deg_update,
                              bool loaded_images,
                              bool surface_compile_finished);

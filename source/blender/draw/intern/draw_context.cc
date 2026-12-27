@@ -3134,10 +3134,6 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   const bool do_populate_loop = internal_engine || overlays_on || !draw_type_render ||
                                 gpencil_engine_needed;
 
-  auto should_draw_object = [&](Object &ob, const DupliObject *dupli) -> DrawFilter {
-    return draw_filter_from_viewport_object_for_draw(draw_ctx, ob, dupli);
-  };
-
   const double sync_start_time = BLI_time_now_seconds();
   draw_ctx.performance_sync_begin(sync_start_time);
   draw_ctx.enable_engines(gpencil_engine_needed, engine_type);
@@ -3146,7 +3142,7 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   draw_ctx.engines_init_and_sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
     /* Only iterate over objects for internal engines or when overlays are enabled */
     if (do_populate_loop) {
-      foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
+      DRW_foreach_visible_object([&](ObjectRef &ob_ref) {
         drw_engines_cache_populate(ob_ref, duplis, extraction);
       });
     }
@@ -3522,6 +3518,18 @@ void DRW_render_to_image(
   GPU_render_end();
 }
 
+void DRW_foreach_visible_object(FunctionRef<void(draw::ObjectRef &)> callback)
+{
+  using namespace blender::draw;
+
+  DRWContext &draw_ctx = drw_get();
+  auto should_draw_object = [&](Object &ob, const DupliObject *dupli) {
+    return draw_ctx.v3d ? draw_filter_from_viewport_object_for_draw(draw_ctx, ob, dupli) :
+                          DrawFilter::Draw;
+  };
+  foreach_obref_in_scene(draw_ctx, should_draw_object, callback);
+}
+
 void DRW_render_object_iter(
     RenderEngine *engine,
     Depsgraph *depsgraph,
@@ -3530,22 +3538,8 @@ void DRW_render_object_iter(
   using namespace blender::draw;
 
   DRWContext &draw_ctx = drw_get();
-
-  /* Without a viewport there are no viewport settings to hide objects, draw everything. */
-  auto should_draw_object_all = [](Object & /*ob*/, const DupliObject * /*dupli*/) -> DrawFilter {
-    return DrawFilter::Draw;
-  };
-  auto should_draw_object_viewport = [&](Object &ob, const DupliObject *dupli) -> DrawFilter {
-    return draw_filter_from_viewport_object_for_draw(draw_ctx, ob, dupli);
-  };
-  FunctionRef<DrawFilter(Object &, const DupliObject *)> should_draw_object =
-      should_draw_object_viewport;
-  if (draw_ctx.v3d == nullptr) {
-    should_draw_object = should_draw_object_all;
-  }
-
   draw_ctx.sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
-    foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
+    DRW_foreach_visible_object([&](ObjectRef &ob_ref) {
       if (ob_ref.is_dupli() == false) {
         draw::drw_batch_cache_validate(ob_ref.object);
       }

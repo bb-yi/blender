@@ -15,6 +15,7 @@
 
 #include "BKE_mesh_wrapper.hh"
 #include "BKE_subdiv_modifier.hh"
+#include "BLI_function_ref.hh"
 #include "BLI_math_vector_types.hh"
 #include "DNA_object_enums.h"
 #include "DNA_object_types.h"
@@ -224,6 +225,10 @@ void DRW_render_to_image(
 void DRW_render_object_iter(RenderEngine *engine,
                             Depsgraph *depsgraph,
                             ::std::function<void(draw::ObjectRef &, RenderEngine *, Depsgraph *)>);
+
+/** Visit the current draw's visible objects without starting another sync or batch extraction.
+ * Instance references and their temporary objects are valid only inside the callback. */
+void DRW_foreach_visible_object(FunctionRef<void(draw::ObjectRef &)> callback);
 
 void DRW_render_set_time(RenderEngine *engine, Depsgraph *depsgraph, int frame, float subframe);
 
