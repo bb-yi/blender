@@ -4905,7 +4905,20 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   Vector<int, 4> slot_fallbacks;
   Vector<MeshLightSlot, 1> light_slots;
   const bool dump_mats = std::getenv("EEVEE_PT_DUMP_MATERIALS") != nullptr;
+  const VectorSet<int> *used_slots = material_slot_count > 1 ? &mesh->material_indices_used() :
+                                                              nullptr;
   for (int slot = 0; slot < material_slot_count; slot++) {
+    /* Preserve the batch indices without letting unused slots change camera coverage,
+     * light sampling, or the visibility of the entire instance. */
+    if (used_slots && !used_slots->contains(slot)) {
+      slot_mat_ptrs.append(nullptr);
+      slot_records.append(materials_.first());
+      if (dump_mats) {
+        slot_names.append("<unused>");
+        slot_fallbacks.append(0);
+      }
+      continue;
+    }
     MaterialRecord material_record = {};
     float3 proposal_color(0.0f);
     const blender::Material *material = mat_override ? mat_override :
