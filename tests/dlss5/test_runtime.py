@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import bpy
 import numpy as np
@@ -75,6 +76,11 @@ def parent_test():
         return
     binary = Path(bpy.app.binary_path)
     runtime = binary.parent / 'dlss5'
+    if sys.platform == 'win32' and (binary.parent / 'nvngx_dlssd.dll').is_file():
+        # Windows resolves the app-local NGX core before the driver's RR implementation.
+        assert not (binary.parent / 'nvngx.dll').exists(), (
+            'A root-level nvngx.dll disables Vulkan DLSS-RR. Keep the DLSSNR core in dlss5/ only.'
+        )
     for name in ('nvngx_dlssnr.dll', 'nvngx.dll'):
         assert (runtime / name).is_file(), 'Missing packaged runtime: ' + str(runtime / name)
     default_out = Path(__file__).resolve().parents[3] / 'test/dlss5/out/runtime-release'
