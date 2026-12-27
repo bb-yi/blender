@@ -750,6 +750,11 @@ void VKBackend::init_resources()
 
 void VKBackend::delete_resources()
 {
+  /* Cancel queued initialization or join the worker before destroying its compiler.
+   * VKDevice::deinit shuts down a successfully initialized runtime after submissions drain. */
+  if (dlss_rr_init.handle) {
+    compiler_->async_compilation_cancel(dlss_rr_init.handle);
+  }
   rt_compute_pipelines.free(*compiler_);
   MEM_delete(compiler_);
 }

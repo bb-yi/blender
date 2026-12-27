@@ -18,9 +18,6 @@
 
 #include "IMB_colormanagement.hh"
 #include "GPU_capabilities.hh"
-#ifdef WITH_VULKAN_BACKEND
-#  include "GPU_dlss_rr.hh"
-#endif
 
 #include "MOV_enums.hh"
 
@@ -1951,11 +1948,20 @@ static std::string rna_SceneEEVEE_performance_string(
       if (!status.empty()) {
         return status;
       }
-#ifdef WITH_VULKAN_BACKEND
-      return gpu::dlss_rr_is_supported() ? "DLSS-RR (Pending)" : "NRD (Pending)";
-#else
-      return "NRD (Pending)";
-#endif
+      if (scene->eevee.pathtracing_feature_initialized) {
+        if (scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_NRD_SH) {
+          return "NRD (Pending)";
+        }
+        if (scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_NONE) {
+          return "Off (Pending)";
+        }
+        if (scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
+          return "DLSS-RR (Pending)";
+        }
+      }
+      /* Reading telemetry must not initialize a GPU backend. Only the renderer
+       * knows if the current frame needs separate lighting components. */
+      return "Auto (Pending)";
     }
     case SceneEEVEEPerformanceString::PtActiveResScale: {
       const std::string status = scene->runtime->eevee_performance.pt_active_res_scale_get();

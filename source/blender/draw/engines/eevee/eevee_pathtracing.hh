@@ -20,6 +20,7 @@
 
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
+#include "GPU_dlss_rr.hh"
 #include "GPU_index_buffer.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_rt_pipeline.hh"
@@ -773,6 +774,8 @@ class PathTracingModule {
   float prev_sharc_scale_eff_ = 1.0f;
   float prev_sharc_roughness_ = 0.35f;
   bool taa_history_valid_ = false;
+  gpu::DlssRrStatus dlss_rr_status_ = gpu::DlssRrStatus::Unavailable;
+  bool denoiser_inputs_pending_ = false;
   bool dlss_rr_runtime_failed_ = false;
   float debug_view_ = 0.0f;
   bool debug_view_was_active_ = false;
@@ -877,7 +880,11 @@ class PathTracingModule {
   }
 
   int2 trace_extent_get(const int2 &full_extent) const;
-  bool use_dlss_rr_get() const;
+  void resolve_denoiser(bool preview = false);
+  bool use_dlss_rr_get() const
+  {
+    return enabled_ && dlss_rr_status_ == gpu::DlssRrStatus::Ready && !dlss_rr_runtime_failed_;
+  }
   bool use_shared_lighting() const;
   bool needs_gpu_froxel_volume() const;
   uint frame_counter_get() const

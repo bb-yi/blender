@@ -783,6 +783,7 @@ void Instance::end_sync()
       pipelines.needs_pt_global_components |= pass_split_light;
       pipelines.needs_pt_components |= pipelines.deferred.has_npr_payload() || pass_split_light;
       pipelines.needs_pt_colors |= pipelines.needs_pt_components;
+      path_tracing.resolve_denoiser();
     }
     sampling.end_sync();
     subsurface.end_sync();

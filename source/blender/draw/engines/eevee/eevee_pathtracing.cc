@@ -3170,7 +3170,8 @@ bool PathTracingModule::request_viewport_pipelines()
   }
   /* Final renders prewarm RT/Compute pipelines asynchronously in parallel with shader compilation,
    * without deferring the actual render frame. */
-  return defer_wait ? ready : true;
+  return !defer_wait ||
+         (ready && !denoiser_inputs_pending_ && dlss_rr_status_ != gpu::DlssRrStatus::Pending);
 }
 #endif
 
@@ -3198,8 +3199,14 @@ bool PathTracingModule::init()
   const bool requested = raytracing_enabled && pathtracing_selected;
   enabled_ = requested && ray_query_supported;
 #ifdef WITH_EEVEE_PT_SER
-  /* Poll the variant chosen during the last complete sync while drawing the preview. */
-  pipeline_pending_ = enabled_ && was_pending && !request_viewport_pipelines();
+  /* Poll only work requested by the last complete PT sync. A Screen Trace preview does not
+   * register split light inputs, so it must not trigger a new Auto denoiser selection. */
+  if (enabled_ && was_pending) {
+    if (denoiser_inputs_pending_ || dlss_rr_status_ == gpu::DlssRrStatus::Pending) {
+      resolve_denoiser(true);
+    }
+    pipeline_pending_ = !request_viewport_pipelines();
+  }
 #endif
   /* Preview with the normal EEVEE pipeline while the driver compiles. Keep the requested
    * scene method intact so final renders always use the selected tracing backend. */
@@ -7992,21 +7999,34 @@ bool PathTracingModule::denoise_enabled() const
   return denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE;
 }
 
-bool PathTracingModule::use_dlss_rr_get() const
+void PathTracingModule::resolve_denoiser(bool preview)
 {
-  if (!denoise_enabled() || dlss_rr_runtime_failed_) {
-    return false;
-  }
+  dlss_rr_status_ = gpu::DlssRrStatus::Unavailable;
 #ifdef WITH_VULKAN_BACKEND
+  const bool recheck_inputs = preview && denoiser_inputs_pending_;
+  denoiser_inputs_pending_ = false;
+  if (!denoise_enabled() || dlss_rr_runtime_failed_) {
+    return;
+  }
   const int backend = inst_.scene->eevee.pathtracing_feature_initialized ?
                           inst_.scene->eevee.pathtracing_denoiser_backend :
                           PATHTRACING_EEVEE_DENOISER_AUTO;
-  /* RR produces only a complete HDR image. Auto chooses one reconstruction for the view. */
-  return (backend == PATHTRACING_EEVEE_DENOISER_DLSS_RR ||
-          (backend == PATHTRACING_EEVEE_DENOISER_AUTO && !inst_.pipelines.needs_pt_components)) &&
-         gpu::dlss_rr_is_supported();
-#else
-  return false;
+  if (backend == PATHTRACING_EEVEE_DENOISER_AUTO) {
+    if (inst_.pipelines.needs_pt_components) {
+      return;
+    }
+    /* A queued surface may still reveal an NPR pass that needs split lighting. Once the
+     * preview finishes compiling, only a fresh PT sync can establish the actual inputs. */
+    denoiser_inputs_pending_ = inst_.materials.queued_shaders_count > 0;
+    if (denoiser_inputs_pending_ || recheck_inputs) {
+      return;
+    }
+  }
+  else if (backend != PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
+    return;
+  }
+  const bool wait = !inst_.is_viewport() || inst_.is_viewport_image_render || inst_.is_image_render;
+  dlss_rr_status_ = gpu::dlss_rr_request(wait);
 #endif
 }
 

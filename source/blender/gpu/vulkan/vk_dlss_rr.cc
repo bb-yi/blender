@@ -5,6 +5,8 @@
 #include <cstring>
 #include <vector>
 
+#include "BLI_time.hh"
+
 #include "GPU_dlss_rr.hh"
 #include "vk_backend.hh"
 #include "vk_context.hh"
@@ -23,7 +25,7 @@
 namespace blender::gpu {
 
 #ifndef WITH_EEVEE_PT_DLSS
-bool dlss_rr_is_supported() { return false; }
+DlssRrStatus dlss_rr_request(bool /*wait*/) { return DlssRrStatus::Unavailable; }
 bool dlss_rr_denoise(const DlssRrInput &) { return false; }
 void dlss_rr_destroy_viewport(const void *) {}
 void dlss_rr_shutdown() {}
@@ -42,22 +44,29 @@ struct DlssState {
   std::atomic<bool> failed = false;
 };
 
-static bool g_ngx_inited = false;
 static std::vector<DlssState *> *g_dlss_states = new std::vector<DlssState *>();
 
-static bool ensure_ngx_init(VKDevice &device)
+static void ngx_init(void *data)
 {
-  if (g_ngx_inited) {
-    return true;
-  }
+  /* The compiler worker has no current VKContext. Only use device-lifetime handles here.
+   * Feature creation and evaluation stay on the command recording thread. */
+  VKBackend &backend = *static_cast<VKBackend *>(data);
+  VKDevice &device = backend.device;
   const wchar_t *app_data = L".";
   NVSDK_NGX_FeatureCommonInfo info = {};
+  const double start = BLI_time_now_seconds();
   NVSDK_NGX_Result res = NVSDK_NGX_VULKAN_Init(
       kNgxBlenderAppId, app_data,
       device.instance_get(), device.physical_device_get(), device.vk_handle(),
       vkGetInstanceProcAddr, vkGetDeviceProcAddr, &info);
-  g_ngx_inited = NVSDK_NGX_SUCCEED(res);
-  return g_ngx_inited;
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf("PTDBG NGX DLSS-RR init_ms=%.2f result=0x%08x\n",
+           (BLI_time_now_seconds() - start) * 1000.0,
+           unsigned(res));
+    fflush(stdout);
+  }
+  backend.dlss_rr_init.status = NVSDK_NGX_SUCCEED(res) ? DlssRrStatus::Ready :
+                                                        DlssRrStatus::Unavailable;
 }
 
 static NVSDK_NGX_Resource_VK wrap_vk_tex(Texture *tex, bool rw)
@@ -276,17 +285,36 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 static void dlss_free_payload(void *user_data) { delete static_cast<DlssPayload *>(user_data); }
 }  // namespace
 
-bool dlss_rr_is_supported()
+DlssRrStatus dlss_rr_request(bool wait)
 {
-  VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
-  return (vk_backend != nullptr) && ensure_ngx_init(vk_backend->device);
+  VKBackend *backend = dynamic_cast<VKBackend *>(GPUBackend::get());
+  if (!backend) {
+    return DlssRrStatus::Unavailable;
+  }
+  auto &job = backend->dlss_rr_init;
+  /* A concurrent final render may be waiting here. A viewport must still be able to draw. */
+  std::unique_lock lock(job.mutex, std::defer_lock);
+  if (wait) {
+    lock.lock();
+  }
+  else if (!lock.try_lock()) {
+    return job.status.load();
+  }
+  ShaderCompiler &compiler = *backend->get_compiler();
+  if (!job.handle && job.status == DlssRrStatus::Pending) {
+    job.handle = compiler.async_pipeline(ngx_init, backend, CompilationPriority::High);
+  }
+  if (job.handle && compiler.async_compilation_is_ready(job.handle, wait)) {
+    compiler.async_compilation_finalize(job.handle);
+  }
+  return job.status.load();
 }
 
 bool dlss_rr_denoise(const DlssRrInput &input)
 {
   VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
   VKContext *context = VKContext::get();
-  if (!vk_backend || !context || !ensure_ngx_init(vk_backend->device)) {
+  if (!vk_backend || !context || vk_backend->dlss_rr_init.status != DlssRrStatus::Ready) {
     return false;
   }
   DlssState *st = nullptr;
@@ -411,12 +439,11 @@ void dlss_rr_shutdown()
     }
     g_dlss_states->clear();
   }
-  if (g_ngx_inited) {
-    if (VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get())) {
-      NVSDK_NGX_VULKAN_Shutdown1(vk_backend->device.vk_handle());
-    }
-    g_ngx_inited = false;
+  VKBackend &backend = VKBackend::get();
+  if (backend.dlss_rr_init.status == DlssRrStatus::Ready) {
+    NVSDK_NGX_VULKAN_Shutdown1(backend.device.vk_handle());
   }
+  backend.dlss_rr_init.status = DlssRrStatus::Pending;
 }
 #endif
 

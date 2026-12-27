@@ -8,8 +8,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 
+#include "GPU_dlss_rr.hh"
 #include "gpu_backend.hh"
 
 #ifdef WITH_RENDERDOC
@@ -37,6 +40,12 @@ class VKBackend : public GPUBackend {
   /* Global instance to device handles. */
   VKDevice device;
   VKRTComputePipelineCache rt_compute_pipelines;
+  /* All viewports and renders share a single NGX runtime on this device. */
+  struct {
+    std::mutex mutex;
+    AsyncCompilationHandle handle = 0;
+    std::atomic<DlssRrStatus> status = DlssRrStatus::Pending;
+  } dlss_rr_init;
 
   VKBackend()
   {

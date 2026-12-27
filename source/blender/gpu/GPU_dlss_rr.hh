@@ -27,7 +27,10 @@ struct DlssRrInput {
   const float *view_to_clip = nullptr;
 };
 
-bool dlss_rr_is_supported();
+enum class DlssRrStatus { Pending, Ready, Unavailable };
+
+/** Start or poll device initialization. Only final renders may wait for completion. */
+DlssRrStatus dlss_rr_request(bool wait);
 bool dlss_rr_denoise(const DlssRrInput &input);
 void dlss_rr_destroy_viewport(const void *viewport_id);
 void dlss_rr_shutdown();
