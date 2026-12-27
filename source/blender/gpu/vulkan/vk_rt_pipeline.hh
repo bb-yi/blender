@@ -16,18 +16,17 @@ namespace blender::gpu {
 class ShaderCompiler;
 struct VKRTProgram;
 
-/** Device-lifetime compute programs requested from static SPIR-V by the viewport. */
+/** Device-lifetime compute and ray-tracing programs shared by viewport and final renders. */
 class VKRTComputePipelineCache {
   std::mutex mutex_;
   Vector<std::shared_ptr<VKRTProgram>> programs_;
 
  public:
-  std::shared_ptr<VKRTProgram> acquire(const char *name, Span<uint32_t> spv, bool request_only);
-  std::shared_ptr<VKRTProgram> acquire_rt(const char *name,
-                                          Span<uint32_t> raygen_spv,
-                                          Span<uint32_t> miss_spv,
-                                          Span<uint32_t> closesthit_spv,
-                                          bool request_only);
+  std::shared_ptr<VKRTProgram> acquire(const char *name,
+                                      Span<uint32_t> spv,
+                                      Span<uint32_t> miss_spv,
+                                      Span<uint32_t> closesthit_spv,
+                                      bool request_only);
   void free(ShaderCompiler &compiler);
 };
 

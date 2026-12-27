@@ -62,8 +62,8 @@ class RTPipeline {
 };
 
 /**
- * Request a built-in ray-tracing pipeline or poll a previous request. The SPIR-V must be immutable
- * and have static storage. Returns false while compiling. Once complete, use create() and check
+ * Request a built-in ray-tracing pipeline or poll a previous request. Both request() and create()
+ * require immutable SPIR-V with static storage. Returns false while compiling. Use create() and check
  * is_valid() for the result. A synchronous create() can also wait for an outstanding request.
  */
 bool GPU_rt_pipeline_request(const char *name,
@@ -75,8 +75,8 @@ RTPipeline *GPU_rt_pipeline_create(const char *name,
                                    Span<uint32_t> miss_spv,
                                    Span<uint32_t> closesthit_spv);
 /**
- * Request a built-in compute pipeline or poll a previous request. The SPIR-V must be immutable
- * and have static storage. Returns false while compiling. Once complete, use create() and check
+ * Request a built-in compute pipeline or poll a previous request. Both request() and create()
+ * require immutable SPIR-V with static storage. Returns false while compiling. Use create() and check
  * is_valid() for the result. A synchronous create() can also wait for an outstanding request.
  */
 bool GPU_rt_compute_pipeline_request(const char *name, Span<uint32_t> compute_spv);

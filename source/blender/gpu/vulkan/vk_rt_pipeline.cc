@@ -268,7 +268,7 @@ struct VKRTProgram {
   const Span<uint32_t> closesthit_spv;
   const bool is_rt = false;
   PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt = nullptr;
-  uint64_t spv_hash = 0;
+  std::mutex completion_mutex;
   AsyncCompilationHandle handle = 0;
   VkPipeline vk_pipeline = VK_NULL_HANDLE;
   VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
@@ -446,7 +446,6 @@ void VKRTProgram::compile_compute()
   cp_ci.layout = vk_pipeline_layout;
 
   const uint64_t spv_h = hash_spv_words(compute_spv);
-  this->spv_hash = spv_h;
   size_t initial_size = 0;
   VkPipelineCache cache = create_rt_pipeline_cache(device, cache_path, spv_h, &initial_size);
   const double compile_start = BLI_time_now_seconds();
@@ -552,7 +551,6 @@ void VKRTProgram::compile_rt()
 
   const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
                          (hash_spv_words(closesthit_spv) * 2654435761ULL);
-  this->spv_hash = spv_h;
   size_t initial_size = 0;
   VkPipelineCache cache = create_rt_pipeline_cache(device, cache_path, spv_h, &initial_size);
   const double compile_start = BLI_time_now_seconds();
@@ -583,174 +581,87 @@ void VKRTProgram::compile_rt()
   }
 }
 
-std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(const char *name,
-                                                               Span<uint32_t> spv,
-                                                               bool request_only)
-{
-  VKBackend &backend = VKBackend::get();
-  ShaderCompiler &compiler = *backend.get_compiler();
-  const std::string key_name = name ? name : "default";
-  const uint64_t spv_h = request_only ? 0ULL : hash_spv_words(spv);
-  std::shared_ptr<VKRTProgram> program;
-  {
-    std::lock_guard lock(mutex_);
-    /* Only explicitly requested built-ins are retained by pointer. Their static address is stable
-     * and avoids hashing megabytes of SPIR-V on every redraw. */
-    for (const auto &entry : programs_) {
-      if (entry->compute_spv.data() == spv.data() && entry->compute_spv.size() == spv.size() &&
-          entry->name == key_name)
-      {
-        program = entry;
-        break;
-      }
-    }
-    if (!program && !request_only && spv_h != 0ULL) {
-      for (const auto &entry : programs_) {
-        if (entry->name == key_name && entry->spv_hash != 0ULL && entry->spv_hash == spv_h &&
-            entry->vk_pipeline != VK_NULL_HANDLE)
-        {
-          program = entry;
-          break;
-        }
-      }
-    }
-    if (!program && request_only) {
-      program = std::make_shared<VKRTProgram>(backend.device, name, spv);
-      programs_.append(program);
-      program->handle = compiler.async_pipeline(
-          [](void *data) { static_cast<VKRTProgram *>(data)->compile_compute(); },
-          program.get(),
-          CompilationPriority::High);
-    }
-  }
-
-  if (!program) {
-    /* Compile synchronously once, then retain in cache so subsequent animation frames and
-     * viewports reuse the Vulkan compute pipeline instead of reloading/recompiling per Instance. */
-    program = std::make_shared<VKRTProgram>(backend.device, name, spv);
-    program->spv_hash = spv_h;
-    program->compile_compute();
-    if (program->vk_pipeline != VK_NULL_HANDLE) {
-      std::lock_guard lock(mutex_);
-      bool exists = false;
-      for (const auto &entry : programs_) {
-        if (entry->name == key_name &&
-            ((entry->compute_spv.data() == spv.data() &&
-              entry->compute_spv.size() == spv.size()) ||
-             (spv_h != 0ULL && entry->spv_hash == spv_h)))
-        {
-          if (entry->vk_pipeline != VK_NULL_HANDLE) {
-            program = entry;
-            exists = true;
-            break;
-          }
-        }
-      }
-      if (!exists) {
-        programs_.append(program);
-      }
-    }
-  }
-  /* Wait outside the cache lock so a final render never blocks viewport polling. Keep the
-   * completion handle until shutdown since multiple contexts can wait on the same work. */
-  if (program->handle && !compiler.async_compilation_is_ready(program->handle, !request_only)) {
-    return nullptr;
-  }
-  return program;
-}
-
-std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire_rt(
+std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(
     const char *name,
-    Span<uint32_t> raygen_spv,
+    Span<uint32_t> spv,
     Span<uint32_t> miss_spv,
     Span<uint32_t> closesthit_spv,
     bool request_only)
 {
   VKBackend &backend = VKBackend::get();
-  VKDevice &device = backend.device;
-  VkDevice vk_dev = device.vk_handle();
-  PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt =
-      reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
-          vkGetDeviceProcAddr(vk_dev, "vkCreateRayTracingPipelinesKHR"));
-  if (!pfn_create_rt) {
-    return nullptr;
-  }
-
   ShaderCompiler &compiler = *backend.get_compiler();
-  const std::string key_name = name ? name : "default";
-  const uint64_t spv_h = request_only ?
-                             0ULL :
-                             (hash_spv_words(raygen_spv) ^
-                              (hash_spv_words(miss_spv) * 1315423911ULL) ^
-                              (hash_spv_words(closesthit_spv) * 2654435761ULL));
+  const char *key_name = name ? name : "default";
+  const bool is_rt = !miss_spv.is_empty();
   std::shared_ptr<VKRTProgram> program;
   {
     std::lock_guard lock(mutex_);
+    /* The built-in modules have immutable static storage. Only inspect their identities here:
+     * the worker may still be writing the pipeline. Content hashes belong to the disk cache. */
+    const auto same_module = [](Span<uint32_t> a, Span<uint32_t> b) {
+      return a.data() == b.data() && a.size() == b.size();
+    };
     for (const auto &entry : programs_) {
-      if (entry->is_rt && entry->name == key_name &&
-          entry->raygen_spv.data() == raygen_spv.data() &&
-          entry->raygen_spv.size() == raygen_spv.size() &&
-          entry->miss_spv.data() == miss_spv.data() &&
-          entry->miss_spv.size() == miss_spv.size() &&
-          entry->closesthit_spv.data() == closesthit_spv.data() &&
-          entry->closesthit_spv.size() == closesthit_spv.size())
+      if (entry->is_rt == is_rt && entry->name == key_name &&
+          same_module(is_rt ? entry->raygen_spv : entry->compute_spv, spv) &&
+          same_module(entry->miss_spv, miss_spv) &&
+          same_module(entry->closesthit_spv, closesthit_spv))
       {
         program = entry;
         break;
       }
     }
-    if (!program && !request_only && spv_h != 0ULL) {
-      for (const auto &entry : programs_) {
-        if (entry->is_rt && entry->name == key_name && entry->spv_hash != 0ULL &&
-            entry->spv_hash == spv_h && entry->vk_pipeline != VK_NULL_HANDLE)
-        {
-          program = entry;
-          break;
+    if (!program) {
+      if (is_rt) {
+        auto create_rt = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
+            vkGetDeviceProcAddr(backend.device.vk_handle(), "vkCreateRayTracingPipelinesKHR"));
+        if (!create_rt) {
+          return nullptr;
         }
+        program = std::make_shared<VKRTProgram>(
+            backend.device, name, spv, miss_spv, closesthit_spv, create_rt);
       }
-    }
-    if (!program && request_only) {
-      program = std::make_shared<VKRTProgram>(
-          device, name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt);
+      else {
+        program = std::make_shared<VKRTProgram>(backend.device, name, spv);
+      }
+      /* Publish one job for both viewport requests and synchronous render misses. */
       programs_.append(program);
       program->handle = compiler.async_pipeline(
-          [](void *data) { static_cast<VKRTProgram *>(data)->compile_rt(); },
+          [](void *data) {
+            VKRTProgram &job = *static_cast<VKRTProgram *>(data);
+            if (job.is_rt) {
+              job.compile_rt();
+            }
+            else {
+              job.compile_compute();
+            }
+          },
           program.get(),
           CompilationPriority::High);
     }
   }
 
-  if (!program) {
-    program = std::make_shared<VKRTProgram>(
-        device, name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt);
-    program->spv_hash = spv_h;
-    program->compile_rt();
-    if (program->vk_pipeline != VK_NULL_HANDLE) {
-      std::lock_guard lock(mutex_);
-      bool exists = false;
-      for (const auto &entry : programs_) {
-        if (entry->is_rt && entry->name == key_name &&
-            ((entry->raygen_spv.data() == raygen_spv.data() &&
-              entry->raygen_spv.size() == raygen_spv.size() &&
-              entry->miss_spv.data() == miss_spv.data() &&
-              entry->miss_spv.size() == miss_spv.size() &&
-              entry->closesthit_spv.data() == closesthit_spv.data() &&
-              entry->closesthit_spv.size() == closesthit_spv.size()) ||
-             (spv_h != 0ULL && entry->spv_hash == spv_h)))
-        {
-          if (entry->vk_pipeline != VK_NULL_HANDLE) {
-            program = entry;
-            exists = true;
-            break;
-          }
-        }
-      }
-      if (!exists) {
-        programs_.append(program);
-      }
+  /* Only one context consumes the worker handle. A viewport poll must never wait for a
+   * render thread, even when both request the same specialization. */
+  std::unique_lock completion(program->completion_mutex, std::defer_lock);
+  if (request_only) {
+    if (!completion.try_lock()) {
+      return nullptr;
     }
   }
-  if (program->handle && !compiler.async_compilation_is_ready(program->handle, !request_only)) {
+  else {
+    completion.lock();
+  }
+  if (program->handle) {
+    if (!compiler.async_compilation_is_ready(program->handle, !request_only)) {
+      return nullptr;
+    }
+    compiler.async_compilation_finalize(program->handle);
+  }
+  if (!request_only && program->vk_pipeline == VK_NULL_HANDLE) {
+    /* Keep a failed request ready until create() consumes the error. A later render can
+     * retry without triggering a compile loop while the viewport is polling. */
+    std::lock_guard lock(mutex_);
+    programs_.remove_if([&](const auto &entry) { return entry == program; });
     return nullptr;
   }
   return program;
@@ -772,7 +683,7 @@ VKRTPipeline::VKRTPipeline(const char *name, Span<uint32_t> compute_spv)
   if (!GPU_ray_query_support() || compute_spv.is_empty()) {
     return;
   }
-  program_ = VKBackend::get().rt_compute_pipelines.acquire(name, compute_spv, false);
+  program_ = VKBackend::get().rt_compute_pipelines.acquire(name, compute_spv, {}, {}, false);
   is_compute_ = true;
   valid_ = program_ != nullptr && program_->vk_pipeline != VK_NULL_HANDLE;
 }
@@ -783,7 +694,9 @@ VKRTPipeline::VKRTPipeline(const char *name,
                            Span<uint32_t> miss_spv,
                            Span<uint32_t> closesthit_spv)
 {
-  if (!GPU_rt_pipeline_support()) {
+  if (!GPU_rt_pipeline_support() || raygen_spv.is_empty() || miss_spv.is_empty() ||
+      closesthit_spv.is_empty())
+  {
     return;
   }
   VKDevice &device = VKBackend::get().device;
@@ -799,7 +712,7 @@ VKRTPipeline::VKRTPipeline(const char *name,
     return;
   }
 
-  program_ = VKBackend::get().rt_compute_pipelines.acquire_rt(
+  program_ = VKBackend::get().rt_compute_pipelines.acquire(
       name, raygen_spv, miss_spv, closesthit_spv, false);
   if (!program_ || program_->vk_pipeline == VK_NULL_HANDLE) {
     return;
@@ -1103,7 +1016,7 @@ bool GPU_rt_pipeline_request(const char *name,
   {
     return true;
   }
-  return VKBackend::get().rt_compute_pipelines.acquire_rt(
+  return VKBackend::get().rt_compute_pipelines.acquire(
              name, raygen_spv, miss_spv, closesthit_spv, true) != nullptr;
 }
 
@@ -1125,7 +1038,7 @@ bool GPU_rt_compute_pipeline_request(const char *name, Span<uint32_t> compute_sp
   if (!GPU_ray_query_support() || compute_spv.is_empty()) {
     return true;
   }
-  return VKBackend::get().rt_compute_pipelines.acquire(name, compute_spv, true) != nullptr;
+  return VKBackend::get().rt_compute_pipelines.acquire(name, compute_spv, {}, {}, true) != nullptr;
 }
 
 RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv)
