@@ -553,6 +553,7 @@ class PathTracingModule {
   };
   struct MeshLightInstance {
     uint instance_id;
+    bool visible_volume;
     Vector<MeshLightSlot, 1> slots;
     uint2 excluded_shadow_sets = uint2(0u);
     uint2 excluded_light_sets = uint2(0u);

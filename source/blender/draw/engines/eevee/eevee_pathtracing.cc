@@ -5622,9 +5622,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           history_key, SyncedSurfaceObject{geom_key, instance.material_offset});
     }
 
-    if (enabled_ && !light_slots.is_empty() && (vis_mask & (PT_RAY_DIFFUSE | PT_RAY_GLOSSY))) {
+    if (enabled_ && !light_slots.is_empty()) {
       MeshLightInstance mli;
       mli.instance_id = instance_id;
+      mli.visible_volume = (ob->visibility_flag & OB_HIDE_VOLUME_SCATTER) == 0;
       mli.slots = light_slots;
       mli.excluded_shadow_sets = uint2(uint(excl_sl), uint(excl_sl >> 32));
       mli.excluded_light_sets = uint2(uint(excl_ll), uint(excl_ll >> 32));
@@ -7726,17 +7727,11 @@ void PathTracingModule::end_sync()
     mesh_light_bounds.reserve(emissive_light_bounds_.size() + emissive_cluster_bounds_.size());
     for (LocalLightBounds eb : emissive_light_bounds_) {
       eb.light_index += analytical_light_count;
-      const LightRecord &mr = lights_[eb.light_index];
-      if (mr.influence_shadow.x > 0.0f || mr.influence_shadow.y > 0.0f) {
-        mesh_light_bounds.append(eb);
-      }
+      mesh_light_bounds.append(eb);
     }
     for (LocalLightBounds cb : emissive_cluster_bounds_) {
       cb.light_index += cluster_base;
-      const LightRecord &mr = lights_[cb.light_index];
-      if (mr.influence_shadow.x > 0.0f || mr.influence_shadow.y > 0.0f) {
-        mesh_light_bounds.append(cb);
-      }
+      mesh_light_bounds.append(cb);
     }
     data_buf_.light_count = lights_.size();
     data_buf_.caustic_bounds_min = float4(

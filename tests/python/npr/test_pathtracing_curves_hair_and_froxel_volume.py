@@ -160,6 +160,60 @@ def test_gpu_froxel_procedural_volume(directory):
     assert np.allclose(arr, arr2, atol=0.1), 'Warm froxel render diverged unexpectedly'
 
 
+def test_volume_mesh_light(directory):
+    """An off-camera emissive mesh is the only light in a thin procedural mist."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=96, samples=16)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0.0
+    scene.eevee.use_pathtracing_cycles_alignment = True
+    scene.eevee.pathtracing_use_neeat = True
+    bpy.ops.object.camera_add(location=(0.0, -4.0, 0.0), rotation=(np.pi * 0.5, 0.0, 0.0))
+    scene.camera = bpy.context.object
+
+    bpy.ops.mesh.primitive_cube_add(size=2.0)
+    mist = bpy.context.object
+    mist.scale.y = 0.04
+    mat = bpy.data.materials.new('Scattering mist')
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    scatter = tree.nodes.new('ShaderNodeVolumeScatter')
+    noise = tree.nodes.new('ShaderNodeTexNoise')
+    density = tree.nodes.new('ShaderNodeMath')
+    density.operation = 'MULTIPLY'
+    density.inputs[1].default_value = 16.0
+    tree.links.new(noise.outputs['Fac'], density.inputs[0])
+    tree.links.new(density.outputs[0], scatter.inputs['Density'])
+    tree.links.new(scatter.outputs[0], out.inputs['Volume'])
+    mist.data.materials.append(mat)
+
+    bpy.ops.mesh.primitive_plane_add(size=2.0, location=(2.0, 0.0, 0.0), rotation=(0.0, -np.pi * 0.5, 0.0))
+    emitter = bpy.context.object
+    light = bpy.data.materials.new('Mesh light')
+    light.pt_emission_mode = 'PHYSICAL'
+    bsdf = light.node_tree.nodes['Principled BSDF']
+    bsdf.inputs['Emission Color'].default_value = (0.1, 0.3, 1.0, 1.0)
+    bsdf.inputs['Emission Strength'].default_value = 30.0
+    emitter.data.materials.append(light)
+
+    lit, _ = _render_np(scene, directory / 'volume_mesh_light.exr')
+    emitter.visible_diffuse = False
+    emitter.visible_glossy = False
+    volume_only, _ = _render_np(scene, directory / 'volume_mesh_only.exr')
+    emitter.visible_diffuse = True
+    emitter.visible_glossy = True
+    emitter.visible_volume_scatter = False
+    dark, _ = _render_np(scene, directory / 'volume_mesh_hidden.exr')
+    rgb = lit[36:60, 36:60, :3].mean(axis=(0, 1))
+    hidden = dark[36:60, 36:60, :3].mean(axis=(0, 1))
+    isolated = volume_only[36:60, 36:60, :3].mean(axis=(0, 1))
+    print('PT_VOLUME_MESH_LIGHT', rgb, 'volume only', isolated, 'hidden', hidden, flush=True)
+    assert rgb[2] > 0.05 and rgb[2] > 3.0 * rgb[0], f'Missing mesh-lit scattering: {rgb}'
+    np.testing.assert_allclose(isolated, rgb, rtol=0.05, atol=0.005)
+    assert hidden.max() < 0.005, f'Mesh ignored volume visibility: {hidden}'
+
+
 def test_shared_pt_surface_instances(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -195,6 +249,7 @@ def main():
         d = Path(td)
         test_curves_hair_and_uv(d)
         test_gpu_froxel_procedural_volume(d)
+        test_volume_mesh_light(d)
         test_shared_pt_surface_instances(d)
     print('PT_CURVES_HAIR_AND_FROXEL_VOLUME_OK', flush=True)
 

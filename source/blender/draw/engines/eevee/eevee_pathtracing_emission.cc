@@ -28,7 +28,20 @@ void PathTracingModule::sync_mesh_lights()
   const double start = debug ? BLI_time_now_seconds() : 0.0;
   int builds = 0;
   int64_t requested = 0;
+  /* Volume receivers can sync after emitters. Filter once, before assigning any
+   * triangle budget, and retain the same candidates in the shared light tree. */
+  const bool volume_nee = inst_.scene->eevee.pathtracing_cycles_alignment &&
+                          inst_.volume.enabled() &&
+                          (has_gpu_froxel_volumes_ || !volumes_.is_empty() ||
+                           !cpu_vdb_grids_.is_empty() ||
+                           math::length(data_buf_.world_vol_scatter_g.xyz()) > 1e-6f);
   for (MeshLightInstance &light : mesh_light_instances_) {
+    const uint visibility = instances_[light.instance_id].visibility_mask;
+    if (!(visibility & (PT_RAY_DIFFUSE | PT_RAY_GLOSSY)) &&
+        !(volume_nee && light.visible_volume))
+    {
+      continue;
+    }
     ObjectGeometry &geometry = geometry_.lookup(instance_meshes_[light.instance_id]);
     if (geometry.light_triangles.is_empty()) {
       if (geometry.cpu_data_released && !geometry.is_curves && geometry.mesh != nullptr) {
@@ -163,7 +176,9 @@ void PathTracingModule::build_mesh_light_records(MeshLightInstance &light)
                                      float((vis_mask & PT_RAY_GLOSSY) != 0),
                                      1.0f,
                                      float((vis_mask & PT_RAY_TRANSMISSION) != 0));
+    record.volume_factor = float(light.visible_volume);
     record.light_flags = PT_LIGHT_FLAG_MESH | PT_LIGHT_FLAG_CASTS_SHADOW |
+                         (light.visible_volume ? PT_LIGHT_FLAG_VOLUME : 0u) |
                          ((vis_mask & PT_RAY_DIFFUSE) ? PT_LIGHT_FLAG_SURFACE_DIFFUSE : 0u) |
                          ((vis_mask & PT_RAY_GLOSSY) ? PT_LIGHT_FLAG_SURFACE_SPECULAR : 0u);
     record.excluded_shadow_sets = light.excluded_shadow_sets;
@@ -275,11 +290,13 @@ void PathTracingModule::cluster_mesh_lights(const uint inst_em_start, const uint
       crec.color_radius = float4(avg_em, radius);
       /* The analytical light offset is added in end_sync(). */
       crec.spot_flags = float4(float(inst_em_start + c_off), float(cnt), area_sum, dir_strength);
-      crec.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
-      crec.light_flags = PT_LIGHT_FLAG_MESH | PT_LIGHT_FLAG_CASTS_SHADOW |
-                         PT_LIGHT_FLAG_SURFACE_DIFFUSE | PT_LIGHT_FLAG_SURFACE_SPECULAR;
-      crec.excluded_shadow_sets = emissive_lights_[inst_em_start + c_off].excluded_shadow_sets;
-      crec.excluded_light_sets = emissive_lights_[inst_em_start + c_off].excluded_light_sets;
+      /* All triangles in this cluster belong to the same emitter instance. */
+      const LightRecord &member = emissive_lights_[inst_em_start + c_off];
+      crec.influence_shadow = member.influence_shadow;
+      crec.volume_factor = member.volume_factor;
+      crec.light_flags = member.light_flags;
+      crec.excluded_shadow_sets = member.excluded_shadow_sets;
+      crec.excluded_light_sets = member.excluded_light_sets;
       emissive_clusters_.append(crec);
       emissive_cluster_bounds_.append(LocalLightBounds{
           bmin,
