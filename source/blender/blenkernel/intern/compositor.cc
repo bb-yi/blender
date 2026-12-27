@@ -7,7 +7,9 @@
  */
 
 #include <limits>
+#include <optional>
 #include <string>
+#include <type_traits>
 
 #include <fmt/format.h>
 
@@ -17,9 +19,11 @@
 #include "BLI_math_base.hh"
 #include "BLI_memory_utils.hh"
 #include "BLI_set.hh"
+#include "BLI_span.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
+#include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
 
@@ -53,6 +57,7 @@
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
+#include "BKE_type_conversions.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
@@ -65,6 +70,9 @@
 #include "IMB_imbuf.hh"
 
 #include "NOD_dependencies.hh"
+#include "NOD_geo_index_switch.hh"
+#include "NOD_geo_menu_switch.hh"
+#include "NOD_menu_value.hh"
 
 namespace blender::bke::compositor {
 
@@ -606,11 +614,148 @@ static bool preview_node_group_has_active_viewer(const bNodeTree *node_tree,
   return false;
 }
 
+template<typename T, typename SocketT>
+static std::optional<T> get_preview_static_input_value(const bNodeSocket &input,
+                                                       const Span<const bNode *> group_stack,
+                                                       const int stack_depth)
+{
+  if (!input.is_logically_linked()) {
+    if (input.default_value == nullptr) {
+      return std::nullopt;
+    }
+    return T(input.default_value_typed<SocketT>()->value);
+  }
+
+  const bNodeSocket *linked_output = input.logically_linked_sockets()[0];
+  const bNodeTree &owner_tree = input.owner_node().owner_tree();
+  owner_tree.ensure_topology_cache();
+  const bNodeTreeZones *zones = owner_tree.zones();
+  if (zones && zones->get_zone_by_socket(input) != zones->get_zone_by_socket(*linked_output)) {
+    return std::nullopt;
+  }
+
+  if (linked_output->owner_node().is_type("GeometryNodeIsViewport"_ustr)) {
+    const bool is_viewport = true;
+    if constexpr (std::is_same_v<T, bool>) {
+      return is_viewport;
+    }
+    else {
+      const CPPType &from_type = CPPType::get<bool>();
+      const CPPType &to_type = CPPType::get<T>();
+      const DataTypeConversions &conversions = get_implicit_type_conversions();
+      if (!conversions.is_convertible(from_type, to_type)) {
+        return std::nullopt;
+      }
+      T converted_value;
+      conversions.convert_to_uninitialized(from_type, to_type, &is_viewport, &converted_value);
+      return converted_value;
+    }
+  }
+
+  if (linked_output->type != input.type) {
+    return std::nullopt;
+  }
+
+  if (stack_depth > 0 && linked_output->owner_node().is_group_input()) {
+    const bNode &parent_group_node = *group_stack[stack_depth - 1];
+    const bNodeSocket *outer_input = parent_group_node.input_by_identifier(
+        linked_output->identifier_ustr());
+    if (outer_input != nullptr && outer_input->is_available() &&
+        StringRef(outer_input->idname) != "NodeSocketVirtual" && outer_input->type == input.type)
+    {
+      return get_preview_static_input_value<T, SocketT>(*outer_input, group_stack, stack_depth - 1);
+    }
+  }
+
+  return std::nullopt;
+}
+
+static bool is_preview_switch_input_needed(const bNode &node,
+                                           const bNodeSocket &input,
+                                           const Span<const bNode *> group_stack,
+                                           const int stack_depth)
+{
+  const bNodeTree &owner_tree = node.owner_tree();
+  owner_tree.ensure_topology_cache();
+  const bNodeTreeZones *zones = owner_tree.zones();
+  if (zones && input.is_logically_linked()) {
+    const bNodeSocket *output = input.logically_linked_sockets()[0];
+    if (zones->get_zone_by_socket(input) != zones->get_zone_by_socket(*output)) {
+      return true;
+    }
+  }
+
+  if (node.is_type("GeometryNodeSwitch"_ustr)) {
+    const UString condition_identifier = "Switch"_ustr;
+    if (input.identifier_ustr() == condition_identifier) {
+      return true;
+    }
+    const bNodeSocket *condition_socket = node.input_by_identifier(condition_identifier);
+    if (condition_socket == nullptr) {
+      return true;
+    }
+    const std::optional<bool> condition =
+        get_preview_static_input_value<bool, bNodeSocketValueBoolean>(
+            *condition_socket, group_stack, stack_depth);
+    if (!condition.has_value()) {
+      return true;
+    }
+    return (input.identifier_ustr() == "True"_ustr) == condition.value();
+  }
+
+  if (node.is_type("GeometryNodeMenuSwitch"_ustr)) {
+    const UString menu_identifier = "Menu"_ustr;
+    if (input.identifier_ustr() == menu_identifier) {
+      return true;
+    }
+    const bNodeSocket *menu_socket = node.input_by_identifier(menu_identifier);
+    if (menu_socket == nullptr) {
+      return true;
+    }
+    const std::optional<nodes::MenuValue> menu =
+        get_preview_static_input_value<nodes::MenuValue, bNodeSocketValueMenu>(
+            *menu_socket, group_stack, stack_depth);
+    if (!menu.has_value()) {
+      return true;
+    }
+    const NodeEnumItem menu_item = NodeEnumItem{nullptr, nullptr, menu.value().value};
+    const std::string identifier = nodes::MenuSwitchItemsAccessor::socket_identifier_for_item(
+        menu_item);
+    return input.identifier == identifier;
+  }
+
+  if (node.is_type("GeometryNodeIndexSwitch"_ustr)) {
+    const UString index_identifier = "Index"_ustr;
+    if (input.identifier_ustr() == index_identifier) {
+      return true;
+    }
+    const bNodeSocket *index_socket = node.input_by_identifier(index_identifier);
+    if (index_socket == nullptr || node.storage == nullptr) {
+      return true;
+    }
+    const std::optional<int> index = get_preview_static_input_value<int, bNodeSocketValueInt>(
+        *index_socket, group_stack, stack_depth);
+    if (!index.has_value()) {
+      return true;
+    }
+    const NodeIndexSwitch &storage = *static_cast<const NodeIndexSwitch *>(node.storage);
+    if (!IndexRange(storage.items_num).contains(index.value())) {
+      return false;
+    }
+    const std::string identifier = nodes::IndexSwitchItemsAccessor::socket_identifier_for_item(
+        storage.items[index.value()]);
+    return input.identifier == identifier;
+  }
+
+  return true;
+}
+
 static void add_preview_used_passes_recursive(const bNodeTree *node_tree,
                                               const ViewLayer *view_layer,
                                               const bool is_root_tree_of_first_effect,
                                               const Set<StringRef> *requested_group_outputs,
                                               Set<StringRef> *r_used_group_inputs,
+                                              Vector<const bNode *> &group_stack,
                                               Set<const bNodeTree *> &active_trees,
                                               Set<std::string> &used_passes)
 {
@@ -675,13 +820,16 @@ static void add_preview_used_passes_recursive(const bNodeTree *node_tree,
       if (preview_node_group_has_active_viewer(child_tree, viewer_visited)) {
         Set<StringRef> empty_outputs;
         Set<StringRef> child_used_inputs;
+        group_stack.append(node);
         add_preview_used_passes_recursive(child_tree,
                                           view_layer,
                                           false,
                                           &empty_outputs,
                                           &child_used_inputs,
+                                          group_stack,
                                           active_trees,
                                           used_passes);
+        group_stack.pop_last();
         for (const bNodeSocket *input : node->input_sockets()) {
           if (child_used_inputs.contains(input->identifier)) {
             push_input(input);
@@ -725,13 +873,16 @@ static void add_preview_used_passes_recursive(const bNodeTree *node_tree,
             Set<StringRef> requested_outputs;
             requested_outputs.add(origin->identifier);
             Set<StringRef> child_used_inputs;
+            group_stack.append(&origin_node);
             add_preview_used_passes_recursive(child_tree,
                                               view_layer,
                                               false,
                                               &requested_outputs,
                                               &child_used_inputs,
+                                              group_stack,
                                               active_trees,
                                               used_passes);
+            group_stack.pop_last();
             for (const bNodeSocket *group_in : origin_node.input_sockets()) {
               if (child_used_inputs.contains(group_in->identifier)) {
                 push_input(group_in);
@@ -741,7 +892,25 @@ static void add_preview_used_passes_recursive(const bNodeTree *node_tree,
           break;
         }
         default:
-          push_node_inputs(&origin_node);
+          if (origin_node.is_type("GeometryNodeSwitch"_ustr) ||
+              origin_node.is_type("GeometryNodeMenuSwitch"_ustr) ||
+              origin_node.is_type("GeometryNodeIndexSwitch"_ustr))
+          {
+            if (visited_nodes.add(&origin_node)) {
+              for (const bNodeSocket *switch_in : origin_node.input_sockets()) {
+                if (switch_in->is_available() &&
+                    StringRef(switch_in->idname) != "NodeSocketVirtual" &&
+                    is_preview_switch_input_needed(
+                        origin_node, *switch_in, group_stack, int(group_stack.size())))
+                {
+                  push_input(switch_in);
+                }
+              }
+            }
+          }
+          else {
+            push_node_inputs(&origin_node);
+          }
           break;
       }
     }
@@ -760,11 +929,13 @@ Set<std::string> get_used_passes(const Scene &scene,
       continue;
     }
     if (mode == ExecutionMode::Preview) {
+      Vector<const bNode *> group_stack;
       add_preview_used_passes_recursive(effect.node_group,
                                         view_layer,
                                         is_first_effect,
                                         nullptr,
                                         nullptr,
+                                        group_stack,
                                         node_trees_already_searched,
                                         used_passes);
     }

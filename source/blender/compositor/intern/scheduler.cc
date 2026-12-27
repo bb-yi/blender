@@ -7,12 +7,15 @@
 
 #include "BLI_index_range.hh"
 #include "BLI_map.hh"
+#include "BLI_memory_utils.hh"
 #include "BLI_set.hh"
+#include "BLI_span.hh"
 #include "BLI_stack.hh"
 #include "BLI_vector.hh"
 #include "BLI_vector_set.hh"
 
 #include "DNA_node_types.h"
+#include "DNA_userdef_types.h"
 
 #include "BKE_compositor.hh"
 #include "BKE_compute_context_cache.hh"
@@ -21,6 +24,8 @@
 #include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BKE_type_conversions.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "NOD_geo_index_switch.hh"
 #include "NOD_geo_menu_switch.hh"
@@ -108,17 +113,28 @@ static bool has_file_output_recursive(const bNodeTree &node_group)
 
 /* Returns the value of the given input if it can be determined statically, otherwise nullopt is
  * returned. The value is only known statically if the socket_result_fn returns an allocated result
- * for it or the input is connected to a context-based nodes like the Is Viewport node. */
+ * for it, the input is connected to a context-based node like the Is Viewport node, or it is
+ * forwarded from an enclosing group node input whose value is statically known. */
 template<typename T, typename SocketT>
 static std::optional<T> get_input_socket_value(const Context &context,
                                                const bNodeSocket &input,
-                                               SocketResultFn socket_result_fn)
+                                               SocketResultFn socket_result_fn,
+                                               const Span<const bNode *> group_stack = {},
+                                               const int stack_depth = 0)
 {
   if (!input.is_logically_linked()) {
+    if (input.default_value == nullptr) {
+      return std::nullopt;
+    }
     return T(input.default_value_typed<SocketT>()->value);
   }
 
   const bNodeSocket *linked_output = input.logically_linked_sockets()[0];
+  const bke::bNodeTreeZones *zones = input.owner_node().owner_tree().zones();
+  if (zones && zones->get_zone_by_socket(input) != zones->get_zone_by_socket(*linked_output)) {
+    return std::nullopt;
+  }
+
   if (linked_output->owner_node().is_type("GeometryNodeIsViewport"_ustr)) {
     /* Is Viewport node's value can be determined statically.
      * Convert according to the same implicit conversion table used at runtime. */
@@ -143,6 +159,21 @@ static std::optional<T> get_input_socket_value(const Context &context,
     return std::nullopt;
   }
 
+  if (stack_depth > 0) {
+    if (linked_output->owner_node().is_group_input()) {
+      const bNode &parent_group_node = *group_stack[stack_depth - 1];
+      const bNodeSocket *outer_input = parent_group_node.input_by_identifier(
+          linked_output->identifier_ustr());
+      if (outer_input != nullptr && is_socket_available(outer_input) &&
+          outer_input->type == input.type)
+      {
+        return get_input_socket_value<T, SocketT>(
+            context, *outer_input, socket_result_fn, group_stack, stack_depth - 1);
+      }
+    }
+    return std::nullopt;
+  }
+
   const Result *result = socket_result_fn(*linked_output);
   if (!result || !result->is_allocated()) {
     return std::nullopt;
@@ -156,15 +187,22 @@ static std::optional<T> get_input_socket_value(const Context &context,
 static bool is_switch_node_input_needed(const Context &context,
                                         const bNode &node,
                                         const bNodeSocket &input,
-                                        SocketResultFn socket_result_fn)
+                                        SocketResultFn socket_result_fn,
+                                        const Span<const bNode *> group_stack = {},
+                                        const int stack_depth = 0)
 {
   const UString condition_identifier = "Switch"_ustr;
   if (input.identifier_ustr() == condition_identifier) {
     return true;
   }
 
+  const bNodeSocket *condition_socket = node.input_by_identifier(condition_identifier);
+  if (condition_socket == nullptr) {
+    return true;
+  }
+
   const std::optional<bool> condition = get_input_socket_value<bool, bNodeSocketValueBoolean>(
-      context, *node.input_by_identifier(condition_identifier), socket_result_fn);
+      context, *condition_socket, socket_result_fn, group_stack, stack_depth);
   if (!condition.has_value()) {
     return true;
   }
@@ -177,16 +215,23 @@ static bool is_switch_node_input_needed(const Context &context,
 static bool is_menu_switch_node_input_needed(const Context &context,
                                              const bNode &node,
                                              const bNodeSocket &input,
-                                             SocketResultFn socket_result_fn)
+                                             SocketResultFn socket_result_fn,
+                                             const Span<const bNode *> group_stack = {},
+                                             const int stack_depth = 0)
 {
   const UString menu_identifier = "Menu"_ustr;
   if (input.identifier_ustr() == menu_identifier) {
     return true;
   }
 
+  const bNodeSocket *menu_socket = node.input_by_identifier(menu_identifier);
+  if (menu_socket == nullptr) {
+    return true;
+  }
+
   const std::optional<nodes::MenuValue> menu =
       get_input_socket_value<nodes::MenuValue, bNodeSocketValueMenu>(
-          context, *node.input_by_identifier(menu_identifier), socket_result_fn);
+          context, *menu_socket, socket_result_fn, group_stack, stack_depth);
   if (!menu.has_value()) {
     return true;
   }
@@ -202,15 +247,22 @@ static bool is_menu_switch_node_input_needed(const Context &context,
 static bool is_index_switch_node_input_needed(const Context &context,
                                               const bNode &node,
                                               const bNodeSocket &input,
-                                              SocketResultFn socket_result_fn)
+                                              SocketResultFn socket_result_fn,
+                                              const Span<const bNode *> group_stack = {},
+                                              const int stack_depth = 0)
 {
   const UString index_identifier = "Index"_ustr;
   if (input.identifier_ustr() == index_identifier) {
     return true;
   }
 
+  const bNodeSocket *index_socket = node.input_by_identifier(index_identifier);
+  if (index_socket == nullptr || node.storage == nullptr) {
+    return true;
+  }
+
   const std::optional<int> index = get_input_socket_value<int, bNodeSocketValueInt>(
-      context, *node.input_by_identifier(index_identifier), socket_result_fn);
+      context, *index_socket, socket_result_fn, group_stack, stack_depth);
   if (!index.has_value()) {
     return true;
   }
@@ -225,12 +277,319 @@ static bool is_index_switch_node_input_needed(const Context &context,
   return input.identifier == identifier;
 }
 
+struct GroupNeededInputs {
+  bool all_inputs_needed = true;
+  Set<UString> needed_input_identifiers;
+};
+
+using GroupNeededInputsCache = Map<const bNode *, GroupNeededInputs>;
+
+/* Statically analyzes which inputs of the given group node are reachable from its needed outputs
+ * and active side-effect outputs. Falls back conservatively to all_inputs_needed = true on missing
+ * groups, recursion/stack limits, cycles, zones, closure evaluation, or unsupported states. */
+static GroupNeededInputs analyze_group_needed_inputs(const Context &context,
+                                                     const bNode &group_node,
+                                                     const ComputeContext &parent_compute_context,
+                                                     SocketResultFn socket_result_fn,
+                                                     const Set<UString> *requested_outputs,
+                                                     Vector<const bNode *> &group_stack,
+                                                     Set<const bNodeTree *> &active_trees)
+{
+  if (!group_node.is_group() || group_node.is_muted() || group_node.id == nullptr) {
+    return {};
+  }
+
+  const char *disabled_hint = nullptr;
+  if (group_node.typeinfo && group_node.typeinfo->poll &&
+      !group_node.typeinfo->poll(group_node.typeinfo, &group_node.owner_tree(), &disabled_hint))
+  {
+    return {};
+  }
+
+  const bNodeTree *child_tree = reinterpret_cast<const bNodeTree *>(group_node.id);
+  const bNodeTree *original_tree = DEG_get_original(child_tree);
+  if (!original_tree || ID_MISSING(original_tree) || child_tree->type != NTREE_COMPOSIT) {
+    return {};
+  }
+
+  if (parent_compute_context.parents_num() >= U.nodes_stack_limit ||
+      group_stack.size() >= U.nodes_stack_limit)
+  {
+    return {};
+  }
+
+  const bke::GroupNodeComputeContext &child_compute_context =
+      context.compute_context_cache().for_group_node(
+          &parent_compute_context, group_node.identifier, &group_node.owner_tree());
+
+  if (!active_trees.add(child_tree)) {
+    return {};
+  }
+  BLI_SCOPED_DEFER([&]() { active_trees.remove(child_tree); });
+
+  child_tree->ensure_topology_cache();
+  const bke::bNodeTreeZones *child_zones = child_tree->zones();
+  if (child_tree->has_available_link_cycle() || !child_zones ||
+      !child_zones->root_zones.is_empty())
+  {
+    return {};
+  }
+
+  group_stack.append(&group_node);
+  BLI_SCOPED_DEFER([&]() { group_stack.pop_last(); });
+
+  GroupNeededInputs result;
+  Vector<const bNodeSocket *> input_stack;
+  Set<const bNodeSocket *> visited_inputs;
+  Set<const bNode *> visited_nodes;
+  Map<const bNode *, Set<UString>> visited_nested_group_outputs;
+
+  auto push_input = [&](const bNodeSocket *input) {
+    if (input != nullptr && is_socket_available(input) && visited_inputs.add(input)) {
+      input_stack.append(input);
+    }
+  };
+  auto push_node_inputs = [&](const bNode &node) {
+    if (!node.is_muted() && visited_nodes.add(&node)) {
+      for (const bNodeSocket *input : node.input_sockets()) {
+        push_input(input);
+      }
+    }
+  };
+
+  /* Seed active outputs. */
+  const bNode *output_node = child_tree->group_output_node();
+  if (output_node != nullptr && !output_node->is_muted()) {
+    for (const bNodeSocket *input : output_node->input_sockets()) {
+      if (!is_socket_available(input)) {
+        continue;
+      }
+      if (requested_outputs == nullptr) {
+        const bNodeSocket *outer_output = group_node.output_by_identifier(
+            input->identifier_ustr());
+        if (outer_output && is_socket_available(outer_output) &&
+            outer_output->is_logically_linked())
+        {
+          push_input(input);
+        }
+      }
+      else if (requested_outputs->contains(input->identifier_ustr())) {
+        push_input(input);
+      }
+    }
+  }
+
+  /* Seed side-effect outputs inside the group tree. */
+  const SideEffectOutputTypes needed_side_effect_output_types =
+      context.needed_side_effect_output_types();
+
+  for (const bNode *node : child_tree->nodes_by_type("GeometryNodeWarning"_ustr)) {
+    if (!node->is_muted()) {
+      push_node_inputs(*node);
+    }
+  }
+
+  if (flag_is_set(needed_side_effect_output_types, SideEffectOutputTypes::FileOutputNode)) {
+    for (const bNode *node : child_tree->nodes_by_type("CompositorNodeOutputFile"_ustr)) {
+      if (!node->is_muted()) {
+        push_node_inputs(*node);
+      }
+    }
+  }
+
+  const ComputeContext *viewer_compute_context = context.viewer_compute_context();
+  if (flag_is_set(needed_side_effect_output_types, SideEffectOutputTypes::ViewerNode) &&
+      viewer_compute_context != nullptr)
+  {
+    for (const bNode *node : child_tree->nodes_by_type("CompositorNodeViewer"_ustr)) {
+      if (!(node->flag & NODE_DO_OUTPUT) || node->is_muted()) {
+        continue;
+      }
+      const ComputeContext *zone_viewer_compute_context =
+          bke::compositor::get_zone_viewer_compute_context(
+              *node, nullptr, child_compute_context, context.compute_context_cache());
+      if (zone_viewer_compute_context != nullptr &&
+          zone_viewer_compute_context == viewer_compute_context)
+      {
+        push_node_inputs(*node);
+        break;
+      }
+    }
+  }
+
+  for (const bNode *nested_group : child_tree->group_nodes()) {
+    if (nested_group->is_muted() || nested_group->id == nullptr) {
+      continue;
+    }
+    const bNodeTree &nested_tree = *reinterpret_cast<const bNodeTree *>(nested_group->id);
+    bool has_side_effects = false;
+    if (flag_is_set(needed_side_effect_output_types, SideEffectOutputTypes::FileOutputNode) &&
+        has_file_output_recursive(nested_tree))
+    {
+      has_side_effects = true;
+    }
+    else if (flag_is_set(needed_side_effect_output_types, SideEffectOutputTypes::ViewerNode) &&
+             viewer_compute_context != nullptr)
+    {
+      const ComputeContext *zone_viewer_compute_context =
+          bke::compositor::get_zone_viewer_compute_context(
+              *nested_group, nullptr, child_compute_context, context.compute_context_cache());
+      if (zone_viewer_compute_context != nullptr) {
+        const bke::GroupNodeComputeContext &nested_compute_context =
+            context.compute_context_cache().for_group_node(zone_viewer_compute_context,
+                                                           nested_group->identifier,
+                                                           &nested_group->owner_tree());
+        if (has_viewer_node(nested_tree,
+                            nested_compute_context,
+                            *viewer_compute_context,
+                            context.compute_context_cache()))
+        {
+          has_side_effects = true;
+        }
+      }
+    }
+    if (!has_side_effects) {
+      continue;
+    }
+    const Set<UString> empty_outputs;
+    const GroupNeededInputs nested_needed = analyze_group_needed_inputs(context,
+                                                                        *nested_group,
+                                                                        child_compute_context,
+                                                                        socket_result_fn,
+                                                                        &empty_outputs,
+                                                                        group_stack,
+                                                                        active_trees);
+    for (const bNodeSocket *nested_in : nested_group->input_sockets()) {
+      if (!is_socket_available(nested_in)) {
+        continue;
+      }
+      if (nested_needed.all_inputs_needed ||
+          nested_needed.needed_input_identifiers.contains(nested_in->identifier_ustr()))
+      {
+        push_input(nested_in);
+      }
+    }
+  }
+
+  /* Reverse reachability traversal inside child_tree. */
+  while (!input_stack.is_empty()) {
+    const bNodeSocket *input = input_stack.pop_last();
+    const bNodeSocket *origin = get_output_linked_to_input(*input);
+    if (origin == nullptr) {
+      continue;
+    }
+
+    const bNode &origin_node = origin->owner_node();
+    if (origin_node.is_muted()) {
+      continue;
+    }
+
+    if (origin_node.is_group_input()) {
+      result.needed_input_identifiers.add(origin->identifier_ustr());
+      continue;
+    }
+
+    if (origin_node.is_type("NodeEvaluateClosure"_ustr)) {
+      return {};
+    }
+
+    if (origin_node.is_group()) {
+      if (visited_nested_group_outputs.lookup_or_add_default(&origin_node)
+              .add(origin->identifier_ustr()))
+      {
+        Set<UString> nested_requested_outputs;
+        nested_requested_outputs.add(origin->identifier_ustr());
+        const GroupNeededInputs nested_needed = analyze_group_needed_inputs(
+            context,
+            origin_node,
+            child_compute_context,
+            socket_result_fn,
+            &nested_requested_outputs,
+            group_stack,
+            active_trees);
+        for (const bNodeSocket *nested_in : origin_node.input_sockets()) {
+          if (!is_socket_available(nested_in)) {
+            continue;
+          }
+          if (nested_needed.all_inputs_needed ||
+              nested_needed.needed_input_identifiers.contains(nested_in->identifier_ustr()))
+          {
+            push_input(nested_in);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (origin_node.is_type("GeometryNodeSwitch"_ustr)) {
+      if (visited_nodes.add(&origin_node)) {
+        for (const bNodeSocket *in : origin_node.input_sockets()) {
+          if (is_socket_available(in) &&
+              is_switch_node_input_needed(context,
+                                          origin_node,
+                                          *in,
+                                          socket_result_fn,
+                                          group_stack,
+                                          int(group_stack.size())))
+          {
+            push_input(in);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (origin_node.is_type("GeometryNodeMenuSwitch"_ustr)) {
+      if (visited_nodes.add(&origin_node)) {
+        for (const bNodeSocket *in : origin_node.input_sockets()) {
+          if (is_socket_available(in) &&
+              is_menu_switch_node_input_needed(context,
+                                               origin_node,
+                                               *in,
+                                               socket_result_fn,
+                                               group_stack,
+                                               int(group_stack.size())))
+          {
+            push_input(in);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (origin_node.is_type("GeometryNodeIndexSwitch"_ustr)) {
+      if (visited_nodes.add(&origin_node)) {
+        for (const bNodeSocket *in : origin_node.input_sockets()) {
+          if (is_socket_available(in) &&
+              is_index_switch_node_input_needed(context,
+                                                origin_node,
+                                                *in,
+                                                socket_result_fn,
+                                                group_stack,
+                                                int(group_stack.size())))
+          {
+            push_input(in);
+          }
+        }
+      }
+      continue;
+    }
+
+    push_node_inputs(origin_node);
+  }
+
+  result.all_inputs_needed = false;
+  return result;
+}
+
 /* Returns true if the given input of the given node in the given operation is needed by the
  * compositor. */
 static bool is_input_needed(const Context &context,
+                            const ComputeContext &compute_context,
                             const bNode &node,
                             const bNodeSocket &input,
-                            SocketResultFn socket_result_fn)
+                            SocketResultFn socket_result_fn,
+                            GroupNeededInputsCache *group_needed_inputs_cache = nullptr)
 {
   /* Lazy evaluation of inputs that reference outputs outside of their own zone are currently not
    * supported. */
@@ -258,6 +617,21 @@ static bool is_input_needed(const Context &context,
 
   if (node.is_type("GeometryNodeIndexSwitch"_ustr)) {
     return is_index_switch_node_input_needed(context, node, input, socket_result_fn);
+  }
+
+  if (node.is_group() && group_needed_inputs_cache != nullptr) {
+    const GroupNeededInputs &needed_inputs = group_needed_inputs_cache->lookup_or_add_cb(
+        &node, [&]() {
+          Vector<const bNode *> group_stack;
+          Set<const bNodeTree *> active_trees;
+          active_trees.add(&node.owner_tree());
+          return analyze_group_needed_inputs(
+              context, node, compute_context, socket_result_fn, nullptr, group_stack, active_trees);
+        });
+    if (needed_inputs.all_inputs_needed) {
+      return true;
+    }
+    return needed_inputs.needed_input_identifiers.contains(input.identifier_ustr());
   }
 
   return true;
@@ -405,7 +779,7 @@ static Stack<const bNode *> get_output_nodes(const Context &context,
         continue;
       }
 
-      if (is_input_needed(context, *output_node, *input, socket_result_fn)) {
+      if (is_input_needed(context, compute_context, *output_node, *input, socket_result_fn)) {
         node_stack.push(output_node);
         break;
       }
@@ -474,9 +848,12 @@ using NeededBuffers = Map<const bNode *, int>;
  *   implementation because it rarely affects the output and is done by very few nodes.
  * - The compiler may decide to compiler the schedule differently depending on runtime information
  *   which we can merely speculate at scheduling-time as described above. */
-static NeededBuffers compute_number_of_needed_buffers(const Context &context,
-                                                      Stack<const bNode *> &output_nodes,
-                                                      SocketResultFn socket_result_fn)
+static NeededBuffers compute_number_of_needed_buffers(
+    const Context &context,
+    const ComputeContext &compute_context,
+    Stack<const bNode *> &output_nodes,
+    SocketResultFn socket_result_fn,
+    GroupNeededInputsCache &group_needed_inputs_cache)
 {
   NeededBuffers needed_buffers;
 
@@ -502,7 +879,13 @@ static NeededBuffers compute_number_of_needed_buffers(const Context &context,
         continue;
       }
 
-      if (!is_input_needed(context, node, *input, socket_result_fn)) {
+      if (!is_input_needed(context,
+                           compute_context,
+                           node,
+                           *input,
+                           socket_result_fn,
+                           &group_needed_inputs_cache))
+      {
         continue;
       }
 
@@ -544,7 +927,13 @@ static NeededBuffers compute_number_of_needed_buffers(const Context &context,
         continue;
       }
 
-      if (!is_input_needed(context, node, *input, socket_result_fn)) {
+      if (!is_input_needed(context,
+                           compute_context,
+                           node,
+                           *input,
+                           socket_result_fn,
+                           &group_needed_inputs_cache))
+      {
         continue;
       }
 
@@ -606,11 +995,14 @@ static NeededBuffers compute_number_of_needed_buffers(const Context &context,
 /* Find the nodes that the given node depends on. Nodes already scheduled are not included. Only
  * nodes in the given zone are included, except for zone output nodes of child zones, which acts as
  * representatives for the zone in the schedule. Unneeded inputs are marked in the schedule. */
-static Vector<const bNode *> find_node_dependency_nodes(const Context &context,
-                                                        Schedule &schedule,
-                                                        const bNode &node,
-                                                        const bke::bNodeTreeZone *zone,
-                                                        SocketResultFn socket_result_fn)
+static Vector<const bNode *> find_node_dependency_nodes(
+    const Context &context,
+    const ComputeContext &compute_context,
+    Schedule &schedule,
+    const bNode &node,
+    const bke::bNodeTreeZone *zone,
+    SocketResultFn socket_result_fn,
+    GroupNeededInputsCache &group_needed_inputs_cache)
 {
   const bke::bNodeTreeZones &zones = *node.owner_tree().zones();
 
@@ -620,7 +1012,13 @@ static Vector<const bNode *> find_node_dependency_nodes(const Context &context,
       continue;
     }
 
-    if (!is_input_needed(context, node, *input, socket_result_fn)) {
+    if (!is_input_needed(context,
+                         compute_context,
+                         node,
+                         *input,
+                         socket_result_fn,
+                         &group_needed_inputs_cache))
+    {
       schedule.unneeded_inputs.add(input);
       continue;
     }
@@ -650,10 +1048,13 @@ static Vector<const bNode *> find_node_dependency_nodes(const Context &context,
 /* Find the nodes that the given zone depends on, this includes both source nodes of zone border
  * links as well as the dependencies of the inputs of the zone input node. Nodes already scheduled
  * are not included. Only dependencies in the parent zone are included. */
-static Vector<const bNode *> find_zone_dependency_nodes(const Context &context,
-                                                        Schedule &schedule,
-                                                        const bke::bNodeTreeZone &zone,
-                                                        SocketResultFn socket_result_fn)
+static Vector<const bNode *> find_zone_dependency_nodes(
+    const Context &context,
+    const ComputeContext &compute_context,
+    Schedule &schedule,
+    const bke::bNodeTreeZone &zone,
+    SocketResultFn socket_result_fn,
+    GroupNeededInputsCache &group_needed_inputs_cache)
 {
   VectorSet<const bNode *> dependency_nodes;
   for (const bNodeLink *link : zone.border_links) {
@@ -676,7 +1077,13 @@ static Vector<const bNode *> find_zone_dependency_nodes(const Context &context,
   }
 
   Vector<const bNode *> zone_input_dependency_nodes = find_node_dependency_nodes(
-      context, schedule, *zone.input_node(), zone.parent_zone, socket_result_fn);
+      context,
+      compute_context,
+      schedule,
+      *zone.input_node(),
+      zone.parent_zone,
+      socket_result_fn,
+      group_needed_inputs_cache);
   dependency_nodes.add_multiple(zone_input_dependency_nodes);
   return dependency_nodes.extract_vector();
 }
@@ -684,11 +1091,14 @@ static Vector<const bNode *> find_zone_dependency_nodes(const Context &context,
 /* Find the nodes that the given node depends on. Nodes already scheduled are not included. Only
  * nodes in the given zone are included, except for zone output nodes of child zones, which acts as
  * representatives for the zone in the schedule. Unneeded inputs are marked in the schedule. */
-static Vector<const bNode *> find_dependency_nodes(const Context &context,
-                                                   Schedule &schedule,
-                                                   const bNode &node,
-                                                   const bke::bNodeTreeZone *zone,
-                                                   SocketResultFn socket_result_fn)
+static Vector<const bNode *> find_dependency_nodes(
+    const Context &context,
+    const ComputeContext &compute_context,
+    Schedule &schedule,
+    const bNode &node,
+    const bke::bNodeTreeZone *zone,
+    SocketResultFn socket_result_fn,
+    GroupNeededInputsCache &group_needed_inputs_cache)
 {
 
   /* If the node is a zone output of a child zone, we find the dependencies of the zone not its
@@ -696,10 +1106,16 @@ static Vector<const bNode *> find_dependency_nodes(const Context &context,
   const bke::bNodeTreeZones &zones = *node.owner_tree().zones();
   const bke::bNodeTreeZone *node_zone = zones.get_zone_by_node(node.identifier);
   if (node_zone && node_zone->output_node() == &node && node_zone->parent_zone == zone) {
-    return find_zone_dependency_nodes(context, schedule, *node_zone, socket_result_fn);
+    return find_zone_dependency_nodes(context,
+                                      compute_context,
+                                      schedule,
+                                      *node_zone,
+                                      socket_result_fn,
+                                      group_needed_inputs_cache);
   }
 
-  return find_node_dependency_nodes(context, schedule, node, zone, socket_result_fn);
+  return find_node_dependency_nodes(
+      context, compute_context, schedule, node, zone, socket_result_fn, group_needed_inputs_cache);
 }
 
 /* There are multiple different possible orders of evaluating a node graph, each of which needs
@@ -741,9 +1157,11 @@ Schedule compute_schedule(const Context &context,
     return schedule;
   }
 
+  GroupNeededInputsCache group_needed_inputs_cache;
+
   /* Compute the number of buffers needed by each node connected to the outputs. */
   const NeededBuffers needed_buffers = compute_number_of_needed_buffers(
-      context, node_stack, socket_result_fn);
+      context, compute_context, node_stack, socket_result_fn, group_needed_inputs_cache);
 
   /* Traverse the node group in a post order depth first manner, scheduling the nodes in an order
    * informed by the number of buffers needed by each node. Post order traversal guarantee that all
@@ -755,8 +1173,13 @@ Schedule compute_schedule(const Context &context,
      * because its dependencies weren't scheduled, it will be popped later when needed. */
     const bNode &node = *node_stack.peek();
 
-    Vector<const bNode *> dependency_nodes = find_dependency_nodes(
-        context, schedule, node, zone, socket_result_fn);
+    Vector<const bNode *> dependency_nodes = find_dependency_nodes(context,
+                                                                   compute_context,
+                                                                   schedule,
+                                                                   node,
+                                                                   zone,
+                                                                   socket_result_fn,
+                                                                   group_needed_inputs_cache);
 
     /* Push the dependency nodes to the node stack such that the node with the highest number of
      * needed buffers is scheduled first, so we push the nodes in ascending order. */

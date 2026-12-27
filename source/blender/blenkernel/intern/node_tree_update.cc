@@ -1736,17 +1736,6 @@ class NodeTreeMainUpdater {
           continue;
         }
       }
-      const bNode &from_node = *link.fromnode;
-      const bNode &to_node = *link.tonode;
-      if (from_node.runtime->toposort_left_to_right_index >
-          to_node.runtime->toposort_left_to_right_index)
-      {
-        link.flag &= ~NODE_LINK_VALID;
-        ntree.runtime->link_errors.add(
-            NodeLinkKey{link},
-            NodeLinkError{TIP_("The links form a cycle which is not supported")});
-        continue;
-      }
       if (ntree.typeinfo->validate_link) {
         const eNodeSocketDatatype from_type = link.fromsock->type;
         const eNodeSocketDatatype to_type = link.tosock->type;
@@ -1759,6 +1748,22 @@ class NodeTreeMainUpdater {
                                         TIP_("Conversion is not supported"),
                                         TIP_(link.fromsock->typeinfo->label),
                                         TIP_(link.tosock->typeinfo->label))});
+          continue;
+        }
+      }
+      /* `toposort` skips muted and type-invalid links via `link_is_available_for_dependency()`,
+       * so their endpoint indices do not represent dependency cycles. Type validation runs above
+       * to keep reporting unsupported conversions instead of false cycle errors. */
+      if (!link.is_muted()) {
+        const bNode &from_node = *link.fromnode;
+        const bNode &to_node = *link.tonode;
+        if (from_node.runtime->toposort_left_to_right_index >
+            to_node.runtime->toposort_left_to_right_index)
+        {
+          link.flag &= ~NODE_LINK_VALID;
+          ntree.runtime->link_errors.add(
+              NodeLinkKey{link},
+              NodeLinkError{TIP_("The links form a cycle which is not supported")});
           continue;
         }
       }
