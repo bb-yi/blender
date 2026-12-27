@@ -51,6 +51,7 @@
 #include "DNA_world_types.h"
 
 #include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 #include "NOD_shader.h"
 
@@ -2686,24 +2687,6 @@ struct ExtractedWorld {
   float4x4 world_to_env = float4x4::identity();
 };
 
-float4x4 euler_xyz_inv_mat4(const float3 rot)
-{
-  const float cx = cosf(-rot.x), sx = sinf(-rot.x);
-  const float cy = cosf(-rot.y), sy = sinf(-rot.y);
-  const float cz = cosf(-rot.z), sz = sinf(-rot.z);
-  float4x4 rz = float4x4::identity();
-  rz[0][0] = cz;  rz[1][0] = -sz;
-  rz[0][1] = sz;  rz[1][1] = cz;
-  float4x4 ry = float4x4::identity();
-  ry[0][0] = cy;  ry[2][0] = sy;
-  ry[0][2] = -sy; ry[2][2] = cy;
-  float4x4 rx = float4x4::identity();
-  rx[1][1] = cx;  rx[2][1] = -sx;
-  rx[1][2] = sx;  rx[2][2] = cx;
-  /* Inverse of Rz * Ry * Rx is Rx^-1 * Ry^-1 * Rz^-1. */
-  return rx * ry * rz;
-}
-
 const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
 {
   node = unwrap_reroute(node);
@@ -2813,14 +2796,12 @@ void extract_world_node(const bNode *node,
         const bNode *vec_src = (vec_sock && vec_sock->link) ? unwrap_reroute(vec_sock->link->fromnode) :
                                                              nullptr;
         if (vec_src != nullptr && STREQ(vec_src->idname, "ShaderNodeMapping")) {
-          const bNode &map_node = *vec_src;
-          const bNodeSocket *rot_sock = bke::node_find_socket(
-              map_node, SOCK_IN, UString("Rotation"));
-          if (rot_sock && rot_sock->link == nullptr && rot_sock->default_value != nullptr) {
-            const float *r = static_cast<const bNodeSocketValueVector *>(rot_sock->default_value)
-                                 ->value;
-            out.world_to_env = euler_xyz_inv_mat4(float3(r[0], r[1], r[2]));
-          }
+          const float3 rotation = eval_vector_socket(*vec_src, "Rotation", float3(0.0f));
+          const float4x4 transform = math::from_rotation<float4x4>(math::EulerXYZ(rotation));
+          /* As in the Mapping shader, only texture coordinates use the inverse transform. */
+          out.world_to_env = vec_src->custom1 == NODE_MAPPING_TYPE_TEXTURE ?
+                                 math::transpose(transform) :
+                                 transform;
         }
         return;
       }
@@ -3259,84 +3240,112 @@ bool PathTracingModule::init()
 /* Reuse one solid-angle-weighted proposal for image and evaluated worlds. */
 void PathTracingModule::update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h)
 {
-  constexpr int kEnvW = 64;
-  constexpr int kEnvH = 32;
-  constexpr int kEnvN = kEnvW * kEnvH;
-  Vector<double> weights(kEnvN, 0.0);
-  double sum_w = 0.0;
-  for (int cy = 0; cy < kEnvH; cy++) {
-    const int y0 = (cy * dst_h) / kEnvH;
-    const int y1 = std::max(y0 + 1, ((cy + 1) * dst_h) / kEnvH);
-    const float v = (float(cy) + 0.5f) / float(kEnvH);
-    const float theta = (1.0f - v) * float(M_PI);
-    const float sin_t = std::max(sinf(theta), 1e-4f);
-    for (int cx = 0; cx < kEnvW; cx++) {
-      const int x0 = (cx * dst_w) / kEnvW;
-      const int x1 = std::max(x0 + 1, ((cx + 1) * dst_w) / kEnvW);
-      double lum_acc = 0.0;
-      int cnt = 0;
-      for (int sy = y0; sy < y1; sy++) {
-        for (int sx = x0; sx < x1; sx++) {
-          const float4 &c4 = pixels[size_t(sy) * size_t(dst_w) + size_t(sx)];
-          const double lum = std::max(
-              0.0, 0.2126 * double(c4.x) + 0.7152 * double(c4.y) + 0.0722 * double(c4.z));
-          lum_acc += lum;
-          cnt++;
-        }
+  const int width = std::min(dst_w, 256);
+  const int height = std::min(dst_h, 128);
+  const int count = width * height;
+  data_buf_.sharc_auto_params.z = float(width);
+  data_buf_.sharc_auto_params.w = float(height);
+
+  /* Integrate the bilinear footprint over each bin, including the half texel outside it.
+   * In particular a black bin beside a bright source can still return nonzero radiance. */
+  auto tent_integral = [](const float x) {
+    const float t = std::max(1.0f - std::abs(x), 0.0f);
+    return x < 0.0f ? 0.5f * t * t : 1.0f - 0.5f * t * t;
+  };
+  auto bin_weight = [&](const int cx, const int cy, const int nx, const int ny) {
+    const float dx = float(dst_w) / float(nx);
+    const float dy = float(dst_h) / float(ny);
+    const float x0 = float(cx) * dx;
+    const float x1 = float(cx + 1) * dx;
+    const float y0 = float(cy) * dy;
+    const float y1 = float(cy + 1) * dy;
+    double luminance = 0.0;
+    for (int sy = int(floorf(y0 - 0.5f)); sy < int(ceilf(y1 + 0.5f)); sy++) {
+      const float y = float(sy) + 0.5f;
+      const float wy = tent_integral(y1 - y) - tent_integral(y0 - y);
+      const int row = std::clamp(sy, 0, dst_h - 1) * dst_w;
+      for (int sx = int(floorf(x0 - 0.5f)); sx < int(ceilf(x1 + 0.5f)); sx++) {
+        const float x = float(sx) + 0.5f;
+        const float wx = tent_integral(x1 - x) - tent_integral(x0 - x);
+        const float4 &c = pixels[row + (sx < 0 ? dst_w - 1 : sx == dst_w ? 0 : sx)];
+        const float lum = math::dot(c.xyz(), float3(0.2126f, 0.7152f, 0.0722f));
+        luminance += double(wx * wy) * std::max(0.0f, lum);
       }
-      const double w = (lum_acc / double(std::max(cnt, 1))) * double(sin_t);
-      weights[cy * kEnvW + cx] = w;
-      sum_w += w;
+    }
+    return luminance * sinf((float(cy) + 0.5f) * float(M_PI) / float(ny));
+  };
+
+  Vector<double> weights(count);
+  double sum_w = 0.0;
+  for (int cy = 0; cy < height; cy++) {
+    for (int cx = 0; cx < width; cx++) {
+      const double weight = bin_weight(cx, cy, width, height);
+      weights[cy * width + cx] = weight;
+      sum_w += weight;
     }
   }
 
-  world_env_cdf_buf_.resize(kEnvN);
-  if (sum_w > 1e-12) {
-    Vector<double> scaled(kEnvN);
-    Vector<int> small_stk, large_stk;
-    const double inv_2pi2 = 1.0 / (2.0 * M_PI * M_PI);
-    for (int i = 0; i < kEnvN; i++) {
-      const double p_i = weights[i] / sum_w;
-      scaled[i] = p_i * double(kEnvN);
-      world_env_cdf_buf_[i].pdf = float(p_i * double(kEnvN) * inv_2pi2);
-      world_env_cdf_buf_[i].pad0 = 0u;
-      if (scaled[i] < 1.0) {
-        small_stk.append(i);
+  /* Resolve narrow solar discs without a full-resolution table. Only refine bins with
+   * more than one subtable's worth of average flux, so storage cannot exceed 2x. */
+  constexpr int side = PT_ENV_ALIAS_SUBDIV;
+  constexpr int sub_count = side * side;
+  Vector<int> bright_bins;
+  if (dst_w > width || dst_h > height) {
+    const double threshold = sum_w * double(sub_count) / double(count);
+    for (int i = 0; i < count; i++) {
+      if (weights[i] > threshold) {
+        bright_bins.append(i);
       }
-      else {
-        large_stk.append(i);
-      }
+    }
+  }
+
+  /* Alias indices are local. Store the joint density in every leaf for both NEE and MIS. */
+  auto build_table = [](MutableSpan<EnvAliasRecord> table,
+                        MutableSpan<double> scaled,
+                        const double sum,
+                        const double parent_pdf) {
+    Vector<int, sub_count> small_stk, large_stk;
+    for (const int i : table.index_range()) {
+      scaled[i] *= double(table.size()) / sum;
+      table[i] = {1.0f, uint32_t(i), float(scaled[i] * parent_pdf), 0u};
+      (scaled[i] < 1.0 ? small_stk : large_stk).append(i);
     }
     while (!small_stk.is_empty() && !large_stk.is_empty()) {
       const int l = small_stk.pop_last();
       const int g = large_stk.pop_last();
-      world_env_cdf_buf_[l].prob = float(scaled[l]);
-      world_env_cdf_buf_[l].alias_idx = uint32_t(g);
+      table[l].prob = float(scaled[l]);
+      table[l].alias_idx = uint32_t(g);
       scaled[g] = (scaled[g] + scaled[l]) - 1.0;
-      if (scaled[g] < 1.0) {
-        small_stk.append(g);
+      (scaled[g] < 1.0 ? small_stk : large_stk).append(g);
+    }
+  };
+
+  world_env_cdf_valid_ = sum_w > 1e-12;
+  if (world_env_cdf_valid_) {
+    world_env_cdf_buf_.resize(count + sub_count * bright_bins.size());
+    MutableSpan<EnvAliasRecord> records = world_env_cdf_buf_.as_span();
+    build_table(records.take_front(count), weights, sum_w, 1.0 / (2.0 * M_PI * M_PI));
+    int offset = count;
+    for (const int bin : bright_bins) {
+      const int x = (bin % width) * side;
+      const int y = (bin / width) * side;
+      double sub_weights[sub_count];
+      double sub_sum = 0.0;
+      for (int j = 0; j < sub_count; j++) {
+        sub_weights[j] = bin_weight(
+            x + j % side, y + j / side, width * side, height * side);
+        sub_sum += sub_weights[j];
       }
-      else {
-        large_stk.append(g);
-      }
+      BLI_assert(sub_sum > 0.0);
+      records[bin].subtable_offset = uint32_t(offset);
+      build_table(
+          records.slice(offset, sub_count), {sub_weights, sub_count}, sub_sum, records[bin].pdf);
+      offset += sub_count;
     }
-    while (!large_stk.is_empty()) {
-      const int g = large_stk.pop_last();
-      world_env_cdf_buf_[g].prob = 1.0f;
-      world_env_cdf_buf_[g].alias_idx = uint32_t(g);
-    }
-    while (!small_stk.is_empty()) {
-      const int l = small_stk.pop_last();
-      world_env_cdf_buf_[l].prob = 1.0f;
-      world_env_cdf_buf_[l].alias_idx = uint32_t(l);
-    }
-    world_env_cdf_valid_ = true;
   }
   else {
-    for (int i = 0; i < kEnvN; i++) {
-      world_env_cdf_buf_[i] = {1.0f, uint32_t(i), 0.0f, 0u};
-    }
-    world_env_cdf_valid_ = false;
+    world_env_cdf_buf_.resize(1);
+    world_env_cdf_buf_[0] = {1.0f, 0u, 0.0f, 0u};
   }
   world_env_cdf_buf_.push_update();
 }
@@ -3699,6 +3708,22 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
   else if (bl_world != nullptr) {
     world_info.fallback_color = float3(bl_world->horr, bl_world->horg, bl_world->horb);
   }
+  if (enabled_ && inst_.is_viewport() && history_.nrd_session_started) {
+    const bool had_image = !use_captured_world_ && data_buf_.world_env_params.x > 0.5f;
+    const blender::Image *previous = had_image ? world_env_image_ : nullptr;
+    bool changed = previous != world_info.env_image;
+    if (previous && !changed) {
+      /* The trace of a relative rotation is 1 + 2 cos(angle). Only a jump of at least
+       * a quarter turn constitutes a cut. Keep denoiser history on smooth animation. */
+      const float4x4 &a = data_buf_.world_to_env;
+      const float4x4 &b = world_info.world_to_env;
+      changed = math::dot(a[0], b[0]) + math::dot(a[1], b[1]) + math::dot(a[2], b[2]) <= 1.0f;
+    }
+    if (changed) {
+      invalidate_lighting_history();
+      inst_.film.discard_history();
+    }
+  }
   data_buf_.background = float4(world_info.fallback_color, 1.0f);
   data_buf_.world_to_env = world_info.world_to_env;
   data_buf_.world_vol_scatter_g = float4(world_vol.sigma_s, world_vol.anisotropy);
@@ -3750,6 +3775,15 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
         const float *fdata = ibuf->float_data();
         const uint8_t *bdata = ibuf->byte_data();
         const int ch = (ibuf->channels > 0) ? ibuf->channels : 4;
+        /* Point decimation can skip a high-energy texel entirely. Reduce scene-linear
+         * HDR data once per image change before constructing both the PDF and mip chain. */
+        Vector<float> filtered;
+        if (fdata && (dst_w != ibuf->x || dst_h != ibuf->y)) {
+          filtered.resize(int64_t(dst_w) * dst_h * ch);
+          IMB_scale_box(
+              fdata, int2(ibuf->x, ibuf->y), ch, filtered.data(), int2(dst_w, dst_h), true);
+          fdata = filtered.data();
+        }
         const bool is_data = ibuf->colorspace_is_data();
         auto srgb_to_lin = [](float c) {
           return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
@@ -3758,19 +3792,19 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
         float d_omega_base = (2.0f * float(M_PI) / float(dst_w)) *
                              (float(M_PI) / float(dst_h));
         for (int y = 0; y < dst_h; y++) {
-          const int sy = (y * ibuf->y) / dst_h;
           const float v = (float(y) + 0.5f) / float(dst_h);
           const float sin_t = sinf((1.0f - v) * float(M_PI));
           const float w_om = d_omega_base * sin_t;
           for (int x = 0; x < dst_w; x++) {
-            const int sx = (x * ibuf->x) / dst_w;
-            const size_t sidx = size_t(sy) * size_t(ibuf->x) + size_t(sx);
             float4 col(0.0f, 0.0f, 0.0f, 1.0f);
             if (fdata != nullptr) {
-              const float *p = fdata + sidx * size_t(ch);
+              const float *p = fdata + (y * dst_w + x) * ch;
               col = float4(p[0], (ch >= 2) ? p[1] : p[0], (ch >= 3) ? p[2] : p[0], 1.0f);
             }
             else if (bdata != nullptr) {
+              const int sx = (x * ibuf->x) / dst_w;
+              const int sy = (y * ibuf->y) / dst_h;
+              const size_t sidx = size_t(sy) * size_t(ibuf->x) + size_t(sx);
               const uint8_t *p = bdata + sidx * 4u;
               float r = float(p[0]) / 255.0f;
               float g = float(p[1]) / 255.0f;
@@ -7780,6 +7814,16 @@ void PathTracingModule::end_sync()
     lighting_hash = hash_bytes(lighting_hash, &data_buf_.background, sizeof(data_buf_.background));
     lighting_hash = hash_bytes(
         lighting_hash, &data_buf_.world_env_params, sizeof(data_buf_.world_env_params));
+    if (data_buf_.world_env_params.x > 0.5f && !use_captured_world_ && world_env_image_) {
+      /* Equal average colors do not imply equal directional illumination. */
+      const uint32_t image_uid = world_env_image_->id.session_uid;
+      lighting_hash = hash_bytes(lighting_hash, &image_uid, sizeof(image_uid));
+      lighting_hash = hash_bytes(
+          lighting_hash, &world_env_changeset_, sizeof(world_env_changeset_));
+      lighting_hash = hash_bytes(lighting_hash, &world_env_frame_, sizeof(world_env_frame_));
+      lighting_hash = hash_bytes(
+          lighting_hash, &data_buf_.world_to_env, sizeof(data_buf_.world_to_env));
+    }
     const uint32_t lc = uint32_t(lights_.size());
     lighting_hash = hash_bytes(lighting_hash, &lc, sizeof(lc));
     for (const LightRecord &l : lights_) {
@@ -8534,8 +8578,8 @@ void PathTracingModule::render(draw::View &view,
   const float sharc_ui_scale = std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
   const float eff_sharc_scale = auto_sharc_scale_ * sharc_ui_scale;
   const bool env_cdf_active = (data_buf_.world_env_params.x > 0.5f) && world_env_cdf_valid_;
-  data_buf_.sharc_auto_params = float4(
-      auto_sharc_scale_, env_cdf_active ? 1.0f : 0.0f, 64.0f, 32.0f);
+  data_buf_.sharc_auto_params.x = auto_sharc_scale_;
+  data_buf_.sharc_auto_params.y = env_cdf_active ? 1.0f : 0.0f;
 
   if ((use_sharc && !prev_use_sharc_) ||
       (use_sharc && (fabsf(eff_sharc_scale - prev_sharc_scale_eff_) > 1e-4f ||

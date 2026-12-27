@@ -4,7 +4,8 @@
 
 #pragma once
 
-/* Shared between TLAS construction and Slang transport queries. */
+/* Shared by host scene preparation and Slang transport queries. */
+#define PT_ENV_ALIAS_SUBDIV 4u
 #define PT_RAY_CAMERA (1u << 2u)
 #define PT_RAY_DIFFUSE (1u << 3u)
 #define PT_RAY_GLOSSY (1u << 4u)

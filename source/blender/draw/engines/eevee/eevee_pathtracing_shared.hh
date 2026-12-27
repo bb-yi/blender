@@ -209,7 +209,7 @@ struct [[host_shared]] PathTracingData {
   float4 pt_tuning_f; /* x=sharc_scale, y=sharc_min_roughness, z=debug_view, w=0 */
   float4 world_caustic_dir;  /* xyz = dir TO HDRI hotspot, w = enabled (1/0) */
   float4 world_caustic_flux; /* rgb = directional excess irradiance (W/m^2), a = 0 */
-  float4 sharc_auto_params;  /* x = auto_scene_scale, y = has_env_cdf (1/0), z = 64, w = 32 */
+  float4 sharc_auto_params;  /* x = auto_scene_scale, y = has_env_cdf, zw = alias table extent */
   float4 regir_center_cell;  /* xyz = world-snapped onion origin, w = cell_size */
   float4 regir_onion_factors;/* x = numLayerGroups, y = cubicRootFactor, z = linearFactor, w = samplingJitter */
   uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = clamp_vol_direct_bits, w = clamp_vol_indirect_bits */
@@ -251,7 +251,7 @@ struct [[host_shared]] EnvAliasRecord {
   float prob;
   uint alias_idx;
   float pdf;
-  uint pad0;
+  uint subtable_offset; /* Zero for leaf bins. */
 };
 
 struct [[host_shared]] InstanceRecord {

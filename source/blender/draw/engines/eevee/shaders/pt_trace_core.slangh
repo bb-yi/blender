@@ -69,7 +69,7 @@ struct EnvAliasRecord {
   float prob;
   uint alias_idx;
   float pdf;
-  uint pad0;
+  uint subtable_offset;
 };
 
 struct InstanceRecord {
@@ -1756,9 +1756,24 @@ float pt_eval_world_env_pdf(float3 dir)
   float z_c = clamp(d.z, -1.0f, 1.0f);
   float v = saturate(1.0f - acos(z_c) * PT_INV_PI);
   float sin_t = sqrt(max(1.0f - z_c * z_c, 1e-8f));
-  uint cx = min(uint(u * 64.0f), 63u);
-  uint cy = min(uint(v * 32.0f), 31u);
-  return world_env_cdf_buf[cy * 64u + cx].pdf / max(sin_t, 1e-4f);
+  uint2 size = uint2(pt.sharc_auto_params.zw);
+  float2 p = float2(u, v) * float2(size);
+  uint2 cell = min(uint2(p), size - 1u);
+  EnvAliasRecord rec = world_env_cdf_buf[cell.y * size.x + cell.x];
+  if (rec.subtable_offset != 0u) {
+    const uint side = PT_ENV_ALIAS_SUBDIV;
+    uint2 subcell = min(uint2((p - float2(cell)) * float(side)), uint2(side - 1u));
+    rec = world_env_cdf_buf[rec.subtable_offset + subcell.y * side + subcell.x];
+  }
+  return rec.pdf / max(sin_t, 1e-4f);
+}
+
+uint pt_pick_world_bin(float u, uint offset, uint count)
+{
+  float sample_pos = u * float(count);
+  uint cell = min(uint(sample_pos), count - 1u);
+  EnvAliasRecord rec = world_env_cdf_buf[offset + cell];
+  return frac(sample_pos) < rec.prob ? cell : rec.alias_idx;
 }
 
 bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out_rad, out float out_pdf)
@@ -1772,14 +1787,22 @@ bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out
   float u0 = rng.next();
   float ux = rng.next();
   float uy = rng.next();
-  uint cell = min(uint(u0 * 2048.0f), 2047u);
-  float u_rem = frac(u0 * 2048.0f);
-  EnvAliasRecord rec = world_env_cdf_buf[cell];
-  uint picked = (u_rem < rec.prob) ? cell : rec.alias_idx;
-  uint cx = picked & 63u;
-  uint cy = picked >> 6u;
-  float u = (float(cx) + ux) * (1.0f / 64.0f);
-  float v = (float(cy) + uy) * (1.0f / 32.0f);
+  uint2 size = uint2(pt.sharc_auto_params.zw);
+  uint picked = pt_pick_world_bin(u0, 0u, size.x * size.y);
+  EnvAliasRecord rec = world_env_cdf_buf[picked];
+  if (rec.subtable_offset != 0u) {
+    const uint side = PT_ENV_ALIAS_SUBDIV;
+    uint child = pt_pick_world_bin(rng.next(), rec.subtable_offset, side * side);
+    ux = (float(child % side) + ux) / float(side);
+    uy = (float(child / side) + uy) / float(side);
+    rec = world_env_cdf_buf[rec.subtable_offset + child];
+  }
+  // The half-bin offset keeps truncation away from integer boundaries.
+  float2 inv_size = 1.0f / float2(size);
+  uint cy = uint((float(picked) + 0.5f) * inv_size.x);
+  uint cx = picked - cy * size.x;
+  float u = (float(cx) + ux) * inv_size.x;
+  float v = (float(cy) + uy) * inv_size.y;
   float theta = (1.0f - v) * PT_PI;
   float sin_t = sin(theta);
   float phi = (0.5f - u) * (2.0f * PT_PI);
@@ -1787,7 +1810,7 @@ bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out
   out_dir = pt_safe_normalize(
       float3(dot(pt.w2e_c0.xyz, d_env), dot(pt.w2e_c1.xyz, d_env), dot(pt.w2e_c2.xyz, d_env)),
       float3(0.0f, 0.0f, 1.0f));
-  out_pdf = world_env_cdf_buf[picked].pdf / max(sin_t, 1e-4f);
+  out_pdf = rec.pdf / max(sin_t, 1e-4f);
   if (out_pdf <= 1e-8f) {
     return false;
   }
@@ -4727,9 +4750,8 @@ float3 pt_trace_path(float3 orig,
         out_b1_pos_dist = float4(dir, -2.0f);
         out_b1_norm = float4(-dir, 0.0f);
       }
-      float env_mip = path_is_delta ?
-                          0.0f :
-                          clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
+      /* BSDF continuation and environment NEE must evaluate the same radiance for MIS.
+       * A diffuse cone mip would otherwise spread bright ground across the horizon. */
       float sky_mis = 1.0f;
       if (!path_is_delta && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
         float env_pdf_hit = pt_eval_world_env_pdf(dir);
@@ -4737,7 +4759,7 @@ float3 pt_trace_path(float3 orig,
           sky_mis = pt_power_heuristic(prev_bsdf_pdf, env_pdf_hit);
         }
       }
-      float3 sky_raw_env = cur_world_off ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world_lod(dir, env_mip);
+      float3 sky_raw_env = cur_world_off ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world(dir);
       float3 sky_rad = sky_raw_env * sky_mis;
       float3 sky_c = pt_clamp_luma(throughput * sky_rad, emitter_cap);
       accum += sky_c;
@@ -7406,7 +7428,6 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
   [loop] for (uint b = 1u, step = 0u; b <= 4u && step < 64u; step++) {
     PtHit h = pt_trace_ray_ser(scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, false, 0u);
     if (!h.hit) {
-      float env_mip = clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
       float sky_mis = 1.0f;
       if (sharc_len > 0 && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
         float env_pdf_hit = pt_eval_world_env_pdf(dir);
@@ -7414,7 +7435,7 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
           sky_mis = pt_power_heuristic(prev_bsdf_pdf, env_pdf_hit);
         }
       }
-      sharc_tail = (sh_cur_world_off ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world_lod(dir, env_mip)) * sky_mis;
+      sharc_tail = (sh_cur_world_off ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world(dir)) * sky_mis;
       break;
     }
     cone.propagate(h.t);
