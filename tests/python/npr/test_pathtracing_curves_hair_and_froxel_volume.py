@@ -214,6 +214,61 @@ def test_volume_mesh_light(directory):
     assert hidden.max() < 0.005, f'Mesh ignored volume visibility: {hidden}'
 
 
+def test_volume_light_transmittance(directory):
+    """Switching shadows on with no blockers must not attenuate the medium twice."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=64, samples=8)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+    ee = scene.eevee
+    ee.use_shadows = True
+    ee.use_pathtracing_cycles_alignment = True
+    ee.pathtracing_volume_mode = 'LEGACY_BOX'
+    ee.pathtracing_volume_steps = 4
+    bpy.ops.object.camera_add(location=(0, -4, 0), rotation=(np.pi * .5, 0, 0))
+    scene.camera = bpy.context.object
+
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    medium = bpy.data.materials.new('Uniform mist')
+    tree = medium.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    mist = tree.nodes.new('ShaderNodeVolumeScatter')
+    mist.inputs['Density'].default_value = .8
+    mist.inputs['Color'].default_value = (1, 1, 1, 1)
+    tree.links.new(mist.outputs[0], output.inputs['Volume'])
+    bpy.context.object.data.materials.append(medium)
+
+    # Keep a real surface behind the mist, outside all shadow segments.
+    bpy.ops.mesh.primitive_plane_add(size=16, location=(0, 2, 0), rotation=(np.pi * .5, 0, 0))
+    black = bpy.data.materials.new('Black backdrop')
+    tree = black.node_tree
+    node = tree.nodes.new('ShaderNodeEmission')
+    node.inputs['Strength'].default_value = 0
+    tree.links.new(node.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    bpy.context.object.data.materials.append(black)
+
+    lights = []
+    # One local light is enumerated in Reference. Five use reservoir sampling.
+    for preset, count in [('CUSTOM', 1), ('REFERENCE', 1), ('REFERENCE', 5)]:
+        ee.pathtracing_preset = preset
+        while len(lights) < count:
+            bpy.ops.object.light_add(type='POINT', location=(2, 0, 0))
+            lights.append(bpy.context.object.data)
+        means = []
+        for shadow in (False, True):
+            for lamp in lights:
+                lamp.energy = 160 / count
+                lamp.shadow_soft_size = .01
+                lamp.use_shadow = shadow
+            path = directory / f'volume_{preset}_{count}_{shadow}.exr'
+            image, _ = _render_np(scene, path)
+            means.append(float(image[24:40, 24:40, :3].mean()))
+        print('PT_VOLUME_SHADOW', preset, count, means, flush=True)
+        assert means[0] > .001, 'Missing unshadowed volume lighting'
+        np.testing.assert_allclose(means[1], means[0], rtol=.04)
+
+
 def test_shared_pt_surface_instances(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -250,6 +305,7 @@ def main():
         test_curves_hair_and_uv(d)
         test_gpu_froxel_procedural_volume(d)
         test_volume_mesh_light(d)
+        test_volume_light_transmittance(d)
         test_shared_pt_surface_instances(d)
     print('PT_CURVES_HAIR_AND_FROXEL_VOLUME_OK', flush=True)
 

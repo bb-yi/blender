@@ -144,10 +144,8 @@ float3 pt_eval_vdb_direct_nee(float3 x_vol,
       float3 c_unsh = irrad * (phase * max(l.volume_factor, 0.0f));
       bool cast_sh = (l.influence_shadow.z > 0.5f);
       if (eval_all) {
-        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false, l.excluded_shadow_sets) : float3(1.0f, 1.0f, 1.0f);
-        if (pt_max3(str) > 0.0f) {
-          total += c_unsh * str * pt_volume_media_transmittance(x_vol, wi, sd);
-        }
+        total += c_unsh * pt_volume_light_transmittance(
+            x_vol, wi, sd, cast_sh, l.excluded_shadow_sets);
       }
       else {
         float cw = pt_max3(c_unsh);
@@ -161,11 +159,10 @@ float3 pt_eval_vdb_direct_nee(float3 x_vol,
       }
     }
     if (!eval_all && win_w > 0.0f) {
-      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false, win_excluded) : float3(1.0f, 1.0f, 1.0f);
-      if (pt_max3(str) > 0.0f) {
-        float scale = (nlights <= 64u) ? 1.0f : (float(nlights) / 64.0f);
-        total += win_c * str * pt_volume_media_transmittance(x_vol, win_wi, win_sd) * (w_sum / win_w) * scale;
-      }
+      float3 trans = pt_volume_light_transmittance(
+          x_vol, win_wi, win_sd, win_shadow, win_excluded);
+      float scale = (nlights <= 64u) ? 1.0f : (float(nlights) / 64.0f);
+      total += win_c * trans * (w_sum / win_w) * scale;
     }
   }
   /* HDRI 环境光 NEE：云雾/烟尘在无灯纯环境光下也有方向性明暗、自阴影与银边 */
