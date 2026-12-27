@@ -49,8 +49,7 @@ static constexpr const char *parallax_plane_wrapper_filename =
 static constexpr const char *parallax_plane_wrapper_name = "node_parallax_plane_offset_runtime";
 static constexpr const char *parallax_plane_normal_wrapper_name =
     "node_parallax_plane_offset_normal_runtime";
-static thread_local Set<std::string> active_height_helper_keys;
-static thread_local Vector<const bNode *> active_height_helper_nodes;
+static thread_local Set<const bNode *> active_height_helper_nodes;
 
 static int effective_mode(const int mode)
 {
@@ -211,17 +210,6 @@ static const bNodeSocket *find_closure_output_socket_by_name(const bNode &node,
   return nullptr;
 }
 
-static const bNode *find_localized_copy_of_original_node(const bNodeTree &tree,
-                                                         const bNode &original_node)
-{
-  for (const bNode *node : tree.all_nodes()) {
-    if (node->runtime->original == &original_node) {
-      return node;
-    }
-  }
-  return nullptr;
-}
-
 static const bNodeLink *find_used_direct_link(const bNodeSocket &socket)
 {
   for (const bNodeLink *link : socket.directly_linked_links()) {
@@ -283,6 +271,10 @@ static void mark_node_upstream_for_height_helper(const bNode &node,
 static void mark_socket_upstream_for_height_helper(const bNodeSocket &socket,
                                                    Set<const bNode *> &r_visited_nodes)
 {
+  /* Nested closure callbacks evaluate their zone with their own bindings. */
+  if (socket.type == SOCK_CLOSURE) {
+    return;
+  }
   for (const bNodeLink *link : socket.directly_linked_links()) {
     if (!link->is_used() || link->fromnode == nullptr) {
       continue;
@@ -294,19 +286,11 @@ static void mark_socket_upstream_for_height_helper(const bNodeSocket &socket,
 static void mark_node_upstream_for_height_helper(const bNode &node,
                                                  Set<const bNode *> &r_visited_nodes)
 {
-  const bNode *node_to_mark = &node;
-  const bNode *node_original = node.runtime->original ? node.runtime->original : &node;
-  if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                         *node_original))
-  {
-    node_to_mark = localized_node;
-  }
-
-  if (!r_visited_nodes.add(node_to_mark)) {
+  if (!r_visited_nodes.add(&node)) {
     return;
   }
-  const_cast<bNode &>(*node_to_mark).runtime->need_exec = 1;
-  for (const bNodeSocket *input_socket : node_to_mark->input_sockets()) {
+  node.runtime->need_exec = 1;
+  for (const bNodeSocket *input_socket : node.input_sockets()) {
     mark_socket_upstream_for_height_helper(*input_socket, r_visited_nodes);
   }
 }
@@ -339,10 +323,6 @@ static bool resolve_height_source_link(const bNode &node, const bNodeLink *&r_li
 {
   r_link = nullptr;
   const bNodeSocket *height_socket = find_node_input_socket_by_identifier(node, "Height Source");
-  if ((height_socket == nullptr || !height_socket->is_directly_linked()) && node.runtime->original)
-  {
-    height_socket = find_node_input_socket_by_identifier(*node.runtime->original, "Height Source");
-  }
   if (height_socket == nullptr || !height_socket->is_directly_linked()) {
     return false;
   }
@@ -359,41 +339,16 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
                                                HeightHelper &r_helper,
                                                std::string &r_error)
 {
-  const bNode *logical_node = node.runtime->original ? node.runtime->original : &node;
-  const bNode *eval_node = &node;
-  if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                         *logical_node))
-  {
-    eval_node = localized_node;
-  }
-
-  const std::string helper_key = std::to_string(reinterpret_cast<uintptr_t>(eval_node));
-  if (!active_height_helper_keys.add(helper_key)) {
+  /* Two instances of one group share their original nodes, but can capture different inputs.
+   * The inliner supplies the exact instance on the localized link. */
+  if (!active_height_helper_nodes.add(&node)) {
     r_error = "Recursive Parallax Height Source dependency detected on node '" +
-              std::string(logical_node->name) + "'";
+              std::string(node.name) + "'";
     return false;
   }
-  active_height_helper_nodes.append(logical_node);
-  const auto release_active_helper = [&]() {
-    active_height_helper_keys.remove(helper_key);
-    active_height_helper_nodes.pop_last();
-  };
-  bool active_helper_released = false;
-  BLI_SCOPED_DEFER([&]() {
-    if (!active_helper_released) {
-      release_active_helper();
-    }
-  });
+  BLI_SCOPED_DEFER([&]() { active_height_helper_nodes.remove(&node); });
 
   const bNode *closure_output_node = height_link.fromnode;
-  const bNode *closure_output_original = closure_output_node->runtime->original ?
-                                             closure_output_node->runtime->original :
-                                             closure_output_node;
-  if (const bNode *localized_node = find_localized_copy_of_original_node(node.owner_tree(),
-                                                                         *closure_output_original))
-  {
-    closure_output_node = localized_node;
-  }
 
   std::string closure_error;
   if (!closure_output_has_required_height_signature(*closure_output_node, closure_error)) {
@@ -475,9 +430,6 @@ static bool build_closure_output_height_helper(GPUMaterial *mat,
     return false;
   }
 
-  release_active_helper();
-  active_helper_released = true;
-
   const char *sub_function_name = GPU_material_split_sub_function(
       mat, GPU_FLOAT, &height_gpu_link, StringRefNull(wrapper_filename));
   r_helper.helper_name = helper_name;
@@ -522,26 +474,29 @@ static void set_fallback_outputs(GPUMaterial *mat,
                                  GPUNodeStack *in,
                                  GPUNodeStack *out)
 {
-  static float zero_value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  static float one_value[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  static const float zero_value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  static const float one_value = 1.0f;
   if (out == nullptr) {
     return;
   }
-  GPUNodeStack *uv_stack = ensure_uv_stack(mat, node, in);
-  if (uv_stack != nullptr && uv_stack->link != nullptr) {
-    out[0].link = uv_stack->link;
+  /* GPU_constant creates a single-use input. Only graph outputs can be shared or pruned. */
+  if (out[0].hasoutput) {
+    GPUNodeStack *uv_stack = ensure_uv_stack(mat, node, in);
+    if (uv_stack != nullptr && uv_stack->link != nullptr) {
+      out[0].link = uv_stack->link;
+    }
+    else {
+      GPU_link(mat, "set_rgb", GPU_constant(zero_value), &out[0].link);
+    }
   }
-  else {
-    out[0].link = GPU_constant(zero_value);
-  }
-  if (!out[1].end) {
+  if (out[1].hasoutput) {
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &out[1].link);
   }
-  if (!out[2].end) {
-    out[2].link = GPU_constant(one_value);
-    if (!out[3].end) {
-      out[3].link = GPU_constant(zero_value);
-    }
+  if (out[2].hasoutput) {
+    GPU_link(mat, "set_value", GPU_constant(&one_value), &out[2].link);
+  }
+  if (out[3].hasoutput) {
+    GPU_link(mat, "set_value", GPU_constant(zero_value), &out[3].link);
   }
 }
 
@@ -835,16 +790,11 @@ static int gpu_shader_parallax(GPUMaterial *mat,
                                GPUNodeStack *in,
                                GPUNodeStack *out)
 {
-  if (!active_height_helper_nodes.is_empty() &&
+  if (active_height_helper_nodes.contains(node) &&
       !GPU_material_closure_uv_source_get(mat).is_empty())
   {
-    const bNode *logical_node = node->runtime->original ? node->runtime->original : node;
-    for (const bNode *active_logical_node : active_height_helper_nodes) {
-      if (active_logical_node == logical_node) {
-        set_fallback_outputs(mat, node, in, out);
-        return 1;
-      }
-    }
+    set_fallback_outputs(mat, node, in, out);
+    return 1;
   }
 
   const std::string unique_suffix = std::to_string(node->identifier);

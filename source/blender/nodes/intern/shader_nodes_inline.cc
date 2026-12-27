@@ -397,10 +397,8 @@ class ShaderNodesInliner {
    */
   Map<NodeInContext, PreservedZone> copied_zone_by_zone_output_node_;
   /**
-   * Closure zones connected to typed GLSL Function callbacks have to survive in the
-   * localized
-   * shader tree. The source output node and its creation context uniquely identify
-   * such a zone.
+   * Closure callbacks in GLSL Function and Parallax are evaluated later by GPU helpers.
+   * Preserve each source zone in the context that captured its group inputs.
    */
   Map<NodeInContext, LocalizedClosureZone> localized_closure_zones_;
   /** Sockets that still have to be evaluated. */
@@ -3206,18 +3204,18 @@ class ShaderNodesInliner {
     bool all_inputs_primitive = false;
   };
 
-  static bool is_glsl_closure_callback_input(const NodeInContext &node, const bNodeSocket &socket)
+  static bool is_closure_callback_input(const NodeInContext &node, const bNodeSocket &socket)
   {
-    /* Sampler closures also capture values from their creation context. Preserving their raw
-     * source zone loses group instance inputs when the GPU helper is compiled later. */
-    return node->is_type("ShaderNodeGLSLFunction"_ustr) && socket.type == SOCK_CLOSURE;
+    return socket.type == SOCK_CLOSURE && (node->is_type("ShaderNodeGLSLFunction"_ustr) ||
+                                           node->is_type("ShaderNodeParallax"_ustr));
   }
 
-  std::optional<SocketValue> ensure_glsl_closure_callback_localized(
+  std::optional<SocketValue> ensure_closure_callback_localized(
       const NodeInContext &consumer_node,
       const bNodeSocket &callback_socket,
       const ClosureZoneValue closure_zone_value)
   {
+    const char *kind = consumer_node->is_type("ShaderNodeParallax"_ustr) ? "Parallax" : "GLSL";
     const StringRef socket_identifier(callback_socket.identifier);
     const StringRef helper_name = socket_identifier.startswith("closure.") ?
                                       socket_identifier.drop_prefix(8) :
@@ -3229,7 +3227,8 @@ class ShaderNodesInliner {
     if (!closure_input_node || !closure_output_node) {
       params_.r_error_messages.append(
           {consumer_node.node,
-           fmt::format("GLSL closure callback '{}' has no valid Closure Input/Output zone",
+           fmt::format("{} closure callback '{}' has no valid Closure Input/Output zone",
+                       kind,
                        helper_name)});
       return SocketValue{FallbackValue{}};
     }
@@ -3255,7 +3254,8 @@ class ShaderNodesInliner {
         localization->status = LocalizedClosureZone::Status::Failed;
         params_.r_error_messages.append(
             {consumer_node.node,
-             fmt::format("Recursive GLSL closure callback '{}' is not supported", helper_name)});
+             fmt::format(
+                 "Recursive {} closure callback '{}' is not supported", kind, helper_name)});
         return SocketValue{FallbackValue{}};
       }
     }
@@ -3346,11 +3346,10 @@ class ShaderNodesInliner {
       const SocketInContext input_socket_ctx = {node.context, input_socket};
       const SocketValue *value = value_by_socket_.lookup_ptr(input_socket_ctx);
       BLI_assert(value != nullptr);
-      if (is_glsl_closure_callback_input(node, *input_socket)) {
+      if (is_closure_callback_input(node, *input_socket)) {
         if (const auto *closure_zone_value = std::get_if<ClosureZoneValue>(&value->value)) {
           const std::optional<SocketValue> localized_value =
-              this->ensure_glsl_closure_callback_localized(
-                  node, *input_socket, *closure_zone_value);
+              this->ensure_closure_callback_localized(node, *input_socket, *closure_zone_value);
           if (!localized_value) {
             result.has_missing_inputs = true;
             result.all_inputs_primitive = false;
@@ -3809,14 +3808,7 @@ class ShaderNodesInliner {
       return;
     }
     if (std::get_if<ClosureZoneValue>(&value.value)) {
-      if ((original_node->is_type("ShaderNodeGLSLFunction"_ustr) ||
-           original_node->is_type("ShaderNodeParallax"_ustr)) &&
-          dst_socket.type == SOCK_CLOSURE)
-      {
-        /* Closure sources are validated later by the consuming shader-node compiler path. */
-        return;
-      }
-      /* This type can't be assigned to a socket. One has to evaluate a closure. */
+      /* A closure must be evaluated or localized as a callback by #ensure_node_inputs. */
       BLI_assert_unreachable();
       return;
     }
