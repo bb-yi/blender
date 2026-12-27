@@ -158,7 +158,8 @@ if(WIN32 AND MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # This is an x64 specific optimization.
   if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19.37.32820
      AND CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64")
-    string(APPEND CMAKE_CXX_FLAGS " /jumptablerdata")
+    # A leading slash makes sccache interpret this option as another input file.
+    string(APPEND CMAKE_CXX_FLAGS " -jumptablerdata")
   endif()
 elseif((CMAKE_C_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
   # Assume no signal trapping for better code generation.
