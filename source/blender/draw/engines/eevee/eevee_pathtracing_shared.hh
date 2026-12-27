@@ -65,6 +65,8 @@
 #ifndef PT_INST_FLAG_CURVES_2PLANE
 #  define PT_INST_FLAG_CURVES_2PLANE (1u << 12u)
 #endif
+/* Camera coverage is independent of the low-byte TLAS shadow visibility mask. */
+#define PT_INST_FLAG_CAMERA_ALPHA (1u << 13u)
 #ifndef PT_SURFACE_COLOR
 #  define PT_SURFACE_COLOR (1u << 0u)
 #endif
@@ -131,6 +133,7 @@
 #define PT_DATA_FLAG2_NAVIGATING (1u << 8u)
 #define PT_DATA_FLAG2_VOLUMETRIC_SHADOWS (1u << 9u)
 #define PT_DATA_FLAG2_CYCLES_ALIGNMENT (1u << 10u)
+#define PT_DATA_FLAG2_HAS_DEFERRED_ALPHA (1u << 12u)
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
 #define PT_VDB_FLAG_EMIT_CAMERA_ONLY (1u << 1u)
@@ -347,7 +350,7 @@ struct [[host_shared]] SharcScratchNode {
 struct [[host_shared]] PathTracingAux {
   float4 diff_factor;
   float4 spec_factor;
-  float4 emission;
+  float4 emission; /* w: -1 composited foreground, 0 ordinary sample, 1 shadow catcher. */
   float4 psr_throughput;
 };
 
@@ -424,7 +427,7 @@ struct [[host_shared]] RestirGIReservoir {
 struct [[host_shared]] PrimarySurfaceRecord {
   float4 disocc_age_flags_pad; /* x=prev_disoccluded, y=hist_age, z=npr_pixel_flags, w=0 */
   float4 sss_params;           /* rgb=sss_radius*(0.25/PI), a=sss_weight */
-  float4 npr_direct_inst;      /* rgb=npr_direct_rad, a=snapped_inst_id (or -1) */
+  float4 npr_direct_inst;      /* rgb=NPR direct or camera background, a=snapped_inst_id (or -1) */
   int4 src_px_prim_pad;        /* xy=actual gbuf_unpack src_px, z=snapped_prim_idx (or -1), w=valid_surface (1/0) */
 };
 

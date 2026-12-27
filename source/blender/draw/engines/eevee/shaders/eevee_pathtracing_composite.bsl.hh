@@ -147,6 +147,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
   const bool is_sc = (aux.emission.w > 0.5f);
+  const bool alpha_composed = (aux.emission.w < -0.5f);
   const bool film_transp = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
   /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
    * their color from a coarser stochastic coverage mask or a neighboring lit surface. */
@@ -155,7 +156,8 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                                                    PT_DATA_FLAG_RASTER_VOLUME)) ==
                       PT_DATA_FLAG_HAS_VOLUMES;
   const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
-  if (srt.debug_view < 0.5f && !is_sc && (surface || !volume) &&
+  /* An analytically composited foreground can cover an unlit or empty raster sample. */
+  if (srt.debug_view < 0.5f && !is_sc && !alpha_composed && (surface || !volume) &&
       (shared_lighting || header.has_npr_payload() || (!volume && (unlit || !surface))))
   {
     const float4 primary = texelFetch(srt.primary_tx, texel, 0);
@@ -368,7 +370,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   float3 upsampled_direct;
   float3 upsampled_emission;
 
-  const bool effective_sky = !surface && !volume;
+  const bool effective_sky = !surface && !volume && !alpha_composed;
   if (trace_extent.x != extent.x || trace_extent.y != extent.y) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
     const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);

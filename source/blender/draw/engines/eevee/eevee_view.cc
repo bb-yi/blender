@@ -289,6 +289,9 @@ void ShadingView::render()
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainBackground);
     inst_.pipelines.background.render(render_view_, combined_fb_);
+    if (pt_enabled) {
+      inst_.path_tracing.capture_camera_background();
+    }
   }
 
   /* TODO(Miguel Pozo): Deferred and forward prepass should happen before the GBuffer pass. */

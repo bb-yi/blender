@@ -4263,7 +4263,16 @@ bool pt_decode_hit_surface(PtHit h,
         s.mat, prim.material_triangle_and_sign, h.bary, s.front_face);
     uint channels = s.mat.surface_grid.z;
     if (channels & PT_SURFACE_COLOR) s.base_col = saturate(sample.color);
-    if (channels & PT_SURFACE_EMISSION) s.mat_emis = sample.emission;
+    if (channels & PT_SURFACE_EMISSION) {
+      /* The lattice stores premultiplied node emission for mesh light sampling and unlit
+       * layers. A lit hit applies opacity separately by roulette or camera compositing.
+       * Undo only the lattice coverage, before the independent ray-length fade. */
+      s.mat_emis = sample.emission;
+      if (!sample.unlit) {
+        float coverage = saturate(1.0f - pt_max3(sample.transmittance));
+        s.mat_emis /= max(coverage, 1.0f / 127.0f);
+      }
+    }
     if (channels & PT_SURFACE_ROUGHNESS) s.rough = sample.params.x;
     if (channels & PT_SURFACE_METALLIC) s.metal = sample.params.y;
     if (channels & PT_SURFACE_TRANSMISSION) s.trans = sample.params.z;
@@ -5488,8 +5497,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool npr_skip_spec_ind = false;
   bool fg_alpha_override = false;
   bool fg_alpha_in_front = false;
+  bool peel_alpha = false;
   bool is_shadow_catcher = false;
-  float3 npr_direct_guide = float3(0.0f, 0.0f, 0.0f);
+  float3 primary_radiance = float3(0.0f, 0.0f, 0.0f);
   float3 prim_world_mv = float3(0.0f, 0.0f, 0.0f);
   float3 prim_off_n = n;
   float tracked_hist_age = 0.0f;
@@ -5513,7 +5523,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     npr_skip_spec_ind = (npr_flags & 8u) != 0u;
     fg_alpha_override = (npr_flags & 16u) != 0u;
     fg_alpha_in_front = (npr_flags & 32u) != 0u;
-    npr_direct_guide = max(prim_surf.npr_direct_inst.rgb, float3(0.0f, 0.0f, 0.0f));
+    peel_alpha = (npr_flags & 64u) != 0u;
+    primary_radiance = max(prim_surf.npr_direct_inst.rgb, float3(0.0f, 0.0f, 0.0f));
     sss_params = prim_surf.sss_params;
     prim_has_src_px = (prim_surf.src_px_prim_pad.w != 0);
     prim_src_px = prim_surf.src_px_prim_pad.xy;
@@ -5584,17 +5595,17 @@ void pt_trace_pixel(uint2 px, uint2 res)
   is_disoccluded = is_disoccluded || prev_disoccluded;
   /* Deterministic foreground alpha peel and analytical background compositing.
    * Eliminates 1-SPP dithered-alpha flickering behind translucent planes while
-   * keeping Shadow Catcher untouched and composing cleanly with NPR & shared lighting. */
+   * retaining raster coverage when the G-Buffer cannot recover rejected samples. */
   float3 fg_alpha_accum = float3(0.0f, 0.0f, 0.0f);
   float3 fg_alpha_tr = float3(1.0f, 1.0f, 1.0f);
   bool fg_alpha_hit_sky = false;
-  const bool allow_fg_alpha =
-      ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) && !is_shadow_catcher;
   const bool prim_mat_has_alpha =
       has_prim_mat &&
       (((material_buf[prim_mid].flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) ||
-       ((material_buf[prim_mid].surface_grid.z & PT_SURFACE_ALPHA) != 0u));
-  if (allow_fg_alpha && (prim_mat_has_alpha || fg_alpha_override || fg_alpha_in_front)) {
+       ((material_buf[prim_mid].surface_grid.z & PT_SURFACE_ALPHA) != 0u)) &&
+      (material_buf[prim_mid].flags & PT_MAT_FLAG_FORWARD) == 0u;
+  if (peel_alpha && !is_shadow_catcher &&
+      (prim_mat_has_alpha || fg_alpha_override || fg_alpha_in_front)) {
     const float gbuf_hit_t = cam_hit_t;
     const float gbuf_match_tol = max(0.02f, gbuf_hit_t * 0.01f);
     float3 a_orig = camera.origin;
@@ -5603,7 +5614,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     [loop] for (int a_layer = 0; a_layer < 12; a_layer++) {
       PtHit ah = pt_trace_ray_ser(scene_as, 0u, PT_RAY_CAMERA, a_orig, 1e-4f, ray_in, 1.0e20f, false, 0u);
       if (!ah.hit) {
-        fg_alpha_accum += fg_alpha_tr * (film_transp_global ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world(ray_in));
+        fg_alpha_accum += fg_alpha_tr * primary_radiance;
         fg_alpha_tr = float3(0.0f, 0.0f, 0.0f);
         fg_alpha_hit_sky = true;
         break;
@@ -5619,6 +5630,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
         fg_alpha_tr = float3(0.0f, 0.0f, 0.0f);
         fg_alpha_hit_sky = true;
         break;
+      }
+      /* Forward draws these layers after PT. Other slots on the mesh may still need peeling. */
+      if ((s.mat.flags & PT_MAT_FLAG_FORWARD) != 0u) {
+        a_orig = s.hp + ray_in * s.eps;
+        continue;
       }
       const bool matches_gbuf = !fg_alpha_override &&
                                 (abs(a_t_acc - gbuf_hit_t) <= gbuf_match_tol ||
@@ -5680,7 +5696,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
             PtHit bg_h = pt_trace_ray_ser(
                 scene_as, 0u, PT_RAY_CAMERA, bg_o, 1e-4f, ray_in, 1.0e20f, false, 0u);
             if (!bg_h.hit) {
-              fg_alpha_accum += bg_tr * (film_transp_global ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world(ray_in));
+              fg_alpha_accum += bg_tr * primary_radiance;
               break;
             }
             bg_t_acc += bg_h.t;
@@ -5689,6 +5705,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
                     bg_h, bg_o, ray_in, camera.cone.spread_angle * bg_t_acc, true, bg_s))
             {
               break;
+            }
+            if ((bg_s.mat.flags & PT_MAT_FLAG_FORWARD) != 0u) {
+              bg_o = bg_s.hp + ray_in * bg_s.eps;
+              continue;
             }
             if (bg_s.unlit) {
               fg_alpha_accum += bg_tr * bg_s.mat_emis;
@@ -6161,7 +6181,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else {
       direct_lit = (npr_skip_direct && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) ?
-                       npr_direct_guide :
+                       primary_radiance :
                        (fold_local_into_nrd ? d_res.sun_diff + d_res.sun_spec : d_res.total);
       if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
         float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
@@ -6985,7 +7005,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
-  if (any(fg_alpha_tr < float3(0.999f)) || pt_max3(fg_alpha_accum) > 0.0f) {
+  const bool alpha_composed = any(fg_alpha_tr < float3(0.999f)) || pt_max3(fg_alpha_accum) > 0.0f;
+  if (alpha_composed) {
     emission = pt_safe_rgb(emission * fg_alpha_tr + fg_alpha_accum * prim_vol_tr);
     direct_lit = pt_safe_rgb(direct_lit * fg_alpha_tr);
     indir_diff = pt_safe_rgb(indir_diff * fg_alpha_tr);
@@ -7035,7 +7056,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * segment outside the surface signals so neither NPR nor ReSTIR applies it twice. */
   aux.emission = float4(
       pt_safe_rgb(shared_lighting ? (prim_vol_insc + fg_alpha_accum * prim_vol_tr) : emission),
-      is_shadow_catcher ? 1.0f : 0.0f);
+      is_shadow_catcher ? 1.0f : (alpha_composed ? -1.0f : 0.0f));
   if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
     PtRestirReservoir cur_r = pt_rpte_empty_reservoir();
     if (use_restir_gi && sobol_active) {
@@ -7098,7 +7119,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                     pt.indirect_scale + prim_vol_insc;
       aux.spec_factor = float4(diff_col, asfloat(pt_pack_unorm10x3(cur_vol_tr)));
       if (use_restir_gi) {
-        aux.emission = float4(d_res.env_diff, 0.0f);
+        aux.emission.rgb = d_res.env_diff;
       }
       aux.psr_throughput = float4(base_hdr_r, hist_frames_est);
     }

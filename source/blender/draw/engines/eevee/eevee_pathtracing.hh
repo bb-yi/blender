@@ -640,6 +640,7 @@ class PathTracingModule {
   bool has_moving_instance_ = false;
   /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
   bool has_transparent_shadows_ = false;
+  bool has_deferred_alpha_ = false;
   bool has_shadow_catcher_ = false;
   bool has_light_linking_ = false;
 
@@ -816,6 +817,7 @@ class PathTracingModule {
   /** Add the evaluated strands to the shared acceleration structure. */
   bool curves_sync(const draw::ObjectRef &ob_ref, const HairParticleInfo *hair_particle);
   void end_sync();
+  void capture_camera_background();
   void render(draw::View &view,
               draw::View &main_view,
               draw::Framebuffer &combined_fb,

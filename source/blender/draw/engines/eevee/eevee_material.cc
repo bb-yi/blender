@@ -950,9 +950,7 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
   const bool use_outline = inst_.scene->eevee.use_outline != 0;
   const MaterialNodeTreeInfo node_tree_info = node_tree_info_get(blender_mat);
   const bool uses_outline_control = node_tree_info.uses_outline_control;
-  const bool uses_custom_ztest = material_ztest_mode_get(*blender_mat) != MA_ZTEST_LESS_EQUAL;
-  const bool use_forward_pipeline = blender_mat->surface_render_method == MA_SURFACE_METHOD_FORWARD ||
-      (!uses_outline_control && (!depth_write || uses_custom_ztest));
+  const bool use_forward_pipeline = node_tree_info.uses_forward_pipeline(*blender_mat);
   const bool is_filter_material = blender_mat->eevee_domain == MA_EEVEE_DOMAIN_FILTER;
   eMaterialPipeline surface_pipe, prepass_pipe;
   if (use_forward_pipeline) {

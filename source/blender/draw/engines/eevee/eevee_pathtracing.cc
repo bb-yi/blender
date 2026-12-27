@@ -4886,6 +4886,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   /* 只要物体任一材质槽含透射/透明阴影，该实例即用 0x02u 遮罩交由透射阴影步进器判断：
    * 实心部分（如石头）继续完全挡光，玻璃部分则按颜色透出彩色阴影！ */
   bool has_transmissive_or_alpha = false;
+  bool has_camera_alpha = false;
   bool mesh_needs_tangents = false;
   bool all_slots_camera_transparent = true;
   bool all_slots_shadow_transparent = true;
@@ -5036,8 +5037,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       em.roughness = material->roughness;
       em.metallic = material->metallic;
       bool has_ray_surface = false;
-      const bNode *output_override =
-          enabled_ ? inst_.materials.node_tree_info_get(material).pt_output_override : nullptr;
+      const MaterialNodeTreeInfo *tree_info = enabled_ ?
+                                                  &inst_.materials.node_tree_info_get(material) :
+                                                  nullptr;
+      const bNode *output_override = tree_info ? tree_info->pt_output_override : nullptr;
       if (material->nodetree != nullptr) {
         const bNodeSocket *from_socket = nullptr;
         if (const bNode *surface_node = surface_shader_node(*material->nodetree,
@@ -5083,6 +5086,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         }
       }
       uint mat_flags = 0u;
+      if (tree_info && tree_info->uses_forward_pipeline(*material)) {
+        mat_flags |= PT_MAT_FLAG_FORWARD;
+      }
       if (em.is_unlit) {
         mat_flags |= PT_MAT_FLAG_UNLIT;
       }
@@ -5404,6 +5410,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                 (material_record.flags & PT_MAT_FLAG_IS_HAIR) != 0u;
     }
     has_surface_samples |= material_record.surface_grid.z != 0;
+    /* The nearest transparent candidate can be a Forward object in front of a different
+     * dithered mesh. The camera peel skips Forward slots and continues to the next hit. */
+    has_camera_alpha |= (material_record.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u;
     slot_records.append(material_record);
   }
   const bool can_share_table = !has_instanced_surface_samples && !any_ray_length_map;
@@ -5512,7 +5521,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
   const uint ob_id = ob->index + 1;
   const float term_off = std::clamp(ob->shadow_terminator_geometry_offset, 0.0f, 1.0f);
-  uint inst_extra = 0u;
+  uint inst_extra = has_camera_alpha ? PT_INST_FLAG_CAMERA_ALPHA : 0u;
   if (ob->visibility_flag & OB_SHADOW_CATCHER) {
     inst_extra |= PT_INST_FLAG_SHADOW_CATCHER;
   }
@@ -7844,8 +7853,11 @@ void PathTracingModule::end_sync()
     /* A mode switch must invalidate cached indirect light even when the number of sampled
      * lights does not change (e.g. saturated budgets or swapping two material modes). */
     uint64_t visibility_hash = 14695981039346656037ULL;
+    has_deferred_alpha_ = false;
     for (const MaterialRecord &material : materials_) {
-      const uint mode = material.flags & PT_MAT_FLAG_APPEARANCE_ONLY;
+      const uint coverage = material.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_FORWARD);
+      has_deferred_alpha_ |= coverage == PT_MAT_FLAG_HAS_ALPHA;
+      const uint mode = (material.flags & PT_MAT_FLAG_APPEARANCE_ONLY) | coverage;
       visibility_hash = hash_bytes(visibility_hash, &mode, sizeof(mode));
     }
     for (const InstanceRecord &instance : instances_) {
@@ -8157,9 +8169,25 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
   return active_rt;
 }
 
+void PathTracingModule::capture_camera_background()
+{
+  if (!has_deferred_alpha_ || !tlas_ || inst_.pipelines.needs_pt_components ||
+      inst_.scene->r.alphamode == R_ALPHAPREMUL)
+  {
+    return;
+  }
+  /* The camera world can differ from the indirect environment. Borrow the emission snapshot
+   * until unpack has read the background behind surviving dithered samples. */
+  primary_emission_tx_.ensure_2d(RenderBuffers::color_format,
+                                 inst_.render_buffers.extent_get(),
+                                 GPU_TEXTURE_USAGE_GENERAL);
+  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_FRAMEBUFFER);
+}
+
 void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent)
 {
-  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
   const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
       GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   gbuf_pos_t_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, trace_extent, unpack_usage);
@@ -8184,7 +8212,8 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   unpack_pass_.bind_tlas("scene_as", tlas_.get());
   unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
   unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
-  unpack_pass_.bind_texture("in_emission_tx", &primary_emission_tx_);
+  unpack_pass_.bind_texture("in_emission_tx", &inst_.render_buffers.combined_tx);
+  unpack_pass_.bind_texture("in_camera_background_tx", &primary_emission_tx_);
   unpack_pass_.bind_texture("in_prev_motion_tx", &prev_motion_tx_);
   unpack_pass_.bind_texture("in_prev_hist_age_tx", &hist_age_tx_[prev_age_slot]);
   unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
@@ -8198,8 +8227,10 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   unpack_pass_.bind_ssbo("out_primary_surface_buf", &primary_surface_buf_);
   unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
   unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
-                       GPU_BARRIER_SHADER_IMAGE_ACCESS);
+                       GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_UPDATE);
   inst_.manager->submit(unpack_pass_, view);
+  /* Restore the full-resolution emission and transmittance for composite and NPR. */
+  GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
   /* Auxiliary layers may reuse the other age slot, never publish it for the next frame. */
   if (!(data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER)) {
     hist_age_ping_ = curr_age_slot;
@@ -8961,6 +8992,7 @@ void PathTracingModule::render(draw::View &view,
   const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
   data_buf_.vol_pad2 =
       (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
+      (has_deferred_alpha_ ? PT_DATA_FLAG2_HAS_DEFERRED_ALPHA : 0u) |
       (film_transparent ? PT_DATA_FLAG2_FILM_TRANSPARENT : 0u) |
       (has_shadow_catcher_ ? PT_DATA_FLAG2_HAS_SHADOW_CATCHER : 0u) |
       (has_light_linking_ ? PT_DATA_FLAG2_HAS_LIGHT_LINKING : 0u) |
@@ -9065,8 +9097,7 @@ void PathTracingModule::render(draw::View &view,
   }
   debug_view_was_active_ = debug_view_active;
 
-  const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
-  primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
+  primary_emission_tx_.ensure_2d(RenderBuffers::color_format, extent, GPU_TEXTURE_USAGE_GENERAL);
 
   /* Keep DLSS-RR / NRD input dense by default. Hidden 3/4 sparse sampling causes age-gated
    * discontinuities under nonlinear reconstruction. */

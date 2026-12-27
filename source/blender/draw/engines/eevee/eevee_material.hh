@@ -77,6 +77,13 @@ struct MaterialNodeTreeInfo {
   bool has_outline_shell = false;
   bool uses_forward_mesh_surface = false;
   float outline_shell_bounds_inflation = 0.0f;
+
+  bool uses_forward_pipeline(const blender::Material &material) const
+  {
+    return material.surface_render_method == MA_SURFACE_METHOD_FORWARD ||
+           (!uses_outline_control && (!material_depth_write_get(material) ||
+                                      material_ztest_mode_get(material) != MA_ZTEST_LESS_EQUAL));
+  }
 };
 
 enum eMaterialDisplacement {

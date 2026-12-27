@@ -26,6 +26,58 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
         eevee.pathtracing_res_scale_mode = '100'
         return scene, back
 
+    def test_camera_world_behind_alpha(self):
+        self.back.hide_render = True
+        tree = self.scene.world.node_tree
+        lighting = tree.nodes['Background']
+        camera = tree.nodes.new('ShaderNodeBackground')
+        lighting.inputs['Color'].default_value = (1, 0, 0, 1)
+        camera.inputs['Color'].default_value = (0, 0, 1, 1)
+        mix = tree.nodes.new('ShaderNodeMixShader')
+        path = tree.nodes.new('ShaderNodeLightPath')
+        tree.links.new(path.outputs['Is Camera Ray'], mix.inputs[0])
+        tree.links.new(lighting.outputs[0], mix.inputs[1])
+        tree.links.new(camera.outputs[0], mix.inputs[2])
+        tree.links.new(mix.outputs[0], tree.nodes['World Output'].inputs['Surface'])
+        front = forward.forward_plane('Additive', (0, 0.4, 0), z=0, additive=True)
+        solo = forward.center(forward.render('forward_sky_only'))
+        panel = forward.forward_plane('Dithered', (0, 1, 0), alpha=0.5, z=-1, x=1.2, size=0.5)
+        panel.active_material.surface_render_method = 'DITHERED'
+        other = forward.center(forward.render('forward_sky_other'))
+        # An unlit filter and a lit surface take different continuation paths to the world.
+        front.hide_render = True
+        panel.location.x = 0
+        unlit = forward.center(forward.render('unlit_sky'))
+        mat = bpy.data.materials.new('Lit')
+        bsdf = mat.node_tree.nodes['Principled BSDF']
+        bsdf.inputs['Base Color'].default_value = (0.01, 0.01, 0.01, 1)
+        bsdf.inputs['Specular IOR Level'].default_value = 0
+        bsdf.inputs['Alpha'].default_value = 0.5
+        bsdf.inputs['Emission Color'].default_value = (0, 1, 0, 1)
+        bsdf.inputs['Emission Strength'].default_value = 1
+        panel.data.materials[0] = mat
+        lit = forward.center(forward.render('lit_sky'))
+        np.testing.assert_allclose(solo[:3], (0, 0.4, 1), atol=.02, rtol=0)
+        np.testing.assert_allclose(other[:3], solo[:3], atol=.02, rtol=0)
+        for sample in (unlit, lit):
+            np.testing.assert_allclose(sample[:3], (0, 0.5, 0.5), atol=.02, rtol=0)
+
+    def test_mixed_forward_slots(self):
+        # The same two layers must composite identically across and within TLAS instances.
+        self.scene.eevee.pathtracing_use_custom_samples = True
+        self.scene.eevee.pathtracing_render_samples = 16
+        front = forward.forward_plane('Additive', (0.4, 0, 0), z=0, additive=True)
+        back = forward.forward_plane('Dithered', (0, 1, 0), alpha=0.5, z=-1)
+        back.active_material.surface_render_method = 'DITHERED'
+        separate = forward.center(forward.render('separate_forward_slots'))
+        front.select_set(True)
+        bpy.ops.object.join()
+        self.assertEqual(len(back.data.materials), 2)
+        mixed = forward.center(forward.render('mixed_forward_slots'))
+        # A half-green backing over (0.05, 0.65, 0.15), plus exactly one red layer.
+        np.testing.assert_allclose(mixed[:3], (0.425, 0.825, 0.075), atol=.02, rtol=0)
+        np.testing.assert_allclose(separate[:3], mixed[:3], atol=.02, rtol=0)
+
     def test_lit_refractor(self):
         bpy.ops.object.light_add(type='SUN')
         bpy.context.object.data.energy = 2

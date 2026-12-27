@@ -60,6 +60,7 @@ struct UnpackResources {
   [[sampler(2)]] const sampler2D in_emission_tx;
   [[sampler(3)]] const sampler2D in_prev_motion_tx;
   [[sampler(4)]] const sampler2D in_prev_hist_age_tx;
+  [[sampler(5)]] const sampler2D in_camera_background_tx;
   [[image(0, write, SFLOAT_32_32_32_32)]] image2D out_pos_t_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_norm_rough_img;
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_diff_img;
@@ -187,9 +188,12 @@ struct UnpackResources {
   const gbuffer::Layers gbuf = gbuf_reader.read_layers(src_px);
   const float3 sky_or_em = max(texelFetch(srt.in_emission_tx, src_px, 0).rgb, float3(0.0f));
 
-  const bool has_trans_objs =
+  /* The trace must use the same coverage estimator for accepted and rejected raster samples.
+   * Split passes, refraction and transparent film retain full-resolution raster coverage. */
+  const bool peel_alpha =
       !is_refraction_layer &&
-      ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) &&
+      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) == 0u) &&
+      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u) &&
       ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_NPR_COMPONENTS)) ==
        0u);
   const bool raster_holdout = (raw_d > 0.0f) && gbuf.header.is_empty();
@@ -209,7 +213,7 @@ struct UnpackResources {
     /* Dithered alpha can leave the raster sample empty. Recover foreground
      * transparent geometry with the exact trace ray instead of falling back to sky.
      * Holdout pixels have valid depth and must never recover geometry or leak sky. */
-    const bool recover_from_sky = has_trans_objs && !raster_holdout;
+    const bool recover_from_sky = peel_alpha && !raster_holdout;
     if (recover_from_sky) {
       rayQuery tq;
       rayQueryInitialize(
@@ -219,7 +223,7 @@ struct UnpackResources {
       if (rayQueryGetIntersectionType(tq, true) != gpu_RayQueryCommittedIntersectionNone) {
         const uint cand_inst = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
         if (cand_inst < srt.pathtracing_data.instance_count &&
-            (srt.instance_buf[cand_inst].visibility_mask & 0x02u) != 0u &&
+            (srt.instance_buf[cand_inst].visibility_mask & PT_INST_FLAG_CAMERA_ALPHA) != 0u &&
             (srt.instance_buf[cand_inst].visibility_mask & PT_INST_FLAG_HOLDOUT_MASK) == 0u)
         {
           has_pre_hit = true;
@@ -316,7 +320,7 @@ struct UnpackResources {
   const float snap_tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
                                                  max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
   bool has_fg_trans_in_front = false;
-  if (!raster_sky && has_trans_objs && (t_approx - snap_tol) > 1e-4f) {
+  if (!raster_sky && peel_alpha && (t_approx - snap_tol) > 1e-4f) {
     rayQuery fg_q;
     rayQueryInitialize(fg_q,
                        srt.scene_as,
@@ -331,7 +335,7 @@ struct UnpackResources {
     if (rayQueryGetIntersectionType(fg_q, true) != gpu_RayQueryCommittedIntersectionNone) {
       const uint fg_inst = rayQueryGetIntersectionInstanceCustomIndex(fg_q, true);
       if (fg_inst < srt.pathtracing_data.instance_count &&
-          (srt.instance_buf[fg_inst].visibility_mask & 0x02u) != 0u &&
+          (srt.instance_buf[fg_inst].visibility_mask & PT_INST_FLAG_CAMERA_ALPHA) != 0u &&
           (srt.instance_buf[fg_inst].visibility_mask & PT_INST_FLAG_HOLDOUT_MASK) == 0u)
       {
         has_fg_trans_in_front = true;
@@ -482,6 +486,9 @@ struct UnpackResources {
   if (has_fg_trans_in_front) {
     npr_pixel_flags |= 32u;
   }
+  if (peel_alpha) {
+    npr_pixel_flags |= 64u;
+  }
   const float r_spec = has_spec ? (r_spec_sum / max(w_spec_sum, 1e-5f)) : 1.0f;
   const float r_out = has_trans ? (has_spec ? min(r_spec, r_trans) : r_trans) : r_spec;
   /* 玻璃材质没有漫反射底色，把透射染色借存�? out_diff_img.rgb 中供 Slang 读取 */
@@ -579,8 +586,23 @@ struct UnpackResources {
    * sampling path lengths. The trace stage consumes this immutable record without overwriting it. */
   hit_ps.sss_params = float4(sss_radius * (0.25f / M_PI),
                              sss_energy / max(reduce_add(diff_col), 1e-8f));
-  hit_ps.npr_direct_inst = float4(npr_skip_direct ? npr_direct_rad : float3(0.0f),
-                                  valid_ids ? float(snapped_inst_id) : -1.0f);
+  /* NPR direct and camera peeling are mutually exclusive. Rejected sky samples already
+   * contain the camera world, only a covered alpha candidate needs the saved background. */
+  float3 radiance = npr_skip_direct ? npr_direct_rad : float3(0.0f);
+  if (peel_alpha) {
+    bool may_peel = has_fg_trans_in_front || !valid_ids;
+    if (snapped_inst_id < srt.pathtracing_data.instance_count) {
+      may_peel = may_peel || (srt.instance_buf[snapped_inst_id].visibility_mask &
+                               PT_INST_FLAG_CAMERA_ALPHA) != 0u;
+    }
+    if (recovered_trans) {
+      radiance = sky_or_em;
+    }
+    else if (may_peel) {
+      radiance = texelFetch(srt.in_camera_background_tx, src_px, 0).rgb;
+    }
+  }
+  hit_ps.npr_direct_inst = float4(radiance, valid_ids ? float(snapped_inst_id) : -1.0f);
   hit_ps.src_px_prim_pad = int4(src_px, valid_ids ? int(snapped_prim_idx) : -1, 1);
   srt.out_primary_surface_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_ps;
 }
