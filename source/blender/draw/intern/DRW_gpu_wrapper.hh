@@ -428,7 +428,7 @@ class StorageArrayBuffer : public detail::StorageCommon<T, len, device_only> {
   }
 };
 
-/** GPU-written workspace. Growing discards the contents. No CPU access or readback. */
+/** GPU-written workspace. Changing capacity discards the contents. No CPU access or readback. */
 template<typename T, int64_t len>
 class StorageScratchBuffer : private detail::StorageCommon<T, len, true> {
   using Base = detail::StorageCommon<T, len, true>;
@@ -444,6 +444,14 @@ class StorageScratchBuffer : private detail::StorageCommon<T, len, true> {
     return this->len_;
   }
 
+  void set_capacity(int64_t required)
+  {
+    BLI_assert(required > 0);
+    if (required != this->len_) {
+      this->reallocate(required);
+    }
+  }
+
   void ensure_capacity(int64_t required)
   {
     if (required > this->len_) {
@@ -453,9 +461,7 @@ class StorageScratchBuffer : private detail::StorageCommon<T, len, true> {
 
   void reset()
   {
-    if (this->len_ != len) {
-      this->reallocate(len);
-    }
+    set_capacity(len);
   }
 };
 

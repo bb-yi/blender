@@ -27,7 +27,7 @@ class VKRTComputePipelineCache {
                                           Span<uint32_t> raygen_spv,
                                           Span<uint32_t> miss_spv,
                                           Span<uint32_t> closesthit_spv,
-                                          PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt);
+                                          bool request_only);
   void free(ShaderCompiler &compiler);
 };
 

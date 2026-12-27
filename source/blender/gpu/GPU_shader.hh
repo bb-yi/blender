@@ -111,6 +111,10 @@ AsyncCompilationHandle GPU_shader_async_compilation(
  */
 bool GPU_shader_async_compilation_is_ready(AsyncCompilationHandle handle);
 /**
+ * Returns the measured worker compilation time in milliseconds for a ready handle.
+ */
+double GPU_shader_async_compilation_time_ms(AsyncCompilationHandle handle);
+/**
  * Retrieve the compiled shader.
  * If the compilation has not finished yet, this call will block the thread until the shader is
  * ready. Shaders with compilation errors are returned as null pointers.

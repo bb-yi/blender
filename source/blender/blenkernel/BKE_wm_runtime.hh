@@ -241,6 +241,17 @@ struct WindowRuntime {
   /** Private runtime info to show text in the status bar. */
   void *cursor_keymap_status = nullptr;
 
+  /** End-to-end viewport performance profiler state (per window). */
+  double perf_last_input_time = 0.0;
+  bool perf_has_new_input = false;
+  bool perf_had_input_this_frame = false;
+  double perf_prev_present_time = 0.0;
+  double perf_last_input_ops_ms = 0.0;
+  double perf_last_other_ui_cpu_ms = 0.0;
+  double perf_frame_intervals_ms[60] = {};
+  int perf_frame_interval_cursor = 0;
+  int perf_frame_interval_count = 0;
+
   WindowRuntime() = default;
   ~WindowRuntime();
 };

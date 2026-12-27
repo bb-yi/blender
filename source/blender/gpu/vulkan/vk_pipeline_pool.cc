@@ -18,6 +18,8 @@
 
 #include "CLG_log.h"
 
+#include "GPU_compile_telemetry.hh"
+
 #include "vk_backend.hh"
 #include "vk_graphics_pipeline.hh"
 #include "vk_pipeline_pool.hh"
@@ -96,7 +98,12 @@ VkPipeline VKPipelinePool::get_or_create_compute_pipeline(const VKComputeInfo &c
   bool created = false;
   VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
                                                          vk_pipeline_cache_non_static_;
-  return compute_.get_or_create(compute_info, vk_pipeline_cache, vk_pipeline_base, name, created);
+  VkPipeline pipeline = compute_.get_or_create(
+      compute_info, vk_pipeline_cache, vk_pipeline_base, name, created);
+  if (created && pipeline != VK_NULL_HANDLE) {
+    note_pipeline_created(is_static_shader);
+  }
+  return pipeline;
 }
 
 template<>
@@ -151,11 +158,10 @@ VkPipeline VKPipelineMap<VKComputeInfo>::create(const VKComputeInfo &compute_inf
                                             nullptr,
                                             &pipeline);
   double end_time = BLI_time_now_seconds();
+  const double compile_ms = (end_time - start_time) * 1000.0;
+  gpu::compile_telemetry::record_pso_compile(name.c_str(), compile_ms);
   debug::object_label(pipeline, name);
-  CLOG_DEBUG(&LOG,
-             "Compiled compute pipeline %s in %fms ",
-             name.c_str(),
-             (end_time - start_time) * 1000.0);
+  CLOG_DEBUG(&LOG, "Compiled compute pipeline %s in %fms ", name.c_str(), compile_ms);
 
   return pipeline;
 }
@@ -178,8 +184,12 @@ VkPipeline VKPipelinePool::get_or_create_graphics_pipeline(const VKGraphicsInfo 
       "otherwise an incorrect fragment output library will be linked.");
   VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
                                                          vk_pipeline_cache_non_static_;
-  return graphics_.get_or_create(
+  VkPipeline pipeline = graphics_.get_or_create(
       graphics_info, vk_pipeline_cache, vk_pipeline_base, name, r_created);
+  if (r_created && pipeline != VK_NULL_HANDLE) {
+    note_pipeline_created(is_static_shader);
+  }
+  return pipeline;
 }
 
 static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphics_info,
@@ -206,11 +216,10 @@ static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphic
     return VK_NULL_HANDLE;
   }
   double end_time = BLI_time_now_seconds();
+  const double compile_ms = (end_time - start_time) * 1000.0;
+  gpu::compile_telemetry::record_pso_compile(name.c_str(), compile_ms);
   debug::object_label(pipeline, name);
-  CLOG_DEBUG(&LOG,
-             "Compiled graphics pipeline %s in %fms ",
-             name.c_str(),
-             (end_time - start_time) * 1000.0);
+  CLOG_DEBUG(&LOG, "Compiled graphics pipeline %s in %fms ", name.c_str(), compile_ms);
   return pipeline;
 }
 
@@ -221,10 +230,12 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
 {
   double start_time = BLI_time_now_seconds();
   VKDevice &device = VKBackend::get().device;
+  const bool is_static_shader = device.pipelines.is_static_pipeline_cache(vk_pipeline_cache);
 
   VkPipeline vertex_input_lib = device.pipelines.get_or_create_vertex_input_lib(
       graphics_info.vertex_in);
-  VkPipeline shaders_lib = device.pipelines.get_or_create_shaders_lib(graphics_info.shaders);
+  VkPipeline shaders_lib = device.pipelines.get_or_create_shaders_lib(graphics_info.shaders,
+                                                                      is_static_shader);
   VkPipeline fragment_output_lib = device.pipelines.get_or_create_fragment_output_lib(
       graphics_info.fragment_out);
   if (vertex_input_lib == VK_NULL_HANDLE || shaders_lib == VK_NULL_HANDLE ||
@@ -272,15 +283,14 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
     return VK_NULL_HANDLE;
   }
   double end_time = BLI_time_now_seconds();
+  const double compile_ms = (end_time - start_time) * 1000.0;
+  gpu::compile_telemetry::record_pso_compile(name.c_str(), compile_ms);
   debug::object_label(pipeline, name);
   CLOG_TRACE(&LOG,
              "Linking graphics pipeline %s in %fms ",
              name.c_str(),
              (end_time - start_link_time) * 1000.0);
-  CLOG_DEBUG(&LOG,
-             "Compiling graphics pipeline %s in %fms ",
-             name.c_str(),
-             (end_time - start_time) * 1000.0);
+  CLOG_DEBUG(&LOG, "Compiling graphics pipeline %s in %fms ", name.c_str(), compile_ms);
   return pipeline;
 }
 
@@ -557,8 +567,12 @@ VkPipeline VKPipelinePool::get_or_create_vertex_input_lib(
     const VKGraphicsInfo::VertexIn &vertex_input_info)
 {
   bool created = false;
-  return vertex_input_libs_.get_or_create(
+  VkPipeline pipeline = vertex_input_libs_.get_or_create(
       vertex_input_info, vk_pipeline_cache_static_, VK_NULL_HANDLE, "VertexInLib", created);
+  if (created && pipeline != VK_NULL_HANDLE) {
+    note_pipeline_created(true);
+  }
+  return pipeline;
 }
 
 template<>
@@ -593,11 +607,18 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::VertexIn>::create(
 /** \name Shaders library
  * \{ */
 
-VkPipeline VKPipelinePool::get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info)
+VkPipeline VKPipelinePool::get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info,
+                                                   const bool is_static_shader)
 {
   bool created = false;
-  return shaders_libs_.get_or_create(
-      shaders_info, vk_pipeline_cache_non_static_, VK_NULL_HANDLE, "ShadersLib", created);
+  VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
+                                                         vk_pipeline_cache_non_static_;
+  VkPipeline pipeline = shaders_libs_.get_or_create(
+      shaders_info, vk_pipeline_cache, VK_NULL_HANDLE, "ShadersLib", created);
+  if (created && pipeline != VK_NULL_HANDLE) {
+    note_pipeline_created(is_static_shader);
+  }
+  return pipeline;
 }
 
 template<>
@@ -643,8 +664,12 @@ VkPipeline VKPipelinePool::get_or_create_fragment_output_lib(
     const VKGraphicsInfo::FragmentOut &fragment_output_info)
 {
   bool created = false;
-  return fragment_output_libs_.get_or_create(
+  VkPipeline pipeline = fragment_output_libs_.get_or_create(
       fragment_output_info, vk_pipeline_cache_static_, VK_NULL_HANDLE, "FragmentOutLib", created);
+  if (created && pipeline != VK_NULL_HANDLE) {
+    note_pipeline_created(true);
+  }
+  return pipeline;
 }
 
 template<>
@@ -685,6 +710,15 @@ void VKPipelinePool::discard(VKDiscardPool &discard_pool, VkPipelineLayout vk_pi
 
 void VKPipelinePool::free_data(const VKDevice &device)
 {
+  {
+    std::lock_guard lock(checkpoint_mutex_);
+    checkpoint_stop_ = true;
+  }
+  checkpoint_cv_.notify_all();
+  if (checkpoint_thread_.joinable()) {
+    checkpoint_thread_.join();
+  }
+
   const VkDevice vk_device = device.vk_handle();
 
   graphics_.free_data(vk_device, device.functions);
@@ -696,6 +730,8 @@ void VKPipelinePool::free_data(const VKDevice &device)
   device.functions.vkDestroyPipelineCache(device.vk_handle(), vk_pipeline_cache_static_, nullptr);
   device.functions.vkDestroyPipelineCache(
       device.vk_handle(), vk_pipeline_cache_non_static_, nullptr);
+  vk_pipeline_cache_static_ = VK_NULL_HANDLE;
+  vk_pipeline_cache_non_static_ = VK_NULL_HANDLE;
 }
 
 /* -------------------------------------------------------------------- */
@@ -850,12 +886,126 @@ void VKPipelinePool::init()
   vk_pipeline_cache_non_static_ = create_cache("dynamic.bin");
   debug::object_label(vk_pipeline_cache_static_, "VkPipelineCache.Static");
   debug::object_label(vk_pipeline_cache_non_static_, "VkPipelineCache.Dynamic");
+
+#ifdef WITH_BUILDINFO
+  if (!(G.debug & G_DEBUG_GPU)) {
+    std::lock_guard lock(checkpoint_mutex_);
+    checkpoint_stop_ = false;
+    checkpoint_pending_static_ = false;
+    checkpoint_pending_dynamic_ = false;
+    checkpoint_dirty_count_ = 0;
+    checkpoint_thread_ = std::thread([this]() { checkpoint_worker(); });
+  }
+#endif
+}
+
+void VKPipelinePool::note_pipeline_created(const bool is_static_shader)
+{
+#ifdef WITH_BUILDINFO
+  if (G.debug & G_DEBUG_GPU) {
+    return;
+  }
+  {
+    std::lock_guard lock(checkpoint_mutex_);
+    if (checkpoint_stop_) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!checkpoint_pending_static_ && !checkpoint_pending_dynamic_) {
+      checkpoint_first_dirty_ = now;
+    }
+    checkpoint_last_activity_ = now;
+    if (is_static_shader) {
+      checkpoint_pending_static_ = true;
+    }
+    else {
+      checkpoint_pending_dynamic_ = true;
+    }
+    checkpoint_dirty_count_++;
+  }
+  checkpoint_cv_.notify_one();
+#else
+  UNUSED_VARS(is_static_shader);
+#endif
+}
+
+void VKPipelinePool::checkpoint_worker()
+{
+#ifdef WITH_BUILDINFO
+  constexpr auto kIdleDebounce = std::chrono::seconds(3);
+  constexpr auto kMaxDirtyAge = std::chrono::seconds(15);
+  constexpr auto kBurstMinInterval = std::chrono::seconds(5);
+  constexpr uint32_t kBurstThreshold = 64;
+  auto last_flush = std::chrono::steady_clock::now();
+
+  while (true) {
+    bool save_static = false;
+    bool save_dynamic = false;
+    {
+      std::unique_lock lock(checkpoint_mutex_);
+      checkpoint_cv_.wait(lock, [&]() {
+        return checkpoint_stop_ || checkpoint_pending_static_ || checkpoint_pending_dynamic_;
+      });
+      if (checkpoint_stop_) {
+        break;
+      }
+
+      while (!checkpoint_stop_) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto idle_deadline = checkpoint_last_activity_ + kIdleDebounce;
+        const auto max_deadline = checkpoint_first_dirty_ + kMaxDirtyAge;
+        const bool burst_ready = (checkpoint_dirty_count_ >= kBurstThreshold) &&
+                                 (now - last_flush >= kBurstMinInterval);
+        const auto next_wake = std::min(idle_deadline, max_deadline);
+        if (burst_ready || now >= next_wake) {
+          save_static = checkpoint_pending_static_;
+          save_dynamic = checkpoint_pending_dynamic_;
+          checkpoint_pending_static_ = false;
+          checkpoint_pending_dynamic_ = false;
+          checkpoint_dirty_count_ = 0;
+          break;
+        }
+        checkpoint_cv_.wait_until(lock, next_wake);
+      }
+      if (checkpoint_stop_) {
+        break;
+      }
+    }
+
+    if ((save_static || save_dynamic) && !(G.debug & G_DEBUG_GPU)) {
+      std::lock_guard disk_lock(disk_write_mutex_);
+      {
+        std::lock_guard lock(checkpoint_mutex_);
+        if (checkpoint_stop_) {
+          break;
+        }
+      }
+      VKDevice &device = VKBackend::get().device;
+      if (device.vk_handle() != VK_NULL_HANDLE) {
+        if (save_static) {
+          save_pipeline_cache(device, vk_pipeline_cache_static_, "static.bin");
+        }
+        if (save_dynamic) {
+          save_pipeline_cache(device, vk_pipeline_cache_non_static_, "dynamic.bin");
+        }
+      }
+      last_flush = std::chrono::steady_clock::now();
+    }
+  }
+#endif
 }
 
 void VKPipelinePool::write_to_disk()
 {
 #ifdef WITH_BUILDINFO
   if (!(G.debug & G_DEBUG_GPU)) {
+    std::lock_guard disk_lock(disk_write_mutex_);
+    {
+      std::lock_guard lock(checkpoint_mutex_);
+      checkpoint_pending_static_ = false;
+      checkpoint_pending_dynamic_ = false;
+      checkpoint_dirty_count_ = 0;
+    }
     VKDevice &device = VKBackend::get().device;
     save_pipeline_cache(device, vk_pipeline_cache_static_, "static.bin");
     save_pipeline_cache(device, vk_pipeline_cache_non_static_, "dynamic.bin");

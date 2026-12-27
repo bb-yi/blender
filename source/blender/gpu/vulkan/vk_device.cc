@@ -91,11 +91,13 @@ void VKWorkarounds::log() const
              " - [%c] Not 16/32 bit aligned image formats\n"
              " - [%c] Static viewport & scissor state\n"
              " - [%c] No texture pool\n"
-             " - [%c] Missing sRGB clear conversions",
+             " - [%c] Missing sRGB clear conversions\n"
+             " - [%c] Transfer write-to-read barrier",
              not_aligned_pixel_formats ? 'X' : ' ',
              static_viewport_scissor ? 'X' : ' ',
              GCaps.texture_pool_workaround ? 'X' : ' ',
-             missing_srgb_clear_conversion ? 'X' : ' ');
+             missing_srgb_clear_conversion ? 'X' : ' ',
+             transfer_write_to_read_barrier ? 'X' : ' ');
 }
 
 void VKDevice::reinit()

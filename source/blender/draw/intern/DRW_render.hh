@@ -115,6 +115,13 @@ struct DrawPerformanceMetrics {
   double submission_engine_draw_ms = 0.0;
   double submission_callbacks_post_ms = 0.0;
   double submission_framebuffer_restore_ms = 0.0;
+
+  bool has_cross_engine_gpu = false;
+  double gpu_total_viewport_ms = 0.0;
+  double gpu_eevee_ms = 0.0;
+  double gpu_overlay_ms = 0.0;
+  double gpu_compositor_ms = 0.0;
+  double gpu_gpencil_ms = 0.0;
 };
 
 struct DrawEngine {

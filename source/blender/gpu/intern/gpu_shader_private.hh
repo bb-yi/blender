@@ -186,6 +186,7 @@ class ShaderCompiler {
 
     std::unique_ptr<ParallelWork> work;
 
+    double worker_compile_ms = 0.0;
     std::atomic<bool> is_ready = false;
 
     bool is_specialization()
@@ -239,6 +240,7 @@ class ShaderCompiler {
                                         CompilationPriority priority);
   void async_compilation_cancel(AsyncCompilationHandle &handle);
   bool async_compilation_is_ready(AsyncCompilationHandle handle, bool wait = false);
+  double async_compilation_time_ms(AsyncCompilationHandle handle);
   Shader *async_compilation_finalize(AsyncCompilationHandle &handle);
 
   AsyncSpecializationHandle async_specialization(const ShaderSpecialization &specialization,

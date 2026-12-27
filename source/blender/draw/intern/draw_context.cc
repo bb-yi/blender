@@ -2501,6 +2501,20 @@ void DRWContext::engines_draw_scene()
   /* Start Drawing */
   draw::command::StateSet::set();
 
+  const bool capture_engine_gpu =
+      performance_metrics_.valid && this->mode == DRWContext::VIEWPORT &&
+      view_data_active != nullptr && this->scene != nullptr &&
+      (this->scene->eevee.performance_profiler_viewport_pause & 2) == 0 &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_context_active_get() != nullptr;
+
+  DRWViewData::PendingEngineGpuFrame gpu_frame;
+  if (capture_engine_gpu) {
+    gpu_frame.pool = gpu::TimestampPool::create();
+    if (gpu_frame.pool) {
+      gpu_frame.total_begin = gpu_frame.pool->timestamp_write(false);
+    }
+  }
+
   bool render_border_masked = false;
 
   view_data_active->foreach_enabled_engine([&](DrawEngine &instance) {
@@ -2517,13 +2531,101 @@ void DRWContext::engines_draw_scene()
       render_border_masked = true;
     }
 
+    int engine_begin = -1;
+    int *begin_slot = nullptr;
+    int *end_slot = nullptr;
+    if (gpu_frame.pool) {
+      if (&instance == view_data_active->eevee.instance) {
+        begin_slot = &gpu_frame.eevee_begin;
+        end_slot = &gpu_frame.eevee_end;
+      }
+      else if (&instance == view_data_active->overlay.instance) {
+        begin_slot = &gpu_frame.overlay_begin;
+        end_slot = &gpu_frame.overlay_end;
+      }
+      else if (&instance == view_data_active->compositor.instance) {
+        begin_slot = &gpu_frame.compositor_begin;
+        end_slot = &gpu_frame.compositor_end;
+      }
+      else if (&instance == view_data_active->grease_pencil.instance) {
+        begin_slot = &gpu_frame.gpencil_begin;
+        end_slot = &gpu_frame.gpencil_end;
+      }
+      if (begin_slot != nullptr) {
+        engine_begin = gpu_frame.pool->timestamp_write(false);
+        *begin_slot = engine_begin;
+      }
+    }
+
     GPU_debug_group_begin(instance.name_get().c_str());
     instance.draw(*DRW_manager_get());
     GPU_debug_group_end();
+
+    if (gpu_frame.pool && end_slot != nullptr && engine_begin >= 0) {
+      *end_slot = gpu_frame.pool->timestamp_write(false);
+    }
   });
 
   if (!render_border_masked && this->mode == DRWContext::VIEWPORT) {
     drw_render_border_mask(*this);
+  }
+
+  if (gpu_frame.pool && gpu_frame.total_begin >= 0) {
+    gpu_frame.total_end = gpu_frame.pool->timestamp_write(false);
+    view_data_active->pending_engine_gpu_frames.append(std::move(gpu_frame));
+    while (view_data_active->pending_engine_gpu_frames.size() > 6) {
+      view_data_active->pending_engine_gpu_frames.remove(0);
+    }
+  }
+
+  if (capture_engine_gpu && view_data_active != nullptr) {
+    auto &pending = view_data_active->pending_engine_gpu_frames;
+    for (int i = 0; i < pending.size();) {
+      auto &pf = pending[i];
+      pf.pool->timestamp_resolve(false);
+      if (pf.pool->timestamp_is_ready() || pf.age >= 12) {
+        double total_ms = 0.0;
+        const bool ok_total = (pf.total_begin >= 0 && pf.total_end >= 0 &&
+                               pf.pool->timestamp_duration(pf.total_begin, pf.total_end, total_ms));
+        if (ok_total) {
+          double eevee_ms = 0.0, overlay_ms = 0.0, comp_ms = 0.0, gp_ms = 0.0;
+          if (pf.eevee_begin >= 0 && pf.eevee_end >= 0) {
+            pf.pool->timestamp_duration(pf.eevee_begin, pf.eevee_end, eevee_ms);
+          }
+          if (pf.overlay_begin >= 0 && pf.overlay_end >= 0) {
+            pf.pool->timestamp_duration(pf.overlay_begin, pf.overlay_end, overlay_ms);
+          }
+          if (pf.compositor_begin >= 0 && pf.compositor_end >= 0) {
+            pf.pool->timestamp_duration(pf.compositor_begin, pf.compositor_end, comp_ms);
+          }
+          if (pf.gpencil_begin >= 0 && pf.gpencil_end >= 0) {
+            pf.pool->timestamp_duration(pf.gpencil_begin, pf.gpencil_end, gp_ms);
+          }
+          view_data_active->last_gpu_total_viewport_ms = total_ms;
+          view_data_active->last_gpu_eevee_ms = eevee_ms;
+          view_data_active->last_gpu_overlay_ms = overlay_ms;
+          view_data_active->last_gpu_compositor_ms = comp_ms;
+          view_data_active->last_gpu_gpencil_ms = gp_ms;
+          view_data_active->has_resolved_engine_gpu = true;
+          pending.remove(i);
+          continue;
+        }
+      }
+      pf.age++;
+      if (pf.age > 12) {
+        pending.remove(i);
+        continue;
+      }
+      i++;
+    }
+    if (view_data_active->has_resolved_engine_gpu) {
+      performance_metrics_.has_cross_engine_gpu = true;
+      performance_metrics_.gpu_total_viewport_ms = view_data_active->last_gpu_total_viewport_ms;
+      performance_metrics_.gpu_eevee_ms = view_data_active->last_gpu_eevee_ms;
+      performance_metrics_.gpu_overlay_ms = view_data_active->last_gpu_overlay_ms;
+      performance_metrics_.gpu_compositor_ms = view_data_active->last_gpu_compositor_ms;
+      performance_metrics_.gpu_gpencil_ms = view_data_active->last_gpu_gpencil_ms;
+    }
   }
 
   /* Reset state after drawing */

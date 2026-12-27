@@ -23,6 +23,7 @@ class VKCommandBufferInterface {
   bool use_dynamic_rendering_local_read = true;
   bool use_multi_draw_indirect = true;
   bool use_dynamic_state_viewport_scissor = true;
+  bool use_transfer_write_to_read_barrier_workaround = false;
 
   VKCommandBufferInterface() {}
   virtual ~VKCommandBufferInterface() = default;

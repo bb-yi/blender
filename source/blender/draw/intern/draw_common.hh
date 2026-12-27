@@ -12,11 +12,21 @@
 #include "draw_manager.hh"
 #include "draw_pass.hh"
 
+namespace blender::bke {
+class CurvesGeometry;
+}
+
 namespace blender::draw {
 
 /** Hair. */
 
 void hair_init();
+
+/** Object-space path keys for consumers that build geometry before GPU curve evaluation. */
+bke::CurvesGeometry hair_particle_curves(const Scene &scene,
+                                         Object *object,
+                                         ParticleSystem *psys,
+                                         ModifierData *md);
 
 /**
  * \note Only valid after #DRW_curves_update().

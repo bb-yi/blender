@@ -72,6 +72,7 @@ set(SRC
   intern/gpu_batch_utils.cc
   intern/gpu_capabilities.cc
   intern/gpu_codegen.cc
+  intern/gpu_compile_telemetry.cc
   intern/gpu_compute.cc
   intern/gpu_context.cc
   intern/gpu_debug.cc
@@ -178,6 +179,7 @@ set(SRC
   GPU_shader_shared.hh
   GPU_state.hh
   GPU_storage_buffer.hh
+  GPU_compile_telemetry.hh
   GPU_texture.hh
   GPU_texture_pool.hh
   GPU_uniform_buffer.hh

@@ -31,6 +31,7 @@ class VKShaderModule;
 class VKShaderCompiler : public ShaderCompiler {
  public:
   VKShaderCompiler();
+  ~VKShaderCompiler() override;
   void specialize_shader(const ShaderSpecialization &specialization) override;
 
   static bool compile_module(VKShader &shader,

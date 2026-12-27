@@ -20,6 +20,7 @@ VKCommandBufferWrapper::VKCommandBufferWrapper(VkCommandBuffer vk_command_buffer
   use_dynamic_rendering_local_read = extensions.dynamic_rendering_local_read;
   use_multi_draw_indirect = extensions.multi_draw_indirect;
   use_dynamic_state_viewport_scissor = !workarounds.static_viewport_scissor;
+  use_transfer_write_to_read_barrier_workaround = workarounds.transfer_write_to_read_barrier;
 }
 
 void VKCommandBufferWrapper::begin_recording()

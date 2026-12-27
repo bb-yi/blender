@@ -8,8 +8,12 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 #include "xxhash.h"
 
@@ -104,13 +108,26 @@ struct VKGraphicsInfo {
      * by the fragment output library (VUID-VkGraphicsPipelineCreateInfo-renderPass-09531). */
     uint32_t color_attachment_count = 0;
 
+    static uint64_t shaders_state_mask(GPUState s)
+    {
+      /* Only fields consumed by VKGraphicsPipelineCreateInfoBuilder::build_shaders_lib(). */
+      s.write_mask &= GPU_WRITE_DEPTH;
+      s.blend = 0;
+      s.clip_control = 0;
+      s.clip_distances = 0;
+      s.polygon_smooth = 0;
+      s.line_smooth = 0;
+      return s.data;
+    }
+
     bool operator==(const Shaders &other) const
     {
       return vk_vertex_module == other.vk_vertex_module &&
              vk_geometry_module == other.vk_geometry_module &&
              vk_fragment_module == other.vk_fragment_module &&
              vk_pipeline_layout == other.vk_pipeline_layout && vk_topology == other.vk_topology &&
-             viewport_count == other.viewport_count && state == other.state &&
+             viewport_count == other.viewport_count &&
+             shaders_state_mask(state) == shaders_state_mask(other.state) &&
              specialization_constants == other.specialization_constants &&
              has_depth == other.has_depth && has_stencil == other.has_stencil &&
              max_input_attachment_index == other.max_input_attachment_index &&
@@ -134,7 +151,7 @@ struct VKGraphicsInfo {
       hash = hash * 33 ^ uint64_t(vk_fragment_module);
       hash = hash * 33 ^ uint64_t(vk_pipeline_layout);
       hash = hash * 33 ^ uint64_t(vk_topology);
-      hash = hash * 33 ^ state.data;
+      hash = hash * 33 ^ shaders_state_mask(state);
       hash = hash * 33 ^ specialization_constants.hash();
       hash = hash * 33 ^ (uint64_t(has_depth) << 1 | uint64_t(has_stencil));
       hash = hash * 33 ^ uint64_t(max_input_attachment_index);
@@ -155,12 +172,19 @@ struct VKGraphicsInfo {
     VkFormat stencil_attachment_format;
     Vector<VkFormat, GPU_FB_MAX_COLOR_ATTACHMENT> color_attachment_formats;
 
+    static uint64_t fragment_out_state_mask(GPUState s)
+    {
+      /* Only fields consumed by VKGraphicsPipelineCreateInfoBuilder::build_fragment_output_lib(). */
+      GPUState masked{};
+      masked.write_mask = s.write_mask & GPU_WRITE_COLOR;
+      masked.blend = s.blend;
+      return masked.data;
+    }
+
     bool operator==(const FragmentOut &other) const
     {
-#if 0
-      return hash() == other.hash();
-#else
-      if (state != other.state || depth_attachment_format != other.depth_attachment_format ||
+      if (fragment_out_state_mask(state) != fragment_out_state_mask(other.state) ||
+          depth_attachment_format != other.depth_attachment_format ||
           stencil_attachment_format != other.stencil_attachment_format ||
           color_attachment_formats != other.color_attachment_formats)
       {
@@ -168,7 +192,6 @@ struct VKGraphicsInfo {
       }
 
       return true;
-#endif
     }
 
     uint64_t hash() const
@@ -177,7 +200,7 @@ struct VKGraphicsInfo {
       hash = hash * 33 ^ uint64_t(stencil_attachment_format);
       hash = hash * 33 ^ XXH3_64bits(color_attachment_formats.data(),
                                      color_attachment_formats.size() * sizeof(VkFormat));
-      hash = hash * 33 ^ state.data;
+      hash = hash * 33 ^ fragment_out_state_mask(state);
       return hash;
     }
   };
@@ -399,6 +422,21 @@ class VKPipelinePool : public NonCopyable {
   VKPipelineMap<VKGraphicsInfo::Shaders> shaders_libs_;
   VKPipelineMap<VKGraphicsInfo::FragmentOut> fragment_output_libs_;
 
+  /* Periodic / idle background checkpointing of VkPipelineCache blobs. */
+  std::mutex checkpoint_mutex_;
+  std::condition_variable checkpoint_cv_;
+  std::thread checkpoint_thread_;
+  std::mutex disk_write_mutex_;
+  bool checkpoint_stop_ = false;
+  bool checkpoint_pending_static_ = false;
+  bool checkpoint_pending_dynamic_ = false;
+  uint32_t checkpoint_dirty_count_ = 0;
+  std::chrono::steady_clock::time_point checkpoint_last_activity_{};
+  std::chrono::steady_clock::time_point checkpoint_first_dirty_{};
+
+  void note_pipeline_created(bool is_static_shader);
+  void checkpoint_worker();
+
  public:
   /** Restore static and dynamic pipelines for this build and driver outside GPU debugging. */
   void init();
@@ -456,7 +494,13 @@ class VKPipelinePool : public NonCopyable {
    * \param shaders_info: Description of the pipeline to compile.
    * \returns The handle of the compiled pipeline.
    */
-  VkPipeline get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info);
+  VkPipeline get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info,
+                                       bool is_static_shader = false);
+
+  bool is_static_pipeline_cache(VkPipelineCache cache) const
+  {
+    return cache == vk_pipeline_cache_static_;
+  }
 
   /**
    * Get an existing or create a new fragment output library pipeline based on the provided info.

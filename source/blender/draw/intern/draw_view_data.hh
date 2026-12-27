@@ -11,8 +11,13 @@
 
 #pragma once
 
+#include <memory>
+
 #include "BLI_map.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_vector.hh"
+
+#include "GPU_timestamps.hh"
 
 #include "DRW_render.hh"
 #include "draw_context_private.hh"
@@ -95,6 +100,29 @@ struct DRWViewData {
 
   /** New per view/viewport manager. Null if not supported by current hardware. */
   draw::Manager *manager = nullptr;
+
+  /** Cross-engine async Vulkan GPU timestamp ring buffer (per viewport). */
+  struct PendingEngineGpuFrame {
+    std::unique_ptr<gpu::TimestampPool> pool;
+    int total_begin = -1;
+    int total_end = -1;
+    int eevee_begin = -1;
+    int eevee_end = -1;
+    int overlay_begin = -1;
+    int overlay_end = -1;
+    int compositor_begin = -1;
+    int compositor_end = -1;
+    int gpencil_begin = -1;
+    int gpencil_end = -1;
+    int age = 0;
+  };
+  Vector<PendingEngineGpuFrame> pending_engine_gpu_frames;
+  bool has_resolved_engine_gpu = false;
+  double last_gpu_total_viewport_ms = 0.0;
+  double last_gpu_eevee_ms = 0.0;
+  double last_gpu_overlay_ms = 0.0;
+  double last_gpu_compositor_ms = 0.0;
+  double last_gpu_gpencil_ms = 0.0;
 
  public:
   DRWViewData();

@@ -1108,6 +1108,53 @@ GHOST_ContextVK::~GHOST_ContextVK()
   }
 }
 
+void GHOST_ContextVK::setNextFrameInputAgeMs(double input_age_ms)
+{
+  pending_input_age_ms_ = input_age_ms;
+}
+
+void GHOST_ContextVK::pollCompletedFrameLatencies()
+{
+  if (!vulkan_instance.has_value() || !vulkan_instance->device.has_value()) {
+    return;
+  }
+  GHOST_DeviceVK &device_vk = vulkan_instance->device.value();
+  VkDevice vk_device = device_vk.vk_device;
+  if (vk_device == VK_NULL_HANDLE) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  int in_flight = 0;
+  for (GHOST_Frame &slot : frame_data_) {
+    if (!slot.submitted) {
+      continue;
+    }
+    if (slot.submission_fence != VK_NULL_HANDLE &&
+        device_vk.functions.vkGetFenceStatus(vk_device, slot.submission_fence) == VK_SUCCESS)
+    {
+      slot.submitted = false;
+      if (slot.has_pending_latency) {
+        const double gpu_done_ms =
+            std::chrono::duration<double, std::milli>(now - slot.submit_time).count();
+        perf_stats_.last_hand_latency_ms = slot.input_age_at_submit_ms + gpu_done_ms;
+        perf_stats_.has_hand_latency = true;
+        slot.has_pending_latency = false;
+      }
+    }
+    else {
+      in_flight++;
+    }
+  }
+  perf_stats_.in_flight_frames = in_flight;
+}
+
+bool GHOST_ContextVK::getSwapchainPerfStats(GHOST_SwapchainPerfStats &r_stats)
+{
+  pollCompletedFrameLatencies();
+  r_stats = perf_stats_;
+  return perf_stats_.valid;
+}
+
 GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
 {
   if (acquired_swapchain_image_index_.has_value()) {
@@ -1117,6 +1164,8 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
 
   GHOST_DeviceVK &device_vk = vulkan_instance->device.value();
   VkDevice vk_device = device_vk.vk_device;
+
+  pollCompletedFrameLatencies();
 
   /* This method is called after all the draw calls in the application, and it signals that
    * we are ready to both (1) submit commands for those draw calls to the device and
@@ -1136,10 +1185,27 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
   /* Wait for previous time that the frame was used to finish rendering. Presenting can
    * still happen in parallel, but acquiring needs can only happen when the frame acquire semaphore
    * has been signaled and waited for. */
+  double fence_wait_ms = 0.0;
   if (submission_frame_data.submission_fence) {
+    const auto wait_start = std::chrono::steady_clock::now();
     device_vk.functions.vkWaitForFences(
         vk_device, 1, &submission_frame_data.submission_fence, true, UINT64_MAX);
+    const auto wait_end = std::chrono::steady_clock::now();
+    fence_wait_ms = std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
+    if (submission_frame_data.submitted) {
+      submission_frame_data.submitted = false;
+      if (submission_frame_data.has_pending_latency) {
+        const double gpu_done_ms =
+            std::chrono::duration<double, std::milli>(wait_end - submission_frame_data.submit_time)
+                .count();
+        perf_stats_.last_hand_latency_ms =
+            submission_frame_data.input_age_at_submit_ms + gpu_done_ms;
+        perf_stats_.has_hand_latency = true;
+        submission_frame_data.has_pending_latency = false;
+      }
+    }
   }
+  perf_stats_.fence_wait_ms = fence_wait_ms;
   for (VkSwapchainKHR swapchain : submission_frame_data.discard_pile.swapchains) {
     this->destroySwapchainPresentFences(swapchain);
   }
@@ -1179,9 +1245,11 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
 
   /* Acquire next image, swapchain can be (or become) invalid when minimizing window. */
   uint32_t image_index = 0;
+  double acquire_wait_ms = 0.0;
   if (swapchain_ != VK_NULL_HANDLE) {
     /* Some platforms (NVIDIA/Wayland) can receive an out of date swapchain when acquiring the next
      * swapchain image. Other do it when calling vkQueuePresent. */
+    const auto acquire_start = std::chrono::steady_clock::now();
     VkResult acquire_result = VK_ERROR_OUT_OF_DATE_KHR;
     while (swapchain_ != VK_NULL_HANDLE &&
            (ELEM(acquire_result, VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR)))
@@ -1197,7 +1265,13 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
         recreateSwapchain(use_hdr_swapchain);
       }
     }
+    acquire_wait_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquire_start)
+            .count();
   }
+  perf_stats_.acquire_wait_ms = acquire_wait_ms;
+  perf_stats_.swapchain_image_count = int(swapchain_images_.size());
+  perf_stats_.valid = true;
 
   /* Acquired callback is also called when there is no swapchain.
    *
@@ -1303,6 +1377,12 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
     swap_buffer_draw_callback_(&swap_chain_data, true);
   }
 
+  submission_frame_data.submit_time = std::chrono::steady_clock::now();
+  submission_frame_data.input_age_at_submit_ms = pending_input_age_ms_;
+  submission_frame_data.has_pending_latency = (pending_input_age_ms_ >= 0.0);
+  submission_frame_data.submitted = true;
+  pending_input_age_ms_ = -1.0;
+
   VkPresentInfoKHR present_info = {};
   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   present_info.waitSemaphoreCount = 1;
@@ -1313,6 +1393,7 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
   present_info.pResults = nullptr;
 
   VkResult present_result = VK_SUCCESS;
+  const auto present_start = std::chrono::steady_clock::now();
   {
     std::scoped_lock lock(device_vk.queue_mutex);
     VkSwapchainPresentFenceInfoEXT fence_info{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
@@ -1328,6 +1409,17 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
     present_result = device_vk.functions.vkQueuePresentKHR(device_vk.generic_queue, &present_info);
     this->setPresentFence(swapchain_, present_fence);
   }
+  perf_stats_.present_call_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_start)
+          .count();
+  int in_flight = 0;
+  for (const GHOST_Frame &slot : frame_data_) {
+    if (slot.submitted) {
+      in_flight++;
+    }
+  }
+  perf_stats_.in_flight_frames = in_flight;
+  perf_stats_.valid = true;
   acquired_swapchain_image_index_.reset();
 
   if (ELEM(present_result, VK_ERROR_OUT_OF_DATE_KHR, VK_SUBOPTIMAL_KHR)) {

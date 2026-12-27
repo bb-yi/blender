@@ -159,6 +159,17 @@ struct VKWorkarounds {
    */
   bool missing_srgb_clear_conversion = false;
 
+  /**
+   * NVIDIA proprietary drivers can fail to synchronize small (< 64 KB) `vkCmdCopyBufferToImage`
+   * writes before a subsequent `vkCmdCopyImageToBuffer` in the same command buffer when another
+   * small `vkCmdCopyBufferToImage` intervenes and the barrier only uses
+   * `VK_PIPELINE_STAGE_TRANSFER_BIT` with `VK_ACCESS_TRANSFER_WRITE_BIT ->
+   * VK_ACCESS_TRANSFER_READ_BIT`. Expanding `dstStageMask` to
+   * `VK_PIPELINE_STAGE_ALL_COMMANDS_BIT` and including `VK_ACCESS_MEMORY_READ_BIT` in
+   * `dstAccessMask` forces full transfer synchronization.
+   */
+  bool transfer_write_to_read_barrier = false;
+
   /** Log enabled workarounds. */
   void log() const;
 };

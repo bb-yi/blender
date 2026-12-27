@@ -37,6 +37,7 @@ struct SDL_Window; /* Avoid pulling in the full SDL3 headers. */
 #  endif
 #endif
 
+#include <chrono>
 #include <map>
 #include <optional>
 #include <vector>
@@ -99,6 +100,11 @@ struct GHOST_Frame {
   /** Semaphore for acquiring; being signaled when the swap-chain image is ready to be updated. */
   VkSemaphore acquire_semaphore = VK_NULL_HANDLE;
 
+  std::chrono::steady_clock::time_point submit_time{};
+  double input_age_at_submit_ms = -1.0;
+  bool has_pending_latency = false;
+  bool submitted = false;
+
   GHOST_FrameDiscard discard_pile;
 
   void destroy(VkDevice vk_device, const volk::VolkDeviceTable &functions);
@@ -148,6 +154,9 @@ class GHOST_ContextVK : public GHOST_Context {
    * \return  A boolean success indicator.
    */
   GHOST_TSuccess swapBufferRelease() override;
+
+  void setNextFrameInputAgeMs(double input_age_ms) override;
+  bool getSwapchainPerfStats(GHOST_SwapchainPerfStats &r_stats) override;
 
   /**
    * Activates the drawing context of this window.
@@ -295,6 +304,11 @@ class GHOST_ContextVK : public GHOST_Context {
 
   std::vector<VkFence> fence_pile_;
   std::map<VkSwapchainKHR, std::vector<VkFence>> present_fences_;
+
+  double pending_input_age_ms_ = -1.0;
+  GHOST_SwapchainPerfStats perf_stats_{};
+
+  void pollCompletedFrameLatencies();
 
   std::vector<const char *> getPlatformSpecificSurfaceExtensions() const;
   GHOST_TSuccess recreateSwapchain(bool use_hdr_swapchain);

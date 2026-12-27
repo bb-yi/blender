@@ -1366,6 +1366,44 @@ VkPipeline VKShader::ensure_and_get_compute_pipeline(
   return vk_pipeline;
 }
 
+static void normalize_vk_graphics_state(GPUState &state,
+                                        const VKExtensions &extensions,
+                                        const bool has_depth,
+                                        const bool has_stencil,
+                                        const bool has_color)
+{
+  /* OpenGL-only state bits do not affect Vulkan pipelines; clear them so precompiled PSOs
+   * match runtime draws that set DRW_STATE_CLIP_CONTROL_UNIT_RANGE. */
+  state.clip_control = false;
+  state.clip_distances = 0;
+  state.polygon_smooth = false;
+  state.line_smooth = false;
+  if (!has_depth) {
+    state.write_mask &= ~GPU_WRITE_DEPTH;
+    state.depth_test = GPU_DEPTH_NONE;
+  }
+  if (!has_stencil || state.stencil_test == GPU_STENCIL_NONE) {
+    state.write_mask &= ~GPU_WRITE_STENCIL;
+    state.stencil_test = GPU_STENCIL_NONE;
+    state.stencil_op = GPU_STENCIL_OP_NONE;
+  }
+  else if (state.stencil_op == GPU_STENCIL_OP_NONE) {
+    state.stencil_op = uint32_t(
+        GPU_stencil_op_create(GPU_STENCIL_OP_KEEP, GPU_STENCIL_OP_KEEP, GPU_STENCIL_OP_KEEP));
+  }
+  else if (state.stencil_op == GPU_STENCIL_OP_REPLACE) {
+    state.stencil_op = uint32_t(GPU_stencil_op_create(
+        GPU_STENCIL_OP_KEEP, GPU_STENCIL_OP_KEEP, GPU_STENCIL_OP_REPLACE_VALUE));
+  }
+  if (!has_color) {
+    state.write_mask &= ~GPU_WRITE_COLOR;
+    state.blend = GPU_BLEND_NONE;
+  }
+  if (extensions.extended_dynamic_state) {
+    state.invert_facing = false;
+  }
+}
+
 bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_states,
                                          const bool record_base_pipeline)
 {
@@ -1397,7 +1435,6 @@ bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_st
     graphics_info.shaders.vk_fragment_module = fragment_module.vk_shader_module;
     graphics_info.shaders.vk_pipeline_layout = vk_pipeline_layout;
     graphics_info.shaders.vk_topology = vk_topology;
-    graphics_info.shaders.state = pipeline_state.state_;
     graphics_info.shaders.viewport_count = pipeline_state.viewport_count_;
     graphics_info.shaders.specialization_constants.extend(
         pipeline_state.specialization_constants_);
@@ -1406,11 +1443,6 @@ bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_st
                                         TextureTargetFormat::Invalid;
     graphics_info.shaders.max_input_attachment_index = max_input_attachment_index_;
 
-    /* Disable pipeline features that are dynamic to increase cache hits. */
-    if (extensions.extended_dynamic_state) {
-      graphics_info.shaders.state.invert_facing = false;
-    }
-
     graphics_info.fragment_out.depth_attachment_format = to_vk_format(
         pipeline_state.depth_format_);
     graphics_info.fragment_out.stencil_attachment_format = to_vk_format(
@@ -1418,7 +1450,14 @@ bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_st
     for (const TextureTargetFormat color_format : pipeline_state.color_formats_) {
       graphics_info.fragment_out.color_attachment_formats.append(to_vk_format(color_format));
     }
-    graphics_info.fragment_out.state = pipeline_state.state_;
+    GPUState normalized_state = pipeline_state.state_;
+    normalize_vk_graphics_state(normalized_state,
+                                extensions,
+                                graphics_info.shaders.has_depth,
+                                graphics_info.shaders.has_stencil,
+                                !graphics_info.fragment_out.color_attachment_formats.is_empty());
+    graphics_info.shaders.state = normalized_state;
+    graphics_info.fragment_out.state = normalized_state;
     graphics_info.shaders.color_attachment_count = uint32_t(
         graphics_info.fragment_out.color_attachment_formats.size());
 
@@ -1487,20 +1526,20 @@ VkPipeline VKShader::ensure_and_get_graphics_pipeline(
   graphics_info.shaders.has_depth = depth_attachment_format != VK_FORMAT_UNDEFINED;
   graphics_info.shaders.has_stencil = stencil_attachment_format != VK_FORMAT_UNDEFINED;
   graphics_info.shaders.max_input_attachment_index = max_input_attachment_index_;
-  /* Cleanup state to increase cache hits. */
-  if (!graphics_info.shaders.has_stencil || state_manager.state.stencil_test == GPU_STENCIL_NONE) {
-    graphics_info.shaders.state.stencil_test = GPU_STENCIL_NONE;
-    graphics_info.shaders.state.stencil_op = GPU_STENCIL_OP_NONE;
-  }
-  if (extensions.extended_dynamic_state) {
-    graphics_info.shaders.state.invert_facing = false;
-  }
 
   graphics_info.fragment_out.depth_attachment_format = depth_attachment_format;
   graphics_info.fragment_out.stencil_attachment_format = stencil_attachment_format;
   graphics_info.fragment_out.color_attachment_formats.extend(
       framebuffer.color_attachment_formats_get());
-  graphics_info.fragment_out.state = graphics_info.shaders.state;
+
+  GPUState normalized_state = state_manager.state;
+  normalize_vk_graphics_state(normalized_state,
+                              extensions,
+                              graphics_info.shaders.has_depth,
+                              graphics_info.shaders.has_stencil,
+                              !graphics_info.fragment_out.color_attachment_formats.is_empty());
+  graphics_info.shaders.state = normalized_state;
+  graphics_info.fragment_out.state = normalized_state;
   graphics_info.shaders.color_attachment_count = uint32_t(
       graphics_info.fragment_out.color_attachment_formats.size());
 

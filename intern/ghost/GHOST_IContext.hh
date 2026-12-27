@@ -63,6 +63,20 @@ class GHOST_IContext {
    */
   virtual GHOST_TSuccess swapBufferRelease() = 0;
 
+  /**
+   * Pass the age (in ms) of the latest interactive input event consumed by the next frame.
+   * Negative values indicate no new interactive input for this frame.
+   */
+  virtual void setNextFrameInputAgeMs(double /*input_age_ms*/) {}
+
+  /**
+   * Query non-blocking swap-chain wait, queue depth, and Input->GPU latency stats.
+   */
+  virtual bool getSwapchainPerfStats(GHOST_SwapchainPerfStats & /*r_stats*/)
+  {
+    return false;
+  }
+
 #ifdef WITH_VULKAN_BACKEND
   /**
    * Get Vulkan handles for the given context.

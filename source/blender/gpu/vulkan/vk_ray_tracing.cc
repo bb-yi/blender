@@ -9,6 +9,7 @@
 #include "vk_ray_tracing.hh"
 
 #include "GPU_context.hh"
+#include "render_graph/nodes/vk_rt_dispatch_node.hh"
 #include "vk_backend.hh"
 #include <cstdio>
 #include <cstdlib>
@@ -712,13 +713,15 @@ bool VKBottomLevelAS::apply_compaction(VkAccelerationStructureKHR new_as,
   const VkDeviceAddress new_addr = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
       device.vk_handle(), &addr_info);
   if (new_addr == 0) {
-    device.functions.vkDestroyAccelerationStructureKHR(device.vk_handle(), new_as, nullptr);
+    if (new_as != VK_NULL_HANDLE) {
+      VKDiscardPool::discard_pool_get().discard_acceleration_structure(new_as);
+    }
     new_buffer->free();
     return false;
   }
   if (vk_acceleration_structure_ != VK_NULL_HANDLE) {
-    device.functions.vkDestroyAccelerationStructureKHR(
-        device.vk_handle(), vk_acceleration_structure_, nullptr);
+    VKDiscardPool::discard_pool_get().discard_acceleration_structure(vk_acceleration_structure_);
+    vk_acceleration_structure_ = VK_NULL_HANDLE;
   }
   if (buffer_->is_allocated()) {
     buffer_->free();
@@ -738,11 +741,12 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
 {
   using namespace blender;
   using namespace blender::gpu;
-  if (blases.is_empty() || VKContext::get() == nullptr) {
+  VKContext *context = VKContext::get();
+  if (blases.is_empty() || context == nullptr) {
     return;
   }
   VKDevice &device = VKBackend::get().device;
-  if (device.functions.vkCreateQueryPool == nullptr ||
+  if (device.submission_failed() || device.functions.vkCreateQueryPool == nullptr ||
       device.functions.vkDestroyQueryPool == nullptr ||
       device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR == nullptr ||
       device.functions.vkCmdCopyAccelerationStructureKHR == nullptr)
@@ -761,18 +765,6 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
     return;
   }
 
-  GPU_finish();
-
-  VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-  pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-  pool_info.queueFamilyIndex = device.queue_family_get();
-  VkCommandPool cmd_pool = VK_NULL_HANDLE;
-  if (device.functions.vkCreateCommandPool(device.vk_handle(), &pool_info, nullptr, &cmd_pool) !=
-      VK_SUCCESS)
-  {
-    return;
-  }
-
   VkQueryPoolCreateInfo qp_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qp_info.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
   qp_info.queryCount = uint32_t(candidates.size());
@@ -780,62 +772,62 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
   if (device.functions.vkCreateQueryPool(device.vk_handle(), &qp_info, nullptr, &query_pool) !=
       VK_SUCCESS)
   {
-    device.functions.vkDestroyCommandPool(device.vk_handle(), cmd_pool, nullptr);
     return;
   }
 
-  auto submit_and_wait = [&](auto record_fn) -> bool {
-    VkCommandBufferAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    alloc_info.commandPool = cmd_pool;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (device.functions.vkAllocateCommandBuffers(device.vk_handle(), &alloc_info, &cmd) !=
-        VK_SUCCESS)
-    {
-      return false;
-    }
-    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    device.functions.vkBeginCommandBuffer(cmd, &begin_info);
-    record_fn(cmd);
-    device.functions.vkEndCommandBuffer(cmd);
-
-    VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fence = VK_NULL_HANDLE;
-    device.functions.vkCreateFence(device.vk_handle(), &fence_info, nullptr, &fence);
-    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &cmd;
-    VkResult res = VK_SUCCESS;
-    {
-      std::scoped_lock lock(device.queue_mutex_get());
-      res = device.functions.vkQueueSubmit(device.queue_get(), 1, &submit_info, fence);
-    }
-    if (res == VK_SUCCESS) {
-      res = device.functions.vkWaitForFences(
-          device.vk_handle(), 1, &fence, VK_TRUE, uint64_t(60) * 1000 * 1000 * 1000);
-    }
-    device.functions.vkDestroyFence(device.vk_handle(), fence, nullptr);
-    device.functions.vkFreeCommandBuffers(device.vk_handle(), cmd_pool, 1, &cmd);
-    return res == VK_SUCCESS;
+  struct CompactQueryPayload {
+    VkQueryPool query_pool = VK_NULL_HANDLE;
+    Vector<VkAccelerationStructureKHR> handles;
   };
+  auto *query_payload = new CompactQueryPayload();
+  query_payload->query_pool = query_pool;
+  query_payload->handles.reserve(candidates.size());
 
-  Vector<VkAccelerationStructureKHR> handles(candidates.size());
-  for (const int i : candidates.index_range()) {
-    handles[i] = candidates[i]->vk_acceleration_structure();
+  render_graph::VKResourceAccessInfo query_access;
+  query_access.buffers.reserve(candidates.size());
+  for (VKBottomLevelAS *blas : candidates) {
+    query_payload->handles.append(blas->vk_acceleration_structure());
+    query_access.buffers.append({blas->vk_buffer(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR});
   }
 
-  const bool queried = submit_and_wait([&](VkCommandBuffer cmd) {
-    device.functions.vkCmdResetQueryPool(cmd, query_pool, 0, uint32_t(handles.size()));
-    device.functions.vkCmdWriteAccelerationStructuresPropertiesKHR(
-        cmd,
-        uint32_t(handles.size()),
-        handles.data(),
-        VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-        query_pool,
-        0);
-  });
+  context->rendering_end();
+  {
+    render_graph::VKRTDispatchNode::CreateInfo ci(query_access);
+    ci.rt_node.user_data = query_payload;
+    ci.rt_node.free_fn = [](void *data) { delete static_cast<CompactQueryPayload *>(data); };
+    ci.rt_node.record_fn = [](VkCommandBuffer vk_cmd, void *data) {
+      const auto *p = static_cast<const CompactQueryPayload *>(data);
+      const VolkDeviceTable &funcs = VKBackend::get().device.functions;
+      VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+      funcs.vkCmdPipelineBarrier(vk_cmd,
+                                 VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                 VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                 0,
+                                 1,
+                                 &barrier,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr);
+      funcs.vkCmdResetQueryPool(vk_cmd, p->query_pool, 0, uint32_t(p->handles.size()));
+      funcs.vkCmdWriteAccelerationStructuresPropertiesKHR(
+          vk_cmd,
+          uint32_t(p->handles.size()),
+          p->handles.data(),
+          VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+          p->query_pool,
+          0);
+    };
+    context->render_graph().add_node(ci);
+  }
+
+  /* Submit only the active render graph and wait on its timeline rather than draining the
+   * entire GPU via GPU_finish(). */
+  const TimelineValue query_timeline = context->flush_render_graph(
+      RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
+  const bool queried = query_timeline != 0 && device.wait_for_timeline(query_timeline);
 
   Vector<VkDeviceSize> compacted_sizes(candidates.size(), 0);
   if (queried) {
@@ -849,7 +841,10 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
         sizeof(VkDeviceSize),
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
   }
-  device.functions.vkDestroyQueryPool(device.vk_handle(), query_pool, nullptr);
+  VKDiscardPool::discard_pool_get().discard_query_pool(query_pool);
+  if (!queried) {
+    return;
+  }
 
   struct PendingCompact {
     VKBottomLevelAS *blas;
@@ -900,31 +895,85 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
   uint64_t before_bytes = 0;
   uint64_t after_bytes = 0;
   if (!pending.is_empty()) {
-    const bool copied = submit_and_wait([&](VkCommandBuffer cmd) {
-      for (const PendingCompact &item : pending) {
-        VkCopyAccelerationStructureInfoKHR copy_info = {
-            VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
-        copy_info.src = item.blas->vk_acceleration_structure();
-        copy_info.dst = item.new_as;
-        copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-        device.functions.vkCmdCopyAccelerationStructureKHR(cmd, &copy_info);
-      }
-    });
+    struct CompactCopyPayload {
+      Vector<VkCopyAccelerationStructureInfoKHR> copies;
+    };
+    auto *copy_payload = new CompactCopyPayload();
+    copy_payload->copies.reserve(pending.size());
+
+    render_graph::VKResourceAccessInfo copy_access;
+    copy_access.buffers.reserve(pending.size() * 2);
+    for (const PendingCompact &item : pending) {
+      VkCopyAccelerationStructureInfoKHR copy_info = {
+          VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+      copy_info.src = item.blas->vk_acceleration_structure();
+      copy_info.dst = item.new_as;
+      copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+      copy_payload->copies.append(copy_info);
+
+      copy_access.buffers.append(
+          {item.blas->vk_buffer(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR});
+      copy_access.buffers.append(
+          {item.new_buffer->resource(),
+           VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_WRITE_BIT});
+    }
+
+    context->rendering_end();
+    {
+      render_graph::VKRTDispatchNode::CreateInfo ci(copy_access);
+      ci.rt_node.user_data = copy_payload;
+      ci.rt_node.free_fn = [](void *data) { delete static_cast<CompactCopyPayload *>(data); };
+      ci.rt_node.record_fn = [](VkCommandBuffer vk_cmd, void *data) {
+        const auto *p = static_cast<const CompactCopyPayload *>(data);
+        const VolkDeviceTable &funcs = VKBackend::get().device.functions;
+        VkMemoryBarrier pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        pre_barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        pre_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        funcs.vkCmdPipelineBarrier(vk_cmd,
+                                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                   0,
+                                   1,
+                                   &pre_barrier,
+                                   0,
+                                   nullptr,
+                                   0,
+                                   nullptr);
+        for (const VkCopyAccelerationStructureInfoKHR &copy_info : p->copies) {
+          funcs.vkCmdCopyAccelerationStructureKHR(vk_cmd, &copy_info);
+        }
+        VkMemoryBarrier post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        post_barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        post_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        funcs.vkCmdPipelineBarrier(vk_cmd,
+                                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                   VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                       VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0,
+                                   1,
+                                   &post_barrier,
+                                   0,
+                                   nullptr,
+                                   0,
+                                   nullptr);
+      };
+      context->render_graph().add_node(ci);
+    }
+
     for (PendingCompact &item : pending) {
-      if (copied && item.blas->apply_compaction(item.new_as, std::move(item.new_buffer))) {
+      if (item.blas->apply_compaction(item.new_as, std::move(item.new_buffer))) {
         before_bytes += item.old_size;
         after_bytes += item.new_size;
       }
       else {
-        device.functions.vkDestroyAccelerationStructureKHR(
-            device.vk_handle(), item.new_as, nullptr);
+        VKDiscardPool::discard_pool_get().discard_acceleration_structure(item.new_as);
         if (item.new_buffer) {
           item.new_buffer->free();
         }
       }
     }
   }
-  device.functions.vkDestroyCommandPool(device.vk_handle(), cmd_pool, nullptr);
 
   if (std::getenv("EEVEE_PT_DEBUG_RESET") && before_bytes > 0) {
     printf("PTDBG blas_compact count=%d before_MB=%.1f after_MB=%.1f saved_MB=%.1f\n",

@@ -35,6 +35,7 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
+#include "BLI_time.hh"
 #include "BLI_timer.hh"
 
 #include "BKE_context.hh"
@@ -6076,6 +6077,21 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
 {
   if (G.f & G_FLAG_EVENT_SIMULATE) [[unlikely]] {
     return;
+  }
+
+  switch (type) {
+    case GHOST_kEventCursorMove:
+    case GHOST_kEventTrackpad:
+    case GHOST_kEventWheel:
+    case GHOST_kEventButtonDown:
+    case GHOST_kEventButtonUp:
+    case GHOST_kEventKeyDown:
+    case GHOST_kEventNDOFMotion:
+      win->runtime->perf_last_input_time = BLI_time_now_seconds();
+      win->runtime->perf_has_new_input = true;
+      break;
+    default:
+      break;
   }
 
   /**

@@ -630,8 +630,24 @@ void VKCommandBuilder::send_pipeline_barriers(VKCommandBufferInterface &command_
 
   Span<VkBufferMemoryBarrier> buffer_barriers = vk_buffer_memory_barriers_.as_span().slice(
       barrier.buffer_memory_barriers);
-  Span<VkImageMemoryBarrier> image_barriers = vk_image_memory_barriers_.as_span().slice(
-      barrier.image_memory_barriers);
+  MutableSpan<VkImageMemoryBarrier> image_barriers =
+      vk_image_memory_barriers_.as_mutable_span().slice(barrier.image_memory_barriers);
+
+  if (!within_rendering && command_buffer.use_transfer_write_to_read_barrier_workaround) {
+    bool needs_transfer_read_fix = false;
+    for (VkImageMemoryBarrier &image_barrier : image_barriers) {
+      if ((image_barrier.srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 &&
+          (image_barrier.dstAccessMask & VK_ACCESS_TRANSFER_READ_BIT) != 0)
+      {
+        image_barrier.dstAccessMask |= VK_ACCESS_MEMORY_READ_BIT;
+        needs_transfer_read_fix = true;
+      }
+    }
+    if (needs_transfer_read_fix) {
+      dst_stage_mask = (dst_stage_mask & VK_PIPELINE_STAGE_HOST_BIT) |
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+  }
 
   command_buffer.pipeline_barrier(src_stage_mask,
                                   dst_stage_mask,

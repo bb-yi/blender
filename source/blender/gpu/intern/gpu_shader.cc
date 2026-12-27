@@ -10,10 +10,12 @@
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_string.hh"
+#include "BLI_time.hh"
 
 #include "CLG_log.h"
 
 #include "GPU_capabilities.hh"
+#include "GPU_compile_telemetry.hh"
 #include "GPU_debug.hh"
 #include "GPU_matrix.hh"
 #include "GPU_platform.hh"
@@ -228,7 +230,14 @@ gpu::Shader *GPU_shader_create_from_info(const GPUShaderCreateInfo *_info)
 {
   using namespace blender::gpu::shader;
   const ShaderCreateInfo &info = *reinterpret_cast<const ShaderCreateInfo *>(_info);
-  return GPUBackend::get()->get_compiler()->compile(info, false);
+  const double start_time = BLI_time_now_seconds();
+  gpu::Shader *shader = GPUBackend::get()->get_compiler()->compile(info, false);
+  const double compile_ms = (BLI_time_now_seconds() - start_time) * 1000.0;
+  if (!gpu::compile_telemetry::is_material_shader_name(info.name_.c_str())) {
+    gpu::compile_telemetry::record_engine_compile(
+        info.name_.c_str(), "Shader", compile_ms, false);
+  }
+  return shader;
 }
 
 std::string GPU_shader_preprocess_source(StringRefNull original,
@@ -329,6 +338,11 @@ AsyncCompilationHandle GPU_shader_async_compilation(const GPUShaderCreateInfo *i
 bool GPU_shader_async_compilation_is_ready(AsyncCompilationHandle handle)
 {
   return GPUBackend::get()->get_compiler()->async_compilation_is_ready(handle);
+}
+
+double GPU_shader_async_compilation_time_ms(AsyncCompilationHandle handle)
+{
+  return GPUBackend::get()->get_compiler()->async_compilation_time_ms(handle);
 }
 
 gpu::Shader *GPU_shader_async_compilation_finalize(AsyncCompilationHandle &handle)
@@ -1099,12 +1113,21 @@ AsyncCompilationHandle ShaderCompiler::enqueue(AsyncCompilation *compilation,
   async_compilations_.add(handle, compilation);
 
   if (compilation_worker_) {
+    gpu::compile_telemetry::active_compile_begin();
     compilation->work = std::make_unique<ParallelWork>(ParallelWork{this, compilation});
     compilation->work->id = compilation_worker_->push_work(compilation->work.get(),
                                                            to_work_priority(priority));
   }
   else {
+    const double start_time = BLI_time_now_seconds();
     compilation->shader = compile(*compilation->info, false);
+    compilation->worker_compile_ms = (BLI_time_now_seconds() - start_time) * 1000.0;
+    if (compilation->info &&
+        !gpu::compile_telemetry::is_material_shader_name(compilation->info->name_.c_str()))
+    {
+      gpu::compile_telemetry::record_engine_compile(
+          compilation->info->name_.c_str(), "Shader", compilation->worker_compile_ms, false);
+    }
     compilation->is_ready = true;
   }
 
@@ -1140,6 +1163,7 @@ void ShaderCompiler::async_compilation_cancel(AsyncCompilationHandle &handle)
 
     AsyncCompilation *compilation = async_compilations_.pop(handle);
     if (compilation_worker_ && compilation_worker_->cancel_work(compilation->work->id)) {
+      gpu::compile_telemetry::active_compile_end();
       compilation->is_ready = true;
     }
 
@@ -1165,6 +1189,16 @@ bool ShaderCompiler::async_compilation_is_ready(AsyncCompilationHandle handle, b
     compilation_finished_notification_.wait(lock, [&]() { return compilation->is_ready == true; });
   }
   return compilation->is_ready;
+}
+
+double ShaderCompiler::async_compilation_time_ms(AsyncCompilationHandle handle)
+{
+  std::unique_lock lock(mutex_);
+  AsyncCompilation **ptr = async_compilations_.lookup_ptr(handle);
+  if (ptr == nullptr || *ptr == nullptr) {
+    return 0.0;
+  }
+  return (*ptr)->worker_compile_ms;
 }
 
 Shader *ShaderCompiler::async_compilation_finalize(AsyncCompilationHandle &handle)
@@ -1221,6 +1255,7 @@ void ShaderCompiler::do_work(ParallelWork &work)
   AsyncCompilation *compilation = work.compilation;
 
   /* Compile */
+  const double compile_start = BLI_time_now_seconds();
   if (compilation->pipeline_compile) {
     compilation->pipeline_compile(compilation->pipeline_data);
   }
@@ -1230,6 +1265,15 @@ void ShaderCompiler::do_work(ParallelWork &work)
   else {
     specialize_shader(*compilation->specialization);
   }
+  compilation->worker_compile_ms = (BLI_time_now_seconds() - compile_start) * 1000.0;
+  if (!compilation->pipeline_compile && !compilation->is_specialization() &&
+      compilation->info != nullptr &&
+      !gpu::compile_telemetry::is_material_shader_name(compilation->info->name_.c_str()))
+  {
+    gpu::compile_telemetry::record_engine_compile(
+        compilation->info->name_.c_str(), "Shader", compilation->worker_compile_ms, true);
+  }
+  gpu::compile_telemetry::active_compile_end();
 
   {
     std::unique_lock lock(mutex_);

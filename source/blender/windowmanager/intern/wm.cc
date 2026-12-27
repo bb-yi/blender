@@ -24,6 +24,7 @@
 #include "BLI_ghash.hh"
 #include "BLI_listbase.hh"
 #include "BLI_string_utf8.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "BLT_translation.hh"
@@ -36,6 +37,7 @@
 #include "BKE_lib_query.hh"
 #include "BKE_main.hh"
 #include "BKE_report.hh"
+#include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
 #include "BKE_workspace.hh"
 
@@ -632,6 +634,19 @@ void WM_main(bContext *C)
   wm_event_do_refresh_wm_and_depsgraph(C);
 
   while (true) {
+    const double loop_start = BLI_time_now_seconds();
+    wmWindowManager *wm_before = CTX_wm_manager(C);
+    Scene *scene_before = (wm_before && wm_before->runtime && wm_before->runtime->winactive) ?
+                              WM_window_get_active_scene(wm_before->runtime->winactive) :
+                              nullptr;
+    double eval_before = 0.0, py_before = 0.0;
+    int cb_before = 0;
+    bool has_before = false;
+    if (scene_before && scene_before->runtime) {
+      scene_before->runtime->eevee_performance.scene_update_peek(
+          eval_before, py_before, cb_before);
+      has_before = true;
+    }
 
     /* Get events from ghost, handle window events, add to window queues. */
     wm_window_events_process(C);
@@ -641,6 +656,30 @@ void WM_main(bContext *C)
 
     /* Events have left notes about changes, we handle and cache it. */
     wm_event_do_notifiers(C);
+
+    const double input_total_ms = (BLI_time_now_seconds() - loop_start) * 1000.0;
+    /* Re-fetch from context: event handlers/notifiers may destroy Main/WM/Window/Scene. */
+    wmWindowManager *wm_after = CTX_wm_manager(C);
+    wmWindow *win_after = (wm_after && wm_after->runtime) ? wm_after->runtime->winactive : nullptr;
+    if (win_after && win_after->runtime) {
+      Scene *scene_after = WM_window_get_active_scene(win_after);
+      double scene_update_ms = 0.0;
+      if (scene_after && scene_after->runtime) {
+        double eval_after = 0.0, py_after = 0.0;
+        int cb_after = 0;
+        scene_after->runtime->eevee_performance.scene_update_peek(
+            eval_after, py_after, cb_after);
+        if (has_before && scene_after == scene_before && eval_after >= eval_before &&
+            py_after >= py_before)
+        {
+          scene_update_ms = (eval_after - eval_before) + (py_after - py_before);
+        }
+        else {
+          scene_update_ms = std::max(0.0, eval_after + py_after);
+        }
+      }
+      win_after->runtime->perf_last_input_ops_ms = std::max(0.0, input_total_ms - scene_update_ms);
+    }
 
     /* Execute cached changes draw. */
     wm_draw_update(C);

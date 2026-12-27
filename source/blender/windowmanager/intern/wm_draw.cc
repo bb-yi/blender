@@ -8,6 +8,8 @@
  * Handle OpenGL buffers for windowing, also paint cursor.
  */
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -28,14 +30,17 @@
 #include "BLI_math_vector_c.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_rect.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
 #include "BKE_image.hh"
 #include "BKE_layer.hh"
 #include "BKE_scene.hh"
+#include "BKE_scene_runtime.hh"
 #include "BKE_screen.hh"
 
+#include "GHOST_IContext.hh"
 #include "GHOST_ISystem.hh"
 #include "GHOST_IWindow.hh"
 #include "GHOST_Rect.hh"
@@ -1097,22 +1102,30 @@ static void wm_draw_area_offscreen(bContext *C, wmWindow *win, ScrArea *area, bo
 static void wm_draw_window_offscreen(bContext *C, wmWindow *win, bool stereo)
 {
   bScreen *screen = WM_window_get_active_screen(win);
+  double other_ui_ms = 0.0;
 
   /* Draw screen areas into their own frame buffer. Status bar and spreadsheet is drawn
    * last, because mesh and memory usage statistics are affected by drawing of other
    * editors like the 3D viewport. */
   ED_screen_areas_iter (win, screen, area) {
     if (!ELEM(area->spacetype, SPACE_STATUSBAR, SPACE_SPREADSHEET)) {
+      const double t0 = BLI_time_now_seconds();
       wm_draw_area_offscreen(C, win, area, stereo);
+      if (area->spacetype != SPACE_VIEW3D) {
+        other_ui_ms += (BLI_time_now_seconds() - t0) * 1000.0;
+      }
     }
   }
   ED_screen_areas_iter (win, screen, area) {
     if (ELEM(area->spacetype, SPACE_STATUSBAR, SPACE_SPREADSHEET)) {
+      const double t0 = BLI_time_now_seconds();
       wm_draw_area_offscreen(C, win, area, stereo);
+      other_ui_ms += (BLI_time_now_seconds() - t0) * 1000.0;
     }
   }
 
   /* Draw menus into their own frame-buffer. */
+  const double menu_t0 = BLI_time_now_seconds();
   for (ARegion &region : screen->regionbase) {
     if (!region.runtime->visible) {
       continue;
@@ -1140,6 +1153,8 @@ static void wm_draw_window_offscreen(bContext *C, wmWindow *win, bool stereo)
     region.runtime->do_draw = 0;
     CTX_wm_region_popup_set(C, nullptr);
   }
+  other_ui_ms += (BLI_time_now_seconds() - menu_t0) * 1000.0;
+  win->runtime->perf_last_other_ui_cpu_ms = other_ui_ms;
 }
 
 static void wm_draw_window_onscreen(bContext *C, wmWindow *win, int view)
@@ -1794,8 +1809,107 @@ void wm_draw_update(bContext *C)
       wm_draw_window(C, &win);
       wm_draw_update_clear_window(C, &win);
 
+      GHOST_IWindow *ghost_win = static_cast<GHOST_IWindow *>(win.runtime->ghostwin);
+      GHOST_IContext *ghost_ctx = ghost_win ? ghost_win->getDrawingContext() : nullptr;
+      const bool had_new_input = win.runtime->perf_has_new_input;
+      if (ghost_ctx != nullptr) {
+        const double input_age_ms = had_new_input ?
+                                        std::max(0.0,
+                                                 (BLI_time_now_seconds() -
+                                                  win.runtime->perf_last_input_time) *
+                                                     1000.0) :
+                                        -1.0;
+        ghost_ctx->setNextFrameInputAgeMs(input_age_ms);
+      }
+      win.runtime->perf_has_new_input = false;
+      win.runtime->perf_had_input_this_frame = had_new_input;
+
       wm_window_swap_buffer_release(&win);
       PRF_frame_mark_end("Window Drawing"_ustr);
+
+      /* Publish true Present-to-Present pacing, non-draw CPU stages, and Vulkan queue stats. */
+      Scene *scene = WM_window_get_active_scene(&win);
+      if (scene != nullptr && scene->runtime != nullptr) {
+        const double now = BLI_time_now_seconds();
+        const double interval_ms = (win.runtime->perf_prev_present_time > 0.0) ?
+                                       (now - win.runtime->perf_prev_present_time) * 1000.0 :
+                                       0.0;
+        win.runtime->perf_prev_present_time = now;
+
+        bke::ViewportFrameTiming timing;
+        timing.frame_interval_ms = interval_ms;
+        /* Idle guard: ignore long pauses (> 500 ms) so FPS and P95 reflect real rendering. */
+        if (interval_ms > 0.1 && interval_ms <= 500.0) {
+          win.runtime->perf_frame_intervals_ms[win.runtime->perf_frame_interval_cursor] =
+              interval_ms;
+          win.runtime->perf_frame_interval_cursor =
+              (win.runtime->perf_frame_interval_cursor + 1) % 60;
+          if (win.runtime->perf_frame_interval_count < 60) {
+            win.runtime->perf_frame_interval_count++;
+          }
+        }
+        if (win.runtime->perf_frame_interval_count > 0) {
+          double sorted[60];
+          double sum = 0.0;
+          const int count = win.runtime->perf_frame_interval_count;
+          for (int i = 0; i < count; i++) {
+            const double v = win.runtime->perf_frame_intervals_ms[i];
+            sorted[i] = v;
+            sum += v;
+          }
+          std::sort(sorted, sorted + count);
+          timing.avg_frame_interval_ms = sum / double(count);
+          const int p95_idx = std::min(count - 1, int(std::ceil(double(count) * 0.95)) - 1);
+          timing.p95_frame_interval_ms = sorted[std::max(0, p95_idx)];
+          if (timing.avg_frame_interval_ms > 0.01) {
+            timing.real_fps = 1000.0 / timing.avg_frame_interval_ms;
+          }
+        }
+
+        double eval_ms = 0.0;
+        double py_ms = 0.0;
+        int py_runs = 0;
+        scene->runtime->eevee_performance.scene_update_consume(eval_ms, py_ms, py_runs);
+        timing.input_ops_ms = win.runtime->perf_last_input_ops_ms;
+        timing.depsgraph_eval_ms = eval_ms;
+        timing.python_handlers_ms = py_ms;
+        timing.python_handler_count = py_runs;
+        timing.other_ui_cpu_ms = win.runtime->perf_last_other_ui_cpu_ms;
+
+        bool is_nav = had_new_input;
+        if (bScreen *scr = WM_window_get_active_screen(&win)) {
+          for (ScrArea &area : scr->areabase) {
+            if (area.spacetype != SPACE_VIEW3D) {
+              continue;
+            }
+            for (ARegion &region : area.regionbase) {
+              if (region.regiontype == RGN_TYPE_WINDOW && region.regiondata != nullptr) {
+                const RegionView3D *rv3d = static_cast<const RegionView3D *>(region.regiondata);
+                if (rv3d->rflag & RV3D_NAVIGATING) {
+                  is_nav = true;
+                }
+              }
+            }
+          }
+        }
+        timing.is_navigating = is_nav;
+
+        if (ghost_ctx != nullptr) {
+          GHOST_SwapchainPerfStats sw_stats;
+          if (ghost_ctx->getSwapchainPerfStats(sw_stats)) {
+            timing.fence_wait_ms = sw_stats.fence_wait_ms;
+            timing.acquire_wait_ms = sw_stats.acquire_wait_ms;
+            timing.present_call_ms = sw_stats.present_call_ms;
+            timing.in_flight_frames = sw_stats.in_flight_frames;
+            timing.swapchain_image_count = sw_stats.swapchain_image_count;
+            timing.has_hand_latency = sw_stats.has_hand_latency;
+            timing.hand_latency_ms = sw_stats.last_hand_latency_ms;
+            timing.has_swapchain_stats = true;
+          }
+        }
+
+        scene->runtime->eevee_performance.window_frame_publish(timing);
+      }
     }
   }
 

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -89,14 +90,51 @@ struct SceneEeveePerformanceNode {
   std::vector<SceneEeveePerformanceNode> children;
 };
 
+struct ViewportFrameTiming {
+  /* True end-to-end window pacing (Present -> Present). */
+  double frame_interval_ms = 0.0;
+  double avg_frame_interval_ms = 0.0;
+  double p95_frame_interval_ms = 0.0;
+  double real_fps = 0.0;
+
+  /* True hand latency (Input -> GPU Done). */
+  double hand_latency_ms = 0.0;
+  bool has_hand_latency = false;
+  bool is_navigating = false;
+
+  /* Non-draw CPU stages (exact wall time). */
+  double input_ops_ms = 0.0;
+  double depsgraph_eval_ms = 0.0;
+  double python_handlers_ms = 0.0;
+  int python_handler_count = 0;
+  double other_ui_cpu_ms = 0.0;
+
+  /* Cross-engine Viewport GPU breakdown (Vulkan timestamps). */
+  double total_viewport_gpu_ms = 0.0;
+  double eevee_gpu_ms = 0.0;
+  double overlay_gpu_ms = 0.0;
+  double compositor_gpu_ms = 0.0;
+  double gpencil_gpu_ms = 0.0;
+  bool has_cross_engine_gpu = false;
+
+  /* Vulkan queue backpressure. */
+  double fence_wait_ms = 0.0;
+  double acquire_wait_ms = 0.0;
+  double present_call_ms = 0.0;
+  int in_flight_frames = 0;
+  int swapchain_image_count = 0;
+  bool has_swapchain_stats = false;
+
+  /* Auto bottleneck classification. */
+  std::string bottleneck;
+};
+
 struct SceneEeveePerformanceSnapshot {
-  std::string schema = "eevee.performance.v2";
+  std::string schema = "eevee.performance.v3";
   std::string id;
   std::string kind;
   std::string mode;
   std::string status;
-  std::string timing_domain = "CPU wall time";
-  std::string timing_scope;
   std::string source_label;
   uint64_t source_id = 0;
   uint64_t capture_seq = 0;
@@ -125,12 +163,12 @@ struct SceneEeveePerformanceSnapshot {
   int pt_spp = 1;
   double draw_sync_ms = 0.0;
   double draw_submission_ms = 0.0;
-  /* CPU spent finalizing telemetry history/scope accounting after the measured draw boundary.
-   * Report formatting, snapshot publication, viewport unbind and later UI drawing are excluded. */
+  /* CPU spent finalizing telemetry history/scope accounting after the measured draw boundary. */
   double profiler_accounting_ms = 0.0;
   double instance_init_ms = 0.0;
   int64_t readback_count = 0;
   int64_t readback_bytes = 0;
+  ViewportFrameTiming frame_timing;
   SceneEeveePerformanceNode root;
   std::string summary;
   std::string report;
@@ -169,7 +207,110 @@ struct SceneEeveePerformanceRuntime {
   };
   std::vector<FinalFrame> final_frames;
 
+  ViewportFrameTiming latest_window_timing;
+  std::shared_ptr<const SceneEeveePerformanceSnapshot> last_nav_snapshot;
+  double pending_eval_ms = 0.0;
+  double pending_python_handlers_ms = 0.0;
+  int pending_python_handler_count = 0;
+
  public:
+  void scene_update_accumulate(double eval_ms, double python_handlers_ms, int handler_runs)
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    pending_eval_ms += std::max(0.0, eval_ms);
+    pending_python_handlers_ms += std::max(0.0, python_handlers_ms);
+    pending_python_handler_count += std::max(0, handler_runs);
+  }
+
+  void scene_update_peek(double &r_eval_ms, double &r_python_handlers_ms, int &r_handler_runs) const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    r_eval_ms = pending_eval_ms;
+    r_python_handlers_ms = pending_python_handlers_ms;
+    r_handler_runs = pending_python_handler_count;
+  }
+
+  void scene_update_consume(double &r_eval_ms, double &r_python_handlers_ms, int &r_handler_runs)
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    r_eval_ms = pending_eval_ms;
+    r_python_handlers_ms = pending_python_handlers_ms;
+    r_handler_runs = pending_python_handler_count;
+    pending_eval_ms = 0.0;
+    pending_python_handlers_ms = 0.0;
+    pending_python_handler_count = 0;
+  }
+
+  void window_frame_publish(const ViewportFrameTiming &timing)
+  {
+    auto smooth = [](double &dst, const double sample) {
+      constexpr double alpha = 0.25;
+      if (dst <= 0.0 || sample <= 0.0) {
+        dst = (sample > 0.0) ? sample : dst * (1.0 - alpha);
+      }
+      else {
+        dst = dst * (1.0 - alpha) + sample * alpha;
+      }
+      if (dst < 0.005) {
+        dst = 0.0;
+      }
+    };
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    latest_window_timing.frame_interval_ms = timing.frame_interval_ms;
+    latest_window_timing.avg_frame_interval_ms = timing.avg_frame_interval_ms;
+    latest_window_timing.p95_frame_interval_ms = timing.p95_frame_interval_ms;
+    latest_window_timing.real_fps = timing.real_fps;
+    latest_window_timing.has_hand_latency = timing.has_hand_latency;
+    if (timing.has_hand_latency) {
+      latest_window_timing.hand_latency_ms = timing.hand_latency_ms;
+    }
+    latest_window_timing.is_navigating = timing.is_navigating;
+    smooth(latest_window_timing.input_ops_ms, timing.input_ops_ms);
+    if (timing.depsgraph_eval_ms > 0.0) {
+      latest_window_timing.depsgraph_eval_ms = timing.depsgraph_eval_ms;
+    }
+    else {
+      smooth(latest_window_timing.depsgraph_eval_ms, 0.0);
+    }
+    if (timing.python_handlers_ms > 0.0) {
+      latest_window_timing.python_handlers_ms = timing.python_handlers_ms;
+      latest_window_timing.python_handler_count = timing.python_handler_count;
+    }
+    else {
+      smooth(latest_window_timing.python_handlers_ms, 0.0);
+      if (latest_window_timing.python_handlers_ms == 0.0) {
+        latest_window_timing.python_handler_count = 0;
+      }
+    }
+    smooth(latest_window_timing.other_ui_cpu_ms, timing.other_ui_cpu_ms);
+    smooth(latest_window_timing.fence_wait_ms, timing.fence_wait_ms);
+    smooth(latest_window_timing.acquire_wait_ms, timing.acquire_wait_ms);
+    smooth(latest_window_timing.present_call_ms, timing.present_call_ms);
+    latest_window_timing.in_flight_frames = timing.in_flight_frames;
+    latest_window_timing.swapchain_image_count = timing.swapchain_image_count;
+    latest_window_timing.has_swapchain_stats = timing.has_swapchain_stats;
+  }
+
+  ViewportFrameTiming window_timing_get() const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    return latest_window_timing;
+  }
+
+  void nav_snapshot_publish(std::shared_ptr<const SceneEeveePerformanceSnapshot> snapshot)
+  {
+    if (!snapshot) {
+      return;
+    }
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    last_nav_snapshot = std::move(snapshot);
+  }
+
+  std::shared_ptr<const SceneEeveePerformanceSnapshot> nav_snapshot_get() const
+  {
+    std::lock_guard<Mutex> lock(snapshot_mutex);
+    return last_nav_snapshot;
+  }
   uint64_t frame_complete(int number, uint64_t sequence, uint64_t previous_run,
                           const EeveeFrameTiming &timing);
   void frame_saved(uint64_t run, double save_ms);

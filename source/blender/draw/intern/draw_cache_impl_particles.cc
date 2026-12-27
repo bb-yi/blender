@@ -18,6 +18,7 @@
 
 #include "BLI_alloca.hh"
 #include "BLI_math_color_c.hh"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_offset_indices.hh"
 #include "BLI_string_utf8.hh"
@@ -29,6 +30,7 @@
 #include "DNA_modifier_types.h"
 #include "DNA_particle_types.h"
 
+#include "BKE_curves.hh"
 #include "BKE_customdata.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_legacy_convert.hh"
@@ -47,6 +49,7 @@
 
 #include "draw_attributes.hh"
 #include "draw_cache_impl.hh" /* own include */
+#include "draw_common.hh"
 #include "draw_hair_private.hh"
 
 namespace blender::draw {
@@ -1546,8 +1549,14 @@ void CurvesEvalCache::ensure_common(ParticleDrawSource &src)
 }
 
 /* Copied from cycles. */
-static float hair_shape_radius(float shape, float root, float tip, float time)
+static float hair_shape_radius(const ParticleSettings &part, float time, bool last)
 {
+  if (last && (part.shape_flag & PART_SHAPE_CLOSE_TIP)) {
+    return 0.0f;
+  }
+  const float shape = part.shape;
+  const float root = part.rad_root * part.rad_scale * 0.5f;
+  const float tip = part.rad_tip * part.rad_scale * 0.5f;
   BLI_assert(time >= 0.0f);
   BLI_assert(time <= 1.0f);
   float radius = 1.0f - time;
@@ -1558,6 +1567,54 @@ static float hair_shape_radius(float shape, float root, float tip, float time)
     radius = powf(radius, 1.0f / (1.0f - shape));
   }
   return (radius * (root - tip)) + tip;
+}
+
+bke::CurvesGeometry hair_particle_curves(const Scene &scene,
+                                         Object *object,
+                                         ParticleSystem *psys,
+                                         ModifierData *md)
+{
+  drw_particle_update_ptcache(object, psys);
+  ParticleDrawSource src = drw_particle_get_hair_source(
+      object, psys, md, nullptr, scene.r.hair_subdiv);
+  ParticleSpans paths = src.particles_get();
+  /* Hidden or degenerate paths cannot be represented as zero-length Curves. */
+  int points_num = 0;
+  int curves_num = 0;
+  paths.foreach_strand([&](Span<ParticleCacheKey> strand) {
+    if (strand.size() >= 2) {
+      points_num += strand.size();
+      curves_num++;
+    }
+  });
+  if (curves_num == 0) {
+    return {};
+  }
+
+  bke::CurvesGeometry curves(points_num, curves_num);
+  curves.fill_curve_types(src.resolution() > 1 ? CURVE_TYPE_CATMULL_ROM : CURVE_TYPE_POLY);
+  if (src.resolution() > 1) {
+    curves.resolution_for_write().fill(src.resolution());
+  }
+  MutableSpan<int> offsets = curves.offsets_for_write();
+  MutableSpan<float3> positions = curves.positions_for_write();
+  MutableSpan<float> radii = curves.radius_for_write();
+  const float4x4 world_to_object(src.psys->imat);
+  int curve = 0;
+  int point = 0;
+  paths.foreach_strand([&](Span<ParticleCacheKey> strand) {
+    if (strand.size() < 2) {
+      return;
+    }
+    offsets[curve++] = point;
+    for (const int i : strand.index_range()) {
+      const ParticleCacheKey &key = strand[i];
+      positions[point] = math::transform_point(world_to_object, float3(key.co));
+      radii[point] = hair_shape_radius(*src.psys->part, key.time, i == strand.index_range().last());
+      point++;
+    }
+  });
+  return curves;
 }
 
 void CurvesEvalCache::ensure_positions(CurvesModule &module, ParticleDrawSource &src)
@@ -1583,20 +1640,13 @@ void CurvesEvalCache::ensure_positions(CurvesModule &module, ParticleDrawSource 
   MutableSpan<float> points_rad = points_rad_buf->data<float>();
 
   const ParticleSettings &part = *src.psys->part;
-  const float hair_rad_shape = part.shape;
-  const float hair_rad_root = part.rad_root * part.rad_scale * 0.5f;
-  const float hair_rad_tip = part.rad_tip * part.rad_scale * 0.5f;
-  const bool hair_close_tip = (part.shape_flag & PART_SHAPE_CLOSE_TIP) != 0;
 
   int i = 0;
   src.particles_get().foreach_strand([&](Span<ParticleCacheKey> strand) {
     int j = 0;
     for (const ParticleCacheKey &point : strand) {
       points_pos[i] = point.co;
-      points_rad[i] = (hair_close_tip && (j == strand.index_range().last())) ?
-                          0.0f :
-                          hair_shape_radius(
-                              hair_rad_shape, hair_rad_root, hair_rad_tip, point.time);
+      points_rad[i] = hair_shape_radius(part, point.time, j == strand.index_range().last());
       i++, j++;
     }
   });

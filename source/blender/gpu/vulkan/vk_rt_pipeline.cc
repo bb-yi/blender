@@ -18,6 +18,7 @@
 #include "BLI_path_utils.hh"
 #include "BLI_time.hh"
 #include "GPU_capabilities.hh"
+#include "GPU_compile_telemetry.hh"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -262,6 +263,11 @@ struct VKRTProgram {
   const std::string name;
   const std::string cache_path;
   const Span<uint32_t> compute_spv;
+  const Span<uint32_t> raygen_spv;
+  const Span<uint32_t> miss_spv;
+  const Span<uint32_t> closesthit_spv;
+  const bool is_rt = false;
+  PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt = nullptr;
   uint64_t spv_hash = 0;
   AsyncCompilationHandle handle = 0;
   VkPipeline vk_pipeline = VK_NULL_HANDLE;
@@ -280,14 +286,44 @@ struct VKRTProgram {
   {
   }
 
+  VKRTProgram(VKDevice &device,
+              const char *name,
+              Span<uint32_t> raygen_spv,
+              Span<uint32_t> miss_spv,
+              Span<uint32_t> closesthit_spv,
+              PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt)
+      : device(device),
+        name(name ? name : "default"),
+        cache_path(rt_cache_path(name)),
+        raygen_spv(raygen_spv),
+        miss_spv(miss_spv),
+        closesthit_spv(closesthit_spv),
+        is_rt(true),
+        pfn_create_rt(pfn_create_rt)
+  {
+  }
+
   ~VKRTProgram()
   {
     VkDevice vk_dev = device.vk_handle();
     if (vk_dev == VK_NULL_HANDLE) {
       return;
     }
-    device.functions.vkDestroyPipeline(vk_dev, vk_pipeline, nullptr);
-    device.functions.vkDestroyPipelineLayout(vk_dev, vk_pipeline_layout, nullptr);
+    if (device.is_initialized()) {
+      VKDiscardPool &discard_pool = VKDiscardPool::discard_pool_get();
+      if (vk_pipeline != VK_NULL_HANDLE) {
+        discard_pool.discard_pipeline(vk_pipeline);
+        vk_pipeline = VK_NULL_HANDLE;
+      }
+      if (vk_pipeline_layout != VK_NULL_HANDLE) {
+        discard_pool.discard_pipeline_layout(vk_pipeline_layout);
+        vk_pipeline_layout = VK_NULL_HANDLE;
+      }
+    }
+    else {
+      device.functions.vkDestroyPipeline(vk_dev, vk_pipeline, nullptr);
+      device.functions.vkDestroyPipelineLayout(vk_dev, vk_pipeline_layout, nullptr);
+    }
     device.functions.vkDestroyDescriptorSetLayout(vk_dev, vk_desc_layout, nullptr);
     device.functions.vkDestroySampler(vk_dev, vk_linear_sampler, nullptr);
     device.functions.vkDestroySampler(vk_dev, vk_clamp_sampler, nullptr);
@@ -295,6 +331,7 @@ struct VKRTProgram {
 
   bool init_layout(VkShaderStageFlags stage_flags);
   void compile_compute();
+  void compile_rt();
 };
 
 bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
@@ -438,6 +475,114 @@ void VKRTProgram::compile_compute()
   }
 }
 
+void VKRTProgram::compile_rt()
+{
+  const double start = BLI_time_now_seconds();
+  VkDevice vk_dev = device.vk_handle();
+
+  if (!pfn_create_rt ||
+      !init_layout(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+                   VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR))
+  {
+    return;
+  }
+
+  VkShaderModule mod_rgen = create_spv_module(device, raygen_spv);
+  VkShaderModule mod_miss = create_spv_module(device, miss_spv);
+  VkShaderModule mod_chit = create_spv_module(device, closesthit_spv);
+  if (!mod_rgen || !mod_miss || !mod_chit) {
+    if (mod_rgen) {
+      device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+    }
+    if (mod_miss) {
+      device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+    }
+    if (mod_chit) {
+      device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+    }
+    return;
+  }
+
+  VkPipelineShaderStageCreateInfo stages[3] = {};
+  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               nullptr,
+               0,
+               VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+               mod_rgen,
+               "main",
+               nullptr};
+  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               nullptr,
+               0,
+               VK_SHADER_STAGE_MISS_BIT_KHR,
+               mod_miss,
+               "main",
+               nullptr};
+  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               nullptr,
+               0,
+               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+               mod_chit,
+               "main",
+               nullptr};
+
+  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
+  for (int i = 0; i < 3; i++) {
+    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
+    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
+    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
+  }
+  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[0].generalShader = 0;
+  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[1].generalShader = 1;
+  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+  groups[2].closestHitShader = 2;
+
+  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
+      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+  rtp_ci.stageCount = 3;
+  rtp_ci.pStages = stages;
+  rtp_ci.groupCount = 3;
+  rtp_ci.pGroups = groups;
+  rtp_ci.maxPipelineRayRecursionDepth = 1;
+  rtp_ci.layout = vk_pipeline_layout;
+
+  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
+                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
+  this->spv_hash = spv_h;
+  size_t initial_size = 0;
+  VkPipelineCache cache = create_rt_pipeline_cache(device, cache_path, spv_h, &initial_size);
+  const double compile_start = BLI_time_now_seconds();
+  const VkResult res = pfn_create_rt(
+      vk_dev, VK_NULL_HANDLE, cache, 1, &rtp_ci, nullptr, &vk_pipeline);
+  const double compile_end = BLI_time_now_seconds();
+  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
+  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
+  if (res == VK_SUCCESS) {
+    save_rt_pipeline_cache(device, cache, cache_path, spv_h);
+  }
+  else {
+    vk_pipeline = VK_NULL_HANDLE;
+  }
+  device.functions.vkDestroyPipelineCache(vk_dev, cache, nullptr);
+  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    printf(
+        "PTDBG pipeline=%s cache_bytes=%zu prepare_ms=%.2f compile_ms=%.2f save_ms=%.2f "
+        "result=%d\n",
+        name.c_str(),
+        initial_size,
+        (compile_start - start) * 1000.0,
+        (compile_end - compile_start) * 1000.0,
+        (BLI_time_now_seconds() - compile_end) * 1000.0,
+        int(res));
+    fflush(stdout);
+  }
+}
+
 std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire(const char *name,
                                                                Span<uint32_t> spv,
                                                                bool request_only)
@@ -519,87 +664,96 @@ std::shared_ptr<VKRTProgram> VKRTComputePipelineCache::acquire_rt(
     Span<uint32_t> raygen_spv,
     Span<uint32_t> miss_spv,
     Span<uint32_t> closesthit_spv,
-    PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt)
+    bool request_only)
 {
-  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
-                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
+  VKBackend &backend = VKBackend::get();
+  VKDevice &device = backend.device;
+  VkDevice vk_dev = device.vk_handle();
+  PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt =
+      reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
+          vkGetDeviceProcAddr(vk_dev, "vkCreateRayTracingPipelinesKHR"));
+  if (!pfn_create_rt) {
+    return nullptr;
+  }
+
+  ShaderCompiler &compiler = *backend.get_compiler();
   const std::string key_name = name ? name : "default";
-  std::lock_guard lock(mutex_);
-  for (const auto &entry : programs_) {
-    if (entry->name == key_name && entry->spv_hash == spv_h &&
-        entry->vk_pipeline != VK_NULL_HANDLE)
-    {
-      return entry;
+  const uint64_t spv_h = request_only ?
+                             0ULL :
+                             (hash_spv_words(raygen_spv) ^
+                              (hash_spv_words(miss_spv) * 1315423911ULL) ^
+                              (hash_spv_words(closesthit_spv) * 2654435761ULL));
+  std::shared_ptr<VKRTProgram> program;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto &entry : programs_) {
+      if (entry->is_rt && entry->name == key_name &&
+          entry->raygen_spv.data() == raygen_spv.data() &&
+          entry->raygen_spv.size() == raygen_spv.size() &&
+          entry->miss_spv.data() == miss_spv.data() &&
+          entry->miss_spv.size() == miss_spv.size() &&
+          entry->closesthit_spv.data() == closesthit_spv.data() &&
+          entry->closesthit_spv.size() == closesthit_spv.size())
+      {
+        program = entry;
+        break;
+      }
+    }
+    if (!program && !request_only && spv_h != 0ULL) {
+      for (const auto &entry : programs_) {
+        if (entry->is_rt && entry->name == key_name && entry->spv_hash != 0ULL &&
+            entry->spv_hash == spv_h && entry->vk_pipeline != VK_NULL_HANDLE)
+        {
+          program = entry;
+          break;
+        }
+      }
+    }
+    if (!program && request_only) {
+      program = std::make_shared<VKRTProgram>(
+          device, name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt);
+      programs_.append(program);
+      program->handle = compiler.async_pipeline(
+          [](void *data) { static_cast<VKRTProgram *>(data)->compile_rt(); },
+          program.get(),
+          CompilationPriority::High);
     }
   }
 
-  VKDevice &device = VKBackend::get().device;
-  VkDevice vk_dev = device.vk_handle();
-  auto program = std::make_shared<VKRTProgram>(device, name, Span<uint32_t>());
-  program->spv_hash = spv_h;
-  if (!program->init_layout(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
-                            VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR))
-  {
+  if (!program) {
+    program = std::make_shared<VKRTProgram>(
+        device, name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt);
+    program->spv_hash = spv_h;
+    program->compile_rt();
+    if (program->vk_pipeline != VK_NULL_HANDLE) {
+      std::lock_guard lock(mutex_);
+      bool exists = false;
+      for (const auto &entry : programs_) {
+        if (entry->is_rt && entry->name == key_name &&
+            ((entry->raygen_spv.data() == raygen_spv.data() &&
+              entry->raygen_spv.size() == raygen_spv.size() &&
+              entry->miss_spv.data() == miss_spv.data() &&
+              entry->miss_spv.size() == miss_spv.size() &&
+              entry->closesthit_spv.data() == closesthit_spv.data() &&
+              entry->closesthit_spv.size() == closesthit_spv.size()) ||
+             (spv_h != 0ULL && entry->spv_hash == spv_h)))
+        {
+          if (entry->vk_pipeline != VK_NULL_HANDLE) {
+            program = entry;
+            exists = true;
+            break;
+          }
+        }
+      }
+      if (!exists) {
+        programs_.append(program);
+      }
+    }
+  }
+  if (program->handle && !compiler.async_compilation_is_ready(program->handle, !request_only)) {
     return nullptr;
   }
-
-  VkShaderModule mod_rgen = create_spv_module(device, raygen_spv);
-  VkShaderModule mod_miss = create_spv_module(device, miss_spv);
-  VkShaderModule mod_chit = create_spv_module(device, closesthit_spv);
-  if (!mod_rgen || !mod_miss || !mod_chit) {
-    if (mod_rgen) device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
-    if (mod_miss) device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
-    if (mod_chit) device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
-    return nullptr;
-  }
-
-  VkPipelineShaderStageCreateInfo stages[3] = {};
-  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_RAYGEN_BIT_KHR, mod_rgen, "main", nullptr};
-  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_MISS_BIT_KHR, mod_miss, "main", nullptr};
-  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
-               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mod_chit, "main", nullptr};
-
-  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
-  for (int i = 0; i < 3; i++) {
-    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
-    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
-    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
-  }
-  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[0].generalShader = 0;
-  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[1].generalShader = 1;
-  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-  groups[2].closestHitShader = 2;
-
-  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
-      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-  rtp_ci.stageCount = 3;
-  rtp_ci.pStages = stages;
-  rtp_ci.groupCount = 3;
-  rtp_ci.pGroups = groups;
-  rtp_ci.maxPipelineRayRecursionDepth = 1;
-  rtp_ci.layout = program->vk_pipeline_layout;
-
-  VkPipelineCache cache = create_rt_pipeline_cache(device, program->cache_path, spv_h);
-  const VkResult res = pfn_create_rt(
-      vk_dev, VK_NULL_HANDLE, cache, 1, &rtp_ci, nullptr, &program->vk_pipeline);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
-  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
-  if (res == VK_SUCCESS) {
-    save_rt_pipeline_cache(device, cache, program->cache_path, spv_h);
-    programs_.append(program);
-  }
-  else {
-    program->vk_pipeline = VK_NULL_HANDLE;
-  }
-  device.functions.vkDestroyPipelineCache(vk_dev, cache, nullptr);
-  return res == VK_SUCCESS ? program : nullptr;
+  return program;
 }
 
 void VKRTComputePipelineCache::free(ShaderCompiler &compiler)
@@ -646,7 +800,7 @@ VKRTPipeline::VKRTPipeline(const char *name,
   }
 
   program_ = VKBackend::get().rt_compute_pipelines.acquire_rt(
-      name, raygen_spv, miss_spv, closesthit_spv, pfn_create_rt_pipelines_);
+      name, raygen_spv, miss_spv, closesthit_spv, false);
   if (!program_ || program_->vk_pipeline == VK_NULL_HANDLE) {
     return;
   }
@@ -693,10 +847,7 @@ VKRTPipeline::VKRTPipeline(const char *name,
 VKRTPipeline::~VKRTPipeline()
 {
   if (sbt_buffer_.is_allocated()) {
-    VKDevice &device = VKBackend::get().device;
-    if (device.vk_handle() != VK_NULL_HANDLE) {
-      GPU_finish();
-    }
+    /* Retire backing buffer via VKResourceStateTracker / VKDiscardPool without stalling. */
     sbt_buffer_.free();
   }
 }
@@ -731,6 +882,9 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
   /* 写入当前帧描述符与 RenderGraph 图像访问记录 */
   Vector<VkWriteDescriptorSet> writes;
   render_graph::VKResourceAccessInfo access_info;
+  if (!is_compute_ && sbt_buffer_.is_allocated()) {
+    access_info.buffers.append({sbt_buffer_.resource(), VK_ACCESS_SHADER_READ_BIT});
+  }
   access_info.buffers.append(
       {unwrap(*b.tlas).vk_buffer(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR});
   VkAccelerationStructureKHR tlas_handle = unwrap(*b.tlas).vk_acceleration_structure();
@@ -939,12 +1093,31 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
   return true;
 }
 
+bool GPU_rt_pipeline_request(const char *name,
+                             Span<uint32_t> raygen_spv,
+                             Span<uint32_t> miss_spv,
+                             Span<uint32_t> closesthit_spv)
+{
+  if (!GPU_rt_pipeline_support() || raygen_spv.is_empty() || miss_spv.is_empty() ||
+      closesthit_spv.is_empty())
+  {
+    return true;
+  }
+  return VKBackend::get().rt_compute_pipelines.acquire_rt(
+             name, raygen_spv, miss_spv, closesthit_spv, true) != nullptr;
+}
+
 RTPipeline *GPU_rt_pipeline_create(const char *name,
                                    Span<uint32_t> raygen_spv,
                                    Span<uint32_t> miss_spv,
                                    Span<uint32_t> closesthit_spv)
 {
-  return new VKRTPipeline(name, raygen_spv, miss_spv, closesthit_spv);
+  const double start_time = BLI_time_now_seconds();
+  RTPipeline *pipeline = new VKRTPipeline(name, raygen_spv, miss_spv, closesthit_spv);
+  const double ms = (BLI_time_now_seconds() - start_time) * 1000.0;
+  compile_telemetry::record_engine_compile(
+      name, "RT Pipeline", ms, false, compile_telemetry::CompileCategory::PathTracing);
+  return pipeline;
 }
 
 bool GPU_rt_compute_pipeline_request(const char *name, Span<uint32_t> compute_spv)
@@ -957,7 +1130,12 @@ bool GPU_rt_compute_pipeline_request(const char *name, Span<uint32_t> compute_sp
 
 RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv)
 {
-  return new VKRTPipeline(name, compute_spv);
+  const double start_time = BLI_time_now_seconds();
+  RTPipeline *pipeline = new VKRTPipeline(name, compute_spv);
+  const double ms = (BLI_time_now_seconds() - start_time) * 1000.0;
+  compile_telemetry::record_engine_compile(
+      name, "RT Pipeline", ms, false, compile_telemetry::CompileCategory::PathTracing);
+  return pipeline;
 }
 
 void GPU_rt_pipeline_free(RTPipeline *pipeline)

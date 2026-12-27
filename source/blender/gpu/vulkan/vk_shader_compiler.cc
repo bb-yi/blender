@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -45,9 +46,117 @@
 
 namespace blender::gpu {
 
+namespace {
+
+class ShadercCompilerPool {
+  std::mutex mutex_;
+  Vector<std::unique_ptr<shaderc::Compiler>> pool_;
+  std::unique_ptr<shaderc::CompileOptions> cached_options_[2][2][2];
+
+  static std::unique_ptr<shaderc::CompileOptions> build_baseline_options(
+      const bool spirv_1_4, const bool do_optimize, const bool debug_info)
+  {
+    auto options = std::make_unique<shaderc::CompileOptions>();
+    if (spirv_1_4) {
+      options->SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
+      options->SetTargetSpirv(shaderc_spirv_version_1_4);
+    }
+    else {
+      options->SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
+    }
+    options->SetOptimizationLevel(do_optimize ? shaderc_optimization_level_performance :
+                                                shaderc_optimization_level_zero);
+    /* Increase the max id bound to avoid glslang/spirv-opt out-of-bounds failures (#144614). */
+    options->SetMaxIdBound(0xffffff);
+    /* Should always be called after setting the optimization level. Setting optimization level
+     * resets all previous passes. */
+    if (debug_info) {
+      options->SetGenerateDebugInfo();
+    }
+    return options;
+  }
+
+ public:
+  std::unique_ptr<shaderc::Compiler> acquire()
+  {
+    std::lock_guard lock(mutex_);
+    if (!pool_.is_empty()) {
+      return pool_.pop_last();
+    }
+    return std::make_unique<shaderc::Compiler>();
+  }
+
+  void release(std::unique_ptr<shaderc::Compiler> compiler)
+  {
+    if (!compiler) {
+      return;
+    }
+    std::lock_guard lock(mutex_);
+    if (pool_.size() < 64) {
+      pool_.append(std::move(compiler));
+    }
+  }
+
+  shaderc::CompileOptions clone_options(const bool spirv_1_4,
+                                        const bool do_optimize,
+                                        const bool debug_info)
+  {
+    std::lock_guard lock(mutex_);
+    std::unique_ptr<shaderc::CompileOptions> &slot =
+        cached_options_[int(spirv_1_4)][int(do_optimize)][int(debug_info)];
+    if (!slot) {
+      slot = build_baseline_options(spirv_1_4, do_optimize, debug_info);
+    }
+    return shaderc::CompileOptions(*slot);
+  }
+
+  void clear()
+  {
+    std::lock_guard lock(mutex_);
+    pool_.clear();
+    for (int a = 0; a < 2; a++) {
+      for (int b = 0; b < 2; b++) {
+        for (int c = 0; c < 2; c++) {
+          cached_options_[a][b][c].reset();
+        }
+      }
+    }
+  }
+};
+
+ShadercCompilerPool &shaderc_compiler_pool()
+{
+  static ShadercCompilerPool pool;
+  return pool;
+}
+
+class ScopedShadercCompiler {
+  std::unique_ptr<shaderc::Compiler> compiler_;
+
+ public:
+  ScopedShadercCompiler() : compiler_(shaderc_compiler_pool().acquire()) {}
+  ~ScopedShadercCompiler()
+  {
+    shaderc_compiler_pool().release(std::move(compiler_));
+  }
+  shaderc::Compiler &get()
+  {
+    return *compiler_;
+  }
+};
+
+}  // namespace
+
 VKShaderCompiler::VKShaderCompiler()
     : ShaderCompiler(GPU_max_parallel_compilations(), GPUWorker::ContextType::Main, true)
 {
+}
+
+VKShaderCompiler::~VKShaderCompiler()
+{
+  /* Join all compilation workers before draining the pooled shaderc::Compiler instances. */
+  destruct_compilation_worker();
+  shaderc_compiler_pool().clear();
 }
 
 void VKShaderCompiler::specialize_shader(const ShaderSpecialization &specialization)
@@ -151,9 +260,14 @@ static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_e
 
   const auto now = std::filesystem::file_time_type::clock::now();
   std::error_code error;
-  std::filesystem::last_write_time(std::u8string(spirv_path.begin(), spirv_path.end()), now, error);
-  std::filesystem::last_write_time(
-      std::u8string(sidecar_path.begin(), sidecar_path.end()), now, error);
+  const std::u8string spirv_u8(spirv_path.begin(), spirv_path.end());
+  const auto existing_mtime = std::filesystem::last_write_time(spirv_u8, error);
+  if (error || (now - existing_mtime) > std::chrono::hours(24)) {
+    error.clear();
+    std::filesystem::last_write_time(spirv_u8, now, error);
+    std::filesystem::last_write_time(
+        std::u8string(sidecar_path.begin(), sidecar_path.end()), now, error);
+  }
 
   shader_module.spirv_binary = std::move(binary);
   CLOG_TRACE(&LOG, "reading SpirV from disk %s", spirv_path.c_str());
@@ -400,25 +514,37 @@ namespace {
 class LargeShaderOptimizeGate {
   std::mutex mutex_;
   std::condition_variable cv_;
-  int active_ = 0;
+  int active_weight_ = 0;
 
  public:
-  void acquire()
+  void acquire(const int weight)
   {
-    const int limit = std::clamp(BLI_system_thread_count() / 2, 2, 8);
+    if (weight <= 0) {
+      return;
+    }
+    /* Allow 128-384 KB material shaders (weight=2) to utilize up to clamp(threads, 4, 16)
+     * workers, while huge >384 KB shaders (weight=4) remain capped at half-threads to limit
+     * spirv-opt memory pressure. */
+    const int budget = std::clamp(BLI_system_thread_count(), 4, 16) * 2;
+    const int clamped_weight = std::min(weight, budget);
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [&]() { return active_ < limit; });
-    active_++;
+    cv_.wait(lock, [&]() { return active_weight_ + clamped_weight <= budget; });
+    active_weight_ += clamped_weight;
   }
 
-  void release()
+  void release(const int weight)
   {
+    if (weight <= 0) {
+      return;
+    }
+    const int budget = std::clamp(BLI_system_thread_count(), 4, 16) * 2;
+    const int clamped_weight = std::min(weight, budget);
     {
       std::lock_guard lock(mutex_);
-      BLI_assert(active_ > 0);
-      active_--;
+      BLI_assert(active_weight_ >= clamped_weight);
+      active_weight_ -= clamped_weight;
     }
-    cv_.notify_one();
+    cv_.notify_all();
   }
 };
 
@@ -429,19 +555,19 @@ LargeShaderOptimizeGate &large_shader_optimize_gate()
 }
 
 class ScopedLargeOptimizeGuard {
-  bool acquired_ = false;
+  int weight_ = 0;
 
  public:
-  explicit ScopedLargeOptimizeGuard(const bool enable) : acquired_(enable)
+  explicit ScopedLargeOptimizeGuard(const int weight) : weight_(weight)
   {
-    if (acquired_) {
-      large_shader_optimize_gate().acquire();
+    if (weight_ > 0) {
+      large_shader_optimize_gate().acquire(weight_);
     }
   }
   ~ScopedLargeOptimizeGuard()
   {
-    if (acquired_) {
-      large_shader_optimize_gate().release();
+    if (weight_ > 0) {
+      large_shader_optimize_gate().release(weight_);
     }
   }
 };
@@ -480,19 +606,22 @@ static bool compile_ex(shaderc::Compiler &compiler,
     do_optimize = false;
   }
   /* The SPIR-V optimizer crashes when optimizing probe lighting with the shared shadow tracer.
-   * The planar variant faults in shaderc; the sphere variant takes minutes to optimize. Keep
-   * their generated shader and shadow sampling intact, and let the driver optimize the SPIR-V. */
+   * The planar variant faults in shaderc; the sphere variant takes 16+ seconds to optimize
+   * (id_bound ~900k). Keep them unoptimized and rely on async specialization so they never stall
+   * the main thread. */
   if (stage == shaderc_fragment_shader &&
       ELEM(shader.name_get(), "eevee_deferred_sphere_eval", "eevee_deferred_planar_eval"))
   {
     do_optimize = false;
   }
 
-  /* SPIRV-Tools includes the redundancy-elimination memory fix (PR #6962) and ID compaction in
-   * this build, so keep performance optimization enabled for large dynamic material shaders up to
-   * 1 MiB. Optimizing large un-inlined material shaders drastically cuts NVIDIA driver compile
-   * time. Keep static engine shaders on the conservative 128 KB limit. */
-  const size_t max_optimize_source_size = shader.is_static_shader_get() ? 128000 : 1048576;
+  /* Keep performance optimization enabled up to 1 MiB for dynamic material shaders and static
+   * compute shaders (e.g. eevee_volume_scatter_with_hwrt, which drops from 7.3s to 1.2s PSO).
+   * Keep large static graphics shaders (eevee_deferred_light_*) on the 128 KB limit because
+   * optimizing their 240+ KB loops regresses NVIDIA PSO compile time from ~30ms to 5-9s per
+   * specialization. */
+  const size_t max_optimize_source_size =
+      (shader.is_static_shader_get() && stage != shaderc_compute_shader) ? 128000 : 1048576;
   if (shader_module.combined_sources.size() > max_optimize_source_size) {
     CLOG_INFO(&LOG,
               "Disabling shader optimization steps, source of %s source is %d bytes",
@@ -514,13 +643,12 @@ static bool compile_ex(shaderc::Compiler &compiler,
     if (read_spirv_from_disk(shader_module, optimized_hash_extra)) {
       return true;
     }
+    std::string optimized_sources_hash = std::move(shader_module.sources_hash);
     if (read_spirv_from_disk(shader_module, fallback_hash_extra)) {
       return true;
     }
-    fallback_sources_hash = shader_module.sources_hash;
-    if (!fallback_sources_hash.empty()) {
-      shader_module.build_sources_hash(optimized_hash_extra);
-    }
+    fallback_sources_hash = std::move(shader_module.sources_hash);
+    shader_module.sources_hash = std::move(optimized_sources_hash);
   }
   else {
     if (read_spirv_from_disk(shader_module, unoptimized_hash_extra)) {
@@ -528,39 +656,10 @@ static bool compile_ex(shaderc::Compiler &compiler,
     }
   }
 
-  shaderc::CompileOptions options;
-  if (VKBackend::get().device.extensions_get().spirv_1_4) {
-    options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-    options.SetTargetSpirv(shaderc_spirv_version_1_4);
-  }
-  else {
-    options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
-  }
-  options.SetOptimizationLevel(do_optimize ? shaderc_optimization_level_performance :
-                                             shaderc_optimization_level_zero);
-
-  /* Increase the max id bound.
-   *
-   * SPIR-V has a default max id bound set to 0x3fffff which is the minimum amount of ids that
-   * needs to be supported by any platform. However during optimization the max id bound can
-   * increase very fast and lowered at the end. As glslang uses max id bound in their internal
-   * structures to allocate arrays out of bound errors can occur.
-   *
-   * Increasing the max id bound to a larger number to increase the internal arrays of the
-   * compiler to work around the compiler crash.
-   *
-   * Test-files in #144614 and #143516 can exceed the default limit during optimization.
-   * The shipped optimizer compacts oversized ID ranges before emitting the binary.
-   *
-   * https://registry.khronos.org/SPIR-V/specs/1.0/SPIRV.html#_a_id_limits_a_universal_limits
-   */
-  options.SetMaxIdBound(0xffffff);
-
-  /* Should always be called after setting the optimization level. Setting optimization level
-   * resets all previous passes. */
-  if (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) {
-    options.SetGenerateDebugInfo();
-  }
+  const bool spirv_1_4 = VKBackend::get().device.extensions_get().spirv_1_4;
+  const bool debug_info = (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) != 0;
+  shaderc::CompileOptions options = shaderc_compiler_pool().clone_options(
+      spirv_1_4, do_optimize, debug_info);
 
   /* Removes line directive. */
   shader_module.combined_sources = patch_line_directives(
@@ -571,11 +670,16 @@ static bool compile_ex(shaderc::Compiler &compiler,
    * floating point instructions, which would then turn denormal literals into zero. That happens
    * for example with the `1.17549435e-38` guard inside OCIO generated for the Filmic view
    * transform. */
-  const bool gate_large_optimize = do_optimize && shader_module.combined_sources.size() > 128000;
-  const auto compile_glsl = [&](const bool use_gate) {
-    ScopedLargeOptimizeGuard large_guard(use_gate);
+  const int large_optimize_weight =
+      !do_optimize ? 0 :
+                     (shader_module.combined_sources.size() > 384000 ? 4 :
+                      shader_module.combined_sources.size() > 128000 ? 2 :
+                                                                       0);
+  const auto compile_glsl = [&](const shaderc::CompileOptions &compile_options,
+                                const int optimize_weight) {
+    ScopedLargeOptimizeGuard large_guard(optimize_weight);
     ScopedNoFlushToZero scoped_no_flush_to_zero;
-    return compiler.CompileGlslToSpv(sources, stage, full_name.c_str(), options);
+    return compiler.CompileGlslToSpv(sources, stage, full_name.c_str(), compile_options);
   };
   const auto exceeds_id_limit = [](const shaderc::SpvCompilationResult &result) {
     return result.GetCompilationStatus() == shaderc_compilation_status_success &&
@@ -610,8 +714,8 @@ static bool compile_ex(shaderc::Compiler &compiler,
   };
   bool used_unoptimized_fallback = false;
   const auto compile_start = std::chrono::steady_clock::now();
-  shader_module.compilation_result = compile_glsl(gate_large_optimize);
-  if (gate_large_optimize) {
+  shader_module.compilation_result = compile_glsl(options, large_optimize_weight);
+  if (large_optimize_weight > 0) {
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start)
             .count();
@@ -638,11 +742,9 @@ static bool compile_ex(shaderc::Compiler &compiler,
               full_name.c_str(),
               int(shader_module.compilation_result.GetCompilationStatus()),
               shader_module.compilation_result.GetErrorMessage().c_str());
-    options.SetOptimizationLevel(shaderc_optimization_level_zero);
-    if (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) {
-      options.SetGenerateDebugInfo();
-    }
-    shader_module.compilation_result = compile_glsl(false);
+    shaderc::CompileOptions fallback_options = shaderc_compiler_pool().clone_options(
+        spirv_1_4, false, debug_info);
+    shader_module.compilation_result = compile_glsl(fallback_options, 0);
     used_unoptimized_fallback = true;
   }
   if (exceeds_id_limit(shader_module.compilation_result)) {
@@ -698,8 +800,8 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
                                       shaderc_shader_kind stage,
                                       VKShaderModule &shader_module)
 {
-  shaderc::Compiler compiler;
-  return compile_ex(compiler, shader, stage, shader_module);
+  ScopedShadercCompiler scoped_compiler;
+  return compile_ex(scoped_compiler.get(), shader, stage, shader_module);
 }
 
 /** \} */

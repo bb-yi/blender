@@ -50,6 +50,7 @@
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
 #include "BLI_threads.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "BLO_readfile.hh"
@@ -3003,8 +3004,14 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
   bool used_multiple_passes = false;
 
   bool run_callbacks = DEG_id_type_any_updated(depsgraph);
+  double python_cb_ms = 0.0;
+  double eval_ms = 0.0;
+  int python_cb_runs = 0;
   if (run_callbacks) {
+    const double cb_start = BLI_time_now_seconds();
     BKE_callback_exec_id(bmain, &scene->id, BKE_CB_EVT_DEPSGRAPH_UPDATE_PRE);
+    python_cb_ms += (BLI_time_now_seconds() - cb_start) * 1000.0;
+    python_cb_runs += 1;
   }
 
   /* Cannot limit this to the currently evaluated scene/view layer, as the depsgraph may have
@@ -3015,6 +3022,7 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
   BKE_main_view_layers_synced_ensure(bmain);
 
   for (int pass = 0; pass < 2; pass++) {
+    const double eval_start = BLI_time_now_seconds();
     /* (Re-)build dependency graph if needed. */
     DEG_graph_relations_update(depsgraph);
     /* Uncomment this to check if graph was properly tagged for update. */
@@ -3026,10 +3034,14 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
     DEG_evaluate_on_refresh(depsgraph, DEG_EVALUATE_SYNC_WRITEBACK_YES);
     /* Update sound system. */
     BKE_scene_update_sound(depsgraph, bmain);
+    eval_ms += (BLI_time_now_seconds() - eval_start) * 1000.0;
     /* Notify python about depsgraph update. */
     if (run_callbacks) {
+      const double cb_start = BLI_time_now_seconds();
       BKE_callback_exec_id_depsgraph(
           bmain, &scene->id, depsgraph, BKE_CB_EVT_DEPSGRAPH_UPDATE_POST);
+      python_cb_ms += (BLI_time_now_seconds() - cb_start) * 1000.0;
+      python_cb_runs += 1;
 
       /* It is possible that the custom callback modified scene and removed some IDs from the main
        * database. In this case DEG_editors_update() will crash because it iterates over all IDs
@@ -3042,7 +3054,9 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
        * be tagged for an update anyway.
        *
        * If there are no relations changed by the callback this call will do nothing. */
+      const double rel_start = BLI_time_now_seconds();
       DEG_graph_relations_update(depsgraph);
+      eval_ms += (BLI_time_now_seconds() - rel_start) * 1000.0;
     }
 
     /* If user callback did not tag anything for update we can skip second iteration.
@@ -3057,6 +3071,11 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
     DEG_ids_clear_recalc(depsgraph, backup);
     used_multiple_passes = true;
     run_callbacks = false;
+  }
+
+  if (scene != nullptr && scene->runtime != nullptr && (eval_ms > 0.0 || python_cb_ms > 0.0)) {
+    scene->runtime->eevee_performance.scene_update_accumulate(
+        eval_ms, python_cb_ms, python_cb_runs);
   }
 
   /* Inform editors about changes, using recalc flags from both passes. */

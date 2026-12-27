@@ -15,7 +15,10 @@
 #include "BLI_time.hh"
 #include "BLI_vector.hh"
 
+#include "DNA_material_types.h"
+
 #include "GPU_capabilities.hh"
+#include "GPU_compile_telemetry.hh"
 #include "GPU_context.hh"
 #include "GPU_pass.hh"
 #include "GPU_material_profile.hh"
@@ -53,6 +56,12 @@ struct GPUPass {
   uint64_t compilation_timestamp = 0;
   double compilation_start_timestamp = 0.0;
   double compilation_time = 0.0;
+  double worker_compile_time_ms = 0.0;
+
+  uint64_t telemetry_pass_key = 0;
+  uint32_t telemetry_session_uid = 0;
+  std::string telemetry_raw_name;
+  std::string telemetry_variant_label;
 
   /**
    * Hint that an optimized variant of this pass should be created.
@@ -70,9 +79,17 @@ struct GPUPass {
           bool deferred_compilation,
           bool is_optimization_pass,
           bool should_optimize,
-          eGPUMaterialFlag codegen_flags)
+          eGPUMaterialFlag codegen_flags,
+          uint64_t pass_key,
+          uint32_t session_uid,
+          std::string raw_name,
+          std::string variant_label)
       : create_info(info),
         creation_timestamp(BLI_time_now_seconds()),
+        telemetry_pass_key(pass_key),
+        telemetry_session_uid(session_uid),
+        telemetry_raw_name(std::move(raw_name)),
+        telemetry_variant_label(std::move(variant_label)),
         should_optimize(should_optimize),
         is_optimization_pass(is_optimization_pass),
         codegen_flags(codegen_flags)
@@ -126,11 +143,15 @@ struct GPUPass {
     BLI_assert_msg(create_info, "GPUPass::finalize_compilation() called more than once.");
 
     if (compilation_handle) {
+      worker_compile_time_ms = GPU_shader_async_compilation_time_ms(compilation_handle);
       shader = GPU_shader_async_compilation_finalize(compilation_handle);
     }
 
     if (compilation_start_timestamp != 0.0) {
       compilation_time = BLI_time_now_seconds() - compilation_start_timestamp;
+    }
+    if (worker_compile_time_ms <= 0.0 && compilation_time > 0.0) {
+      worker_compile_time_ms = compilation_time * 1000.0;
     }
     compilation_timestamp = ++compilation_counts;
 
@@ -139,6 +160,23 @@ struct GPUPass {
     }
 
     status = shader ? GPU_PASS_SUCCESS : GPU_PASS_FAILED;
+
+    if (!telemetry_raw_name.empty()) {
+      std::string err_msg;
+      if (status == GPU_PASS_FAILED) {
+        std::lock_guard lock(diagnostics->mutex);
+        err_msg = diagnostics->message;
+      }
+      gpu::compile_telemetry::record_material_compile_done(
+          telemetry_session_uid,
+          telemetry_raw_name.c_str(),
+          telemetry_pass_key,
+          telemetry_variant_label.c_str(),
+          worker_compile_time_ms,
+          compilation_time * 1000.0,
+          status == GPU_PASS_SUCCESS,
+          err_msg.c_str());
+    }
 
     MEM_delete(create_info);
     create_info = nullptr;
@@ -277,17 +315,26 @@ class GPUPassCache {
            GPUCodegen &codegen,
            bool deferred_compilation,
            bool is_optimization_pass,
-           eGPUMaterialFlag codegen_flags)
+           eGPUMaterialFlag codegen_flags,
+           uint32_t session_uid,
+           const char *raw_name,
+           const char *variant_label)
   {
     std::lock_guard lock(mutex_);
 
+    const GPUPassHash hash = codegen.hash_get();
+    const uint64_t pass_key = hash.hi ^ (uint64_t(hash.lo) << 32);
     passes_[engine][is_optimization_pass].add(
         codegen.hash_get(),
         std::make_unique<GPUPass>(codegen.create_info,
                                   deferred_compilation,
                                   is_optimization_pass,
                                   !is_optimization_pass && codegen.should_optimize_heuristic(),
-                                  codegen_flags));
+                                  codegen_flags,
+                                  pass_key,
+                                  session_uid,
+                                  raw_name ? raw_name : "",
+                                  variant_label ? variant_label : ""));
   };
 
   GPUPass *get(eGPUMaterialEngine engine,
@@ -400,6 +447,7 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
                            bool optimize_graph)
 {
   GPUMaterialProfileTimer profile_codegen(GPUMaterialProfileStage::Codegen);
+  const double codegen_start = BLI_time_now_seconds();
   gpu_node_graph_prune_unused(graph, material);
   if (GPU_material_flag_get(material, GPU_MATFLAG_HARDWARE_RAYCAST) && !optimize_graph) {
     Vector<UString> names;
@@ -455,6 +503,17 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
     if (pass->codegen_flags != 0) {
       GPU_material_flag_set(material, pass->codegen_flags & ~GPU_material_flag(material));
     }
+    const double codegen_ms = (BLI_time_now_seconds() - codegen_start) * 1000.0;
+    const Material *src_ma = GPU_material_get_material(material);
+    const char *raw_name = (src_ma != nullptr) ? src_ma->id.name : debug_name;
+    const uint32_t session_uid = (src_ma != nullptr) ? src_ma->id.session_uid : 0;
+    const GPUPassHash pass_hash = codegen.hash_get();
+    const uint64_t pass_key = pass_hash.hi ^ (uint64_t(pass_hash.lo) << 32);
+    if (raw_name != nullptr && raw_name[0] != '\0') {
+      const char *variant_label = optimize_graph ? "Optimized" : "Surface";
+      gpu::compile_telemetry::record_material_codegen(
+          session_uid, raw_name, pass_key, variant_label, codegen_ms, pass->status == GPU_PASS_QUEUED, true);
+    }
     return pass;
   }
 
@@ -471,8 +530,26 @@ GPUPass *GPU_generate_pass(GPUMaterial *material,
 
   codegen.create_info->finalize();
   profile_source.stop();
+  const double codegen_ms = (BLI_time_now_seconds() - codegen_start) * 1000.0;
+  const Material *src_ma = GPU_material_get_material(material);
+  const char *raw_name = (src_ma != nullptr) ? src_ma->id.name : debug_name;
+  const uint32_t session_uid = (src_ma != nullptr) ? src_ma->id.session_uid : 0;
+  const char *variant_label = optimize_graph ? "Optimized" : "Surface";
+  if (raw_name != nullptr && raw_name[0] != '\0') {
+    const GPUPassHash pass_hash = codegen.hash_get();
+    const uint64_t pass_key = pass_hash.hi ^ (uint64_t(pass_hash.lo) << 32);
+    gpu::compile_telemetry::record_material_codegen(
+        session_uid, raw_name, pass_key, variant_label, codegen_ms, deferred_compilation, false);
+  }
   GPUMaterialProfileTimer profile_compile(GPUMaterialProfileStage::CompileWait);
-  g_cache->add(engine, codegen, deferred_compilation, optimize_graph, codegen_flags);
+  g_cache->add(engine,
+               codegen,
+               deferred_compilation,
+               optimize_graph,
+               codegen_flags,
+               session_uid,
+               raw_name,
+               variant_label);
   codegen.create_info = nullptr;
 
   return g_cache->get(engine, codegen.hash_get(), deferred_compilation, optimize_graph);

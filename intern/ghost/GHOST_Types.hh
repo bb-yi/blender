@@ -1447,3 +1447,14 @@ enum GHOST_NDOF_ButtonT {
 
   GHOST_NDOF_BUTTON_USER = 0x10000
 };
+
+struct GHOST_SwapchainPerfStats {
+  double fence_wait_ms = 0.0;
+  double acquire_wait_ms = 0.0;
+  double present_call_ms = 0.0;
+  double last_hand_latency_ms = 0.0;
+  bool has_hand_latency = false;
+  int in_flight_frames = 0;
+  int swapchain_image_count = 0;
+  bool valid = false;
+};

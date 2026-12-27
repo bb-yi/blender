@@ -32,6 +32,7 @@ DRWViewData::DRWViewData()
 
 DRWViewData::~DRWViewData()
 {
+  pending_engine_gpu_frames.clear();
   this->clear(true);
   delete manager;
 };

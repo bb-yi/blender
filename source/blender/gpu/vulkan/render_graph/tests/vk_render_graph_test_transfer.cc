@@ -581,4 +581,66 @@ TEST_F(VKRenderGraphTestTransfer, copy_buffer_to_image_synchronization_aliased_i
       log[4]);
 }
 
+/**
+ * NVIDIA workaround expands TRANSFER_WRITE -> TRANSFER_READ image barriers so small
+ * CopyBufferToImage uploads synchronize before a subsequent CopyImageToBuffer in the same
+ * command buffer.
+ */
+TEST_F(VKRenderGraphTestTransfer, copy_buffer_to_image_read_back_nvidia_workaround)
+{
+  VKTrackedHandle<VkBuffer> src_buffer_a(1u);
+  VKTrackedHandle<VkBuffer> src_buffer_b(2u);
+  VKTrackedHandle<VkBuffer> dst_buffer(3u);
+  VkHandle<VkImage> image_a(1u);
+  VkHandle<VkImage> image_b(2u);
+
+  src_buffer_a.set_resource_handle(resources.add_buffer(src_buffer_a));
+  src_buffer_b.set_resource_handle(resources.add_buffer(src_buffer_b));
+  dst_buffer.set_resource_handle(resources.add_buffer(dst_buffer));
+  resources.add_image(image_a, false);
+  resources.add_image(image_b, false);
+
+  VKCopyBufferToImageNode::CreateInfo upload_a = {};
+  upload_a.node_data.src_buffer = src_buffer_a;
+  upload_a.node_data.dst_image = image_a;
+  upload_a.node_data.region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  upload_a.node_data.region.imageExtent = {16, 16, 1};
+  upload_a.vk_image_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+
+  VKCopyBufferToImageNode::CreateInfo upload_b = {};
+  upload_b.node_data.src_buffer = src_buffer_b;
+  upload_b.node_data.dst_image = image_b;
+  upload_b.node_data.region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  upload_b.node_data.region.imageExtent = {16, 16, 1};
+  upload_b.vk_image_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+
+  VKCopyImageToBufferNode::CreateInfo read_a = {};
+  read_a.node_data.src_image = image_a;
+  read_a.node_data.dst_buffer = dst_buffer;
+  read_a.node_data.region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  read_a.node_data.region.imageExtent = {16, 16, 1};
+  read_a.vk_image_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+
+  render_graph->add_node(upload_a);
+  render_graph->add_node(upload_b);
+  render_graph->add_node(read_a);
+  command_buffer.use_transfer_write_to_read_barrier_workaround = true;
+  submit(render_graph, command_buffer);
+
+  ASSERT_EQ(6, log.size());
+  EXPECT_EQ(
+      "pipeline_barrier(src_stage_mask=VK_PIPELINE_STAGE_TRANSFER_BIT, "
+      "dst_stage_mask=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT" +
+          endl() +
+          " - image_barrier(src_access_mask=VK_ACCESS_TRANSFER_WRITE_BIT, "
+          "dst_access_mask=VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT, "
+          "old_layout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, "
+          "new_layout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image=0x1, subresource_range=" +
+          endl() +
+          "    aspect_mask=VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level=0, level_count=4294967295, "
+          "base_array_layer=0, layer_count=4294967295  )" +
+          endl() + ")",
+      log[4]);
+}
+
 }  // namespace blender::gpu::render_graph

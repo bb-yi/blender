@@ -510,6 +510,7 @@ void VKBackend::detect_workarounds(VKDevice &device)
     /* Force workarounds and disable extensions. */
     workarounds.not_aligned_pixel_formats = true;
     workarounds.static_viewport_scissor = true;
+    workarounds.transfer_write_to_read_barrier = true;
     extensions.shader_viewport_index_layer = false;
     extensions.fragment_shader_barycentric = false;
     extensions.dynamic_rendering_local_read = false;
@@ -685,6 +686,11 @@ void VKBackend::detect_workarounds(VKDevice &device)
    */
   if (GPU_type_matches(GPU_DEVICE_NVIDIA, GPU_OS_ANY, GPU_DRIVER_OFFICIAL)) {
     extensions.host_image_copy = false;
+    /* Work around NVIDIA proprietary driver failing to synchronize small (< 64 KB)
+     * CopyBufferToImage writes before a subsequent CopyImageToBuffer in the same command buffer
+     * when another small CopyBufferToImage intervenes and only TRANSFER stage/access flags are
+     * used. */
+    workarounds.transfer_write_to_read_barrier = true;
   }
 
 #ifdef _WIN32
