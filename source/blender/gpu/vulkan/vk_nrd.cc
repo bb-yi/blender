@@ -85,7 +85,7 @@ static nrd::Resource nrd_resource(Texture *texture)
   return resource;
 }
 
-static nrd::ReblurSettings make_reblur_settings(bool is_animation)
+static nrd::ReblurSettings make_reblur_settings(bool is_animation, int width, int height)
 {
   nrd::ReblurSettings settings = {};
   settings.maxAccumulatedFrameNum = 31;
@@ -101,9 +101,23 @@ static nrd::ReblurSettings make_reblur_settings(bool is_animation)
   /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
   settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
   settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
-  // 适度收缩空间预模糊半径，避免将近处接触阴影和点光源暗部边界过度抹平
-  settings.diffusePrepassBlurRadius = 28.0f;
-  settings.specularPrepassBlurRadius = 30.0f;
+  /* REBLUR expresses these radii in input pixels. Our resource always matches its
+   * rect, so NRD's dynamic-resolution scale is 1 even for a small trace buffer.
+   * Keep a similar footprint across viewport sizes and resolution presets. */
+  /* The offline sequence preset uses very few samples per frame. Preserve a wider
+   * history repair kernel on small frames to stabilize reflections. */
+  const float radius_scale = std::clamp(
+      float(std::min(width, height)) / 1080.0f, is_animation ? 0.25f : 0.125f, 1.0f);
+  settings.diffusePrepassBlurRadius = 28.0f * radius_scale;
+  settings.specularPrepassBlurRadius = 30.0f * radius_scale;
+  settings.maxBlurRadius *= radius_scale;
+  /* History repair samples a 5x5 kernel at half this stride on the first frame.
+   * Scale it with the other filters and keep the tap spacing integral. */
+  settings.historyFixBasePixelStride = 2u * std::max(1u, uint32_t(7.0f * radius_scale + 0.5f));
+  settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
+  /* Reject samples off the current tangent plane before newly exposed facets have
+   * enough temporal samples for REBLUR's normal rejection. */
+  settings.planeDistanceSensitivity = 0.005f;
   return settings;
 }
 
@@ -163,7 +177,7 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     return false;
   }
 
-  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation);
+  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation, width, height);
   state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
 
   state.sigma_settings = nrd::SigmaSettings{};
@@ -332,7 +346,7 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   if (state->is_animation != input.is_animation) {
     state->is_animation = input.is_animation;
     payload->update_reblur_settings = true;
-    payload->reblur_settings = make_reblur_settings(input.is_animation);
+    payload->reblur_settings = make_reblur_settings(input.is_animation, input.width, input.height);
   }
   payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
                             input.shadow_output != nullptr;
@@ -346,6 +360,10 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   }
 
   nrd::CommonSettings &common_settings = payload->common_settings;
+  /* Offline samples advance by a fixed step. File writes, shader compilation and
+   * render farm load must not affect temporal accumulation. Use NRD's 60 Hz reference
+   * step here and let NRD measure actual draw intervals in the viewport. */
+  common_settings.timeDeltaBetweenFrames = input.is_animation ? 1000.0f / 60.0f : 0.0f;
   if (input.view_to_clip) {
     std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
     std::memcpy(common_settings.viewToClipMatrixPrev,
