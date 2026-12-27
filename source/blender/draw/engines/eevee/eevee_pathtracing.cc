@@ -9385,6 +9385,7 @@ void PathTracingModule::render(draw::View &view,
     nrd_input.view_to_clip = nrd_view_to_clip.base_ptr();
     nrd_input.world_to_view = nrd_world_to_view.base_ptr();
     nrd_input.denoising_range = denoising_range_;
+    nrd_input.strand_material_id = PT_NRD_MATERIAL_STRAND;
     /* NRD expects the jitter offset from the pixel center in pixels, in [-0.5; 0.5] (see
      * NRDSettings.h / NRD-Sample's viewportJitter). Blender's film jitter uses the same units. */
     /* Screen-space Y is flipped to NRD's top-down convention, so the jitter Y flips too. */

@@ -413,6 +413,9 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   common_settings.cameraJitterPrev[1] = input.camera_jitter_prev[1];
   common_settings.disocclusionThreshold = 0.01f;
   common_settings.disocclusionThresholdAlternate = 0.05f;
+  if (input.strand_material_id >= 0) {
+    common_settings.strandMaterialID = float(input.strand_material_id);
+  }
   common_settings.frameIndex = state->frame_index++;
   common_settings.accumulationMode = reset_history ? nrd::AccumulationMode::CLEAR_AND_RESTART :
                                                       nrd::AccumulationMode::CONTINUE;

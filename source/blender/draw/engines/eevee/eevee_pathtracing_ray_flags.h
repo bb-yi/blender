@@ -6,6 +6,8 @@
 
 /* Shared by host scene preparation and Slang transport queries. */
 #define PT_ENV_ALIAS_SUBDIV 4u
+/* Two-bit material field in the NRD normal/roughness texture. */
+#define PT_NRD_MATERIAL_STRAND 2
 #define PT_RAY_CAMERA (1u << 2u)
 #define PT_RAY_DIFFUSE (1u << 3u)
 #define PT_RAY_GLOSSY (1u << 4u)

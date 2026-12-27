@@ -39,6 +39,8 @@ struct NrdDenoiseInput {
   int height = 0;
   float view_z_scale = 1.0f;
   float denoising_range = 1e6f;
+  /* Material ID in the two-bit normal/roughness alpha field, or -1 if unused. */
+  int strand_material_id = -1;
   /* Camera jitter in pixels, in [-0.5, 0.5], as expected by NRD. */
   float camera_jitter[2] = {0.0f, 0.0f};
   float camera_jitter_prev[2] = {0.0f, 0.0f};

@@ -7144,9 +7144,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float3 spec_factor = is_shadow_catcher ? float3(1.0f, 1.0f, 1.0f) :
                              max(lerp(float3(0.02f), float3(1.0f), saturate(spec_alb_eff)),
                                  float3(0.05f, 0.05f, 0.05f));
-  const float mat_id = (pt_max3(guide_diff_alb) < 1e-4f && pt_max3(guide_spec_alb) > 1e-4f) ?
-                           1.0f :
-                           0.0f;
+  /* Subpixel strands exchange depth under jitter. Let REBLUR apply its own
+   * parallax-dependent history test only on the rasterized hair closure. */
+  const bool spec_only = pt_max3(guide_diff_alb) < 1e-4f && pt_max3(guide_spec_alb) > 1e-4f;
+  const float mat_id = primary_hair && !psr_replaced ? float(PT_NRD_MATERIAL_STRAND) :
+                                                       (spec_only ? 1.0f : 0.0f);
 
   const float3 rr_direct = (psr_replaced ? float3(0.0f) :
                                           direct_lit * prim_vol_tr * pt.direct_scale) + emission;
