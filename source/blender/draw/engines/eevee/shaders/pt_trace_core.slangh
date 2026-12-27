@@ -1136,7 +1136,8 @@ float3 pt_trace_shadow_trans(float3 origin,
             ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
         float sh_lod = pt_tri_lod_const(pid, inst, mat);
         if (mat.tex_indices0.x >= 0) {
-          float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f);
+          float4 btex = pt_sample_mat_tex(
+              mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 16u)) != 0u);
           base_c = saturate(btex.rgb * mat.tex_tint.rgb);
           /* 只有显式开启 Alpha 才采信 BaseColor.a——否则 MC 图集 Mipmap 的透明空格子会渗进实心墙穿墙漏光 */
           if (mat.tex_indices1.y < 0 &&
@@ -1146,11 +1147,13 @@ float3 pt_trace_shadow_trans(float3 origin,
           }
         }
         if (mat.tex_indices1.y >= 0) {
-          float4 atex = pt_sample_mat_tex(mat.tex_indices1.y, suv, sh_lod, 0.02f, 1.0f);
+          float4 atex = pt_sample_mat_tex(
+              mat.tex_indices1.y, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 17u)) != 0u);
           ma = saturate(pt_pick_channel(atex, (mat.tex_indices1.w >> 8) & 0xF));
         }
         if (mat.tex_indices1.z >= 0) {
-          float4 ttex = pt_sample_mat_tex(mat.tex_indices1.z, suv, sh_lod, 0.02f, 1.0f);
+          float4 ttex = pt_sample_mat_tex(
+              mat.tex_indices1.z, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 18u)) != 0u);
           mt = saturate(pt_pick_channel(ttex, (mat.tex_indices1.w >> 12) & 0xF));
         }
       }
@@ -1685,16 +1688,30 @@ float2 pt_transform_uv(float2 uv, float4 uv_st, float uv_rot)
 }
 
 /* 硬件非一致索引直接采样 Bindless 纹理（避免 Warp 串行等待） */
-float4 pt_sample_mat_tex(int tex_idx, float2 uv, float tri_lod_const, float cone_width, float ndotd)
+float4 pt_sample_mat_tex(int tex_idx,
+                         float2 uv,
+                         float tri_lod_const,
+                         float cone_width,
+                         float ndotd,
+                         bool closest,
+                         bool fixed_lod = false)
 {
   uint idx = uint(clamp(tex_idx, 0, 255));
-  uint tw = 1u;
-  uint th = 1u;
-  uint mips = 1u;
-  mat_textures[NonUniformResourceIndex(idx)].GetDimensions(0, tw, th, mips);
-  float base_lod = 0.5f * log2(max(float(tw) * float(th), 1.0f));
-  float lambda = base_lod + tri_lod_const + log2(max(cone_width, 1e-6f) / max(abs(ndotd), 1e-3f));
-  lambda = clamp(lambda, 0.0f, max(float(mips) - 1.0f, 0.0f));
+  float lambda = 0.0f;
+  if (!fixed_lod || closest) {
+    uint tw = 1u, th = 1u, mips = 1u;
+    mat_textures[NonUniformResourceIndex(idx)].GetDimensions(0, tw, th, mips);
+    if (closest) {
+      /* The bindless sampler is linear. Sample at the texel center as in hardware shadows. */
+      float2 size = float2(max(tw, 1u), max(th, 1u));
+      uv = (floor(uv * size) + 0.5f) / size;
+    }
+    else {
+      float base_lod = 0.5f * log2(max(float(tw) * float(th), 1.0f));
+      lambda = base_lod + tri_lod_const + log2(max(cone_width, 1e-6f) / max(abs(ndotd), 1e-3f));
+      lambda = clamp(lambda, 0.0f, max(float(mips) - 1.0f, 0.0f));
+    }
+  }
   return mat_textures[NonUniformResourceIndex(idx)].SampleLevel(uv, lambda);
 }
 
@@ -4077,7 +4094,8 @@ bool pt_decode_hit_surface(PtHit h,
       float2 cuv = float2(f16tof32(cs.uv_packed), f16tof32(cs.uv_packed >> 16u));
       float3 ctex = pt_sample_mat_tex(s.mat.tex_indices0.x,
                                       pt_transform_uv(cuv, s.mat.tex_uv_st, s.mat.tex_uv_rot),
-                                      0.0f, cone_width, 1.0f).rgb;
+                                      0.0f, cone_width, 1.0f,
+                                      (s.mat.tex_indices1.w & (1u << 16u)) != 0u).rgb;
       s.base_col = max(ctex * s.mat.tex_tint.rgb, float3(0.0f, 0.0f, 0.0f));
     }
     s.rough = clamp(s.mat.params.x, 0.0f, 1.0f);
@@ -4133,6 +4151,7 @@ bool pt_decode_hit_surface(PtHit h,
   s.hp = ray_orig + ray_dir * h.t;
   s.eps = max(1e-4f, h.t * 1e-5f);
 
+  int ch_pack = s.mat.tex_indices1.w;
   bool need_uv = full_shade || any(s.mat.tex_indices0 >= 0) || (s.mat.tex_indices1.x >= 0) ||
                  (s.mat.tex_indices1.z >= 0) ||
                  (s.mat.tex_indices1.y >= 0) ||
@@ -4164,8 +4183,8 @@ bool pt_decode_hit_surface(PtHit h,
     s.bitan_w = cross(s.n, s.tan_w) * (mirrored ? -1.0f : 1.0f);
 
     if (s.mat.tex_indices0.w >= 0) {
-      float3 nm_rgb =
-          pt_sample_mat_tex(s.mat.tex_indices0.w, hit_uv, tri_lod, cone_width, ndotd).xyz;
+      float3 nm_rgb = pt_sample_mat_tex(
+          s.mat.tex_indices0.w, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 22u)) != 0u).xyz;
       float3 nm_ts = nm_rgb * 2.0f - 1.0f;
       nm_ts.xy *= s.mat.tex_tint.w;
       float3 n_pert = pt_safe_normalize(
@@ -4189,7 +4208,8 @@ bool pt_decode_hit_surface(PtHit h,
   s.base_col = s.mat.base_color.rgb;
   s.alpha_op = clamp(s.mat.extra_params.w, 0.0f, 1.0f);
   if (s.mat.tex_indices0.x >= 0) {
-    float4 btex = pt_sample_mat_tex(s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd);
+    float4 btex = pt_sample_mat_tex(
+        s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 16u)) != 0u);
     s.base_col = saturate(btex.rgb * s.mat.tex_tint.rgb);
     /* 【避坑】：只有材质显式开启了 Alpha（PT_MAT_FLAG_HAS_ALPHA）才采信 BaseColor.a；
      * 否则像 MC Opaque 这种未连 Alpha 插槽的图集材质，Mipmap 会把透明空格子渗进实心墙导致穿墙透天！ */
@@ -4200,7 +4220,6 @@ bool pt_decode_hit_surface(PtHit h,
     }
   }
 
-  int ch_pack = s.mat.tex_indices1.w;
   s.rough = clamp(s.mat.params.x, 0.0f, 1.0f);
   s.metal = clamp(s.mat.params.y, 0.0f, 1.0f);
   s.trans = clamp(s.mat.params.z, 0.0f, 1.0f);
@@ -4209,25 +4228,29 @@ bool pt_decode_hit_surface(PtHit h,
 
   if (s.mat.tex_indices1.y >= 0) {
     float4 atex = pt_sample_mat_tex(
-        s.mat.tex_indices1.y, hit_uv, tri_lod, min(cone_width, 0.02f), ndotd);
+        s.mat.tex_indices1.y, hit_uv, tri_lod, min(cone_width, 0.02f), ndotd, (ch_pack & (1u << 17u)) != 0u);
     s.alpha_op = saturate(pt_pick_channel(atex, (ch_pack >> 8) & 0xF));
   }
   if (s.mat.tex_indices0.y >= 0) {
-    float4 rtex = pt_sample_mat_tex(s.mat.tex_indices0.y, hit_uv, tri_lod, cone_width, ndotd);
+    float4 rtex = pt_sample_mat_tex(
+        s.mat.tex_indices0.y, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 20u)) != 0u);
     s.rough = saturate(pt_pick_channel(rtex, ch_pack & 0xF));
   }
   if (s.mat.tex_indices0.z >= 0) {
-    float4 mtex = pt_sample_mat_tex(s.mat.tex_indices0.z, hit_uv, tri_lod, cone_width, ndotd);
+    float4 mtex = pt_sample_mat_tex(
+        s.mat.tex_indices0.z, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 21u)) != 0u);
     s.metal = saturate(pt_pick_channel(mtex, (ch_pack >> 4) & 0xF));
   }
   if (s.mat.tex_indices1.z >= 0) {
-    float4 ttex = pt_sample_mat_tex(s.mat.tex_indices1.z, hit_uv, tri_lod, cone_width, ndotd);
+    float4 ttex = pt_sample_mat_tex(
+        s.mat.tex_indices1.z, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 18u)) != 0u);
     s.trans = saturate(pt_pick_channel(ttex, (ch_pack >> 12) & 0xF));
   }
 
   /* Reduced PSR hits still contribute radiance, including off-camera emitters. */
   if (s.mat.tex_indices1.x >= 0) {
-    s.mat_emis *= pt_sample_mat_tex(s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd).rgb;
+    s.mat_emis *= pt_sample_mat_tex(
+        s.mat.tex_indices1.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 19u)) != 0u).rgb;
   }
   if ((s.mat.flags & PT_MAT_FLAG_UNLIT) != 0u) {
     s.unlit = true;

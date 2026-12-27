@@ -1029,6 +1029,16 @@ struct ExtractedMaterial {
   TexSlotInfo transmission_tex;
   float3 volume_att_color = float3(1.0f);
   float volume_att_dist = 1.0e6f;
+
+  int texture_channels() const
+  {
+    return (roughness_tex.channel & 0xF) | ((metallic_tex.channel & 0xF) << 4) |
+           ((alpha_tex.channel & 0xF) << 8) | ((transmission_tex.channel & 0xF) << 12) |
+           (int(base_color_tex.closest) << 16) | (int(alpha_tex.closest) << 17) |
+           (int(transmission_tex.closest) << 18) | (int(emission_tex.closest) << 19) |
+           (int(roughness_tex.closest) << 20) | (int(metallic_tex.closest) << 21) |
+           (int(normal_tex.closest) << 22);
+  }
 };
 
 static void set_unconnected_black(ExtractedMaterial &em)
@@ -5207,16 +5217,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       const int idx_alpha = register_tex(tex_alpha);
       const int idx_trans = register_tex(tex_trans);
 
-      const uint packed_ch = (uint(em.roughness_tex.channel & 0xF)) |
-                             (uint(em.metallic_tex.channel & 0xF) << 4u) |
-                             (uint(em.alpha_tex.channel & 0xF) << 8u) |
-                             (uint(em.transmission_tex.channel & 0xF) << 12u) |
-                             (em.base_color_tex.closest ? (1u << 16u) : 0u) |
-                             (em.alpha_tex.closest ? (1u << 17u) : 0u) |
-                             (em.transmission_tex.closest ? (1u << 18u) : 0u);
-
       material_record.tex_indices0 = int4(idx_base, idx_rough, idx_metal, idx_norm);
-      material_record.tex_indices1 = int4(idx_emis, idx_alpha, idx_trans, int(packed_ch));
+      material_record.tex_indices1 = int4(idx_emis, idx_alpha, idx_trans, em.texture_channels());
 
       const TexSlotInfo &uv_ref = em.base_color_tex.image ? em.base_color_tex :
                                   em.normal_tex.image ? em.normal_tex :
@@ -6159,6 +6161,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
       }
       if (slot >= 0) {
         mrec.tex_indices0.x = slot;
+        mrec.tex_indices1.w = em.texture_channels();
         mrec.tex_uv_st = float4(em.base_color_tex.uv_scale, em.base_color_tex.uv_offset);
         mrec.tex_uv_rot = em.base_color_tex.uv_rot;
         if (em.base_color_resolved) {
