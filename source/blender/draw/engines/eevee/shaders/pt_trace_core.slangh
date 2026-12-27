@@ -4636,6 +4636,7 @@ float3 pt_trace_path(float3 orig,
                      PtRayCone cone,
                      PtInteriorList interior_list,
                      bool boost_disocc,
+                     bool from_camera_surface,
                      uint start_receiver_light_set,
                      bool start_world_env_disabled,
                      float primary_nee_flux,
@@ -4715,6 +4716,11 @@ float3 pt_trace_path(float3 orig,
       throughput *= v_tr;
     }
 #endif
+    /* The BSDF and light samples of the same emitter must use the same clamp.
+     * Transparent cutouts do not scatter. Refraction and PSR do, even when they
+     * did not spend a regular bounce. */
+    const float emitter_cap = (from_camera_surface && b == 1u && glass_bonus == 0u) ?
+                                  pt.clamp_direct : path_b_cap;
     if (!h.hit) {
       if (!recorded_b1) {
         recorded_b1 = true;
@@ -4733,7 +4739,7 @@ float3 pt_trace_path(float3 orig,
       }
       float3 sky_raw_env = cur_world_off ? float3(0.0f, 0.0f, 0.0f) : pt_eval_world_lod(dir, env_mip);
       float3 sky_rad = sky_raw_env * sky_mis;
-      float3 sky_c = pt_clamp_luma(throughput * sky_rad, path_b_cap);
+      float3 sky_c = pt_clamp_luma(throughput * sky_rad, emitter_cap);
       accum += sky_c;
       if (record_rpte) {
         float wi_r = pt_rpte_target_pdf(sky_c);
@@ -4795,7 +4801,7 @@ float3 pt_trace_path(float3 orig,
       if ((!diffuse_path || !(s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY)) &&
           pt_light_affects_receiver(s.inst.emissive_excluded_light_sets, cur_recv_ls)) {
         float mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir), cur_nee_domain_flux);
-        accum += pt_clamp_luma(throughput * s.mat_emis * mis, path_b_cap);
+        accum += pt_clamp_luma(throughput * s.mat_emis * mis, emitter_cap);
       }
       throughput *= s.transmittance;
       if (pt_max3(throughput) < 1.0e-5f || ++alpha_skips >= 32u) break;
@@ -4837,7 +4843,7 @@ float3 pt_trace_path(float3 orig,
     if ((!diffuse_path || (s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) == 0u) &&
         pt_light_affects_receiver(s.inst.emissive_excluded_light_sets, cur_recv_ls)) {
       float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir), cur_nee_domain_flux);
-      float3 em_c = pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
+      float3 em_c = pt_clamp_luma(throughput * (s.mat_emis * emis_mis), emitter_cap);
       accum += em_c;
       if (record_rpte && pt_luma(em_c) > 1e-5f && rpte_rc_idx != RPTE_RC_IDX_UNFOUND) {
         float wi_e = pt_rpte_target_pdf(em_c);
@@ -6726,6 +6732,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                  cur_cone,
                                  cur_il,
                                  is_diff_job && is_disoccluded && is_dark_indirect,
+                                 !psr_replaced,
                                  psr_receiver_light_set,
                                  psr_world_env_disabled,
                                  primary_nee_flux,
@@ -6806,7 +6813,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (is_last_sub) {
       caustic_buf[aux_index] = uint4(0u, 0u, 0u, 0u);
     }
-    caustic_diff = c_irrad * diff_col * PT_INV_PI;
+    caustic_diff = pt_clamp_luma(c_irrad * diff_col * PT_INV_PI, pt.clamp_indirect);
     indir_diff += caustic_diff;
   }
 
@@ -6861,11 +6868,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
-  /* Sanitize and clamp radiance channels before NRD / DLSS-RR / NPR output packing. */
+  /* These denoising channels include primary mesh and world light, as well as
+   * indirect paths. Each contribution has already been clamped at its source. */
   direct_lit = pt_safe_rgb(direct_lit);
   emission = pt_safe_rgb(emission);
-  indir_diff = pt_clamp_luma(pt_safe_rgb(indir_diff), pt.clamp_indirect);
-  indir_spec = pt_clamp_luma(pt_safe_rgb(indir_spec), pt.clamp_indirect);
+  indir_diff = pt_safe_rgb(indir_diff);
+  indir_spec = pt_safe_rgb(indir_spec);
 
   if (fold_local_into_nrd && !psr_replaced) {
     const float3 local_vol_tr = shared_lighting ? float3(1.0f) : prim_vol_tr;
@@ -6969,6 +6977,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
                            1.0f :
                            0.0f;
 
+  const float3 rr_direct = (psr_replaced ? float3(0.0f) :
+                                          direct_lit * prim_vol_tr * pt.direct_scale) + emission;
   PathTracingAux aux;
   aux.diff_factor = float4(
       diff_factor,
@@ -7037,17 +7047,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
     const float3 cur_vol_tr = shared_lighting ? float3(1.0f) : clamp(prim_vol_tr, 0.0f, 1.0f);
     if (dlss_rr_mode) {
-      float dlss_exp_r = max(pt.pt_tuning_f.w, 1e-4f);
-      float auto_cap_r = clamp(
-          pt_luma(direct_lit + emission) * 8.0f, 4.0f / dlss_exp_r, 20.0f / dlss_exp_r);
-      float indir_cap_r = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect :
-                                                       (is_unbiased_ref ? 0.0f : auto_cap_r);
-      float3 base_hdr_r = pt_clamp_luma((psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
-                                                        (direct_lit * prim_vol_tr * pt.direct_scale)) +
-                                            emission,
-                                        pt.clamp_direct) +
-                          pt_clamp_luma((indir_spec + (d_res.env_diff + caustic_diff) * prim_vol_tr) * pt.indirect_scale + prim_vol_insc,
-                                        indir_cap_r);
+      const float3 base_hdr_r = rr_direct +
+                                (indir_spec + (d_res.env_diff + caustic_diff) * prim_vol_tr) *
+                                    pt.indirect_scale + prim_vol_insc;
       aux.spec_factor = float4(diff_col, asfloat(pt_pack_unorm10x3(cur_vol_tr)));
       if (use_restir_gi) {
         aux.emission = float4(d_res.env_diff, 0.0f);
@@ -7192,25 +7194,22 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
     }
   }
+  /* Demodulation can magnify highlights on dark surfaces. Bound the REBLUR input
+   * independently of the user clamp, which applies to path contributions. */
+  const float nrd_demod_limit = (is_unbiased_ref || (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u) ?
+                                    0.0f : 256.0f;
+  float3 full_hdr = float3(0.0f);
+  if (dlss_rr_mode) {
+    const float dlss_exp_s = max(pt.pt_tuning_f.w, 1e-4f);
+    const float3 hdr_raw = is_shadow_catcher ?
+                               ((pt.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u ?
+                                    float3(sc_shadow_tr, sc_shadow_tr, sc_shadow_tr) :
+                                    (indir_diff + sc_bounce_add)) :
+                               (rr_direct + (indir_diff + indir_spec) * pt.indirect_scale);
+    full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);
+  }
   if (sub_accum) {
     if (dlss_rr_mode) {
-      const float dlss_exp_s = max(pt.pt_tuning_f.w, 1e-4f);
-      const float auto_cap = clamp(
-          pt_luma(direct_lit + emission) * 8.0f, 4.0f / dlss_exp_s, 20.0f / dlss_exp_s);
-      const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect :
-                                                                   (is_unbiased_ref ? 0.0f : auto_cap);
-      const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
-      const float3 dir_clamped = pt_clamp_luma(
-          (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr * pt.direct_scale)) + emission,
-          pt.clamp_direct);
-      const float3 hdr_raw = is_shadow_catcher ?
-                                 ((pt.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u ?
-                                      float3(sc_shadow_tr, sc_shadow_tr, sc_shadow_tr) :
-                                      (indir_diff + sc_bounce_add)) :
-                                 (dir_clamped + indir_clamped * pt.indirect_scale);
-      const float3 full_hdr = has_dbg_guide ?
-                                  dbg_col :
-                                  pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);
       out_diffuse_img[nrd_px] = float4(
           lerp(out_diffuse_img[nrd_px].rgb, full_hdr, sub_w), 1.0f);
       float safe_hd = (spec_hitdist < 0.0f || guide_r >= 0.35f) ?
@@ -7220,8 +7219,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
       out_shadow_img[nrd_px] = float4(lerp(out_shadow_img[nrd_px].x, safe_hd, sub_w));
     }
     else {
-      const float nrd_demod_limit = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) :
-                                                                 (is_unbiased_ref ? 0.0f : 256.0f);
       const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
       const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
       float4 cur_d = float4(pt_linear_to_ycocg(diff_in), pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
@@ -7245,25 +7242,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
 
   if (dlss_rr_mode) {
-    // 仅钳制间接光火萤虫，绝不用 clamp_indirect 压平直接光与自发光，保持与 Albedo 引导层的线性物理比例
-    /* 暗角里把默认火萤虫峰值压到 6.0，亮处最高保留到 20.0，防止高能单像素在暗灰面上炸出 DLSS-RR 黑云环 */
-    const float dlss_exp_s = max(pt.pt_tuning_f.w, 1e-4f);
-    const float auto_cap = clamp(
-        pt_luma(direct_lit + emission) * 8.0f, 4.0f / dlss_exp_s, 20.0f / dlss_exp_s);
-    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect :
-                                                                 (is_unbiased_ref ? 0.0f : auto_cap);
-    const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
-    const float3 dir_clamped = pt_clamp_luma(
-        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr * pt.direct_scale)) + emission,
-        pt.clamp_direct);
-    const float3 hdr_raw = is_shadow_catcher ?
-                               ((pt.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u ?
-                                    float3(sc_shadow_tr, sc_shadow_tr, sc_shadow_tr) :
-                                    (indir_diff + sc_bounce_add)) :
-                               (dir_clamped + indir_clamped * pt.indirect_scale);
-    const float3 full_hdr = has_dbg_guide ?
-                                dbg_col :
-                                pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);
     /* RTXPT PrepareDLSSRRGuides: 把自发光/稳定亮度混入引导 DiffuseAlbedo，避免高亮区域降噪抹糊，并保持 1e-4 下限 */
     const float3 stable_alb = sqrt(emission / (1.0f + pt_max3(emission)));
     const float stable_avg = (stable_alb.x + stable_alb.y + stable_alb.z) * (1.0f / 3.0f);
@@ -7298,9 +7276,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
     out_shadow_img[nrd_px] = float4(safe_hit_dist);
   }
   else {
-    // 限制解调后的辐射度峰值，防止超大亮斑在 NRD YCoCg 空间触发 AntiFirefly 独立钳制 Y 造成纯红溢出色
-    const float nrd_demod_limit = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) :
-                                                               (is_unbiased_ref ? 0.0f : 256.0f);
     const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
     const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
     out_diffuse_img[nrd_px] = float4(

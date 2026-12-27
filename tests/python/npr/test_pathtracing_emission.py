@@ -203,11 +203,25 @@ def run(path):
     pt.pathtracing_max_emissive_triangles = 65536
     full = measure('dense-direct')
     assert full > 0.4
+    # This path ends at the first surface and sees only a directly sampled emitter.
+    # The indirect clamp must not attenuate that contribution a second time.
+    original_indirect = pt.clamp_surface_indirect
+    pt.clamp_surface_indirect = 0.05
+    np.testing.assert_allclose(measure('dense-direct-indirect-clamp'), full, rtol=0.09)
+    pt.clamp_surface_indirect = original_indirect
     pt.pathtracing_max_emissive_triangles = 256
     np.testing.assert_allclose(measure('dense-budget'), full, rtol=0.09)
     pt.pathtracing_max_bounces = 3
     pt.pathtracing_use_neeat = False
     indirect = measure('dense-bsdf')
+    # The same one-bounce light path sampled from the receiver uses the same clamp.
+    pt.clamp_surface_indirect = 0.05
+    np.testing.assert_allclose(measure('dense-bsdf-indirect-clamp'), indirect, rtol=0.09)
+    pt.clamp_surface_indirect = original_indirect
+    original_direct = pt.clamp_surface_direct
+    pt.clamp_surface_direct = 0.05
+    assert measure('dense-bsdf-direct-clamp') < indirect * 0.25
+    pt.clamp_surface_direct = original_direct
     pt.pathtracing_use_neeat = True
     for sampler in ('LIGHT_BVH', 'REGIR'):
         pt.pathtracing_light_sampling = sampler
