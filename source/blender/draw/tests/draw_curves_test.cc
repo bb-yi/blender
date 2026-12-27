@@ -58,6 +58,7 @@ static void test_draw_curves_lib()
 
   UniformBuffer<CurvesInfos> curves_info_buf;
   curves_info_buf.is_point_attribute = 0b10;
+  curves_info_buf.curve_stride = 0;
   /* Ribbon. */
   curves_info_buf.vertex_per_segment = 2;
   curves_info_buf.half_cylinder_face_count = 1;

@@ -104,6 +104,13 @@ struct Curves {
   {
     curves::Indirection ind;
     ind.is_cyclic_point = false;
+    if (drw_curves.curve_stride != 0u) {
+      const int3 indices = drw_curves.uniform_curve_indices(segment.id, segment.v_idx);
+      ind.curve_id = indices.x;
+      ind.curve_segment = indices.y;
+      ind.is_end_of_curve = indices.z != 0;
+      return ind;
+    }
     ind.is_end_of_curve = false;
     ind.curve_id = 0;
 

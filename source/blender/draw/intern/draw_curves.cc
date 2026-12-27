@@ -461,6 +461,11 @@ void curves_bind_resources_implementation(PassT &sub_ps,
     }
   }
 
+  if (cache.uniform_point_count != 0) {
+    /* Ribbons add a restart index. Cylinders need only the segments between points. */
+    const uint points = uint(cache.uniform_point_count);
+    curves_infos.curve_stride = face_per_segment < 2 ? points + 1u : points - 1u;
+  }
   curves_infos.half_cylinder_face_count = face_per_segment;
   curves_infos.vertex_per_segment = face_per_segment < 2 ? (face_per_segment + 1) :
                                                            ((face_per_segment + 1) * 2 + 1);

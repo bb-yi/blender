@@ -621,7 +621,19 @@ struct [[host_shared]] CurvesInfos {
   uint vertex_per_segment;
   /* Edge count for the visible half cylinder. Equal to face count + 1. */
   uint half_cylinder_face_count;
-  uint _pad0;
+  /* Segment IDs per curve, or zero to fetch the topology indirection buffer. */
+  uint curve_stride;
+
+  /* Return curve ID, point within the curve and strip restart. */
+  int3 uniform_curve_indices(uint segment_id, uint vertex_in_segment) const
+  {
+    const uint curve = segment_id / curve_stride;
+    const uint point = segment_id - curve * curve_stride;
+    if (half_cylinder_face_count > 1u) {
+      return int3(int(curve), int(point + (vertex_in_segment & 1u)), 0);
+    }
+    return point + 1u == curve_stride ? int3(0, 0, 1) : int3(int(curve), int(point), 0);
+  }
 };
 
 #pragma pack(push, 4)

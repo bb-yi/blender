@@ -54,6 +54,32 @@ def main():
                              for t in (0.2, 0.5, 0.8)])
         print("CURVE_PROPERTIES", length, intercept, samples.tolist(), flush=True)
         np.testing.assert_allclose(samples, expected, atol=0.025)
+    # Equal point counts allow direct indexing. Give each strand a different physical
+    # length, then add an off-camera strand to exercise indirect indexing on the same data.
+    curves.add_curves([4, 4])
+    for strand_index, x in enumerate((-1.0, 1.0), start=1):
+        for i in range(4):
+            point = curves.points[strand_index * 4 + i]
+            point.position = (x, (i - 1.5) * (1.0 - strand_index * 0.2), 1)
+            point.radius = 0.16
+    direct = {}
+    for shape in ("STRAND", "STRIP", "CYLINDER"):
+        scene.render.hair_type = shape
+        pixels, _ = render_mask(scene, directory / f"uniform-{shape}.exr")
+        for lo, hi, expected in ((10, 32, 2.4), (34, 62, 3.0), (64, 86, 1.8)):
+            region = pixels[:, lo:hi]
+            lengths = region[region[:, :, 2] > 0.5, 0]
+            assert len(lengths) > 10, f"Missing {shape} strand at {lo}"
+            np.testing.assert_allclose(lengths, expected, atol=0.025)
+        direct[shape] = pixels
+
+    curves.add_curves([3])
+    for i in range(3):
+        curves.points[12 + i].position = (8, i, 1)
+    for shape, expected in direct.items():
+        scene.render.hair_type = shape
+        pixels, _ = render_mask(scene, directory / f"mixed-{shape}.exr")
+        np.testing.assert_allclose(pixels, expected, atol=0.001, err_msg=shape)
     print("CURVE_LENGTH_INTERCEPT_OK", flush=True)
 
 

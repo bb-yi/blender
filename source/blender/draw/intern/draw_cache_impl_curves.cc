@@ -173,6 +173,7 @@ void CurvesEvalCache::clear()
   this->basis_cache_buf.reset();
   this->basis_cache_offset_buf.reset();
 
+  uniform_point_count = 0;
   this->indirection_cylinder_buf.reset();
   this->indirection_ribbon_buf.reset();
 
@@ -752,8 +753,20 @@ void CurvesEvalCache::ensure_common(const bke::CurvesGeometry &curves)
     return;
   }
   this->points_by_curve_buf = gpu::VertBuf::from_span(curves.points_by_curve().data());
-  this->evaluated_points_by_curve_buf = gpu::VertBuf::from_span(
-      curves.evaluated_points_by_curve().data());
+  const OffsetIndices evaluated = curves.evaluated_points_by_curve();
+  this->evaluated_points_by_curve_buf = gpu::VertBuf::from_span(evaluated.data());
+
+  /* Detect a fixed stride once per topology. Control point counts can differ from the
+   * evaluated counts when curves use different types or resolutions. */
+  if (!curves.has_cyclic_curve() && !evaluated.is_empty() && evaluated[0].size() > 1) {
+    uniform_point_count = int(evaluated[0].size());
+    for (const int i : evaluated.index_range()) {
+      if (evaluated[i].size() != uniform_point_count) {
+        uniform_point_count = 0;
+        break;
+      }
+    }
+  }
 
   /* TODO(fclem): Optimize shaders to avoid needing to upload this data if data is uniform.
    * This concerns all varray. */
@@ -871,6 +884,10 @@ gpu::VertBufPtr &CurvesEvalCache::indirection_buf_get(CurvesModule &module,
   }
 
   this->ensure_common(curves);
+  if (uniform_point_count != 0) {
+    /* The fast path never fetches this sampler. Bind the existing signed integer buffer. */
+    return evaluated_points_by_curve_buf;
+  }
 
   indirection_buf = module.evaluate_topology_indirection(curves.curves_num(),
                                                          curves.evaluated_points_num(),

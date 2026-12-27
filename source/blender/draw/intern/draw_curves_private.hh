@@ -136,6 +136,9 @@ struct CurvesEvalCache {
 
   /* --- Indirection buffers. --- */
 
+  /** Common evaluated point count of non-cyclic curves, or zero for indirect lookup. */
+  int uniform_point_count = 0;
+
   /* Map primitive to point ID and curve ID. Contains restart indices for line and triangle strip
    * primitive. */
   gpu::VertBufPtr indirection_ribbon_buf;
