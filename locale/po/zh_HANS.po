@@ -173270,3 +173270,307 @@ msgstr "贴花通道覆盖"
 msgctxt "Operator"
 msgid "Only This Channel"
 msgstr "仅此通道"
+
+msgid "Cycles Alignment"
+msgstr "Cycles 对齐"
+
+msgid "Align BSDF, shadow terminator, and transmission behavior with Cycles reference"
+msgstr "将 BSDF、阴影终结线与透射行为与 Cycles 参考保持对齐"
+
+msgid "Custom PT Samples"
+msgstr "自定义路径追踪采样"
+
+msgid "Use separate viewport and render sample counts when Path Tracing is active"
+msgstr "启用路径追踪时，分别指定视图与最终渲染采样数"
+
+msgid "PT Viewport Samples"
+msgstr "路径追踪视图采样"
+
+msgid "Viewport sample count in Path Tracing mode (0 = infinite; 1-SPP Realtime stays continuous)"
+msgstr "路径追踪模式下的视图采样数（0 为无限；1-SPP 实时模式保持连续）"
+
+msgid "PT Render Samples"
+msgstr "路径追踪渲染采样"
+
+msgid "Final render sample count in Path Tracing mode"
+msgstr "路径追踪模式下的最终渲染采样数"
+
+msgid "Paths per Sample"
+msgstr "每采样路径数"
+
+msgid "Path tracing rays accumulated per EEVEE TAA sample (reuses GBuffer, NPR, shadows, and denoiser)"
+msgstr "每个 EEVEE TAA 采样内累积的路径追踪光线数（复用 GBuffer、NPR、阴影与降噪器）"
+
+msgid "Active Backend"
+msgstr "当前后端"
+
+msgid "Resolved path tracing backend for Auto mode"
+msgstr "自动模式下实际启用的路径追踪后端"
+
+msgid "Active Denoiser"
+msgstr "当前降噪器"
+
+msgid "Resolved path tracing denoiser for Auto mode"
+msgstr "自动模式下实际启用的路径追踪降噪器"
+
+msgid "Active Scale"
+msgstr "当前缩放比例"
+
+msgid "Resolved internal tracing scale for Auto mode"
+msgstr "自动模式下实际启用的内部追踪缩放比例"
+
+msgid "Compiling EEVEE Hardware Shadow pipeline"
+msgstr "正在编译 EEVEE 硬件阴影管线"
+
+msgid "GPU Timings (Vulkan)"
+msgstr "GPU 耗时（Vulkan）"
+
+msgid "GPU Timings"
+msgstr "GPU 耗时"
+
+msgid "Collect non-blocking asynchronous Vulkan GPU timestamps in viewport and final render"
+msgstr "在视图和最终渲染中以非阻塞异步方式采集 Vulkan GPU 时间戳"
+
+msgid "Strict GPU Barriers"
+msgstr "严格 GPU 屏障"
+
+msgid "Strict GPU Serialization"
+msgstr "严格 GPU 串行化"
+
+msgid "Insert pipeline barriers at profiler boundaries for exact non-overlapping per-pass GPU attribution (adds ~5-15% overhead)"
+msgstr "在分析器边界插入管线屏障以获取不重叠的精确逐通道 GPU 耗时（增加约 5%–15% 开销）"
+
+msgid "Hold Last Nav Snapshot"
+msgstr "保持上次导航快照"
+
+msgid "Nav Hold"
+msgstr "导航快照保持"
+
+msgid "Hold the latest interactive navigation snapshot in the profiler while the viewport is idle"
+msgstr "视图静止时在分析器中保留最近一次交互导航的耗时快照"
+
+msgid "Pause Viewport"
+msgstr "暂停视图采集"
+
+msgid "Freeze displayed viewport profiler data without interrupting Eevee rendering"
+msgstr "冻结显示的视图分析器数据，不中断 EEVEE 渲染"
+
+msgid "Sort runtime stage lists by measured cost descending"
+msgstr "按实测耗时从高到低排列运行时阶段列表"
+
+msgid "HUD Top 5 Bottlenecks"
+msgstr "HUD 前 5 瓶颈"
+
+msgid "HUD Top Stages"
+msgstr "HUD 热点阶段"
+
+msgid "Show the top 5 bottleneck stages in the viewport HUD"
+msgstr "在视图 HUD 中显示耗时最高的 5 个瓶颈阶段"
+
+msgid "Per-Sample (Final Render)"
+msgstr "按单采样显示（最终渲染）"
+
+msgid "Per-Sample Timing"
+msgstr "单采样耗时"
+
+msgid "Display Final Render timings normalized per sample in the profiler tree"
+msgstr "在分析器树中将最终渲染耗时归一化为单采样均值显示"
+
+msgid "Avg Window"
+msgstr "均值窗口"
+
+msgid "Number of recent frames averaged for viewport profiler timings"
+msgstr "计算视图分析器均值时所统计的最近帧数"
+
+msgid "Final Frame History"
+msgstr "最终帧历史记录"
+
+msgid "Measured final frames as JSON, oldest first (up to 256)"
+msgstr "以 JSON 记录的最终渲染帧耗时，按时间从旧到新排列（最多 256 帧）"
+
+msgid "Latest Final Frame"
+msgstr "最新最终帧"
+
+msgid "Latest measured final frame as a JSON array"
+msgstr "以 JSON 数组表示的最新最终渲染帧耗时"
+
+msgid "Viewport Performance Summary"
+msgstr "视图性能摘要"
+
+msgid "Latest Eevee viewport performance summary"
+msgstr "最新的 EEVEE 视图性能摘要"
+
+msgid "Viewport Performance Report"
+msgstr "视图性能报告"
+
+msgid "Latest Eevee viewport detailed stage report"
+msgstr "最新的 EEVEE 视图分阶段详细报告"
+
+msgid "Latest Eevee final render performance report"
+msgstr "最新的 EEVEE 最终渲染性能报告"
+
+msgid "Performance View"
+msgstr "性能视图"
+
+msgid "Choose between runtime timings, engine compilation waves, and per-material compilation timings"
+msgstr "在运行时耗时、引擎编译波次与逐材质编译耗时之间切换"
+
+msgid "End-to-end viewport and render timing"
+msgstr "端到端视图与最终渲染耗时"
+
+msgid "Compile"
+msgstr "编译"
+
+msgid "Engine shader, raytracing, and pipeline compilation timing"
+msgstr "引擎着色器、光线追踪与管线编译耗时"
+
+msgid "Per-material shader compilation timing list"
+msgstr "逐材质着色器编译耗时列表"
+
+msgctxt "Operator"
+msgid "Clear Compile History"
+msgstr "清除编译历史"
+
+msgid "Clear Compile History"
+msgstr "清除编译历史"
+
+msgid "Clear recorded engine and material compilation timing history"
+msgstr "清除已记录的引擎与材质编译耗时历史"
+
+msgid "Display Eevee performance profiler results as a hierarchical tree"
+msgstr "以层级树形式显示 EEVEE 性能分析结果"
+
+msgid "Cont."
+msgstr "连续"
+
+msgid "Hand Idle"
+msgstr "输入空闲"
+
+msgid "Nav"
+msgstr "导航中"
+
+msgid "1. Input & Operators"
+msgstr "1. 输入与操作"
+
+msgid "2. Scene Update"
+msgstr "2. 场景更新"
+
+msgid "Depsgraph Eval"
+msgstr "依赖图求值"
+
+msgid "Python Handlers"
+msgstr "Python 回调"
+
+msgid "calls"
+msgstr "次调用"
+
+msgid "3. Draw Sync & Prep"
+msgstr "3. 绘制同步与准备"
+
+msgid "4. Viewport GPU"
+msgstr "4. 视图 GPU"
+
+msgid "Overlay (Wireframe/Gizmo)"
+msgstr "叠加层（线框/操控器）"
+
+msgid "Viewport Compositor"
+msgstr "视图合成器"
+
+msgid "N/A (Enable Vulkan GPU Timings)"
+msgstr "不可用（请开启 Vulkan GPU 耗时）"
+
+msgid "5. Other Editors & UI"
+msgstr "5. 其他编辑器与界面"
+
+msgid "6. Vulkan Queue & Present"
+msgstr "6. Vulkan 队列与呈现"
+
+msgid "In-Flight"
+msgstr "在途帧"
+
+msgid "Fence Wait"
+msgstr "围栏等待"
+
+msgid "Swapchain Acquire"
+msgstr "交换链获取"
+
+msgid "Present Call"
+msgstr "呈现调用"
+
+msgid "Input -> GPU Done"
+msgstr "输入 -> GPU 完成"
+
+msgid "Compiling"
+msgstr "编译中"
+
+msgid "queued"
+msgstr "个排队"
+
+msgid "See Compile tab"
+msgstr "详见“编译”页"
+
+msgid "Last Compile"
+msgstr "上次编译"
+
+msgid "items"
+msgstr "项"
+
+msgid "GPU Timing Mode"
+msgstr "GPU 计时模式"
+
+msgid "Strict Barriers"
+msgstr "严格屏障"
+
+msgid "Async Non-Blocking"
+msgstr "异步非阻塞"
+
+msgid "RenderTime"
+msgstr "渲染耗时"
+
+msgid "Engine Compile Total"
+msgstr "引擎编译总计"
+
+msgid "events"
+msgstr "个事件"
+
+msgid "waves"
+msgstr "个波次"
+
+msgid "By Category"
+msgstr "按类别"
+
+msgid "No engine shader/pipeline compilation recorded yet."
+msgstr "尚未记录到引擎着色器或管线编译。"
+
+msgid "Compile Waves (Recent First)"
+msgstr "编译波次（最新在前）"
+
+msgid "MT Sum"
+msgstr "多线程累计"
+
+msgid "async"
+msgstr "异步"
+
+msgid "ready"
+msgstr "就绪"
+
+msgid "compiling"
+msgstr "编译中"
+
+msgid "failed"
+msgstr "失败"
+
+msgid "Total Compile"
+msgstr "编译总计"
+
+msgid "No material shader compilations recorded yet."
+msgstr "尚未记录到材质着色器编译。"
+
+msgid "pass"
+msgstr "通道"
+
+msgid "hit"
+msgstr "命中缓存"
+
+msgid "Viewport: Enable Profiler and redraw a 3D Viewport to capture real timings."
+msgstr "视图：请启用性能分析器并重绘 3D 视图以采集实测耗时。"
