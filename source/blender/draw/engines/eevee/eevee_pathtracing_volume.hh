@@ -96,7 +96,7 @@ class PTVolumeSubsystem {
   int atlas_slot_ = 0;
   int ind_slot_ = 0;
   int grid_slot_ = 0;
-  uint32_t atlas_shrink_frames_ = 0;
+  uint32_t atlas_small_uploads_[kAtlasRingSlots] = {};
   bool atlas_submitted_ = false;
   bool ind_submitted_ = false;
   bool grid_submitted_ = false;

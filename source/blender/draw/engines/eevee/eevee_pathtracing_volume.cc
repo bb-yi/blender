@@ -104,6 +104,36 @@ static constexpr size_t kMaxBrickMaskEntries = size_t(128u) * 128u * 128u;
 static constexpr size_t kMaxSourceAtlasBytes = size_t(1536u) * 1024u * 1024u;
 static constexpr float kMaxMeshVolumeCoord = 1.0e7f;
 
+/* Each slot keeps spare slabs for growing animations. A format change replaces the
+ * allocation anyway, so choose a fresh capacity without multiplying the old one. */
+static constexpr int atlas_capacity(const int current,
+                                    const int needed,
+                                    const bool format_changed,
+                                    uint32_t &small_uploads)
+{
+  small_uploads = current > 16 && needed * 2 < current ? small_uploads + 1 : 0;
+  if (!format_changed && needed <= current && small_uploads <= 60) {
+    return current;
+  }
+  small_uploads = 0;
+  const int growth = needed > current && !format_changed ? current * 3 / 2 : 0;
+  const int target = needed <= 8 ? needed : std::max(needed + 8, growth);
+  const int limit = needed <= current ? current : kMaxAtlasBricks / 1024;
+  return std::min(limit, target);
+}
+
+static_assert([]() {
+  uint32_t small = 59;
+  if (atlas_capacity(80, 20, false, small) != 80 || small != 60) {
+    return false;
+  }
+  uint32_t interrupted = small;
+  const int shrunk = atlas_capacity(80, 20, false, small);
+  return shrunk >= 20 && shrunk < 80 && small == 0 &&
+         atlas_capacity(80, 40, false, interrupted) == 80 && interrupted == 0 &&
+         atlas_capacity(80, 78, true, small) == 80 && atlas_capacity(160, 169, false, small) == 170;
+}());
+
 static inline float vol_safe_finite(const float v, const float fallback = 0.0f)
 {
   return std::isfinite(v) ? v : fallback;
@@ -2927,6 +2957,7 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
     valid_ind_uploaded_ = false;
     for (int s = 0; s < kAtlasRingSlots; s++) {
       has_vel_atlas_[s] = false;
+      atlas_small_uploads_[s] = 0;
       brick_atlas_tx_[s].reset();
       vel_atlas_tx_[s].reset();
       atlas_dims_[s] = int3(0);
@@ -3293,6 +3324,7 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
           brick_atlas_tx_[1].reset();
           vel_atlas_tx_[1].reset();
           atlas_dims_[1] = int3(0);
+          atlas_small_uploads_[1] = 0;
           vel_dims_[1] = int3(0);
           has_vel_atlas_[1] = false;
         }
@@ -3529,16 +3561,13 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
 
       /* 容量分桶对齐：Z 维度按 1.5x 几何增长或 8-slab 步进，大幅减少 VkImage 销毁/重建 */
       const int cur_ab_z = atlas_dims_[atlas_slot_].z / 12;
-      const bool need_shrink = (cur_ab_z > 16) && (ab_z_needed * 2 < cur_ab_z) &&
-                               (++atlas_shrink_frames_ > 60u);
       const bool fmt_changed = (atlas_is_r16_[atlas_slot_] != (!any_fire));
+      const int ab_z_alloc = atlas_capacity(
+          cur_ab_z, ab_z_needed, fmt_changed, atlas_small_uploads_[atlas_slot_]);
       if (brick_atlas_tx_[atlas_slot_] == nullptr ||
           brick_atlas_tx_[atlas_slot_]->gpu_texture() == nullptr ||
-          cur_ab_z < ab_z_needed || fmt_changed || need_shrink)
+          cur_ab_z != ab_z_alloc || fmt_changed)
       {
-        const int ab_z_alloc =
-            (ab_z_needed <= 8) ? ab_z_needed :
-                                 std::min(170, std::max(ab_z_needed + 8, (cur_ab_z * 3) / 2));
         const int3 alloc_dims(32 * 12, 32 * 12, ab_z_alloc * 12);
         brick_atlas_tx_[atlas_slot_].reset();
         brick_atlas_tx_[atlas_slot_] = std::make_unique<draw::Texture>("PTVolBrickAtlas");
@@ -3548,7 +3577,6 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
             GPU_TEXTURE_USAGE_SHADER_READ);
         atlas_dims_[atlas_slot_] = alloc_dims;
         atlas_is_r16_[atlas_slot_] = !any_fire;
-        atlas_shrink_frames_ = 0u;
         if (brick_atlas_tx_[atlas_slot_]->gpu_texture() != nullptr) {
           GPU_texture_filter_mode(brick_atlas_tx_[atlas_slot_]->gpu_texture(), true);
         }
@@ -3568,12 +3596,12 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
 
       has_vel_atlas_[atlas_slot_] = any_vel;
       if (any_vel) {
+        /* Velocity sampling uses twice the density atlas inverse dimensions. */
         const int cur_vel_z = vel_dims_[atlas_slot_].z / 6;
         if (vel_atlas_tx_[atlas_slot_] == nullptr ||
             vel_atlas_tx_[atlas_slot_]->gpu_texture() == nullptr ||
-            cur_vel_z < ab_z_needed || need_shrink)
+            cur_vel_z != ab_z_alloc)
         {
-          const int ab_z_alloc = atlas_dims_[atlas_slot_].z / 12;
           const int3 vel_alloc_dims(32 * 6, 32 * 6, ab_z_alloc * 6);
           vel_atlas_tx_[atlas_slot_].reset();
           vel_atlas_tx_[atlas_slot_] = std::make_unique<draw::Texture>("PTVolVelAtlas");
