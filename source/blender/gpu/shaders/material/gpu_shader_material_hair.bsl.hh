@@ -38,10 +38,10 @@ void node_bsdf_hair(float4 color,
 
 [[node]]
 void node_bsdf_hair_principled(float4 color,
-                               float /*melanin*/,
-                               float /*melanin_redness*/,
-                               float4 /*tint*/,
-                               float3 /*absorption_coefficient*/,
+                               float melanin,
+                               float melanin_redness,
+                               float4 tint,
+                               float3 absorption_coefficient,
                                float /*aspect_ratio*/,
                                float roughness,
                                float radial_roughness,
@@ -55,14 +55,33 @@ void node_bsdf_hair_principled(float4 color,
                                float /*R*/,
                                float /*TT*/,
                                float /*TRT*/,
-                               float chiang_reflectance,
+                               float chiang_mode,
                                KernelGlobals &kg,
                                ShadingData &sd,
                                Closure &result)
 {
-  if (chiang_reflectance != 0.0f && sd.is_strand) {
+  if (chiang_mode >= 0.0f && sd.is_strand) {
     ClosureHair hair;
-    hair.color = color.rgb * weight;
+    hair.preview_color = color.rgb * weight;
+    hair.color = hair.preview_color;
+    /* SHD_PRINCIPLED_HAIR_* modes. The PT closure stores reflectance. Invert
+     * Cycles' absorption fit so the same lobe evaluation handles all three modes. */
+    if (chiang_mode != 0.0f) {
+      const float x = saturate(radial_roughness);
+      const float scale = ((((0.245f * x + 5.574f) * x - 10.73f) * x + 2.532f) * x - 0.215f) *
+                              x +
+                          5.969f;
+      float3 sigma = max(absorption_coefficient, float3(0.0f));
+      if (chiang_mode == 1.0f) {
+        const float concentration = -log(max(1.0f - saturate(melanin), 1e-4f));
+        const float3 pigment = mix(float3(0.506f, 0.841f, 1.653f),
+                                   float3(0.343f, 0.733f, 1.924f),
+                                   saturate(melanin_redness));
+        const float3 dye = log(max(tint.rgb, float3(1e-8f))) / scale;
+        sigma = concentration * pigment + dye * dye;
+      }
+      hair.color = exp(-sqrt(sigma) * scale) * weight;
+    }
     hair.offset = offset;
     hair.roughness = float2(roughness, radial_roughness);
     hair.T = sd.curve_T;

@@ -359,6 +359,7 @@ struct ClosureRefraction {
 
 struct ClosureHair {
   packed_float3 color;
+  packed_float3 preview_color;
   packed_float3 T;
   float offset;
   packed_float2 roughness;

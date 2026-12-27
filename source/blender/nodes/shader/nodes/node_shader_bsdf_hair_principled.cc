@@ -246,14 +246,15 @@ static int node_shader_gpu_hair_principled(GPUMaterial *mat,
 {
   GPU_material_flag_set(mat, GPU_MATFLAG_DIFFUSE);
   const auto &hair = *static_cast<const NodeShaderHairPrincipled *>(node->storage);
-  const float chiang_reflectance = hair.model == SHD_PRINCIPLED_HAIR_CHIANG &&
-                                   hair.parametrization == SHD_PRINCIPLED_HAIR_REFLECTANCE;
+  const float chiang_mode = hair.model == SHD_PRINCIPLED_HAIR_CHIANG ?
+                                float(hair.parametrization) :
+                                -1.0f;
   return GPU_stack_link(mat,
                         node,
                         "node_bsdf_hair_principled",
                         in,
                         out,
-                        GPU_constant(&chiang_reflectance),
+                        GPU_constant(&chiang_mode),
                         GPU_kernel_globals(),
                         GPU_shading_data());
 }

@@ -242,20 +242,65 @@ static inline float4 sanitize_finite4(const float4 &v, const float4 &fallback)
                 sanitize_finite(v.w, fallback.w));
 }
 
-float3 eval_vector_socket(const bNode &node, const char *name, const float3 fallback)
+/* A shared group tree carries no instance values. Follow the current instance path both when
+ * choosing which channels need a GPU bake and when reading the corresponding physical inputs. */
+struct SurfaceGroup {
+  const bNode &instance;
+  const SurfaceGroup *parent;
+};
+
+struct SurfaceInput {
+  const bNodeSocket *socket;
+  const SurfaceGroup *group;
+};
+
+static SurfaceInput resolve_group_input_socket(const bNodeSocket *socket,
+                                               const SurfaceGroup *group)
 {
-  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_VECTOR);
-  if (socket != nullptr && socket->link == nullptr && socket->default_value != nullptr) {
+  while (group && socket && socket->link && socket->link->is_used()) {
+    const bNodeSocket *output = socket->link->fromsock;
+    const bNode *from = unwrap_reroute(socket->link->fromnode, &output);
+    if (!from || from->type_legacy != NODE_GROUP_INPUT || !output) {
+      break;
+    }
+    /* The identifier is stable for repeated display names and reordered interfaces. */
+    const bNodeSocket *external = bke::node_find_socket(
+        group->instance, SOCK_IN, UString(output->identifier));
+    if (!external) {
+      break;
+    }
+    socket = external;
+    group = group->parent;
+  }
+  return {socket, group};
+}
+
+static const bNodeSocket *group_output_input(const bNode &instance, const bNodeSocket *output)
+{
+  const bNodeTree &tree = *reinterpret_cast<const bNodeTree *>(instance.id);
+  tree.ensure_topology_cache();
+  const bNode *active = tree.group_output_node();
+  return active && output ? bke::node_find_socket(*active, SOCK_IN, UString(output->identifier)) :
+                            nullptr;
+}
+
+float3 eval_vector_socket(const bNode &node,
+                          const char *name,
+                          const float3 fallback,
+                          const SurfaceGroup *group = nullptr)
+{
+  const bNodeSocket *socket =
+      resolve_group_input_socket(find_input_socket_typed(node, name, SOCK_VECTOR), group).socket;
+  if (socket && socket->type == SOCK_VECTOR && !socket->link && socket->default_value) {
     const auto *val = static_cast<const bNodeSocketValueVector *>(socket->default_value);
     return sanitize_finite3(float3(val->value[0], val->value[1], val->value[2]), fallback);
   }
   return fallback;
 }
 
-bool eval_bool_socket(const bNode &node, const char *name, const bool fallback)
+bool eval_bool_socket(const bNodeSocket *socket, const bool fallback)
 {
-  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_BOOLEAN);
-  if (socket != nullptr && socket->link == nullptr && socket->default_value != nullptr) {
+  if (socket && socket->type == SOCK_BOOLEAN && !socket->link && socket->default_value) {
     return static_cast<const bNodeSocketValueBoolean *>(socket->default_value)->value != 0;
   }
   return fallback;
@@ -381,7 +426,7 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
                             const float fallback,
                             ImageAverageCache &cache,
                             int depth = 0,
-                            const bNode *parent_group = nullptr,
+                            const SurfaceGroup *parent_group = nullptr,
                             bool *out_resolved = nullptr);
 
 float eval_float_socket(const bNode &node,
@@ -389,21 +434,20 @@ float eval_float_socket(const bNode &node,
                         const float fallback,
                         ImageAverageCache &cache,
                         int depth = 0,
-                        const bNode *parent_group = nullptr,
+                        const SurfaceGroup *parent_group = nullptr,
                         bool *out_resolved = nullptr);
 
-float4 eval_color_socket(const bNode &node,
-                         const char *name,
-                         const float4 fallback,
-                         ImageAverageCache &cache,
-                         int depth = 0,
-                         bool *out_resolved = nullptr,
-                         const bNode *parent_group = nullptr)
+static float4 eval_color_input(SurfaceInput input,
+                               const float4 fallback,
+                               ImageAverageCache &cache,
+                               const int depth,
+                               bool *out_resolved)
 {
+  input = resolve_group_input_socket(input.socket, input.group);
+  const bNodeSocket *socket = input.socket;
   if (out_resolved) {
     *out_resolved = true;
   }
-  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_RGBA);
   if (socket == nullptr) {
     if (out_resolved) {
       *out_resolved = false;
@@ -421,7 +465,8 @@ float4 eval_color_socket(const bNode &node,
     }
     return fallback;
   }
-  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
+  const bNodeSocket *output = socket->link->fromsock;
+  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode, &output);
   if (depth > 8 || src_ptr == nullptr) {
     if (out_resolved) {
       *out_resolved = false;
@@ -429,35 +474,23 @@ float4 eval_color_socket(const bNode &node,
     return fallback;
   }
   const bNode &src = *src_ptr;
-  if (src.type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && socket->link->fromsock) {
-    const char *in_id = socket->link->fromsock->identifier;
-    for (const bNodeSocket &gs : parent_group->inputs) {
-      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, socket->link->fromsock->name)) {
-        return eval_color_socket(*parent_group, gs.name, fallback, cache, depth + 1, out_resolved, nullptr);
-      }
-    }
+  if (src.type_legacy == NODE_GROUP && src.id) {
+    const SurfaceGroup sub_group{src, input.group};
+    return eval_color_input(
+        {group_output_input(src, output), &sub_group}, fallback, cache, depth + 1, out_resolved);
   }
+  auto color_input = [&](const char *name, bool *resolved) {
+    return eval_color_input({find_input_socket_typed(src, name, SOCK_RGBA), input.group},
+                            fallback,
+                            cache,
+                            depth + 1,
+                            resolved);
+  };
+  auto value_input = [&](const char *name, const float default_value) {
+    return eval_float_socket(src, name, default_value, cache, depth + 1, input.group);
+  };
   if (STREQ(src.idname, "ShaderNodeAmbientOcclusion")) {
-    return eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved, parent_group);
-  }
-  if (STREQ(src.idname, "ShaderNodeGroup") && src.id != nullptr) {
-    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src.id);
-    const char *out_name = (socket->link->fromsock != nullptr) ? socket->link->fromsock->name : "Color";
-    const bNode *gout = nullptr;
-    for (const bNode &gn : gtree->nodes) {
-      if (STREQ(gn.idname, "NodeGroupOutput")) {
-        if (gn.flag & NODE_DO_OUTPUT) {
-          gout = &gn;
-          break;
-        }
-        if (gout == nullptr) {
-          gout = &gn;
-        }
-      }
-    }
-    if (gout != nullptr) {
-      return eval_color_socket(*gout, out_name, fallback, cache, depth + 1, out_resolved, &src);
-    }
+    return color_input("Color", out_resolved);
   }
   if (STREQ(src.idname, "ShaderNodeTexImage")) {
     const ImageUser *iuser = src.storage ? &static_cast<const NodeTexImage *>(src.storage)->iuser :
@@ -474,22 +507,18 @@ float4 eval_color_socket(const bNode &node,
     }
   }
   if (STREQ(src.idname, "ShaderNodeBlackbody")) {
-    const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
+    const float temp = value_input("Temperature", 6500.0f);
     float4 color;
     IMB_colormanagement_blackbody_temperature_to_rgb(color, temp);
     return sanitize_finite4(color, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
-    const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
-                                 0.0f,
-                                 1.0f);
+    const float fac = std::clamp(value_input("Factor", 0.5f), 0.0f, 1.0f);
     const bool is_legacy = STREQ(src.idname, "ShaderNodeMixRGB");
     bool a_ok = true;
     bool b_ok = true;
-    const float4 a = eval_color_socket(
-        src, is_legacy ? "Color1" : "A", fallback, cache, depth + 1, &a_ok);
-    const float4 b = eval_color_socket(
-        src, is_legacy ? "Color2" : "B", fallback, cache, depth + 1, &b_ok);
+    const float4 a = color_input(is_legacy ? "Color1" : "A", &a_ok);
+    const float4 b = color_input(is_legacy ? "Color2" : "B", &b_ok);
     if (out_resolved) {
       *out_resolved = a_ok && b_ok;
     }
@@ -518,35 +547,34 @@ float4 eval_color_socket(const bNode &node,
     }
   }
   if (STREQ(src.idname, "ShaderNodeInvert")) {
-    const float fac = std::clamp(eval_float_socket(src, "Factor", 1.0f, cache, depth + 1), 0.0f, 1.0f);
-    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    const float fac = std::clamp(value_input("Factor", 1.0f), 0.0f, 1.0f);
+    const float4 c = color_input("Color", out_resolved);
     return sanitize_finite4(c * (1.0f - fac) + (float4(1.0f) - c) * fac, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeGamma")) {
-    const float g = std::max(eval_float_socket(src, "Gamma", 1.0f, cache, depth + 1), 0.01f);
-    const float4 c = math::max(
-        eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved), float4(0.0f));
+    const float g = std::max(value_input("Gamma", 1.0f), 0.01f);
+    const float4 c = math::max(color_input("Color", out_resolved), float4(0.0f));
     return sanitize_finite4(float4(powf(c.x, g), powf(c.y, g), powf(c.z, g), c.w), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeBrightContrast")) {
     // 使用 JSON 确认过的精确插槽标识符 Brightness / Bright 均可被 find_input_socket_typed 匹配
-    const float bright = eval_float_socket(src, "Brightness", 0.0f, cache, depth + 1);
-    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    const float bright = value_input("Brightness", 0.0f);
+    const float4 c = color_input("Color", out_resolved);
     return sanitize_finite4(math::max(c + float4(bright, bright, bright, 0.0f), float4(0.0f)),
                             fallback);
   }
   if (STREQ(src.idname, "ShaderNodeHueSaturation")) {
-    const float v = eval_float_socket(src, "Value", 1.0f, cache, depth + 1);
-    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1, out_resolved);
+    const float v = value_input("Value", 1.0f);
+    const float4 c = color_input("Color", out_resolved);
     return sanitize_finite4(float4(c.x * v, c.y * v, c.z * v, c.w), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeCombineColor") || STREQ(src.idname, "ShaderNodeCombineRGB")) {
     const char *r_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "R" : "Red";
     const char *g_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "G" : "Green";
     const char *b_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "B" : "Blue";
-    return sanitize_finite4(float4(eval_float_socket(src, r_name, 0.5f, cache, depth + 1),
-                                   eval_float_socket(src, g_name, 0.5f, cache, depth + 1),
-                                   eval_float_socket(src, b_name, 0.5f, cache, depth + 1),
+    return sanitize_finite4(float4(value_input(r_name, 0.5f),
+                                   value_input(g_name, 0.5f),
+                                   value_input(b_name, 0.5f),
                                    1.0f),
                             fallback);
   }
@@ -565,13 +593,31 @@ float4 eval_color_socket(const bNode &node,
   return fallback;
 }
 
+float4 eval_color_socket(const bNode &node,
+                         const char *name,
+                         const float4 fallback,
+                         ImageAverageCache &cache,
+                         int depth = 0,
+                         bool *out_resolved = nullptr,
+                         const SurfaceGroup *parent_group = nullptr)
+{
+  return eval_color_input({find_input_socket_typed(node, name, SOCK_RGBA), parent_group},
+                          fallback,
+                          cache,
+                          depth,
+                          out_resolved);
+}
+
 float eval_float_socket_ptr(const bNodeSocket *socket,
                             const float fallback,
                             ImageAverageCache &cache,
                             int depth,
-                            const bNode *parent_group,
+                            const SurfaceGroup *parent_group,
                             bool *out_resolved)
 {
+  const SurfaceInput input = resolve_group_input_socket(socket, parent_group);
+  socket = input.socket;
+  parent_group = input.group;
   if (out_resolved) {
     *out_resolved = true;
   }
@@ -591,7 +637,8 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
     }
     return fallback;
   }
-  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
+  const bNodeSocket *output = socket->link->fromsock;
+  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode, &output);
   if (depth > 8 || src_ptr == nullptr) {
     if (out_resolved) {
       *out_resolved = false;
@@ -599,45 +646,10 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
     return fallback;
   }
   const bNode &src = *src_ptr;
-  if (src.type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && socket->link->fromsock) {
-    const char *in_id = socket->link->fromsock->identifier;
-    for (const bNodeSocket &gs : parent_group->inputs) {
-      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, socket->link->fromsock->name)) {
-        return eval_float_socket_ptr(&gs, fallback, cache, depth + 1, nullptr, out_resolved);
-      }
-    }
-    if (out_resolved) {
-      *out_resolved = false;
-    }
-    return fallback;
-  }
   if (src.type_legacy == NODE_GROUP && src.id != nullptr) {
-    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src.id);
-    const bNode *gout = nullptr;
-    for (const bNode &gn : gtree->nodes) {
-      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
-        if (gn.flag & NODE_DO_OUTPUT) {
-          gout = &gn;
-          break;
-        }
-        if (gout == nullptr) {
-          gout = &gn;
-        }
-      }
-    }
-    if (gout != nullptr && socket->link->fromsock != nullptr) {
-      const char *out_id = socket->link->fromsock->identifier;
-      const char *out_name = socket->link->fromsock->name;
-      for (const bNodeSocket &in : gout->inputs) {
-        if (STREQ(in.identifier, out_id) || STREQ(in.name, out_name)) {
-          return eval_float_socket_ptr(&in, fallback, cache, depth + 1, &src, out_resolved);
-        }
-      }
-    }
-    if (out_resolved) {
-      *out_resolved = false;
-    }
-    return fallback;
+    const SurfaceGroup sub_group{src, parent_group};
+    return eval_float_socket_ptr(
+        group_output_input(src, output), fallback, cache, depth + 1, &sub_group, out_resolved);
   }
   if (STREQ(src.idname, "ShaderNodeValue")) {
     for (const bNodeSocket &out : src.outputs) {
@@ -798,7 +810,7 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
         depth + 1,
         out_resolved,
         parent_group);
-    const char *out_name = socket->link->fromsock ? socket->link->fromsock->name : "Red";
+    const char *out_name = output ? output->name : "Red";
     if (STREQ(out_name, "Green") || STREQ(out_name, "G")) {
       return sanitize_finite(c.y, fallback);
     }
@@ -840,7 +852,7 @@ float eval_float_socket(const bNode &node,
                         const float fallback,
                         ImageAverageCache &cache,
                         int depth,
-                        const bNode *parent_group,
+                        const SurfaceGroup *parent_group,
                         bool *out_resolved)
 {
   const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
@@ -876,22 +888,24 @@ void extract_uv_mapping(const bNode &tex_node, TexSlotInfo &info)
   }
 }
 
-TexSlotInfo find_socket_image(const bNode &node,
-                              const char *name,
+TexSlotInfo find_socket_image(const bNodeSocket *socket,
                               const int preferred_type,
                               ImageAverageCache &cache,
+                              const SurfaceGroup *group,
                               int depth = 0)
 {
   TexSlotInfo out;
-  const bNodeSocket *socket = find_input_socket_typed(node, name, preferred_type);
-  if (socket == nullptr || socket->link == nullptr || depth > 8) {
+  const SurfaceInput input = resolve_group_input_socket(socket, group);
+  socket = input.socket;
+  if (socket == nullptr || !socket->link || !socket->link->is_used() || depth > 8) {
     return out;
   }
-  const bNode *src = unwrap_reroute(socket->link->fromnode);
+  const bNodeSocket *output = socket->link->fromsock;
+  const bNode *src = unwrap_reroute(socket->link->fromnode, &output);
   if (src == nullptr) {
     return out;
   }
-  const char *from_name = socket->link->fromsock ? socket->link->fromsock->name : "";
+  const char *from_name = output ? output->name : "";
   int link_channel = 4;
   if (STREQ(from_name, "Alpha") || STREQ(from_name, "A")) {
     link_channel = 3;
@@ -918,56 +932,54 @@ TexSlotInfo find_socket_image(const bNode &node,
     extract_uv_mapping(*src, out);
     return out;
   }
+  auto image = [&](const char *input_name, int type) {
+    return find_socket_image(
+        find_input_socket_typed(*src, input_name, type), type, cache, input.group, depth + 1);
+  };
   if (STREQ(src->idname, "ShaderNodeNormalMap")) {
-    out = find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
-    out.normal_strength = std::clamp(eval_float_socket(*src, "Strength", 1.0f, cache), 0.0f, 4.0f);
+    out = image("Color", SOCK_RGBA);
+    out.normal_strength = std::clamp(
+        eval_float_socket(*src, "Strength", 1.0f, cache, 0, input.group), 0.0f, 4.0f);
     return out;
   }
   if (STREQ(src->idname, "ShaderNodeAmbientOcclusion")) {
-    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    return image("Color", SOCK_RGBA);
   }
-  if (STREQ(src->idname, "ShaderNodeGroup") && src->id != nullptr) {
-    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src->id);
-    const char *out_name = (socket->link->fromsock != nullptr) ? socket->link->fromsock->name : "Color";
-    for (const bNode &gn : gtree->nodes) {
-      if (STREQ(gn.idname, "NodeGroupOutput")) {
-        return find_socket_image(gn, out_name, preferred_type, cache, depth + 1);
-      }
-    }
+  if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
+    const SurfaceGroup sub_group{*src, input.group};
+    return find_socket_image(
+        group_output_input(*src, output), preferred_type, cache, &sub_group, depth + 1);
   }
   if (STREQ(src->idname, "ShaderNodeSeparateColor") || STREQ(src->idname, "ShaderNodeSeparateRGB"))
   {
-    out = find_socket_image(*src,
-                            STREQ(src->idname, "ShaderNodeSeparateRGB") ? "Image" : "Color",
-                            SOCK_RGBA,
-                            cache,
-                            depth + 1);
+    out = image(STREQ(src->idname, "ShaderNodeSeparateRGB") ? "Image" : "Color", SOCK_RGBA);
     out.channel = (link_channel < 4) ? link_channel : 0;
     return out;
   }
   if (STREQ(src->idname, "ShaderNodeRGBToBW")) {
-    out = find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    out = image("Color", SOCK_RGBA);
     out.channel = 4;
     return out;
   }
   if (STREQ(src->idname, "ShaderNodeMapRange") || STREQ(src->idname, "ShaderNodeClamp")) {
-    return find_socket_image(*src, "Value", SOCK_FLOAT, cache, depth + 1);
+    return image("Value", SOCK_FLOAT);
   }
   if (STREQ(src->idname, "ShaderNodeInvert") || STREQ(src->idname, "ShaderNodeGamma") ||
-      STREQ(src->idname, "ShaderNodeBrightContrast") || STREQ(src->idname, "ShaderNodeHueSaturation"))
+      STREQ(src->idname, "ShaderNodeBrightContrast") ||
+      STREQ(src->idname, "ShaderNodeHueSaturation"))
   {
-    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    return image("Color", SOCK_RGBA);
   }
   if (STREQ(src->idname, "ShaderNodeRGBCurve") || STREQ(src->idname, "ShaderNodeRGBCurves")) {
-    return find_socket_image(*src, "Color", SOCK_RGBA, cache, depth + 1);
+    return image("Color", SOCK_RGBA);
   }
   if (STREQ(src->idname, "ShaderNodeMix") || STREQ(src->idname, "ShaderNodeMixRGB")) {
     const bool is_legacy = STREQ(src->idname, "ShaderNodeMixRGB");
-    TexSlotInfo a = find_socket_image(*src, is_legacy ? "Color1" : "A", preferred_type, cache, depth + 1);
+    TexSlotInfo a = image(is_legacy ? "Color1" : "A", preferred_type);
     if (a.image != nullptr) {
       return a;
     }
-    return find_socket_image(*src, is_legacy ? "Color2" : "B", preferred_type, cache, depth + 1);
+    return image(is_legacy ? "Color2" : "B", preferred_type);
   }
   return out;
 }
@@ -1512,9 +1524,12 @@ static std::optional<FloatInterval> eval_light_path_factor_interval(
     const PtLightPathRayType ray_type,
     ImageAverageCache &cache,
     bool &used_light_path,
-    const bNode *parent_group = nullptr,
+    const SurfaceGroup *parent_group = nullptr,
     int depth = 0)
 {
+  const SurfaceInput input = resolve_group_input_socket(sock, parent_group);
+  sock = input.socket;
+  parent_group = input.group;
   if (sock == nullptr || depth > 12) {
     return std::nullopt;
   }
@@ -1526,48 +1541,18 @@ static std::optional<FloatInterval> eval_light_path_factor_interval(
     }
     return std::nullopt;
   }
-  const bNode *src = unwrap_reroute(sock->link->fromnode);
+  const bNodeSocket *output = sock->link->fromsock;
+  const bNode *src = unwrap_reroute(sock->link->fromnode, &output);
   if (src == nullptr) {
     return std::nullopt;
   }
-  if (src->type_legacy == NODE_GROUP_INPUT && parent_group != nullptr && sock->link->fromsock) {
-    const char *in_id = sock->link->fromsock->identifier;
-    for (const bNodeSocket &gs : parent_group->inputs) {
-      if (STREQ(gs.identifier, in_id) || STREQ(gs.name, sock->link->fromsock->name)) {
-        return eval_light_path_factor_interval(
-            &gs, ray_type, cache, used_light_path, nullptr, depth + 1);
-      }
-    }
-    return FloatInterval{0.0f, 1.0f};
-  }
   if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
-    const bNodeTree *gtree = reinterpret_cast<const bNodeTree *>(src->id);
-    const bNode *gout = nullptr;
-    for (const bNode &gn : gtree->nodes) {
-      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
-        if (gn.flag & NODE_DO_OUTPUT) {
-          gout = &gn;
-          break;
-        }
-        if (gout == nullptr) {
-          gout = &gn;
-        }
-      }
-    }
-    if (gout != nullptr && sock->link->fromsock != nullptr) {
-      const char *out_id = sock->link->fromsock->identifier;
-      const char *out_name = sock->link->fromsock->name;
-      for (const bNodeSocket &in : gout->inputs) {
-        if (STREQ(in.identifier, out_id) || STREQ(in.name, out_name)) {
-          return eval_light_path_factor_interval(
-              &in, ray_type, cache, used_light_path, src, depth + 1);
-        }
-      }
-    }
-    return FloatInterval{0.0f, 1.0f};
+    const SurfaceGroup sub_group{*src, parent_group};
+    return eval_light_path_factor_interval(
+        group_output_input(*src, output), ray_type, cache, used_light_path, &sub_group, depth + 1);
   }
-  if (src->type_legacy == SH_NODE_LIGHT_PATH && sock->link->fromsock != nullptr) {
-    const char *id = sock->link->fromsock->identifier;
+  if (src->type_legacy == SH_NODE_LIGHT_PATH && output != nullptr) {
+    const char *id = output->identifier;
     if (STREQ(id, "Is Camera Ray")) {
       used_light_path = true;
       const float v = (ray_type == PT_LP_CAMERA) ? 1.0f : 0.0f;
@@ -1620,8 +1605,7 @@ static std::optional<FloatInterval> eval_light_path_factor_interval(
   if (STREQ(src->idname, "ShaderNodeValToRGB") && src->storage != nullptr) {
     const ColorBand *coba = static_cast<const ColorBand *>(src->storage);
     if (coba->tot > 0) {
-      const bool want_alpha = (sock->link->fromsock != nullptr) &&
-                              STREQ(sock->link->fromsock->name, "Alpha");
+      const bool want_alpha = output && STREQ(output->name, "Alpha");
       float lo = 1e30f;
       float hi = -1e30f;
       for (int i = 0; i < coba->tot; i++) {
@@ -2061,43 +2045,36 @@ static bool node_has_shader_output(const bNode &node)
   return false;
 }
 
-static const bNodeSocket *resolve_group_input_socket(const bNodeSocket &socket,
-                                                     const bNode *parent_group)
-{
-  if (parent_group == nullptr || !socket.link || !socket.link->fromnode || !socket.link->fromsock) {
-    return &socket;
-  }
-  const bNode *from = unwrap_reroute(socket.link->fromnode);
-  if (from == nullptr || from->type_legacy != NODE_GROUP_INPUT) {
-    return &socket;
-  }
-  const char *idname = socket.link->fromsock->identifier;
-  for (const bNodeSocket &gs : parent_group->inputs) {
-    if (STREQ(gs.identifier, idname) || STREQ(gs.name, socket.link->fromsock->name)) {
-      return &gs;
-    }
-  }
-  return &socket;
-}
-
 void extract_surface_node(const bNode *node,
                           ExtractedMaterial &out,
                           ImageAverageCache &cache,
                           int depth = 0,
-                          const bNode *parent_group = nullptr,
+                          const SurfaceGroup *group = nullptr,
                           const bNodeSocket *group_output_socket = nullptr)
 {
-  node = unwrap_reroute(node);
+  node = unwrap_reroute(node, &group_output_socket);
   if (node == nullptr || depth > 8) {
     return;
   }
+  auto input = [&](const char *name, int type) {
+    return resolve_group_input_socket(find_input_socket_typed(*node, name, type), group);
+  };
+  auto value = [&](const char *name, float fallback) {
+    return eval_float_socket(*node, name, fallback, cache, 0, group);
+  };
+  auto color = [&](const char *name, float4 fallback, bool *resolved = nullptr) {
+    return eval_color_socket(*node, name, fallback, cache, 0, resolved, group);
+  };
+  auto image_slot = [&](const char *name, int type) {
+    return find_socket_image(find_input_socket_typed(*node, name, type), type, cache, group);
+  };
   /* Principled NPR shares the physical inputs. Ramps, light loops and the NPR Tree belong
    * to the camera material, so secondary rays only use the physical lobe parameters. */
   for (const bNodeSocket &raw_socket : node->inputs) {
     if (!raw_socket.link || !raw_socket.link->is_used() || !raw_socket.link->fromnode) {
       continue;
     }
-    const bNodeSocket &socket = *resolve_group_input_socket(raw_socket, parent_group);
+    const bNodeSocket &socket = *resolve_group_input_socket(&raw_socket, group).socket;
     if (!socket.link || !socket.link->is_used() || !socket.link->fromnode) {
       continue;
     }
@@ -2135,11 +2112,12 @@ void extract_surface_node(const bNode *node,
     if (physical && source.type_legacy == SH_NODE_SEPARATE_COLOR && source.storage &&
         static_cast<const NodeCombSepColor *>(source.storage)->mode == NODE_COMBSEP_COLOR_RGB)
     {
-      const bNodeSocket *input = bke::node_find_socket(source, SOCK_IN, UString("Color"));
-      image = input && input->link ? input->link->fromnode : nullptr;
+      const bNodeSocket *color_input = bke::node_find_socket(source, SOCK_IN, UString("Color"));
+      image = color_input && color_input->link ? color_input->link->fromnode : nullptr;
     }
     if (image && image->type_legacy == SH_NODE_TEX_IMAGE &&
-        (physical || (socket.type == SOCK_RGBA && STREQ(socket.link->fromsock->identifier, "Color"))))
+        (physical ||
+         (socket.type == SOCK_RGBA && STREQ(socket.link->fromsock->identifier, "Color"))))
     {
       const bNodeSocket *vector = bke::node_find_socket(*image, SOCK_IN, UString("Vector"));
       if (vector && !vector->link) {
@@ -2150,174 +2128,154 @@ void extract_surface_node(const bNode *node,
   }
   if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
     out.uses_principled_npr = node->type_legacy == SH_NODE_PRINCIPLED_NPR;
-    out.base_color = eval_color_socket(
-        *node, "Base Color", out.base_color, cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", out.roughness, cache);
-    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
-    out.diffuse_roughness = std::clamp(
-        eval_float_socket(*node, "Diffuse Roughness", 0.0f, cache), 0.0f, 1.0f);
-    out.metallic = eval_float_socket(*node, "Metallic", out.metallic, cache);
-    out.metallic_tex = find_socket_image(*node, "Metallic", SOCK_FLOAT, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
-    out.transmission = eval_float_socket(*node, "Transmission Weight", 0.0f, cache);
-    out.transmission_tex = find_socket_image(*node, "Transmission Weight", SOCK_FLOAT, cache);
-    out.ior = std::max(eval_float_socket(*node, "IOR", 1.5f, cache), 1.0f);
-    out.thin_walled = eval_bool_socket(*node, "Thin Wall", false);
+    out.base_color = color("Base Color", out.base_color, &out.base_color_resolved);
+    out.base_color_tex = image_slot("Base Color", SOCK_RGBA);
+    out.roughness = value("Roughness", out.roughness);
+    out.roughness_tex = image_slot("Roughness", SOCK_FLOAT);
+    out.diffuse_roughness = std::clamp(value("Diffuse Roughness", 0.0f), 0.0f, 1.0f);
+    out.metallic = value("Metallic", out.metallic);
+    out.metallic_tex = image_slot("Metallic", SOCK_FLOAT);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
+    out.transmission = value("Transmission Weight", 0.0f);
+    out.transmission_tex = image_slot("Transmission Weight", SOCK_FLOAT);
+    out.ior = std::max(value("IOR", 1.5f), 1.0f);
+    out.thin_walled = eval_bool_socket(input("Thin Wall", SOCK_BOOLEAN).socket, false);
 
-    out.specular_ior_level = std::clamp(
-        eval_float_socket(*node, "Specular IOR Level", 0.5f, cache), 0.0f, 1.0f);
-    const float4 st = eval_color_socket(*node, "Specular Tint", float4(1.0f), cache);
+    out.specular_ior_level = std::clamp(value("Specular IOR Level", 0.5f), 0.0f, 1.0f);
+    const float4 st = color("Specular Tint", float4(1.0f));
     out.specular_tint = float3(st.x, st.y, st.z);
-    out.anisotropic = std::clamp(eval_float_socket(*node, "Anisotropic", 0.0f, cache), 0.0f, 1.0f);
-    out.anisotropic_rotation = eval_float_socket(*node, "Anisotropic Rotation", 0.0f, cache);
+    out.anisotropic = std::clamp(value("Anisotropic", 0.0f), 0.0f, 1.0f);
+    out.anisotropic_rotation = value("Anisotropic Rotation", 0.0f);
 
-    out.coat_weight = std::clamp(eval_float_socket(*node, "Coat Weight", 0.0f, cache), 0.0f, 1.0f);
-    out.coat_roughness = std::clamp(
-        eval_float_socket(*node, "Coat Roughness", 0.03f, cache), 0.0f, 1.0f);
-    out.coat_ior = std::max(eval_float_socket(*node, "Coat IOR", 1.5f, cache), 1.0f);
-    const float4 ct = eval_color_socket(*node, "Coat Tint", float4(1.0f), cache);
+    out.coat_weight = std::clamp(value("Coat Weight", 0.0f), 0.0f, 1.0f);
+    out.coat_roughness = std::clamp(value("Coat Roughness", 0.03f), 0.0f, 1.0f);
+    out.coat_ior = std::max(value("Coat IOR", 1.5f), 1.0f);
+    const float4 ct = color("Coat Tint", float4(1.0f));
     out.coat_tint = float3(ct.x, ct.y, ct.z);
 
-    out.sheen_weight = std::max(eval_float_socket(*node, "Sheen Weight", 0.0f, cache), 0.0f);
-    out.sheen_roughness = std::clamp(
-        eval_float_socket(*node, "Sheen Roughness", 0.5f, cache), 0.0f, 1.0f);
-    const float4 sht = eval_color_socket(*node, "Sheen Tint", float4(1.0f), cache);
+    out.sheen_weight = std::max(value("Sheen Weight", 0.0f), 0.0f);
+    out.sheen_roughness = std::clamp(value("Sheen Roughness", 0.5f), 0.0f, 1.0f);
+    const float4 sht = color("Sheen Tint", float4(1.0f));
     out.sheen_tint = float3(sht.x, sht.y, sht.z);
 
     out.subsurface_weight = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Subsurface Weight", 0.0f, cache), 0.0f),
-        0.0f,
-        1.0f);
+        sanitize_finite(value("Subsurface Weight", 0.0f), 0.0f), 0.0f, 1.0f);
     out.subsurface_radius = math::clamp(
-        sanitize_finite3(eval_vector_socket(*node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f)),
-                         float3(1.0f, 0.2f, 0.1f)),
+        sanitize_finite3(
+            eval_vector_socket(*node, "Subsurface Radius", float3(1.0f, 0.2f, 0.1f), group),
+            float3(1.0f, 0.2f, 0.1f)),
         float3(0.0f),
         float3(1.0e4f));
     out.subsurface_scale = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Subsurface Scale", 0.005f, cache), 0.005f),
-        0.0f,
-        1.0e4f);
+        sanitize_finite(value("Subsurface Scale", 0.005f), 0.005f), 0.0f, 1.0e4f);
     if (node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
         ELEM(node->custom2, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY))
     {
       out.subsurface_scale *= 0.25f / float(M_PI);
     }
     out.subsurface_anisotropy = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Subsurface Anisotropy", 0.0f, cache), 0.0f),
-        -0.99f,
-        0.99f);
+        sanitize_finite(value("Subsurface Anisotropy", 0.0f), 0.0f), -0.99f, 0.99f);
     out.subsurface_legacy = node->type_legacy == SH_NODE_BSDF_PRINCIPLED &&
                             node->custom2 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY;
 
-    out.thin_film_thickness = std::max(
-        eval_float_socket(*node, "Thin Film Thickness", 0.0f, cache), 0.0f);
-    out.thin_film_ior = std::max(eval_float_socket(*node, "Thin Film IOR", 1.33f, cache), 1.0f);
+    out.thin_film_thickness = std::max(value("Thin Film Thickness", 0.0f), 0.0f);
+    out.thin_film_ior = std::max(value("Thin Film IOR", 1.33f), 1.0f);
 
-    out.alpha = std::clamp(eval_float_socket(*node, "Alpha", 1.0f, cache), 0.0f, 1.0f);
-    out.alpha_tex = find_socket_image(*node, "Alpha", SOCK_FLOAT, cache);
+    out.alpha = std::clamp(value("Alpha", 1.0f), 0.0f, 1.0f);
+    out.alpha_tex = image_slot("Alpha", SOCK_FLOAT);
 
-    const float4 em_col = eval_color_socket(
-        *node, "Emission Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache);
-    const float em_str = eval_float_socket(*node, "Emission Strength", 0.0f, cache);
+    const float4 em_col = color("Emission Color", float4(0.0f, 0.0f, 0.0f, 1.0f));
+    const float em_str = value("Emission Strength", 0.0f);
     out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
-    out.emission_tex = find_socket_image(*node, "Emission Color", SOCK_RGBA, cache);
-    const bNodeSocket *strength = find_input_socket_typed(*node, "Emission Strength", SOCK_FLOAT);
+    out.emission_tex = image_slot("Emission Color", SOCK_RGBA);
+    const bNodeSocket *strength = input("Emission Strength", SOCK_FLOAT).socket;
     if (strength && !strength->link && em_str == 0.0f) {
       out.surface_channels &= ~PT_SURFACE_EMISSION;
     }
     out.dynamic_emission = (out.surface_channels & PT_SURFACE_EMISSION) != 0;
 
-    const float disp_scale = std::clamp(
-        eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
-    const float disp_abbe = std::max(
-        eval_float_socket(*node, "Transmission Dispersion Abbe Number", 20.0f, cache), 0.0f);
+    const float disp_scale = std::clamp(value("Transmission Dispersion Scale", 0.0f), 0.0f, 1.0f);
+    const float disp_abbe = std::max(value("Transmission Dispersion Abbe Number", 20.0f), 0.0f);
     out.dispersion_inv_abbe = (disp_abbe > 1e-5f) ? (disp_scale / disp_abbe) : 0.0f;
     out.is_fallback = false;
   }
   else if (node->type_legacy == SH_NODE_CUSTOM_NPR_SURFACE) {
     out.uses_principled_npr = true;
-    out.base_color = eval_color_socket(
-        *node, "Diffuse Color", out.base_color, cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Diffuse Color", SOCK_RGBA, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", out.roughness, cache);
-    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
-    out.transmission = eval_float_socket(*node, "Transmission", 0.0f, cache);
-    out.transmission_tex = find_socket_image(*node, "Transmission", SOCK_FLOAT, cache);
-    out.ior = std::max(eval_float_socket(*node, "IOR", 1.45f, cache), 1.0f);
+    out.base_color = color("Diffuse Color", out.base_color, &out.base_color_resolved);
+    out.base_color_tex = image_slot("Diffuse Color", SOCK_RGBA);
+    out.roughness = value("Roughness", out.roughness);
+    out.roughness_tex = image_slot("Roughness", SOCK_FLOAT);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
+    out.transmission = value("Transmission", 0.0f);
+    out.transmission_tex = image_slot("Transmission", SOCK_FLOAT);
+    out.ior = std::max(value("IOR", 1.45f), 1.0f);
     out.thin_walled = (node->custom1 == 1);
     out.is_translucent = (node->custom1 == 2 && out.transmission > 0.01f);
-    out.alpha = std::clamp(eval_float_socket(*node, "Alpha", 1.0f, cache), 0.0f, 1.0f);
-    out.alpha_tex = find_socket_image(*node, "Alpha", SOCK_FLOAT, cache);
+    out.alpha = std::clamp(value("Alpha", 1.0f), 0.0f, 1.0f);
+    out.alpha_tex = image_slot("Alpha", SOCK_FLOAT);
     out.metallic = 0.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeEmission")) {
-    const float4 em_col = eval_color_socket(*node, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), cache);
-    const float em_str = eval_float_socket(*node, "Strength", 1.0f, cache);
+    const float4 em_col = color("Color", float4(1.0f, 1.0f, 1.0f, 1.0f));
+    const float em_str = value("Strength", 1.0f);
     out.base_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
     out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
-    out.emission_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.emission_tex = image_slot("Color", SOCK_RGBA);
     out.dynamic_emission = (out.surface_channels & PT_SURFACE_EMISSION) != 0;
     out.specular_ior_level = 0.0f;
     out.is_fallback = false;
   }
   else if (node->type_legacy == SH_NODE_BSDF_METALLIC) {
-    out.base_color = eval_color_socket(*node, "Base Color", out.base_color, cache);
-    out.base_color_tex = find_socket_image(*node, "Base Color", SOCK_RGBA, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", 0.5f, cache);
-    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
+    out.base_color = color("Base Color", out.base_color);
+    out.base_color_tex = image_slot("Base Color", SOCK_RGBA);
+    out.roughness = value("Roughness", 0.5f);
+    out.roughness_tex = image_slot("Roughness", SOCK_FLOAT);
     out.metallic = 1.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfDiffuse")) {
-    out.base_color = eval_color_socket(
-        *node, "Color", out.base_color, cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.base_color = color("Color", out.base_color, &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.roughness = 1.0f;
     out.metallic = 0.0f;
     out.is_fallback = false;
   }
   else if (node->type_legacy == SH_NODE_BSDF_GLOSSY) {
-    out.base_color = eval_color_socket(
-        *node, "Color", out.base_color, cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", 0.5f, cache);
-    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.base_color = color("Color", out.base_color, &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
+    out.roughness = value("Roughness", 0.5f);
+    out.roughness_tex = image_slot("Roughness", SOCK_FLOAT);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.metallic = 1.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfGlass") ||
            STREQ(node->idname, "ShaderNodeBsdfRefraction"))
   {
-    out.base_color = eval_color_socket(
-        *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", 0.0f, cache);
-    out.roughness_tex = find_socket_image(*node, "Roughness", SOCK_FLOAT, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
-    out.ior = eval_float_socket(*node, "IOR", 1.45f, cache);
+    out.base_color = color("Color", float4(1.0f), &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
+    out.roughness = value("Roughness", 0.0f);
+    out.roughness_tex = image_slot("Roughness", SOCK_FLOAT);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
+    out.ior = value("IOR", 1.45f);
     out.transmission = 1.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfTransparent")) {
     out.transparent_closure = true;
-    out.base_color = eval_color_socket(
-        *node, "Color", float4(1.0f), cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
+    out.base_color = color("Color", float4(1.0f), &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
     out.alpha = 0.0f;
     out.transmission = 1.0f;
     out.ior = 1.0f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfTranslucent")) {
-    out.base_color = eval_color_socket(
-        *node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
+    out.base_color = color("Color", float4(0.8f, 0.8f, 0.8f, 1.0f), &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.is_translucent = true;
     out.roughness = 1.0f;
     out.transmission = 0.5f;
@@ -2325,25 +2283,23 @@ void extract_surface_node(const bNode *node,
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeSubsurfaceScattering")) {
-    out.base_color = eval_color_socket(
-        *node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache, 0, &out.base_color_resolved);
-    out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    out.normal_tex = find_socket_image(*node, "Normal", SOCK_VECTOR, cache);
-    out.roughness = eval_float_socket(*node, "Roughness", 1.0f, cache);
-    out.ior = std::max(eval_float_socket(*node, "IOR", 1.4f, cache), 1.0f);
+    out.base_color = color("Color", float4(0.8f, 0.8f, 0.8f, 1.0f), &out.base_color_resolved);
+    out.base_color_tex = image_slot("Color", SOCK_RGBA);
+    out.normal_tex = image_slot("Normal", SOCK_VECTOR);
+    out.roughness = value("Roughness", 1.0f);
+    out.ior = std::max(value("IOR", 1.4f), 1.0f);
     out.subsurface_weight = 1.0f;
     out.subsurface_radius = math::clamp(
-        sanitize_finite3(eval_vector_socket(*node, "Radius", float3(1.0f, 0.2f, 0.1f)),
+        sanitize_finite3(eval_vector_socket(*node, "Radius", float3(1.0f, 0.2f, 0.1f), group),
                          float3(1.0f, 0.2f, 0.1f)),
         float3(0.0f),
         float3(1.0e4f));
-    out.subsurface_scale = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Scale", 0.05f, cache), 0.05f), 0.0f, 1.0e4f);
+    out.subsurface_scale = std::clamp(sanitize_finite(value("Scale", 0.05f), 0.05f), 0.0f, 1.0e4f);
     if (ELEM(node->custom1, SHD_SUBSURFACE_BURLEY, SHD_SUBSURFACE_RANDOM_WALK_LEGACY)) {
       out.subsurface_scale *= 0.25f / float(M_PI);
     }
     out.subsurface_anisotropy = std::clamp(
-        sanitize_finite(eval_float_socket(*node, "Anisotropy", 0.0f, cache), 0.0f), -0.99f, 0.99f);
+        sanitize_finite(value("Anisotropy", 0.0f), 0.0f), -0.99f, 0.99f);
     out.subsurface_legacy = (node->custom1 == SHD_SUBSURFACE_RANDOM_WALK_LEGACY);
     out.metallic = 0.0f;
     out.is_fallback = false;
@@ -2353,37 +2309,40 @@ void extract_surface_node(const bNode *node,
     const int param_mode = hair.parametrization;
     if (hair.model == SHD_PRINCIPLED_HAIR_CHIANG) {
       out.chiang_weight = 1.0f;
-      out.radial_roughness = std::clamp(
-          eval_float_socket(*node, "Radial Roughness", 0.3f, cache), 0.0f, 1.0f);
+      out.radial_roughness = std::clamp(value("Radial Roughness", 0.3f), 0.0f, 1.0f);
     }
     if (param_mode == SHD_PRINCIPLED_HAIR_REFLECTANCE) {
-      out.base_color = eval_color_socket(
-          *node, "Color", float4(0.6f, 0.55f, 0.5f, 1.0f), cache, 0, &out.base_color_resolved);
-      out.base_color_tex = find_socket_image(*node, "Color", SOCK_RGBA, cache);
-    }
-    else if (param_mode == SHD_PRINCIPLED_HAIR_PIGMENT_CONCENTRATION) {
-      const float melanin = std::clamp(eval_float_socket(*node, "Melanin", 0.8f, cache), 0.0f, 0.995f);
-      const float redness = std::clamp(eval_float_socket(*node, "Melanin Redness", 1.0f, cache), 0.0f, 1.0f);
-      const float4 tint = eval_color_socket(*node, "Tint", float4(1.0f), cache);
-      const float eumelanin = melanin * (1.0f - redness);
-      const float pheomelanin = melanin * redness;
-      const float e_log = -logf(std::max(1.0f - eumelanin, 1e-4f));
-      const float p_log = -logf(std::max(1.0f - pheomelanin, 1e-4f));
-      const float3 sigma = float3(0.506f, 0.841f, 1.653f) * e_log +
-                           float3(0.343f, 0.733f, 1.924f) * p_log;
-      out.base_color = float4(expf(-sqrtf(sigma.x)) * tint.x,
-                              expf(-sqrtf(sigma.y)) * tint.y,
-                              expf(-sqrtf(sigma.z)) * tint.z,
-                              1.0f);
+      out.base_color = color("Color", float4(0.6f, 0.55f, 0.5f, 1.0f), &out.base_color_resolved);
+      out.base_color_tex = image_slot("Color", SOCK_RGBA);
     }
     else {
-      const float3 abs_c = math::max(
-          eval_vector_socket(*node, "Absorption Coefficient", float3(0.245f, 0.52f, 1.365f)),
-          float3(0.0f));
-      out.base_color = float4(expf(-sqrtf(abs_c.x)), expf(-sqrtf(abs_c.y)), expf(-sqrtf(abs_c.z)), 1.0f);
+      /* Secondary curve hits consume the same reflectance as the camera hair closure.
+       * The tint adds absorption after the concentration mapping, as in Cycles. */
+      const float x = out.radial_roughness;
+      const float scale = ((((0.245f * x + 5.574f) * x - 10.73f) * x + 2.532f) * x - 0.215f) *
+                              x +
+                          5.969f;
+      float3 sigma;
+      if (param_mode == SHD_PRINCIPLED_HAIR_PIGMENT_CONCENTRATION) {
+        const float melanin = std::clamp(value("Melanin", 0.8f), 0.0f, 1.0f);
+        const float redness = std::clamp(value("Melanin Redness", 1.0f), 0.0f, 1.0f);
+        const float3 tint = float3(color("Tint", float4(1.0f)));
+        const float concentration = -logf(std::max(1.0f - melanin, 1e-4f));
+        const float3 pigment = math::interpolate(
+            float3(0.506f, 0.841f, 1.653f), float3(0.343f, 0.733f, 1.924f), redness);
+        const float3 dye = math::log(math::max(tint, float3(1e-8f))) / scale;
+        sigma = concentration * pigment + dye * dye;
+      }
+      else {
+        sigma = math::max(
+            eval_vector_socket(
+                *node, "Absorption Coefficient", float3(0.245531f, 0.52f, 1.365f), group),
+            float3(0.0f));
+      }
+      out.base_color = float4(math::exp(-math::sqrt(sigma) * scale), 1.0f);
     }
-    out.roughness = std::clamp(eval_float_socket(*node, "Roughness", 0.3f, cache), 0.05f, 1.0f);
-    out.ior = std::max(eval_float_socket(*node, "IOR", 1.55f, cache), 1.0f);
+    out.roughness = std::clamp(value("Roughness", 0.3f), 0.05f, 1.0f);
+    out.ior = std::max(value("IOR", 1.55f), 1.0f);
     out.metallic = 0.0f;
     out.is_fallback = false;
   }
@@ -2391,8 +2350,7 @@ void extract_surface_node(const bNode *node,
            STREQ(node->idname, "ShaderNodeAddShader"))
   {
     const bool is_add = STREQ(node->idname, "ShaderNodeAddShader");
-    const float fac = is_add ? 0.5f :
-                               std::clamp(eval_float_socket(*node, "Fac", 0.5f, cache), 0.0f, 1.0f);
+    const float fac = is_add ? 0.5f : std::clamp(value("Fac", 0.5f), 0.0f, 1.0f);
     const bNode *n1 = nullptr;
     const bNode *n2 = nullptr;
     const bNodeSocket *s1 = nullptr;
@@ -2411,20 +2369,22 @@ void extract_surface_node(const bNode *node,
         idx++;
       }
     }
-    /* Camera & secondary ray visibility may be gated directly or through Math/Group on Light Path. */
-    const bNodeSocket *factor = is_add ? nullptr : find_input_socket_typed(*node, "Fac", SOCK_FLOAT);
+    /* Camera & secondary ray visibility may be gated directly or through Math/Group on Light Path.
+     */
+    const SurfaceInput factor_input = is_add ? SurfaceInput{} : input("Fac", SOCK_FLOAT);
+    const bNodeSocket *factor = factor_input.socket;
     bool used_lp = false;
     std::optional<FloatInterval> iv_ray[5];
     if (factor != nullptr) {
       for (int rt = 0; rt < 5; rt++) {
         iv_ray[rt] = eval_light_path_factor_interval(
-            factor, PtLightPathRayType(rt), cache, used_lp, parent_group);
+            factor, PtLightPathRayType(rt), cache, used_lp, factor_input.group);
       }
     }
     ExtractedMaterial m1 = out;
     ExtractedMaterial m2 = out;
-    extract_surface_node(n1, m1, cache, depth + 1, parent_group, s1);
-    extract_surface_node(n2, m2, cache, depth + 1, parent_group, s2);
+    extract_surface_node(n1, m1, cache, depth + 1, group, s1);
+    extract_surface_node(n2, m2, cache, depth + 1, group, s2);
     auto is_pure_invisible = [](const ExtractedMaterial &m) -> bool {
       return m.transparent_closure && m.alpha <= 1e-5f && math::reduce_max(m.emission) <= 1e-5f;
     };
@@ -2624,45 +2584,13 @@ void extract_surface_node(const bNode *node,
     out.is_fallback = m1.is_fallback && m2.is_fallback;
   }
   else if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
-    const bNodeTree *group_ntree = reinterpret_cast<const bNodeTree *>(node->id);
-    const bNode *active_out = nullptr;
-    for (const bNode &gn : group_ntree->nodes) {
-      if (gn.type_legacy == NODE_GROUP_OUTPUT) {
-        if ((gn.flag & NODE_DO_OUTPUT) != 0) {
-          active_out = &gn;
-          break;
-        }
-        if (active_out == nullptr) {
-          active_out = &gn;
-        }
-      }
-    }
-    const bNode *shader_src = nullptr;
-    const bNodeSocket *shader_src_sock = nullptr;
-    if (active_out != nullptr) {
-      if (group_output_socket != nullptr) {
-        for (const bNodeSocket &in : active_out->inputs) {
-          if (STREQ(in.identifier, group_output_socket->identifier)) {
-            if (in.type == SOCK_SHADER && in.link && in.link->is_used() && in.link->fromnode) {
-              shader_src = in.link->fromnode;
-              shader_src_sock = in.link->fromsock;
-            }
-            break;
-          }
-        }
-      }
-      else {
-        for (const bNodeSocket &in : active_out->inputs) {
-          if (in.type == SOCK_SHADER && in.link && in.link->is_used() && in.link->fromnode) {
-            shader_src = in.link->fromnode;
-            shader_src_sock = in.link->fromsock;
-            break;
-          }
-        }
-      }
-    }
-    if (shader_src != nullptr) {
-      extract_surface_node(shader_src, out, cache, depth + 1, node, shader_src_sock);
+    const SurfaceGroup sub_group{*node, group};
+    const SurfaceInput shader = resolve_group_input_socket(
+        group_output_input(*node, group_output_socket), &sub_group);
+    const bNodeSocket *socket = shader.socket;
+    if (socket && socket->type == SOCK_SHADER && socket->link && socket->link->is_used()) {
+      extract_surface_node(
+          socket->link->fromnode, out, cache, depth + 1, shader.group, socket->link->fromsock);
     }
     else {
       out.surface_channels |= PT_SURFACE_COLOR | PT_SURFACE_EMISSION | PT_SURFACE_ROUGHNESS |
@@ -5132,7 +5060,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
               cam_sock->link->fromnode)
           {
             ExtractedMaterial cam_em;
-            extract_surface_node(unwrap_reroute(cam_sock->link->fromnode),
+            extract_surface_node(cam_sock->link->fromnode,
                                  cam_em,
                                  image_avg_cache_,
                                  0,

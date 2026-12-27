@@ -1,0 +1,188 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""Compare a reflected Principled surface with the same shader inside nested groups."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_pathtracing_surface as surface
+
+
+def grouped_shader(tree, levels, values, with_math):
+    if levels == 0:
+        return tree.nodes.new('ShaderNodeBsdfPrincipled')
+    instance = tree.nodes.new('ShaderNodeGroup')
+    group = instance.node_tree = bpy.data.node_groups.new('Layer', 'ShaderNodeTree')
+    for key in values:
+        socket_type = 'NodeSocketColor' if 'Color' in key else 'NodeSocketFloat'
+        group.interface.new_socket(name=key, in_out='INPUT', socket_type=socket_type)
+    group.interface.new_socket(name='Surface', in_out='OUTPUT', socket_type='NodeSocketShader')
+    source = group.nodes.new('NodeGroupInput')
+    target = group.nodes.new('NodeGroupOutput')
+    shader = grouped_shader(group, levels - 1, values, with_math)
+    for key in values:
+        if levels == 1 and key == 'Fac':
+            continue
+        value = source.outputs[key]
+        if with_math and levels == 1 and key in ('Base Color', 'Roughness'):
+            # A neutral operation must not lose the outer instance's inputs.
+            node = group.nodes.new('ShaderNodeGamma' if key == 'Base Color' else 'ShaderNodeMath')
+            if key == 'Roughness':
+                node.operation = 'MULTIPLY'
+            node.inputs[1].default_value = 1
+            group.links.new(value, node.inputs[0])
+            value = node.outputs[0]
+        group.links.new(value, shader.inputs[key])
+    if levels == 1 and 'Fac' in values:
+        other = group.nodes.new('ShaderNodeBsdfPrincipled')
+        mix = group.nodes.new('ShaderNodeMixShader')
+        group.links.new(source.outputs['Fac'], mix.inputs[0])
+        group.links.new(other.outputs[0], mix.inputs[1])
+        group.links.new(shader.outputs[0], mix.inputs[2])
+        shader = mix
+    group.links.new(shader.outputs[0], target.inputs['Surface'])
+    return instance
+
+
+def reflected_strand(scene, image, directory):
+    # Reflect a ribbon behind the camera. Its root sits just left of the texel boundary.
+    curves = bpy.data.hair_curves.new('Ribbon')
+    curves.add_curves([2])
+    curves.set_types(type='POLY')
+    strand = bpy.data.objects.new('Ribbon', curves)
+    scene.collection.objects.link(strand)
+    for i, point in enumerate(curves.points):
+        point.position = (0, 4 * i - 2, 6)
+        point.radius = .35
+    uv = curves.attributes.new('surface_uv_coordinate', 'FLOAT2', 'CURVE')
+    uv.data[0].vector = (.45, .5)
+    material = bpy.data.materials.new('Ribbon')
+    curves.materials.append(material)
+    tree = material.node_tree
+    texture = tree.nodes.new('ShaderNodeTexImage')
+    texture.image = image
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    tree.links.new(texture.outputs['Color'], diffuse.inputs['Color'])
+    tree.links.new(diffuse.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    bpy.ops.object.light_add(type='POINT', location=(1, 0, 4))
+    bpy.context.object.data.energy = 100
+    samples = {}
+    for mode in ('Linear', 'Closest'):
+        texture.interpolation = mode
+        rgb = surface.render(scene, directory / f'ribbon-{mode}.exr', 8)
+        samples[mode] = rgb[36:60, 45:51].mean(axis=(0, 1))
+        print('PT_CURVE_TEXTURE', mode, samples[mode], flush=True)
+    return samples
+
+
+def check(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = surface.SIZE
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.world = None
+    eevee = scene.eevee
+    eevee.use_raytracing = True
+    eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_res_scale_mode = '100'
+    eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_neeat = False
+    eevee.pathtracing_use_caustics = False
+    eevee.pathtracing_use_psr = False
+    eevee.pathtracing_max_bounces = 2
+    bpy.ops.object.camera_add(location=(0, 0, 4))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 4
+    _, mirror = surface.plane('Mirror', 0, 10)
+    mirror.inputs['Metallic'].default_value = 1
+    mirror.inputs['Roughness'].default_value = 0
+    mirror.inputs['Base Color'].default_value = (1, 1, 1, 1)
+    panel, _ = surface.plane('Panel', 6, 4)
+    panel.rotation_euler.x = np.pi
+    tree = panel.active_material.node_tree
+    image = bpy.data.images.new('Split', 2, 2, float_buffer=True)
+    image.pixels[:] = [1, 0, 0, 1, 0, 1, 0, 1] * 2
+    image.update()
+    dump = directory / 'materials.json'
+    os.environ['EEVEE_PT_DUMP_MATERIALS'] = str(dump)
+    values = {'Base Color': (0.02, 0.01, 0.03, 1), 'Roughness': 0.23,
+              'Metallic': 0.16, 'Emission Color': None, 'Emission Strength': 2.0}
+    results = {}
+    records = {}
+    cases = {'Linear': 0, 'Closest': 0, 'single': 1, 'nested': 2,
+             'mix': 2, 'reroute': 2, 'math': 2, 'outputs': 0}
+    for label, levels in cases.items():
+        tree.nodes.clear()
+        output = tree.nodes.new('ShaderNodeOutputMaterial')
+        texture = tree.nodes.new('ShaderNodeTexImage')
+        texture.image = image
+        texture.interpolation = 'Linear' if label == 'Linear' else 'Closest'
+        inputs = dict(values, Fac=1.0) if label == 'mix' else values
+        shader = grouped_shader(tree, levels, inputs, label == 'math')
+        if label == 'outputs':
+            # Only the second identically named output of the active node carries the normal map.
+            instance = tree.nodes.new('ShaderNodeGroup')
+            group = instance.node_tree = bpy.data.node_groups.new('Maps', 'ShaderNodeTree')
+            for _ in range(2):
+                group.interface.new_socket(name='Color', in_out='OUTPUT', socket_type='NodeSocketColor')
+            group.nodes.new('NodeGroupOutput')
+            target = group.nodes.new('NodeGroupOutput')
+            target.is_active_output = True
+            normal = group.nodes.new('ShaderNodeTexImage')
+            normal.image = image
+            group.links.new(normal.outputs['Color'], target.inputs[1])
+            mapping = tree.nodes.new('ShaderNodeNormalMap')
+            mapping.inputs['Strength'].default_value = 0
+            tree.links.new(instance.outputs[1], mapping.inputs['Color'])
+            tree.links.new(mapping.outputs[0], shader.inputs['Normal'])
+        for key, value in inputs.items():
+            if value is not None:
+                shader.inputs[key].default_value = value
+        tree.links.new(texture.outputs['Color'], shader.inputs['Emission Color'])
+        if label == 'reroute':
+            reroute = tree.nodes.new('NodeReroute')
+            tree.links.new(shader.outputs[0], reroute.inputs[0])
+            shader = reroute
+        tree.links.new(shader.outputs[0], output.inputs['Surface'])
+        rgb = surface.render(scene, directory / f'{label}.exr', 8)
+        materials = json.loads(dump.read_text(encoding='utf-8'))['materials']
+        record = next(m for m in materials if m['name'] == 'Panel')
+        records[label] = record
+        # Sample several pixels from the edge. Linear blends both texels here.
+        bands = np.stack([rgb[24:72, x:x+4].mean(axis=(0, 1)) for x in (40, 52)])
+        results[label] = bands
+        print('PT_GROUP_TEXTURE', label, record, bands, flush=True)
+
+    panel.hide_render = True
+    strand = reflected_strand(scene, image, directory)
+    for record in records.values():
+        np.testing.assert_allclose(record['base_color'], values['Base Color'][:3], atol=1e-5)
+        np.testing.assert_allclose([record['roughness'], record['metallic']], [0.23, 0.16], atol=1e-5)
+    linear = results['Linear']
+    closest = results['Closest']
+    assert np.min(linear[:, :2]) > 0.35, linear
+    assert closest[0, 0] > 1 and closest[1, 1] > 1, closest
+    assert max(closest[0, 1], closest[1, 0]) < 0.15, closest
+    assert records['outputs']['tex_norm'] >= 0, records['outputs']
+    for label in cases.keys() - {'Linear', 'Closest'}:
+        np.testing.assert_allclose(results[label], closest, atol=0.03, err_msg=label)
+    assert strand['Linear'][1] > .02, strand
+    assert strand['Closest'][0] > .05 and strand['Closest'][1] < .25 * strand['Linear'][1], strand
+    print('PT_GROUP_TEXTURE_OK', flush=True)
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(directory))

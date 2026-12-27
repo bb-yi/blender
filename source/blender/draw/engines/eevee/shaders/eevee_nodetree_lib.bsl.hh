@@ -995,6 +995,8 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureHair hair)
       return Closure(0);
     }
   }
+  /* Keep the diffuse preview in raster, capture and probe passes. */
+  diffuse.color = hair.preview_color;
   return closure_eval(kg, sd, diffuse);
 }
 
