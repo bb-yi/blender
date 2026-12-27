@@ -197,6 +197,7 @@ struct GPUMaterial {
   bNodeTree *surface_preprocessed_tree = nullptr;
   bool surface_has_ray_output = false;
   bool surface_uses_ray_output = false;
+  int surface_output_override_id = 0;
   std::shared_ptr<const Vector<double>> animation_state;
   bool animation_state_valid = false;
   /* The owner keeps the socket map with the cached local tree. UBO offsets are per pass. */
@@ -968,8 +969,14 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     const nodes::npr::Plan *capture_plan,
     const bool use_ray_surface,
     const uint64_t shader_graph_key,
-    const uint64_t evaluation_id)
+    const uint64_t evaluation_id,
+    const bNode *material_output_override)
 {
+  /* Material and preprocessed graph reuse must agree on the selected root. Only an
+   * overridden output changes the existing cache identity. */
+  const int output_id = material_output_override ? material_output_override->identifier : 0;
+  const uint64_t graph_key = output_id ? get_default_hash(shader_graph_key, output_id) :
+                                         shader_graph_key;
   bNodeTree *gbuffer_tree = world_gbuffer_tree ? world_gbuffer_tree : ntree;
   const bNode *gbuffer_output = enable_gbuffer_output ?
                                     ntreeShaderGBufferOutputNode(gbuffer_tree) :
@@ -988,7 +995,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     if (!animation_owner && mat->engine == engine && mat->source_material == ma) {
       animation_owner = mat;
     }
-    if (mat->uuid == shader_uuid && mat->graph_key == shader_graph_key && mat->engine == engine) {
+    if (mat->uuid == shader_uuid && mat->graph_key == graph_key && mat->engine == engine) {
       if (mat->expression_sources.empty()) {
         mat->expression_context = existing_expression_context(*ntree);
       }
@@ -1014,6 +1021,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     }
     /* Pruning and closure weights depend on the chosen output, even for the same tree. */
     if (cache_surface && mat->surface_source_tree == ntree &&
+        mat->surface_output_override_id == output_id &&
         mat->is_outline_shell == outline_shell_root &&
         (!mat->surface_has_ray_output || mat->surface_uses_ray_output == use_ray_surface))
     {
@@ -1049,7 +1057,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
   mat->npr_capture_stage = npr_capture_stage;
   mat->is_outline_shell = outline_shell_root;
   mat->uuid = shader_uuid;
-  mat->graph_key = shader_graph_key;
+  mat->graph_key = graph_key;
   mat->name = name;
   bNodeTree *expression_root = ntree->id.orig_id ?
                                    reinterpret_cast<bNodeTree *>(ntree->id.orig_id) :
@@ -1105,6 +1113,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     nodes::InlineShaderNodeTreeParams inline_params;
     inline_params.allow_preserving_repeat_zones = true;
     inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
+    inline_params.material_output_override = material_output_override;
     inline_params.r_uniform_tracking = mat->uniform_tracking.get();
     inline_params.gbuffer_output = has_gbuffer ? gbuffer_output : nullptr;
     inline_params.gbuffer_output_only = world_gbuffer_tree != nullptr;
@@ -1187,6 +1196,7 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
       {
         mat->surface_evaluation_id = evaluation_id;
         mat->surface_source_tree = ntree;
+        mat->surface_output_override_id = output_id;
         mat->surface_preprocessed_tree = localtree;
         mat->surface_uses_ray_output = use_ray_surface;
         owns_localtree = false;

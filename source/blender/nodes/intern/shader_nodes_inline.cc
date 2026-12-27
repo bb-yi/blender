@@ -701,6 +701,9 @@ class ShaderNodesInliner {
                                                          this->get_next_node_identifier(),
                                                          socket_map);
         copied_node->parent = nullptr;
+        if (src_node.node == params_.material_output_override) {
+          copied_node->custom1 = params_.target_engine_;
+        }
         if (src_node.node == params_.gbuffer_output || src_node->is_type("ShaderNodeNPR_Output"_ustr)) {
           copied_node->runtime->original = src_node->runtime->original ?
                                                src_node->runtime->original :
@@ -759,7 +762,9 @@ class ShaderNodesInliner {
       for (const TreeInContext &tree : trees) {
         const bke::bNodeTreeZones &zones = *tree->zones();
         for (const bNode *node : tree->nodes_by_type(output_type)) {
-          if (!ELEM(get_engine_target(node), SHD_OUTPUT_ALL, params_.target_engine_)) {
+          if (node != params_.material_output_override &&
+              !ELEM(get_engine_target(node), SHD_OUTPUT_ALL, params_.target_engine_))
+          {
             continue;
           }
           /* A muted node may have dangling input values that can't be assigned to a socket. */

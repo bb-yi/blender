@@ -300,7 +300,8 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
     const nodes::npr::Plan *capture_plan = nullptr,
     bool use_ray_surface = false,
     uint64_t shader_graph_key = 0,
-    uint64_t evaluation_id = 0);
+    uint64_t evaluation_id = 0,
+    const bNode *material_output_override = nullptr);
 
 /* A callback passed to GPU_material_from_callbacks to construct the material graph by adding and
  * linking the necessary GPU material nodes. */

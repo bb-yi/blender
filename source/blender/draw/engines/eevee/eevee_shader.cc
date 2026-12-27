@@ -4759,6 +4759,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   CallbackThunk thunk = {this, default_mat, npr, compile_hardware_shadows};
 
+  const bNode *output_override = node_tree_info && !outline_shell && !npr_capture_stage &&
+                                         compile_surface_graph ?
+                                     node_tree_info->pt_output_override :
+                                     nullptr;
   GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
       blender_mat,
       nodetree,
@@ -4783,7 +4787,8 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       node_tree_info ? node_tree_info->capture_plan.get() : nullptr,
       ray_surface,
       graph_key,
-      material_evaluation_id());
+      material_evaluation_id(),
+      output_override);
   /* A cached GPUPass bypasses create-info amendment. Resource demand belongs to every material
    * instance/lookup, not just the first shader compilation. */
   material_tag_stencil_reads(material_from_tree.material, pipeline_type, geometry_type, probe_capture);

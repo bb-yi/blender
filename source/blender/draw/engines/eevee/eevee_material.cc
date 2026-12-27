@@ -460,6 +460,32 @@ bool MaterialModule::has_visible_outline_materials() const
   return false;
 }
 
+/* The shader inliner also collects outputs from groups. Never replace an authored EEVEE
+ * graph, even when it is deliberately unconnected or supplied by a group. */
+static bool has_eevee_material_output(const bNodeTree &tree, Set<const bNodeTree *> &visited)
+{
+  if (!visited.add(&tree)) {
+    return false;
+  }
+  tree.ensure_topology_cache();
+  for (const bNode *node : tree.nodes_by_type("ShaderNodeOutputMaterial"_ustr)) {
+    if (ELEM(node->custom1, SHD_OUTPUT_ALL, SHD_OUTPUT_EEVEE)) {
+      return true;
+    }
+  }
+  if (ntreeShaderGBufferOutputNode(&tree) || ntreeShaderRaySurfaceOutputNode(&tree)) {
+    return true;
+  }
+  for (const bNode *group : tree.group_nodes()) {
+    if (!group->is_muted() && group->id &&
+        has_eevee_material_output(*reinterpret_cast<const bNodeTree *>(group->id), visited))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Material *material)
 {
   if (const MaterialNodeTreeInfo *info = node_tree_info_.lookup_ptr(material)) {
@@ -475,6 +501,26 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
         const_cast<blender::Material *>(material), info.tessellation);
     info.has_depth_offset = material_output_has_depth_offset(material->nodetree);
     info.npr_tree = npr_tree_get(material->nodetree);
+    if (inst_.path_tracing.enabled() && material->eevee_domain == MA_EEVEE_DOMAIN_SURFACE &&
+        material->nodetree && !info.npr_tree)
+    {
+      bNodeTree &tree = *material->nodetree;
+      tree.ensure_topology_cache();
+      const Span<bNode *> outputs = tree.nodes_by_type("ShaderNodeOutputMaterial"_ustr);
+      if (!outputs.is_empty() && outputs.first()->custom1 == SHD_OUTPUT_CYCLES) {
+        Set<const bNodeTree *> visited;
+        if (!has_eevee_material_output(tree, visited)) {
+          const bNode *output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_CYCLES);
+          const bNodeSocket *surface = output ? output->input_by_identifier("Surface"_ustr) :
+                                                nullptr;
+          if (surface && surface->link && surface->link->is_used() && !output->is_muted() &&
+              !output->id)
+          {
+            info.pt_output_override = output;
+          }
+        }
+      }
+    }
     if (info.npr_tree) {
       info.capture_plan = capture_plans_.lookup_or_add_cb(info.npr_tree, [&]() {
         return std::make_shared<nodes::npr::Plan>(nodes::npr::compile(*info.npr_tree));

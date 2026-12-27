@@ -93,6 +93,9 @@ struct InlineShaderNodeTreeParams {
   /* Allow processing only the outputs relevant to specific engines. */
   NodeShaderOutputTarget target_engine_ = SHD_OUTPUT_ALL;
 
+  /** Material output selected for this evaluation only. Never retarget the source tree. */
+  const bNode *material_output_override = nullptr;
+
   /** The explicit G-buffer root, which can belong to a separate World tree. */
   const bNode *gbuffer_output = nullptr;
   bool gbuffer_output_only = false;

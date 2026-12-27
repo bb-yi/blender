@@ -66,6 +66,7 @@ bool material_depth_offset_uses_lights(GPUMaterial *gpumat);
 struct MaterialNodeTreeInfo {
   ShaderTessellationSettings tessellation = {};
   bNodeTree *npr_tree = nullptr;
+  const bNode *pt_output_override = nullptr;
   int local_image_id = 0;
   bNodeTree *capture_tree = nullptr;
   std::shared_ptr<const nodes::npr::Plan> capture_plan;

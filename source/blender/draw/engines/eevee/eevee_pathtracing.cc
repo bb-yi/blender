@@ -145,12 +145,16 @@ static uint32_t pt_pack_oct_normal_snorm16x2(const float3 &n)
 namespace {
 
 /* NodeReroute 只是转接点，穿透后才能真正拿到上游着色/数值节点。 */
-const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
+const bNode *unwrap_reroute(const bNode *node, const bNodeSocket **r_output = nullptr)
 {
+  int max_hops = 16;
   while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
     const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
-    node = (in_sock && in_sock->link && !in_sock->link->is_muted()) ?
-               in_sock->link->fromnode : nullptr;
+    node = (in_sock && in_sock->link && !in_sock->link->is_muted()) ? in_sock->link->fromnode :
+                                                                      nullptr;
+    if (node && r_output) {
+      *r_output = in_sock->link->fromsock;
+    }
   }
   return node;
 }
@@ -165,9 +169,13 @@ static const bNodeSocket *ray_surface_socket(const bNodeTree &ntree)
   return socket && socket->link && !socket->link->is_muted() ? socket : nullptr;
 }
 
-const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const char *socket_name)
+const bNode *output_socket_node(bNodeTree &ntree,
+                                const int output_type,
+                                const char *socket_name,
+                                const bNode *output_override = nullptr)
 {
-  const bNode *output = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
+  const bNode *output = output_override ? output_override :
+                                          ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
   if (!output || output->type_legacy != output_type) {
     return nullptr;
   }
@@ -179,38 +187,29 @@ const bNode *output_socket_node(bNodeTree &ntree, const int output_type, const c
 const bNode *surface_shader_node(bNodeTree &ntree,
                                  const int output_type,
                                  bool *r_has_ray_surface = nullptr,
-                                 const bNodeSocket **r_input_socket = nullptr)
+                                 const bNodeSocket **r_output_socket = nullptr,
+                                 const bNode *output_override = nullptr)
 {
+  const bNodeSocket *socket = nullptr;
   if (output_type == SH_NODE_OUTPUT_MATERIAL) {
-    const bNodeSocket *ray_sock = ray_surface_socket(ntree);
+    socket = ray_surface_socket(ntree);
     if (r_has_ray_surface) {
-      *r_has_ray_surface = ray_sock != nullptr;
-    }
-    if (ray_sock) {
-      if (r_input_socket) {
-        *r_input_socket = ray_sock;
-      }
-      return unwrap_reroute(ray_sock->link->fromnode);
+      *r_has_ray_surface = socket != nullptr;
     }
   }
-  const bNode *output = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
-  if (!output || output->type_legacy != output_type) {
-    if (r_input_socket) {
-      *r_input_socket = nullptr;
+  if (!socket) {
+    const bNode *output = output_override ? output_override :
+                                            ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
+    if (output && output->type_legacy == output_type) {
+      socket = bke::node_find_socket(*output, SOCK_IN, UString("Surface"));
     }
-    return nullptr;
   }
-  const bNodeSocket *socket = bke::node_find_socket(*output, SOCK_IN, UString("Surface"));
-  if (socket && socket->link && !socket->link->is_muted()) {
-    if (r_input_socket) {
-      *r_input_socket = socket;
-    }
-    return unwrap_reroute(socket->link->fromnode);
+  const bNodeLink *link = socket && socket->link && !socket->link->is_muted() ? socket->link :
+                                                                                nullptr;
+  if (r_output_socket) {
+    *r_output_socket = link ? link->fromsock : nullptr;
   }
-  if (r_input_socket) {
-    *r_input_socket = nullptr;
-  }
-  return nullptr;
+  return link ? unwrap_reroute(link->fromnode, r_output_socket) : nullptr;
 }
 
 const bNodeSocket *find_input_socket_typed(const bNode &node, const char *name, const int type)
@@ -1287,7 +1286,8 @@ static bool node_tree_socket_is_camera_view_dependent(const bNodeTree &ntree,
   return result;
 }
 
-static bool node_tree_is_camera_view_dependent(const bNodeTree *ntree)
+static bool node_tree_is_camera_view_dependent(const bNodeTree *ntree,
+                                               const bNode *output_override)
 {
   if (ntree == nullptr) {
     return false;
@@ -1297,7 +1297,9 @@ static bool node_tree_is_camera_view_dependent(const bNodeTree *ntree)
   if (const bNodeSocket *ray_sock = ray_surface_socket(*ntree)) {
     root_sockets.append(ray_sock);
   }
-  if (const bNode *output = ntreeShaderOutputNode(const_cast<bNodeTree *>(ntree), SHD_OUTPUT_EEVEE))
+  if (const bNode *output = output_override ? output_override :
+                                              ntreeShaderOutputNode(const_cast<bNodeTree *>(ntree),
+                                                                    SHD_OUTPUT_EEVEE))
   {
     if (output->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
       if (const bNodeSocket *surf_sock = bke::node_find_socket(
@@ -4994,22 +4996,19 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       em.roughness = material->roughness;
       em.metallic = material->metallic;
       bool has_ray_surface = false;
+      const bNode *output_override =
+          enabled_ ? inst_.materials.node_tree_info_get(material).pt_output_override : nullptr;
       if (material->nodetree != nullptr) {
-        const bNodeSocket *input_socket = nullptr;
-        if (const bNode *surface_node = surface_shader_node(
-                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface, &input_socket))
+        const bNodeSocket *from_socket = nullptr;
+        if (const bNode *surface_node = surface_shader_node(*material->nodetree,
+                                                            SH_NODE_OUTPUT_MATERIAL,
+                                                            &has_ray_surface,
+                                                            &from_socket,
+                                                            output_override))
         {
-          extract_surface_node(surface_node,
-                               em,
-                               image_avg_cache_,
-                               0,
-                               nullptr,
-                               (input_socket && input_socket->link) ? input_socket->link->fromsock :
-                                                                      nullptr);
-          if (em.is_fallback && input_socket && input_socket->link &&
-              input_socket->link->fromsock)
-          {
-            em.preshaded |= input_socket->link->fromsock->type != SOCK_SHADER;
+          extract_surface_node(surface_node, em, image_avg_cache_, 0, nullptr, from_socket);
+          if (em.is_fallback && from_socket) {
+            em.preshaded |= from_socket->type != SOCK_SHADER;
           }
         }
         else {
@@ -5038,7 +5037,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           }
         }
         if (const bNode *vol_node = output_socket_node(
-                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", output_override))
         {
           extract_volume_node(vol_node, em, image_avg_cache_);
         }
@@ -5241,7 +5240,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       std::string mname(material->id.name + 2);
       const bool mat_instance_dependent = node_tree_is_instance_dependent(material->nodetree);
       const bool mat_camera_view_dependent = node_tree_is_camera_view_dependent(
-          material->nodetree);
+          material->nodetree, output_override);
       all_slots_camera_transparent &= em.camera_ray_transparent;
       all_slots_shadow_transparent &= em.shadow_ray_transparent;
       all_slots_diffuse_transparent &= em.diffuse_ray_transparent;
@@ -6104,17 +6103,15 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
     em.roughness = mat->roughness;
     bool has_ray_surface = false;
     if (mat->nodetree) {
-      const bNodeSocket *curve_in_sock = nullptr;
+      const bNodeSocket *from_socket = nullptr;
       if (const bNode *sn = surface_shader_node(
-              *mat->nodetree, SH_NODE_OUTPUT_MATERIAL, &has_ray_surface, &curve_in_sock))
+              *mat->nodetree,
+              SH_NODE_OUTPUT_MATERIAL,
+              &has_ray_surface,
+              &from_socket,
+              inst_.materials.node_tree_info_get(mat).pt_output_override))
       {
-        extract_surface_node(sn,
-                             em,
-                             image_avg_cache_,
-                             0,
-                             nullptr,
-                             (curve_in_sock && curve_in_sock->link) ? curve_in_sock->link->fromsock :
-                                                                      nullptr);
+        extract_surface_node(sn, em, image_avg_cache_, 0, nullptr, from_socket);
       }
       else {
         set_unconnected_black(em);

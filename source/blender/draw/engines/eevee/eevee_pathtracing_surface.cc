@@ -51,6 +51,7 @@ GPUMaterial *PathTracingModule::surface_shader_get(blender::Material *material)
   ShaderModule::MaterialShaderRequest request;
   request.pipeline_type = MAT_PIPE_PT_SURFACE;
   request.geometry_type = MAT_GEOM_MESH;
+  request.node_tree_info = &inst_.materials.node_tree_info_get(material);
   request.probe_capture = MAT_PROBE_NONE;
   request.deferred_compilation = deferred;
   request.use_outline = false;
