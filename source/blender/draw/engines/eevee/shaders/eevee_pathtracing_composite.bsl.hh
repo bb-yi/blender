@@ -299,7 +299,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const float3 direct_emission = pt_safe_linear_rgb(aux.emission.rgb);
   const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
   const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
-  const bool is_sky = abs(viewz) >= srt.denoising_range;
+  const bool center_raw = force_raw || abs(viewz) >= srt.denoising_range;
   if (srt.debug_view > 0.5f) {
     float3 debug_color = float3(0.0f);
     const float mode = srt.debug_view;
@@ -368,17 +368,20 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   float3 upsampled_direct;
   float3 upsampled_emission;
 
-  bool effective_sky = is_sky;
+  const bool effective_sky = !surface && !volume;
   if (trace_extent.x != extent.x || trace_extent.y != extent.y) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
     const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);
     const float2 fr = clamp(fpos - float2(b0), float2(0.0f), float2(1.0f));
     const float self_d = texelFetch(srt.hiz_tx, texel, 0).r;
-    const bool ref_sky = !surface || (self_d >= 1.0f - 1e-6f);
-    effective_sky = ref_sky;
-    const float vz_ref = !ref_sky ?
-                             pt_hiz_linear_view_z(self_d, srt.pathtracing_data.curr_view_to_clip) :
-                             abs(viewz);
+    /* Reconstruct coverage on the raster surface. Different rays through one
+     * pane of glass can have unrelated virtual depths and guide albedos. */
+    const bool ref_sky = !surface;
+    const float vz_ref = ref_sky ? 0.0f :
+                                   min(pt_hiz_linear_view_z(
+                                           self_d, srt.pathtracing_data.curr_view_to_clip),
+                                       65504.0f);
+    const bool transmission = header.has_transmission();
 
     float w_sum = 0.0f;
     float3 acc_diff = float3(0.0f);
@@ -390,13 +393,11 @@ bool pt_dlss_same_surface(CompositeResources &srt,
       for (int dx = 0; dx <= 1; dx++) {
         const int2 st = clamp(b0 + int2(dx, dy), int2(0), trace_extent - 1);
         const int2 st_nrd = int2(st.x, trace_extent.y - 1 - st.y);
-        const float st_vz = imageLoad(srt.in_viewz_img, st_nrd).r;
-        const bool st_sky = abs(st_vz) >= srt.denoising_range;
-        if (st_sky != ref_sky) {
+        const float4 st_direct = imageLoad(srt.in_direct_img, st);
+        if ((st_direct.a == 0.0f) != ref_sky) {
           continue;
         }
-        /* 严格 1.5% 深度截断 + 漫反射反照率相似性约束，彻底防止亮墙/日光地板渗漏到暗框边缘 */
-        const float vz_rel = abs(abs(st_vz) - vz_ref) / max(vz_ref, 0.1f);
+        const float vz_rel = abs(st_direct.a - vz_ref) / max(vz_ref, 0.1f);
         if (vz_rel > 0.015f) {
           continue;
         }
@@ -405,23 +406,26 @@ bool pt_dlss_same_surface(CompositeResources &srt,
         const float alb_dist = dot(abs(st_aux.diff_factor.rgb - diff_factor), float3(1.0f));
         const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
                             ((dy == 0) ? (1.0f - fr.y) : fr.y);
-        const float w = bil_w * exp(-vz_rel * 80.0f) * exp(-alb_dist * 4.0f);
+        const float w = bil_w * exp(-vz_rel * 80.0f - (transmission ? 0.0f : alb_dist * 4.0f));
         if (w <= 1e-6f) {
           continue;
         }
 
-        const float3 st_diff_src = (force_raw || st_sky) ?
+        /* NRD skips distant virtual hits, including reflections on nearby surfaces. */
+        const bool st_raw = force_raw ||
+                            abs(imageLoad(srt.in_viewz_img, st_nrd).r) >= srt.denoising_range;
+        const float3 st_diff_src = st_raw ?
                                        imageLoad(srt.in_radiance_img, st_nrd).rgb :
                                        texelFetch(srt.denoised_tx, st_nrd, 0).rgb;
-        const float3 st_spec_src = (force_raw || st_sky) ?
+        const float3 st_spec_src = st_raw ?
                                        imageLoad(srt.in_radiance_spec_img, st_nrd).rgb :
                                        imageLoad(srt.in_denoised_spec_img, st_nrd).rgb;
-        const float st_sh_p = imageLoad(srt.in_shadow_img, st_nrd).r;
-        const float st_shadow = (force_raw || st_sky || isnan(st_sh_p) || isinf(st_sh_p)) ?
+        const float st_sh_p = st_raw ? 1.0f : imageLoad(srt.in_shadow_img, st_nrd).r;
+        const float st_shadow = (isnan(st_sh_p) || isinf(st_sh_p)) ?
                                     1.0f :
                                     clamp(st_sh_p * st_sh_p, 0.0f, 1.0f);
         /* 关键修复：sun_fraction 必须按邻域样本各自乘完阴影再混合！ */
-        const float3 st_dir_lit = pt_safe_linear_rgb(imageLoad(srt.in_direct_img, st).rgb) *
+        const float3 st_dir_lit = pt_safe_linear_rgb(st_direct.rgb) *
                                   mix(1.0f, st_shadow, clamp(st_aux.diff_factor.a, 0.0f, 1.0f));
         const float3 st_diff_fac = pt_safe_linear_rgb(st_aux.diff_factor.rgb);
         const float3 st_spec_fac = pt_safe_linear_rgb(st_aux.spec_factor.rgb);
@@ -443,12 +447,12 @@ bool pt_dlss_same_surface(CompositeResources &srt,
     }
     else {
       composed_diff = pt_safe_linear_rgb(
-          ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) * diff_factor);
+          ycocg_to_linear(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
       composed_spec = pt_safe_linear_rgb(
-          ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb : denoised_spec.rgb) *
+          ycocg_to_linear(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
           spec_factor);
       const float sp = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-      const float sh_c = (force_raw || effective_sky || isnan(sp) || isinf(sp)) ?
+      const float sh_c = (center_raw || isnan(sp) || isinf(sp)) ?
                              1.0f :
                              clamp(sp * sp, 0.0f, 1.0f);
       upsampled_direct = pt_safe_linear_rgb(direct.rgb) *
@@ -458,12 +462,12 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   }
   else {
     composed_diff = pt_safe_linear_rgb(
-        ycocg_to_linear((force_raw || effective_sky) ? raw.rgb : denoised.rgb) * diff_factor);
+        ycocg_to_linear(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
     composed_spec = pt_safe_linear_rgb(
-        ycocg_to_linear((force_raw || effective_sky) ? raw_spec.rgb : denoised_spec.rgb) *
+        ycocg_to_linear(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
         spec_factor);
     const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-    const float sh_c = (force_raw || effective_sky || isnan(shadow_packed) || isinf(shadow_packed)) ?
+    const float sh_c = (center_raw || isnan(shadow_packed) || isinf(shadow_packed)) ?
                            1.0f :
                            clamp(shadow_packed * shadow_packed, 0.0f, 1.0f);
     upsampled_direct = pt_safe_linear_rgb(direct.rgb) *

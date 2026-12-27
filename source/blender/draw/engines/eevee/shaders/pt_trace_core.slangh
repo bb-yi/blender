@@ -5260,7 +5260,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   if (pos_t.w < 0.0f && (pt.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
     out_diffuse_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
     out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0e10f);
+    out_direct_img[px] = float4(0.0f);
     out_viewz_img[nrd_px] = float4(1.0e10f);
     if (npr_components) {
       out_pt_npr_diffuse_direct_img[px] = float4(0.0f);
@@ -5393,7 +5393,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float nrd_sky_vz = (sky_vz < 1.0e9f) ? sky_vz : -5.0f;
       out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(pt_clamp_fp16_preserving_hue(sky_v_insc)), 1.0f);
       out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-      out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, nrd_sky_vz);
+      out_direct_img[px] = float4(0.0f);
       out_viewz_img[nrd_px] = float4(nrd_sky_vz);
       out_normal_roughness_img[nrd_px] =
           pt_pack_nrd_normal_roughness(sky_n, sky_r, 0.0f);
@@ -5401,7 +5401,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     else {
       out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(pt_safe_rgb(sky)), 1.0f);
       out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-      out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, 1.0e10f);
+      out_direct_img[px] = float4(0.0f);
       out_viewz_img[nrd_px] = float4(1.0e10f);
       out_normal_roughness_img[nrd_px] =
           pt_pack_nrd_normal_roughness(float3(0.0f, 0.0f, 1.0f), 1.0f, 0.0f);
@@ -6467,7 +6467,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
               (length(motion.xy) > 0.15f || length(guide_mv_px) > 0.15f ||
                abs(guide_mv_z) > 1.0e-3f))
           {
-            guide_mv_px = float2(1.0e5f, 1.0e5f);
+            /* A full-frame displacement stays finite in the half-float motion buffer. */
+            guide_mv_px = float2(-float(res.x), 0.0f);
           }
         }
       }
@@ -7275,7 +7276,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
                           (shared_lighting && dbg_m < 0.5f ?
                                prim_vol_tr :
                                (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr))));
-      out_direct_img[px] = float4(lerp(out_direct_img[px].rgb, cur_dir, sub_w), guide_vz);
+      out_direct_img[px] = float4(lerp(out_direct_img[px].rgb, cur_dir, sub_w),
+                                  min(abs(motion.w), 65504.0f));
       const float packed_penumbra =
           d_res.has_sun ? ((sun_penumbra >= 1.0e5f) ?
                                65504.0f :
@@ -7327,13 +7329,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
         pt_linear_to_ycocg(diff_in), pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
     out_specular_img[nrd_px] = float4(
         pt_linear_to_ycocg(spec_in), pt_reblur_norm_hitdist(spec_hitdist, guide_vz, guide_r));
+    /* Keep raster depth for reconstruction even when glass, PSR or volumes
+     * move the temporal guide to a different surface. Zero denotes a miss. */
     out_direct_img[px] = float4(
         has_dbg_guide ? pt_clamp_fp16_preserving_hue(dbg_col) :
                         (shared_lighting && dbg_m < 0.5f ?
                              saturate(prim_vol_tr) :
                              (psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
                                              pt_clamp_fp16_preserving_hue(direct_lit * prim_vol_tr))),
-        guide_vz);
+        min(abs(motion.w), 65504.0f));
     out_viewz_img[nrd_px] = float4(guide_vz);
     out_normal_roughness_img[nrd_px] = pt_pack_nrd_normal_roughness(guide_n, guide_r, mat_id);
     out_motion_img[nrd_px] = float4(guide_mv_px, guide_mv_z, 0.0f);
