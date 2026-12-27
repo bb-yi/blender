@@ -626,23 +626,23 @@ void CaptureView::render_world()
       }
     };
 
-    if (inst_.pipelines.world.use_lightpath_node()) {
-      render_cubemap(RAY_TYPE_DIFFUSE);
-      inst_.sphere_probes.remap_to_octahedral_projection(
-          update_info->atlas_coord, false, true, WORLD_SUN_DIFFUSE);
+    const bool split_world = inst_.pipelines.world.use_lightpath_node();
+    render_cubemap(split_world ? RAY_TYPE_DIFFUSE : RAY_TYPE_GLOSSY);
+    inst_.sphere_probes.remap_to_octahedral_projection(
+        update_info->atlas_coord,
+        !split_world,
+        true,
+        split_world ? WORLD_SUN_DIFFUSE : WORLD_SUN_COMBINED);
 
+    /* Match the diffuse environment selected by extract_world_node before the glossy
+     * pass reuses the same cubemap. The probe atlas still receives both passes. */
+    if (inst_.path_tracing.uses_world_capture()) {
+      inst_.path_tracing.capture_world(inst_.sphere_probes.cubemap_tx_);
+    }
+    if (split_world) {
       render_cubemap(RAY_TYPE_GLOSSY);
       inst_.sphere_probes.remap_to_octahedral_projection(
           update_info->atlas_coord, true, false, WORLD_SUN_GLOSSY);
-    }
-    else {
-      render_cubemap(RAY_TYPE_GLOSSY);
-      inst_.sphere_probes.remap_to_octahedral_projection(
-          update_info->atlas_coord, true, true, WORLD_SUN_COMBINED);
-    }
-
-    if (inst_.path_tracing.uses_world_capture()) {
-      inst_.path_tracing.capture_world(inst_.sphere_probes.cubemap_tx_);
     }
     /* All volume probe that needs to composite the world probe need to be updated. */
     inst_.volume_probes.update_world_irradiance();

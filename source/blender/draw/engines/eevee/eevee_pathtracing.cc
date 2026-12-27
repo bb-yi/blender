@@ -2733,30 +2733,25 @@ void extract_world_node(const bNode *node,
     return;
   }
   if (STREQ(node->idname, "ShaderNodeMixShader")) {
-    /* If driven by LightPath -> Is Camera Ray, pick the non-camera (GI) branch! */
-    const bNodeSocket *fac_sock = find_input_socket_typed(*node, "Fac", SOCK_FLOAT);
-    const bNode *n1 = nullptr;
-    const bNode *n2 = nullptr;
-    int idx = 0;
-    for (const bNodeSocket &sock : node->inputs) {
-      if (sock.type == SOCK_SHADER) {
-        if (idx == 0 && sock.link) {
-          n1 = sock.link->fromnode;
-        }
-        else if (idx == 1 && sock.link) {
-          n2 = sock.link->fromnode;
-        }
-        idx++;
+    const bNodeLink *shaders[2] = {};
+    int index = 0;
+    for (const bNodeSocket &socket : node->inputs) {
+      if (socket.type == SOCK_SHADER && index < 2) {
+        shaders[index++] = socket.link && socket.link->is_used() ? socket.link : nullptr;
       }
     }
-    const bNode *fac_node = (fac_sock && fac_sock->link) ?
-                                unwrap_reroute(fac_sock->link->fromnode) :
-                                nullptr;
-    if (fac_node && STREQ(fac_node->idname, "ShaderNodeLightPath")) {
-      extract_world_node(n1, out, cache, depth + 1, cycles_align);
-      return;
+    /* The camera has its own world pass. For the shared indirect environment, resolve
+     * a definite diffuse branch even when Math or a node group combines ray flags. */
+    bool used_light_path = false;
+    const auto factor = eval_light_path_factor_interval(
+        find_input_socket_typed(*node, "Fac", SOCK_FLOAT), PT_LP_DIFFUSE, cache, used_light_path);
+    const bNodeLink *selected = shaders[1] ? shaders[1] : shaders[0];
+    if (used_light_path && factor && (factor->hi <= 0.0f || factor->lo >= 1.0f)) {
+      selected = shaders[factor->lo >= 1.0f ? 1 : 0];
     }
-    extract_world_node(n2 ? n2 : n1, out, cache, depth + 1, cycles_align);
+    if (selected) {
+      extract_world_node(selected->fromnode, out, cache, depth + 1, cycles_align);
+    }
     return;
   }
   if (STREQ(node->idname, "ShaderNodeBackground")) {
@@ -2810,8 +2805,13 @@ void extract_world_node(const bNode *node,
     const float4 c = eval_color_socket(
         *node, "Color", float4(0.05f, 0.05f, 0.05f, 1.0f), cache, 0, &col_resolved);
     out.fallback_color = float3(c.x, c.y, c.z) * out.env_strength;
-    if (cycles_align && col_src != nullptr && !col_resolved) {
-      /* Capture procedural world graphs (Noise/Gradient/Voronoi) into the directional HDR dome. */
+    /* The material estimator returns a mean of the ramp stops. A linked factor can
+     * instead vary over the sky and must be evaluated in the directional capture. */
+    const bNodeSocket *ramp_factor = col_src && STREQ(col_src->idname, "ShaderNodeValToRGB") ?
+                                         find_input_socket_typed(*col_src, "Fac", SOCK_FLOAT) :
+                                         nullptr;
+    const bool linked_ramp = ramp_factor && ramp_factor->link && ramp_factor->link->is_used();
+    if (cycles_align && col_src && (!col_resolved || linked_ramp)) {
       out.use_capture = true;
       out.env_strength = 1.0f;
     }
