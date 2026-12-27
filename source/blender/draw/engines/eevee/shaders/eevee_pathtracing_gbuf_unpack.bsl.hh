@@ -16,6 +16,31 @@ namespace eevee::pathtracing {
 static constexpr uint PT_RAY_CAMERA_MASK = 0x04u;
 static constexpr uint PT_INST_FLAG_HOLDOUT_MASK = (1u << 9u);
 
+/* Reconstruct directly from reverse Z. Forming 1 - depth and then multiplying by
+ * wininv loses enough precision to place distant receivers below their surface. */
+float3 primary_view_position(const ViewMatrices &view, float2 uv, float depth)
+{
+  if (!view.is_perspective()) {
+    return view.point_screen_to_view(float3(uv, reverse_z::read(depth)));
+  }
+  const float z = -view.winmat[3][2] / (view.winmat[2][2] + 1.0f - 2.0f * depth);
+  const float2 xy = (view.screen_to_ndc(uv) + view.winmat[2].xy) * (-z) /
+                    float2(view.winmat[0][0], view.winmat[1][1]);
+  return float3(xy, z);
+}
+
+float primary_query_tolerance(const ViewMatrices &view, float ray_t)
+{
+  if (!view.is_perspective()) {
+    return max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+  }
+  /* The vertex stage still rounds clip Z before the backend maps it to [0, 1].
+   * An error of one float epsilon in depth maps to 2 * Z^2 * epsilon / |P32|.
+   * Ray distance bounds |Z|. Keep the usual narrow window at ordinary clip ratios. */
+  const float relative_error = 2.0f * FLT_EPSILON * ray_t / abs(view.winmat[3][2]);
+  return max(0.015f, ray_t * max(0.005f, relative_error));
+}
+
 uint unpack_regir_hash(uint x)
 {
   x ^= x >> 16u;
@@ -66,8 +91,12 @@ struct UnpackResources {
   const bool is_refraction_layer = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
   const ViewMatrices view = views.get(0);
   const float3 ro = view.point_screen_to_world(float3(uv_trace, 0.0f));
-  const float3 p_mid_trace = view.point_screen_to_world(float3(uv_trace, 0.999f));
-  const float3 ray_dir_trace_raw = p_mid_trace - ro;
+  /* Avoid subtracting two nearly identical world positions at small near clips. */
+  const float3 ray_view = view.point_homogeneous_to_view(
+      float4(view.screen_to_ndc(uv_trace), 0.0f, 1.0f));
+  const float3 ray_dir_trace_raw = view.is_perspective() ?
+                                       view.normal_view_to_world(ray_view) :
+                                       view.point_screen_to_world(float3(uv_trace, 0.999f)) - ro;
   const float3 ray_dir_trace = (dot(ray_dir_trace_raw, ray_dir_trace_raw) > 1e-12f) ?
                                    normalize(ray_dir_trace_raw) :
                                    float3(0.0f, 0.0f, -1.0f);
@@ -96,7 +125,7 @@ struct UnpackResources {
           any_geo = true;
           const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
           const float3 cand_ro = view.point_screen_to_world(float3(cuv, 0.0f));
-          const float3 cand_wp = view.point_screen_to_world(float3(cuv, reverse_z::read(cd)));
+          const float3 cand_wp = view.point_view_to_world(primary_view_position(view, cuv, cd));
           const float ct = length(cand_wp - cand_ro);
           min_t = min(min_t, ct);
           max_t = max(max_t, ct);
@@ -107,8 +136,7 @@ struct UnpackResources {
       }
     }
     if (any_geo) {
-      const float tol_r = view.is_perspective() ? max(0.015f, max_t * 0.005f) :
-                                                  max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+      const float tol_r = primary_query_tolerance(view, max_t);
       float t_q_min = max(1e-4f, min_t - tol_r);
       float t_q_max = max_t + tol_r;
       if (t_q_min < t_q_max) {
@@ -132,8 +160,7 @@ struct UnpackResources {
               const float cd = texelFetch(srt.in_depth_tx, cand, 0).r;
               if (cd > 0.0f) {
                 const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
-                const float3 cand_wp = view.point_screen_to_world(float3(cuv, reverse_z::read(cd)));
-                const float err = abs(view.point_world_to_view(cand_wp).z - pre_vz);
+                const float err = abs(primary_view_position(view, cuv, cd).z - pre_vz);
                 if (err < best_err) {
                   best_err = err;
                   src_px = cand;
@@ -249,11 +276,10 @@ struct UnpackResources {
   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
   const bool need_snap = true;
 
-  const float3 ro_snap = view.point_screen_to_world(float3(uv_trace, 0.0f));
   const float3 wp_approx = raster_sky ?
                                pre_wp :
-                               view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
-  const float t_approx = length(wp_approx - ro_snap);
+                               view.point_view_to_world(primary_view_position(view, uv_trace, raw_d));
+  const float t_approx = length(wp_approx - ro);
   float3 wp = wp_approx;
   float hit_t = t_approx;
   uint snapped_inst_id = 0xFFFFFFFFu;
@@ -268,27 +294,25 @@ struct UnpackResources {
   else if (need_snap) {
     /* 沿 uv_trace 抓点，消除 50%/67%/75% 下 uv_src 恒定 +0.5 full-res px 偏心抖动 */
     const float3 ray_dir = ray_dir_trace;
-    /* Orthographic depth is linear. Distance from the near plane depends on the
-     * viewport clip range, not on distance to the subject. */
-    const float tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
-                                              max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
+    const float tol = primary_query_tolerance(view, t_approx);
     const float t_cur = max(0.0f, t_approx - tol);
     const float t_max_q = t_approx + tol;
     if (t_cur < t_max_q) {
       rayQuery snap_q;
       rayQueryInitialize(
-          snap_q, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro_snap, t_cur, ray_dir, t_max_q);
+          snap_q, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, t_cur, ray_dir, t_max_q);
       while (rayQueryProceed(snap_q)) {
       }
       if (rayQueryGetIntersectionType(snap_q, true) != gpu_RayQueryCommittedIntersectionNone) {
         const float qt = rayQueryGetIntersectionT(snap_q, true);
-        wp = ro_snap + ray_dir * qt;
+        wp = ro + ray_dir * qt;
         hit_t = qt;
         snapped_inst_id = rayQueryGetIntersectionInstanceCustomIndex(snap_q, true);
         snapped_prim_idx = rayQueryGetIntersectionPrimitiveIndex(snap_q, true);
       }
     }
   }
+  /* The uncertainty of the depth sample must not hide a separate transparent layer. */
   const float snap_tol = view.is_perspective() ? max(0.015f, t_approx * 0.005f) :
                                                  max(1e-4f, abs(view.far() - view.near()) * 1e-6f);
   bool has_fg_trans_in_front = false;
@@ -298,7 +322,7 @@ struct UnpackResources {
                        srt.scene_as,
                        gpu_RayFlagsNone,
                        0x04u,
-                       ro_snap,
+                       ro,
                        1e-4f,
                        ray_dir_trace,
                        t_approx - snap_tol);
