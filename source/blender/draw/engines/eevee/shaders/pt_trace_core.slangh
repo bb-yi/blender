@@ -6371,6 +6371,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     bool t_hit_bg = false;
     bool t_hit_surface = false;
     bool t_curved_bend = false;
+    bool t_lens_path = is_prim_tir;
     float3 t_virt_wp = hit_p;
     float3 t_prev_virt_wp = hit_p;
     if (!prim_psd_exclude && !is_unbiased_ref && (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u) {
@@ -6427,6 +6428,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
               probe_o = ts.hp - ts.off_n * ts.eps;
               continue;
             }
+            t_lens_path = true;
             float ext = probe_il.compute_outside_ior(ts.mid, ts.front_face);
             float eta = ts.front_face ? (ext / max(ts.ior, 1.0f)) : (max(ts.ior, 1.0f) / ext);
             float3 nd = (abs(ts.ior - ext) <= 1e-3f) ? probe_d :
@@ -6557,15 +6559,40 @@ void pt_trace_pixel(uint2 px, uint2 res)
             pt_compute_motion_and_viewz(
                 t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
           }
-          /* Curved solid refraction produces non-planar/inverted lens motion that REBLUR
-           * cannot reproject linearly; invalidate temporal history while moving, and
-           * accumulate normally as soon as the camera and target stop. */
           if (t_curved_bend && roughness < 0.15f &&
-              (length(motion.xy) > 0.15f || length(guide_mv_px) > 0.15f ||
+              (length(prim_mv_px) > 0.15f || length(guide_mv_px) > 0.15f ||
                abs(guide_mv_z) > 1.0e-3f))
           {
-            /* A full-frame displacement stays finite in the half-float motion buffer. */
-            guide_mv_px = float2(-float(res.x), 0.0f);
+            /* Compare the interface motion to the virtual hit. A single flat interface
+             * supports reprojection even at oblique incidence. A second bend does not. */
+            bool reject = t_lens_path || !t_hit_surface;
+            const float2 shift = (guide_mv_px - prim_mv_px) * float2(1.0f, -1.0f);
+            const float span = max(abs(shift.x), abs(shift.y));
+            if (!reject && span > 1.0e-4f) {
+              /* For subpixel travel, estimate the slope from one adjacent sample. */
+              const int2 step = int2(round(shift / min(span, 1.0f)));
+              const int2 q = int2(px) + step;
+              reject = any(q < 0) || any(q >= int2(res)) || p_inst_id >= pt.instance_count;
+              if (!reject) {
+                const uint index = uint(q.y) * res.x + uint(q.x);
+                reject = primary_surface_buf[index].npr_direct_inst.w != float(p_inst_id);
+              }
+              if (!reject) {
+                /* Compare shading normals in world space. A sampled GGX half-vector would
+                 * randomly invalidate history on a uniform rough pane. */
+                const float3 qn = pt_safe_normalize(gbuf_norm_rough.Load(int3(q, 0)).xyz, -n);
+                const float3 nd = refract(ray_in, n, 1.0f / ior_c);
+                const float3 qd = refract(ray_in, qn, 1.0f / ior_c);
+                const float pixel = 2.0f * (pt_is_ortho() ? 1.0f : abs(guide_vz)) /
+                                    (float(res.y) * abs(pt.curr_v2c_c1.y));
+                const float error = length(qd - nd) * length(t_virt_wp - hit_p);
+                reject = error * length(shift) > pixel * length(float2(step));
+              }
+            }
+            if (reject) {
+              /* A full-frame displacement stays finite in the half-float motion buffer. */
+              guide_mv_px = float2(-float(res.x), 0.0f);
+            }
           }
         }
       }
