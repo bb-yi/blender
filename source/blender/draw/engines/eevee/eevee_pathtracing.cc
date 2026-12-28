@@ -2674,6 +2674,12 @@ void extract_world_node(const bNode *node,
   if (node == nullptr || depth > 8) {
     return;
   }
+  if (node->type_legacy == NODE_GROUP && node->id) {
+    /* The evaluated diffuse world resolves the selected shader output and the inputs of
+     * each nested group instance. The camera still uses its own background pass. */
+    out.use_capture = true;
+    return;
+  }
   if (STREQ(node->idname, "ShaderNodeMixShader")) {
     const bNodeLink *shaders[2] = {};
     int index = 0;

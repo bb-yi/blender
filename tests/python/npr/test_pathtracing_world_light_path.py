@@ -14,6 +14,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pathtracing_surface as surface
 
 
+def check_world_groups(scene, tree, directory):
+    # NPR worlds can use a different background for camera and glossy rays. The selected
+    # group output and its instance inputs must survive nesting and edits, including black.
+    group = bpy.data.node_groups.new('Two backgrounds', 'ShaderNodeTree')
+    group.interface.new_socket(name='Light', in_out='INPUT', socket_type='NodeSocketColor')
+    group.interface.new_socket(name='Preview', in_out='OUTPUT', socket_type='NodeSocketShader')
+    group.interface.new_socket(name='Surface', in_out='OUTPUT', socket_type='NodeSocketShader')
+    inputs = group.nodes.new('NodeGroupInput')
+    outputs = group.nodes.new('NodeGroupOutput')
+    diffuse = group.nodes.new('ShaderNodeBackground')
+    camera = group.nodes.new('ShaderNodeBackground')
+    diffuse.inputs['Strength'].default_value = camera.inputs['Strength'].default_value = 1
+    camera.inputs['Color'].default_value = (0, 0, 1, 1)
+    group.links.new(inputs.outputs['Light'], diffuse.inputs['Color'])
+    path = group.nodes.new('ShaderNodeLightPath')
+    add = group.nodes.new('ShaderNodeMath')
+    add.operation = 'ADD'
+    group.links.new(path.outputs['Is Camera Ray'], add.inputs[0])
+    group.links.new(path.outputs['Is Glossy Ray'], add.inputs[1])
+    mix = group.nodes.new('ShaderNodeMixShader')
+    group.links.new(add.outputs[0], mix.inputs[0])
+    group.links.new(diffuse.outputs[0], mix.inputs[1])
+    group.links.new(camera.outputs[0], mix.inputs[2])
+    group.links.new(camera.outputs[0], outputs.inputs['Preview'])
+    group.links.new(mix.outputs[0], outputs.inputs['Surface'])
+
+    def check_output(label, instance, output, lighting, expected):
+        instance.inputs['Light'].default_value = (*lighting, 1)
+        tree.links.new(instance.outputs[output], tree.nodes['World Output'].inputs['Surface'])
+        rgb = surface.render(scene, directory / f'{label}.exr', 8)
+        receiver = rgb[32:64, 32:64].mean(axis=(0, 1))
+        background = rgb[4:16, 4:16].mean(axis=(0, 1))
+        print('PT_WORLD_GROUP', label, receiver, background, flush=True)
+        np.testing.assert_allclose(receiver, expected, atol=.005, rtol=.05)
+        np.testing.assert_allclose(background, [0, 0, 1], atol=.03)
+
+    instance = tree.nodes.new('ShaderNodeGroup')
+    instance.node_tree = group
+    check_output('group', instance, 'Surface', [1, 0, 0], [1, 0, 0])
+    check_output('alternate', instance, 'Preview', [1, 0, 0], [0, 0, 1])
+    check_output('black', instance, 'Surface', [0, 0, 0], [0, 0, 0])
+
+    wrapper = bpy.data.node_groups.new('Nested world', 'ShaderNodeTree')
+    wrapper.interface.new_socket(name='Light', in_out='INPUT', socket_type='NodeSocketColor')
+    wrapper.interface.new_socket(name='Surface', in_out='OUTPUT', socket_type='NodeSocketShader')
+    child = wrapper.nodes.new('ShaderNodeGroup')
+    child.node_tree = group
+    wrapper.links.new(wrapper.nodes.new('NodeGroupInput').outputs[0], child.inputs['Light'])
+    wrapper.links.new(child.outputs['Surface'], wrapper.nodes.new('NodeGroupOutput').inputs[0])
+    nested = tree.nodes.new('ShaderNodeGroup')
+    nested.node_tree = wrapper
+    dim = [.019, .020, .027]
+    check_output('nested', nested, 'Surface', dim, dim)
+    check_output('nested_edit', nested, 'Surface', [0, 2, 0], [0, 2, 0])
+
+
 def check(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -108,6 +164,10 @@ def check(directory):
     np.testing.assert_allclose(captured, [1, 0, 0], atol=0.05)
     np.testing.assert_allclose(captured_background, [0, 0, 1], atol=0.03)
     np.testing.assert_allclose(directional, [2 / 3, 0, 0], atol=0.04)
+    check_world_groups(scene, tree, directory)
+    tree.links.new(first.outputs[0], tree.nodes['World Output'].inputs['Surface'])
+    restored = surface.render(scene, directory / 'restored.exr', 8)
+    np.testing.assert_allclose(restored[32:64, 32:64].mean(axis=(0, 1)), directional, atol=.03)
     print('PT_WORLD_LIGHT_PATH_OK', flush=True)
 
 
