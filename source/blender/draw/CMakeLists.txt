@@ -949,42 +949,49 @@ if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
               -target spirv -profile spirv_1_5 -stage ${STAGE}
               ${EXTRA_ARGS} "$<IF:$<CONFIG:Debug>,-O0,${OPT_LEVEL}>"
               -o "${PT_SPV_OUT_DIR}/${OUT_SPV}"
-      DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" "${PT_SLANG_DIR}/pt_volume.slangh"
-              "${PT_SLANG_DIR}/../eevee_pathtracing_ray_flags.h"
-              "${PT_SLANG_DIR}/eevee_pathtracing_light_lib.bsl.hh"
-              "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
-              "${PT_SLANG_DIR}/pt_subsurface.slangh" "${PT_SLANG_DIR}/pt_light_sampling.slangh" ${ARGN}
+      DEPENDS "${PT_SLANG_DIR}/${SRC_FILE}" ${ARGN}
       COMMENT "Compiling Slang PT shader: ${OUT_SPV}"
     )
   endmacro()
+
+  set(_pt_ray_flags "${PT_SLANG_DIR}/../eevee_pathtracing_ray_flags.h")
+  set(_pt_trace_deps
+    ${_pt_ray_flags}
+    "${PT_SLANG_DIR}/pt_ray_backend.slangh"
+    "${PT_SLANG_DIR}/pt_trace_core.slangh"
+    "${PT_SLANG_DIR}/pt_rpte_common.slangh"
+    "${PT_SLANG_DIR}/pt_subsurface.slangh"
+    "${PT_SLANG_DIR}/pt_light_sampling.slangh"
+    "${PT_SLANG_DIR}/eevee_pathtracing_light_lib.bsl.hh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/shaders/common/gpu_shader_hwrt_light_sample.bsl.hh"
+  )
+  set(_pt_volume_deps ${_pt_trace_deps} "${PT_SLANG_DIR}/pt_volume.slangh")
 
   compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          ${_pt_general_opt} "")
   compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    ${_pt_general_opt} "")
   compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration ${_pt_general_opt}
     "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+    ${_pt_volume_deps})
   compile_pt_slang(pt_raygen_ser_surface.spv pt_trace_raygen.slang raygeneration -O2
     "-DPT_USE_SER=1;-DPT_SURFACE_ONLY=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+    ${_pt_trace_deps})
   compile_pt_slang(pt_raygen_ser_simple_vol.spv pt_trace_raygen.slang raygeneration -O2
     "-DPT_USE_SER=1;-DPT_NO_VDB=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
+    ${_pt_trace_deps})
   set(_pt_compute_args "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT")
-  set(_pt_trace_deps "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh"
-                     "${PT_SLANG_DIR}/pt_rpte_common.slangh")
   compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute ${_pt_general_opt}
-    "${_pt_compute_args}" ${_pt_trace_deps})
+    "${_pt_compute_args}" ${_pt_volume_deps})
   compile_pt_slang(pt_trace_compute_surface.spv pt_trace_compute.slang compute -O2
     "${_pt_compute_args};-DPT_SURFACE_ONLY=1" ${_pt_trace_deps})
   compile_pt_slang(pt_trace_compute_simple_vol.spv pt_trace_compute.slang compute -O2
     "${_pt_compute_args};-DPT_NO_VDB=1" ${_pt_trace_deps})
   compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute ${_pt_general_opt}
-    "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_trace_deps})
+    "${_pt_compute_args};-DPT_SHARC_TRAIN_PASS=1" ${_pt_volume_deps})
   compile_pt_slang(pt_hardware_shadows.spv pt_hardware_shadows.slang compute -O2
-    "-DPT_HW_SHADOW_POS_FETCH=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" "")
+    "-DPT_HW_SHADOW_POS_FETCH=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT;-capability;spvRayTracingPositionFetchKHR" ${_pt_ray_flags})
   compile_pt_slang(pt_hardware_shadows_noposfetch.spv pt_hardware_shadows.slang compute -O2
-    "-DPT_HW_SHADOW_POS_FETCH=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT" "")
-  set(_pt_rpte_deps ${_pt_trace_deps} "${PT_SLANG_DIR}/pt_rpte_passes.slangh")
+    "-DPT_HW_SHADOW_POS_FETCH=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT" ${_pt_ray_flags})
+  set(_pt_rpte_deps ${_pt_volume_deps} "${PT_SLANG_DIR}/pt_rpte_passes.slangh")
   compile_pt_slang(pt_rpte_dupmap.spv   pt_rpte_dupmap.slang   compute ${_pt_general_opt}
     "${_pt_compute_args};-DPT_RPTE_PASS=1;-DPT_RPTE_DUPMAP_PASS=1" ${_pt_rpte_deps})
   compile_pt_slang(pt_rpte_temporal.spv pt_rpte_temporal.slang compute ${_pt_general_opt}
