@@ -13,6 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_shadow_precision_penumbra import fixture, render_mask
 from filter_graph_test_utils import new_filter_graph
+from test_pathtracing_curves_hair_and_froxel_volume import _configure_pt, _render_np
 
 
 def run(directory):
@@ -118,6 +119,15 @@ def run(directory):
             expected = [[value ** 5, 1, value ** 5] for value in (1.0, 0.625, 0.875)]
             np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape), atol=0.015)
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
+
+
+def show_shadow_pass(scene):
+    graph = new_filter_graph(scene)
+    source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
+    target = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
+    target.execution_stage = 'BEFORE_COMPOSITE'
+    target.is_active_output = True
+    graph.links.new(source.outputs['Shadow'], target.inputs['Image'])
 
 
 def check_direct(directory, kind):
@@ -275,12 +285,7 @@ def check_direct(directory, kind):
     transparent.inputs['Color'].default_value = (1.0, 0.5, 0.25, 1.0)
     tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
 
-    graph = new_filter_graph(scene)
-    source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
-    target = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
-    target.execution_stage = 'BEFORE_COMPOSITE'
-    target.is_active_output = True
-    graph.links.new(source.outputs['Shadow'], target.inputs['Image'])
+    show_shadow_pass(scene)
 
     def check_shadow(expected):
         pixels, _ = render_mask(scene, directory / 'visibility.exr')
@@ -296,7 +301,65 @@ def check_direct(directory, kind):
     print('PT_FILTER_SHADOW_OK', kind, flush=True)
 
 
+def check_subsurface_shadow(directory):
+    """A sampled subsurface exit must keep its own visibility in the NPR Shadow socket."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=128, samples=16)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+    eevee = scene.eevee
+    eevee.pathtracing_preset = 'CUSTOM'
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = 16
+    eevee.pathtracing_samples_per_pixel = 1
+    eevee.pathtracing_denoiser_backend = 'NRD_SH'
+    eevee.pathtracing_use_restir_gi = False
+    eevee.pathtracing_use_psr = False
+    eevee.pathtracing_use_sss = True
+
+    bpy.ops.object.camera_add(location=(0, 0, 3))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 3
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, -0.08))
+    receiver = bpy.context.object
+    receiver.scale = (5, 5, 0.16)
+    material = bpy.data.materials.new('Receiver')
+    receiver.data.materials.append(material)
+    bsdf = material.node_tree.nodes['Principled BSDF']
+    bsdf.inputs['Base Color'].default_value = (0.7, 0.7, 0.7, 1)
+    bsdf.inputs['Subsurface Scale'].default_value = 0.01
+    # The opaque blocker is left of the shadow, so the test does not rely on a
+    # camera-transparent material that would disable SIGMA for the entire scene.
+    bpy.ops.mesh.primitive_plane_add(size=1, location=(-0.8, 0, 0.8))
+    blocker = bpy.context.object
+    blocker.scale = (0.44, 2, 1)
+    material = bpy.data.materials.new('Blocker')
+    blocker.data.materials.append(material)
+    tree = material.node_tree
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    diffuse.inputs['Color'].default_value = (0, 0, 0, 1)
+    tree.links.new(diffuse.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    bpy.ops.object.light_add(type='SUN', location=(-2, 0, 2), rotation=(0, -np.pi / 4, 0))
+    sun = bpy.context.object.data
+    sun.energy = 6
+    sun.angle = 0.008
+    show_shadow_pass(scene)
+
+    for label, weight, denoise in (('plain', 0, True), ('scatter-raw', 1, False), ('scatter-nrd', 1, True)):
+        bsdf.inputs['Subsurface Weight'].default_value = weight
+        eevee.pathtracing_use_denoise = denoise
+        pixels, _ = _render_np(scene, directory / f'{label}.exr')
+        backend = eevee.pathtracing_active_denoiser_backend
+        lit = pixels[48:80, 90:100, 0].mean()
+        dark = pixels[48:80, 60:68, 0].mean()
+        print('PT_SPLIT_SHADOW', label, backend, lit, dark, flush=True)
+        assert backend == ('NRD (Split Passes)' if denoise else 'Off'), backend
+        np.testing.assert_allclose([lit, dark], [1, 0], atol=0.1)
+
+
 with tempfile.TemporaryDirectory() as temp:
     run(Path(temp))
     for kind in ('SUN', 'POINT'):
         check_direct(Path(temp), kind)
+    check_subsurface_shadow(Path(temp))

@@ -6314,6 +6314,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   d_res.tan_sun_radius = 0.0f;
 
   float3 direct_lit = float3(0.0f, 0.0f, 0.0f);
+  /* A strand, scatter event or catcher already traced its own colored visibility.
+   * Preserve that visibility in the shadow pass and never multiply it by SIGMA. */
+  const bool sigma_receiver = !eval_sun_shadow && !is_shadow_catcher && !psr_replaced;
   float sun_penumbra = 1.0e30f;
   const bool primary_skip_analytical = npr_skip_direct && !psr_replaced && !is_shadow_catcher &&
                                        (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u;
@@ -6344,7 +6347,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           (psr_replaced || exit_lobe || hair_direct) ? -1.0f : prim_p_spec,
           exit_lobe ? 1.0f : psr_rough,
           px, (psr_replaced || (exit_lobe && !diffuse_transmission)) ? int2(-1) : light_texel,
-          psr_eps, psr_replaced || eval_sun_shadow || is_shadow_catcher,
+          psr_eps, !sigma_receiver,
           primary_skip_analytical,
           max_b > 1u,
           !psr_replaced || max_b > 1u,
@@ -6382,7 +6385,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       direct_lit = (npr_skip_direct && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) ?
                        primary_radiance :
                        (fold_local_into_nrd ? d_res.sun_diff + d_res.sun_spec : d_res.total);
-      if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
+      if (sigma_receiver && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
         float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
                                                       float3(1.0f, 0.0f, 0.0f);
         float3 s_t = pt_safe_normalize(cross(s_up, d_res.sun_dir), float3(1.0f, 0.0f, 0.0f));
@@ -7312,7 +7315,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   PathTracingAux aux;
   aux.diff_factor = float4(
       dlss_rr_mode ? camera_emission_tr : diff_factor,
-      !eval_sun_shadow && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
+      sigma_receiver && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
   if (dlss_rr_mode && separate_volume) {
@@ -7498,7 +7501,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float channels = active.x + active.y + active.z;
       visibility = channels > 0.0f ? dot(ratio, active) / channels : 1.0f;
     }
-    const bool sun_receiver = !diffuse_transmission && sigma_sun && d_res.has_sun;
+    const bool sun_receiver = sigma_receiver && d_res.has_sun;
     if (sun_receiver) {
       visibility = sun_penumbra >= 1.0e5f ? 1.0f : 0.0f;
     }
