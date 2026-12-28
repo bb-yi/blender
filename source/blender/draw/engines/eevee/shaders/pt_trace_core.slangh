@@ -7050,6 +7050,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
   indir_spec = pt_safe_rgb(indir_spec);
 
   if (fold_local_into_nrd && !psr_replaced) {
+    /* A two-sided strand traces its own colored sun visibility and bypasses SIGMA.
+     * Reconstruct those lobes with the other direct samples only in combined mode. */
+    if (primary_hair && !scatter && (pt.vol_pad2 & PT_DATA_FLAG2_FILTER_STRAND_SUN) != 0u) {
+      d_res.local_diff += d_res.sun_diff;
+      d_res.local_spec += d_res.sun_spec;
+      direct_lit = float3(0.0f);
+    }
     const float3 local_vol_tr = shared_lighting ? float3(1.0f) : prim_vol_tr;
     const float3 nrd_local_diff = d_res.local_diff * local_vol_tr;
     const float3 nrd_local_spec = d_res.local_spec * local_vol_tr;

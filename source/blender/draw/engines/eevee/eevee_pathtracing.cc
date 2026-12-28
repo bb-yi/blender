@@ -8605,11 +8605,21 @@ void PathTracingModule::render(draw::View &view,
   const bool use_dlss_rr = use_dlss_rr_get();
   const bool shared_lighting = use_shared_lighting();
   const bool disable_nrd = !denoise_enabled();
+  constexpr int combined_channels = PATHTRACING_EEVEE_CHANNEL_DIRECT |
+                                    PATHTRACING_EEVEE_CHANNEL_DIFFUSE |
+                                    PATHTRACING_EEVEE_CHANNEL_SPECULAR;
+  const bool filter_strand_sun = last_sync_had_curves_ && !sun_light_indices_.is_empty() &&
+                                 !disable_nrd && !use_dlss_rr && !shared_lighting &&
+                                 !debug_view_active() &&
+                                 (channels & combined_channels) == combined_channels &&
+                                 data_buf_.direct_scale == data_buf_.indirect_scale;
   /* A raw frame advances the camera and can consume a lighting change without
    * updating the denoiser's history. Never reproject across that gap. */
   const bool denoiser_switched = history_.has_denoiser_prev != !disable_nrd ||
                                  history_.prev_use_dlss_rr != use_dlss_rr ||
-                                 history_.prev_shared_lighting != shared_lighting;
+                                 history_.prev_shared_lighting != shared_lighting ||
+                                 history_.prev_filter_strand_sun != filter_strand_sun;
+  history_.prev_filter_strand_sun = filter_strand_sun;
   history_.prev_use_dlss_rr = use_dlss_rr;
   history_.prev_shared_lighting = shared_lighting;
   history_.has_denoiser_prev = false;
@@ -9006,6 +9016,7 @@ void PathTracingModule::render(draw::View &view,
       (has_light_linking_ ? PT_DATA_FLAG2_HAS_LIGHT_LINKING : 0u) |
       ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u) |
       (!inst_.is_viewport() ? PT_DATA_FLAG2_FINAL_RENDER : 0u) |
+      (filter_strand_sun ? PT_DATA_FLAG2_FILTER_STRAND_SUN : 0u) |
       (use_froxel ? PT_DATA_FLAG2_GPU_FROXEL_VOLUME : 0u) |
       (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
       (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |

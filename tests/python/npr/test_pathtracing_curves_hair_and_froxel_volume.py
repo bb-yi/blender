@@ -11,6 +11,9 @@ import time
 import bpy
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_pathtracing_m2_sequence_shadow_catcher import load_exr_rgba
+
 
 def _configure_pt(scene, size=96, samples=4):
     scene.render.engine = 'BLENDER_EEVEE'
@@ -59,7 +62,8 @@ def test_curves_hair_and_uv(directory):
     bpy.ops.object.camera_add(location=(0.0, -3.5, 0.5), rotation=(np.pi * 0.5, 0.0, 0.0))
     scene.camera = bpy.context.object
     bpy.ops.object.light_add(type='SUN', location=(2.0, -2.0, 4.0), rotation=(0.6, 0.3, 0.4))
-    bpy.context.object.data.energy = 3.0
+    sun = bpy.context.object.data
+    sun.energy = 3.0
 
     # Create a small hair patch of OBJ_CURVES with per-curve surface_uv_coordinate.
     curves = bpy.data.curves.new('HairTest', type='CURVES') if False else bpy.data.hair_curves.new('HairTest')
@@ -111,6 +115,40 @@ def test_curves_hair_and_uv(directory):
     print('PT_CURVES_HAIR', center, f'dt1={dt1:.2f}s dt2={dt2:.2f}s', flush=True)
     assert center.max() > 0.01, f'Hair rendered completely black: {center}'
     assert np.allclose(arr1, arr2, atol=0.05), 'Second render diverged (BLAS cache issue)'
+
+    # With only the sun, the split pass exposes the original direct signal. Filtering
+    # combined hair lighting must reduce frame-to-frame variation without adding energy.
+    scene.world = None
+    sun.angle = 0.45
+    scene.frame_start, scene.frame_end = 1, 7
+    eevee = scene.eevee
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_denoiser_backend = 'NRD_SH'
+    eevee.pathtracing_seq_enable = True
+    eevee.pathtracing_seq_mode = 'FAST_AI'
+    eevee.pathtracing_seq_samples = 4
+    eevee.pathtracing_max_bounces = 1
+
+    def sunlight(label, split=False, direct=True):
+        scene.view_layers[0].use_pass_diffuse_direct = split
+        eevee.pathtracing_use_direct = direct
+        scene.render.filepath = str(directory / f'{label}_####')
+        assert bpy.ops.render.render(animation=True) == {'FINISHED'}
+        assert eevee.pathtracing_active_denoiser_backend.startswith('NRD')
+        frames = np.stack([load_exr_rgba(directory / f'{label}_{i:04d}.exr')
+                           for i in range(scene.frame_start + 1, scene.frame_end + 1)])
+        signal = frames[:, 8:-8, 8:-8, :3]
+        rgb = signal.mean(axis=(0, 1, 2))
+        delta = np.abs(np.diff(signal, axis=0)).mean()
+        print('PT_HAIR_SUN', label, rgb, delta, flush=True)
+        return rgb, delta
+
+    combined, filtered_delta = sunlight('combined')
+    split, split_delta = sunlight('split', split=True)
+    indirect, _ = sunlight('no_direct', direct=False)
+    assert split.mean() > 0 and indirect.mean() < split.mean() * 0.05
+    np.testing.assert_allclose(combined, split, rtol=0.15)
+    assert filtered_delta / combined.mean() < 0.9 * split_delta / split.mean()
 
 
 def test_gpu_froxel_procedural_volume(directory):
