@@ -39,6 +39,28 @@ void BLI_hostname_get(char *buffer, size_t buffer_maxncpy);
 size_t BLI_system_memory_max_in_megabytes();
 /** Get maximum addressable memory in megabytes (clamped to #INT_MAX). */
 int BLI_system_memory_max_in_megabytes_int();
+/**
+ * The computer's physical memory in bytes, or 0 when the system does not say. Unlike
+ * #BLI_system_memory_max_in_megabytes (the address space), this is what a large allocation can use
+ * before the system starts swapping.
+ */
+size_t BLI_system_memory_physical_bytes();
+/**
+ * Physical memory not in use by applications, the kernel or the memory compressor, in bytes: what a
+ * new allocation can get without swapping (caches the system drops are counted as free).
+ * macOS: physical - (app + wired + compressed); Linux: MemAvailable capped by cgroup limit;
+ * Windows: available physical memory. 0 when the system does not say.
+ */
+size_t BLI_system_memory_available_bytes();
+/**
+ * Like #BLI_system_memory_available_bytes, but distinguishes a genuinely measured 0 bytes available
+ * (returns true, `*r_bytes = 0`) from an unsupported/failed OS query (returns false).
+ */
+bool BLI_system_memory_available_bytes_ex(size_t *r_bytes);
+/**
+ * Current process physical/committed memory footprint in bytes, or 0 when the system does not say.
+ */
+size_t BLI_system_memory_process_bytes();
 
 /**
  * Ensure the process can open many files simultaneously.

@@ -16,6 +16,9 @@
 #include "DNA_screen_types.h"
 
 #include "BKE_context.hh"
+#include "BKE_mesh.hh"
+#include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_screen.hh"
 
 #include "UI_interface_layout.hh"
@@ -56,6 +59,16 @@ static void required_data_mask(ModifierData *md, CustomData_MeshMasks *r_cddata_
 static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mesh)
 {
   const SolidifyModifierData *smd = reinterpret_cast<SolidifyModifierData *>(md);
+  const bke::ModifierMemoryGuardResult guard = bke::modifier_memory_guard_check(
+      "Solidify", double(mesh->verts_num) * 2.0, double(mesh->corners_num) * 3.0, 160.0, 40.0);
+  if (!guard.fits) {
+    BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+    if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+      bke::modifier_memory_guard_log_render_skip(
+          ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+    }
+    return mesh;
+  }
   switch (smd->mode) {
     case MOD_SOLIDIFY_MODE_EXTRUDE:
       return MOD_solidify_extrude_modifyMesh(md, ctx, mesh);

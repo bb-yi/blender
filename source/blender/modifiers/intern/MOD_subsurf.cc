@@ -29,6 +29,8 @@
 #include "BKE_mesh.hh"
 #include "BKE_mesh_types.hh"
 #include "BKE_mesh_wrapper.hh"
+#include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_scene.hh"
 #include "BKE_subdiv.hh"
 #include "BKE_subdiv_ccg.hh"
@@ -202,6 +204,21 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   }
 
   SubsurfRuntimeData *runtime_data = static_cast<SubsurfRuntimeData *>(smd->modifier.runtime);
+
+  bke::ModifierMemoryGuardResult guard;
+  const int eval_level = subdiv_levels_for_modifier_get(smd, ctx);
+  if (eval_level > 0) {
+    guard = bke::modifier_memory_guard_subdiv(
+        "Subdivision Surface", mesh->verts_num, mesh->corners_num, eval_level, 180.0);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+      }
+      return result;
+    }
+  }
 
   /* Decrement the recent usage counters. */
   if (runtime_data->used_cpu) {

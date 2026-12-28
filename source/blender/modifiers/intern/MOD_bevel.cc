@@ -23,6 +23,7 @@
 #include "BKE_deform.hh"
 #include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
@@ -126,6 +127,25 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   int vgroup = -1;
   const MDeformVert *dvert = nullptr;
   BevelModifierData *bmd = reinterpret_cast<BevelModifierData *>(md);
+  const int guard_segs = std::max(1, int(bmd->res));
+  const bool pre_bmesh_all_edges = (bmd->lim_flags == 0 &&
+                                    bmd->affect_type == MOD_BEVEL_AFFECT_EDGES);
+  bke::ModifierMemoryGuardResult guard;
+  if (pre_bmesh_all_edges) {
+    const double est_v = double(mesh->verts_num) +
+                         double(mesh->edges_num) * double(guard_segs + 1) * 2.0;
+    const double est_c = double(mesh->corners_num) +
+                         double(mesh->edges_num) * double(guard_segs) * 4.0;
+    guard = bke::modifier_memory_guard_check("Bevel", est_v, est_c, 400.0, 48.0);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+      }
+      return mesh;
+    }
+  }
   const float threshold = cosf(bmd->bevel_angle + 0.000000175f);
   const bool do_clamp = !(bmd->flags & MOD_BEVEL_OVERLAP_OK);
   const int offset_type = bmd->val_flags;
@@ -171,6 +191,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   const int bweight_offset_edge = CustomData_get_offset_named(
       &bm->edata, CD_PROP_FLOAT, edge_weight_name);
 
+  int64_t tagged_elems = 0;
   if (bmd->affect_type == MOD_BEVEL_AFFECT_VERTICES) {
     BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
       if (bmd->lim_flags & MOD_BEVEL_WEIGHT) {
@@ -189,6 +210,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
         }
       }
       BM_elem_flag_enable(v, BM_ELEM_TAG);
+      tagged_elems++;
     }
   }
   else if (bmd->lim_flags & MOD_BEVEL_ANGLE) {
@@ -200,6 +222,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
           BM_elem_flag_enable(e, BM_ELEM_TAG);
           BM_elem_flag_enable(e->v1, BM_ELEM_TAG);
           BM_elem_flag_enable(e->v2, BM_ELEM_TAG);
+          tagged_elems++;
         }
       }
     }
@@ -226,7 +249,37 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
         BM_elem_flag_enable(e, BM_ELEM_TAG);
         BM_elem_flag_enable(e->v1, BM_ELEM_TAG);
         BM_elem_flag_enable(e->v2, BM_ELEM_TAG);
+        tagged_elems++;
       }
+    }
+  }
+
+  if (!pre_bmesh_all_edges && tagged_elems > 0) {
+    const double est_v = (bmd->affect_type == MOD_BEVEL_AFFECT_VERTICES) ?
+                             (double(mesh->verts_num) +
+                              double(tagged_elems) * double(guard_segs + 1) * 4.0) :
+                             (double(mesh->verts_num) +
+                              double(tagged_elems) * double(guard_segs + 1) * 2.0);
+    const double est_c = (bmd->affect_type == MOD_BEVEL_AFFECT_VERTICES) ?
+                             (double(mesh->corners_num) +
+                              double(tagged_elems) * double(guard_segs + 1) * 8.0) :
+                             (double(mesh->corners_num) +
+                              double(tagged_elems) * double(guard_segs) * 4.0);
+    guard = bke::modifier_memory_guard_check("Bevel", est_v, est_c, 400.0, 48.0);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+      }
+      BM_mesh_free(bm);
+      if (vert_weight_converted) {
+        mesh->attributes_for_write().remove(vert_weight_name);
+      }
+      if (edge_weight_converted) {
+        mesh->attributes_for_write().remove(edge_weight_name);
+      }
+      return mesh;
     }
   }
 

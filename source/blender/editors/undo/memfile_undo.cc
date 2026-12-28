@@ -88,6 +88,36 @@ static bool memfile_undosys_step_encode(bContext * /*C*/, Main *bmain, UndoStep 
   us->data = BKE_memfile_undo_encode(bmain, us_prev ? us_prev->data : nullptr);
   us->step.data_size = us->data->undo_size;
 
+  /* Keep the two newest MemFile steps hot/uncompressed (for fast immediate Ctrl+Z and next-step
+   * memcmp diffing) and asynchronously Zstd-compress exclusive cold chunks on the step two pushes
+   * back, polling previously completed async cold steps to keep memory accounting exact. */
+  if (us_prev != nullptr) {
+    UndoStep *us_cold_p = BKE_undosys_step_same_type_prev(&us_prev->step);
+    if (us_cold_p != nullptr) {
+      MemFileUndoStep *us_cold = reinterpret_cast<MemFileUndoStep *>(us_cold_p);
+      if (us_cold->data != nullptr && !us_cold->data->memfile.has_compressed_chunks &&
+          us_cold->data->memfile.async_compress == nullptr)
+      {
+        BLO_memfile_compress_cold_async(&us_cold->data->memfile);
+      }
+      UndoStep *poll_p = us_cold_p;
+      for (int k = 0; k < 4 && poll_p != nullptr;
+           ++k, poll_p = BKE_undosys_step_same_type_prev(poll_p))
+      {
+        MemFileUndoStep *poll_us = reinterpret_cast<MemFileUndoStep *>(poll_p);
+        if (poll_us->data != nullptr && poll_us->data->memfile.async_compress != nullptr) {
+          const size_t saved = BLO_memfile_poll_compression_saved(&poll_us->data->memfile);
+          if (saved > 0) {
+            poll_us->data->undo_size = (poll_us->data->undo_size > saved) ?
+                                           (poll_us->data->undo_size - saved) :
+                                           0;
+            poll_p->data_size = (poll_p->data_size > saved) ? (poll_p->data_size - saved) : 0;
+          }
+        }
+      }
+    }
+  }
+
   /* Store the fact that we should not re-use old data with that undo step, and reset the Main
    * flag. */
   us->step.use_old_bmain_data = !bmain->use_memfile_full_barrier;

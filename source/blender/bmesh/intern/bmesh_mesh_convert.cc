@@ -72,6 +72,9 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
 
 #include "DNA_key_types.h"
 #include "DNA_mesh_types.h"
@@ -201,9 +204,33 @@ struct MeshToBMeshLayerInfo {
   int bmesh_offset;
   /** The mesh's #CustomDataLayer::data. When null, the BMesh block is set to its default value. */
   const void *mesh_data;
-  /** The size of every custom data element. */
+  /** The stride between consecutive elements in #mesh_data (0 for AttrStorageType::Single). */
   size_t mesh_stride;
+  /** Byte size of a single element in the BMesh custom-data block. */
+  size_t elem_size;
+  /** True when the layer is trivially copyable POD with no custom copy callback and fits in #default_bytes. */
+  bool is_pod;
+  /** Precomputed default value bytes when #mesh_data is null and #is_pod is true. */
+  alignas(16) std::array<uint8_t, 64> default_bytes;
 };
+
+static bool bmesh_layer_type_is_trivially_copyable_pod(const eCustomDataType type)
+{
+  return ELEM(type,
+              CD_PROP_FLOAT,
+              CD_PROP_FLOAT2,
+              CD_PROP_FLOAT3,
+              CD_PROP_INT32,
+              CD_PROP_INT16_2D,
+              CD_PROP_INT8,
+              CD_PROP_BOOL,
+              CD_PROP_COLOR,
+              CD_PROP_BYTE_COLOR,
+              CD_PROP_QUATERNION,
+              CD_ORIGINDEX,
+              CD_SHAPE_KEYINDEX,
+              CD_SHAPEKEY);
+}
 
 /**
  * Calculate the necessary information to copy every data layer from the Mesh to the BMesh.
@@ -226,8 +253,11 @@ static Vector<MeshToBMeshLayerInfo> mesh_to_bm_copy_info_calc(const Mesh &mesh,
     MeshToBMeshLayerInfo info{};
     info.type = type;
     info.bmesh_offset = bm_layer.offset;
+    info.elem_size = CustomData_get_elem_size(&bm_layer);
     const bke::Attribute *attr = storage.lookup(layer_name);
-    if (attr && attr->domain() == domain) {
+    if (attr && attr->domain() == domain &&
+        bke::attr_type_to_custom_data_type(attr->data_type()) == type)
+    {
       switch (attr->storage_type()) {
         case bke::AttrStorageType::Array: {
           const auto &array_data = std::get<bke::Attribute::ArrayData>(attr->data());
@@ -251,8 +281,14 @@ static Vector<MeshToBMeshLayerInfo> mesh_to_bm_copy_info_calc(const Mesh &mesh,
       if (mesh_layer_index != -1) {
         BLI_assert((CD_TYPE_AS_MASK(type) & CD_MASK_PROP_ALL) == 0);
         info.mesh_data = mesh_data.layers[mesh_layer_index].data;
-        info.mesh_stride = CustomData_get_elem_size(&bm_layer);
+        info.mesh_stride = info.elem_size;
       }
+    }
+    info.is_pod = bmesh_layer_type_is_trivially_copyable_pod(type) &&
+                  info.elem_size <= info.default_bytes.size();
+    if (info.is_pod && info.mesh_data == nullptr) {
+      info.default_bytes.fill(0);
+      CustomData_data_set_default_value(type, info.default_bytes.data());
     }
     infos.append(info);
 
@@ -261,22 +297,45 @@ static Vector<MeshToBMeshLayerInfo> mesh_to_bm_copy_info_calc(const Mesh &mesh,
   return infos;
 }
 
-static void mesh_attributes_copy_to_bmesh_block(CustomData &data,
-                                                const Span<MeshToBMeshLayerInfo> copy_info,
-                                                const int mesh_index,
-                                                BMHeader &header)
+static inline void mesh_attributes_write_to_bmesh_block(const Span<MeshToBMeshLayerInfo> copy_info,
+                                                        const int mesh_index,
+                                                        void *block_data)
 {
-  CustomData_bmesh_alloc_block(&data, &header.data);
   for (const MeshToBMeshLayerInfo &info : copy_info) {
-    if (info.mesh_data) {
-      CustomData_data_copy_value(info.type,
-                                 POINTER_OFFSET(info.mesh_data, info.mesh_stride * mesh_index),
-                                 POINTER_OFFSET(header.data, info.bmesh_offset));
+    void *dst = POINTER_OFFSET(block_data, info.bmesh_offset);
+    if (info.is_pod) {
+      const void *src = info.mesh_data ?
+                            POINTER_OFFSET(info.mesh_data, info.mesh_stride * mesh_index) :
+                            info.default_bytes.data();
+      memcpy(dst, src, info.elem_size);
+    }
+    else if (info.mesh_data) {
+      CustomData_data_copy_value(
+          info.type, POINTER_OFFSET(info.mesh_data, info.mesh_stride * mesh_index), dst);
     }
     else {
-      CustomData_data_set_default_value(info.type, POINTER_OFFSET(header.data, info.bmesh_offset));
+      CustomData_data_set_default_value(info.type, dst);
     }
   }
+}
+
+static inline void mesh_attributes_copy_to_bmesh_block(CustomData &data,
+                                                       const Span<MeshToBMeshLayerInfo> copy_info,
+                                                       const int mesh_index,
+                                                       BMHeader &header)
+{
+  if (data.totsize == 0) {
+    BLI_assert(copy_info.is_empty());
+    BLI_assert(header.data == nullptr);
+    return;
+  }
+  if (header.data == nullptr) {
+    header.data = BLI_mempool_alloc(data.pool);
+  }
+  else {
+    CustomData_bmesh_alloc_block(&data, &header.data);
+  }
+  mesh_attributes_write_to_bmesh_block(copy_info, mesh_index, header.data);
 }
 
 static CustomData get_mesh_to_bm_custom_data(const Mesh &mesh,
@@ -348,8 +407,9 @@ void BM_mesh_bm_from_me(BMesh *bm, const Mesh *mesh, const BMeshFromMeshParams *
       const StringRef name = BKE_uv_map_pin_name_get(
           CustomData_get_layer_name(&mesh_ldata, CD_PROP_FLOAT2, layer_index), buffer);
       if (CustomData_get_named_layer_index(&mesh_ldata, CD_PROP_BOOL, name) < 0) {
-        CustomData_add_layer_named(
-            &mesh_ldata, CD_PROP_BOOL, CD_SET_DEFAULT, mesh->corners_num, name);
+        /* Add zero-length temporary pin layer so BMesh layout, ordering, and default-false
+         * initialization stay identical without allocating a multi-megabyte temp bool buffer. */
+        CustomData_add_layer_named(&mesh_ldata, CD_PROP_BOOL, CD_SET_DEFAULT, 0, name);
         temporary_layers_to_delete.append(std::string(name));
       }
     }
@@ -618,6 +678,31 @@ void BM_mesh_bm_from_me(BMesh *bm, const Mesh *mesh, const BMeshFromMeshParams *
     ftable.reinitialize(mesh->faces_num);
   }
 
+  const bool all_pod_loop = std::all_of(
+      loop_info.begin(), loop_info.end(), [](const MeshToBMeshLayerInfo &info) {
+        return info.is_pod;
+      });
+  const bool all_pod_poly = std::all_of(
+      poly_info.begin(), poly_info.end(), [](const MeshToBMeshLayerInfo &info) {
+        return info.is_pod;
+      });
+  const bool parallel_face_post = is_new && (faces.size() >= 4096) &&
+                                  ((params->calc_face_normal) ||
+                                   (bm->ldata.totsize > 0 && all_pod_loop) ||
+                                   (bm->pdata.totsize > 0 && all_pod_poly));
+  const bool defer_loop_copy = parallel_face_post && (bm->ldata.totsize > 0) && all_pod_loop;
+  const bool defer_poly_copy = parallel_face_post && (bm->pdata.totsize > 0) && all_pod_poly;
+
+  struct FacePostTask {
+    BMFace *f;
+    int face_index;
+    int corner_start;
+  };
+  Vector<FacePostTask> face_post_tasks;
+  if (parallel_face_post) {
+    face_post_tasks.reserve(faces.size());
+  }
+
   int totloops = 0;
   for (const int i : faces.index_range()) {
     const IndexRange face = faces[i];
@@ -663,7 +748,12 @@ void BM_mesh_bm_from_me(BMesh *bm, const Mesh *mesh, const BMeshFromMeshParams *
       /* Don't use 'j' since we may have skipped some faces, hence some loops. */
       BM_elem_index_set(l_iter, totloops++); /* set_ok */
 
-      mesh_attributes_copy_to_bmesh_block(bm->ldata, loop_info, j, l_iter->head);
+      if (defer_loop_copy) {
+        l_iter->head.data = BLI_mempool_alloc(bm->ldata.pool);
+      }
+      else {
+        mesh_attributes_copy_to_bmesh_block(bm->ldata, loop_info, j, l_iter->head);
+      }
 
       if (need_uv_select) {
         if (uv_select_vert[j]) {
@@ -677,7 +767,12 @@ void BM_mesh_bm_from_me(BMesh *bm, const Mesh *mesh, const BMeshFromMeshParams *
       j++;
     } while ((l_iter = l_iter->next) != l_first);
 
-    mesh_attributes_copy_to_bmesh_block(bm->pdata, poly_info, i, f->head);
+    if (defer_poly_copy) {
+      f->head.data = BLI_mempool_alloc(bm->pdata.pool);
+    }
+    else {
+      mesh_attributes_copy_to_bmesh_block(bm->pdata, poly_info, i, f->head);
+    }
 
     if (need_uv_select) {
       if (uv_select_face[i]) {
@@ -685,9 +780,36 @@ void BM_mesh_bm_from_me(BMesh *bm, const Mesh *mesh, const BMeshFromMeshParams *
       }
     }
 
-    if (params->calc_face_normal) {
+    if (parallel_face_post) {
+      face_post_tasks.append({f, i, int(face.start())});
+    }
+    else if (params->calc_face_normal) {
       BM_face_normal_update(f);
     }
+  }
+  if (parallel_face_post && !face_post_tasks.is_empty()) {
+    const Span<FacePostTask> tasks_span = face_post_tasks.as_span();
+    const bool do_normals = params->calc_face_normal;
+    threading::parallel_for(tasks_span.index_range(), 1024, [&](const IndexRange range) {
+      for (const int t_idx : range) {
+        const FacePostTask &task = tasks_span[t_idx];
+        BMFace *f = task.f;
+        if (defer_loop_copy) {
+          int j = task.corner_start;
+          BMLoop *l_first = BM_FACE_FIRST_LOOP(f);
+          BMLoop *l_iter = l_first;
+          do {
+            mesh_attributes_write_to_bmesh_block(loop_info, j++, l_iter->head.data);
+          } while ((l_iter = l_iter->next) != l_first);
+        }
+        if (defer_poly_copy) {
+          mesh_attributes_write_to_bmesh_block(poly_info, task.face_index, f->head.data);
+        }
+        if (do_normals) {
+          BM_face_normal_update(f);
+        }
+      }
+    });
   }
   if (is_new) {
     bm->elem_index_dirty &= ~(BM_FACE | BM_LOOP); /* Added in order, clear dirty flag. */
@@ -1006,7 +1128,12 @@ static void bm_to_mesh_shape(BMesh *bm,
         /* Use memory in-place. */
       }
       else {
-        currkey.data = MEM_realloc_uninitialized(currkey.data, key->elemsize * bm->totvert);
+        /* Every coordinate is immediately overwritten below from the BMesh layer / vertex coords,
+         * so discard the old block instead of copying stale coordinates via realloc. */
+        MEM_SAFE_DELETE_VOID(currkey.data);
+        currkey.data = (bm->totvert > 0) ?
+                           MEM_new_uninitialized(key->elemsize * bm->totvert, "currkey->data") :
+                           nullptr;
         currkey.totelem = bm->totvert;
       }
       currkey_data = static_cast<float (*)[3]>(currkey.data);

@@ -185,12 +185,15 @@ static void set_vert_data_from_orco(Subdiv *subdiv, const Mesh *mesh)
     const int num_verts = topology_refiner->base_level().GetNumVertices();
 
     if (orco && cloth_orco) {
-      /* Set one by one if have both. */
-      for (int i = 0; i < num_verts; i++) {
-        float data[6];
-        copy_v3_v3(data, orco[i]);
-        copy_v3_v3(data + 3, cloth_orco[i]);
-        evaluator->eval_output->setVertexData(data, i, 1);
+      if (num_verts > 0) {
+        /* Batch interleave into a single upload buffer instead of N per-vertex calls. */
+        Array<float> interleaved(size_t(num_verts) * 6);
+        for (int i = 0; i < num_verts; i++) {
+          float *dst = &interleaved[size_t(i) * 6];
+          copy_v3_v3(dst, orco[i]);
+          copy_v3_v3(dst + 3, cloth_orco[i]);
+        }
+        evaluator->eval_output->setVertexData(interleaved.data(), 0, num_verts);
       }
     }
     else {
