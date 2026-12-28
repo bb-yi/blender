@@ -1015,14 +1015,9 @@ float4 trace_shadow_visibility(float3 origin,
       float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
       float2 suv = transform_uv(ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
       if (mat.tex_indices0.x >= 0) {
-        float4 btex = sample_mat_tex(
-            mat.tex_indices0.x, suv, (mat.tex_indices1.w & (1u << 16u)) != 0u);
-        base_c = saturate(btex.rgb * mat.tex_tint.rgb);
-        if (!has_alpha_tex && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
-            ((mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u))
-        {
-          ma *= btex.a;
-        }
+        const float3 base_rgb = sample_mat_tex(
+            mat.tex_indices0.x, suv, (mat.tex_indices1.w & (1u << 16u)) != 0u).rgb;
+        base_c = saturate(base_rgb * mat.tex_tint.rgb);
       }
       if (has_alpha_tex) {
         float4 atex = sample_mat_tex(

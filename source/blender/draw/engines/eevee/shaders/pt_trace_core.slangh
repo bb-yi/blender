@@ -1142,15 +1142,9 @@ float3 pt_trace_shadow_trans(float3 origin,
             ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
         float sh_lod = pt_tri_lod_const(pid, inst, mat);
         if (mat.tex_indices0.x >= 0) {
-          float4 btex = pt_sample_mat_tex(
-              mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 16u)) != 0u);
-          base_c = saturate(btex.rgb * mat.tex_tint.rgb);
-          /* 只有显式开启 Alpha 才采信 BaseColor.a——否则 MC 图集 Mipmap 的透明空格子会渗进实心墙穿墙漏光 */
-          if (mat.tex_indices1.y < 0 &&
-              ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
-              (mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u) {
-            ma *= btex.a;
-          }
+          const float3 base_rgb = pt_sample_mat_tex(
+              mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 16u)) != 0u).rgb;
+          base_c = saturate(base_rgb * mat.tex_tint.rgb);
         }
         if (mat.tex_indices1.y >= 0) {
           float4 atex = pt_sample_mat_tex(
@@ -4321,16 +4315,9 @@ bool pt_decode_hit_surface(PtHit h,
   s.base_col = s.mat.base_color.rgb;
   s.alpha_op = clamp(s.mat.extra_params.w, 0.0f, 1.0f);
   if (s.mat.tex_indices0.x >= 0) {
-    float4 btex = pt_sample_mat_tex(
-        s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 16u)) != 0u);
-    s.base_col = saturate(btex.rgb * s.mat.tex_tint.rgb);
-    /* 【避坑】：只有材质显式开启了 Alpha（PT_MAT_FLAG_HAS_ALPHA）才采信 BaseColor.a；
-     * 否则像 MC Opaque 这种未连 Alpha 插槽的图集材质，Mipmap 会把透明空格子渗进实心墙导致穿墙透天！ */
-    if (s.mat.tex_indices1.y < 0 &&
-        ((s.mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) &&
-        (s.mat.surface_grid.z & PT_SURFACE_ALPHA) == 0u) {
-      s.alpha_op *= btex.a;
-    }
+    const float3 base_rgb = pt_sample_mat_tex(
+        s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 16u)) != 0u).rgb;
+    s.base_col = saturate(base_rgb * s.mat.tex_tint.rgb);
   }
 
   s.rough = clamp(s.mat.params.x, 0.0f, 1.0f);

@@ -170,6 +170,20 @@ def check_direct(directory, kind):
     check('colored transmission', [1, 0.5, 0.25])
 
     if kind == 'SUN':
+        # Only an explicit Alpha connection may use the image's fourth channel.
+        texture = tree.nodes.new('ShaderNodeTexImage')
+        texture.image = bpy.data.images.new('RGBA shadow', 4, 4, alpha=True, float_buffer=True)
+        texture.image.pixels[:] = [0.75, 0.75, 0.75, 0.25] * 16
+        texture.image.update()
+        bsdf = tree.nodes.new('ShaderNodeBsdfPrincipled')
+        bsdf.inputs['Alpha'].default_value = 0.5
+        tree.links.new(texture.outputs['Color'], bsdf.inputs['Base Color'])
+        tree.links.new(bsdf.outputs[0], ray_output.inputs['Surface'])
+        check('independent opacity', 0.5)
+        tree.links.new(texture.outputs['Alpha'], bsdf.inputs['Alpha'])
+        check('linked opacity', 0.75)
+        tree.links.new(transparent.outputs[0], ray_output.inputs['Surface'])
+
         # A miss after the last allowed transparent hit must let the sun through.
         # An opaque hit at the same boundary must still block it.
         tint = np.array([1.0, 0.95, 0.9])
