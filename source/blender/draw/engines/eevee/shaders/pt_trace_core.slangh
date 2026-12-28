@@ -6250,9 +6250,16 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
-  const bool prim_scatter = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u && !psr_replaced &&
-                            !is_shadow_catcher && trans_w <= 0.01f && sss_params.w > 0.0f &&
-                            rng.next() < sss_params.w;
+  const bool primary_sss = (pt.pad0 & PT_DATA_FLAG_USE_SSS) != 0u && !psr_replaced &&
+                           !is_shadow_catcher && trans_w <= 0.01f && sss_params.w > 0.0f;
+  const bool prim_scatter = primary_sss && rng.next() < sss_params.w;
+  /* Use one reconstruction path for both outcomes of a partial SSS closure. SIGMA's
+   * scalar visibility at the entry point cannot shadow a sample at a random exit. */
+  const bool filter_scatter_sun = fold_local_into_nrd &&
+                                  (pt.vol_pad2 & PT_DATA_FLAG2_FILTER_SCATTER_SUN) != 0u;
+  if (filter_scatter_sun && primary_sss) {
+    eval_sun_shadow = true;
+  }
   PtDiffuseEvent diffuse_event = {hit_p, n, prim_off_n, diff_col};
   if (psr_replaced) {
     diffuse_event = psr_diffuse_event;
@@ -7191,9 +7198,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
   indir_spec = pt_safe_rgb(indir_spec);
 
   if (fold_local_into_nrd && !psr_replaced) {
-    /* A two-sided strand traces its own colored sun visibility and bypasses SIGMA.
-     * Reconstruct those lobes with the other direct samples only in combined mode. */
-    if (primary_hair && !scatter && (pt.vol_pad2 & PT_DATA_FLAG2_FILTER_STRAND_SUN) != 0u) {
+    /* Reconstruct the diffuse exit signal without softening surface highlights. */
+    if (filter_scatter_sun && primary_sss) {
+      d_res.local_diff += d_res.sun_diff;
+      direct_lit = pt_safe_rgb(d_res.sun_spec);
+    }
+    else if (filter_scatter_sun && primary_hair && !scatter) {
       d_res.local_diff += d_res.sun_diff;
       d_res.local_spec += d_res.sun_spec;
       direct_lit = float3(0.0f);

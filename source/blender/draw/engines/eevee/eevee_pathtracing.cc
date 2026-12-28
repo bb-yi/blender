@@ -8662,18 +8662,19 @@ void PathTracingModule::render(draw::View &view,
   constexpr int combined_channels = PATHTRACING_EEVEE_CHANNEL_DIRECT |
                                     PATHTRACING_EEVEE_CHANNEL_DIFFUSE |
                                     PATHTRACING_EEVEE_CHANNEL_SPECULAR;
-  const bool filter_strand_sun = last_sync_had_curves_ && !sun_light_indices_.is_empty() &&
-                                 !disable_nrd && !use_dlss_rr && !shared_lighting &&
-                                 !debug_view_active() &&
-                                 (channels & combined_channels) == combined_channels &&
-                                 data_buf_.direct_scale == data_buf_.indirect_scale;
+  const bool use_sss = (feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0;
+  const bool filter_scatter_sun = (last_sync_had_curves_ || use_sss) &&
+                                  !sun_light_indices_.is_empty() && !disable_nrd &&
+                                  !use_dlss_rr && !shared_lighting && !debug_view_active() &&
+                                  (channels & combined_channels) == combined_channels &&
+                                  data_buf_.direct_scale == data_buf_.indirect_scale;
   /* A raw frame advances the camera and can consume a lighting change without
    * updating the denoiser's history. Never reproject across that gap. */
   const bool denoiser_switched = history_.has_denoiser_prev != !disable_nrd ||
                                  history_.prev_use_dlss_rr != use_dlss_rr ||
                                  history_.prev_shared_lighting != shared_lighting ||
-                                 history_.prev_filter_strand_sun != filter_strand_sun;
-  history_.prev_filter_strand_sun = filter_strand_sun;
+                                 history_.prev_filter_scatter_sun != filter_scatter_sun;
+  history_.prev_filter_scatter_sun = filter_scatter_sun;
   history_.prev_use_dlss_rr = use_dlss_rr;
   history_.prev_shared_lighting = shared_lighting;
   history_.has_denoiser_prev = false;
@@ -9009,7 +9010,6 @@ void PathTracingModule::render(draw::View &view,
                                  std::bit_cast<uint>(clamp_vol_ind));
   data_buf_.sharc_capacity = use_sharc ? active_sharc_capacity_ : 1u;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
-  const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
   const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
   pt_volume_.ensure_dummy_3d();
@@ -9070,7 +9070,7 @@ void PathTracingModule::render(draw::View &view,
       (has_light_linking_ ? PT_DATA_FLAG2_HAS_LIGHT_LINKING : 0u) |
       ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u) |
       (!inst_.is_viewport() ? PT_DATA_FLAG2_FINAL_RENDER : 0u) |
-      (filter_strand_sun ? PT_DATA_FLAG2_FILTER_STRAND_SUN : 0u) |
+      (filter_scatter_sun ? PT_DATA_FLAG2_FILTER_SCATTER_SUN : 0u) |
       (use_froxel ? PT_DATA_FLAG2_GPU_FROXEL_VOLUME : 0u) |
       (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
       (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |

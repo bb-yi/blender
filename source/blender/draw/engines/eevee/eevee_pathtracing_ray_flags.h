@@ -8,7 +8,7 @@
 #define PT_ENV_ALIAS_SUBDIV 4u
 /* Two-bit material field in the NRD normal/roughness texture. */
 #define PT_NRD_MATERIAL_STRAND 2
-#define PT_DATA_FLAG2_FILTER_STRAND_SUN (1u << 13u)
+#define PT_DATA_FLAG2_FILTER_SCATTER_SUN (1u << 13u)
 #define PT_RAY_CAMERA (1u << 2u)
 #define PT_RAY_DIFFUSE (1u << 3u)
 #define PT_RAY_GLOSSY (1u << 4u)

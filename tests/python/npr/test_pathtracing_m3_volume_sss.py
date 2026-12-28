@@ -344,6 +344,40 @@ def test_2a_sss_principled(out_dir):
     assert r_on_none > float(c_off[0]) * 5.0, f'SSS ON/OFF contrast too low: {r_on_none} vs {c_off[0]}'
 
 
+def test_sss_sun(out_dir):
+    # A partially scattering slab has random exit points even for a hard sun.
+    scene, eevee, slab = build_sss_slab_scene()
+    sun = next(obj for obj in scene.objects if obj.type == 'LIGHT')
+    sun.data.type = 'SUN'
+    sun.rotation_euler.x = -np.pi / 2
+    sun.data.energy = 6.67
+    sun.data.angle = 0
+    eevee.pathtracing_use_restir_gi = False
+    eevee.pathtracing_max_bounces = 2
+    mat = make_principled_mat('Skin', (0.65, 0.25, 0.16))
+    slab.data.materials.append(mat)
+    bsdf = mat.node_tree.nodes['Principled BSDF']
+    bsdf.subsurface_method = 'RANDOM_WALK'
+    bsdf.inputs['Subsurface Weight'].default_value = 0.67
+    bsdf.inputs['Subsurface Scale'].default_value = 0.12
+    bsdf.inputs['Subsurface Radius'].default_value = (0.87, 0.407, 0.223)
+
+    def sunlight(backend):
+        eevee.pathtracing_denoiser_backend = backend
+        eevee.pathtracing_use_denoise = backend != 'NONE'
+        red = render_single_exr(scene, out_dir / f'sss_sun_{backend}.exr')[64:128, 64:128, 0]
+        energy = red.mean()
+        noise = np.abs(np.diff(red, axis=0)).mean()
+        print('PT_SSS_SUN', backend, energy, noise, flush=True)
+        return energy, noise
+
+    raw, raw_noise = sunlight('NONE')
+    combined, combined_noise = sunlight('NRD_SH')
+    assert raw > 0.1 and raw_noise > 0
+    np.testing.assert_allclose(combined, raw, rtol=0.25)
+    assert combined_noise / combined < 0.7 * raw_noise / raw
+
+
 def test_2b_sss_standalone_node_and_mirror(out_dir):
     print('\n=== TEST 2b: Standalone ShaderNodeSubsurfaceScattering + Mirror Reflection ===', flush=True)
     cases = (
@@ -508,6 +542,7 @@ def main():
     test_1b_overlapping_multivolume(out_dir)
     test_1c_mirror_absorption(out_dir)
     test_2a_sss_principled(out_dir)
+    test_sss_sun(out_dir)
     test_2b_sss_standalone_node_and_mirror(out_dir)
     test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir)
     print('\nPT_M3_VERIFY_OK', flush=True)
