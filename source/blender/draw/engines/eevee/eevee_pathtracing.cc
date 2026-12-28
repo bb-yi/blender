@@ -8769,7 +8769,13 @@ void PathTracingModule::render(draw::View &view,
   /* Changing projection type also changes the depth convention and ray footprint. */
   const bool projection_changed = history_.prev_view_to_clip[3][3] != nrd_view_to_clip[3][3];
   const bool new_session = !history_.nrd_session_started || resolution_changed || projection_changed;
-  if (new_session || lighting_reset) {
+  /* Switching between raster coverage and layered camera hits changes the primary surface
+   * even when visibility masks and light counts are unchanged. World-space caches can stay. */
+  const bool camera_alpha_peel = use_camera_alpha_peel();
+  const bool reset_camera_history = new_session || lighting_reset ||
+                                    history_.prev_camera_alpha_peel != camera_alpha_peel;
+  history_.prev_camera_alpha_peel = camera_alpha_peel;
+  if (reset_camera_history) {
     prev_composed_valid_ = false;
   }
   const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
@@ -8907,7 +8913,7 @@ void PathTracingModule::render(draw::View &view,
     rpte_history_restored_ = false;
   }
 
-  const bool reset_restir_now = new_session || lighting_reset || restir_reset_pending_ ||
+  const bool reset_restir_now = reset_camera_history || restir_reset_pending_ ||
                                 (sequence_cut_detected_ && eevee_sample_index == 1) ||
                                 (use_restir_gi && !prev_use_restir_gi_);
   prev_use_restir_gi_ = use_restir_gi;
@@ -9210,7 +9216,7 @@ void PathTracingModule::render(draw::View &view,
                               !(sequence_cut_detected_ && eevee_sample_index == 1) &&
                               (!seq_active || (!seq_unbiased &&
                                                inst_.scene->eevee.pathtracing_seq_use_deform_mv)));
-  components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
+  components_history_valid_ &= prev_mv_ready && !reset_camera_history && !sharc_decay_pending_ &&
                                !sharc_reset_pending_ && !denoiser_switched;
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
   const bool use_froxel = needs_gpu_froxel_volume();
@@ -9614,7 +9620,7 @@ void PathTracingModule::render(draw::View &view,
     nrd_input.camera_jitter[1] = -camera_jitter.y * trace_jitter_scale.y;
     nrd_input.camera_jitter_prev[0] = history_.prev_jitter.x * trace_jitter_scale.x;
     nrd_input.camera_jitter_prev[1] = -history_.prev_jitter.y * trace_jitter_scale.y;
-    nrd_input.reset_history = new_session || lighting_reset || denoiser_switched ||
+    nrd_input.reset_history = reset_camera_history || denoiser_switched ||
                               (sequence_cut_detected_ && eevee_sample_index == 1) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
 
@@ -9667,10 +9673,8 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.auto_exposure = (seq_active && inst_.scene->eevee.pathtracing_seq_lock_exposure != 0) ?
                                   false :
                                   (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
-      dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
-                              (sequence_cut_detected_ && eevee_sample_index == 1) ||
-                              (dlss_in.preset != history_.prev_dlss_preset) ||
-                              std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
+      dlss_in.reset_history = nrd_input.reset_history ||
+                              dlss_in.preset != history_.prev_dlss_preset;
       history_.prev_dlss_preset = dlss_in.preset;
       {
         ScopedTelemetrySample dlss_sample(inst_.telemetry, TelemetryStageId::PTDenoiseDLSSRR);

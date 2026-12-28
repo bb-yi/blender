@@ -212,6 +212,7 @@ struct PathTracingHistory {
   float prev_sharc_roughness = 0.35f;
   bool prev_use_dlss_rr = false;
   bool prev_shared_lighting = false;
+  bool prev_camera_alpha_peel = false;
   bool prev_filter_scatter_sun = false;
   bool prev_sigma_sun = false;
   bool prev_split_world_sun = false;
