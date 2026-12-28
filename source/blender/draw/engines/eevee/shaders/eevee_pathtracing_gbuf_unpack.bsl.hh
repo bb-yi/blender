@@ -52,6 +52,8 @@ uint unpack_regir_hash(uint x)
 }
 
 struct UnpackResources {
+  [[push_constant]] const bool shutter_motion;
+  [[push_constant]] const float2 velocity_scale;
   [[uniform(1)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const InstanceRecord (&instance_buf)[];
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
@@ -421,8 +423,6 @@ struct UnpackResources {
     }
   }
   const bool recovered_trans = raster_sky;
-  const bool has_vel = !recovered_trans && allow_obj_mv && (vp.x != VELOCITY_INVALID) &&
-                       !isnan(vp.x) && !isnan(vp.y);
 
   float3 diff_col = float3(0.0f);
   float3 sss_radius = float3(0.0f);
@@ -575,14 +575,28 @@ struct UnpackResources {
   /* 屏幕运动矢量 + 动态物体上一帧世界位�? (用于准确 mv_z) */
   float2 mv_px = float2(0.0f);
   float3 prev_wp = wp;
+  bool use_raster = !srt.shutter_motion || hair_params != 0u ||
+                    snapped_inst_id >= srt.pathtracing_data.instance_count;
   if (allow_obj_mv && snapped_inst_id < srt.pathtracing_data.instance_count) {
     const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
+    use_raster = use_raster || (inst.visibility_mask & PT_INST_FLAG_DEFORMING) != 0u;
     prev_wp = (inst.prev_object_to_world *
                (inverse(inst.object_to_world) * float4(wp, 1.0f)))
                   .xyz;
   }
-  if (has_vel) {
-    mv_px = float2(vp.x * 100.0f * float(res.x), -vp.y * 100.0f * float(res.y));
+  /* Rigid transforms give exact reprojection across a shutter. For vertex motion use a
+   * linear extrapolation of the raster vector, falling back to the other shutter endpoint. */
+  const bool prev_valid = srt.velocity_scale.x != 0.0f && vp.x != VELOCITY_INVALID &&
+                          !any(isnan(vp.xy)) && !any(isinf(vp.xy));
+  const bool next_valid = srt.velocity_scale.y != 0.0f && vp.z != VELOCITY_INVALID &&
+                          !any(isnan(vp.zw)) && !any(isinf(vp.zw));
+  if (allow_obj_mv && !recovered_trans && use_raster && (prev_valid || next_valid)) {
+    const float2 velocity = prev_valid ? vp.xy * srt.velocity_scale.x :
+                                        vp.zw * srt.velocity_scale.y;
+    mv_px = velocity * 100.0f * float2(float(res.x), -float(res.y));
+    if (srt.shutter_motion) {
+      mv_px = clamp(mv_px, -float2(res), float2(res));
+    }
   }
   else {
     const float4 prev_c = srt.pathtracing_data.prev_view_to_clip *

@@ -185,6 +185,7 @@ struct PathTracingHistory {
   float4x4 prev_world_to_view = float4x4::identity();
   float4x4 prev_view_to_clip = float4x4::identity();
   float2 prev_jitter = float2(0.0f);
+  float prev_sample_time = 0.0f;
   bool has_prev = false;
   float3 prev_cam_pos = float3(0.0f);
   float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);

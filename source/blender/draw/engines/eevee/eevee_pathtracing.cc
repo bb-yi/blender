@@ -5617,6 +5617,11 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   const uint ob_id = ob->index + 1;
   const float term_off = std::clamp(ob->shadow_terminator_geometry_offset, 0.0f, 1.0f);
   uint inst_extra = has_camera_alpha ? PT_INST_FLAG_CAMERA_ALPHA : 0u;
+  if (!scene_only_ && !inst_.is_viewport() && inst_.motion_blur.is_requested() &&
+      inst_.velocity.object_is_deform(ob))
+  {
+    inst_extra |= PT_INST_FLAG_DEFORMING;
+  }
   if (ob->visibility_flag & OB_SHADOW_CATCHER) {
     inst_extra |= PT_INST_FLAG_SHADOW_CATCHER;
   }
@@ -8331,6 +8336,19 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
 
   unpack_pass_.init();
   unpack_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_GBUF_UNPACK));
+  /* Raster motion spans shutter endpoints. Temporal reconstruction consumes the displacement
+   * since the last rendered sample, including transitions between shutter intervals. */
+  const bool shutter_motion = !inst_.is_viewport() && inst_.motion_blur.is_requested();
+  float2 velocity_scale(1.0f, 0.0f);
+  if (shutter_motion && (data_buf_.pad0 & PT_DATA_FLAG_USE_DEFORM_MV)) {
+    const float dt = inst_.scene->r.cfra + inst_.scene->r.subframe - history_.prev_sample_time;
+    const float prev = inst_.velocity.step_time_delta_get(STEP_PREVIOUS, STEP_CURRENT);
+    const float next = inst_.velocity.step_time_delta_get(STEP_CURRENT, STEP_NEXT);
+    /* Both halves of CameraVelocity::surface_velocity point backwards. */
+    velocity_scale = float2(prev > 1e-5f ? dt / prev : 0.0f, next > 1e-5f ? dt / next : 0.0f);
+  }
+  unpack_pass_.push_constant("shutter_motion", shutter_motion);
+  unpack_pass_.push_constant("velocity_scale", velocity_scale);
   unpack_pass_.bind_resources(inst_.gbuffer);
   unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
   unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
@@ -9131,12 +9149,14 @@ void PathTracingModule::render(draw::View &view,
   }
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
                              !new_session && !sequence_cut_detected_;
-  const bool use_deform_mv = seq_active ?
-                                 (!seq_unbiased &&
-                                  (eevee_sample_index == 1 && !new_session &&
-                                   !sequence_cut_detected_) &&
-                                  (inst_.scene->eevee.pathtracing_seq_use_deform_mv != 0)) :
-                                 (inst_.is_viewport() || (eevee_sample_index == 1 && !new_session));
+  const float sample_time = inst_.scene->r.cfra + inst_.scene->r.subframe;
+  const bool shutter_step = inst_.motion_blur.is_requested() &&
+                            sample_time != history_.prev_sample_time;
+  const bool use_deform_mv = inst_.is_viewport() ||
+                             (!new_session && (eevee_sample_index == 1 || shutter_step) &&
+                              !(sequence_cut_detected_ && eevee_sample_index == 1) &&
+                              (!seq_active || (!seq_unbiased &&
+                                               inst_.scene->eevee.pathtracing_seq_use_deform_mv)));
   components_history_valid_ &= prev_mv_ready && !lighting_reset && !sharc_decay_pending_ &&
                                !sharc_reset_pending_ && !denoiser_switched;
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
@@ -9481,7 +9501,8 @@ void PathTracingModule::render(draw::View &view,
     }
 #endif
   }
-  /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
+  /* Match the time and matrices of the last sample consumed by the denoiser. */
+  history_.prev_sample_time = sample_time;
   history_.prev_world_to_view = nrd_world_to_view;
   history_.prev_view_to_clip = nrd_view_to_clip;
 

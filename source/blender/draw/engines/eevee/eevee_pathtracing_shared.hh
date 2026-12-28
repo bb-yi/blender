@@ -67,6 +67,7 @@
 #endif
 /* Camera coverage is independent of the low-byte TLAS shadow visibility mask. */
 #define PT_INST_FLAG_CAMERA_ALPHA (1u << 13u)
+#define PT_INST_FLAG_DEFORMING (1u << 14u)
 #ifndef PT_SURFACE_COLOR
 #  define PT_SURFACE_COLOR (1u << 0u)
 #endif

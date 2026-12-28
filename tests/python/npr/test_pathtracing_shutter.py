@@ -145,6 +145,113 @@ def first_frame(out):
         assert error < .01, (name, error)
 
 
+def sequence_motion(out):
+    """Guide motion must point to the last sample, including across and within shutters."""
+    scene = setup(0)
+    bpy.data.objects['Blocker'].hide_render = True
+    scene.frame_start, scene.frame_end = 2, 4
+    scene.render.resolution_x, scene.render.resolution_y = 240, 144
+    scene.render.use_compositing = False
+    settings = scene.eevee
+    settings.pathtracing_use_denoise = True
+    settings.pathtracing_denoiser_backend = 'NRD_SH'
+    settings.pathtracing_debug_view = 'GUIDE_MOTION'
+    settings.pathtracing_seq_enable = True
+    settings.pathtracing_seq_mode = 'FAST_AI'
+    settings.pathtracing_seq_use_deform_mv = True
+    settings.pathtracing_seq_warmup = settings.pathtracing_seq_discard_first = 0
+
+    def linear(owner):
+        animation = owner.animation_data
+        bag = animation.action.layers[0].strips[0].channelbag(animation.action_slot)
+        for curve in bag.fcurves:
+            for point in curve.keyframe_points:
+                point.interpolation = 'LINEAR'
+            curve.update()
+
+    # Two foreground cards move relative to a stationary background. At 120 px/unit
+    # the camera moves (+3,+1.5) per frame, the cards (+15,+6) and (-9,-3).
+    surface = bpy.data.objects['Receiver'].active_material
+    bpy.ops.mesh.primitive_plane_add(size=.4, location=(-.45, .125, 1))
+    rigid = bpy.context.object
+    rigid.data.materials.append(surface)
+    bpy.ops.mesh.primitive_plane_add(size=.4, location=(.45, .125, 1))
+    deform = bpy.context.object
+    deform.data.materials.append(surface)
+    deform.shape_key_add(name='Basis')
+    key = deform.shape_key_add(name='Slide')
+    for point in key.data:
+        point.co.x -= .3
+        point.co.y -= .1
+    for frame in (1, 5):
+        scene.camera.location = ((frame - 3) * .025, (frame - 3) * .0125, 6)
+        rigid.location = (-.45 + (frame - 3) * .125, .125 + (frame - 3) * .05, 1)
+        key.value = (frame - 1) / 4
+        assert scene.camera.keyframe_insert(data_path='location', frame=frame)
+        assert rigid.keyframe_insert(data_path='location', frame=frame)
+        assert key.keyframe_insert(data_path='value', frame=frame)
+    for owner in (scene.camera, rigid, deform.data.shape_keys):
+        linear(owner)
+
+    # EXR rows in bpy start at the bottom. The motion guide uses top-down Y and
+    # stores previous minus current displacement in trace pixels, mapped to [0,1].
+    probes = (('floor', 120, 24, 3, -1.5), ('rigid', 66, 87, -12, 4.5), ('shape', 156, 81, 12, -4.5))
+    failures = []
+    # Debug view displays the final sample. With two steps on a half-frame shutter,
+    # their centers are .25 frames apart, including on the first output frame.
+    # Two or more samples within the same step must report zero displacement.
+    cases = (
+        ('full', '100', None, 'CENTER', 1, 1),
+        ('center', '100', .5, 'CENTER', 1, 1),
+        ('start', '100', .5, 'START', 1, 1),
+        ('end', '100', .5, 'END', 1, 1),
+        ('scaled', '67', .25, 'CENTER', 1, 1),
+        ('repeat', '100', .5, 'CENTER', 1, 2),
+        ('substep', '100', .5, 'CENTER', 2, 2),
+        ('subrepeat', '100', .5, 'CENTER', 2, 4),
+        ('cut', '100', .5, 'CENTER', 1, 1),
+    )
+    for label, mode, shutter, position, steps, samples in cases:
+        scene.frame_set(2)
+        settings.pathtracing_res_scale_mode = mode
+        settings.pathtracing_seq_cut_distance = .01 if label == 'cut' else 0
+        settings.motion_blur_steps = steps
+        settings.pathtracing_seq_samples = samples
+        scene.render.use_motion_blur = shutter is not None
+        scene.render.motion_blur_position = position
+        if shutter is not None:
+            scene.render.motion_blur_shutter = shutter
+        scene.render.filepath = str(out / ('guide_' + label + '_####'))
+        assert bpy.ops.render.render(animation=True) == {'FINISHED'}
+        assert settings.pathtracing_active_denoiser_backend == 'NRD'
+        assert settings.pathtracing_active_res_scale == mode + '%'
+        for frame in (2, 3, 4):
+            elapsed = 0 if frame == 2 or label == 'cut' else 1
+            if samples > steps:
+                elapsed = 0
+            elif steps > 1:
+                elapsed = shutter / steps
+            scale = 1 if mode == '100' else 2 / 3
+            path = out / f'guide_{label}_{frame:04d}.exr'
+            image = bpy.data.images.load(str(path), check_existing=False)
+            try:
+                pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape(144, 240, 4)
+            finally:
+                bpy.data.images.remove(image)
+            assert np.isfinite(pixels).all(), path
+            for kind, cx, cy, dx, dy in probes:
+                x = round(cx - (frame - 3) * dx)
+                y = round(cy + (frame - 3) * dy)
+                observed = (pixels[y - 6:y + 6, x - 6:x + 6, :2] - .5) * 50
+                target = np.array([dx, dy]) * scale * elapsed
+                error = float(np.max(abs(observed - target)))
+                center = observed.mean(axis=(0, 1))
+                print('PT_SEQUENCE_GUIDE', label, frame, kind, center, target, error, flush=True)
+                if error > .2:
+                    failures.append((label, frame, kind, center, target, error))
+    assert not failures, failures
+
+
 if __name__ == '__main__':
     directory = Path(os.environ['BLENDER_TEST_OUTPUT_DIR'])
     directory.mkdir(parents=True, exist_ok=True)
@@ -152,4 +259,5 @@ if __name__ == '__main__':
     assert bpy.context.scene.eevee.is_hardware_raytracing_supported
     swept_shadow(directory)
     first_frame(directory)
+    sequence_motion(directory)
     print('PT_SHUTTER_OK', flush=True)

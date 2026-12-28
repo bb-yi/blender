@@ -314,6 +314,7 @@ static const uint PT_DATA_FLAG_RASTER_VOLUME = (1u << 26u);
 static const uint PT_DATA_FLAG_REFRACTION_LAYER = (1u << 27u);
 static const uint PT_DATA_FLAG_SHARED_LIGHTING = (1u << 28u);
 static const uint PT_DATA_FLAG_SIGMA_SUN = (1u << 30u);
+static const uint PT_DATA_FLAG_USE_DEFORM_MV = (1u << 31u);
 static const uint PT_DATA_FLAG2_GLOBAL_COMPONENTS = 1u;
 static const uint PT_DATA_FLAG2_FILM_TRANSPARENT = (1u << 1u);
 static const uint PT_DATA_FLAG2_HAS_SHADOW_CATCHER = (1u << 2u);
@@ -1517,6 +1518,11 @@ float4 pt_mul_mat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v)
 
 float3 pt_to_prev_world(InstanceRecord inst, float3 wp)
 {
+  /* The TLAS is shared by all samples at a shutter time. Use its previous transform
+   * only for the first sample at that time, just like the raster surface guide. */
+  if ((pt.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) == 0u) {
+    return wp;
+  }
   float3 p = wp - inst.o2w_c3.xyz;
   float3 c0 = inst.o2w_c0.xyz;
   float3 c1 = inst.o2w_c1.xyz;
