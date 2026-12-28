@@ -401,6 +401,7 @@ def test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir):
     bpy.ops.mesh.primitive_cube_add(size=1.8, location=(0.0, 0.0, 0.0))
     vol_cube = bpy.context.object
     vol_mat, vol_node = make_volume_mat('NonFiniteVol', color=(0.8, 0.8, 0.8), density=1.5, anisotropy=0.0)
+    # RNA stores +Inf as finite FLT_MAX. Its HDR emission can saturate the FP16 output.
     vol_node.inputs['Emission Strength'].default_value = float('inf')
     vol_node.inputs['Blackbody Intensity'].default_value = float('nan')
     vol_node.inputs['Temperature'].default_value = float('inf')
@@ -412,14 +413,27 @@ def test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir):
     print(f'  GUARD_VOL_NONFINITE mean={float(rgba_3a[:, :, :3].mean()):.4f}', flush=True)
     assert np.all(np.isfinite(rgba_3a))
 
+    # A NaN does reach the shader. Compare against zero emission with otherwise valid inputs.
+    vol_node.inputs['Blackbody Intensity'].default_value = 0.0
+    vol_node.inputs['Temperature'].default_value = 1000.0
+    vol_node.inputs['Anisotropy'].default_value = 0.0
+    vol_node.inputs['Emission Strength'].default_value = 0.0
+    dark = render_single_exr(scene, out_dir / 'guard_vol_no_emission.exr')
+    vol_node.inputs['Emission Strength'].default_value = float('nan')
+    nan_emission = render_single_exr(scene, out_dir / 'guard_vol_nan_emission.exr')
+    np.testing.assert_allclose(nan_emission, dark, atol=1e-4, rtol=0.0)
+
     # 3b. Extreme-coordinate mesh volume (exceeding kMaxMeshVolumeCoord) must be skipped safely.
-    scene, _ = base_scene(128, 128, samples=2, denoiser='NONE', denoise=False)
+    scene, eevee = base_scene(128, 128, samples=2, denoiser='NONE', denoise=False)
     bpy.ops.object.camera_add(location=(0.0, -4.5, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
     scene.camera = bpy.context.object
-    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 4.0))
+    bpy.ops.object.light_add(type='SUN', location=(0.0, -2.0, 4.0), rotation=(np.pi / 2, 0.0, 0.0))
     bpy.context.object.data.energy = 2.0
     bpy.ops.mesh.primitive_plane_add(size=6.0, location=(0.0, 2.0, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
     bpy.context.object.data.materials.append(make_principled_mat('ValidWall', (0.7, 0.7, 0.7)))
+
+    wall = render_single_exr(scene, out_dir / 'guard_vol_wall.exr')[:, :, :3]
+    assert float(wall.mean()) > 0.1, 'Control wall must face the sun'
     ext_mesh = bpy.data.meshes.new('ExtremeVolMesh')
     ext_mesh.from_pydata([(0.0, 0.0, 0.0), (1e9, 0.0, 0.0), (0.0, 1e9, 0.0), (0.0, 0.0, 1e9)], [],
                          [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)])
@@ -428,9 +442,49 @@ def test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir):
     scene.collection.objects.link(ext_obj)
     ext_mat, _ = make_volume_mat('ExtremeVolMat', density=1.0)
     ext_obj.data.materials.append(ext_mat)
-    rgba_3b = render_single_exr(scene, out_dir / 'guard_vol_extreme_coords.exr')
-    print(f'  GUARD_VOL_EXTREME_COORDS mean={float(rgba_3b[:, :, :3].mean()):.4f}', flush=True)
-    assert np.all(np.isfinite(rgba_3b)) and float(rgba_3b[:, :, :3].mean()) > 0.01
+    for mode in ('SPARSE_LPV', 'LEGACY_BOX'):
+        eevee.pathtracing_volume_mode = mode
+        result = render_single_exr(scene, out_dir / f'guard_vol_extreme_coords_{mode}.exr')[:, :, :3]
+        mae = float(np.abs(result - wall).mean())
+        print(f'  GUARD_VOL_EXTREME_COORDS {mode} mean={float(result.mean()):.4f} MAE={mae:.6f}', flush=True)
+        assert mae < 1e-4, f'{mode} invalid volume still affects the wall (MAE={mae:.6f})'
+
+    # Rejecting bad bounds must still allow the homogeneous fallback for a valid box.
+    bpy.data.objects.remove(ext_obj, do_unlink=True)
+    eevee.pathtracing_volume_mode = 'SPARSE_LPV'
+    bpy.ops.mesh.primitive_cube_add(size=1.8)
+    bpy.context.object.data.materials.append(ext_mat)
+    valid = render_single_exr(scene, out_dir / 'guard_vol_valid_box.exr')[:, :, :3]
+    assert float(np.abs(valid - wall).mean()) > 0.01, 'Valid box did not affect the wall'
+
+    # A second procedural volume enables the shared raster froxel pass. Keep the world bounds
+    # of the test box fixed while taking its local coordinates outside the supported range.
+    box = bpy.context.object
+    box.hide_render = True
+    bpy.ops.mesh.primitive_cube_add(size=1.8, location=(-0.6, 0.0, 0.0))
+    proc, companion = make_volume_mat('ProceduralCompanion')
+    noise = proc.node_tree.nodes.new('ShaderNodeTexNoise')
+    proc.node_tree.links.new(noise.outputs['Fac'], companion.inputs['Density'])
+    bpy.context.object.data.materials.append(proc)
+    reference = render_single_exr(scene, out_dir / 'guard_vol_companion.exr')[:, :, :3]
+    assert float(np.abs(reference - wall).mean()) > 0.01, 'Missing procedural volume'
+
+    box.hide_render = False
+    for vertex in box.data.vertices:
+        vertex.co.x *= 2 ** 25
+    box.scale.x = 2 ** -25
+    box.data.update()
+    mixed = render_single_exr(scene, out_dir / 'guard_vol_mixed.exr')[:, :, :3]
+    mixed_mae = float(np.abs(mixed - reference).mean())
+    print(f'  GUARD_VOL_MIXED MAE={mixed_mae:.6f}', flush=True)
+    assert mixed_mae < 1e-4, 'Rejected mesh leaked into shared volume textures'
+
+    for vertex in box.data.vertices:
+        vertex.co.x *= 2 ** -25
+    box.scale.x = 1.0
+    box.data.update()
+    restored = render_single_exr(scene, out_dir / 'guard_vol_restored.exr')[:, :, :3]
+    assert float(np.abs(restored - reference).mean()) > 0.01, 'Repaired box was still rejected'
 
     # 3c. Backlit Principled BSDF with extreme/+Inf SSS radius and NaN anisotropy.
     scene, _, slab = build_sss_slab_scene(denoiser='NONE', denoise=False, use_sss=True)

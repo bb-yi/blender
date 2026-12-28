@@ -336,6 +336,9 @@ void SyncModule::sync_volume_passes(const ObjectHandle &ob_handle,
                                     const Material &material,
                                     FunctionRef<void(const MaterialPass &, int)> sync_cb)
 {
+  if (inst_.path_tracing.volume_object_rejected(ob_handle.object)) {
+    return;
+  }
   if (material.volume_occupancy.gpumat == nullptr || material.volume_material.gpumat == nullptr) {
     return;
   }

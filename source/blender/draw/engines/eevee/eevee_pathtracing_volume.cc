@@ -102,7 +102,6 @@ static constexpr int kMaxAtlasBricks = 170 * 1024;
 static constexpr int64_t kMaxVdbCoordSpan = 1LL << 26;
 static constexpr size_t kMaxBrickMaskEntries = size_t(128u) * 128u * 128u;
 static constexpr size_t kMaxSourceAtlasBytes = size_t(1536u) * 1024u * 1024u;
-static constexpr float kMaxMeshVolumeCoord = 1.0e7f;
 
 /* Each slot keeps spare slabs for growing animations. A format change replaces the
  * allocation anyway, so choose a fresh capacity without multiplying the old one. */
@@ -2129,26 +2128,6 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
   if (!has_proc && mesh_is_axis_aligned_box(positions, corner_tris, local_min, local_max)) {
     return false;
   }
-  if (!std::isfinite(local_min.x) || !std::isfinite(local_min.y) || !std::isfinite(local_min.z) ||
-      !std::isfinite(local_max.x) || !std::isfinite(local_max.y) || !std::isfinite(local_max.z) ||
-      std::fabs(local_min.x) > kMaxMeshVolumeCoord ||
-      std::fabs(local_min.y) > kMaxMeshVolumeCoord ||
-      std::fabs(local_min.z) > kMaxMeshVolumeCoord ||
-      std::fabs(local_max.x) > kMaxMeshVolumeCoord ||
-      std::fabs(local_max.y) > kMaxMeshVolumeCoord ||
-      std::fabs(local_max.z) > kMaxMeshVolumeCoord)
-  {
-    std::fprintf(stderr, "EEVEE PT Volume: mesh volume bounds non-finite or excessive; skipped.\n");
-    return false;
-  }
-  const float3 prelim_span = math::max(local_max - local_min, float3(0.0f));
-  const float prelim_max_span = math::max(prelim_span.x, math::max(prelim_span.y, prelim_span.z));
-  if (!std::isfinite(prelim_max_span) || prelim_max_span <= 1e-6f ||
-      prelim_max_span > 2.0f * kMaxMeshVolumeCoord)
-  {
-    return false;
-  }
-
   Vector<const bNode *> dens_nodes;
   Vector<const bNode *> em_nodes;
   if (has_proc) {
@@ -2236,22 +2215,8 @@ bool PTVolumeSubsystem::extract_mesh_volume_grid(const Object *ob,
     cached_entry.reset();
     vdb_source_cache_.remove(mesh_cache_key);
 
-    for (const float3 &p : positions) {
-      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-          std::fabs(p.x) > kMaxMeshVolumeCoord || std::fabs(p.y) > kMaxMeshVolumeCoord ||
-          std::fabs(p.z) > kMaxMeshVolumeCoord)
-      {
-        std::fprintf(stderr,
-                     "EEVEE PT Volume: mesh volume vertex non-finite or excessive; skipped.\n");
-        return false;
-      }
-    }
-
     const float3 span = math::max(local_max - local_min, float3(1e-4f));
     const float max_span = math::max(span.x, math::max(span.y, span.z));
-    if (!std::isfinite(max_span) || max_span <= 1e-6f || max_span > 2.0f * kMaxMeshVolumeCoord) {
-      return false;
-    }
     const float target_res = has_proc ? 64.0f : 112.0f;
     const float base_voxel_size = std::max(max_span / target_res, 1e-4f);
 

@@ -3848,6 +3848,7 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
   has_shadow_catcher_ = false;
   has_light_linking_ = false;
   has_gpu_froxel_volumes_ = false;
+  rejected_volume_objects_.clear();
   gpu_froxel_emit_cam_only_ = false;
   has_real_vdb_volumes_ = false;
   gpu_froxel_anisotropy_sum_ = 0.0f;
@@ -4479,10 +4480,32 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         if (ev.valid) {
           const Span<float3> pos = mesh->vert_positions();
           if (!pos.is_empty()) {
+            /* Validate before selecting a representation. A failed grid extraction also
+             * requests a homogeneous box for valid meshes, which must never inherit bad bounds. */
+            constexpr float kMaxMeshVolumeCoord = 1.0e7f;
             float3 lmin(1e30f), lmax(-1e30f);
             for (const float3 &p : pos) {
+              if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                std::fprintf(
+                    stderr,
+                    "EEVEE PT Volume: mesh volume vertex non-finite or excessive; skipped.\n");
+                rejected_volume_objects_.add(ob);
+                return;
+              }
               lmin = math::min(lmin, p);
               lmax = math::max(lmax, p);
+            }
+            if (math::reduce_max(math::max(math::abs(lmin), math::abs(lmax))) >
+                kMaxMeshVolumeCoord)
+            {
+              std::fprintf(
+                  stderr, "EEVEE PT Volume: mesh volume bounds non-finite or excessive; skipped.\n");
+              rejected_volume_objects_.add(ob);
+              return;
+            }
+            if (math::reduce_max(lmax - lmin) <= 1e-6f) {
+              rejected_volume_objects_.add(ob);
+              return;
             }
             const bool pt_vol_enabled =
                 inst_.use_volumes &&

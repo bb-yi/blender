@@ -474,6 +474,9 @@ class PathTracingModule {
   float max_shadow_terminator_cutoff_ = 0.0f;
   bool has_volumes_ = false;
   bool has_gpu_froxel_volumes_ = false;
+  /* Keep rejected objects across syncs which reuse the PT scene. The rasterized volume
+   * prepass can still run for other objects that share the same froxel textures. */
+  Set<const Object *> rejected_volume_objects_;
   bool gpu_froxel_emit_cam_only_ = false;
   bool has_real_vdb_volumes_ = false;
   float gpu_froxel_anisotropy_sum_ = 0.0f;
@@ -910,6 +913,10 @@ class PathTracingModule {
   }
   bool use_shared_lighting() const;
   bool needs_gpu_froxel_volume() const;
+  bool volume_object_rejected(const Object *ob) const
+  {
+    return enabled_ && rejected_volume_objects_.contains(ob);
+  }
   float2 trace_jitter_get() const;
 
  private:
