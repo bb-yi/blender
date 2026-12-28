@@ -755,7 +755,7 @@ PtSurfaceSample pt_surface_fetch(uint index)
   v.unlit = s.w == 0x40000000u;
   v.transmittance = v.unlit ? v.color : float3(0.0f);
   if (v.unlit) v.color = float3(0.0f);
-  if (s.w & 0x80000000u) {
+  if ((s.w & 0x80000000u) != 0u) {
     v.params = float3(uint3(s.w, s.w >> 8, s.w >> 16) & 255u) * (1.0f / 255.0f);
     v.transmittance = float3(float((s.w >> 24) & 127u) * (1.0f / 127.0f));
   }
