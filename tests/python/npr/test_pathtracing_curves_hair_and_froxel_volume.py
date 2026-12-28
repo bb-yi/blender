@@ -255,6 +255,35 @@ def test_volume_emission_integral(directory):
             print('PT_VOLUME_EMISSION', domain, name, results[-1], expected[-1], flush=True)
     np.testing.assert_allclose(results, expected, atol=0.015)
 
+    # Reuse the emitter as a thin procedural medium. The full optical depth in all
+    # channels is below 1e-6 even though only the first channel has zero extinction.
+    scene.world = None
+    box.hide_render = False
+    box.scale.z = 0.008
+    eevee.pathtracing_volume_mode = 'SPARSE_LPV'
+    eevee.volumetric_tile_size = '2'
+    eevee.volumetric_samples = 64
+    tree = material.node_tree
+    nodes = {node.bl_idname: node for node in tree.nodes}
+    emission = nodes['ShaderNodeEmission']
+    absorption = nodes['ShaderNodeVolumeAbsorption']
+    emission.inputs['Color'].default_value = (1, 1, 1, 1)
+    emission.inputs['Strength'].default_value = 10
+    absorption.inputs['Color'].default_value = (1, 0, 0.5, 1)
+    noise = tree.nodes.new('ShaderNodeTexNoise')
+    noise.inputs['Scale'].default_value = 0
+    density = tree.nodes.new('ShaderNodeMath')
+    density.operation = 'MULTIPLY'
+    density.inputs[1].default_value = 2 ** -13
+    tree.links.new(noise.outputs['Fac'], density.inputs[0])
+    tree.links.new(density.outputs[0], absorption.inputs['Density'])
+    tree.links.new(nodes['ShaderNodeAddShader'].outputs[0], nodes['ShaderNodeOutputMaterial'].inputs['Volume'])
+    image, _ = _render_np(scene, directory / 'froxel_thin.exr')
+    rgb = image[16:48, 16:48, :3].mean(axis=(0, 1))
+    print('PT_FROXEL_THIN', rgb, flush=True)
+    assert rgb[0] > 0.02, rgb
+    np.testing.assert_allclose(rgb, rgb[0], rtol=0.01, atol=0.0001)
+
 
 def _mesh_emitter(x, color, strength):
     bpy.ops.mesh.primitive_plane_add(size=2.0, location=(x, 0, 0), rotation=(0, -np.pi * .5, 0))

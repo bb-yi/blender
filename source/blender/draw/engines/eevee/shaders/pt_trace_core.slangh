@@ -3490,10 +3490,7 @@ void pt_integrate_gpu_froxel_segment(float3 seg_o,
       continue;
     }
     float3 tr_step = exp(-st * dt);
-    float3 integ = float3(
-        st.x > 1e-5f ? (1.0f - tr_step.x) / st.x : dt,
-        st.y > 1e-5f ? (1.0f - tr_step.y) / st.y : dt,
-        st.z > 1e-5f ? (1.0f - tr_step.z) / st.z : dt);
+    float3 integ = pt_volume_emission_integral(st, tr_step, dt);
     if (emit_allowed) {
       out_inscatter += out_tr * em * integ;
     }
