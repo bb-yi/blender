@@ -26,6 +26,24 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
         eevee.pathtracing_res_scale_mode = '100'
         return scene, back
 
+    def test_refraction_layer_peer(self):
+        # A co-layer shell has no NPR reader of its own. It must not cover the face in
+        # the frozen background sampled by the front material, in either sync order.
+        self.scene.eevee.npr_forward_refraction_mode = 'LEGACY'
+        reference = forward.render('peer_face')
+        shell = forward.emission_material('Shell', (.02, .01, .01))
+        shell.use_raytrace_refraction = True
+        peer = forward.plane('Shell', shell, z=-1, layer=0)
+        forward.glass('Front', layer=0)
+        self.same(reference, forward.render('peer_legacy'))
+        self.scene.eevee.npr_forward_refraction_mode = 'LAYERED'
+        self.same(reference, forward.render('peer_layered'))
+        peer.refraction_layer_index = -1
+        behind = forward.render('peer_behind')
+        np.testing.assert_allclose(forward.center(behind)[:3], (.02, .01, .01), atol=.01)
+        peer.refraction_layer_index = 0
+        self.same(reference, forward.render('peer_restored'))
+
     def test_camera_world_behind_alpha(self):
         self.back.hide_render = True
         tree = self.scene.world.node_tree

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "BLI_math_bits.hh"
+#include "BLI_set.hh"
 
 #include "DRW_render.hh"
 
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 
 namespace blender {
 
@@ -424,6 +426,9 @@ class ForwardPipeline {
   std::map<short, std::unique_ptr<ForwardLayer>> layers_;
   int max_consumer_layer_ = -32769;
   Map<blender::Material *, bool> background_readers_;
+  std::optional<Set<short>> consumer_layers_;
+  bool reads_background(blender::Material *material);
+  void sync_consumer_layers();
   bool layered_active_ = false;
   bool volume_resolved_ = false;
   bool background_resolved_ = false;
@@ -448,7 +453,7 @@ class ForwardPipeline {
  public:
   ForwardPipeline(Instance &inst) : inst_(inst), final_(inst, shared_) {}
   ForwardLayer &layer_for(const Object *ob);
-  bool reads_background(blender::Material *material);
+  bool is_refraction_layer(blender::Material *material, short index);
   void sync();
   void end_sync();
   bool layered_active() const

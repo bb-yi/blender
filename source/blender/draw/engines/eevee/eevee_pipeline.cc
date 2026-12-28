@@ -1137,6 +1137,7 @@ void ForwardPipeline::sync()
   layers_.clear();
   max_consumer_layer_ = -32769;
   background_readers_.clear();
+  consumer_layers_.reset();
   layered_active_ = false;
   volume_resolved_ = background_resolved_ = coverage_enabled_ = false;
   coverage_ref_ = nullptr;
@@ -1148,6 +1149,28 @@ void ForwardPipeline::sync()
   if (inst_.scene->eevee.npr_forward_refraction_mode != 1 || !inst_.raytracing.use_raytracing()) {
     return;
   }
+  sync_consumer_layers();
+  for (const short index : *consumer_layers_) {
+    max_consumer_layer_ = std::max(max_consumer_layer_, int(index));
+  }
+}
+
+bool ForwardPipeline::is_refraction_layer(blender::Material *material, const short index)
+{
+  if (reads_background(material)) {
+    return true;
+  }
+  /* Legacy Forward has no layer scan. Defer it until PT sees a transmission peer.
+   * Never change Forward scheduling while assigning Deferred draw calls. */
+  if (!consumer_layers_) {
+    sync_consumer_layers();
+  }
+  return consumer_layers_->contains(index);
+}
+
+void ForwardPipeline::sync_consumer_layers()
+{
+  consumer_layers_.emplace();
   DEGObjectIterSettings settings = {nullptr};
   settings.depsgraph = inst_.depsgraph;
   settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
@@ -1166,7 +1189,7 @@ void ForwardPipeline::sync()
         continue;
       }
       if (reads_background(mat)) {
-        max_consumer_layer_ = std::max(max_consumer_layer_, int(ob->refraction_layer_index));
+        consumer_layers_->add(ob->refraction_layer_index);
       }
     }
   }
@@ -3688,10 +3711,11 @@ int DeferredPipeline::header_layer_count() const
 
 DeferredLayer &DeferredPipeline::layer_for(blender::Material *material, const short index)
 {
-  /* PT traces physical glass in the main GBuffer. Only an explicit NPR background read
-   * requires a separate ordered draw. Depth, stencil, shell and shading must agree. */
+  /* All refractors in an NPR reader's layer share a depth test. Drawing a sibling
+   * shell earlier would bake it into the background and hide the underlying AOVs.
+   * Layers without a reader keep physical glass in the main PT GBuffer. */
   if ((material->blend_flag & MA_BL_SS_REFRACTION) && inst_.raytracing.use_raytracing() &&
-      (!inst_.path_tracing.enabled() || inst_.pipelines.forward.reads_background(material)))
+      (!inst_.path_tracing.enabled() || inst_.pipelines.forward.is_refraction_layer(material, index)))
   {
     return get_refraction_layer(index);
   }
