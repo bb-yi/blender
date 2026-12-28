@@ -52,6 +52,16 @@ static void ngx_init(void *data)
    * Feature creation and evaluation stay on the command recording thread. */
   VKBackend &backend = *static_cast<VKBackend *>(data);
   VKDevice &device = backend.device;
+  /* The recorder must be able to produce an image even if NGX fails after submission. */
+  VkFormatProperties properties = {};
+  vkGetPhysicalDeviceFormatProperties(
+      device.physical_device_get(), VK_FORMAT_R16G16B16A16_SFLOAT, &properties);
+  constexpr VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                         VK_FORMAT_FEATURE_BLIT_DST_BIT;
+  if ((properties.optimalTilingFeatures & blit) != blit) {
+    backend.dlss_rr_init.status = DlssRrStatus::Unavailable;
+    return;
+  }
   const wchar_t *app_data = L".";
   NVSDK_NGX_FeatureCommonInfo info = {};
   const double start = BLI_time_now_seconds();
@@ -282,6 +292,61 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   NVSDK_NGX_VULKAN_DestroyParameters(params);
 }
 
+/* The composite is already queued when the worker records NGX. On failure, it still
+ * expects full-resolution, pre-exposed radiance from this frame. Queued invocations
+ * sharing a failed feature need the same treatment until the caller switches backend. */
+static void dlss_record_or_resample(VkCommandBuffer cmd, void *user_data)
+{
+  const DlssPayload &p = *static_cast<const DlssPayload *>(user_data);
+  if (!p.state->failed) {
+    dlss_record_commands(cmd, user_data);
+    if (!p.state->failed && p.state->handle) {
+      return;
+    }
+    p.state->failed = true;
+  }
+
+  const auto &fn = VKBackend::get().device.functions;
+  /* The graph tracks shader access to both images in GENERAL. Transition just these
+   * subresources for the transfer and restore the graph's layout before returning. */
+  VkImageMemoryBarrier2 images[2] = {};
+  for (int i = 0; i < 2; i++) {
+    VkImageMemoryBarrier2 &b = images[i];
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    b.dstAccessMask = i ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.newLayout = i ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b.image = (i ? p.output : p.color).Resource.ImageViewInfo.Image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  }
+  VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.imageMemoryBarrierCount = 2;
+  dep.pImageMemoryBarriers = images;
+  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  VkImageBlit region = {};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.srcOffsets[1] = {p.trace_w, p.trace_h, 1};
+  region.dstOffsets[1] = {p.out_w, p.out_h, 1};
+  fn.vkCmdBlitImage(cmd,
+                    images[0].image,
+                    images[0].newLayout,
+                    images[1].image,
+                    images[1].newLayout,
+                    1,
+                    &region,
+                    VK_FILTER_NEAREST);
+  for (VkImageMemoryBarrier2 &b : images) {
+    std::swap(b.srcStageMask, b.dstStageMask);
+    std::swap(b.srcAccessMask, b.dstAccessMask);
+    std::swap(b.oldLayout, b.newLayout);
+  }
+  fn.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 static void dlss_free_payload(void *user_data) { delete static_cast<DlssPayload *>(user_data); }
 }  // namespace
 
@@ -406,7 +471,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   add_img(input.output, true);
 
   render_graph::VKDlssDenoiseNode::CreateInfo ci(access_info);
-  ci.dlss_node.record_fn = dlss_record_commands;
+  ci.dlss_node.record_fn = dlss_record_or_resample;
   ci.dlss_node.free_fn = dlss_free_payload;
   ci.dlss_node.user_data = p;
   context->render_graph().add_node(ci);
