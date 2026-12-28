@@ -4056,16 +4056,18 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
          * independent of distance and belongs in both the light tree and radiance. */
         const bNodeSocket *strength = find_input_socket_typed(*lnode, "Strength", SOCK_FLOAT);
         const bNodeLink *link = strength ? strength->link : nullptr;
-        for (int i = 0; i < 16 && link && link->fromnode->type_legacy == NODE_REROUTE; i++) {
-          link = link->fromnode->inputs.first()->link;
-        }
-        if (link && link->is_used() && link->fromnode->type_legacy == SH_NODE_LIGHT_FALLOFF) {
-          lnode = link->fromnode;
-          if (light->type != LA_SUN) {
-            const char *output = link->fromsock->identifier;
-            record.falloff_exponent = STREQ(output, "Constant") ? 2u :
-                                      STREQ(output, "Linear")   ? 1u : 0u;
-            record.falloff_smooth = eval_float_socket(*lnode, "Smooth", 0.0f, image_avg_cache_);
+        if (link && link->is_used()) {
+          const bNodeSocket *output = link->fromsock;
+          const bNode *falloff = unwrap_reroute(link->fromnode, &output);
+          if (falloff && falloff->type_legacy == SH_NODE_LIGHT_FALLOFF && output) {
+            /* A muted node passes Strength straight through to the emission shader. */
+            lnode = falloff;
+            if (light->type != LA_SUN && !falloff->is_muted()) {
+              record.falloff_exponent = STREQ(output->identifier, "Constant") ? 2u :
+                                        STREQ(output->identifier, "Linear")   ? 1u : 0u;
+              record.falloff_smooth = std::max(
+                  0.0f, eval_float_socket(*falloff, "Smooth", 0.0f, image_avg_cache_));
+            }
           }
         }
         light_power *= eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);

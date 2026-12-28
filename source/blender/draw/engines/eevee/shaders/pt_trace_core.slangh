@@ -6776,7 +6776,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
 
     if (has_spec_sample) {
-      if (!is_unbiased_ref && roughness > 0.45f && pt_max3(spec_col) < 0.08f) {
+      /* Keep the glossy shortcut for interactive and reconstructed images. The separate
+       * refraction pass disables denoising even when the main image is reconstructed. */
+      const uint spec_mode = PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_REFRACTION_LAYER |
+                             PT_DATA_FLAG_USE_SHARC | PT_DATA_FLAG_USE_RESTIR_GI;
+      const bool raw_final = (pt.vol_pad2 & PT_DATA_FLAG2_FINAL_RENDER) != 0u &&
+                             (pt.pad0 & spec_mode) == PT_DATA_FLAG_DENOISE_OFF;
+      if (!raw_final && !is_unbiased_ref && roughness > 0.45f && pt_max3(spec_col) < 0.08f) {
         spec_max_b = min(max_b, 2u);
       }
       spec_orig[0] = spec_orig_cand;
