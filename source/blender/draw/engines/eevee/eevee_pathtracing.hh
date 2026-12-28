@@ -201,6 +201,7 @@ struct PathTracingHistory {
   int2 nrd_extent = int2(0);
   bool nrd_session_started = false;
   uint64_t last_lighting_hash = 0;
+  Vector<float4> last_world_capture;
   uint64_t last_visibility_hash = 0;
   uint32_t last_light_count = 0;
   uint2 bounce_limits = uint2(0);

@@ -3337,6 +3337,8 @@ void PathTracingModule::capture_world(gpu::Texture *cubemap)
     if (!world_env_gpu_tx_) {
       data_buf_.world_env_params.x = 0.0f;
       world_env_cdf_valid_ = false;
+      history_.last_world_capture.clear();
+      invalidate_lighting_history();
       inst_.info_append_i18n("Failed to allocate path tracing world texture");
       return;
     }
@@ -3361,9 +3363,21 @@ void PathTracingModule::capture_world(gpu::Texture *cubemap)
   update_world_alias_table(pixels, width >> mip, height >> mip);
   data_buf_.world_env_params.x = 1.0f;
   request_world_capture_ = false;
-  invalidate_lighting_history();
+  /* Motion blur recreates the instance even for a static world. Compare the 64x32
+   * radiance bins already read for the alias table before discarding animation history. */
+  const bool changed = !animation_slot_ || history_.last_world_capture.as_span() != pixels.as_span();
+  if (changed) {
+    invalidate_lighting_history();
+  }
+  if (animation_slot_) {
+    history_.last_world_capture = std::move(pixels);
+  }
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
-    printf("PTDBG world_capture=%dx%d cdf=%d\n", width, height, int(world_env_cdf_valid_));
+    printf("PTDBG world_capture=%dx%d cdf=%d changed=%d\n",
+           width,
+           height,
+           int(world_env_cdf_valid_),
+           int(changed));
   }
 }
 
@@ -3708,6 +3722,10 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
   use_captured_world_ = capture;
   if (!capture) {
     request_world_capture_ = false;
+    if (!history_.last_world_capture.is_empty()) {
+      history_.last_world_capture.clear();
+      invalidate_lighting_history();
+    }
   }
   bool has_world_env = false;
   if (world_info.env_image != nullptr) {
