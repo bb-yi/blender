@@ -4768,6 +4768,53 @@ uint pt_bsdf_ray_mask(PtBsdfSample bs)
   return bs.diffuse ? PT_RAY_DIFFUSE : (bs.did_refract ? PT_RAY_TRANSMISSION : PT_RAY_GLOSSY);
 }
 
+float pt_indirect_path_cap(bool reference, bool boost_disocc)
+{
+  /* Newly exposed diffuse paths use a tighter cap to suppress isolated fireflies. */
+  const float fallback = reference ? 0.0f : (boost_disocc ? 4.0f : 12.0f);
+  return pt.clamp_indirect > 0.0f ? pt.clamp_indirect : fallback;
+}
+
+/* PSR changes the guides and the surface used for shading. Its mirror segments still
+ * travel through the same medium as the ordinary continuation rays. */
+void pt_integrate_bounce_volume(float3 orig,
+                                float3 dir,
+                                float distance,
+                                uint bounce,
+                                uint2 px,
+                                float path_cap,
+                                inout PtRng rng,
+                                inout float3 throughput,
+                                inout float3 radiance)
+{
+  if (bounce > 2u) {
+    return;
+  }
+  float3 inscatter, tr;
+  float cap = path_cap;
+#ifdef PT_SURFACE_ONLY
+  const uint mask = PT_DATA_FLAG_HAS_VOLUMES | PT_DATA_FLAG_RASTER_VOLUME;
+  if ((pt.pad0 & mask) != mask) {
+    return;
+  }
+  pt_integrate_analytic_volume_attenuation(orig, dir, distance, inscatter, tr);
+#else
+  if (PT_SCENE_VOLUME_FLAG == 0u) {
+    return;
+  }
+  const float jitter = pt_stbn_2d(px, pt.sample_index, 20u + bounce).x;
+  const bool scatter = bounce == 1u && ((pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u ||
+                                         (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u);
+  pt_integrate_segment_volumes(
+      orig, dir, distance, scatter ? 1 : 0, jitter, true, false, rng, inscatter, tr);
+  if (pt_clamp_vol_indirect() > 0.0f) {
+    cap = pt_clamp_vol_indirect();
+  }
+#endif
+  radiance += pt_clamp_luma(throughput * inscatter, cap);
+  throughput *= tr;
+}
+
 float3 pt_trace_path(float3 orig,
                      float3 dir,
                      float3 throughput,
@@ -4783,7 +4830,7 @@ float3 pt_trace_path(float3 orig,
                      PtRayCone cone,
                      PtInteriorList interior_list,
                      bool boost_disocc,
-                     bool from_camera_surface,
+                     uint psr_bounces,
                      uint start_receiver_light_set,
                      bool start_world_env_disabled,
                      float primary_nee_flux,
@@ -4820,9 +4867,7 @@ float3 pt_trace_path(float3 orig,
   bool cur_world_off = start_world_env_disabled;
   float cur_nee_domain_flux = primary_nee_flux;
   const bool is_unbiased_ref = (pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u;
-  /* 新露区对单条射线做软限幅(4.0f)，配合 6-SPP 平均压制火萤虫同时完整保留真实亮天花板亮度 */
-  const float default_path_cap = is_unbiased_ref ? 0.0f : (boost_disocc ? 4.0f : 12.0f);
-  const float path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : default_path_cap;
+  const float path_b_cap = pt_indirect_path_cap(is_unbiased_ref, boost_disocc);
   bool path_is_delta = start_is_delta;
   /* A later mirror or refractive segment must not turn a GI path back into a camera path. */
   bool diffuse_path = ray_mask == PT_RAY_DIFFUSE;
@@ -4835,38 +4880,15 @@ float3 pt_trace_path(float3 orig,
   [loop] for (uint b = 1u, step = 0u; b < max_bounces && step < max_bounces + 64u; step++) {
     PtHit h = pt_trace_ray_ser(
         scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, ray_mask >> 4u);
-#ifdef PT_SURFACE_ONLY
-    const uint raster_vol_mask = PT_DATA_FLAG_HAS_VOLUMES | PT_DATA_FLAG_RASTER_VOLUME;
-    if ((pt.pad0 & raster_vol_mask) == raster_vol_mask && b <= 2u && interior_list.is_empty()) {
-      float seg_l = h.hit ? h.t : pt.world_vol_emission.w;
-      float3 v_insc, v_tr;
-      pt_integrate_analytic_volume_attenuation(orig, dir, seg_l, v_insc, v_tr);
-      accum += pt_clamp_luma(throughput * v_insc, path_b_cap);
-      throughput *= v_tr;
+    if (interior_list.is_empty()) {
+      const float distance = h.hit ? h.t : pt.world_vol_emission.w;
+      pt_integrate_bounce_volume(
+          orig, dir, distance, b + psr_bounces, px, path_b_cap, rng, throughput, accum);
     }
-#else
-    if (PT_SCENE_VOLUME_FLAG != 0u && b <= 2u && interior_list.is_empty()) {
-      float seg_l = h.hit ? h.t : pt.world_vol_emission.w;
-      float3 v_insc, v_tr;
-      /* 弹射体积步进抖动改用蓝噪：原 R2 常数误乘 px 形成线性平面波，斜向线上同深度 → 45° 摩尔纹 */
-      float b_jitter = pt_stbn_2d(px, pt.sample_index, 20u + b).x;
-      int b_vsteps = (b == 1u &&
-                      ((pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u ||
-                       (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u)) ?
-                         1 :
-                         0;
-      pt_integrate_segment_volumes(
-          orig, dir, seg_l, b_vsteps, b_jitter, true, false, rng, v_insc, v_tr);
-      const float vol_b_cap = (pt_clamp_vol_indirect() > 0.0f) ? pt_clamp_vol_indirect() :
-                                                                 path_b_cap;
-      accum += pt_clamp_luma(throughput * v_insc, vol_b_cap);
-      throughput *= v_tr;
-    }
-#endif
     /* The BSDF and light samples of the same emitter must use the same clamp.
      * Transparent cutouts do not scatter. Refraction and PSR do, even when they
      * did not spend a regular bounce. */
-    const float emitter_cap = (from_camera_surface && b == 1u && glass_bonus == 0u) ?
+    const float emitter_cap = (psr_bounces == 0u && b == 1u && glass_bonus == 0u) ?
                                   pt.clamp_direct : path_b_cap;
     if (!h.hit) {
       if (!recorded_b1) {
@@ -5990,12 +6012,17 @@ void pt_trace_pixel(uint2 px, uint2 res)
     PtRayCone psr_c = base_cone;
     uint psr_layers = 0u;
 
+    float3 psr_radiance = float3(0.0f);
+    const float psr_cap = pt_indirect_path_cap(is_unbiased_ref, false);
     const int psr_limit = min(3, int(max_b) - 1);
     for (int pb = 0; pb < psr_limit; pb++) {
       PtHit ph = pt_trace_ray_ser(scene_as, 0u, PT_RAY_GLOSSY, psr_o, 1e-4f, psr_d, 1.0e20f, true, 1u);
+      const float distance = ph.hit ? ph.t : pt.world_vol_emission.w;
+      pt_integrate_bounce_volume(
+          psr_o, psr_d, distance, uint(pb) + 1u, px, psr_cap, rng, psr_thp, psr_radiance);
       if (!ph.hit) {
         float3 psr_sky_w = psr_world_env_disabled ? float3(0.0f) : pt_eval_world(psr_d);
-        emission += psr_thp * psr_sky_w;
+        psr_radiance += psr_thp * psr_sky_w;
         psr_replaced = true;
         psr_hit_bg = true;
         spec_hitdist = 1.0e4f;
@@ -6016,7 +6043,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       if (skip_glossy || ps.unlit || (ps.alpha_op < 1.0f && rng.next() >= ps.alpha_op)) {
         float3 psr_thp_prev = psr_thp;
         if (!skip_glossy && ps.unlit) {
-          emission += psr_thp * ps.mat_emis;
+          psr_radiance += psr_thp * ps.mat_emis;
           psr_thp *= ps.transmittance;
         }
         if (pt_max3(psr_thp) < 1.0e-5f || ++psr_layers >= 32u) {
@@ -6038,7 +6065,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         pb--;
         continue;
       }
-      emission += psr_thp * ps.mat_emis;
+      psr_radiance += psr_thp * ps.mat_emis;
       if (ps.metal > 0.75f && ps.rough < 0.05f && pb + 1 < psr_limit) {
         psr_thp *= ps.f0;
         psr_receiver_light_set = pt_inst_receiver_light_set(ps.inst);
@@ -6144,6 +6171,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
         }
       }
       break;
+    }
+    if (psr_replaced) {
+      emission += psr_radiance;
     }
   }
 
@@ -6917,7 +6947,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                  cur_cone,
                                  cur_il,
                                  is_diff_job && is_disoccluded && is_dark_indirect,
-                                 !psr_replaced,
+                                 pt.max_bounces - max_b,
                                  psr_receiver_light_set,
                                  psr_world_env_disabled,
                                  primary_nee_flux,
@@ -7007,9 +7037,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float3 npr_reflected =
       (npr_components && psr_replaced) ? max(emission - em_trans.rgb, float3(0.0f)) + indir_diff :
                                          float3(0.0f);
+  /* Like direct light and emission, the split pass describes the surface before
+   * the camera medium. Keep the attenuation along the reflected path. */
+  const float3 npr_specular_indirect = pt_safe_rgb(indir_spec + npr_reflected);
   if (npr_components && shared_lighting && psr_replaced) {
     indir_diff = float3(0.0f);
-    indir_spec += npr_reflected;
+    indir_spec = npr_specular_indirect;
     emission = em_trans.rgb;
     spec_hitdist = max(spec_hitdist, diff_hitdist);
   }
@@ -7371,7 +7404,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
             1.0f);
         out_pt_npr_specular_indirect_img[px] = float4(
             lerp(out_pt_npr_specular_indirect_img[px].rgb,
-                 pt_clamp_fp16_preserving_hue(indir_spec + npr_reflected),
+                 pt_clamp_fp16_preserving_hue(is_shadow_catcher ? indir_spec : npr_specular_indirect),
                  sub_w),
             1.0f);
       }
@@ -7385,7 +7418,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         out_pt_npr_diffuse_indirect_img[px] = float4(
             pt_clamp_fp16_preserving_hue(psr_replaced ? float3(0.0f) : indir_diff), 1.0f);
         out_pt_npr_specular_indirect_img[px] = float4(
-            pt_clamp_fp16_preserving_hue(indir_spec + npr_reflected), 1.0f);
+            pt_clamp_fp16_preserving_hue(is_shadow_catcher ? indir_spec : npr_specular_indirect), 1.0f);
       }
     }
   }

@@ -6,6 +6,7 @@
     shadow onto diffuse floor under NONE and DLSS_RR).
 1b. Overlapping multi-volume (smoke OB_VOLUME + procedural fire/emission OB_MESH
     RGBA16F path).
+1c. Camera and specular reflection segments through an absorbing slab.
 2a. Random-Walk SSS on Principled BSDF (backlit thin slab glow + toggle OFF dark).
 2b. Standalone ShaderNodeSubsurfaceScattering (RANDOM_WALK and RANDOM_WALK_LEGACY)
     visible both directly and in a secondary-bounce mirror reflection.
@@ -234,6 +235,46 @@ def test_1b_overlapping_multivolume(out_dir):
     assert center_lum > 0.05, f'Overlapping multi-volume too dark: {center_rgb}'
 
 
+def test_1c_mirror_absorption(out_dir):
+    scene, ee = base_scene(64, 64, samples=4)
+    ee.pathtracing_preset = 'CUSTOM'
+    ee.pathtracing_max_bounces = 2
+    ee.pathtracing_use_neeat = False
+    ee.pathtracing_use_volume = True
+    ee.pathtracing_volume_mode = 'LEGACY_BOX'
+    bpy.ops.object.camera_add(location=(0, 0, 4))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 2
+
+    # Red crosses the medium once from the mirror, green twice from behind the camera.
+    for z, color in ((0, (1, 0, 0)), (6, (0, 1, 0))):
+        bpy.ops.mesh.primitive_plane_add(size=8, location=(0, 0, z), rotation=(np.pi if z else 0, 0, 0))
+        mat = make_principled_mat('Mirror' if not z else 'Card', (1, 1, 1), 0, 1)
+        bpy.context.object.data.materials.append(mat)
+        bsdf = mat.node_tree.nodes['Principled BSDF']
+        bsdf.inputs['Emission Color'].default_value = (*color, 1)
+        bsdf.inputs['Emission Strength'].default_value = 1
+
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 2))
+    bpy.context.object.scale = (4, 4, 1)
+    mat = bpy.data.materials.new('Absorber')
+    bpy.context.object.data.materials.append(mat)
+    tree = mat.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    absorption = tree.nodes.new('ShaderNodeVolumeAbsorption')
+    absorption.inputs['Density'].default_value = 0.45
+    absorption.inputs['Color'].default_value = (0, 0, 0, 1)
+    tree.links.new(absorption.outputs[0], output.inputs['Volume'])
+    for psr in (False, True):
+        ee.pathtracing_use_psr = psr
+        image = render_single_exr(scene, out_dir / f'mirror_absorption_{psr}.exr')
+        value = image[16:48, 16:48, :3].mean(axis=(0, 1))
+        print(f'  MIRROR_ABSORPTION psr={psr} rgb={value}', flush=True)
+        np.testing.assert_allclose(value, (np.exp(-0.45), np.exp(-0.9), 0), atol=0.025)
+
+
 def build_sss_slab_scene(denoiser='NONE', denoise=False, use_sss=True, with_mirror=False, mirror_rough=0.0):
     scene, eevee = base_scene(192, 192, samples=16, denoiser=denoiser, denoise=denoise)
     eevee.pathtracing_use_sss = use_sss
@@ -411,6 +452,7 @@ def main():
     print(f'M3 Verification output dir: {out_dir}', flush=True)
     test_1a_vdb_smoke_and_cache(out_dir)
     test_1b_overlapping_multivolume(out_dir)
+    test_1c_mirror_absorption(out_dir)
     test_2a_sss_principled(out_dir)
     test_2b_sss_standalone_node_and_mirror(out_dir)
     test_3_volume_sss_nonfinite_and_degenerate_guards(out_dir)
