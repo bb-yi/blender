@@ -24,7 +24,7 @@
 
 namespace blender::eevee {
 
-void PathTracingModule::ObjectGeometry::upload_triangles(gpu::VertBuf &vertices,
+bool PathTracingModule::ObjectGeometry::upload_triangles(gpu::VertBuf &vertices,
                                                          const int triangle_count,
                                                          const bool allow_update)
 {
@@ -34,18 +34,20 @@ void PathTracingModule::ObjectGeometry::upload_triangles(gpu::VertBuf &vertices,
   if (blas) {
     BLI_assert(blas_allow_update);
     BLI_assert(cached_tri_count == triangle_count);
-    blas->update(vertices);
-    return;
+    return blas->update(vertices);
   }
 
   blas_allow_update = allow_update;
   blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingObjectBLAS"));
   blas->add_geometry(vertices, allow_update);
-  blas->build();
+  if (!blas->build()) {
+    return false;
+  }
   cached_tri_count = triangle_count;
+  return true;
 }
 
-void PathTracingModule::ObjectGeometry::upload_indexed_triangles(gpu::IndexBuf &indices,
+bool PathTracingModule::ObjectGeometry::upload_indexed_triangles(gpu::IndexBuf &indices,
                                                                  gpu::VertBuf &vertices,
                                                                  const int triangle_count,
                                                                  const bool allow_update)
@@ -57,18 +59,20 @@ void PathTracingModule::ObjectGeometry::upload_indexed_triangles(gpu::IndexBuf &
   if (blas) {
     BLI_assert(blas_allow_update);
     BLI_assert(cached_tri_count == triangle_count);
-    blas->update(indices, vertices);
-    return;
+    return blas->update(indices, vertices);
   }
 
   blas_allow_update = allow_update;
   blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("PathTracingIndexedBLAS"));
   blas->add_geometry(indices, vertices, allow_update);
-  blas->build();
+  if (!blas->build()) {
+    return false;
+  }
   cached_tri_count = triangle_count;
+  return true;
 }
 
-void PathTracingModule::upload_mesh_geometry(ObjectGeometry &geometry,
+bool PathTracingModule::upload_mesh_geometry(ObjectGeometry &geometry,
                                             const GeometryKey &key,
                                             const Mesh &mesh,
                                             double *r_vertices_end)
@@ -90,7 +94,7 @@ void PathTracingModule::upload_mesh_geometry(ObjectGeometry &geometry,
       if (r_vertices_end) {
         *r_vertices_end = BLI_time_now_seconds();
       }
-      return;
+      return true;
     }
   }
   /* A static indexed BLAS uses 12 bytes per vertex plus at most 12 per triangle.
@@ -143,11 +147,9 @@ void PathTracingModule::upload_mesh_geometry(ObjectGeometry &geometry,
   }
   if (indexed) {
     gpu::IndexBufPtr ibuf(GPU_indexbuf_build_ex(&builder, 0, vertex_count - 1, false));
-    geometry.upload_indexed_triangles(*ibuf, *vertices, triangle_count, false);
+    return geometry.upload_indexed_triangles(*ibuf, *vertices, triangle_count, false);
   }
-  else {
-    geometry.upload_triangles(*vertices, triangle_count, geometry.blas_allow_update);
-  }
+  return geometry.upload_triangles(*vertices, triangle_count, geometry.blas_allow_update);
 }
 
 bool PathTracingModule::sync_acceleration_structure()
@@ -181,9 +183,6 @@ bool PathTracingModule::sync_acceleration_structure()
       const gpu::InstanceID slot = tlas_->add_instance(
           *blas, instance.object_to_world, uint8_t(instance.visibility_mask & 0xFFu), uint32_t(i));
       if (slot.id != i) {
-        inst_.raytracing.report_hardware_shadow_error("failed to allocate PT instance");
-        tlas_.reset();
-        tlas_instances_.clear();
         return false;
       }
       tlas_instances_.append(blas);
@@ -196,8 +195,8 @@ bool PathTracingModule::sync_acceleration_structure()
           {i}, instance.object_to_world, uint8_t(instance.visibility_mask & 0xFFu));
     }
   }
-  if (rebuild || update) {
-    tlas_->build();
+  if ((rebuild || update) && !tlas_->build()) {
+    return false;
   }
   base_instance_count_ = int(instances_.size());
   base_tlas_instances_ = tlas_instances_;
@@ -226,6 +225,18 @@ void PathTracingModule::sync_shadow_shells()
       shells.append(&entry);
     }
   }
+  auto allocate_shell_tlas = [&]() {
+    tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
+    for (const int i : tlas_instances_.index_range()) {
+      const InstanceRecord &ir = instance_buf_[i];
+      const gpu::InstanceID slot = tlas_->add_instance(
+          *tlas_instances_[i], ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu), uint32_t(i));
+      if (slot.id != i) {
+        return false;
+      }
+    }
+    return true;
+  };
   if (shells.is_empty()) {
     if (has_shell_instances_) {
       const int64_t len = std::max(1, base_instance_count_);
@@ -240,13 +251,10 @@ void PathTracingModule::sync_shadow_shells()
         retired_tlas_.append({std::move(tlas_), 4});
       }
       tlas_instances_ = base_tlas_instances_;
-      tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
-      for (const int i : tlas_instances_.index_range()) {
-        const InstanceRecord &ir = instance_buf_[i];
-        tlas_->add_instance(
-            *tlas_instances_[i], ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu), uint32_t(i));
+      if (!allocate_shell_tlas() || !tlas_->build()) {
+        fail_upload("failed to restore TLAS after removing shadow shells");
+        return;
       }
-      tlas_->build();
       instance_buf_.push_update();
       data_buf_.instance_count = uint(base_instance_count_);
       data_buf_.push_update();
@@ -282,13 +290,9 @@ void PathTracingModule::sync_shadow_shells()
                               sg.index_count == index_count &&
                               sg.index_start == index_start &&
                               sg.index_base == index_base;
+    bool ready;
     if (layout_match) {
-      if (has_elem) {
-        sg.blas->update(*elem, *positions);
-      }
-      else {
-        sg.blas->update(*positions);
-      }
+      ready = has_elem ? sg.blas->update(*elem, *positions) : sg.blas->update(*positions);
     }
     else {
       if (sg.blas) {
@@ -301,12 +305,18 @@ void PathTracingModule::sync_shadow_shells()
       else {
         sg.blas->add_geometry(*positions, true);
       }
-      sg.blas->build();
+      ready = sg.blas->build();
       sg.vertex_count = vertex_count;
       sg.index_count = index_count;
       sg.index_start = index_start;
       sg.index_base = index_base;
       sg.has_elem = has_elem;
+    }
+    if (!ready) {
+      retired_geometry_.append({std::move(sg.blas), 4});
+      shell_geometry_.remove(key);
+      fail_upload("failed to build shadow shell BLAS");
+      return;
     }
     sg.last_used_sync = shell_sync_id_;
     shell_blases.append(sg.blas.get());
@@ -401,11 +411,9 @@ void PathTracingModule::sync_shadow_shells()
     for (const gpu::BottomLevelAS *sblas : shell_blases) {
       tlas_instances_.append(sblas);
     }
-    tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
-    for (const int i : tlas_instances_.index_range()) {
-      const InstanceRecord &ir = instance_buf_[i];
-      tlas_->add_instance(
-          *tlas_instances_[i], ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu), uint32_t(i));
+    if (!allocate_shell_tlas()) {
+      fail_upload("failed to allocate shadow shell TLAS instances");
+      return;
     }
   }
   else {
@@ -416,7 +424,10 @@ void PathTracingModule::sync_shadow_shells()
           {dst}, ir.object_to_world, uint8_t(ir.visibility_mask & 0xFFu));
     }
   }
-  tlas_->build();
+  if (!tlas_->build()) {
+    fail_upload("failed to build shadow shell TLAS");
+    return;
+  }
   instance_buf_.push_update();
   data_buf_.instance_count = uint(total_instances);
   data_buf_.push_update();

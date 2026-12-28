@@ -50,7 +50,8 @@ class TopLevelAS {
   virtual void update_instance(InstanceID instance_id,
                                const float4x4 &mat,
                                uint8_t mask = 0xFF) = 0;
-  virtual void build() = 0;
+  /** False means the build could not be submitted. Do not bind or reuse the structure. */
+  virtual bool build() = 0;
   virtual void bind(int slot) = 0;
 };
 
@@ -87,9 +88,16 @@ class BottomLevelAS {
     add_geometry(index_buffer, vertex_buffer);
   }
   virtual void add_geometry(VertBuf & /*vertex_buffer*/, bool /*allow_update*/ = false) {}
-  virtual void update(IndexBuf & /*index_buffer*/, VertBuf & /*vertex_buffer*/) {}
-  virtual void update(VertBuf & /*vertex_buffer*/) {}
-  virtual void build() = 0;
+  virtual bool update(IndexBuf & /*index_buffer*/, VertBuf & /*vertex_buffer*/)
+  {
+    return false;
+  }
+  virtual bool update(VertBuf & /*vertex_buffer*/)
+  {
+    return false;
+  }
+  /** False means the build could not be submitted. Do not bind or reuse the structure. */
+  virtual bool build() = 0;
   virtual uint64_t handle_id() const { return 0; }
   virtual bool can_compact() const { return false; }
 };

@@ -541,6 +541,12 @@ static void mesh_batch_cache_request_surface_batches(Mesh &mesh, MeshBatchCache 
 
 static void mesh_batch_cache_request_surface_blas(MeshBatchCache &cache)
 {
+  /* A failed BLAS must stay alive through the pending TLAS build. Retry with a
+   * fresh object on the next request, without appending the same geometry twice. */
+  if (cache.surface_blas && !cache.surface_blas_requested && !cache.surface_blas_ready) {
+    GPU_ray_tracing_blas_discard(cache.surface_blas);
+    cache.surface_blas = nullptr;
+  }
   cache.surface_blas_requested = true;
   DRW_blas_request(&cache.surface_blas);
 }
@@ -1938,8 +1944,7 @@ void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
   if (cache.surface_blas_requested && !cache.surface_blas_ready) {
     cache.surface_blas->add_geometry(*cache.final.buff.ibos.lookup(IBOType::Tris),
                                      *cache.final.buff.vbos.lookup(VBOType::Position));
-    cache.surface_blas->build();
-    cache.surface_blas_ready = true;
+    cache.surface_blas_ready = cache.surface_blas->build();
   }
   cache.surface_blas_requested = false;
 }

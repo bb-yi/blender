@@ -47,7 +47,7 @@ class VKTopLevelAS : public TopLevelAS {
                           uint8_t mask,
                           uint32_t custom_index) override;
   void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
-  void build() override;
+  bool build() override;
   void bind(int slot) override;
   void borrow(VkAccelerationStructureKHR handle,
               const VKResourceWithHandle<VkBuffer> &backing,
@@ -82,6 +82,7 @@ class VKBottomLevelAS : public BottomLevelAS {
   /** Create info for building the acceleration structure using the render graph.  */
   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
       {};
+  bool geometry_rejected_ = false;
   bool allow_update_ = false;
   bool compacted_ = false;
   /** Allocate refit scratch only for geometry that actually deforms. */
@@ -97,9 +98,9 @@ class VKBottomLevelAS : public BottomLevelAS {
                     VertBuf &vertex_buffer,
                     bool allow_update) override;
   void add_geometry(VertBuf &vertex_buffer, bool allow_update = false) override;
-  void update(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
-  void update(VertBuf &vertex_buffer) override;
-  void build() override;
+  bool update(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
+  bool update(VertBuf &vertex_buffer) override;
+  bool build() override;
   uint64_t handle_id() const override
   {
     return uint64_t(vk_acceleration_structure_);
@@ -127,7 +128,6 @@ class VKBottomLevelAS : public BottomLevelAS {
 
   VkDeviceAddress vk_device_address() const
   {
-    BLI_assert(vk_device_address_ != 0);
     return vk_device_address_;
   }
 };

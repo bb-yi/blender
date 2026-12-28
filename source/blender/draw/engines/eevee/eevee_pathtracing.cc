@@ -3354,6 +3354,7 @@ void PathTracingModule::capture_world(gpu::Texture *cubemap)
 
 void PathTracingModule::begin_sync()
 {
+  geometry_upload_failed_ = false;
   sync_curve_triangles_ = 0;
   static_mesh_inputs_.clear();
   retire_gpu_resources_tick();
@@ -4308,6 +4309,9 @@ void PathTracingModule::replay_sync()
 void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 {
   sync_mesh_instance_ = -1;
+  if (geometry_upload_failed_) {
+    return;
+  }
   if (!enabled_ && !scene_only_) {
     if (ob_ref.object != nullptr && ob_ref.object->type == OB_MESH && !inst_.is_light_bake) {
       defer_sync(ob_ref, ReplayKind::Object);
@@ -4866,7 +4870,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     geometry.positions = positions.data();
     geometry.corner_tris = corner_tris.data();
     geometry.geometry_update_sync = sync_id_;
-    upload_mesh_geometry(geometry, geom_key, *mesh, debug_mesh ? &vertices_end : nullptr);
+    if (!upload_mesh_geometry(geometry, geom_key, *mesh, debug_mesh ? &vertices_end : nullptr)) {
+      reject_geometry(geometry);
+      return;
+    }
   }
   if (content_hashed) {
     geometry.cached_vert_count = int(positions.size());
@@ -5656,6 +5663,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
 bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
                                     const HairParticleInfo *hair_particle)
 {
+  if (geometry_upload_failed_) {
+    return false;
+  }
   if (!scene_only_ &&
       (!enabled_ || !(path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_HAIR)))
   {
@@ -6105,7 +6115,10 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
       primitives_layout_dirty_ = true;
       curve_segs_layout_dirty_ = true;
     }
-    geometry.upload_indexed_triangles(*ibuf, *vertices, actual_tris, geometry.blas_allow_update);
+    if (!geometry.upload_indexed_triangles(*ibuf, *vertices, actual_tris, geometry.blas_allow_update)) {
+      reject_geometry(geometry);
+      return false;
+    }
     primitives_dirty_ = true;
     geometry.planned_curve_tri_count = tri_count;
     if (planes == 1 || keep_ratio < 0.999999) {
@@ -6640,6 +6653,42 @@ void PathTracingModule::build_light_bvh(Span<LocalLightBounds> mesh_bounds)
   sun_light_indices_buf_.push_update();
 }
 
+void PathTracingModule::reject_geometry(ObjectGeometry &geometry)
+{
+  /* The shadow backend is resolved after object sync, clearing earlier diagnostics.
+   * Stop further geometry uploads now and report the failure in end_sync(). */
+  geometry_upload_failed_ = true;
+  if (geometry.blas) {
+    retired_geometry_.append({std::move(geometry.blas), 4});
+  }
+  geometry = ObjectGeometry{};
+}
+
+void PathTracingModule::fail_upload(const char *reason)
+{
+  /* A partial upload or failed refit must not leave the previous TLAS eligible for
+   * reuse. Rebuild its primitive offsets and reject temporal history on retry. */
+  if (tlas_) {
+    retired_tlas_.append({std::move(tlas_), 4});
+  }
+  tlas_instances_.clear();
+  base_tlas_instances_.clear();
+  base_instance_meshes_.clear();
+  base_instance_count_ = 0;
+  has_shell_instances_ = false;
+  last_depsgraph_update_ = 0;
+  last_hwrt_scene_signature_ = 0;
+  prim_buf_valid_ = false;
+  wasted_primitive_tris_ = 0;
+  curve_seg_buf_valid_ = false;
+  surface_cache_valid_ = false;
+  primitive_buf_.discard();
+  tri_aux_buf_.discard();
+  curve_seg_buf_.discard();
+  invalidate_all_temporal_history();
+  inst_.raytracing.report_hardware_shadow_error(reason);
+}
+
 void PathTracingModule::end_sync()
 {
   if (!enabled_ && !scene_only_) {
@@ -6716,7 +6765,10 @@ void PathTracingModule::end_sync()
       if (has_moving_instance_) {
         {
           ScopedTelemetrySample tlas_sample(inst_.telemetry, TelemetryStageId::PTSyncTLAS, "Refit");
-          tlas_->build();
+          if (!tlas_->build()) {
+            fail_upload("failed to refit moving TLAS instances");
+            return;
+          }
         }
         instance_buf_.push_update();
         if (!surface_batches_.is_empty()) {
@@ -6743,6 +6795,10 @@ void PathTracingModule::end_sync()
   incremental_replay_surfaces_.clear();
   incremental_replay_curves_.clear();
 
+  if (geometry_upload_failed_) {
+    fail_upload("failed to build or update geometry BLAS");
+    return;
+  }
   if (enabled_ && !inst_.pipelines.needs_pt_components) {
     prev_components_tx_.free();
     components_history_valid_ = false;
@@ -6828,7 +6884,10 @@ void PathTracingModule::end_sync()
     instance_buf_.push_update();
     {
       ScopedTelemetrySample tlas_sample(inst_.telemetry, TelemetryStageId::PTSyncTLAS, "Refit");
-      tlas_->build();
+      if (!tlas_->build()) {
+        fail_upload("failed to refit hardware ray tracing TLAS");
+        return;
+      }
     }
     last_hwrt_scene_signature_ = hwrt_sig;
     for (const HardwareRaytraceSceneEntry &entry : hw_entries) {
@@ -6907,18 +6966,6 @@ void PathTracingModule::end_sync()
     }
 
     const bool debug_pt = std::getenv("EEVEE_PT_DEBUG_RESET") != nullptr;
-    /* Never submit a TLAS that refers to a partially uploaded scene. Invalidate both
-     * layouts together, since the next sync may otherwise reuse the previous offsets. */
-    auto fail_upload = [&](const char *reason) {
-      last_depsgraph_update_ = 0;
-      prim_buf_valid_ = false;
-      wasted_primitive_tris_ = 0;
-      curve_seg_buf_valid_ = false;
-      primitive_buf_.discard();
-      tri_aux_buf_.discard();
-      curve_seg_buf_.discard();
-      inst_.raytracing.report_hardware_shadow_error(reason);
-    };
     /* Shadow terminator correction reads primitive normals even for opaque casters.
      * UVs and tangents are only read by alpha/transparent material hits, PT and raycast.
      * Accumulate demand across all instances before assigning offsets to shared geometry. */
@@ -7256,6 +7303,7 @@ void PathTracingModule::end_sync()
     /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
 
     if (!sync_acceleration_structure()) {
+      fail_upload("failed to build or update scene TLAS");
       return;
     }
 
@@ -7645,8 +7693,9 @@ void PathTracingModule::end_sync()
     if (instances_.is_empty()) {
       instance_buf_[0] = {};
     }
-    if (tlas_masks_dirty) {
-      tlas_->build();
+    if (tlas_masks_dirty && !tlas_->build()) {
+      fail_upload("failed to update TLAS visibility masks");
+      return;
     }
     {
       ScopedTelemetrySample upload_sample(inst_.telemetry, TelemetryStageId::PTSyncUpload);
@@ -9916,7 +9965,10 @@ bool PathTracingModule::fill_pt_shadow_forward_bindings(PTShadowForwardBindings 
   if ((!enabled_ && !scene_only_) || as == nullptr) {
     if (!empty_tlas_) {
       empty_tlas_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEEmptyTLAS"));
-      empty_tlas_->build();
+      if (!empty_tlas_->build()) {
+        empty_tlas_.reset();
+        return false;
+      }
     }
     as = empty_tlas_.get();
   }

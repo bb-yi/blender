@@ -28,7 +28,7 @@ class MTLBottomLevelAS : public BottomLevelAS {
   ~MTLBottomLevelAS() override;
 
   void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
-  void build() override;
+  bool build() override;
 
   id<MTLAccelerationStructure> acceleration_structure() const
   {
@@ -63,7 +63,7 @@ class MTLTopLevelAS : public TopLevelAS {
                           uint8_t mask,
                           uint32_t custom_index) override;
   void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
-  void build() override;
+  bool build() override;
   void bind(int slot) override;
 
   id<MTLAccelerationStructure> acceleration_structure() const

@@ -280,8 +280,8 @@ class PathTracingModule {
     float3 local_min = float3(0.0f);
     float3 local_max = float3(0.0f);
 
-    void upload_triangles(gpu::VertBuf &positions, int triangle_count, bool allow_update);
-    void upload_indexed_triangles(gpu::IndexBuf &indices,
+    bool upload_triangles(gpu::VertBuf &positions, int triangle_count, bool allow_update);
+    bool upload_indexed_triangles(gpu::IndexBuf &indices,
                                   gpu::VertBuf &positions,
                                   int triangle_count,
                                   bool allow_update);
@@ -302,7 +302,7 @@ class PathTracingModule {
   /* Only valid for fresh immutable BLAS inputs within one scene sync. Mesh ownership,
    * materials, attribute streams and transform history stay per GeometryKey. */
   Map<MeshPositionKey, GeometryKey> static_mesh_inputs_;
-  void upload_mesh_geometry(ObjectGeometry &geometry,
+  bool upload_mesh_geometry(ObjectGeometry &geometry,
                             const GeometryKey &key,
                             const Mesh &mesh,
                             double *r_vertices_end);
@@ -587,6 +587,7 @@ class PathTracingModule {
    * buffer uploads) and make viewport orbiting essentially free. Any object transform,
    * geometry, material or light edit bumps the depsgraph count and triggers a full re-sync. */
   uint64_t last_depsgraph_update_ = 0;
+  bool geometry_upload_failed_ = false;
   bool skip_sync_ = false;
   bool incremental_transform_sync_ = false;
   bool incremental_aborted_ = false;
@@ -916,6 +917,8 @@ class PathTracingModule {
   void invalidate_lighting_history();
   bool denoise_enabled() const;
   void retire_gpu_resources_tick();
+  void reject_geometry(ObjectGeometry &geometry);
+  void fail_upload(const char *reason);
   bool sync_acceleration_structure();
   void sync_mesh_lights();
   void update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h);

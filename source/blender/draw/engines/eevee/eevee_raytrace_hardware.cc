@@ -210,6 +210,9 @@ void RayTraceModule::prepare_hardware_material_scene()
   const bool volume_shadows = inst_.volume.use_hardware_shadows();
   if (hardware_shadows && inst_.path_tracing.can_use_pt_hardware_shadows()) {
     inst_.path_tracing.sync_shadow_shells();
+    if (!hardware_shadow_error_.empty()) {
+      return;
+    }
   }
   if (!hardware_shadows && !has_hardware_raycast_ && hardware_material_passes_.is_empty() &&
       !volume_shadows)

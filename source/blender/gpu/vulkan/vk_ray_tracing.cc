@@ -24,9 +24,59 @@ static CLG_LogRef LOG = {"blender.gpu"};
 
 namespace blender::gpu {
 
+/* Publish a handle only after allocation, creation and device-address lookup have succeeded.
+ * The caller owns the backing buffer even when creation fails. */
+static bool create_acceleration_structure(VKBuffer &buffer,
+                                          const VkDeviceSize size,
+                                          const VkAccelerationStructureTypeKHR type,
+                                          const char *name,
+                                          VkAccelerationStructureKHR &r_handle,
+                                          VkDeviceAddress &r_address)
+{
+  VKDevice &device = VKBackend::get().device;
+  if (!buffer.create(size,
+                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                     0,
+                     1.0f,
+                     false,
+                     name))
+  {
+    CLOG_ERROR(&LOG, "Failed to allocate acceleration structure storage for %s", name);
+    return false;
+  }
+  VkAccelerationStructureCreateInfoKHR info = {
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+  info.type = type;
+  info.buffer = buffer.vk_handle();
+  info.size = size;
+  VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+  if (device.functions.vkCreateAccelerationStructureKHR(
+          device.vk_handle(), &info, nullptr, &handle) != VK_SUCCESS ||
+      handle == VK_NULL_HANDLE)
+  {
+    CLOG_ERROR(&LOG, "Failed to create acceleration structure for %s", name);
+    return false;
+  }
+  VkAccelerationStructureDeviceAddressInfoKHR address_info = {
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, handle};
+  const VkDeviceAddress address = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+      device.vk_handle(), &address_info);
+  if (address == 0) {
+    VKDiscardPool::discard_pool_get().discard_acceleration_structure(handle);
+    CLOG_ERROR(&LOG, "Missing acceleration structure address for %s", name);
+    return false;
+  }
+  debug::object_label(handle, name);
+  r_handle = handle;
+  r_address = address;
+  return true;
+}
+
 /* Adding a node takes a render graph reference to the scratch buffer. Callers can drop their
  * own reference immediately for a one-time build, or keep it for repeated refits. */
-static void enqueue_acceleration_structure_build(
+static bool enqueue_acceleration_structure_build(
     render_graph::VKBuildAccelerationStructureNode::CreateInfo &info,
     VKBuffer &scratch,
     const VkDeviceSize size,
@@ -43,13 +93,16 @@ static void enqueue_acceleration_structure_build(
                    false,
                    name,
                    properties.minAccelerationStructureScratchOffsetAlignment);
-    BLI_assert(scratch.is_allocated());
-    BLI_assert(scratch.device_address_get());
+  }
+  if (!scratch.is_allocated() || scratch.device_address_get() == 0) {
+    CLOG_ERROR(&LOG, "Failed to allocate acceleration structure scratch for %s", name);
+    return false;
   }
   info.node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
       scratch.device_address_get();
   info.scratch_buffer = scratch.resource();
   VKContext::get()->render_graph().add_node(info);
+  return true;
 }
 
 /* -------------------------------------------------------------------- */
@@ -168,13 +221,13 @@ void VKTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat, 
   is_dirty_ = true;
 }
 
-void VKTopLevelAS::build()
+bool VKTopLevelAS::build()
 {
   VKDevice &device = VKBackend::get().device;
 
   const bool do_update = vk_acceleration_structure_ != VK_NULL_HANDLE;
   if (do_update && !is_dirty_) {
-    return;
+    return true;
   }
 
   build_acceleration_structure_info_.src_buffers.clear_and_keep_capacity();
@@ -187,7 +240,7 @@ void VKTopLevelAS::build()
       CLOG_ERROR(&LOG,
                  "Cannot add blas to top level acceleration structure as the blas "
                  "doesn't have a device address.");
-      return;
+      return false;
     }
     instance.accelerationStructureReference = blas.vk_device_address();
     build_acceleration_structure_info_.src_acceleration_structures.add(blas.vk_buffer());
@@ -209,6 +262,11 @@ void VKTopLevelAS::build()
         name_get());
   }
 
+  if (!instances_buffer_.is_allocated() || instances_buffer_.device_address_get() == 0) {
+    CLOG_ERROR(&LOG, "Failed to allocate TLAS instance storage for %s", name_get());
+    return false;
+  }
+
   /* Update the instances buffer. */
   if (instances_buffer_size != 0) {
     if (instances_buffer_size < 65536) {
@@ -223,16 +281,13 @@ void VKTopLevelAS::build()
       /* Create a staging buffer otherwise. */
       VKStagingBuffer staging_buffer(instances_buffer_, VKStagingBuffer::Direction::HostToDevice);
       VKBuffer &buffer = staging_buffer.host_buffer_get();
-      if (buffer.is_allocated()) {
+      if (buffer.is_allocated() && buffer.is_mapped()) {
         staging_buffer.host_buffer_get().update_immediately(instances_.data());
         staging_buffer.copy_to_device(context);
       }
       else {
-        buffer_.clear(context, 0u);
-        CLOG_ERROR(
-            &LOG,
-            "Unable to upload data to TLAS buffer via a staging buffer as the staging buffer "
-            "could not be allocated.");
+        CLOG_ERROR(&LOG, "Failed to stage TLAS instances for %s", name_get());
+        return false;
       }
     }
   }
@@ -292,55 +347,31 @@ void VKTopLevelAS::build()
 
   /* update_instance() cannot change the primitive count or geometry layout. Refit in place so
    * the render graph can order the write against the previous frame's ray queries. */
-  if (!do_update) {
-    buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                   VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                   0,
-                   1.0f,
-                   false,
-                   name_get());
-    BLI_assert(buffer_.is_allocated());
-
-    VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
-        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-        nullptr,
-        0,
-        buffer_.vk_handle(),
-        0,
-        vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-        VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-        0};
-    device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
-                                                      &vk_acceleration_structure_create_info,
-                                                      nullptr,
-                                                      &vk_acceleration_structure_);
-    BLI_assert(vk_acceleration_structure_ != VK_NULL_HANDLE);
-    debug::object_label(vk_acceleration_structure_, name_get());
-
-    BLI_assert(vk_device_address_ == 0);
-    VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
-        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-        nullptr,
-        vk_acceleration_structure_,
-    };
-    vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
-        device.vk_handle(), &vk_acceleration_structure_device_address_info);
-    BLI_assert(vk_device_address_ != 0);
+  if (!do_update &&
+      !create_acceleration_structure(buffer_,
+                                     vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                                     VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                     name_get(),
+                                     vk_acceleration_structure_,
+                                     vk_device_address_))
+  {
+    return false;
   }
 
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
   VKBuffer scratch;
-  enqueue_acceleration_structure_build(
-      build_acceleration_structure_info_,
-      scratch,
-      do_update ? vk_acceleration_structure_build_sizes_info.updateScratchSize :
-                  vk_acceleration_structure_build_sizes_info.buildScratchSize,
-      name_get());
+  const VkDeviceSize scratch_size = do_update ?
+                                        vk_acceleration_structure_build_sizes_info.updateScratchSize :
+                                        vk_acceleration_structure_build_sizes_info.buildScratchSize;
+  if (!enqueue_acceleration_structure_build(
+          build_acceleration_structure_info_, scratch, scratch_size, name_get()))
+  {
+    return false;
+  }
   is_dirty_ = false;
+  return true;
 }
 
 void VKTopLevelAS::bind(int slot)
@@ -408,6 +439,7 @@ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the number of "
                "geometries is larger than the GPU can handle.");
+    geometry_rejected_ = true;
     return;
   }
 
@@ -420,12 +452,14 @@ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the vertex buffer "
                "doesn't have a device address. This could be an out of memory issue.");
+    geometry_rejected_ = true;
     return;
   }
   if (!index_buffer.has_device_address()) {
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the index buffer "
                "doesn't have a device address. This could be an out of memory issue.");
+    geometry_rejected_ = true;
     return;
   }
   const VkFormat vertex_format = vertex_buffer.to_vk_format();
@@ -433,6 +467,7 @@ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the format of the "
                "vertex buffer cannot be determined.");
+    geometry_rejected_ = true;
     return;
   }
 
@@ -480,6 +515,7 @@ void VKBottomLevelAS::add_geometry(VertBuf &vertex_buffer_, const bool allow_upd
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the number of "
                "geometries is larger than the GPU can handle.");
+    geometry_rejected_ = true;
     return;
   }
 
@@ -487,12 +523,14 @@ void VKBottomLevelAS::add_geometry(VertBuf &vertex_buffer_, const bool allow_upd
   vertex_buffer.ensure_updated();
 
   if (vertex_buffer.vertex_len < 3) {
+    geometry_rejected_ = true;
     return;
   }
   if (!vertex_buffer.has_device_address()) {
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the vertex buffer "
                "doesn't have a device address. This could be an out of memory issue.");
+    geometry_rejected_ = true;
     return;
   }
   const VkFormat vertex_format = vertex_buffer.to_vk_format();
@@ -500,6 +538,7 @@ void VKBottomLevelAS::add_geometry(VertBuf &vertex_buffer_, const bool allow_upd
     CLOG_ERROR(&LOG,
                "Cannot add geometry to bottom level acceleration structure as the format of the "
                "vertex buffer cannot be determined.");
+    geometry_rejected_ = true;
     return;
   }
 
@@ -527,9 +566,12 @@ void VKBottomLevelAS::add_geometry(VertBuf &vertex_buffer_, const bool allow_upd
   build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
 }
 
-void VKBottomLevelAS::build()
+bool VKBottomLevelAS::build()
 {
   BLI_assert(vk_acceleration_structure_ == VK_NULL_HANDLE);
+  if (geometry_rejected_ || max_primitive_count_per_geometry_.is_empty()) {
+    return false;
+  }
   VKDevice &device = VKBackend::get().device;
 
   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
@@ -575,42 +617,16 @@ void VKBottomLevelAS::build()
       max_primitive_count_per_geometry_.data(),
       &vk_acceleration_structure_build_sizes_info);
 
-  /* Allocate acceleration structure + backing buffer */
-  buffer_->create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                  VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                  0,
-                  1.0f,
-                  false,
-                  name_get());
-  BLI_assert(buffer_->is_allocated());
-
-  VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
-      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-      nullptr,
-      0,
-      buffer_->vk_handle(),
-      0,
-      vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
-      VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-      0};
-  device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
-                                                    &vk_acceleration_structure_create_info,
-                                                    nullptr,
-                                                    &vk_acceleration_structure_);
-  BLI_assert(vk_acceleration_structure_ != VK_NULL_HANDLE);
-  debug::object_label(vk_acceleration_structure_, name_get());
-
-  BLI_assert(vk_device_address_ == 0);
-  VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
-      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-      nullptr,
-      vk_acceleration_structure_,
-  };
-  vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
-      device.vk_handle(), &vk_acceleration_structure_device_address_info);
-  BLI_assert(vk_device_address_ != 0);
+  VkDeviceAddress address = 0;
+  if (!create_acceleration_structure(*buffer_,
+                                     vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                                     VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                     name_get(),
+                                     vk_acceleration_structure_,
+                                     address))
+  {
+    return false;
+  }
 
   update_scratch_size_ = vk_acceleration_structure_build_sizes_info.updateScratchSize;
   node_data.vk_acceleration_structure_build_geometry_info.mode =
@@ -620,16 +636,23 @@ void VKBottomLevelAS::build()
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
   VKBuffer scratch;
-  enqueue_acceleration_structure_build(build_acceleration_structure_info_,
-                                       scratch,
-                                       vk_acceleration_structure_build_sizes_info.buildScratchSize,
-                                       name_get());
+  if (!enqueue_acceleration_structure_build(
+          build_acceleration_structure_info_,
+          scratch,
+          vk_acceleration_structure_build_sizes_info.buildScratchSize,
+          name_get()))
+  {
+    return false;
+  }
+  /* A pending Workbench TLAS still holds the BLAS pointer if extraction fails. */
+  vk_device_address_ = address;
+  return true;
 }
 
-void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
+bool VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
 {
   if (vk_acceleration_structure_ == VK_NULL_HANDLE || !allow_update_) {
-    return;
+    return false;
   }
 
   VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
@@ -637,13 +660,13 @@ void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
   index_buffer.ensure_updated();
   vertex_buffer.ensure_updated();
   if (!vertex_buffer.has_device_address() || !index_buffer.has_device_address()) {
-    return;
+    return false;
   }
 
   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
       build_acceleration_structure_info_.node_data;
   if (node_data.vk_acceleration_structure_geometries.is_empty()) {
-    return;
+    return false;
   }
 
   node_data.vk_acceleration_structure_geometries[0]
@@ -662,26 +685,26 @@ void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
-  enqueue_acceleration_structure_build(
+  return enqueue_acceleration_structure_build(
       build_acceleration_structure_info_, update_scratch_, update_scratch_size_, name_get());
 }
 
-void VKBottomLevelAS::update(VertBuf &vertex_buffer_)
+bool VKBottomLevelAS::update(VertBuf &vertex_buffer_)
 {
   if (vk_acceleration_structure_ == VK_NULL_HANDLE || !allow_update_) {
-    return;
+    return false;
   }
 
   VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
   vertex_buffer.ensure_updated();
   if (!vertex_buffer.has_device_address()) {
-    return;
+    return false;
   }
 
   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
       build_acceleration_structure_info_.node_data;
   if (node_data.vk_acceleration_structure_geometries.is_empty()) {
-    return;
+    return false;
   }
 
   VkAccelerationStructureGeometryTrianglesDataKHR &triangles =
@@ -700,7 +723,7 @@ void VKBottomLevelAS::update(VertBuf &vertex_buffer_)
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_->resource();
-  enqueue_acceleration_structure_build(
+  return enqueue_acceleration_structure_build(
       build_acceleration_structure_info_, update_scratch_, update_scratch_size_, name_get());
 }
 

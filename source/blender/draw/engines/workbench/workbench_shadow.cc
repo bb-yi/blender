@@ -412,7 +412,11 @@ void ShadowPass::object_sync(SceneState &scene_state,
     if (needs_rt_update_) {
       if (blender::gpu::BottomLevelAS *blas = DRW_cache_object_surface_blas_get(ob)) {
         for (int i : IndexRange(ob_ref.instances_count())) {
-          shadow_as_->add_instance(*blas, ob_ref.object_to_world(i));
+          if (shadow_as_->add_instance(*blas, ob_ref.object_to_world(i)).id < 0) {
+            enabled_ = false;
+            shadow_as_.reset();
+            return;
+          }
         }
       }
     }
@@ -459,8 +463,9 @@ void ShadowPass::object_sync(SceneState &scene_state,
 
 void ShadowPass::end_sync()
 {
-  if (use_raytracing_) {
-    shadow_as_->build();
+  if (use_raytracing_ && shadow_as_ && !shadow_as_->build()) {
+    enabled_ = false;
+    shadow_as_.reset();
   }
 }
 

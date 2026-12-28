@@ -86,11 +86,11 @@ void MTLBottomLevelAS::add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buff
   [geometry_ addObject:geo];
 }
 
-void MTLBottomLevelAS::build()
+bool MTLBottomLevelAS::build()
 {
   /* Leave the structure nil without geometry, top level structures skip it. */
   if (geometry_ == nil) {
-    return;
+    return true;
   }
 
   @autoreleasepool {
@@ -123,6 +123,7 @@ void MTLBottomLevelAS::build()
 
     scratch->free();
   }
+  return acceleration_structure_ != nil;
 }
 
 /** \} */
@@ -178,10 +179,10 @@ void MTLTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat,
   is_dirty_ = true;
 }
 
-void MTLTopLevelAS::build()
+bool MTLTopLevelAS::build()
 {
   if (acceleration_structure_ != nil && !is_dirty_) {
-    return;
+    return true;
   }
 
   @autoreleasepool {
@@ -279,6 +280,7 @@ void MTLTopLevelAS::build()
 
   needs_rebuild_ = false;
   is_dirty_ = false;
+  return acceleration_structure_ != nil;
 }
 
 void MTLTopLevelAS::bind(int slot)
