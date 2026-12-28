@@ -2248,6 +2248,15 @@ float pt_bounded_vndf_pdf(float ndotv, float ndoth, float alpha2)
   return pt_ggx_dist(ndoth, alpha2) / max(2.0f * (k * ndotv + len_t), 1e-4f);
 }
 
+/* The marginal PDF, path sampler and reconnection all choose lobes from the same
+ * unattenuated albedo. The metallic and transmission fractions are already in diff_col. */
+float pt_bounce_diffuse_probability(float3 diff_col, float3 f0, float alpha, float ndotv)
+{
+  float l_diff = pt_luma(diff_col);
+  float l_spec = pt_luma(pt_approx_spec_integral_ggx(f0, alpha, ndotv));
+  return (l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f;
+}
+
 float pt_eval_bsdf_pdf(float3 n,
                        float3 wo,
                        float3 wi,
@@ -2262,9 +2271,7 @@ float pt_eval_bsdf_pdf(float3 n,
   }
   float ndotv = max(dot(n, wo), 1e-4f);
   float alpha = sqrt(max(alpha2, 1e-8f));
-  float l_diff = pt_luma(diff_col);
-  float l_spec = pt_luma(pt_approx_spec_integral_ggx(f0, alpha, ndotv));
-  float diff_p = (l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f;
+  float diff_p = pt_bounce_diffuse_probability(diff_col, f0, alpha, ndotv);
   float pdf_d = ndotl * PT_INV_PI;
   float3 hv = pt_safe_normalize(wi + wo, n);
   float ndoth = saturate(dot(n, hv));
@@ -4679,6 +4686,41 @@ float3 pt_refract_below_surface(float3 dir, float3 normal, float3 off_n, float e
   return transmitted;
 }
 
+/* The cosine-sampled diffuse lobe including directional albedo and rough diffuse.
+ * Proposal probability and layer selection belong to the sampler, not this response. */
+float3 pt_bounce_diffuse_weight(PtHitSurface s,
+                                float3 wo,
+                                float3 wi,
+                                float alpha,
+                                float ndotv,
+                                float ndotl,
+                                float diff_rough)
+{
+  const bool cycles_align = pt_cycles_aligned();
+  float3 diff_e = s.diff_col;
+  if (cycles_align && pt_max3(s.f0) > 1e-5f) {
+    diff_e *= saturate(float3(1.0f, 1.0f, 1.0f) - pt_approx_spec_integral_ggx(s.f0, alpha, ndotv));
+  }
+  if (diff_rough > 1e-3f) {
+    if (cycles_align) {
+      diff_e *= pt_oren_nayar_ratio(wi, wo, s.n, diff_rough, s.diff_col);
+    }
+    else {
+      float3 hv = pt_safe_normalize(wi + wo, s.n);
+      float vdoth = saturate(dot(wo, hv));
+      float fd90 = lerp(0.0f, 0.5f, diff_rough) + 2.0f * vdoth * vdoth * diff_rough;
+      float fwi_x = saturate(1.0f - ndotv);
+      float fwo_x = saturate(1.0f - ndotl);
+      float fwi_x2 = fwi_x * fwi_x;
+      float fwo_x2 = fwo_x * fwo_x;
+      float fwi = 1.0f + (fd90 - 1.0f) * (fwi_x2 * fwi_x2 * fwi_x);
+      float fwo = 1.0f + (fd90 - 1.0f) * (fwo_x2 * fwo_x2 * fwo_x);
+      diff_e *= fwi * fwo * lerp(1.0f, 1.0f / 1.51f, diff_rough);
+    }
+  }
+  return diff_e;
+}
+
 /* 全管线唯一的 BSDF 采样入口（修材质沸腾/火萤虫只改这里） */
 void pt_sample_surface_bsdf(PtHitSurface s,
                             float3 wo,
@@ -4878,9 +4920,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
     return;
   }
 
-  float l_diff = pt_luma(s.diff_col);
-  float l_spec = pt_luma(pt_approx_spec_integral_ggx(s.f0, alpha, ndotv));
-  float diff_p = (s.metal > 0.99f) ? 0.0f : ((l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f);
+  float diff_p = pt_bounce_diffuse_probability(s.diff_col, s.f0, alpha, ndotv);
 
   if (rng.next() >= diff_p) {
     float spec_w_scale = 1.0f;
@@ -4915,29 +4955,9 @@ void pt_sample_surface_bsdf(PtHitSurface s,
     bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), s.n);
     float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
     bs.diffuse = true;
-    float3 diff_e = s.diff_col * layer_survive_inv;
-    if (cycles_align && pt_max3(s.f0) > 1e-5f) {
-      diff_e *= saturate(float3(1.0f, 1.0f, 1.0f) - pt_approx_spec_integral_ggx(s.f0, alpha, ndotv));
-    }
     float diff_rough = enable_extended_lobes ? clamp(s.mat.emission.w, 0.0f, 1.0f) : 0.0f;
-    if (diff_rough > 1e-3f) {
-      if (cycles_align) {
-        diff_e *= pt_oren_nayar_ratio(bs.next_dir, wo, s.n, diff_rough, s.diff_col);
-      }
-      else {
-        float3 hv = pt_safe_normalize(bs.next_dir + wo, s.n);
-        float vdoth = saturate(dot(wo, hv));
-        float fd90 = lerp(0.0f, 0.5f, diff_rough) + 2.0f * vdoth * vdoth * diff_rough;
-        float fwi_x = saturate(1.0f - ndotv);
-        float fwo_x = saturate(1.0f - ndotl);
-        float fwi_x2 = fwi_x * fwi_x;
-        float fwo_x2 = fwo_x * fwo_x;
-        float fwi = 1.0f + (fd90 - 1.0f) * (fwi_x2 * fwi_x2 * fwi_x);
-        float fwo = 1.0f + (fd90 - 1.0f) * (fwo_x2 * fwo_x2 * fwo_x);
-        diff_e *= fwi * fwo * lerp(1.0f, 1.0f / 1.51f, diff_rough);
-      }
-    }
-    bs.step_w = diff_e / max(diff_p, 1e-3f);
+    float3 diffuse = pt_bounce_diffuse_weight(s, wo, bs.next_dir, alpha, ndotv, ndotl, diff_rough);
+    bs.step_w = diffuse * layer_survive_inv / max(diff_p, 1e-3f);
     bs.scatter_pdf = ndotl * PT_INV_PI;
     bs.lobe_pdf = max(diff_p * ndotl * PT_INV_PI, 1e-6f);
     bs.lobe_alpha2 = 0.9606f;

@@ -120,14 +120,14 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
         float rp_a = rp_r * rp_r;
         float rp_a2 = rp_a * rp_a;
         float3 ms_p = pt_multi_scatter_specular(rp_a, ndotv_p, ps.f0);
-        float3 es_p = saturate(pt_approx_spec_integral_ggx(ps.f0, rp_a, ndotv_p) * ms_p);
-        float3 df_p = ps.diff_col * saturate(float3(1.0f, 1.0f, 1.0f) - es_p);
+        float3 df_p = pt_bounce_diffuse_weight(
+            ps, -rp_dir, to_x1, rp_a, ndotv_p, ndotl_p, saturate(ps.mat.emission.w));
         float3 hv_p = pt_safe_normalize(to_x1 - rp_dir, ps.n);
         float3 sp_p = ms_p * pt_fresnel_schlick(ps.f0, saturate(dot(-rp_dir, hv_p))) *
                       (pt_ggx_dist(saturate(dot(ps.n, hv_p)), rp_a2) *
                        pt_smith_g1(ndotv_p, rp_a2) * pt_smith_g2_over_g1(ndotv_p, ndotl_p, rp_a2) /
                        max(4.0f * ndotl_p * ndotv_p, 1e-4f));
-        float pdf_p = pt_eval_bsdf_pdf(ps.n, -rp_dir, to_x1, df_p, ps.f0, rp_a2);
+        float pdf_p = pt_eval_bsdf_pdf(ps.n, -rp_dir, to_x1, ps.diff_col, ps.f0, rp_a2);
         if (pdf_p <= 1e-6f) {
           break;
         }
@@ -219,8 +219,16 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float a1 = r1 * r1;
   float a1_2 = a1 * a1;
   float3 ms1 = pt_multi_scatter_specular(a1, ndotv1, s1.f0);
-  float3 espec1 = saturate(pt_approx_spec_integral_ggx(s1.f0, a1, ndotv1) * ms1);
-  float3 diff1 = s1.diff_col * saturate(float3(1.0f, 1.0f, 1.0f) - espec1);
+  float3 diff1;
+  if (k_is_dm1 && is_nee_p) {
+    /* Invert the same combined closure used to encode incident direct light. */
+    float3 espec1 = saturate(pt_approx_spec_integral_ggx(s1.f0, a1, ndotv1) * ms1);
+    diff1 = s1.diff_col * (float3(1.0f) - espec1);
+  }
+  else {
+    diff1 = pt_bounce_diffuse_weight(
+        s1, wo1, rc_wi, a1, ndotv1, ndotl1, saturate(s1.mat.emission.w));
+  }
 
   float3 hv1 = pt_safe_normalize(rc_wi + wo1, s1.n);
   float ndoth1 = saturate(dot(s1.n, hv1));
@@ -230,9 +238,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float3 spec_brdf1 = ms1 * pt_fresnel_schlick(s1.f0, vdoth1) * (D1 * G1 / max(4.0f * ndotl1 * ndotv1, 1e-4f));
   float3 diff_brdf1 = diff1 * PT_INV_PI;
 
-  float l_diff = pt_luma(s1.diff_col);
-  float l_spec = pt_luma(pt_approx_spec_integral_ggx(s1.f0, a1, ndotv1));
-  float p_diff = (s1.metal > 0.99f) ? 0.0f : ((l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f);
+  float p_diff = pt_bounce_diffuse_probability(s1.diff_col, s1.f0, a1, ndotv1);
   float pdf_diff1 = ndotl1 * PT_INV_PI;
   float pdf_spec1 = pt_bounded_vndf_pdf(ndotv1, ndoth1, a1_2);
   float pdf1_marg = p_diff * pdf_diff1 + (1.0f - p_diff) * pdf_spec1;
