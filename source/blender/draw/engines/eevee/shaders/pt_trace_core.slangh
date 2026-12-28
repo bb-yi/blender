@@ -4668,6 +4668,25 @@ bool pt_hair_side(float radial_roughness, float ior, float weight, float cos_the
   return transmit;
 }
 
+/* Shading normals can bend rays through the wrong side of the geometric surface.
+ * Use the same hemisphere for transport and the virtual receiver used by denoising. */
+float3 pt_reflect_above_surface(float3 dir, float3 normal, float3 off_n)
+{
+  const float3 reflected = reflect(dir, normal);
+  return dot(off_n, reflected) <= 0.0f ? reflect(dir, off_n) : reflected;
+}
+
+float3 pt_refract_below_surface(float3 dir, float3 normal, float3 off_n, float eta)
+{
+  const float3 transmitted = refract(dir, normal, eta);
+  const float side = dot(off_n, transmitted);
+  /* Preserve the zero vector that signals total internal reflection. */
+  if (side > -1e-4f && dot(transmitted, transmitted) >= 1e-4f) {
+    return pt_safe_normalize(transmitted - off_n * (side + 1e-3f), -off_n);
+  }
+  return transmitted;
+}
+
 /* 全管线唯一的 BSDF 采样入口（修材质沸腾/火萤虫只改这里） */
 void pt_sample_surface_bsdf(PtHitSurface s,
                             float3 wo,
@@ -4740,10 +4759,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
     if (dot(wo, hv) <= 0.0f) {
       hv = s.off_n;
     }
-    bs.next_dir = reflect(dir, hv);
-    if (dot(s.off_n, bs.next_dir) <= 0.0f) {
-      bs.next_dir = reflect(dir, s.off_n);
-    }
+    bs.next_dir = pt_reflect_above_surface(dir, hv, s.off_n);
     float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
     float fc = pt_fresnel_dielectric(1.0f / max(coat_ior, 1.001f), saturate(dot(wo, hv)));
     float g_c = (coat_r < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, coat_a2);
@@ -4832,10 +4848,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
       p_refl = clamp(pt_luma(film_r), 0.02f, 0.98f);
     }
     if (rng.next() < p_refl) {
-      bs.next_dir = reflect(dir, hv);
-      if (dot(s.off_n, bs.next_dir) <= 0.0f) {
-        bs.next_dir = reflect(dir, s.off_n);
-      }
+      bs.next_dir = pt_reflect_above_surface(dir, hv, s.off_n);
       bs.step_w = (has_dielectric_film ? (film_r / p_refl) : float3(1.0f)) * disp_w * layer_survive_inv;
     }
     else {
@@ -4848,21 +4861,14 @@ void pt_sample_surface_bsdf(PtHitSurface s,
                           dir;
       }
       else {
-        bs.next_dir = no_bend ? dir : refract(dir, hv, eta_r);
+        bs.next_dir = no_bend ? dir : pt_refract_below_surface(dir, hv, s.off_n, eta_r);
       }
       if (dot(bs.next_dir, bs.next_dir) < 1e-4f) {
-        bs.next_dir = reflect(dir, hv);
-        if (dot(s.off_n, bs.next_dir) <= 0.0f) {
-          bs.next_dir = reflect(dir, s.off_n);
-        }
+        bs.next_dir = pt_reflect_above_surface(dir, hv, s.off_n);
         bs.step_w = (has_dielectric_film ? ((1.0f - film_r) / max(1.0f - p_refl, 1e-3f)) : float3(1.0f)) *
                     disp_w * layer_survive_inv;
       }
       else {
-        if (!no_bend && dot(s.off_n, bs.next_dir) > -1e-4f) {
-          bs.next_dir = pt_safe_normalize(
-              bs.next_dir - s.off_n * (dot(s.off_n, bs.next_dir) + 1e-3f), -s.off_n);
-        }
         bs.did_refract = true;
         bs.step_w = s.base_col *
                     (has_dielectric_film ? ((1.0f - film_r) / max(1.0f - p_refl, 1e-3f)) : float3(1.0f)) *
@@ -4896,10 +4902,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
     if (dot(wo, hv) <= 0.0f) {
       hv = s.off_n;
     }
-    bs.next_dir = reflect(dir, hv);
-    if (dot(s.off_n, bs.next_dir) <= 0.0f) {
-      bs.next_dir = reflect(dir, s.off_n);
-    }
+    bs.next_dir = pt_reflect_above_surface(dir, hv, s.off_n);
     float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
     float vdoth = saturate(dot(wo, hv));
     float g2 = (s.rough < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, alpha2);
@@ -4957,6 +4960,17 @@ bool pt_ray_skips_material(uint ray_mask, uint flags)
          (ray_mask == PT_RAY_TRANSMISSION && (flags & PT_MAT_FLAG_TRANSPARENT_TRANSMISSION) != 0u);
 }
 
+bool pt_skip_nested_interface(PtHitSurface s, inout PtInteriorList interior, inout uint rejected)
+{
+  if (s.thin_walled || (s.mat.flags & PT_MAT_FLAG_HAS_TRANSMISSION) == 0u ||
+      rejected >= 4u || interior.is_true_intersection(s.nested_prio)) {
+    return false;
+  }
+  rejected++;
+  interior.handle_intersection(s.mid, s.nested_prio, s.front_face);
+  return true;
+}
+
 uint pt_bsdf_ray_mask(PtBsdfSample bs)
 {
   return bs.diffuse ? PT_RAY_DIFFUSE : (bs.did_refract ? PT_RAY_TRANSMISSION : PT_RAY_GLOSSY);
@@ -5010,6 +5024,10 @@ void pt_integrate_bounce_volume(float3 orig,
   radiance += pt_clamp_luma(throughput * inscatter, cap);
   throughput *= tr;
 }
+
+/* The transmission guide must be able to reach the receiver after the same
+ * number of glass crossings as the path that provides its radiance. */
+static const uint PT_GLASS_BONUS = 10u;
 
 float3 pt_trace_path(float3 orig,
                      float3 dir,
@@ -5176,11 +5194,7 @@ float3 pt_trace_path(float3 orig,
       orig = s.hp + dir * s.eps;
       continue;
     }
-    if (!s.thin_walled && (s.mat.flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
-        rejected_hits < 4u && !interior_list.is_true_intersection(s.nested_prio))
-    {
-      rejected_hits++;
-      interior_list.handle_intersection(s.mid, s.nested_prio, s.front_face);
+    if (pt_skip_nested_interface(s, interior_list, rejected_hits)) {
       orig = s.hp - s.off_n * s.eps;
       continue;
     }
@@ -5502,7 +5516,7 @@ float3 pt_trace_path(float3 orig,
       }
       diff_bounces++;
     }
-    if (bs.did_refract && glass_bonus < 10u) {
+    if (bs.did_refract && glass_bonus < PT_GLASS_BONUS) {
       glass_bonus++;
     }
     else {
@@ -6605,26 +6619,18 @@ void pt_trace_pixel(uint2 px, uint2 res)
     float ior_c = pt_eval_dispersion_ior(
         ior, prim_thin ? 0.0f : prim_disp, 0.0f, rng.next(), prim_hero_wl, disp_w);
     bool prim_no_bend = prim_thin || (ior_c <= 1.001f);
-    float3 refr_d = prim_no_bend ? ray_in : refract(ray_in, hv, 1.0f / ior_c);
+    float3 refr_d = prim_no_bend ? ray_in :
+                                   pt_refract_below_surface(ray_in, hv, prim_off_n, 1.0f / ior_c);
     float3 next_o = hit_p - prim_off_n * eps;
     PtInteriorList t_ilist = PtInteriorList::empty();
     bool is_prim_tir = false;
     if (dot(refr_d, refr_d) < 1e-4f) {
       is_prim_tir = true;
-      refr_d = reflect(ray_in, hv);
-      if (dot(prim_off_n, refr_d) <= 0.0f) {
-        refr_d = reflect(ray_in, prim_off_n);
-      }
+      refr_d = pt_reflect_above_surface(ray_in, hv, prim_off_n);
       next_o = hit_p + prim_off_n * eps;
     }
-    else {
-      if (!prim_no_bend && dot(prim_off_n, refr_d) > -1e-4f) {
-        refr_d = pt_safe_normalize(
-            refr_d - prim_off_n * (dot(prim_off_n, refr_d) + 1e-3f), -prim_off_n);
-      }
-      if (!prim_thin && has_prim_mat) {
-        t_ilist.handle_intersection(prim_mid, prim_prio, true);
-      }
+    else if (!prim_thin && has_prim_mat) {
+      t_ilist.handle_intersection(prim_mid, prim_prio, true);
     }
 
     float cos_prim = saturate(dot(wo, hv));
@@ -6638,6 +6644,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     PtRayCone rc = base_cone;
     rc.expand_from_pdf(roughness < 0.04f ? 0.0f : (1.0f / max(r_t * r_t, 1e-3f)));
     float3 refr_dir_n = pt_safe_normalize(refr_d, ray_in);
+    const uint transmission_mask = is_prim_tir ? PT_RAY_GLOSSY : PT_RAY_TRANSMISSION;
 
     /* 沿折射射线预探测首个非 Delta 虚像表面或天空，提供 DLSS-RR 主导层引导与运动矢量 */
     float3 t_n = n;
@@ -6655,10 +6662,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float3 probe_o = next_o;
       float3 probe_d = refr_dir_n;
       PtInteriorList probe_il = t_ilist;
+      PtRayCone probe_cone = rc;
+      uint probe_mask = transmission_mask;
+      uint probe_rejected = 0u;
       float3x3 xform_t = pt_rotate_from_to(probe_d, ray_in);
-      for (int step = 0; step < 6; step++) {
-        PtHit th = pt_trace_ray_ser(scene_as, 0u, is_prim_tir ? PT_RAY_GLOSSY : PT_RAY_TRANSMISSION,
-                                    probe_o, 1e-4f, probe_d, 1.0e20f, false, 2u);
+      /* Cutouts and rejected nested hits do not consume a glass crossing. */
+      [loop] for (uint step = 0u, skipped = 0u; step <= PT_GLASS_BONUS && skipped < 32u;) {
+        PtHit th = pt_trace_ray_ser(
+            scene_as, 0u, probe_mask, probe_o, 1e-4f, probe_d, 1.0e20f, false, probe_mask >> 4u);
         if (!th.hit) {
           float3 sky_bg = pt_eval_world(probe_d) * trans_col;
           t_hit_bg = true;
@@ -6673,15 +6684,18 @@ void pt_trace_pixel(uint2 px, uint2 res)
           break;
         }
         probe_dist += th.t;
+        probe_cone.propagate(th.t);
         PtHitSurface ts;
-        if (!pt_decode_hit_surface(th, probe_o, probe_d, rc.width, false, ts)) {
+        if (!pt_decode_hit_surface(th, probe_o, probe_d, probe_cone.width, false, ts)) {
           break;
         }
+        const bool skip_material = pt_ray_skips_material(probe_mask, ts.mat.flags);
+        if (skip_material || (ts.unlit ? pt_max3(ts.transmittance) > 0.5f : ts.alpha_op < 0.5f)) {
+          probe_o = ts.hp + (ts.unlit && !skip_material ? -ts.off_n : probe_d) * ts.eps;
+          skipped++;
+          continue;
+        }
         if (ts.unlit) {
-          if (pt_max3(ts.transmittance) > 0.5f) {
-            probe_o = ts.hp - ts.off_n * ts.eps;
-            continue;
-          }
           t_hit_bg = true;
           t_hit_surface = true;
           t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
@@ -6694,35 +6708,36 @@ void pt_trace_pixel(uint2 px, uint2 res)
           t_prev_virt_wp = t_virt_wp + mul(xform_t, prev_thp - ts.hp);
           break;
         }
-        if (ts.alpha_op < 0.5f) {
+        if (pt_skip_nested_interface(ts, probe_il, probe_rejected)) {
           probe_o = ts.hp - ts.off_n * ts.eps;
           continue;
         }
         if (ts.trans > 0.25f && ts.rough < 0.12f) {
           if (!ts.thin_walled) {
-            if (!probe_il.is_true_intersection(ts.nested_prio)) {
-              probe_il.handle_intersection(ts.mid, ts.nested_prio, ts.front_face);
-              probe_o = ts.hp - ts.off_n * ts.eps;
-              continue;
-            }
             t_lens_path = true;
             float ext = probe_il.compute_outside_ior(ts.mid, ts.front_face);
             float eta = ts.front_face ? (ext / max(ts.ior, 1.0f)) : (max(ts.ior, 1.0f) / ext);
-            float3 nd = (abs(ts.ior - ext) <= 1e-3f) ? probe_d :
-                                                       refract(probe_d, ts.n, eta);
+            const float3 probe_n = dot(probe_d, ts.n) < 0.0f ? ts.n : ts.off_n;
+            const float3 nd = (abs(ts.ior - ext) <= 1e-3f) ?
+                                  probe_d :
+                                  pt_refract_below_surface(probe_d, probe_n, ts.off_n, eta);
             if (dot(nd, nd) < 1e-4f) {
-              probe_d = reflect(probe_d, ts.n);
+              probe_mask = PT_RAY_GLOSSY;
+              probe_d = pt_reflect_above_surface(probe_d, probe_n, ts.off_n);
               probe_o = ts.hp + ts.off_n * ts.eps;
             }
             else {
               probe_il.handle_intersection(ts.mid, ts.nested_prio, ts.front_face);
+              probe_mask = PT_RAY_TRANSMISSION;
               probe_d = pt_safe_normalize(nd, probe_d);
               probe_o = ts.hp - ts.off_n * ts.eps;
             }
           }
           else {
+            probe_mask = PT_RAY_TRANSMISSION;
             probe_o = ts.hp + probe_d * ts.eps;
           }
+          step++;
           xform_t = pt_rotate_from_to(probe_d, ray_in);
           continue;
         }
@@ -6760,7 +6775,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     spec_delta[0] = true;
     spec_pdf[0] = 0.0f;
     spec_rough[0] = 0.0f;
-    spec_mask[0] = is_prim_tir ? PT_RAY_GLOSSY : PT_RAY_TRANSMISSION;
+    spec_mask[0] = transmission_mask;
     spec_hero_wl[0] = prim_hero_wl;
     spec_cone[0] = rc;
     spec_ilist0 = t_ilist;
@@ -6774,10 +6789,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (pt_max3(spec_col) > 1e-4f || prim_has_dielectric_film) {
       float a = r_t * r_t;
       float a2 = a * a;
-      float3 wi_s = reflect(ray_in, hv);
-      if (dot(prim_off_n, wi_s) <= 0.0f) {
-        wi_s = reflect(ray_in, prim_off_n);
-      }
+      float3 wi_s = pt_reflect_above_surface(ray_in, hv, prim_off_n);
       float ndotl = max(dot(n, wi_s), 1e-4f);
       float ndotv = max(dot(n, wo), 1e-4f);
       float vdoth_g = saturate(dot(wo, hv));

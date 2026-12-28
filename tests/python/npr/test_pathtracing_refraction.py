@@ -178,6 +178,32 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
 
         normal = guide('normal', 'GUIDE_NORMAL') * 2 - 1
         roughness = guide('roughness', 'GUIDE_ROUGHNESS')
+        # One object has two material slots. A TLAS mask alone cannot hide the left half
+        # from transmission while keeping the right half visible behind the slab.
+        visible = bpy.data.materials.new('Visible card')
+        visible.node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = .24
+        hidden = visible.copy()
+        tree = hidden.node_tree
+        mix = tree.nodes.new('ShaderNodeMixShader')
+        path = tree.nodes.new('ShaderNodeLightPath')
+        tree.links.new(path.outputs['Is Transmission Ray'], mix.inputs[0])
+        tree.links.new(tree.nodes['Principled BSDF'].outputs[0], mix.inputs[1])
+        tree.links.new(tree.nodes.new('ShaderNodeBsdfTransparent').outputs[0], mix.inputs[2])
+        tree.links.new(mix.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+        mesh = bpy.data.meshes.new('Split card')
+        mesh.from_pydata([(x, y, -.6) for y in (-1, 1) for x in (-1.5, 0, 1.5)], [],
+                         [(0, 1, 4, 3), (1, 2, 5, 4)])
+        mesh.materials.append(hidden)
+        mesh.materials.append(visible)
+        mesh.polygons[1].material_index = 1
+        card = bpy.data.objects.new(mesh.name, mesh)
+        self.scene.collection.objects.link(card)
+        eevee.pathtracing_debug_view = 'GUIDE_ROUGHNESS'
+        slots = forward.render('guide_transmission_slots')
+        self.assertEqual(eevee.pathtracing_active_denoiser_backend, 'NRD')
+        np.testing.assert_allclose(slots[56:72, 28:36, :3], .72, atol=.01)
+        np.testing.assert_allclose(slots[56:72, 92:100, :3], .24, atol=.01)
+        card.hide_render = True
         thin = guide('thin', 'SPECULAR_HIT_DISTANCE')
         # Moving only the rear interface preserves the total path at normal incidence.
         slab.location.z, slab.scale.z = -.7, 1.4
