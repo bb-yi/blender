@@ -62,6 +62,27 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
         for sample in (unlit, lit):
             np.testing.assert_allclose(sample[:3], (0, 0.5, 0.5), atol=.02, rtol=0)
 
+    def test_scaled_camera_world_at_alpha_edge(self):
+        self.back.hide_render = True
+        eevee = self.scene.eevee
+        eevee.pathtracing_use_custom_samples = True
+        eevee.pathtracing_render_samples = 1
+        self.scene.world.node_tree.nodes['Background'].inputs['Color'].default_value = (0, 0, 1, 1)
+        panel = forward.forward_plane('Dithered', (0, 1, 0), alpha=.5, z=-1, size=4)
+        panel.active_material.surface_render_method = 'DITHERED'
+        stripe = forward.plane('Opaque', forward.emission_material('Opaque', (1, 0, 0)), z=0, size=4)
+        stripe.scale.x = .45 * self.scene.camera.data.ortho_scale / self.scene.render.resolution_x / 4
+        stripe.rotation_euler.z = .171
+        for scale in ('100', '67', '50'):
+            with self.subTest(scale=scale):
+                eevee.pathtracing_res_scale_mode = scale
+                rgb = forward.render('stripe_' + scale)[8:-8, 8:-8, :3]
+                self.assertGreater(float(rgb[..., 0].max()), .75)
+                # Any filtered mixture of red foreground and cyan background preserves G == B.
+                # A red emission read as the world behind the green filter would produce yellow.
+                red = rgb[rgb[..., 0] > .01]
+                np.testing.assert_allclose(red[:, 1], red[:, 2], atol=.02, rtol=0)
+
     def test_mixed_forward_slots(self):
         # The same two layers must composite identically across and within TLAS instances.
         self.scene.eevee.pathtracing_use_custom_samples = True

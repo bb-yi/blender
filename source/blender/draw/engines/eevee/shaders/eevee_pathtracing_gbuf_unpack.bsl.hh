@@ -595,10 +595,12 @@ struct UnpackResources {
       may_peel = may_peel || (srt.instance_buf[snapped_inst_id].visibility_mask &
                                PT_INST_FLAG_CAMERA_ALPHA) != 0u;
     }
-    if (recovered_trans) {
+    /* At reduced resolution a ray can miss a thin foreground while src_px still
+     * holds that surface. Only an unscaled sky sample guarantees a clean background. */
+    if (recovered_trans && !is_scaled) {
       radiance = sky_or_em;
     }
-    else if (may_peel) {
+    else if (recovered_trans || may_peel) {
       radiance = texelFetch(srt.in_camera_background_tx, src_px, 0).rgb;
     }
   }
