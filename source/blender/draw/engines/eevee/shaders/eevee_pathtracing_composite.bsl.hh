@@ -146,7 +146,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
   const PathTracingAux aux = srt.in_aux_buf[aux_index];
-  const bool is_sc = (aux.emission.w > 0.5f);
+  const bool is_sc = (aux.emission.w > 1.5f);
   const bool alpha_composed = (aux.emission.w < -0.5f);
   const bool film_transp = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
   /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
@@ -155,6 +155,9 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
                                                    PT_DATA_FLAG_RASTER_VOLUME)) ==
                       PT_DATA_FLAG_HAS_VOLUMES;
+  /* A camera medium attenuates only the unoccluded background. Raster volumes
+   * resolve after this pass and already account for their own transparency. */
+  const float camera_tr = volume && film_transp ? saturate(aux.emission.w) : 1.0f;
   const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
   /* An analytically composited foreground can cover an unlit or empty raster sample. */
   if (srt.debug_view < 0.5f && !is_sc && !alpha_composed && (surface || !volume) &&
@@ -193,7 +196,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
     if (!surface && !volume && film_transp) {
       radiance = float3(0.0f);
     }
-    frag_out.color = float4(radiance, primary.a);
+    frag_out.color = float4(radiance, primary.a * camera_tr);
     return;
   }
   const bool force_raw = (srt.raw_only != 0.0f) ||
@@ -205,7 +208,8 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                                       texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
   /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
    * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
-  const float transmittance = texelFetch(srt.primary_tx, texel, 0).a;
+  const float4 primary = texelFetch(srt.primary_tx, texel, 0);
+  const float transmittance = primary.a * camera_tr;
   if (is_dlss_rr && srt.debug_view < 0.5f) {
     float3 dlss_rgb;
     if (force_raw) {
@@ -288,6 +292,10 @@ bool pt_dlss_same_surface(CompositeResources &srt,
           dlss_rgb = float3(0.0f);
         }
       }
+    }
+    if (surface && film_transp) {
+      const float3 camera_emission_tr = aux.diff_factor.rgb;
+      dlss_rgb += pt_safe_linear_rgb(primary.rgb) * camera_emission_tr * srt.use_direct;
     }
     frag_out.color = float4(pt_safe_linear_rgb(dlss_rgb), clamp(transmittance, 0.0f, 1.0f));
     return;

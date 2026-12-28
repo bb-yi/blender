@@ -3518,10 +3518,11 @@ void PathTracingModule::begin_sync()
                                1.0f;
   const float dlss_exp_scale =
       exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f)) * dlss_boost;
-  data_buf_.pt_tuning_f = float4(sharc_scl,
-                                 std::clamp(sharc_rough, 0.0f, 1.0f),
-                                 float(inst_.scene->eevee.pathtracing_debug_view),
-                                 dlss_exp_scale);
+  const char *debug_view_env = std::getenv("EEVEE_PT_DEBUG_VIEW");
+  debug_view_ = debug_view_env ? float(std::atoi(debug_view_env)) :
+                                 float(inst_.scene->eevee.pathtracing_debug_view);
+  data_buf_.pt_tuning_f = float4(
+      sharc_scl, std::clamp(sharc_rough, 0.0f, 1.0f), debug_view_, dlss_exp_scale);
   data_buf_.clamp_direct = max_ff(inst_.scene->eevee.clamp_surface_direct, 0.0f);
   data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 
@@ -8025,11 +8026,7 @@ void PathTracingModule::end_sync()
                            inst_.scene->eevee.pathtracing_channels :
                            15;
   composite_pass_.push_constant("raw_only", denoise_enabled() ? 0.0f : 1.0f);
-  const char *debug_view_env = std::getenv("EEVEE_PT_DEBUG_VIEW");
-  const float debug_view = debug_view_env ? float(std::atoi(debug_view_env)) :
-                                            float(inst_.scene->eevee.pathtracing_debug_view);
-  debug_view_ = debug_view;
-  composite_pass_.push_constant("debug_view", debug_view);
+  composite_pass_.push_constant("debug_view", debug_view_);
   composite_pass_.push_constant(
       "use_direct", (channels & PATHTRACING_EEVEE_CHANNEL_DIRECT) ? 1.0f : 0.0f);
   composite_pass_.push_constant(

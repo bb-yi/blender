@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pathtracing_surface as surface
+from test_pathtracing_m2_sequence_shadow_catcher import render_single_exr
 
 
 ROWS = ('unlit', 'lit_add', 'principled')
@@ -56,6 +57,7 @@ def check(directory):
     scene.render.resolution_x = scene.render.resolution_y = surface.SIZE
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.render.image_settings.color_mode = 'RGBA'
     scene.world = None
     eevee = scene.eevee
     eevee.use_raytracing = True
@@ -84,20 +86,58 @@ def check(directory):
             obj.location.y = row - 1
             panels.append(obj)
 
-    def measure(label):
-        rgb = surface.render(scene, directory / f'{label}.exr', SAMPLES)
+    def measure(label, transmittance=1.0):
+        eevee.taa_render_samples = SAMPLES
+        rgba = render_single_exr(scene, directory / f'{label}.exr')
+        if scene.render.film_transparent:
+            backend = eevee.pathtracing_active_denoiser_backend
+            print('PT_ALPHA_FILM', backend, flush=True)
+            assert backend in ('DLSS-RR', 'NRD'), backend
         width = surface.SIZE // 3
         for row, kind in enumerate(ROWS):
             y = row * width
-            values = [rgb[y + 6:y + width - 6, x + 6:x + width - 6, 0].mean()
-                      for x in range(0, surface.SIZE, width)]
+            cells = np.array([rgba[y + 6:y + width - 6, x + 6:x + width - 6].mean(axis=(0, 1))
+                              for x in range(0, surface.SIZE, width)])
+            values = cells[:, 0]
             print('PT_ALPHA_EMISSION', label, kind, np.round(values, 5), flush=True)
-            np.testing.assert_allclose(values, OPACITIES, atol=0.04, err_msg=f'{label} {kind}')
+            expected = np.array(OPACITIES) * transmittance
+            np.testing.assert_allclose(values, expected, atol=0.04, err_msg=f'{label} {kind}')
+            if scene.render.film_transparent:
+                # Unit red loses the same camera throughput as the missed background samples.
+                alpha = 1 - (1 - np.array(OPACITIES)) * transmittance
+                np.testing.assert_allclose(cells[:, 3], alpha, atol=0.04, err_msg=kind)
+                np.testing.assert_allclose(values, cells[:, 3] + transmittance - 1, atol=0.025, err_msg=kind)
 
     # Rejected raster samples can expose an unlit backing, sky, or a separate lit surface.
     measure('black')
     background.hide_render = True
     measure('sky')
+    scene.render.film_transparent = True
+    eevee.pathtracing_denoiser_backend = 'AUTO'
+    eevee.pathtracing_use_denoise = True
+    measure('transparent')
+
+    # The camera crosses exactly one unit of neutral absorption in front of every panel.
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 2.5))
+    slab = bpy.context.object
+    slab.scale = (4, 4, 1)
+    material = bpy.data.materials.new('Absorber')
+    slab.data.materials.append(material)
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    absorption = tree.nodes.new('ShaderNodeVolumeAbsorption')
+    absorption.inputs['Density'].default_value = 0.45
+    absorption.inputs['Color'].default_value = (0, 0, 0, 1)
+    tree.links.new(absorption.outputs[0], output.inputs['Volume'])
+    previous_volume = eevee.pathtracing_use_volume, eevee.pathtracing_volume_mode
+    eevee.pathtracing_use_volume = True
+    eevee.pathtracing_volume_mode = 'LEGACY_BOX'
+    measure('transparent-absorption', np.exp(-0.45))
+    slab.hide_render = True
+    eevee.pathtracing_use_volume, eevee.pathtracing_volume_mode = previous_volume
+    eevee.pathtracing_use_denoise = False
+    scene.render.film_transparent = False
     background.hide_render = False
     opaque.inputs['Base Color'].default_value = (0.01, 0.01, 0.01, 1)
     measure('diffuse')

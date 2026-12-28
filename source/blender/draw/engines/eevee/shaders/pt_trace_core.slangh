@@ -163,7 +163,7 @@ struct LightRecord {
 };
 
 struct PathTracingAux {
-  float4 diff_factor;
+  float4 diff_factor; /* RGB: NRD demodulation factor or RR camera emission transmittance. */
   float4 spec_factor;
   float4 emission;
   float4 psr_throughput;
@@ -325,6 +325,8 @@ static const uint PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY = (1u << 7u);
 static const uint PT_DATA_FLAG2_NAVIGATING = (1u << 8u);
 static const uint PT_DATA_FLAG2_VOLUMETRIC_SHADOWS = (1u << 9u);
 static const uint PT_DATA_FLAG2_CYCLES_ALIGNMENT = (1u << 10u);
+
+static const uint PT_DATA_FLAG2_HAS_DEFERRED_ALPHA = (1u << 12u);
 
 bool pt_cycles_aligned()
 {
@@ -5414,6 +5416,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float3 cam_pos = pt.camera_pos_pad.xyz;
 
   const bool film_transp_global = (pt.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
+  const bool rr_raster_emission = dlss_rr_mode && film_transp_global && pt.pt_tuning_f.z < 0.5f &&
+                                  (pt.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
   if (pos_t.w < 0.0f) {
     float3 sky = film_transp_global ?
                      float3(0.0f, 0.0f, 0.0f) :
@@ -5471,12 +5475,19 @@ void pt_trace_pixel(uint2 px, uint2 res)
       sky_r = saturate(pt_safe_float(sky_r, 1.0f));
       sky_vz = pt_safe_float(sky_vz, 1.0e10f);
     }
+    /* Transparent Film uses the mean RGB throughput of the camera ray, as in Cycles. */
+    const float4 sky_emission = float4(has_sky_vol ? pt_safe_rgb(sky * sky_v_tr) : float3(0.0f),
+                                       dot(sky_v_tr, float3(1.0f / 3.0f)));
     const bool sub_accum_sky = (pt.sub_sample_params.y > 0.5f);
     const float sub_w_sky = pt.sub_sample_params.x;
     if (sub_accum_sky) {
       if (has_sky_vol) {
-        out_aux_buf[aux_index].emission.rgb = lerp(
-            out_aux_buf[aux_index].emission.rgb, pt_safe_rgb(sky * sky_v_tr), sub_w_sky);
+        out_aux_buf[aux_index].emission = lerp(
+            out_aux_buf[aux_index].emission, sky_emission, sub_w_sky);
+        if (rr_raster_emission) {
+          out_aux_buf[aux_index].diff_factor.rgb = lerp(
+              out_aux_buf[aux_index].diff_factor.rgb, sky_v_tr, sub_w_sky);
+        }
       }
       if (dlss_rr_mode) {
         float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
@@ -5495,9 +5506,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
       return;
     }
     PathTracingAux aux;
-    aux.diff_factor = float4(1.0f, 1.0f, 1.0f, 0.0f);
+    /* At reduced trace resolution a sky sample may also cover a raster surface. */
+    const float3 camera_emission_tr = rr_raster_emission ? sky_v_tr : float3(0.0f);
+    aux.diff_factor = float4(dlss_rr_mode ? camera_emission_tr : float3(1.0f), 0.0f);
     aux.spec_factor = float4(1.0f, 1.0f, 1.0f, 0.0f);
-    aux.emission = float4(has_sky_vol ? pt_safe_rgb(sky * sky_v_tr) : float3(0.0f, 0.0f, 0.0f), 0.0f);
+    aux.emission = sky_emission;
     aux.psr_throughput = float4(1.0f, 1.0f, 1.0f, 0.0f);
     out_aux_buf[aux_index] = aux;
 
@@ -7205,11 +7218,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float mat_id = primary_hair && !psr_replaced ? float(PT_NRD_MATERIAL_STRAND) :
                                                        (spec_only ? 1.0f : 0.0f);
 
+  /* The raster sample already selects camera emission. Keep its transmittance
+   * outside RR so coverage is applied once, without removing PSR radiance. */
+  const float3 camera_emission_tr = rr_raster_emission ? prim_vol_tr : float3(0.0f);
+  const float3 rr_emission = max(emission - em_trans.rgb * camera_emission_tr, float3(0.0f));
   const float3 rr_direct = (psr_replaced ? float3(0.0f) :
-                                          direct_lit * prim_vol_tr * pt.direct_scale) + emission;
+                                          direct_lit * prim_vol_tr * pt.direct_scale) + rr_emission;
   PathTracingAux aux;
   aux.diff_factor = float4(
-      diff_factor,
+      dlss_rr_mode ? camera_emission_tr : diff_factor,
       !eval_sun_shadow && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
@@ -7217,7 +7234,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * segment outside the surface signals so neither NPR nor ReSTIR applies it twice. */
   aux.emission = float4(
       pt_safe_rgb(shared_lighting ? (prim_vol_insc + fg_alpha_accum * prim_vol_tr) : emission),
-      is_shadow_catcher ? 1.0f : (alpha_composed ? -1.0f : 0.0f));
+      is_shadow_catcher ? 2.0f : (alpha_composed ? -1.0f : dot(prim_vol_tr, float3(1.0f / 3.0f))));
   if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
     PtRestirReservoir cur_r = pt_rpte_empty_reservoir();
     if (use_restir_gi && sobol_active) {
@@ -7305,7 +7322,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
   if (sub_accum) {
     PathTracingAux prev_aux = out_aux_buf[aux_index];
     aux.diff_factor = lerp(prev_aux.diff_factor, aux.diff_factor, sub_w);
-    aux.emission = float4(lerp(prev_aux.emission.rgb, aux.emission.rgb, sub_w), aux.emission.w);
+    aux.emission.rgb = lerp(prev_aux.emission.rgb, aux.emission.rgb, sub_w);
+    if (film_transp_global && !is_shadow_catcher && !alpha_composed) {
+      aux.emission.w = lerp(prev_aux.emission.w, aux.emission.w, sub_w);
+    }
     if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
       float3 prev_tr = pt_unpack_unorm10x3(asuint(prev_aux.spec_factor.w));
       float3 cur_tr = pt_unpack_unorm10x3(asuint(aux.spec_factor.w));

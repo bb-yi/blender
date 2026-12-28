@@ -348,9 +348,9 @@ struct [[host_shared]] SharcScratchNode {
 };
 
 struct [[host_shared]] PathTracingAux {
-  float4 diff_factor;
+  float4 diff_factor; /* RGB: NRD demodulation factor or RR camera emission transmittance. */
   float4 spec_factor;
-  float4 emission; /* w: -1 composited foreground, 0 ordinary sample, 1 shadow catcher. */
+  float4 emission; /* w: [0, 1] camera transmittance, -1 composited foreground, 2 shadow catcher. */
   float4 psr_throughput;
 };
 
