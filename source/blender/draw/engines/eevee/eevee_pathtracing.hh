@@ -208,6 +208,8 @@ struct PathTracingHistory {
   uint2 bounce_limits = uint2(0);
   bool shadows_enabled = true;
   uint64_t last_sharc_light_hash = 0;
+  float prev_sharc_scale_eff = 1.0f;
+  float prev_sharc_roughness = 0.35f;
   bool prev_use_dlss_rr = false;
   bool prev_shared_lighting = false;
   bool prev_filter_scatter_sun = false;
@@ -602,7 +604,6 @@ class PathTracingModule {
   bool shadow_pipeline_pending_ = false;
   int synced_incremental_instances_ = 0;
   uint64_t shadow_alpha_cache_sig_ = 0;
-  uint active_sharc_capacity_ = PT_SHARC_CAPACITY;
   Map<draw::ObjectKey, int> object_to_instance_idx_;
   /* Draw reuses a temporary Object and instance lists for duplis. Only ordinary
    * evaluated Object pointers remain valid until end_sync. */
@@ -801,8 +802,6 @@ class PathTracingModule {
   float3 scene_bounds_min_ = float3(1e30f);
   float3 scene_bounds_max_ = float3(-1e30f);
   bool prev_use_sharc_ = false;
-  float prev_sharc_scale_eff_ = 1.0f;
-  float prev_sharc_roughness_ = 0.35f;
   bool taa_history_valid_ = false;
   gpu::DlssRrStatus dlss_rr_status_ = gpu::DlssRrStatus::Unavailable;
   bool denoiser_inputs_pending_ = false;

@@ -8674,15 +8674,12 @@ void PathTracingModule::render(draw::View &view,
       target_sharc_cap <<= 1u;
     }
   }
-  const size_t needed_sharc = size_t(target_sharc_cap);
   auto &sharc_buf = ensure_sharc_buf();
-  if (!sharc_buf_initialized_ || sharc_buf.size() != needed_sharc ||
-      active_sharc_capacity_ != target_sharc_cap)
-  {
-    sharc_buf.resize(needed_sharc);
+  /* A restored allocation carries its own capacity across render instances. */
+  if (!sharc_buf_initialized_ || sharc_buf.size() != target_sharc_cap) {
+    sharc_buf.resize(target_sharc_cap);
     sharc_buf.clear_to_zero();
     sharc_buf_initialized_ = true;
-    active_sharc_capacity_ = target_sharc_cap;
     sharc_reset_pending_ = true;
   }
   if (sharc_scratch_gpu_size_ != 1) {
@@ -8796,15 +8793,15 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.sharc_auto_params.x = auto_sharc_scale_;
   data_buf_.sharc_auto_params.y = env_cdf_active ? 1.0f : 0.0f;
 
-  if ((use_sharc && !prev_use_sharc_) ||
-      (use_sharc && (fabsf(eff_sharc_scale - prev_sharc_scale_eff_) > 1e-4f ||
-                     fabsf(data_buf_.pt_tuning_f.y - prev_sharc_roughness_) > 1e-4f)))
+  if (use_sharc && (!prev_use_sharc_ ||
+                    fabsf(eff_sharc_scale - history_.prev_sharc_scale_eff) > 1e-4f ||
+                    fabsf(data_buf_.pt_tuning_f.y - history_.prev_sharc_roughness) > 1e-4f))
   {
     sharc_reset_pending_ = true;
   }
   prev_use_sharc_ = use_sharc;
-  prev_sharc_scale_eff_ = eff_sharc_scale;
-  prev_sharc_roughness_ = data_buf_.pt_tuning_f.y;
+  history_.prev_sharc_scale_eff = eff_sharc_scale;
+  history_.prev_sharc_roughness = data_buf_.pt_tuning_f.y;
 
   /* 旧 BSL ReSTIR GI 已被 Stage C2 4-Pass ReSTIR PT-E 替代，仅留 1 槽占位以省去多余显存 */
   const bool use_restir_gi = !is_ref_preset && !seq_unbiased &&
@@ -9116,7 +9113,7 @@ void PathTracingModule::render(draw::View &view,
                                  8u,
                                  std::bit_cast<uint>(clamp_vol_dir),
                                  std::bit_cast<uint>(clamp_vol_ind));
-  data_buf_.sharc_capacity = use_sharc ? active_sharc_capacity_ : 1u;
+  data_buf_.sharc_capacity = target_sharc_cap;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
   const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
@@ -9236,6 +9233,11 @@ void PathTracingModule::render(draw::View &view,
   sharc_reset_pending_ = false;
   sharc_decay_pending_ = false;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
+    if (use_sharc) {
+      printf("PTDBG sharc_reset=%d capacity=%u\n",
+             int((data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u),
+             target_sharc_cap);
+    }
     printf("PTDBG viewport=%d sample=%u pending=%d sampling_reset=%d new_session=%d "
            "res_changed=%d rng=%u extent=%dx%d\n",
            int(inst_.is_viewport()), eevee_sample_index, int(pending_reset),
@@ -9315,7 +9317,7 @@ void PathTracingModule::render(draw::View &view,
     sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
     sharc_resolve_pass_.bind_ssbo("sharc_buf", &ensure_sharc_buf());
     sharc_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
-    sharc_resolve_pass_.dispatch(int3(int(std::max(1u, active_sharc_capacity_ / 64u)), 1, 1));
+    sharc_resolve_pass_.dispatch(int3(int(target_sharc_cap / 64u), 1, 1));
     sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
   }
   const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
