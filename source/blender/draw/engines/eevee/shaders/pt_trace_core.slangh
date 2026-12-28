@@ -2723,9 +2723,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           }
         }
         float3 rad_l = l.color_radius.rgb * l.direction_power.w * cust * spread_att / (area * PT_PI);
-        float geom = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
+        /* The visible-normal PDF above cancels D * G1(V) / (4 * N.V). */
         float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth);
-        float3 spec_w = geom * spec_f * vdoth / max(ndotv * ndoth, 1e-4f);
+        float3 spec_w = spec_f * pt_smith_g2_over_g1(ndotv, ndotl, a2);
         pt_accumulate_visibility(res, spec_w * rad_l * mis_b * spec_fac, str);
         float3 contrib = pt_clamp_luma(
             spec_w * rad_l * mis_b * spec_fac * str, pt.clamp_direct);

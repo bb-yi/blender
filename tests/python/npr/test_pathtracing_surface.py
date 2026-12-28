@@ -86,6 +86,58 @@ def check_npr_denoising(scene, path):
             assert a.std() > 0.15 and b.std() < a.std() * 0.6
 
 
+def check_area_light_mis(path):
+    """Visible-normal sampling and area-only sampling must agree at grazing angles."""
+    from mathutils import Vector
+    from unittest.mock import patch
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE'
+    scene.render.resolution_x = scene.render.resolution_y = SIZE
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = 'OPEN_EXR'
+    scene.render.image_settings.color_depth = '32'
+    scene.world = None
+    settings = scene.eevee
+    settings.use_raytracing = True
+    settings.ray_tracing_method = 'PATH_TRACING'
+    settings.use_pathtracing_cycles_alignment = True
+    settings.pathtracing_preset = 'REFERENCE'
+    settings.pathtracing_max_bounces = 1
+    settings.pathtracing_use_denoise = False
+    settings.pathtracing_use_custom_samples = False
+    _, material = plane('Metal', 0, 8)
+    material.inputs['Base Color'].default_value = (1, 1, 1, 1)
+    material.inputs['Metallic'].default_value = 1
+    bpy.ops.object.camera_add()
+    scene.camera = camera = bpy.context.object
+    camera.data.type = 'ORTHO'
+    camera.data.ortho_scale = .025
+    bpy.ops.object.light_add(type='AREA')
+    lamp = bpy.context.object
+    lamp.data.energy = 5
+    lamp.data.shape = 'SQUARE'
+    for nv, rough, width, offset in ((.8, .24, .4, .1), (.1, .22, .4, .16), (.05, .30, .45, .19)):
+        sv = np.sqrt(1 - nv * nv)
+        view = Vector((sv, 0, nv))
+        axis = Vector((-sv, 0, nv))
+        camera.location = view * 5
+        camera.rotation_euler = (-view).to_track_quat('-Z', 'Y').to_euler()
+        lamp.location = (axis + offset * Vector((nv, 0, sv))) * 5
+        lamp.rotation_euler = (-axis).to_track_quat('-Z', 'Y').to_euler()
+        lamp.data.size = 5 * width
+        material.inputs['Roughness'].default_value = rough
+        # Bit 2 suppresses the second, BSDF-sampled proposal and its MIS weight.
+        with patch.dict('os.environ', EEVEE_PT_DEBUG_FLAGS='4'):
+            reference = render(scene, path, 64)[8:-8, 8:-8].mean()
+        with patch.dict('os.environ', EEVEE_PT_DEBUG_FLAGS='0'):
+            combined = render(scene, path, 64)[8:-8, 8:-8].mean()
+        print('PT_AREA_MIS', nv, rough, reference, combined, flush=True)
+        assert reference > .001
+        np.testing.assert_allclose(combined, reference, rtol=.035)
+
+
 def run(path):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -252,6 +304,7 @@ def run(path):
         if obj != scene.camera:
             obj.hide_render = True
     check_npr_denoising(scene, path)
+    check_area_light_mis(path)
     print('PT_SURFACE_OK', flush=True)
 
 
