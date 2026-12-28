@@ -118,6 +118,8 @@ class MotionBlurModule {
   MotionBlurModule(Instance &inst) : inst_(inst) {};
   ~MotionBlurModule() {};
 
+  /** Query the current render settings before any effect modules have been initialized. */
+  bool is_requested() const;
   void init();
 
   /** Restore the render request time before a retry, or after its last sample. */

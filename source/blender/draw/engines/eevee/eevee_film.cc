@@ -809,9 +809,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
                                                  inst_.camera_eval_object->data) :
                                              nullptr;
     const bool camera_dof = camera_data && (camera_data->dof.flag & CAM_DOF_ENABLED);
-    const bool motion_fx = (scene.r.mode & R_MBLUR) &&
-                           (inst_.view_layer->layflag & SCE_LAY_MOTION_BLUR) &&
-                           (inst_.is_image_render || inst_.is_playback);
+    const bool motion_fx = inst_.motion_blur.is_requested();
     const bool later_filters =
         inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_DEPTH_OF_FIELD) ||
         inst_.filter_materials.has_stage_entries(SCE_EEVEE_FILTER_STAGE_BEFORE_COMPOSITE);

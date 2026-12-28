@@ -103,6 +103,21 @@ class Sampling {
     reset_ = true;
   }
 
+  /** Split an offline single-step budget into equal, complete lens patterns. */
+  int split_motion_blur_steps()
+  {
+    BLI_assert(motion_blur_steps_ == 1 && dof_sample_count_ > 0);
+    const uint64_t patterns = sample_count_ / dof_sample_count_;
+    /* Bound scene re-evaluation and keep several samples per time for reconstruction. */
+    for (int steps = 8; steps > 1; steps--) {
+      if (sample_count_ >= uint64_t(steps * 4) && patterns % steps == 0) {
+        motion_blur_steps_ = steps;
+        return steps;
+      }
+    }
+    return 1;
+  }
+
   void set_sample_count(uint64_t count)
   {
     const uint64_t min_count = math::max(uint64_t(1), count);

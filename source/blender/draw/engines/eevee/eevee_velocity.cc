@@ -135,9 +135,11 @@ void VelocityModule::init()
     runtime_stats_.indirection_capacity_bytes = uint64_t(indirection_buf.size()) *
                                                 sizeof(VelocityIndex);
   }
+  /* Velocity initializes before motion blur. Reading postfx_enabled() here would use the
+   * previous frame's state and bind PREVIOUS in place of NEXT on the first PT animation frame. */
+  const bool motion_blur = inst_.motion_blur.is_requested();
   const bool user_needs_next_vector =
-      (inst_.view_layer->passflag & SCE_PASS_VECTOR) != 0 ||
-      inst_.motion_blur.postfx_enabled() ||
+      (inst_.view_layer->passflag & SCE_PASS_VECTOR) != 0 || motion_blur ||
       ((inst_.filter_materials.channels.read |
         inst_.native_postfx_outputs.required_passes_get()) &
        EEVEE_RENDER_PASS_VECTOR) != 0;
@@ -146,7 +148,7 @@ void VelocityModule::init()
                     inst_.path_tracing.needs_vector_pass() && !user_needs_next_vector);
   if (!inst_.is_viewport() && !inst_.is_baking() &&
       (inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
-      !inst_.motion_blur.postfx_enabled())
+      !motion_blur)
   {
     const Scene *scene = inst_.scene;
     const float initial_time = scene->r.cfra + scene->r.subframe;
@@ -217,6 +219,16 @@ static void step_object_sync_render(Instance &inst, ObjectRef &ob_ref)
 
 void VelocityModule::step_sync(eVelocityStep step, float time)
 {
+  if (step == STEP_NEXT && step_ == STEP_NEXT) {
+    /* Replacing the end of the shutter with an earlier interval. Objects present only at
+     * the original endpoint must not retain offsets into the rebuilt buffers. */
+    for (VelocityObjectData &vel : velocity_map.values()) {
+      vel.obj.ofs[STEP_NEXT] = -1;
+      vel.geo.ofs[STEP_NEXT] = -1;
+      vel.geo.len[STEP_NEXT] = -1;
+      vel.obj.resource_index = uint(-1);
+    }
+  }
   inst_.set_time(time);
   step_ = step;
   object_steps_usage[step_] = 0;
@@ -1033,6 +1045,24 @@ bool VelocityModule::object_is_deform(const Object *ob)
     }
   }
 
+  return false;
+}
+
+bool VelocityModule::shutter_has_transform_motion() const
+{
+  BLI_assert(step_ == STEP_NEXT && !inst_.is_viewport());
+  if (*camera_steps[STEP_PREVIOUS] != *camera_steps[STEP_NEXT]) {
+    return true;
+  }
+  for (const VelocityObjectData &vel : velocity_map.values()) {
+    const int prev = vel.obj.ofs[STEP_PREVIOUS];
+    const int next = vel.obj.ofs[STEP_NEXT];
+    if ((prev < 0) != (next < 0) ||
+        (prev >= 0 && (*object_steps[STEP_PREVIOUS])[prev] != (*object_steps[STEP_NEXT])[next]))
+    {
+      return true;
+    }
+  }
   return false;
 }
 

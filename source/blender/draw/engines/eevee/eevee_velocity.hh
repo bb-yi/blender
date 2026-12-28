@@ -229,6 +229,8 @@ class VelocityModule {
     pass.bind_ubo(VELOCITY_CAMERA_NEXT_BUF, &(*camera_steps[next_step_]));
   }
 
+  /** Compare the evaluated shutter endpoints before the first sample is rendered. */
+  bool shutter_has_transform_motion() const;
   bool camera_has_motion() const;
   bool camera_changed_projection() const;
 

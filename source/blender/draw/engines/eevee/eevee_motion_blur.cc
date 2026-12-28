@@ -22,28 +22,23 @@ namespace blender::eevee {
  *
  * \{ */
 
+bool MotionBlurModule::is_requested() const
+{
+  /* Do not blur the viewport while editing outside animation playback. */
+  return !inst_.is_dlss_guide_render && (inst_.scene->r.mode & R_MBLUR) &&
+         (inst_.is_image_render || inst_.is_playback) &&
+         (inst_.view_layer->layflag & SCE_LAY_MOTION_BLUR);
+}
+
 void MotionBlurModule::init()
 {
   const Scene *scene = inst_.scene;
-  const ViewLayer *view_layer = inst_.view_layer;
-
-  /* Disable on viewport outside of animation playback,
-   * since it can get distracting while editing the scene. */
-  enabled_ = !inst_.is_dlss_guide_render && (scene->r.mode & R_MBLUR) != 0 &&
-             (inst_.is_image_render || inst_.is_playback);
-  if (enabled_) {
-    enabled_ = (view_layer->layflag & SCE_LAY_MOTION_BLUR) != 0;
-  }
+  enabled_ = is_requested();
 
   if (!enabled_) {
     motion_blur_fx_enabled_ = false;
     return;
   }
-
-  /* Take into account the steps needed for fx motion blur. */
-  int steps_count = max_ii(1, scene->eevee.motion_blur_steps) * 2 + 1;
-
-  time_steps_.resize(steps_count);
 
   initial_frame_ = scene->r.cfra;
   initial_subframe_ = scene->r.subframe;
@@ -65,11 +60,23 @@ void MotionBlurModule::init()
 
   Vector<float> cdf(CM_TABLE);
   Sampling::cdf_from_curvemapping(scene->r.mblur_shutter_curve, cdf);
-  Sampling::cdf_invert(cdf, time_steps_);
+  auto set_time_steps = [&](int steps) {
+    time_steps_.resize(steps * 2 + 1);
+    Sampling::cdf_invert(cdf, time_steps_);
+    for (float &time : time_steps_) {
+      time = this->shutter_time_to_scene_time(time);
+    }
+  };
+  set_time_steps(max_ii(1, scene->eevee.motion_blur_steps));
 
-  for (float &time : time_steps_) {
-    time = this->shutter_time_to_scene_time(time);
-  }
+  /* Screen-space blur only knows the receiver's velocity. Sample moving shadows and
+   * reflections at their own shutter times in aligned PT renders. Keep the scene's
+   * explicit multi-step schedule, sequence warmup and time-limited schedules intact. */
+  const bool sample_shutter = inst_.is_image_render && inst_.path_tracing.enabled() &&
+                              !inst_.path_tracing.sequence_render_active() &&
+                              scene->eevee.pathtracing_cycles_alignment &&
+                              scene->eevee.motion_blur_steps == 1 && shutter_time_ > 0.0f &&
+                              scene->eevee.time_limit <= 0.0f && inst_.sampling.sample_count() >= 8;
 
   step_id_ = 1;
 
@@ -78,6 +85,14 @@ void MotionBlurModule::init()
      * function is only called after rendering a sample. */
     inst_.velocity.step_sync(STEP_PREVIOUS, time_steps_[0]);
     inst_.velocity.step_sync(STEP_NEXT, time_steps_[2]);
+    if (sample_shutter && inst_.velocity.shutter_has_transform_motion()) {
+      const int steps = inst_.sampling.split_motion_blur_steps();
+      if (steps > 1) {
+        /* The shutter opening is unchanged. Only replace the first interval's endpoint. */
+        set_time_steps(steps);
+        inst_.velocity.step_sync(STEP_NEXT, time_steps_[2]);
+      }
+    }
     /* Let the main sync loop handle the current step. */
   }
   inst_.set_time(time_steps_[1]);
