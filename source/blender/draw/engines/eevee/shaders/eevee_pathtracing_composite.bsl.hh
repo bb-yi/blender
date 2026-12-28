@@ -111,6 +111,26 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   return abs(n_vz - self_vz) <= 0.025f * max(self_vz, 0.1f);
 }
 
+bool pt_volume_same_layer(CompositeResources &srt,
+                          int2 q,
+                          int2 trace_extent,
+                          int2 extent,
+                          bool is_dlss_rr,
+                          bool surface,
+                          bool npr,
+                          float vz)
+{
+  if (is_dlss_rr) {
+    /* RR uses the direct image for its albedo guide. Look up the raster sample
+     * used for dithered coverage in gbuf_unpack instead. */
+    const float2 uv = (float2(q) + 0.5f) / float2(trace_extent);
+    const int2 raster = min(int2(uv * float2(extent)), extent - 1);
+    return pt_dlss_same_surface(srt, raster, surface, npr, vz);
+  }
+  const float depth = imageLoad(srt.in_direct_img, q).a;
+  return (depth > 0.0f) == surface && abs(depth - vz) <= 0.015f * max(vz, 0.1f);
+}
+
 [[vertex]] void composite_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
 {
   fullscreen_vertex(vert_id, out_pos);
@@ -134,13 +154,49 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   const int2 extent = textureSize(srt.primary_tx, 0).xy;
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
   const float2 uv_norm = (float2(texel) + 0.5f) / float2(extent);
-  const int2 trace_texel = clamp(
+  const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
+  const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
+                                                   PT_DATA_FLAG_RASTER_VOLUME)) ==
+                      PT_DATA_FLAG_HAS_VOLUMES;
+  int2 trace_texel = clamp(
       int2(uv_norm * float2(trace_extent)), int2(0), trace_extent - 1);
+  /* The full-resolution coverage sample and the nearest trace sample can hit
+   * different layers. Reconstruct the camera medium from the closest ray that
+   * terminates on the same layer, including rays that reach the background. */
+  const bool scaled = any(notEqual(extent, trace_extent));
+  if (scaled && volume && srt.debug_view < 0.5f &&
+      (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) == 0u &&
+      (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u)
+  {
+    const float vz = surface ?
+                         min(pt_hiz_linear_view_z(texelFetch(srt.hiz_tx, texel, 0).r,
+                                                  srt.pathtracing_data.curr_view_to_clip),
+                             65504.0f) :
+                         0.0f;
+    const bool npr = header.has_npr_payload();
+    const int2 center = trace_texel;
+    if (!pt_volume_same_layer(srt, center, trace_extent, extent, is_dlss_rr, surface, npr, vz)) {
+      const float2 pos = uv_norm * float2(trace_extent) - 0.5f;
+      float best = 1e10f;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          const int2 q = clamp(center + int2(dx, dy), int2(0), trace_extent - 1);
+          const float2 offset = float2(q) - pos;
+          const float dist = dot(offset, offset);
+          if (dist < best && any(notEqual(q, center)) &&
+              pt_volume_same_layer(srt, q, trace_extent, extent, is_dlss_rr, surface, npr, vz))
+          {
+            best = dist;
+            trace_texel = q;
+          }
+        }
+      }
+    }
+  }
   const int2 trace_nrd_texel = int2(trace_texel.x, trace_extent.y - 1 - trace_texel.y);
   /* RR reconstructs at unjittered display centers. Sample that plate at the current
    * raster position so coverage, NPR and refraction share a grid until Film resolves it.
    * The denoiser texture is top-down, while the projection shift is bottom-up. */
-  const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
   const float2 inv_extent = 1.0f / float2(extent);
   const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
@@ -152,9 +208,6 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
    * their color from a coarser stochastic coverage mask or a neighboring lit surface. */
   const bool shared_lighting = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
-  const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
-                                                   PT_DATA_FLAG_RASTER_VOLUME)) ==
-                      PT_DATA_FLAG_HAS_VOLUMES;
   /* A camera medium attenuates only the unoccluded background. Raster volumes
    * resolve after this pass and already account for their own transparency. */
   const float camera_tr = volume && film_transp ? saturate(aux.emission.w) : 1.0f;
@@ -293,9 +346,12 @@ bool pt_dlss_same_surface(CompositeResources &srt,
         }
       }
     }
-    if (surface && film_transp) {
+    if (surface && (film_transp || volume)) {
       const float3 camera_emission_tr = aux.diff_factor.rgb;
       dlss_rgb += pt_safe_linear_rgb(primary.rgb) * camera_emission_tr * srt.use_direct;
+    }
+    if (volume && !is_sc) {
+      dlss_rgb += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
     }
     frag_out.color = float4(pt_safe_linear_rgb(dlss_rgb), clamp(transmittance, 0.0f, 1.0f));
     return;
@@ -379,7 +435,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   float3 upsampled_emission;
 
   const bool effective_sky = !surface && !volume && !alpha_composed;
-  if (trace_extent.x != extent.x || trace_extent.y != extent.y) {
+  if (scaled) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
     const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);
     const float2 fr = clamp(fpos - float2(b0), float2(0.0f), float2(1.0f));
@@ -454,6 +510,13 @@ bool pt_dlss_same_surface(CompositeResources &srt,
       composed_spec = pt_safe_linear_rgb(acc_spec * inv_w);
       upsampled_direct = pt_safe_linear_rgb(acc_dir * inv_w);
       upsampled_emission = pt_safe_linear_rgb(acc_emis * inv_w);
+    }
+    else if (shared_lighting && ref_sky && volume && direct.a > 0.0f) {
+      /* No sky tap survived the depth test. The center holds a surface segment,
+       * whose direct buffer stores RGB camera throughput, not light. */
+      const float3 segment = pt_safe_linear_rgb(primary.rgb) * direct.rgb + direct_emission;
+      frag_out.color = float4(pt_safe_linear_rgb(segment), clamp(transmittance, 0.0f, 1.0f));
+      return;
     }
     else {
       composed_diff = pt_safe_linear_rgb(

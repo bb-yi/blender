@@ -163,7 +163,7 @@ struct LightRecord {
 };
 
 struct PathTracingAux {
-  float4 diff_factor; /* RGB: NRD demodulation factor or RR camera emission transmittance. */
+  float4 diff_factor; /* NRD factor and sun weight, or RR transmittance and RGB9E5 volume emission. */
   float4 spec_factor;
   float4 emission;
   float4 psr_throughput;
@@ -3447,8 +3447,10 @@ void pt_integrate_segment_volumes(float3 seg_o,
                                   bool is_primary_ray,
                                   inout PtRng rng,
                                   out float3 out_inscatter,
-                                  out float3 out_tr)
+                                  out float3 out_tr,
+                                  out float3 out_emission)
 {
+  out_emission = float3(0.0f);
   out_inscatter = float3(0.0f, 0.0f, 0.0f);
   out_tr = float3(1.0f, 1.0f, 1.0f);
   if (PT_SCENE_VOLUME_FLAG == 0u || seg_len <= 1e-4f) {
@@ -3471,8 +3473,7 @@ void pt_integrate_segment_volumes(float3 seg_o,
     float3 tr_w = exp(-w_st * max_d);
     out_tr *= tr_w;
     if (pt_max3(pt.world_vol_emission.rgb) > 1e-6f) {
-      out_inscatter += pt.world_vol_emission.rgb *
-                       pt_volume_emission_integral(w_st, tr_w, max_d);
+      out_emission += pt.world_vol_emission.rgb * pt_volume_emission_integral(w_st, tr_w, max_d);
     }
     if (pt_max3(w_ss) > 1e-6f && samples_per_seg > 0) {
       float sigma_bar = max((w_st.x + w_st.y + w_st.z) * (1.0f / 3.0f), 1e-4f);
@@ -3529,8 +3530,7 @@ void pt_integrate_segment_volumes(float3 seg_o,
     float3 vst = vs + vr.sigma_a.rgb;
     float3 tr_v = exp(-vst * span_d);
     if (pt_max3(vr.emission.rgb) > 1e-6f) {
-      out_inscatter += out_tr * vr.emission.rgb *
-                       pt_volume_emission_integral(vst, tr_v, span_d);
+      out_emission += out_tr * vr.emission.rgb * pt_volume_emission_integral(vst, tr_v, span_d);
     }
     if (pt_max3(vs) > 1e-6f && samples_per_seg > 0) {
       float inv_n = 1.0f / float(samples_per_seg);
@@ -3572,6 +3572,25 @@ void pt_integrate_segment_volumes(float3 seg_o,
 #endif
   out_inscatter = pt_safe_rgb(out_inscatter);
   out_tr = saturate(pt_safe_vec3(out_tr, float3(1.0f, 1.0f, 1.0f)));
+}
+
+/* Partial coverage changes the camera interval. Keep its exact emission outside
+ * temporal filtering, but clamp the complete segment as one light contribution. */
+void pt_finish_camera_volume(inout float3 scatter, inout float3 emission, bool separate, float limit)
+{
+  emission = pt_safe_rgb(emission);
+  scatter = pt_safe_rgb(scatter);
+  if (!separate) {
+    scatter = pt_clamp_luma(scatter + emission, limit);
+    emission = float3(0.0f);
+    return;
+  }
+  const float energy = pt_luma(scatter + emission);
+  if (limit > 0.0f && energy > limit) {
+    const float scale = limit / max(energy, 1e-20f);
+    scatter *= scale;
+    emission *= scale;
+  }
 }
 
 float3 pt_sharc_demod_factor(float3 diff_col, float3 f0, float roughness)
@@ -4807,8 +4826,10 @@ void pt_integrate_bounce_volume(float3 orig,
   const float jitter = pt_stbn_2d(px, pt.sample_index, 20u + bounce).x;
   const bool scatter = bounce == 1u && ((pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u ||
                                          (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u);
+  float3 emission;
   pt_integrate_segment_volumes(
-      orig, dir, distance, scatter ? 1 : 0, jitter, true, false, rng, inscatter, tr);
+      orig, dir, distance, scatter ? 1 : 0, jitter, true, false, rng, inscatter, tr, emission);
+  inscatter += emission;
   if (pt_clamp_vol_indirect() > 0.0f) {
     cap = pt_clamp_vol_indirect();
   }
@@ -5416,13 +5437,19 @@ void pt_trace_pixel(uint2 px, uint2 res)
   const float3 cam_pos = pt.camera_pos_pad.xyz;
 
   const bool film_transp_global = (pt.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
-  const bool rr_raster_emission = dlss_rr_mode && film_transp_global && pt.pt_tuning_f.z < 0.5f &&
-                                  (pt.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
+  const bool raster_alpha = (pt.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u &&
+                            pt.pt_tuning_f.z < 0.5f;
+  const float volume_limit = pt_clamp_vol_direct() > 0.0f ? pt_clamp_vol_direct() : pt.clamp_direct;
+  const bool separate_volume = raster_alpha && PT_SCENE_VOLUME_FLAG != 0u &&
+                               (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u;
+  const bool rr_raster_emission = dlss_rr_mode && raster_alpha &&
+                                  (film_transp_global || separate_volume);
   if (pos_t.w < 0.0f) {
     float3 sky = film_transp_global ?
                      float3(0.0f, 0.0f, 0.0f) :
                      pt_clamp_luma(max(em_trans.rgb, float3(0.0f, 0.0f, 0.0f)), pt.clamp_direct);
     float3 sky_v_insc = float3(0.0f, 0.0f, 0.0f);
+    float3 sky_v_em = float3(0.0f);
     float3 sky_v_tr = float3(1.0f, 1.0f, 1.0f);
     float3 sky_w_dir = float3(0.0f, 0.0f, -1.0f);
     const bool has_world_v = pt_max3(pt.world_vol_scatter_g.rgb + pt.world_vol_absorb_em.rgb +
@@ -5447,7 +5474,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
       const float sky_length = pt_is_ortho() ? 1.0f / abs(pt.curr_v2c_c2.z) : persp_sky_len;
       int sky_vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
       pt_integrate_segment_volumes(
-          sky_origin, sky_w_dir, sky_length, sky_vsteps, vol_jitter, false, true, rng, sky_v_insc, sky_v_tr);
+          sky_origin, sky_w_dir, sky_length, sky_vsteps, vol_jitter, false, true, rng,
+          sky_v_insc, sky_v_tr, sky_v_em);
 #if !defined(PT_SURFACE_ONLY) && !defined(PT_NO_VDB)
       if (PT_HAS_VDB) {
         PtVolumeOut sky_pv = pt_integrate_vdb_segment(
@@ -5466,17 +5494,22 @@ void pt_trace_pixel(uint2 px, uint2 res)
         }
       }
 #endif
-      sky_v_insc = pt_clamp_luma(pt_safe_rgb(sky_v_insc),
-                                 (pt_clamp_vol_direct() > 0.0f) ? pt_clamp_vol_direct() :
-                                                                  pt.clamp_direct);
+      pt_finish_camera_volume(sky_v_insc, sky_v_em, separate_volume, volume_limit);
       sky_v_tr = saturate(pt_safe_vec3(sky_v_tr, float3(1.0f, 1.0f, 1.0f)));
       sky_alb = saturate(pt_safe_rgb(sky_alb));
       sky_n = pt_safe_normalize(pt_safe_vec3(sky_n, -sky_w_dir), -sky_w_dir);
       sky_r = saturate(pt_safe_float(sky_r, 1.0f));
       sky_vz = pt_safe_float(sky_vz, 1.0e10f);
     }
+    float3 sky_out = pt_safe_rgb(sky);
+    if (dlss_rr_mode && has_sky_vol) {
+      /* Apply the sky limit to both parts before sending just one to RR. Otherwise
+       * an unrelated dithered material can change the brightness of the sky. */
+      sky_out = sky * sky_v_tr + sky_v_insc;
+      pt_finish_camera_volume(sky_out, sky_v_em, separate_volume, pt.clamp_direct);
+    }
     /* Transparent Film uses the mean RGB throughput of the camera ray, as in Cycles. */
-    const float4 sky_emission = float4(has_sky_vol ? pt_safe_rgb(sky * sky_v_tr) : float3(0.0f),
+    const float4 sky_emission = float4(has_sky_vol ? pt_safe_rgb(sky * sky_v_tr + sky_v_em) : float3(0.0f),
                                        dot(sky_v_tr, float3(1.0f / 3.0f)));
     const bool sub_accum_sky = (pt.sub_sample_params.y > 0.5f);
     const float sub_w_sky = pt.sub_sample_params.x;
@@ -5487,13 +5520,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
         if (rr_raster_emission) {
           out_aux_buf[aux_index].diff_factor.rgb = lerp(
               out_aux_buf[aux_index].diff_factor.rgb, sky_v_tr, sub_w_sky);
+          float3 prev_em = pt_rgb9e5_unpack(asuint(out_aux_buf[aux_index].diff_factor.w));
+          out_aux_buf[aux_index].diff_factor.w = asfloat(pt_rgb9e5_pack(lerp(prev_em, sky_v_em, sub_w_sky)));
         }
       }
       if (dlss_rr_mode) {
         float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
-        float3 sky_out = has_sky_vol ?
-                             pt_clamp_luma(pt_safe_rgb(sky * sky_v_tr + sky_v_insc), pt.clamp_direct) :
-                             pt_safe_rgb(sky);
         float3 cur_d = pt_clamp_fp16_preserving_hue(sky_out * dlss_exp);
         out_diffuse_img[nrd_px] = float4(
             lerp(out_diffuse_img[nrd_px].rgb, cur_d, sub_w_sky), 1.0f);
@@ -5509,6 +5541,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     /* At reduced trace resolution a sky sample may also cover a raster surface. */
     const float3 camera_emission_tr = rr_raster_emission ? sky_v_tr : float3(0.0f);
     aux.diff_factor = float4(dlss_rr_mode ? camera_emission_tr : float3(1.0f), 0.0f);
+    if (dlss_rr_mode && separate_volume) {
+      aux.diff_factor.w = asfloat(pt_rgb9e5_pack(sky_v_em));
+    }
     aux.spec_factor = float4(1.0f, 1.0f, 1.0f, 0.0f);
     aux.emission = sky_emission;
     aux.psr_throughput = float4(1.0f, 1.0f, 1.0f, 0.0f);
@@ -5516,9 +5551,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
     if (dlss_rr_mode) {
       float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
-      float3 sky_out = has_sky_vol ?
-                           pt_clamp_luma(pt_safe_rgb(sky * sky_v_tr + sky_v_insc), pt.clamp_direct) :
-                           pt_safe_rgb(sky);
       out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(sky_out * dlss_exp), 1.0f);
       out_specular_img[nrd_px] = float4(sky_alb, 1.0f);
       out_direct_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -7062,11 +7094,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
   /* Primary visibility volume integration. */
   float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
+  float3 prim_vol_em = float3(0.0f);
   float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
   if (PT_SCENE_VOLUME_FLAG != 0u && (pt.pad0 & PT_DATA_FLAG_RASTER_VOLUME) == 0u) {
     int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
     pt_integrate_segment_volumes(
-        camera.origin, ray_in, cam_hit_t, vsteps, vol_jitter, false, true, rng, prim_vol_insc, prim_vol_tr);
+        camera.origin, ray_in, cam_hit_t, vsteps, vol_jitter, false, true, rng,
+        prim_vol_insc, prim_vol_tr, prim_vol_em);
 #if !defined(PT_SURFACE_ONLY) && !defined(PT_NO_VDB)
     if (PT_HAS_VDB) {
       PtVolumeOut pv = pt_integrate_vdb_segment(camera.origin, ray_in, cam_hit_t, true, true, rng);
@@ -7088,14 +7122,18 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
     }
 #endif
-    prim_vol_insc = pt_clamp_luma(pt_safe_rgb(prim_vol_insc),
-                                  (pt_clamp_vol_direct() > 0.0f) ? pt_clamp_vol_direct() :
-                                                                   pt.clamp_direct);
+    /* Catchers derive both the matte and the bounce from the lit channels
+     * and discard ordinary emission. Retain the full camera segment there. */
+    const bool split_emission = separate_volume && !shared_lighting && !is_shadow_catcher;
+    pt_finish_camera_volume(prim_vol_insc, prim_vol_em, split_emission, volume_limit);
     prim_vol_tr = saturate(pt_safe_vec3(prim_vol_tr, float3(1.0f, 1.0f, 1.0f)));
     if (!shared_lighting) {
       indir_diff = indir_diff * prim_vol_tr + prim_vol_insc;
       indir_spec *= prim_vol_tr;
       emission *= prim_vol_tr;
+      if (!dlss_rr_mode) {
+        emission += prim_vol_em;
+      }
     }
   }
 
@@ -7230,6 +7268,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
       !eval_sun_shadow && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
+  if (dlss_rr_mode && separate_volume) {
+    aux.diff_factor.w = asfloat(pt_rgb9e5_pack(prim_vol_em));
+  }
   /* Shared composition takes emission from the full-resolution raster. Keep the camera
    * segment outside the surface signals so neither NPR nor ReSTIR applies it twice. */
   aux.emission = float4(
@@ -7321,7 +7362,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
   if (sub_accum) {
     PathTracingAux prev_aux = out_aux_buf[aux_index];
-    aux.diff_factor = lerp(prev_aux.diff_factor, aux.diff_factor, sub_w);
+    aux.diff_factor.rgb = lerp(prev_aux.diff_factor.rgb, aux.diff_factor.rgb, sub_w);
+    /* The packed RGB9E5 bits can represent a non-finite float. Blend decoded colors. */
+    if (dlss_rr_mode && separate_volume) {
+      float3 prev_em = pt_rgb9e5_unpack(asuint(prev_aux.diff_factor.w));
+      aux.diff_factor.w = asfloat(pt_rgb9e5_pack(lerp(prev_em, prim_vol_em, sub_w)));
+    }
+    else {
+      aux.diff_factor.w = lerp(prev_aux.diff_factor.w, aux.diff_factor.w, sub_w);
+    }
     aux.emission.rgb = lerp(prev_aux.emission.rgb, aux.emission.rgb, sub_w);
     if (film_transp_global && !is_shadow_catcher && !alpha_composed) {
       aux.emission.w = lerp(prev_aux.emission.w, aux.emission.w, sub_w);

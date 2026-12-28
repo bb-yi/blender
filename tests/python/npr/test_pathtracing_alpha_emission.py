@@ -86,7 +86,7 @@ def check(directory):
             obj.location.y = row - 1
             panels.append(obj)
 
-    def measure(label, transmittance=1.0):
+    def measure(label, transmittance=1.0, blue=None, green=None, background_tr=None):
         eevee.taa_render_samples = SAMPLES
         rgba = render_single_exr(scene, directory / f'{label}.exr')
         if scene.render.film_transparent:
@@ -102,11 +102,17 @@ def check(directory):
             print('PT_ALPHA_EMISSION', label, kind, np.round(values, 5), flush=True)
             expected = np.array(OPACITIES) * transmittance
             np.testing.assert_allclose(values, expected, atol=0.04, err_msg=f'{label} {kind}')
+            if green is not None:
+                np.testing.assert_allclose(cells[:, 1], green, atol=0.04, err_msg=f'{label} {kind}')
+            if blue is not None:
+                np.testing.assert_allclose(cells[:, 2], blue, atol=0.04, err_msg=f'{label} {kind}')
             if scene.render.film_transparent:
-                # Unit red loses the same camera throughput as the missed background samples.
-                alpha = 1 - (1 - np.array(OPACITIES)) * transmittance
+                # A medium behind the panel attenuates the background only.
+                miss_tr = transmittance if background_tr is None else background_tr
+                alpha = 1 - (1 - np.array(OPACITIES)) * miss_tr
                 np.testing.assert_allclose(cells[:, 3], alpha, atol=0.04, err_msg=kind)
-                np.testing.assert_allclose(values, cells[:, 3] + transmittance - 1, atol=0.025, err_msg=kind)
+                coverage = 1 - (1 - cells[:, 3]) / miss_tr
+                np.testing.assert_allclose(values, coverage * transmittance, atol=0.025, err_msg=kind)
 
     # Rejected raster samples can expose an unlit backing, sky, or a separate lit surface.
     measure('black')
@@ -134,10 +140,63 @@ def check(directory):
     eevee.pathtracing_use_volume = True
     eevee.pathtracing_volume_mode = 'LEGACY_BOX'
     measure('transparent-absorption', np.exp(-0.45))
-    slab.hide_render = True
-    eevee.pathtracing_use_volume, eevee.pathtracing_volume_mode = previous_volume
+    slab.location.z = 0
+    absorption.inputs['Density'].default_value = 1.25
+    absorption.inputs['Color'].default_value = (0, 1, 0, 1)
+    eevee.pathtracing_res_scale_mode = '67'
+    measure('absorption-behind', background_tr=(1 + 2 * np.exp(-1.25)) / 3)
+    eevee.pathtracing_res_scale_mode = '100'
+    absorption.inputs['Color'].default_value = (0, 0, 0, 1)
+    slab.location.z = 2.5
     eevee.pathtracing_use_denoise = False
     scene.render.film_transparent = False
+
+    # In front of a panel the blue medium is always visible. Behind it only the
+    # uncovered fraction reaches the camera. Bisect the middle panel with the fog edge.
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = (0, 0, 1, 1)
+    add = tree.nodes.new('ShaderNodeAddShader')
+    tree.links.new(absorption.outputs[0], add.inputs[0])
+    tree.links.new(emission.outputs[0], add.inputs[1])
+    tree.links.new(add.outputs[0], output.inputs['Volume'])
+    absorption.inputs['Density'].default_value = 0.01
+    slab.location.x = -2
+    coverage = np.array([1.0, 0.5, 0.0])
+    transmission = np.exp(-0.01)
+    blue = coverage * (1 - transmission) / 0.01
+    measure('fog-front', 1 - coverage * (1 - transmission), blue)
+    slab.location.z = -0.5
+    measure('fog-behind', blue=blue * (1 - np.array(OPACITIES)))
+    eevee.pathtracing_use_volume = False
+    measure('fog-disabled', blue=0.0)
+
+    # Red foreground, then a half-width blue medium, then a green half-transparent
+    # backing. A reduced-resolution ray can end at any of the three depths.
+    rear = panel('unlit', 0.5)
+    rear.location.z = -2
+    rear.scale = (5, 5, 1)
+    rear_emission = next(node for node in rear.active_material.node_tree.nodes if node.type == 'EMISSION')
+    rear_emission.inputs['Color'].default_value = (0, 1, 0, 1)
+    absorption.inputs['Color'].default_value = (0.9, 0.1, 0.5, 1)
+    absorption.inputs['Density'].default_value = 1.25
+    eevee.pathtracing_use_volume = True
+    eevee.pathtracing_res_scale_mode = '67'
+    uncovered = 1 - np.array(OPACITIES)
+    green = uncovered * 0.5 * (1 - coverage * (1 - np.exp(-1.125)))
+    blue = uncovered * coverage * (1 - np.exp(-0.625)) / 0.625
+    measure('stack', blue=blue, green=green)
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_denoiser_backend = 'NRD_SH'
+    scene.view_layers[0].use_pass_diffuse_direct = True
+    measure('stack-split', blue=blue, green=green)
+    scene.view_layers[0].use_pass_diffuse_direct = False
+    eevee.pathtracing_denoiser_backend = 'AUTO'
+    measure('stack-combined', blue=blue, green=green)
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_res_scale_mode = '100'
+    rear.hide_render = True
+    slab.hide_render = True
+    eevee.pathtracing_use_volume, eevee.pathtracing_volume_mode = previous_volume
     background.hide_render = False
     opaque.inputs['Base Color'].default_value = (0.01, 0.01, 0.01, 1)
     measure('diffuse')
@@ -183,6 +242,53 @@ def check(directory):
             tree.links.new(multiply.outputs[0], mix.inputs[0])
     mirror_obj.hide_render = True
     measure('camera-only')
+
+    # Keep one dithered panel at the left. It must not change how the camera
+    # medium is combined with the sky or an unrelated shadow catcher.
+    for obj in panels:
+        obj.hide_render = True
+    panels[-3].hide_render = False
+    panels[-3].location.y = 0
+    background.hide_render = True
+    slab.hide_render = False
+    slab.location = (0, 0, 2.5)
+    tree = slab.active_material.node_tree
+    tree.links.new(emission.outputs[0], output.inputs['Volume'])
+    eevee.pathtracing_preset = 'CUSTOM'
+    eevee.pathtracing_use_volume = True
+    eevee.pathtracing_volume_mode = 'LEGACY_BOX'
+    eevee.pathtracing_use_psr = False
+    eevee.pathtracing_use_neeat = False
+    eevee.pathtracing_max_bounces = 1
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_denoiser_backend = 'AUTO'
+    eevee.pathtracing_realtime_1spp = False
+    eevee.pathtracing_samples_per_pixel = 3
+    eevee.clamp_volume_direct = 0
+    eevee.clamp_surface_direct = 1
+    scene.world = bpy.data.worlds.new('Sky')
+    sky = scene.world.node_tree.nodes['Background'].inputs['Color']
+    sky.default_value = emission.inputs['Color'].default_value = (0.75, 0.75, 0.75, 1)
+    image = render_single_exr(scene, directory / 'sky-clamp.exr')
+    center = surface.SIZE // 2
+    if eevee.pathtracing_active_denoiser_backend == 'DLSS-RR':
+        np.testing.assert_allclose(image[center-8:center+8, center-8:center+8, :3].mean(axis=(0, 1)),
+                                   1, atol=0.04)
+
+    catcher, shader = surface.plane('Catcher', 0, 0.95)
+    catcher.is_shadow_catcher = True
+    shader.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    shader.inputs['Specular IOR Level'].default_value = 0
+    sky.default_value = (0, 0, 0, 1)
+    eevee.clamp_surface_direct = 0
+    # Packed RGB9E5 bits would be a NaN if interpolated as a float.
+    color = (0.125, 0.25, 0.96875)
+    emission.inputs['Color'].default_value = (*color, 1)
+    for transparent in (False, True):
+        scene.render.film_transparent = transparent
+        image = render_single_exr(scene, directory / f'catcher-{transparent}.exr')
+        np.testing.assert_allclose(image[center-8:center+8, center-8:center+8, :3].mean(axis=(0, 1)),
+                                   color, atol=0.04)
     print('PT_ALPHA_EMISSION_OK', flush=True)
 
 

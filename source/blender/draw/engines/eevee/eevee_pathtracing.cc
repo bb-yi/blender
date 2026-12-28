@@ -8207,7 +8207,8 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
 
 void PathTracingModule::capture_camera_background()
 {
-  if (!has_deferred_alpha_ || !tlas_ || inst_.pipelines.needs_pt_components ||
+  /* With participating media each raster sample needs its own camera segment. */
+  if (!has_deferred_alpha_ || has_volumes_ || !tlas_ || inst_.pipelines.needs_pt_components ||
       inst_.scene->r.alphamode == R_ALPHAPREMUL)
   {
     return;

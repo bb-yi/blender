@@ -110,6 +110,17 @@ struct UnpackResources {
   uint pre_inst_id = 0xFFFFFFFFu;
   uint pre_prim_idx = 0xFFFFFFFFu;
 
+  /* The trace must use the same coverage estimator for accepted and rejected raster samples.
+   * A single peeled depth cannot represent both emission in front of a transparent
+   * surface and attenuated radiance behind it. Keep the sampled depth in a medium. */
+  const bool deferred_alpha = !is_refraction_layer &&
+                              (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
+  const bool peel_alpha =
+      deferred_alpha &&
+      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) == 0u) &&
+      ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_NPR_COMPONENTS |
+                                     PT_DATA_FLAG_HAS_VOLUMES)) == 0u);
+
   if (is_scaled) {
     /* 在 uv_trace 上直接求精确主交点，并在周围 2x2 全分辨率 G-Buffer 像素中挑选深度最匹配的 texel，
      * 彻底消除 50%/67%/75%/AUTO 模式下的 +0.5 full-res px 偏心与轮廓抖动。 */
@@ -154,18 +165,31 @@ struct UnpackResources {
           pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(sq, true);
 
           const float pre_vz = view.point_world_to_view(pre_wp).z;
-          float best_err = 1.0e30f;
-          for (int dy = 0; dy <= 1; dy++) {
-            for (int dx = 0; dx <= 1; dx++) {
-              const int2 cand = clamp(b_px + int2(dx, dy), int2(0), full_res - 1);
-              const float cd = texelFetch(srt.in_depth_tx, cand, 0).r;
-              if (cd > 0.0f) {
-                const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
-                const float err = abs(primary_view_position(view, cuv, cd).z - pre_vz);
-                if (err < best_err) {
-                  best_err = err;
-                  src_px = cand;
-                  raw_d = cd;
+          /* Replacing a rejected sample with any accepted neighbor raises the
+           * coverage of a dithered layer from a to 1 - (1 - a)^4. Keep the original
+           * raster sample and only reuse a ray hit when it agrees with its depth. */
+          const bool raster_alpha =
+              deferred_alpha && !peel_alpha && pre_inst_id < srt.pathtracing_data.instance_count &&
+              (srt.instance_buf[pre_inst_id].visibility_mask & PT_INST_FLAG_CAMERA_ALPHA) != 0u;
+          if (raster_alpha) {
+            has_pre_hit = raw_d > 0.0f &&
+                          abs(primary_view_position(view, uv_trace, raw_d).z - pre_vz) <=
+                              primary_query_tolerance(view, qt);
+          }
+          else {
+            float best_err = 1.0e30f;
+            for (int dy = 0; dy <= 1; dy++) {
+              for (int dx = 0; dx <= 1; dx++) {
+                const int2 cand = clamp(b_px + int2(dx, dy), int2(0), full_res - 1);
+                const float cd = texelFetch(srt.in_depth_tx, cand, 0).r;
+                if (cd > 0.0f) {
+                  const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
+                  const float err = abs(primary_view_position(view, cuv, cd).z - pre_vz);
+                  if (err < best_err) {
+                    best_err = err;
+                    src_px = cand;
+                    raw_d = cd;
+                  }
                 }
               }
             }
@@ -188,14 +212,6 @@ struct UnpackResources {
   const gbuffer::Layers gbuf = gbuf_reader.read_layers(src_px);
   const float3 sky_or_em = max(texelFetch(srt.in_emission_tx, src_px, 0).rgb, float3(0.0f));
 
-  /* The trace must use the same coverage estimator for accepted and rejected raster samples.
-   * Split passes, refraction and transparent film retain full-resolution raster coverage. */
-  const bool peel_alpha =
-      !is_refraction_layer &&
-      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) == 0u) &&
-      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u) &&
-      ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_NPR_COMPONENTS)) ==
-       0u);
   const bool raster_holdout = (raw_d > 0.0f) && gbuf.header.is_empty();
   const bool raster_sky = (raw_d <= 0.0f) || raster_holdout;
   if (raster_sky) {
