@@ -206,6 +206,37 @@ def sequence_lens(out):
         assert shift < .8 and np.max(abs(np.array(centers) - 128)) < 1, (steps, samples, centers)
 
 
+def sequence_subpixel_coverage(out):
+    """A static edge must retain its subpixel coverage across all shutter intervals."""
+    scene = setup(0)
+    scene.frame_end = 6
+    scene.render.use_compositing = False
+    emissive_card((.08, .08, .08)).rotation_euler.z = .19
+    settings = scene.eevee
+    settings.pathtracing_use_denoise = True
+    settings.pathtracing_denoiser_backend = 'NRD_SH'
+    settings.pathtracing_seq_enable = True
+    settings.pathtracing_seq_mode = 'FAST_AI'
+    settings.pathtracing_seq_discard_first = 0
+    settings.pathtracing_seq_warmup = 5
+    settings.pathtracing_res_scale_mode = '67'
+    for steps, samples in [(1, 2), (2, 2), (3, 3), (4, 4), (1, 4), (2, 4), (2, 6), (3, 6), (3, 9)]:
+        settings.motion_blur_steps = steps
+        settings.pathtracing_seq_samples = samples
+        tag = f'static_{steps}_{samples}'
+        first = render(scene, out, tag, animation=True)
+        assert settings.pathtracing_active_denoiser_backend == 'NRD'
+        assert settings.pathtracing_active_res_scale == '67%'
+        rgb = np.stack([first] + [read_pixels(out / f'{tag}-{frame:04d}.exr') for frame in range(3, 7)])
+        # Subtract the neutral world, then restrict the comparison to the slanted edges.
+        red = rgb[:, :, :, 0] - rgb[:, :, :, 1]
+        mask = np.hypot(*np.gradient(red.mean(axis=0))) > .1
+        assert 100 < mask.sum() < 2000 and red.max() > .75, tag
+        diff = abs(np.diff(red, axis=0))[:, mask]
+        print('PT_STATIC_JITTER', tag, diff.mean(), diff.max(), mask.sum(), flush=True)
+        assert diff.mean() < .005, (tag, diff.mean())
+
+
 def sequence_budget(out):
     """Only active shutter intervals round sequence exposure. Ordinary DoF fills whole rings."""
     scene = setup(0)
@@ -445,6 +476,7 @@ if __name__ == '__main__':
     first_frame(directory)
     sequence_budget(directory)
     sequence_lens(directory)
+    sequence_subpixel_coverage(directory)
     moving_area_shadow(directory)
     captured_world(directory)
     sequence_motion(directory)

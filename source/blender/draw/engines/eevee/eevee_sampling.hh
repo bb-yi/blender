@@ -116,13 +116,18 @@ class Sampling {
       if (sample_count_ >= steps * samples_per_step && sample_count_ % (steps * lens_period) == 0) {
         motion_blur_steps_ = steps;
         if (sequence && dof_ring_count_ > 0) {
-          dof_sample_count_ = sample_count_ / motion_blur_steps_;
+          dof_sample_count_ = samples_per_shutter_step();
           dof_ring_count_ = sampling_web_ring_count_get(dof_web_density_, dof_sample_count_);
         }
         return steps;
       }
     }
     return 1;
+  }
+
+  uint64_t samples_per_shutter_step() const
+  {
+    return sample_count_ / motion_blur_steps_;
   }
 
   bool has_multiple_shutter_steps() const
@@ -261,8 +266,7 @@ class Sampling {
     if (sample_ <= discard_count_) {
       return sample_ == 0;
     }
-    const uint64_t step_samples = sample_count_ / motion_blur_steps_;
-    return (sample_ - discard_count_) % step_samples == 0;
+    return (sample_ - discard_count_) % samples_per_shutter_step() == 0;
   }
 
   /**

@@ -94,18 +94,25 @@ float2 PathTracingModule::trace_jitter_get() const
   /* REBLUR reconstructs illumination, not coverage. Film resolves each frame independently,
    * so repeat a centered subpixel pattern for its kept samples. Lighting still uses the
    * continuous frame counter. Keep progressive jitter for one sample and temporal upscaling. */
-  if (sequence_render_active() && denoise_enabled() && !use_dlss_rr_get() &&
-      !inst_.sampling.has_multiple_shutter_steps())
-  {
+  if (sequence_render_active() && denoise_enabled() && !use_dlss_rr_get()) {
     const int count = int(inst_.sampling.kept_sample_count());
     const int index = int(inst_.sampling.sample_index()) - int(inst_.sampling.discard_count()) - 1;
     if (count > 1 && index >= 0 && index < count) {
-      /* Centered golden-ratio lattice. Alternate opposite strata to avoid scanning across
-       * the pixel in sample order. */
-      const int stratum = (index & 1) ? count - 1 - index / 2 : index / 2;
-      const float x = float(stratum) + 0.5f - 0.5f * float(count);
+      /* Pair opposite strata within each shutter interval. With only one sample at each
+       * time, balance the entire exposure instead. Odd groups share the central stratum. */
+      const int per_step = int(inst_.sampling.samples_per_shutter_step());
+      const int group_size = per_step == 1 ? count : per_step;
+      const int local = index % group_size;
+      if ((group_size & 1) && local == group_size - 1) {
+        return float2(0.0f);
+      }
+      const int groups = count / group_size;
+      const int lattice = 2 * (group_size / 2) * groups + (group_size & 1);
+      const int pair = (local / 2) * groups + index / group_size;
+      const int stratum = (local & 1) ? lattice - 1 - pair : pair;
+      const float x = float(stratum) + 0.5f - 0.5f * float(lattice);
       const float step = 0.5f * (std::sqrt(5.0f) - 1.0f);
-      return float2(x / float(count), math::fract(x * step + 0.5f) - 0.5f);
+      return float2(x / float(lattice), math::fract(x * step + 0.5f) - 0.5f);
     }
   }
   const uint2 primes(2, 3);
