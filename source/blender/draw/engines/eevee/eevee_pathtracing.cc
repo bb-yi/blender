@@ -7946,13 +7946,9 @@ void PathTracingModule::end_sync()
 
   /* Only the synchronized scene knows which compute shader to request. Re-evaluate this
    * even when a static view reuses the TLAS, since the volume feature can be toggled. */
-  const bool has_world_vol =
-      (math::length(float3(data_buf_.world_vol_scatter_g.x,
-                           data_buf_.world_vol_scatter_g.y,
-                           data_buf_.world_vol_scatter_g.z)) +
-       math::length(float3(data_buf_.world_vol_absorb_em.x,
-                           data_buf_.world_vol_absorb_em.y,
-                           data_buf_.world_vol_absorb_em.z))) > 1e-6f;
+  const bool has_world_vol = (math::length(data_buf_.world_vol_scatter_g.xyz()) +
+                              math::length(data_buf_.world_vol_absorb_em.xyz()) +
+                              math::length(data_buf_.world_vol_emission.xyz())) > 1e-6f;
   const bool use_volume = (path_tracing_features(inst_.scene->eevee) &
                            PATHTRACING_EEVEE_FEATURE_VOLUME) != 0;
   const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==

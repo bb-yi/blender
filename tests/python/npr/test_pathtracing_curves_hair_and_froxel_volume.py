@@ -199,6 +199,63 @@ def test_gpu_froxel_procedural_volume(directory):
     assert np.allclose(arr, arr2, atol=0.1), 'Warm froxel render diverged unexpectedly'
 
 
+def test_volume_emission_integral(directory):
+    """The emission integral approaches the ray length as extinction tends to zero."""
+    from test_pathtracing_surface import plane
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=64, samples=4)
+    scene.world = None
+    eevee = scene.eevee
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = 4
+    eevee.pathtracing_use_volume = True
+    eevee.pathtracing_volume_mode = 'LEGACY_BOX'
+    eevee.pathtracing_volume_steps = 4
+    eevee.pathtracing_max_bounces = 1
+    bpy.ops.object.camera_add(location=(0, 0, 5))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 2
+    _, black = plane('Backing', 0, 4)
+    black.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    black.inputs['Specular IOR Level'].default_value = 0
+    black.inputs['Roughness'].default_value = 1
+
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 2.5))
+    box = bpy.context.object
+    box.scale = (4, 4, 2)
+    material = bpy.data.materials.new('Emitting medium')
+    box.data.materials.append(material)
+    results, expected = [], []
+    for domain in ('box', 'world'):
+        if domain == 'world':
+            box.hide_render = True
+            scene.world = bpy.data.worlds.new('Emitting world')
+        tree = material.node_tree if domain == 'box' else scene.world.node_tree
+        tree.nodes.clear()
+        output = tree.nodes.new('ShaderNodeOutputMaterial' if domain == 'box' else 'ShaderNodeOutputWorld')
+        emission = tree.nodes.new('ShaderNodeEmission')
+        emission.inputs['Color'].default_value = (0.1, 0.1, 0.1, 1)
+        # Compare exact zero, near zero and unit extinction in the same pixel.
+        absorption = tree.nodes.new('ShaderNodeVolumeAbsorption')
+        absorption.inputs['Density'].default_value = 1
+        absorption.inputs['Color'].default_value = (1, 0.999999, 0, 1)
+        add = tree.nodes.new('ShaderNodeAddShader')
+        tree.links.new(emission.outputs[0], add.inputs[0])
+        tree.links.new(absorption.outputs[0], add.inputs[1])
+        distance = 2 if domain == 'box' else 5 - scene.camera.data.clip_start
+        for name, node in (('colored', add), ('pure', emission)):
+            tree.links.new(node.outputs[0], output.inputs['Volume'])
+            image, _ = _render_np(scene, directory / f'volume_{domain}_{name}.exr')
+            results.append(image[16:48, 16:48, :3].mean(axis=(0, 1)))
+            blue = -np.expm1(-distance) if name == 'colored' else distance
+            expected.append(np.array([distance, distance, blue]) * 0.1)
+            print('PT_VOLUME_EMISSION', domain, name, results[-1], expected[-1], flush=True)
+    np.testing.assert_allclose(results, expected, atol=0.015)
+
+
 def _mesh_emitter(x, color, strength):
     bpy.ops.mesh.primitive_plane_add(size=2.0, location=(x, 0, 0), rotation=(0, -np.pi * .5, 0))
     emitter = bpy.context.object
@@ -404,6 +461,7 @@ def main():
         d = Path(td)
         test_curves_hair_and_uv(d)
         test_gpu_froxel_procedural_volume(d)
+        test_volume_emission_integral(d)
         test_volume_mesh_light(d)
         test_volume_light_transmittance(d)
         test_vdb_mesh_light(d)

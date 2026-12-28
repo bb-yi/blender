@@ -2879,6 +2879,17 @@ float3 pt_volume_media_transmittance(float3 o, float3 d, float max_dist)
   return tr;
 }
 
+/* Integral of exp(-extinction * t) over the segment. The trapezoid limit avoids
+ * cancellation at small optical depths and equals the distance in a clear channel. */
+float3 pt_volume_emission_integral(float3 extinction, float3 tr, float segment_length)
+{
+  float3 tau = extinction * segment_length;
+  float3 thin = 0.5f * segment_length * (1.0f + tr);
+  return float3(tau.x > 1e-3f ? (1.0f - tr.x) / extinction.x : thin.x,
+                tau.y > 1e-3f ? (1.0f - tr.y) / extinction.y : thin.y,
+                tau.z > 1e-3f ? (1.0f - tr.z) / extinction.z : thin.z);
+}
+
 #ifdef PT_SURFACE_ONLY
 void pt_integrate_analytic_volume_attenuation(float3 seg_o,
                                               float3 seg_d,
@@ -2892,13 +2903,13 @@ void pt_integrate_analytic_volume_attenuation(float3 seg_o,
     return;
   }
   float3 w_st = pt.world_vol_scatter_g.rgb + pt.world_vol_absorb_em.rgb;
-  if (pt_max3(w_st) > 1e-6f) {
+  if (pt_max3(w_st + pt.world_vol_emission.rgb) > 1e-6f) {
     float max_d = min(seg_len, pt.world_vol_emission.w);
     float3 tr_w = exp(-w_st * max_d);
     out_tr *= tr_w;
     if (pt_max3(pt.world_vol_emission.rgb) > 1e-6f) {
       out_inscatter += pt.world_vol_emission.rgb *
-                       ((float3(1.0f, 1.0f, 1.0f) - tr_w) / max(w_st, float3(1e-5f)));
+                       pt_volume_emission_integral(w_st, tr_w, max_d);
     }
   }
   uint vcnt = min(pt.volume_count, 64u);
@@ -2913,7 +2924,7 @@ void pt_integrate_analytic_volume_attenuation(float3 seg_o,
     float3 tr_v = exp(-vst * span_d);
     if (pt_max3(vr.emission.rgb) > 1e-6f) {
       out_inscatter += out_tr * vr.emission.rgb *
-                       ((float3(1.0f, 1.0f, 1.0f) - tr_v) / max(vst, float3(1e-5f)));
+                       pt_volume_emission_integral(vst, tr_v, span_d);
     }
     out_tr *= tr_v;
   }
@@ -3453,13 +3464,13 @@ void pt_integrate_segment_volumes(float3 seg_o,
   float3 w_ss = pt.world_vol_scatter_g.rgb;
   float3 w_st = w_ss + pt.world_vol_absorb_em.rgb;
   float w_g = pt.world_vol_scatter_g.w;
-  if (pt_max3(w_st) > 1e-6f) {
+  if (pt_max3(w_st + pt.world_vol_emission.rgb) > 1e-6f) {
     float max_d = min(seg_len, pt.world_vol_emission.w);
     float3 tr_w = exp(-w_st * max_d);
     out_tr *= tr_w;
     if (pt_max3(pt.world_vol_emission.rgb) > 1e-6f) {
       out_inscatter += pt.world_vol_emission.rgb *
-                       ((float3(1.0f, 1.0f, 1.0f) - tr_w) / max(w_st, float3(1e-5f)));
+                       pt_volume_emission_integral(w_st, tr_w, max_d);
     }
     if (pt_max3(w_ss) > 1e-6f && samples_per_seg > 0) {
       float sigma_bar = max((w_st.x + w_st.y + w_st.z) * (1.0f / 3.0f), 1e-4f);
@@ -3517,7 +3528,7 @@ void pt_integrate_segment_volumes(float3 seg_o,
     float3 tr_v = exp(-vst * span_d);
     if (pt_max3(vr.emission.rgb) > 1e-6f) {
       out_inscatter += out_tr * vr.emission.rgb *
-                       ((float3(1.0f, 1.0f, 1.0f) - tr_v) / max(vst, float3(1e-5f)));
+                       pt_volume_emission_integral(vst, tr_v, span_d);
     }
     if (pt_max3(vs) > 1e-6f && samples_per_seg > 0) {
       float inv_n = 1.0f / float(samples_per_seg);
