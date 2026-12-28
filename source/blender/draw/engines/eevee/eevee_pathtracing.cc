@@ -8301,12 +8301,17 @@ gpu::RTPipeline *PathTracingModule::trace_pipeline_get()
   return active_rt;
 }
 
+bool PathTracingModule::use_camera_alpha_peel() const
+{
+  /* Accepted and rejected samples must use the same coverage estimator. A rejected layer
+   * leaves only the background in the G-buffer. Media also need each sample's own depth. */
+  return has_deferred_alpha_ && !has_volumes_ && !inst_.pipelines.needs_pt_components &&
+         !inst_.pipelines.deferred.needs_raster_alpha() && inst_.scene->r.alphamode != R_ALPHAPREMUL;
+}
+
 void PathTracingModule::capture_camera_background()
 {
-  /* With participating media each raster sample needs its own camera segment. */
-  if (!has_deferred_alpha_ || has_volumes_ || !tlas_ || inst_.pipelines.needs_pt_components ||
-      inst_.scene->r.alphamode == R_ALPHAPREMUL)
-  {
+  if (!tlas_ || !use_camera_alpha_peel()) {
     return;
   }
   /* The camera world can differ from the indirect environment. Borrow the emission snapshot
@@ -8356,6 +8361,7 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
   unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
   unpack_pass_.bind_tlas("scene_as", tlas_.get());
+  unpack_pass_.push_constant("use_alpha_peel", use_camera_alpha_peel());
   unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
   unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
   unpack_pass_.bind_texture("in_emission_tx", &inst_.render_buffers.combined_tx);

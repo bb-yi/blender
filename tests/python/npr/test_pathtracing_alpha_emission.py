@@ -118,6 +118,35 @@ def check(directory):
     measure('black')
     background.hide_render = True
     measure('sky')
+
+    # Dithered Shader Info needs the camera's lights even when no split light pass is requested.
+    bpy.ops.object.light_add(type='SUN', location=(0, 0, 3))
+    bpy.context.object.data.energy = 3
+    sun = bpy.context.object
+    for card in panels[:len(OPACITIES)]:
+        tree = card.active_material.node_tree
+        emission = next(n for n in tree.nodes if n.type == 'EMISSION')
+        info = tree.nodes.new('ShaderNodeShaderInfo')
+        tree.links.new(info.outputs['Half-Lambert Factor'], emission.inputs['Color'])
+    for backend in ('NONE', 'AUTO'):
+        eevee.pathtracing_use_denoise = backend != 'NONE'
+        eevee.pathtracing_denoiser_backend = backend
+        for split in (False, True):
+            scene.view_layers[0].use_pass_diffuse_direct = split
+            label = f'shader-info-{backend}-{split}'
+            image = render_single_exr(scene, directory / (label + '.exr'))
+            width = surface.SIZE // 3
+            values = np.array([image[6:width - 6, x + 6:x + width - 6, 0].mean()
+                               for x in range(0, surface.SIZE, width)])
+            print('PT_CAMERA_SHADER_INFO', label, eevee.pathtracing_active_denoiser_backend,
+                  np.round(values, 6), flush=True)
+            np.testing.assert_allclose(values, OPACITIES, atol=0.04, err_msg=label)
+    scene.view_layers[0].use_pass_diffuse_direct = False
+    bpy.data.objects.remove(sun, do_unlink=True)
+    for card in panels[:len(OPACITIES)]:
+        tree = card.active_material.node_tree
+        tree.nodes.remove(next(n for n in tree.nodes if n.bl_idname == 'ShaderNodeShaderInfo'))
+
     scene.render.film_transparent = True
     eevee.pathtracing_denoiser_backend = 'AUTO'
     eevee.pathtracing_use_denoise = True

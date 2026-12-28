@@ -952,6 +952,7 @@ class PathTracingModule {
   SerShader trace_ser_shader();
   bool request_viewport_pipelines();
   gpu::RTPipeline *trace_pipeline_get();
+  bool use_camera_alpha_peel() const;
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
   void resolve_components(draw::View &view, bool temporal, DeferredLayer &layer);

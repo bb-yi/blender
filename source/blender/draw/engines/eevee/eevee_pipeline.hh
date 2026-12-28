@@ -763,6 +763,7 @@ class DeferredLayer : DeferredLayerBase {
   bool has_stencil_ = false;
   bool has_npr_aov_access_ = false;
   bool has_npr_refraction_ = false;
+  bool needs_raster_alpha_ = false;
   struct LocalPlan;
   struct LocalImageJob {
     uint resource_id;
@@ -979,6 +980,11 @@ class DeferredPipeline {
 
   /* Return the maximum amount of gbuffer layer needed. */
   int header_layer_count() const;
+
+  bool needs_raster_alpha() const
+  {
+    return opaque_layer_.needs_raster_alpha_;
+  }
 
   bool has_npr_payload() const
   {

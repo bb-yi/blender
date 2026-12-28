@@ -2191,6 +2191,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_stencil_ = false;
   has_npr_aov_access_ = false;
   has_npr_refraction_ = false;
+  needs_raster_alpha_ = false;
   local_images_.clear();
   local_plans_.clear();
   surface_layer_count_ = 0;
@@ -2682,6 +2683,9 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat,
   closure_count_ = max_ii(closure_count_, count_bits_i(closure_bits));
   has_principled_npr_v2_ |= GPU_material_principled_npr_v2_has(gpumat);
   has_surface_diffusion_ |= GPU_material_surface_diffusion_has(gpumat);
+  /* Shader Info needs the camera lighting resources, which MAT_PT_SURFACE cannot evaluate. */
+  needs_raster_alpha_ |= (closure_bits & CLOSURE_TRANSPARENCY) &&
+                         GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_INFO);
   if (!draw_state.is_outline_shell) {
     use_depth_offset_lighting_data_ |= material_uses_depth_offset_lighting_data(blender_mat,
                                                                               gpumat);

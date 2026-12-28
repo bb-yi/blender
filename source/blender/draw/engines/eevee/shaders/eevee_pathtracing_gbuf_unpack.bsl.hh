@@ -63,6 +63,7 @@ struct UnpackResources {
   [[sampler(3)]] const sampler2D in_prev_motion_tx;
   [[sampler(4)]] const sampler2D in_prev_hist_age_tx;
   [[sampler(5)]] const sampler2D in_camera_background_tx;
+  [[push_constant]] const bool use_alpha_peel;
   [[image(0, write, SFLOAT_32_32_32_32)]] image2D out_pos_t_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_norm_rough_img;
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_diff_img;
@@ -112,16 +113,9 @@ struct UnpackResources {
   uint pre_inst_id = 0xFFFFFFFFu;
   uint pre_prim_idx = 0xFFFFFFFFu;
 
-  /* The trace must use the same coverage estimator for accepted and rejected raster samples.
-   * A single peeled depth cannot represent both emission in front of a transparent
-   * surface and attenuated radiance behind it. Keep the sampled depth in a medium. */
   const bool deferred_alpha = !is_refraction_layer &&
                               (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
-  const bool peel_alpha =
-      deferred_alpha &&
-      ((srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) == 0u) &&
-      ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_NPR_COMPONENTS |
-                                     PT_DATA_FLAG_HAS_VOLUMES)) == 0u);
+  const bool peel_alpha = deferred_alpha && srt.use_alpha_peel;
 
   if (is_scaled) {
     /* Bound the primary query with the full-resolution footprint. */
