@@ -223,7 +223,7 @@ struct [[host_shared]] PathTracingData {
   uint4  vol_lpv_params;     /* x = lpv_prop_steps, y = has_lpv (0/1), z = unbiased_ms (0/1), w = pad */
   float4 sub_sample_params;  /* x = blend_weight (1/(sub+1)), y = sub_index, z = spp_count, w = is_last_sub (1.0 on final sub-sample) */
   uint4  light_bvh_roots;    /* x=primary_ris, y=all_surface, z=mesh, w=regir (PT_BVH_ROOT_INVALID = none) */
-  uint4  light_domain_counts;/* x=local_unshadowed, y=local_shadowed, z=surface_local_analytic, w=rr_sparse_mode (0=dense) */
+  uint4  light_domain_counts;/* x=local_unshadowed, y=local_shadowed, z=surface_local_analytic, w=local light sample */
   float4 light_bvh_fluxes;   /* x=primary_ris_flux, y=all_surface_flux, z=mesh_flux, w=regir_flux */
   float4 camera_pos_pad;     /* xyz=true main_view.location(), w=0 */
   float4x4 froxel_winmat_finite;

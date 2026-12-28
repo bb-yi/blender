@@ -74,11 +74,11 @@ bool PathTracingModule::sequence_unbiased_final() const
 
 bool PathTracingModule::should_discard_film_sample() const
 {
-  if (!sequence_render_active() || sequence_discard_samples_ == 0) {
+  if (!sequence_render_active() || inst_.sampling.discard_count() == 0) {
     return false;
   }
   /* sampling.step() already incremented sample_index() to 1..N for the active sample. */
-  return uint64_t(inst_.sampling.sample_index()) <= sequence_discard_samples_;
+  return inst_.sampling.sample_index() <= inst_.sampling.discard_count();
 }
 
 bool PathTracingModule::is_first_kept_sequence_sample() const
@@ -86,7 +86,7 @@ bool PathTracingModule::is_first_kept_sequence_sample() const
   if (!sequence_render_active()) {
     return false;
   }
-  return uint64_t(inst_.sampling.sample_index()) == sequence_discard_samples_ + 1;
+  return inst_.sampling.sample_index() == inst_.sampling.discard_count() + 1;
 }
 
 float2 PathTracingModule::trace_jitter_get() const
@@ -95,10 +95,10 @@ float2 PathTracingModule::trace_jitter_get() const
    * so repeat a centered subpixel pattern for its kept samples. Lighting still uses the
    * continuous frame counter. Keep progressive jitter for one sample and temporal upscaling. */
   if (sequence_render_active() && denoise_enabled() && !use_dlss_rr_get() &&
-      ((inst_.scene->r.mode & R_MBLUR) == 0 || inst_.scene->eevee.motion_blur_steps <= 1))
+      !inst_.sampling.has_multiple_shutter_steps())
   {
-    const int count = int(inst_.sampling.sample_count()) - int(sequence_discard_samples_);
-    const int index = int(inst_.sampling.sample_index()) - int(sequence_discard_samples_) - 1;
+    const int count = int(inst_.sampling.kept_sample_count());
+    const int index = int(inst_.sampling.sample_index()) - int(inst_.sampling.discard_count()) - 1;
     if (count > 1 && index >= 0 && index < count) {
       /* Centered golden-ratio lattice. Alternate opposite strata to avoid scanning across
        * the pixel in sample order. */
@@ -132,7 +132,6 @@ bool PathTracingModule::needs_vector_pass() const
 void PathTracingModule::begin_render_frame(const char *view_name)
 {
   sequence_cut_detected_ = false;
-  sequence_discard_samples_ = 0;
   if (!enabled_) {
     return;
   }
@@ -228,20 +227,12 @@ void PathTracingModule::begin_render_frame(const char *view_name)
     history_.persisted_rpte.reset();
   }
 
-  if (seq_active) {
+  if (seq_active && !sequence_unbiased_final()) {
     const SceneEEVEE &eevee = inst_.scene->eevee;
-    const int seq_samples = std::clamp(eevee.pathtracing_seq_samples, 1, 4096);
-    if (sequence_unbiased_final()) {
-      sequence_discard_samples_ = 0;
-      inst_.sampling.set_sample_count(uint64_t(seq_samples));
-    }
-    else {
-      const bool need_warmup = !history_.nrd_session_started || sequence_cut_detected_;
-      const int warmup = need_warmup ? std::clamp(eevee.pathtracing_seq_warmup, 0, 32) : 0;
-      const int cold = std::clamp(eevee.pathtracing_seq_discard_first, 0, 64);
-      sequence_discard_samples_ = uint64_t(warmup + cold);
-      inst_.sampling.set_sample_count(uint64_t(warmup + cold + seq_samples));
-    }
+    const bool need_warmup = !history_.nrd_session_started || sequence_cut_detected_;
+    const int warmup = need_warmup ? std::clamp(eevee.pathtracing_seq_warmup, 0, 32) : 0;
+    const int cold = std::clamp(eevee.pathtracing_seq_discard_first, 0, 64);
+    inst_.sampling.set_discard_count(uint64_t(warmup + cold));
   }
 }
 

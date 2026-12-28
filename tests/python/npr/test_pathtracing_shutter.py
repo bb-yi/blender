@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Blender Authors
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Check swept shadows, sample budgets, and centered exposure on the first animation frame."""
+"""Check shutter timing, sequence budgets, temporal reconstruction, and captured lighting."""
 
 import os
 from pathlib import Path
@@ -41,9 +41,10 @@ def setup(light_count):
     return scene
 
 
-def animate(scene, card):
-    for frame in (1, 3):
-        card.location.x = frame - 2
+def animate(scene, card, start=1, end=3, speed=1):
+    center = (start + end) / 2
+    for frame in (start, end):
+        card.location.x = (frame - center) * speed
         assert card.keyframe_insert(data_path='location', index=0, frame=frame)
     anim = card.animation_data
     curve, = anim.action.layers[0].strips[0].channelbag(anim.action_slot).fcurves
@@ -52,8 +53,22 @@ def animate(scene, card):
     curve.update()
     scene.frame_set(2, subframe=.25)
     evaluated = card.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    assert abs(evaluated.location.x - .25) < 1e-4, evaluated.location.x
+    assert abs(evaluated.location.x - (2.25 - center) * speed) < 1e-4, evaluated.location.x
     scene.frame_set(2)
+
+
+def read_pixels(path):
+    image = bpy.data.images.load(str(path), check_existing=False)
+    try:
+        pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape(image.size[1], image.size[0], 4)
+    finally:
+        bpy.data.images.remove(image)
+    assert np.isfinite(pixels).all(), path
+    return pixels[:, :, :3]
+
+
+def sample_count(settings):
+    return int(re.search(r'Sample Count:\s+(\d+)', settings.performance_profiler_render_report)[1])
 
 
 def render(scene, out, name, animation=False):
@@ -65,13 +80,9 @@ def render(scene, out, name, animation=False):
         assert bpy.ops.render.render(write_still=True) == {'FINISHED'}
     assert scene.frame_current == 2 and scene.frame_subframe == 0
     path = out / (name + ('-0002.exr' if animation else '.exr'))
-    image = bpy.data.images.load(str(path), check_existing=False)
-    pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape(256, 256, 4)
-    bpy.data.images.remove(image)
-    assert np.isfinite(pixels).all(), name
     report = scene.eevee.performance_profiler_render_report
     (out / (name + '.txt')).write_text(report, encoding='utf8')
-    return pixels[:, :, :3]
+    return read_pixels(path)
 
 
 def swept_shadow(out):
@@ -97,7 +108,7 @@ def swept_shadow(out):
         scene.view_layers[0].use_motion_blur = name != 'disabled'
         pixels = render(scene, out, name)
         report = settings.performance_profiler_render_report
-        count = int(re.search(r'Sample Count:\s+(\d+)', report)[1])
+        count = sample_count(settings)
         syncs = int(re.search(r' - Sync\.Begin\s+[\d.]+ ms \((\d+) call', report)[1])
         assert count == 32, (name, count)
         signal = pixels[108:148].mean(axis=(0, 2))
@@ -116,24 +127,41 @@ def swept_shadow(out):
             assert syncs == 1 and width < 8, (name, syncs, width)
 
 
-def first_frame(out):
-    scene = setup(0)
-    # Isolate the two velocity endpoints from multisampling within the shutter.
-    scene.eevee.use_pathtracing_cycles_alignment = False
-    scene.eevee.pathtracing_render_samples = 16
+def emissive_card(scale):
     bpy.data.objects['Blocker'].hide_render = True
     card = bpy.data.objects['Receiver']
-    card.scale = (.035, 1, 1)
+    card.scale = scale
     tree = card.active_material.node_tree
     tree.nodes.clear()
     emission = tree.nodes.new('ShaderNodeEmission')
     emission.inputs['Color'].default_value = (.9, 0, 0, 1)
     tree.links.new(emission.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
-    animate(scene, card)
+    return card
+
+
+def first_frame(out):
+    scene = setup(0)
+    # Isolate the two velocity endpoints from multisampling within the shutter.
+    scene.eevee.use_pathtracing_cycles_alignment = False
+    scene.eevee.pathtracing_render_samples = 16
+    animate(scene, emissive_card((.035, 1, 1)))
     profiles = {}
-    for name in ('first', 'vector', 'still'):
+    for name in ('first', 'vector', 'still', 'warmup', 'cold'):
         scene.view_layers[0].use_pass_vector = name == 'vector'
+        # Keep the exposure centered when warmup or cold samples would occupy
+        # whole shutter intervals if they counted towards the exposure.
+        if name in ('warmup', 'cold'):
+            settings = scene.eevee
+            settings.motion_blur_steps = 4
+            settings.pathtracing_seq_enable = True
+            settings.pathtracing_seq_mode = 'FAST_AI'
+            settings.pathtracing_seq_samples = 4
+            settings.pathtracing_seq_warmup = 5 if name == 'warmup' else 0
+            settings.pathtracing_seq_discard_first = 1 if name == 'warmup' else 2
         image = render(scene, out, name, animation=name != 'still')
+        if name in ('warmup', 'cold'):
+            count = sample_count(settings)
+            assert count == (10 if name == 'warmup' else 6), (name, count)
         profile = np.maximum((image[48:208, :, 0] - image[48:208, :, 1]).mean(axis=0), 0)
         assert profile.max() > .2 and np.count_nonzero(profile > .06) > 48, name
         center = float(np.dot(np.arange(256) + .5, profile) / profile.sum())
@@ -143,6 +171,167 @@ def first_frame(out):
     for name in ('first', 'vector'):
         error = float(abs(profiles[name] - profiles['still']).mean())
         assert error < .01, (name, error)
+
+
+def sequence_lens(out):
+    """Discarded samples must not shift a defocused image, even with partial lens rings."""
+    scene = setup(0)
+    scene.render.use_compositing = False
+    emissive_card((.08, .08, .08))
+    camera = scene.camera.data
+    camera.dof.use_dof = True
+    camera.dof.focus_distance = 2
+    camera.dof.aperture_fstop = .15
+    settings = scene.eevee
+    settings.pathtracing_seq_enable = True
+    settings.pathtracing_seq_mode = 'FAST_AI'
+    settings.pathtracing_seq_discard_first = 0
+    settings.pathtracing_use_denoise = True
+    settings.pathtracing_denoiser_backend = 'NRD_SH'
+    settings.use_bokeh_jittered = True
+    xy = np.arange(256, dtype=np.float64) + .5
+    for steps, samples in [(1, 4), (1, 5), (1, 7), (2, 4), (2, 6)]:
+        settings.motion_blur_steps = steps
+        settings.pathtracing_seq_samples = samples
+        centers = []
+        for warmup in (0, 5):
+            settings.pathtracing_seq_warmup = warmup
+            tag = f'lens_{steps}_{samples}_{warmup}'
+            red = render(scene, out, tag, animation=True)[:, :, 0].astype(np.float64)
+            assert sample_count(settings) == samples + warmup, tag
+            assert red.sum() > 100 and red.max() > .1, tag
+            centers.append(np.array([xy @ red.sum(axis=0), xy @ red.sum(axis=1)]) / red.sum())
+        shift = np.linalg.norm(centers[0] - centers[1])
+        print('PT_LENS_SHIFT', steps, samples, shift, centers, flush=True)
+        assert shift < .8 and np.max(abs(np.array(centers) - 128)) < 1, (steps, samples, centers)
+
+
+def sequence_budget(out):
+    """Only active shutter intervals round sequence exposure. Ordinary DoF fills whole rings."""
+    scene = setup(0)
+    scene.render.use_compositing = False
+    emissive_card((1, 1, 1))
+    scene.camera.data.dof.use_dof = True
+    scene.camera.data.dof.focus_distance = scene.camera.location.z
+    settings = scene.eevee
+    settings.pathtracing_render_samples = 8
+    settings.pathtracing_seq_samples = 5
+    settings.pathtracing_seq_warmup = 4
+    settings.pathtracing_seq_discard_first = 2
+    settings.motion_blur_steps = 4
+    settings.use_bokeh_jittered = True
+    cases = [('ring', 19), ('disabled', 11), ('layer', 11), ('four_steps', 14), ('unbiased', 5)]
+    if os.environ.get('BLENDER_DLSS_SR_TEST_FAILURE') == 'after_first_sample':
+        cases.append(('retry', 11))
+    for tag, expected in cases:
+        scene.render.use_motion_blur = tag in ('layer', 'four_steps')
+        scene.view_layers[0].use_motion_blur = tag != 'layer'
+        settings.pathtracing_seq_enable = tag != 'ring'
+        settings.pathtracing_seq_mode = 'UNBIASED_FINAL' if tag == 'unbiased' else 'FAST_AI'
+        settings.dlss_sr_render_quality = 'QUALITY' if tag == 'retry' else 'OFF'
+        pixels = render(scene, out, 'budget_' + tag)
+        count = sample_count(settings)
+        print('PT_SEQUENCE_BUDGET', tag, count, expected, flush=True)
+        assert count == expected, (tag, count, expected)
+        if tag == 'retry':
+            assert 'test injection' in settings.dlss_sr_render_status, settings.dlss_sr_render_status
+        np.testing.assert_allclose(pixels[32:-32, 32:-32].mean(axis=(0, 1)), [.9, 0, 0], atol=.03)
+
+
+def sequence_receiver(light_count, samples, end):
+    scene = setup(light_count)
+    scene.frame_end = end
+    scene.render.use_compositing = False
+    tree = bpy.data.objects['Receiver'].active_material.node_tree
+    tree.nodes.clear()
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    tree.links.new(diffuse.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+    settings = scene.eevee
+    settings.pathtracing_use_denoise = True
+    settings.pathtracing_denoiser_backend = 'NRD_SH'
+    settings.pathtracing_seq_enable = True
+    settings.pathtracing_seq_mode = 'FAST_AI'
+    settings.pathtracing_seq_samples = samples
+    settings.pathtracing_seq_warmup = 4
+    settings.pathtracing_seq_discard_first = 0
+    return scene
+
+
+def moving_area_shadow(out):
+    """A moving off-camera card casts a 32 px penumbra on a stationary receiver."""
+    scene = sequence_receiver(1, 4, 9)
+    card = bpy.data.objects['Blocker']
+    card.data.materials.clear()
+    corners = ((0, 1.1, 2), (4, 1.1, 2), (4, 2.1, 2), (0, 2.1, 2))
+    for vertex, co in zip(card.data.vertices, corners):
+        vertex.co = co
+    card.data.update()
+    lamp = bpy.data.objects['TestLight0']
+    lamp.location = (0, 3, 4)
+    lamp.data.type = 'AREA'
+    lamp.data.shape = 'SQUARE'
+    lamp.data.energy = 300
+    lamp.data.size = .25
+    animate(scene, card, start=1, end=10, speed=1 / 16)
+    settings = scene.eevee
+    settings.pathtracing_seq_warmup = 5
+    for mode in ('100', '67'):
+        settings.pathtracing_res_scale_mode = mode
+        render(scene, out, 'shadow_' + mode, animation=True)
+        assert settings.pathtracing_active_denoiser_backend == 'NRD'
+        assert settings.pathtracing_active_res_scale == mode + '%'
+        for frame in range(2, 10):
+            pixels = read_pixels(out / f'shadow_{mode}-{frame:04d}.exr')
+            profile = pixels[96:160].mean(axis=(0, 2))
+            lit, dark = profile[20:40].mean(), profile[-40:-20].mean()
+            assert lit > dark + .1, (mode, frame, lit, dark)
+            profile = (profile - dark) / (lit - dark)
+            edge = np.count_nonzero(profile > .5)
+            target = 128 + (frame - 5.5) * 16
+            width = np.count_nonzero((profile > .1) & (profile < .9))
+            print('PT_AREA_SHADOW', mode, frame, edge, target, width, flush=True)
+            assert abs(edge - target) <= 4 and 16 <= width <= 44, (mode, frame, edge, width)
+
+
+def captured_world(out):
+    """A stationary sky must converge. An eightfold jump must appear in the first bright frame."""
+    scene = sequence_receiver(0, 2, 6)
+    bpy.data.objects['Blocker'].hide_render = True
+    tree = scene.world.node_tree
+    tree.nodes.clear()
+    direction = tree.nodes.new('ShaderNodeTexCoord')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    absolute = tree.nodes.new('ShaderNodeMath')
+    absolute.operation = 'ABSOLUTE'
+    ramp = tree.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].color = (.24, .30, .45, 1)
+    ramp.color_ramp.elements[0].position = .98
+    ramp.color_ramp.elements[1].color = (25, 18, 8, 1)
+    bg = tree.nodes.new('ShaderNodeBackground')
+    tree.links.new(direction.outputs['Generated'], split.inputs[0])
+    tree.links.new(split.outputs['Z'], absolute.inputs[0])
+    tree.links.new(absolute.outputs[0], ramp.inputs[0])
+    tree.links.new(ramp.outputs[0], bg.inputs['Color'])
+    tree.links.new(bg.outputs[0], tree.nodes.new('ShaderNodeOutputWorld').inputs['Surface'])
+    strength = bg.inputs['Strength']
+    for frame, value in [(2, .3), (5, 2.4)]:
+        strength.default_value = value
+        assert strength.keyframe_insert(data_path='default_value', frame=frame)
+    anim = tree.animation_data
+    curve, = anim.action.layers[0].strips[0].channelbag(anim.action_slot).fcurves
+    for point in curve.keyframe_points:
+        point.interpolation = 'CONSTANT'
+    curve.update()
+    render(scene, out, 'world', animation=True)
+    assert scene.eevee.pathtracing_active_denoiser_backend == 'NRD'
+    frames = np.stack([read_pixels(out / f'world-{frame:04d}.exr')[24:-24, 24:-24].mean(axis=2)
+                       for frame in range(2, 7)])
+    means = frames.mean(axis=(1, 2))
+    assert min(means) > .001, means
+    noise = frames.std(axis=(1, 2)) / means
+    print('PT_CAPTURED_WORLD', means, noise, flush=True)
+    np.testing.assert_allclose(means / means[0], [1, 1, 1, 8, 8], rtol=.12)
+    assert noise[2] < .9 * noise[0], noise
 
 
 def sequence_motion(out):
@@ -233,12 +422,7 @@ def sequence_motion(out):
                 elapsed = shutter / steps
             scale = 1 if mode == '100' else 2 / 3
             path = out / f'guide_{label}_{frame:04d}.exr'
-            image = bpy.data.images.load(str(path), check_existing=False)
-            try:
-                pixels = np.asarray(image.pixels[:], dtype=np.float32).reshape(144, 240, 4)
-            finally:
-                bpy.data.images.remove(image)
-            assert np.isfinite(pixels).all(), path
+            pixels = read_pixels(path)
             for kind, cx, cy, dx, dy in probes:
                 x = round(cx - (frame - 3) * dx)
                 y = round(cy + (frame - 3) * dy)
@@ -259,5 +443,9 @@ if __name__ == '__main__':
     assert bpy.context.scene.eevee.is_hardware_raytracing_supported
     swept_shadow(directory)
     first_frame(directory)
+    sequence_budget(directory)
+    sequence_lens(directory)
+    moving_area_shadow(directory)
+    captured_world(directory)
     sequence_motion(directory)
     print('PT_SHUTTER_OK', flush=True)

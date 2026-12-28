@@ -41,8 +41,9 @@ class Sampling {
 
   /** 0 based current sample. Might not increase sequentially in viewport. */
   uint64_t sample_ = 0;
-  /** Target sample count. */
+  /** Exposure budget, independent of the discarded prefix at the first shutter time. */
   uint64_t sample_count_ = 64;
+  uint64_t discard_count_ = 0;
   /** Number of ring in the web pattern of the jittered Depth of Field. */
   uint64_t dof_ring_count_ = 0;
   /** Number of samples in the web pattern of the jittered Depth of Field. */
@@ -103,26 +104,45 @@ class Sampling {
     reset_ = true;
   }
 
-  /** Split an offline single-step budget into equal, complete lens patterns. */
-  int split_motion_blur_steps()
+  /** Split an offline single-step budget into equal shutter intervals. */
+  int split_motion_blur_steps(const bool sequence)
   {
     BLI_assert(motion_blur_steps_ == 1 && dof_sample_count_ > 0);
-    const uint64_t patterns = sample_count_ / dof_sample_count_;
-    /* Bound scene re-evaluation and keep several samples per time for reconstruction. */
-    for (int steps = 8; steps > 1; steps--) {
-      if (sample_count_ >= uint64_t(steps * 4) && patterns % steps == 0) {
+    /* A fixed-budget sequence uses a centered lens pattern at each shutter time.
+     * Other renders use complete rings, with at least four samples per interval. */
+    const uint64_t samples_per_step = sequence ? 2 : 4;
+    const uint64_t lens_period = sequence ? 1 : dof_sample_count_;
+    for (int steps = sequence ? 2 : 8; steps > 1; steps--) {
+      if (sample_count_ >= steps * samples_per_step && sample_count_ % (steps * lens_period) == 0) {
         motion_blur_steps_ = steps;
+        if (sequence && dof_ring_count_ > 0) {
+          dof_sample_count_ = sample_count_ / motion_blur_steps_;
+          dof_ring_count_ = sampling_web_ring_count_get(dof_web_density_, dof_sample_count_);
+        }
         return steps;
       }
     }
     return 1;
   }
 
-  void set_sample_count(uint64_t count)
+  bool has_multiple_shutter_steps() const
   {
-    const uint64_t min_count = math::max(uint64_t(1), count);
-    const uint64_t steps = math::max(uint64_t(1), motion_blur_steps_);
-    sample_count_ = ((min_count + steps - 1) / steps) * steps;
+    return motion_blur_steps_ > 1;
+  }
+
+  void set_discard_count(uint64_t count)
+  {
+    discard_count_ = count;
+  }
+
+  uint64_t discard_count() const
+  {
+    return discard_count_;
+  }
+
+  uint64_t kept_sample_count() const
+  {
+    return sample_count_;
   }
 
   /* Viewport Only: true if an update happened in the scene and accumulation needs reset. */
@@ -160,13 +180,13 @@ class Sampling {
   /* Returns true if rendering has finished. */
   bool finished() const
   {
-    return (sample_ >= sample_count_) || check_time_limit_reached();
+    return (sample_ >= sample_count()) || check_time_limit_reached();
   }
 
   /* Returns true if viewport smoothing and sampling has finished. */
   bool finished_viewport() const
   {
-    return ((viewport_sample_ >= sample_count_) && !interactive_mode_) ||
+    return ((viewport_sample_ >= sample_count()) && !interactive_mode_) ||
            check_time_limit_reached();
   }
 
@@ -176,10 +196,10 @@ class Sampling {
     return interactive_mode_;
   }
 
-  /* Target sample count. */
+  /* Total work, including the discarded prefix. */
   uint64_t sample_count() const
   {
-    return sample_count_;
+    return sample_count_ + discard_count_;
   }
 
   /* 0 based current sample. Might not increase sequentially in viewport. */
@@ -238,9 +258,11 @@ class Sampling {
    * depsgraph was updated by MotionBlur::step(). */
   bool do_render_sync() const
   {
-    const uint64_t steps = math::max(uint64_t(1), motion_blur_steps_);
-    const uint64_t step_samples = math::max(uint64_t(1), sample_count_ / steps);
-    return ((sample_ % step_samples) == 0);
+    if (sample_ <= discard_count_) {
+      return sample_ == 0;
+    }
+    const uint64_t step_samples = sample_count_ / motion_blur_steps_;
+    return (sample_ - discard_count_) % step_samples == 0;
   }
 
   /**

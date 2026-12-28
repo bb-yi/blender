@@ -85,10 +85,14 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
     }
   }
 
-  motion_blur_steps_ = !inst_.is_viewport() && scene_ref != nullptr &&
-                               ((scene_ref->r.mode & R_MBLUR) != 0) ?
+  motion_blur_steps_ = !inst_.is_viewport() && inst_.motion_blur.is_requested() ?
                            scene_ref->eevee.motion_blur_steps :
                            1;
+  discard_count_ = 0;
+  const bool sequence = inst_.path_tracing.sequence_render_active();
+  if (sequence) {
+    sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
+  }
   sample_count_ = divide_ceil_u(sample_count_, motion_blur_steps_);
 
   if (scene_ref != nullptr && (scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER)) {
@@ -100,16 +104,20 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
     else {
       dof_ring_count_ = sampling_web_ring_count_get(dof_web_density_, sample_count_);
     }
-    dof_sample_count_ = sampling_web_sample_count_get(dof_web_density_, dof_ring_count_);
-    /* Change total sample count to fill the web pattern entirely. */
-    sample_count_ = divide_ceil_u(sample_count_, dof_sample_count_) * dof_sample_count_;
+    if (sequence) {
+      dof_sample_count_ = sample_count_;
+    }
+    else {
+      dof_sample_count_ = sampling_web_sample_count_get(dof_web_density_, dof_ring_count_);
+      sample_count_ = divide_ceil_u(sample_count_, dof_sample_count_) * dof_sample_count_;
+    }
   }
   else {
     dof_ring_count_ = 0;
     dof_sample_count_ = 1;
   }
 
-  /* Only multiply after to have full the full DoF web pattern for each time steps. */
+  /* Each shutter time receives the same number of kept samples. */
   sample_count_ *= motion_blur_steps_;
 
   auto clamp_value_load = [](float value) { return (value > 0.0) ? value : unclamped_max; };
@@ -160,6 +168,7 @@ void Sampling::init(const Object &probe_object)
       probe_object);
 
   sample_count_ = max_ii(1, lightprobe.grid_bake_samples);
+  discard_count_ = 0;
   sample_ = 0;
   start_render_time_ = BLI_time_now_seconds();
 }
@@ -346,7 +355,7 @@ void Sampling::step()
   }
 
   data_.sample_index = int(sample_);
-  data_.sample_count = int(sample_count_);
+  data_.sample_count = int(sample_count());
 
   data_.push_update();
 
@@ -428,7 +437,23 @@ void Sampling::dof_disk_sample_get(float *r_radius, float *r_theta) const
     return;
   }
 
-  int s = sample_ - 1;
+  /* Keep the lens phase independent of any discarded warmup samples. */
+  const int index = int(sample_ - 1 - (sample_ > discard_count_ ? discard_count_ : 0));
+  const int count = int(dof_sample_count_);
+  if (count != sampling_web_sample_count_get(dof_web_density_, dof_ring_count_)) {
+    /* A partial ring can shift the center of the bokeh. Sample opposite pairs in
+     * equal-area annuli, reserving the center for an odd budget. Rotate the pattern
+     * between shutter intervals to cover the aperture even at two samples per time. */
+    const int i = index % count;
+    const bool center = (count & 1) && i == count - 1;
+    const float phase = float(index / count) / float(motion_blur_steps_);
+    const float step = 0.5f * (std::sqrt(5.0f) - 1.0f);
+    *r_radius = center ? 0.0f : std::sqrt(float((i & ~1) + 1 + (count & 1)) / float(count));
+    *r_theta = float(M_PI) * (math::fract(phase + step * float(i / 2)) + float(i & 1));
+    return;
+  }
+
+  int s = index;
   int ring = 0;
   int ring_sample_count = 1;
   int ring_sample = 1;

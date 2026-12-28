@@ -8804,6 +8804,20 @@ void PathTracingModule::render(draw::View &view,
                          sun->influence_shadow.z > 0.5f && sun->spot_flags.z > 0.0f &&
                          sun->excluded_shadow_sets == uint2(0u) &&
                          sun->excluded_light_sets == uint2(0u);
+  /* The receiver velocity cannot track an independently moving occluder. When Film has
+   * several samples and local lights are enumerated, reconstruct their diffuse term in the
+   * current frame. Keep noisy light selection, split passes and viewport samples in REBLUR. */
+  const bool split_local_diffuse = !inst_.is_viewport() && !disable_nrd && !use_dlss_rr &&
+                                   !inst_.pipelines.needs_pt_components && !sigma_sun &&
+                                   (has_moving_instance_ || inst_.sampling.has_multiple_shutter_steps()) &&
+                                   !debug_view_active() &&
+                                   inst_.scene->eevee.pathtracing_cycles_alignment &&
+                                   (channels & combined_channels) == combined_channels &&
+                                   data_buf_.direct_scale == data_buf_.indirect_scale &&
+                                   data_buf_.light_domain_counts.y > 0 &&
+                                   data_buf_.light_domain_counts.y <= PT_MAX_ENUM_SHADOWED_LIGHTS &&
+                                   data_buf_.light_domain_counts.x <= PT_MAX_ENUM_UNSHADOWED_LIGHTS &&
+                                   inst_.sampling.kept_sample_count() >= 4;
   /* SIGMA and the sharp HDR contribution share the fourth diffuse guide component. */
   const bool env_cdf_active = (data_buf_.world_env_params.x > 0.5f) && world_env_cdf_valid_;
   const bool split_world_sun = env_cdf_active && world_sun_table_.y > 0 && !disable_nrd &&
@@ -8817,8 +8831,10 @@ void PathTracingModule::render(draw::View &view,
                                  history_.prev_shared_lighting != shared_lighting ||
                                  history_.prev_filter_scatter_sun != filter_scatter_sun ||
                                  history_.prev_split_world_sun != split_world_sun ||
+                                 history_.prev_split_local_diffuse != split_local_diffuse ||
                                  history_.prev_sigma_sun != sigma_sun;
   history_.prev_split_world_sun = split_world_sun;
+  history_.prev_split_local_diffuse = split_local_diffuse;
   history_.prev_sigma_sun = sigma_sun;
   history_.prev_filter_scatter_sun = filter_scatter_sun;
   history_.prev_use_dlss_rr = use_dlss_rr;
@@ -9211,6 +9227,7 @@ void PathTracingModule::render(draw::View &view,
       ((is_ref_preset || seq_unbiased) ? PT_DATA_FLAG2_REFERENCE_PRESET : 0u) |
       (!inst_.is_viewport() ? PT_DATA_FLAG2_FINAL_RENDER : 0u) |
       (filter_scatter_sun ? PT_DATA_FLAG2_FILTER_SCATTER_SUN : 0u) |
+      (split_local_diffuse ? PT_DATA_FLAG2_SPLIT_LOCAL_DIFFUSE : 0u) |
       (use_froxel ? PT_DATA_FLAG2_GPU_FROXEL_VOLUME : 0u) |
       (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
       (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |
@@ -9320,7 +9337,14 @@ void PathTracingModule::render(draw::View &view,
   /* Keep DLSS-RR / NRD input dense by default. Hidden 3/4 sparse sampling causes age-gated
    * discontinuities under nonlinear reconstruction. */
   data_buf_.pt_pad3 = 4u;
-  data_buf_.light_domain_counts.w = 0u;
+  /* Film resolves local shadows within this exposure. Align the Owen-Sobol block to
+   * the kept samples even if a warmup prefix ended halfway through a stratum. */
+  data_buf_.light_domain_counts.w = data_buf_.sample_index;
+  if (split_local_diffuse && seq_active && !should_discard_film_sample()) {
+    const uint kept = uint(inst_.sampling.kept_sample_count());
+    const uint index = eevee_sample_index - uint(inst_.sampling.discard_count()) - 1u;
+    data_buf_.light_domain_counts.w = ((data_buf_.sample_index - index) / kept) * kept + index;
+  }
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
   data_buf_.prev_world_to_view = history_.prev_world_to_view;
   data_buf_.prev_view_to_clip = history_.prev_view_to_clip;
@@ -9472,6 +9496,7 @@ void PathTracingModule::render(draw::View &view,
           PathTracingData &sd = static_cast<PathTracingData &>(*sub_data_bufs_[sub]);
           sd = static_cast<const PathTracingData &>(data_buf_);
           sd.sample_index = base_sample_idx * uint(pt_spp) + uint(sub);
+          sd.light_domain_counts.w = data_buf_.light_domain_counts.w * uint(pt_spp) + uint(sub);
           sd.sub_sample_params = float4(
               1.0f / float(sub + 1), float(sub), float(pt_spp), (sub + 1 == pt_spp) ? 1.0f : 0.0f);
           sub_data_bufs_[sub]->push_update();

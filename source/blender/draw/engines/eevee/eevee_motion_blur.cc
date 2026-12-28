@@ -71,12 +71,11 @@ void MotionBlurModule::init()
 
   /* Screen-space blur only knows the receiver's velocity. Sample moving shadows and
    * reflections at their own shutter times in aligned PT renders. Keep the scene's
-   * explicit multi-step schedule, sequence warmup and time-limited schedules intact. */
+   * explicit multi-step and time-limited schedules intact. */
   const bool sample_shutter = inst_.is_image_render && inst_.path_tracing.enabled() &&
-                              !inst_.path_tracing.sequence_render_active() &&
                               scene->eevee.pathtracing_cycles_alignment &&
                               scene->eevee.motion_blur_steps == 1 && shutter_time_ > 0.0f &&
-                              scene->eevee.time_limit <= 0.0f && inst_.sampling.sample_count() >= 8;
+                              scene->eevee.time_limit <= 0.0f && inst_.sampling.kept_sample_count() >= 4;
 
   step_id_ = 1;
 
@@ -86,7 +85,8 @@ void MotionBlurModule::init()
     inst_.velocity.step_sync(STEP_PREVIOUS, time_steps_[0]);
     inst_.velocity.step_sync(STEP_NEXT, time_steps_[2]);
     if (sample_shutter && inst_.velocity.shutter_has_transform_motion()) {
-      const int steps = inst_.sampling.split_motion_blur_steps();
+      const int steps = inst_.sampling.split_motion_blur_steps(
+          inst_.path_tracing.sequence_render_active());
       if (steps > 1) {
         /* The shutter opening is unchanged. Only replace the first interval's endpoint. */
         set_time_steps(steps);

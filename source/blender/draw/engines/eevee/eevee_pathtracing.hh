@@ -215,6 +215,7 @@ struct PathTracingHistory {
   bool prev_filter_scatter_sun = false;
   bool prev_sigma_sun = false;
   bool prev_split_world_sun = false;
+  bool prev_split_local_diffuse = false;
   bool has_denoiser_prev = false;
   int prev_dlss_preset = 0;
 };
@@ -435,7 +436,6 @@ class PathTracingModule {
   bool sharc_reset_pending_ = false;
   bool sharc_decay_pending_ = false;
   bool sequence_cut_detected_ = false;
-  uint64_t sequence_discard_samples_ = 0;
   draw::PassSimple sharc_resolve_pass_{"PathTracing.SharcResolve"};
   DeviceStorageBuffer<SharcScratchNode> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
   size_t sharc_scratch_gpu_size_ = 0;

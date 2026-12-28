@@ -2566,7 +2566,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float pdf_light_w = 0.0f;
       bool is_area = false;
       /* 直接光软阴影改用蓝噪样本：百叶窗半影与点/面光软阴影在 1-spp 下不再低频结块 */
-      float2 u_l = pt_stbn_2d(px, pt.sample_index, 10u + lid);
+      const uint light_sample = ltype == 1u ? pt.sample_index : pt.light_domain_counts.w;
+      float2 u_l = pt_stbn_2d(px, light_sample, 10u + lid);
 
       if (ltype == 1u) {
         float3 sun_c = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
@@ -7367,6 +7368,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       d_res.local_diff += d_res.sun_diff;
       d_res.local_spec += d_res.sun_spec;
       direct_lit = float3(0.0f);
+    }
+    /* The direct buffer receives camera attenuation later. Clear this contribution here
+     * so neither REBLUR nor the ReSTIR resolve can add it a second time. */
+    if ((pt.vol_pad2 & PT_DATA_FLAG2_SPLIT_LOCAL_DIFFUSE) != 0u &&
+        !is_shadow_catcher && !primary_hair && !primary_sss && !scatter &&
+        !diffuse_transmission && trans_w <= 0.01f) {
+      direct_lit += d_res.local_diff;
+      d_res.local_diff = float3(0.0f);
     }
     const float3 local_vol_tr = shared_lighting ? float3(1.0f) : prim_vol_tr;
     const float3 nrd_local_diff = d_res.local_diff * local_vol_tr;

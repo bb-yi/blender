@@ -1292,6 +1292,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       /* init() already moved the scene into the shutter interval. Restore the
        * request time saved by motion blur, not the current evaluated subframe. */
       motion_blur.restore_time();
+      const uint64_t discard = sampling.discard_count();
       this->init(full_extent,
                  &rect,
                  &rect,
@@ -1302,6 +1303,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
                  const_cast<View *>(drw_view),
                  v3d,
                  rv3d);
+      sampling.set_discard_count(discard);
       render_sync();
       continue;
     }
