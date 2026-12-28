@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "BKE_attribute.hh"
+#include "BKE_colorband.hh"
 #include "BKE_curves.hh"
 #include "BKE_geometry_set.hh"
 #include "BKE_image.hh"
@@ -35,6 +36,8 @@
 #include "BLI_bounds.hh"
 #include "BLI_hash_mm3.hh"
 #include "BLI_listbase.hh"
+#include "BLI_math_base.hh"
+#include "BLI_math_color_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_task.hh"
@@ -515,37 +518,53 @@ static float4 eval_color_input(SurfaceInput input,
     return sanitize_finite4(color, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
-    const float fac = std::clamp(value_input("Factor", 0.5f), 0.0f, 1.0f);
     const bool is_legacy = STREQ(src.idname, "ShaderNodeMixRGB");
+    if (!is_legacy && output && output->type == SOCK_FLOAT) {
+      const float v = eval_float_socket_ptr(
+          socket, fallback.x, cache, depth, input.group, out_resolved);
+      return float4(v, v, v, 1.0f);
+    }
+    const auto *mix = is_legacy ? nullptr : static_cast<const NodeShaderMix *>(src.storage);
+    bool fac_ok = true;
+    float fac = eval_float_socket(src, "Factor", 0.5f, cache, depth + 1, input.group, &fac_ok);
+    if (!mix || mix->clamp_factor) {
+      fac = std::clamp(fac, 0.0f, 1.0f);
+    }
     bool a_ok = true;
     bool b_ok = true;
-    const float4 a = color_input(is_legacy ? "Color1" : "A", &a_ok);
+    float4 a = color_input(is_legacy ? "Color1" : "A", &a_ok);
     const float4 b = color_input(is_legacy ? "Color2" : "B", &b_ok);
     if (out_resolved) {
-      *out_resolved = a_ok && b_ok;
+      *out_resolved = fac_ok && a_ok && b_ok;
     }
-    if (is_legacy) {
-      if (src.custom1 == MA_RAMP_MULT) {
-        return sanitize_finite4(a * (1.0f - fac) + (a * b) * fac, fallback);
-      }
-      if (src.custom1 == MA_RAMP_ADD) {
-        return sanitize_finite4(a + b * fac, fallback);
-      }
-      if (src.custom1 == MA_RAMP_SCREEN) {
-        const float4 scr = float4(1.0f) - (float4(1.0f) - a) * (float4(1.0f) - b);
-        return sanitize_finite4(a * (1.0f - fac) + scr * fac, fallback);
-      }
+    ramp_blend(mix ? mix->blend_type : src.custom1, a, fac, b);
+    if (mix ? mix->clamp_result : (src.custom2 & SHD_MIXRGB_CLAMP)) {
+      a = math::clamp(a, float4(0.0f), float4(1.0f));
     }
-    return sanitize_finite4(a * (1.0f - fac) + b * fac, fallback);
+    return sanitize_finite4(a, fallback);
   }
   if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
     const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
     if (coba->tot > 0) {
-      float4 sum(0.0f);
-      for (int i = 0; i < coba->tot; i++) {
-        sum += float4(coba->data[i].r, coba->data[i].g, coba->data[i].b, coba->data[i].a);
+      bool fac_ok = true;
+      const float fac = eval_float_socket(
+          src, "Factor", 0.5f, cache, depth + 1, input.group, &fac_ok);
+      float4 result;
+      if (!fac_ok || !BKE_colorband_evaluate(coba, fac, result)) {
+        /* For spatial inputs keep the proposal estimate, but do not use it to tint a texture. */
+        if (out_resolved) {
+          *out_resolved = false;
+        }
+        result = float4(0.0f);
+        for (int i = 0; i < coba->tot; i++) {
+          result += float4(coba->data[i].r, coba->data[i].g, coba->data[i].b, coba->data[i].a);
+        }
+        result /= float(coba->tot);
       }
-      return sanitize_finite4(sum / float(coba->tot), fallback);
+      if (output && output->type == SOCK_FLOAT) {
+        result = float4(result.w, result.w, result.w, 1.0f);
+      }
+      return sanitize_finite4(result, fallback);
     }
   }
   if (STREQ(src.idname, "ShaderNodeInvert")) {
@@ -566,9 +585,24 @@ static float4 eval_color_input(SurfaceInput input,
                             fallback);
   }
   if (STREQ(src.idname, "ShaderNodeHueSaturation")) {
-    const float v = value_input("Value", 1.0f);
     const float4 c = color_input("Color", out_resolved);
-    return sanitize_finite4(float4(c.x * v, c.y * v, c.z * v, c.w), fallback);
+    auto parameter = [&](const char *name, float default_value) {
+      bool resolved = true;
+      const float v = eval_float_socket(
+          src, name, default_value, cache, depth + 1, input.group, &resolved);
+      if (out_resolved && !resolved) {
+        *out_resolved = false;
+      }
+      return v;
+    };
+    float3 hsv, adjusted;
+    rgb_to_hsv_v(c, hsv);
+    hsv.x = math::fract(hsv.x + parameter("Hue", 0.5f) + 0.5f);
+    hsv.y = std::clamp(hsv.y * parameter("Saturation", 1.0f), 0.0f, 1.0f);
+    hsv.z *= parameter("Value", 1.0f);
+    hsv_to_rgb_v(hsv, adjusted);
+    const float3 rgb = math::interpolate(float3(c), adjusted, parameter("Factor", 1.0f));
+    return sanitize_finite4(float4(math::max(rgb, float3(0.0f)), c.w), fallback);
   }
   if (STREQ(src.idname, "ShaderNodeCombineColor") || STREQ(src.idname, "ShaderNodeCombineRGB")) {
     const char *r_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "R" : "Red";
@@ -749,6 +783,22 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
     }
     return sanitize_finite(out_v, fallback);
   }
+  /* Use the active color output for linked float inputs too. A color Mix has a second,
+   * inactive pair of float inputs with the same display names. */
+  if (src.type_legacy == SH_NODE_VALTORGB ||
+      (output && output->type == SOCK_RGBA &&
+       ELEM(src.type_legacy,
+            SH_NODE_MIX,
+            SH_NODE_MIX_RGB_LEGACY,
+            SH_NODE_HUE_SAT,
+            SH_NODE_INVERT,
+            SH_NODE_RGB)))
+  {
+    const float4 color = eval_color_input(input, float4(fallback), cache, depth, out_resolved);
+    return sanitize_finite(output && output->type == SOCK_FLOAT ?
+                               color.x : IMB_colormanagement_get_luminance(color),
+                           fallback);
+  }
   if (STREQ(src.idname, "ShaderNodeMix")) {
     bool f_ok = true, a_ok = true, b_ok = true;
     const auto *storage = static_cast<const NodeShaderMix *>(src.storage);
@@ -763,25 +813,6 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
       *out_resolved = f_ok && a_ok && b_ok;
     }
     return sanitize_finite(a * (1.0f - fac) + b * fac, fallback);
-  }
-  /* ColorRamp：取所有色标亮度的均值（Alpha 输出取 alpha 均值），避免程序化
-   * 渐变/噪波接到 Roughness / Metallic / Alpha 时直接回退默认值 1.0。 */
-  if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
-    const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
-    if (coba->tot > 0) {
-      const bool want_alpha = (socket->link->fromsock != nullptr) &&
-                              STREQ(socket->link->fromsock->name, "Alpha");
-      float sum = 0.0f;
-      for (int i = 0; i < coba->tot; i++) {
-        sum += want_alpha ? coba->data[i].a :
-                            (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
-                             0.0722f * coba->data[i].b);
-      }
-      if (out_resolved) {
-        *out_resolved = false;
-      }
-      return sanitize_finite(sum / float(coba->tot), fallback);
-    }
   }
   if (STREQ(src.idname, "ShaderNodeClamp")) {
     bool ok = true;

@@ -83,6 +83,42 @@ def reflected_strand(scene, image, directory):
     return samples
 
 
+def check_color_inputs(scene, panel, directory, dump):
+    tree = panel.active_material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
+    ramp = tree.nodes.new('ShaderNodeValToRGB')
+    ramp.inputs[0].default_value = .25
+    ramp.color_ramp.interpolation = 'CONSTANT'
+    ramp.color_ramp.elements[0].color = (1, 0, 0, .25)
+    ramp.color_ramp.elements[1].color = (0, 1, 0, .8)
+    reroute = tree.nodes.new('NodeReroute')
+    tree.links.new(ramp.outputs['Alpha'], reroute.inputs[0])
+    tree.links.new(reroute.outputs[0], shader.inputs['Roughness'])
+    hsv = tree.nodes.new('ShaderNodeHueSaturation')
+    hsv.inputs['Hue'].default_value = 2 / 3
+    hsv.inputs['Saturation'].default_value = .5
+    hsv.inputs['Value'].default_value = .75
+    hsv.inputs['Factor'].default_value = .5
+    tree.links.new(ramp.outputs['Color'], hsv.inputs['Color'])
+    mix = tree.nodes.new('ShaderNodeMix')
+    mix.data_type = 'RGBA'
+    mix.blend_type = 'MULTIPLY'
+    mix.inputs[0].default_value = .5
+    tree.links.new(hsv.outputs['Color'], mix.inputs[6])
+    mix.inputs[7].default_value = (.5, 1, .25, 1)
+    tree.links.new(mix.outputs[2], shader.inputs['Base Color'])
+    surface.render(scene, directory / 'color_inputs.exr', 1)
+    materials = json.loads(dump.read_text(encoding='utf-8'))['materials']
+    record = next(m for m in materials if m['name'] == 'Panel')
+    print('PT_COLOR_INPUTS', record, flush=True)
+    # Red -> half-strength HSV rotation toward yellow -> multiply at 50%.
+    np.testing.assert_allclose(record['base_color'], [.65625, .375, .1171875], atol=1e-5)
+    np.testing.assert_allclose(record['roughness'], .25, atol=1e-5)
+
+
 def check(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -165,6 +201,7 @@ def check(directory):
         results[label] = bands
         print('PT_GROUP_TEXTURE', label, record, bands, flush=True)
 
+    check_color_inputs(scene, panel, directory, dump)
     panel.hide_render = True
     strand = reflected_strand(scene, image, directory)
     for record in records.values():
