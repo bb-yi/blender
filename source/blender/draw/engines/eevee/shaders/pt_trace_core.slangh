@@ -1044,6 +1044,10 @@ float3 pt_gpu_froxel_shadow_transmittance(float3 origin, float3 dir, float max_d
 }
 #endif
 
+#ifndef PT_SURFACE_ONLY
+/* Volume lighting reuses the layered shadow query at many sites. Keep surface rays inline. */
+[noinline]
+#endif
 float3 pt_trace_shadow_trans(float3 origin,
                              float3 dir,
                              float max_dist,
