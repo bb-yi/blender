@@ -7913,7 +7913,9 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
 
   PtRayCone cone = camera.cone;
 
-  PtSharcTrainNode nodes[6];
+  /* The next hit after the last stored bounce contributes to sharc_tail. */
+  static const int max_train_nodes = 3;
+  PtSharcTrainNode nodes[max_train_nodes] = {};
   int sharc_len = 0;
   float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
   float3 camera_layer_emission = float3(0.0f);
@@ -7932,7 +7934,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     PtHit h = pt_trace_ray_ser(scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, false, 0u);
     if (!h.hit) {
       float sky_mis = 1.0f;
-      if (sharc_len > 0 && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
+      /* Primary diffuse training also samples the world in direct_0. */
+      if (prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
         float env_pdf_hit = pt_eval_world_env_pdf(dir);
         if (env_pdf_hit > 0.0f) {
           sky_mis = pt_power_heuristic(prev_bsdf_pdf, env_pdf_hit);
@@ -7992,39 +7995,33 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
     bool sh_hit_woff = pt_inst_world_env_disabled(s.inst);
     bool sh_linked_bypass = ((pt.vol_pad2 & PT_DATA_FLAG2_HAS_LIGHT_LINKING) != 0u) &&
                             (sh_hit_ls != 0u || sh_hit_woff);
-    float3 b_dom_wi_sh;
-    float next_sh_nee_flux;
-    float3 direct_b = pt_eval_bounce_direct(
-        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, false,
-        (b < 4u && sharc_len < 3) ? (PT_RAY_DIFFUSE | PT_RAY_GLOSSY) : 0u, s.eps,
-        sh_hit_ls, sh_hit_woff, rng, b_dom_wi_sh, next_sh_nee_flux);
-    sh_cur_recv_ls = sh_hit_ls;
-    sh_cur_world_off = sh_hit_woff;
-    sh_nee_domain_flux = next_sh_nee_flux;
-
-    /* 官方 SHaRC 自举（Bootstrapping）：b>=2 且步长足够时直接读取上帧已收敛缓存截断，大幅压低训练方差 */
-    if (!sh_linked_bypass && b >= 2u && sharc_diff) {
-      int q_lvl_t = pt_sharc_level(length(s.hp - cam_pos), train_eff_scale);
-      float q_vsz_t = pt_sharc_voxel_size(q_lvl_t, train_eff_scale);
-      if (h.t > (q_vsz_t * 1.7320508f)) {
-        float3 s_boot_gi;
-        if (pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, s_boot_gi)) {
-          sharc_tail = pt_clamp_luma(
-              s.mat_emis * emis_mis + direct_b + s_boot_gi * s.demod_f, sharc_b_cap);
+    const bool terminal = sharc_len >= max_train_nodes;
+    /* A cache entry contains local direct light and the scattered continuation.
+     * Emission is added after storing the entry, so only it belongs outside a hit. */
+    if (!sh_linked_bypass && sharc_diff && (terminal || b >= 2u)) {
+      const int level = pt_sharc_level(length(s.hp - cam_pos), train_eff_scale);
+      const float voxel = pt_sharc_voxel_size(level, train_eff_scale);
+      if (terminal || h.t > voxel * 1.7320508f) {
+        float3 cached;
+        if (pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, cached)) {
+          sharc_tail = pt_clamp_luma(s.mat_emis * emis_mis + cached * s.demod_f, sharc_b_cap);
           break;
         }
       }
     }
 
-    if (sharc_len >= 3) {
-      sharc_tail = s.mat_emis * emis_mis + direct_b;
-      if (!sh_linked_bypass && sharc_diff) {
-        float3 s_tail_gi;
-        if (pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, s_tail_gi)) {
-          sharc_tail += s_tail_gi * s.demod_f;
-        }
-      }
-      sharc_tail = pt_clamp_luma(sharc_tail, sharc_b_cap);
+    float3 b_dom_wi_sh;
+    float next_sh_nee_flux;
+    float3 direct_b = pt_eval_bounce_direct(
+        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, false,
+        (b < 4u && !terminal) ? (PT_RAY_DIFFUSE | PT_RAY_GLOSSY) : 0u, s.eps,
+        sh_hit_ls, sh_hit_woff, rng, b_dom_wi_sh, next_sh_nee_flux);
+    sh_cur_recv_ls = sh_hit_ls;
+    sh_cur_world_off = sh_hit_woff;
+    sh_nee_domain_flux = next_sh_nee_flux;
+
+    if (terminal) {
+      sharc_tail = pt_clamp_luma(s.mat_emis * emis_mis + direct_b, sharc_b_cap);
       break;
     }
 
