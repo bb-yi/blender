@@ -145,6 +145,60 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
                     expected = np.exp(-thickness * (1 - color))
                     np.testing.assert_allclose(value / clear, expected, atol=0.02)
 
+    def test_refracted_receiver_guides(self):
+        """NRD should follow the tilted receiver through glass unless the surface is locked."""
+        eevee = self.scene.eevee
+        eevee.pathtracing_use_custom_samples = True
+        eevee.pathtracing_render_samples = 1
+        eevee.pathtracing_use_denoise = True
+        eevee.pathtracing_denoiser_backend = 'NRD_SH'
+        eevee.use_pathtracing_cycles_alignment = True
+        eevee.pathtracing_use_psr = False
+        eevee.pathtracing_use_restir_gi = False
+        self.scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+        receiver = bpy.data.materials.new('Receiver')
+        receiver.node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = .72
+        self.back.data.materials[0] = receiver
+        self.back.rotation_euler.y = np.pi / 6
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, -.1))
+        slab = bpy.context.object
+        slab.scale = (5, 5, .2)
+        glass = bpy.data.materials.new('Glass')
+        slab.data.materials.append(glass)
+        bsdf = glass.node_tree.nodes['Principled BSDF']
+        bsdf.inputs['Roughness'].default_value = .004
+        bsdf.inputs['IOR'].default_value = 1.333
+        bsdf.inputs['Transmission Weight'].default_value = 1
+
+        def guide(label, view):
+            eevee.pathtracing_debug_view = view
+            value = forward.center(forward.render('guide_' + label))[:3]
+            self.assertEqual(eevee.pathtracing_active_denoiser_backend, 'NRD')
+            return value
+
+        normal = guide('normal', 'GUIDE_NORMAL') * 2 - 1
+        roughness = guide('roughness', 'GUIDE_ROUGHNESS')
+        thin = guide('thin', 'SPECULAR_HIT_DISTANCE')
+        # Moving only the rear interface preserves the total path at normal incidence.
+        slab.location.z, slab.scale.z = -.7, 1.4
+        thick = guide('thick', 'SPECULAR_HIT_DISTANCE')
+        glass.pt_dominant_bounce = 'SURFACE'
+        surface = guide('surface', 'GUIDE_NORMAL')
+        glass.pt_dominant_bounce = 'AUTO'
+        glass.pt_block_mv = True
+        blocked = guide('blocked', 'GUIDE_NORMAL')
+        glass.pt_block_mv = False
+        self.back.hide_render = True
+        sky = guide('world', 'SPECULAR_HIT_DISTANCE')
+
+        np.testing.assert_allclose(normal, (.5, 0, np.sqrt(.75)), atol=.006)
+        np.testing.assert_allclose(roughness, .72, atol=.01)
+        self.assertTrue(0 < thin[0] < 1)
+        np.testing.assert_allclose(thick, thin, rtol=.01)
+        np.testing.assert_allclose(sky, 1, atol=.004)
+        for locked in (surface, blocked):
+            np.testing.assert_allclose(locked, (.5, .5, 1), atol=.004)
+
     def test_lit_refractor(self):
         bpy.ops.object.light_add(type='SUN')
         bpy.context.object.data.energy = 2

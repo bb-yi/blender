@@ -6462,12 +6462,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     bool t_hit_surface = false;
     bool t_curved_bend = false;
     bool t_lens_path = is_prim_tir;
+    float probe_dist = 0.0f;
     float3 t_virt_wp = hit_p;
     float3 t_prev_virt_wp = hit_p;
     if (!prim_psd_exclude && !is_unbiased_ref && (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u) {
       float3 probe_o = next_o;
       float3 probe_d = refr_dir_n;
-      float probe_dist = 0.0f;
       PtInteriorList probe_il = t_ilist;
       float3x3 xform_t = pt_rotate_from_to(probe_d, ray_in);
       for (int step = 0; step < 6; step++) {
@@ -6478,10 +6478,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
           t_hit_bg = true;
           t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
           t_n = pt_safe_normalize(mul(xform_t, -probe_d), -ray_in);
-          t_r = (pt_cycles_aligned() && !prim_thin && roughness < 0.15f) ? roughness : 1.0f;
+          t_r = 1.0f;
           t_diff = sqrt(sky_bg / (1.0f + pt_max3(sky_bg)));
           t_spec = float3(0.0f, 0.0f, 0.0f);
-          t_virt_wp = hit_p + ray_in * (probe_dist + 1.0e4f);
+          probe_dist += 1.0e4f;
+          t_virt_wp = hit_p + ray_in * probe_dist;
           t_prev_virt_wp = t_virt_wp;
           break;
         }
@@ -6629,17 +6630,23 @@ void pt_trace_pixel(uint2 px, uint2 res)
       w_r /= w_sum;
       guide_n = pt_safe_normalize(w_s * n + w_t * t_n + w_r * r_n, n);
       guide_r = clamp(w_s * roughness + w_t * t_r + w_r * r_r, 0.0f, 1.0f);
+      const bool follow_transmission = !prim_block_mv && t_hit_bg &&
+                                       (prim_dom_bounce == 0u || prim_dom_bounce == 2u);
       if (pt_cycles_aligned() && !prim_thin && roughness < 0.15f) {
-        guide_n = n;
-        guide_r = roughness;
+        /* REBLUR needs the lobe at the virtual receiver. Keep the distance measured by the
+         * same probe, independent of stochastic reflections and termination at glass exits. */
+        const bool virtual_receiver = follow_transmission && !dlss_rr_mode && max_b > 1u;
+        guide_n = virtual_receiver ? t_n : n;
+        guide_r = virtual_receiver ? t_r : roughness;
+        if (virtual_receiver) {
+          spec_hitdist = probe_dist;
+        }
       }
       guide_diff_alb = max(w_s * diff_col + w_t * t_diff + w_r * r_diff,
                            float3(1e-4f, 1e-4f, 1e-4f));
       guide_spec_alb = max(w_s * spec_col + w_t * t_spec + w_r * r_spec,
                            float3(0.0f, 0.0f, 0.0f));
-      if (!prim_block_mv && t_hit_bg &&
-          (prim_dom_bounce == 0u || prim_dom_bounce == 2u))
-      {
+      if (follow_transmission) {
         if (dlss_rr_mode) {
           pt_compute_motion_and_viewz(
               t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
@@ -7028,7 +7035,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else {
       indir_spec += j_rad;
-      if (job == 1 || spec_hitdist < 0.0f) {
+      if (spec_hitdist < 0.0f) {
         spec_hitdist = j_hd;
       }
     }
