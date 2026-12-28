@@ -349,7 +349,7 @@ void ShadingView::render()
       inst_.volume.draw_resolve(main_view_);
     }
   }
-  if (!pt_enabled) {
+  {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainAmbientOcclusion);
     inst_.ambient_occlusion.render_pass(render_view_);
   }
