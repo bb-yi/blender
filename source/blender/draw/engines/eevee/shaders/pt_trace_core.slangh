@@ -1260,13 +1260,11 @@ float3 pt_sample_ggx_vndf(float u1, float u2, float3 wo, float3 n, float alpha, 
 }
 
 /* [Tokuyoshi & Eto 2024] Bounded VNDF Sampling for Smith-GGX BRDF (仅用于反射 BRDF，不可用于折射 BTDF) */
-float pt_bounded_vndf_k(float ax, float ay, float3 vl)
+float pt_bounded_vndf_k(float alpha2, float ndotv, float sin_v)
 {
-  float a = saturate(min(ax, ay));
-  float s = 1.0f + length(vl.xy);
-  float a2 = a * a;
+  float s = 1.0f + sin_v;
   float s2 = s * s;
-  return (1.0f - a2) * s2 / max(s2 + a2 * vl.z * vl.z, 1e-7f);
+  return (1.0f - alpha2) * s2 / max(s2 + alpha2 * ndotv * ndotv, 1e-7f);
 }
 
 float3 pt_sample_ggx_bounded_vndf_aniso(float u1,
@@ -1286,7 +1284,8 @@ float3 pt_sample_ggx_bounded_vndf_aniso(float u1,
   float3 vl = float3(dot(wo, t), dot(wo, b), max(dot(wo, n), 1e-4f));
   float3 i_std = pt_safe_normalize(float3(ax * vl.x, ay * vl.y, vl.z), float3(0.0f, 0.0f, 1.0f));
   float phi = 2.0f * PT_PI * u1;
-  float k = pt_bounded_vndf_k(ax, ay, vl);
+  float a = saturate(min(ax, ay));
+  float k = pt_bounded_vndf_k(a * a, vl.z, length(vl.xy));
   float lower_bound = -k * i_std.z;
   float z = lerp(1.0f, lower_bound, u2);
   float sin_t = sqrt(saturate(1.0f - z * z));
@@ -2237,9 +2236,16 @@ float pt_smith_g1(float ndotx, float alpha2)
   return 2.0f * ndotx / max(ndotx + sqrt(alpha2 + (1.0f - alpha2) * ndotx * ndotx), 1e-5f);
 }
 
+/* Reconnection and MIS must use the same spherical cap as the reflection sampler. */
 float pt_bounded_vndf_pdf(float ndotv, float ndoth, float alpha2)
 {
-  return pt_ggx_dist(ndoth, alpha2) * pt_smith_g1(ndotv, alpha2) / max(4.0f * ndotv, 1e-4f);
+  if (alpha2 == 0.0f) {
+    return 0.0f;
+  }
+  float sin2_v = max(0.0f, 1.0f - ndotv * ndotv);
+  float k = pt_bounded_vndf_k(alpha2, ndotv, sqrt(sin2_v));
+  float len_t = sqrt(alpha2 * sin2_v + ndotv * ndotv);
+  return pt_ggx_dist(ndoth, alpha2) / max(2.0f * (k * ndotv + len_t), 1e-4f);
 }
 
 float pt_eval_bsdf_pdf(float3 n,
@@ -2262,14 +2268,7 @@ float pt_eval_bsdf_pdf(float3 n,
   float pdf_d = ndotl * PT_INV_PI;
   float3 hv = pt_safe_normalize(wi + wo, n);
   float ndoth = saturate(dot(n, hv));
-  float sin_v = sqrt(max(0.0f, 1.0f - ndotv * ndotv));
-  float s_b = 1.0f + sin_v;
-  float s2_b = s_b * s_b;
-  float k_b = (1.0f - alpha2) * s2_b / max(s2_b + alpha2 * ndotv * ndotv, 1e-7f);
-  float t_b = sqrt(alpha2 * (1.0f - ndotv * ndotv) + ndotv * ndotv);
-  float pdf_s = (alpha2 == 0.0f) ?
-                    0.0f :
-                    (pt_ggx_dist(ndoth, alpha2) / max(2.0f * (k_b * ndotv + t_b), 1e-4f));
+  float pdf_s = pt_bounded_vndf_pdf(ndotv, ndoth, alpha2);
   /* Sampling a blocked diffuse lobe terminates the path. Its probability is not
    * redistributed to glossy samples. */
   return (allow_diffuse ? diff_p * pdf_d : 0.0f) + (1.0f - diff_p) * pdf_s;
@@ -2293,14 +2292,7 @@ float pt_eval_primary_bsdf_pdf(float3 n,
   out_pdf_d = ndotl * PT_INV_PI;
   float3 hv = pt_safe_normalize(wi + wo, n);
   float ndoth = saturate(dot(n, hv));
-  float sin_v = sqrt(max(0.0f, 1.0f - ndotv * ndotv));
-  float s_b = 1.0f + sin_v;
-  float s2_b = s_b * s_b;
-  float k_b = (1.0f - alpha2) * s2_b / max(s2_b + alpha2 * ndotv * ndotv, 1e-7f);
-  float t_b = sqrt(alpha2 * (1.0f - ndotv * ndotv) + ndotv * ndotv);
-  out_pdf_s = (alpha2 == 0.0f) ?
-                  0.0f :
-                  (pt_ggx_dist(ndoth, alpha2) / max(2.0f * (k_b * ndotv + t_b), 1e-4f));
+  out_pdf_s = pt_bounded_vndf_pdf(ndotv, ndoth, alpha2);
   if (primary_p_spec >= 0.0f) {
     return (1.0f - primary_p_spec) * out_pdf_d + primary_p_spec * out_pdf_s;
   }
