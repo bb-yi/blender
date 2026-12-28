@@ -1995,36 +1995,6 @@ void extract_full_volume_node(const bNode *node,
   }
 }
 
-void extract_volume_node(const bNode *node,
-                         ExtractedMaterial &out,
-                         ImageAverageCache &cache,
-                         int depth = 0)
-{
-  node = unwrap_reroute(node);
-  if (node == nullptr || depth > 8) {
-    return;
-  }
-  if (STREQ(node->idname, "ShaderNodeVolumeAbsorption") ||
-      STREQ(node->idname, "ShaderNodeVolumePrincipled"))
-  {
-    const float4 col = eval_color_socket(*node, "Color", float4(1.0f), cache);
-    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
-    if (dens > 1e-5f) {
-      out.volume_att_color = math::clamp(float3(col.x, col.y, col.z), float3(1e-4f), float3(1.0f));
-      out.volume_att_dist = 1.0f / dens;
-    }
-    if (STREQ(node->idname, "ShaderNodeVolumePrincipled")) {
-      const float4 abs_col = eval_color_socket(*node, "Absorption Color", float4(1.0f), cache);
-      if (dens > 1e-5f) {
-        out.volume_att_color = math::clamp(
-            out.volume_att_color * float3(abs_col.x, abs_col.y, abs_col.z),
-            float3(1e-4f),
-            float3(1.0f));
-      }
-    }
-  }
-}
-
 static bool appearance_only(const blender::Material &material,
                             const ExtractedMaterial &surface,
                             const bool has_ray_surface)
@@ -5108,7 +5078,17 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         if (const bNode *vol_node = output_socket_node(
                 *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", output_override))
         {
-          extract_volume_node(vol_node, em, image_avg_cache_);
+          ExtractedVolume interior;
+          extract_full_volume_node(vol_node, interior, image_avg_cache_);
+          /* The dielectric and caustic paths expect transmittance at a reference
+           * distance. Use one mean free path of the densest channel so that even
+           * dense media stay above the lower bound on the stored color. */
+          const float3 extinction = interior.sigma_a + interior.sigma_s;
+          const float peak = math::reduce_max(extinction);
+          if (peak > 1e-5f) {
+            em.volume_att_dist = std::max(1.0f / peak, 2e-5f);
+            em.volume_att_color = math::exp(-extinction * em.volume_att_dist);
+          }
         }
       }
       uint mat_flags = 0u;

@@ -99,6 +99,52 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
         np.testing.assert_allclose(mixed[:3], (0.425, 0.825, 0.075), atol=.02, rtol=0)
         np.testing.assert_allclose(separate[:3], mixed[:3], atol=.02, rtol=0)
 
+    def test_absorption_inside_glass(self):
+        """Colored glass attenuates only the distance traveled inside the solid."""
+        self.scene.world = None
+        self.back.data.materials[0] = forward.emission_material('White', (1, 1, 1))
+        eevee = self.scene.eevee
+        eevee.pathtracing_use_custom_samples = True
+        eevee.pathtracing_render_samples = 8
+        eevee.pathtracing_max_bounces = 6
+        eevee.pathtracing_use_psr = False
+        eevee.pathtracing_use_restir_gi = False
+        eevee.pathtracing_use_volume = True
+        eevee.pathtracing_volume_mode = 'LEGACY_BOX'
+        bpy.ops.mesh.primitive_cube_add(size=1)
+        cube = bpy.context.object
+        cube.scale = (4, 4, 1)
+        material = bpy.data.materials.new('Absorbing glass')
+        cube.data.materials.append(material)
+        tree = material.node_tree
+        tree.nodes.clear()
+        output = tree.nodes.new('ShaderNodeOutputMaterial')
+        glass = tree.nodes.new('ShaderNodeBsdfGlass')
+        glass.inputs['IOR'].default_value = 1.02
+        glass.inputs['Roughness'].default_value = 0
+        glass.inputs['Color'].default_value = (1, 1, 1, 1)
+        tree.links.new(glass.outputs[0], output.inputs['Surface'])
+        clear = forward.center(forward.render('glass_clear'))[:3]
+        self.assertGreater(float(clear.min()), 0.9)
+
+        color = np.array((0.1, 0.4, 1.0))
+        absorption = tree.nodes.new('ShaderNodeVolumeAbsorption')
+        absorption.inputs['Color'].default_value = (*color, 1)
+        absorption.inputs['Density'].default_value = 1
+        emission = tree.nodes.new('ShaderNodeEmission')
+        emission.inputs['Strength'].default_value = 0
+        add = tree.nodes.new('ShaderNodeAddShader')
+        tree.links.new(emission.outputs[0], add.inputs[0])
+        tree.links.new(absorption.outputs[0], add.inputs[1])
+        for name, node in (('direct', absorption), ('add', add)):
+            tree.links.new(node.outputs[0], output.inputs['Volume'])
+            for thickness in (1, 0.5):
+                with self.subTest(node=name, thickness=thickness):
+                    cube.scale.z = thickness
+                    value = forward.center(forward.render(f'glass_{name}_{thickness}'))[:3]
+                    expected = np.exp(-thickness * (1 - color))
+                    np.testing.assert_allclose(value / clear, expected, atol=0.02)
+
     def test_lit_refractor(self):
         bpy.ops.object.light_add(type='SUN')
         bpy.context.object.data.energy = 2
