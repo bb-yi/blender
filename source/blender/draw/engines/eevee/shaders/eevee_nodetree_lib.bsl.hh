@@ -989,8 +989,13 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureHair hair)
       cl.N = sd.curve_N;
       /* The raster normal follows the cylinder, while curve_N points toward the viewer
        * in its cross section. Their cosine is Chiang's cos(gamma_o). */
-      cl.data = float4(saturate(hair.roughness.y), max(hair.ior, 1.001f),
-                       saturate(dot(sd.N, sd.curve_N)), 1.0f);
+      cl.data.zw = closure_tangent_pack(closure_tangent_orthogonalize(cl.N, hair.T));
+      const uint angle = uint(round(closure_tangent_angle_pack(cl) * 128.0f)) & 127u;
+      const uint longitudinal = uint(round(saturate(hair.roughness.x) * 127.0f));
+      /* Positive W tags a strand even at zero roughness. The diffuse reservoir carries
+       * this axis independently of any decimated ray-tracing proxy. */
+      cl.data = float4(saturate(hair.roughness.y), 1.0f / max(hair.ior, 1.001f),
+                       saturate(dot(sd.N, sd.curve_N)), float(1u + (angle << 7u) + longitudinal));
       closure_select_diffuse(kg, sd, cl);
       return Closure(0);
     }

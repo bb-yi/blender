@@ -2337,6 +2337,49 @@ struct PtDirectResult {
   float tan_sun_radius;
 };
 
+/* Chiang's normalized longitudinal density in sin(theta), evaluated with
+ * the inverse variance k and a squared chord to preserve narrow peaks. */
+float pt_hair_longitudinal(float cosine_product, float half_chord_squared, float k)
+{
+  const float x = k * cosine_product;
+  /* Scaled I0(x) avoids overflow for smooth strands. Use the power series near zero
+   * and its asymptotic form for large arguments. */
+  float scaled_i0;
+  if (x < 4.0f) {
+    float y = x * x * 0.25f;
+    scaled_i0 = exp(-x) * (1.0f + y * (1.0f + y * 0.25f * (1.0f + y / 9.0f *
+                    (1.0f + y / 16.0f * (1.0f + y / 25.0f)))));
+  }
+  else {
+    float y = 0.125f / x;
+    scaled_i0 = rsqrt(2.0f * PT_PI * x) * (1.0f + y * (1.0f + 4.5f * y));
+  }
+  return scaled_i0 * k * exp(-k * half_chord_squared) / (1.0f - exp(-2.0f * k));
+}
+
+float3 pt_analytic_diffuse(float3 wi, float3 wo, float3 color, float4 strand, float4 r_tt)
+{
+  if (strand.w == 0.0f) {
+    return color * PT_INV_PI;
+  }
+  /* The back hemisphere passes -wo to the front-facing BSDF evaluator. */
+  const float sin_i = clamp(dot(strand.xyz, wi), -1.0f, 1.0f);
+  const float sin_o = clamp(dot(strand.xyz, wo), -1.0f, 1.0f) * sign(strand.w);
+  const float cos_i = sqrt(saturate(1.0f - sin_i * sin_i));
+  const float cos_o = sqrt(saturate(1.0f - sin_o * sin_o));
+  const float2 chord = float2(sin_i + sin_o, cos_i - cos_o);
+  const float delta = 0.5f * dot(chord, chord);
+  const float k = 1.0f / abs(strand.w);
+  /* Each hemisphere contains reflection, transmission and multiple scattering.
+   * The variance belongs to the path order, independent of the light's side. */
+  const float r = pt_hair_longitudinal(cos_i * cos_o, delta, k);
+  const float tt = pt_hair_longitudinal(cos_i * cos_o, delta, 4.0f * k);
+  const float trt = pt_hair_longitudinal(cos_i * cos_o, delta, 0.25f * k);
+  const float3 higher = max(color - (r_tt.x + r_tt.yzw), float3(0.0f));
+  /* Keep a normalized cosine in azimuth. The light evaluation supplies N.L. */
+  return (r_tt.x * r + r_tt.yzw * tt + higher * trt) * (0.5f / max(cos_i, 1e-4f));
+}
+
 /* The Film shadow pass is the mean RGB visibility weighted by the unoccluded light.
  * Reuse the sampled direction and transmittance, including fully occluded candidates. */
 void pt_accumulate_visibility(inout PtDirectResult res, float3 incident, float3 visibility)
@@ -2382,6 +2425,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       float3 diff_col,
                                       float3 spec_col,
                                       bool spec_is_albedo,
+                                      float4 strand,
+                                      float4 strand_r_tt,
                                       float primary_p_spec,
                                       float roughness,
                                       uint2 px,
@@ -2458,10 +2503,11 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
       float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth);
       float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
-      float3 c_diff = sirrad * ndotl * str * (diff_col * PT_INV_PI * sl.influence_shadow.x);
+      const float3 diffuse_bsdf = pt_analytic_diffuse(swi, wo, diff_col, strand, strand_r_tt);
+      float3 c_diff = sirrad * ndotl * str * (diffuse_bsdf * sl.influence_shadow.x);
       float3 c_spec = sirrad * ndotl * str * (spec_brdf * sl.influence_shadow.y);
       if (eval_matte) {
-        const float3 unocc_sum = sirrad * ndotl * (diff_col * PT_INV_PI * sl.influence_shadow.x +
+        const float3 unocc_sum = sirrad * ndotl * (diffuse_bsdf * sl.influence_shadow.x +
                                                    spec_brdf * sl.influence_shadow.y);
         const float u_lum = pt_luma(unocc_sum);
         const float u_scale = (pt.clamp_direct > 0.0f && u_lum > pt.clamp_direct) ?
@@ -2473,7 +2519,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         }
       }
       else {
-        pt_accumulate_visibility(res, sirrad * ndotl * (diff_col * PT_INV_PI * sl.influence_shadow.x +
+        pt_accumulate_visibility(res, sirrad * ndotl * (diffuse_bsdf * sl.influence_shadow.x +
                                                         spec_brdf * sl.influence_shadow.y), str);
       }
       float3 c_sum = c_diff + c_spec;
@@ -2623,10 +2669,11 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       }
       float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth);
       float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f)) * mis_w;
-      float3 c_diff = irrad * ndotl * shadow_tr * (diff_col * PT_INV_PI * diff_fac);
+      const float3 diffuse_bsdf = pt_analytic_diffuse(wi, wo, diff_col, strand, strand_r_tt);
+      float3 c_diff = irrad * ndotl * shadow_tr * (diffuse_bsdf * diff_fac);
       float3 c_spec = irrad * ndotl * shadow_tr * (spec_brdf * spec_fac);
       if (eval_matte) {
-        const float3 unocc_sum = irrad * ndotl * (diff_col * PT_INV_PI * diff_fac +
+        const float3 unocc_sum = irrad * ndotl * (diffuse_bsdf * diff_fac +
                                                   spec_brdf * spec_fac);
         const float u_lum = pt_luma(unocc_sum);
         const float u_scale = (pt.clamp_direct > 0.0f && u_lum > pt.clamp_direct) ?
@@ -2638,7 +2685,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         }
       }
       else {
-        pt_accumulate_visibility(res, irrad * ndotl * (diff_col * PT_INV_PI * diff_fac +
+        pt_accumulate_visibility(res, irrad * ndotl * (diffuse_bsdf * diff_fac +
                                                        spec_brdf * spec_fac), shadow_tr);
       }
       float3 c_sum = c_diff + c_spec;
@@ -2790,9 +2837,11 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         float3 w_base_d = str * win_irrad * ndotl * mis_d;
         float3 w_base_s = str * win_irrad * ndotl * mis_s;
         const bool is_emissive_mesh = (uint(wl.position_type.w) == 5u);
+        const float3 diffuse_bsdf = is_emissive_mesh ? diff_col * PT_INV_PI :
+            pt_analytic_diffuse(win_wi, wo, diff_col, strand, strand_r_tt);
         if (!is_emissive_mesh) {
           const float3 unocc_sum = win_irrad * ndotl *
-                                   (diff_col * PT_INV_PI * wl.influence_shadow.x * mis_d +
+                                   (diffuse_bsdf * wl.influence_shadow.x * mis_d +
                                     spec_brdf * wl.influence_shadow.y * mis_s);
           if (eval_matte) {
             const float u_lum = pt_luma(unocc_sum);
@@ -2808,7 +2857,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
             pt_accumulate_visibility(res, unocc_sum, str);
           }
         }
-        float3 c_diff = w_base_d * (diff_col * PT_INV_PI * wl.influence_shadow.x);
+        float3 c_diff = w_base_d * (diffuse_bsdf * wl.influence_shadow.x);
         float3 c_spec = w_base_s * (spec_brdf * wl.influence_shadow.y);
         float3 c_sum = c_diff + c_spec;
         float c_luma = pt_luma(c_sum);
@@ -4570,8 +4619,11 @@ struct PtBsdfSample {
  * Approximate each azimuthal peak by its hemisphere. Keep both energies for
  * primary direct lighting. Only continuation needs the inverse sampling probability. */
 bool pt_hair_side(float radial_roughness, float ior, float weight, float cos_theta,
-                  float cos_gamma, float u, inout float3 color, out float3 front, out float3 back)
+                  float cos_gamma, float u, inout float3 color, out float3 front, out float3 back,
+                  out float4 front_r_tt, out float4 back_r_tt)
 {
+  front_r_tt = float4(0.0f);
+  back_r_tt = float4(0.0f);
   float x = saturate(radial_roughness);
   float scale = (((((0.245f * x + 5.574f) * x - 10.73f) * x + 2.532f) * x - 0.215f) * x + 5.969f);
   float3 sigma = log(clamp(color, 1e-8f, 1.0f)) / scale;
@@ -4598,7 +4650,9 @@ bool pt_hair_side(float radial_roughness, float ior, float weight, float cos_the
     float r_front = smoothstep(0.70710678f - az_w, 0.70710678f + az_w, cos_gamma);
     float tt_front = 1.0f - smoothstep(0.70710678f - az_w, 0.70710678f + az_w, cos_diff);
     float trt_front = smoothstep(0.70710678f - az_w, 0.70710678f + az_w, abs(cos_trt));
-    front_energy = f * r_front + tt * tt_front + trt * trt_front + 0.5f * residual;
+    front_r_tt = float4(f * r_front, tt * tt_front);
+    back_r_tt = float4(f, tt) - front_r_tt;
+    front_energy = front_r_tt.x + front_r_tt.yzw + trt * trt_front + 0.5f * residual;
   }
   else {
     front_energy = (cos_gamma > 0.70710678f ? f : 0.0f) +
@@ -5189,8 +5243,10 @@ float3 pt_trace_path(float3 orig,
     bool hair_transmit = false;
     if (hair) {
       float3 front, back;
+      float4 front_r_tt, back_r_tt;
       hair_transmit = pt_hair_side(s.mat.extra_params.y, s.mat.params.w, s.mat.emission.w,
-                                   saturate(dot(wo, s.n)), 1.0f, rng.next(), s.diff_col, front, back);
+                                   saturate(dot(wo, s.n)), 1.0f, rng.next(), s.diff_col,
+                                   front, back, front_r_tt, back_r_tt);
       if (hair_transmit) {
         s.n = -s.n;
         s.off_n = -s.off_n;
@@ -5337,7 +5393,8 @@ float3 pt_trace_path(float3 orig,
                                             nee_rng,
                                             b_dom_wi,
                                             next_nee_domain_flux,
-                                            clamp(s.mat.emission.w, 0.0f, 1.0f),
+                                            /* Curves store the Chiang weight in the diffuse sigma lane. */
+                                            hair ? 0.0f : clamp(s.mat.emission.w, 0.0f, 1.0f),
                                             max(s.mat.coat_tint.w, 1.0f),
                                             max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f)),
                                             max(s.mat.sheen_params.w, 0.0f),
@@ -6094,12 +6151,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
                             trans_w <= 0.01f && !fg_alpha_hit_sky && pt_max3(diff_col) > 0.0f;
   bool primary_hair_transmit = false;
   float3 hair_front = float3(0.0f), hair_back = float3(0.0f);
+  float4 hair_front_r_tt = float4(0.0f), hair_back_r_tt = float4(0.0f);
   if (primary_hair) {
     primary_hair_transmit = pt_hair_side(
         float(raster_hair & 255u) / 255.0f, f16tof32(raster_hair >> 16u), 1.0f,
         saturate(dot(prim_off_n, wo)), float((raster_hair >> 8u) & 255u) / 255.0f,
         pt_stbn_2d(px, pt.sample_index, 3u).x, psr_diff,
-        hair_front, hair_back);
+        hair_front, hair_back, hair_front_r_tt, hair_back_r_tt);
     psr_n = prim_off_n;
     eval_sun_shadow = true;
   }
@@ -6424,6 +6482,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
     /* A pale strand can transmit over 90% of its energy. Sampling only one side here
      * makes a front-lit strand disappear for entire low-sample frames. */
     bool hair_direct = primary_hair && !scatter && !psr_replaced;
+    float hair_variance = 0.0f;
+    if (hair_direct && pt_cycles_aligned() && sss_params.w < 0.0f) {
+      float r = -sss_params.w;
+      float sigma = 0.726f * r + 0.812f * r * r + 3.7f * pow(r, 20.0f);
+      hair_variance = sigma * sigma;
+    }
     const bool backlight = hair_direct || diffuse_transmission;
     const float3 back_color = diffuse_transmission ? trans_col :
                               (hair_direct ? hair_back : diffuse_event.color);
@@ -6440,6 +6504,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
                       (hair_direct ? hair_front : (scatter ? float3(0.0f) : psr_diff)),
           exit_lobe ? float3(0.0f) : psr_spec,
           prim_spec_is_albedo,
+          float4(sss_params.xyz, exit_lobe ? -hair_variance : hair_variance),
+          exit_lobe ? hair_back_r_tt : hair_front_r_tt,
           (psr_replaced || exit_lobe || hair_direct) ? -1.0f : prim_p_spec,
           exit_lobe ? 1.0f : psr_rough,
           px, (psr_replaced || (exit_lobe && !diffuse_transmission)) ? int2(-1) : light_texel,

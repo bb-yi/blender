@@ -428,7 +428,7 @@ struct [[host_shared]] RestirGIReservoir {
 
 struct [[host_shared]] PrimarySurfaceRecord {
   float4 disocc_age_flags_pad; /* x=prev_disoccluded, y=hist_age, z=npr_pixel_flags, w=0 */
-  float4 sss_params;           /* rgb=sss_radius*(0.25/PI), a=sss_weight */
+  float4 sss_params;           /* SSS radius and weight, or strand tangent and -roughness. */
   float4 npr_direct_inst;      /* rgb=NPR direct or camera background, a=snapped_inst_id (or -1) */
   int4 src_px_prim_pad;        /* xy=actual gbuf_unpack src_px, z=snapped_prim_idx (or -1), w=valid_surface (1/0) */
 };

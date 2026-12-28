@@ -61,7 +61,7 @@ ClosurePacking pack_closure(const PackParameters &srt, ClosureUndetermined cl)
     case GBUF_DIFFUSE:
       if (cl.data.w > 0.0f) {
         cl_packed.mode = GBUF_HAIR;
-        cl_packed.data1 = float4(cl.data.x, gbuffer::ior_pack(cl.data.y), cl.data.z, 0.0f);
+        gbuffer::Hair::pack_additional(cl_packed, cl);
       }
       break;
     case GBUF_REFLECTION:

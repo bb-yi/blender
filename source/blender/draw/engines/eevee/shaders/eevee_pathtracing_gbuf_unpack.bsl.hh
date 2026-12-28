@@ -428,6 +428,7 @@ struct UnpackResources {
   float3 sss_radius = float3(0.0f);
   float sss_energy = 0.0f;
   uint hair_params = 0u;
+  float4 hair_axis = float4(0.0f);
   float3 spec_col = float3(0.0f);
   float3 trans_col = float3(0.0f);
   float3 n_out = recovered_trans ? -ray_dir_trace : float3(0.0f, 0.0f, 1.0f);
@@ -487,7 +488,13 @@ struct UnpackResources {
         if (cl.type == CLOSURE_BSDF_DIFFUSE_ID && cl.data.w > 0.0f) {
           /* Reuse the existing primary record. Keep the IOR in half precision and
            * the two bounded parameters in the low bytes. */
-          hair_params = packHalf2x16(float2(0.0f, cl.data.y)) |
+          const uint extra = uint(cl.data.w) - 1u;
+          const float angle = float(extra >> 7u) / 128.0f;
+          const float roughness = max(float(extra & 127u) / 127.0f, 0.001f);
+          const float2 axis = closure_tangent_angle_unpack(cl.N, angle);
+          hair_axis = float4(closure_tangent_unpack(axis), -roughness);
+          const float ior = 1.0f / max(cl.data.y, 1.0f / 63.0f);
+          hair_params = packHalf2x16(float2(0.0f, ior)) |
                         uint(round(cl.data.x * 255.0f)) | (uint(round(cl.data.z * 255.0f)) << 8u);
         }
         if (cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
@@ -676,8 +683,11 @@ struct UnpackResources {
       prev_disoccluded, hist_age, float(npr_pixel_flags), uintBitsToFloat(hair_params));
   /* EEVEE expresses Random Walk radii in Burley units. Undo the 4*pi scale before
    * sampling path lengths. The trace stage consumes this immutable record without overwriting it. */
-  hit_ps.sss_params = float4(sss_radius * (0.25f / M_PI),
-                             sss_energy / max(reduce_add(diff_col), 1e-8f));
+  /* The strand and subsurface closures share the diffuse reservoir. */
+  hit_ps.sss_params = hair_params != 0u ?
+                          hair_axis :
+                          float4(sss_radius * (0.25f / M_PI),
+                                 sss_energy / max(reduce_add(diff_col), 1e-8f));
   /* NPR direct and camera peeling are mutually exclusive. Rejected sky samples already
    * contain the camera world, only a covered alpha candidate needs the saved background. */
   float3 radiance = npr_skip_direct ? npr_direct_rad : float3(0.0f);

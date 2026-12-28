@@ -661,6 +661,27 @@ using ClosurePacking = gbuffer::ClosurePacking;
  *
  * \{ */
 
+struct Hair {
+  /* UNORM_10_10_10_2. Six bits each for radial roughness, reciprocal IOR and
+   * cos(gamma), leaving fourteen for the tangent angle and longitudinal roughness. */
+  static void pack_additional(ClosurePacking &cl_packed, ClosureUndetermined cl)
+  {
+    const uint extra = uint(cl.data.w) - 1u;
+    const uint3 lo = uint3(round(cl.data.xyz * 63.0f));
+    const uint3 hi = uint3(extra & 15u, (extra >> 4u) & 15u, (extra >> 8u) & 15u);
+    cl_packed.data1 = float4(float3(lo + hi * 64u) * closure_10bit_unit,
+                             float(extra >> 12u) / 3.0f);
+  }
+
+  static void unpack_additional(ClosureUndetermined &cl, float4 data1)
+  {
+    const uint3 rgb = uint3(round(data1.xyz * 1023.0f));
+    const uint extra = (rgb.x >> 6u) | ((rgb.y >> 6u) << 4u) | ((rgb.z >> 6u) << 8u) |
+                       (uint(round(data1.w * 3.0f)) << 12u);
+    cl.data = float4(float3(rgb & uint3(63u)) / 63.0f, float(extra + 1u));
+  }
+};
+
 struct Subsurface {
   static void pack_additional(ClosurePacking &cl_packed, ClosureUndetermined cl)
   {

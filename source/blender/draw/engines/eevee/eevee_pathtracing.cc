@@ -5842,7 +5842,9 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
                                       fabsf(cam.winmat[0][0]),
                                   100.0f);
   const float px_width = median_r * focal_px / cam_dist;
-  const double lod_keep_ratio = (px_width < 0.25f) ?
+  /* In final renders keep all strands that fit the triangle budget. Camera-dependent
+   * thinning changes strand coverage and shadow density between animation frames. */
+  const double lod_keep_ratio = (inst_.is_viewport() && px_width < 0.25f) ?
                                     std::clamp(double(px_width) / 0.25, 0.25, 1.0) :
                                     1.0;
 
@@ -6029,6 +6031,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
     Vector<float, 64> radii;
     /* Limit subpixel tessellation error independently of the physical strand width. */
     const float pixel_size = cam_dist / (focal_px * std::max(object_scale, 1e-8f));
+    const float pixel_tolerance = (inst_.is_viewport() ? 0.05f : 0.025f) * pixel_size;
     for (const int ci : selected_curves) {
       const IndexRange pts(points_by_curve[ci].size());
       const int remain_segs = max_segs_budget - seg_idx;
@@ -6065,7 +6068,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
           const float3 &p_next = pos[pts[k + 1]];
           const float3 seg = p_next - p_prev;
           const float seg_len_sq = math::length_squared(seg);
-          const float tolerance = std::max(0.08f * radii[pts[k]], 0.05f * pixel_size);
+          const float tolerance = std::max(0.08f * radii[pts[k]], pixel_tolerance);
           if (seg_len_sq > 1e-10f) {
             const float t_proj = std::clamp(math::dot(p_cur - p_prev, seg) / seg_len_sq, 0.0f, 1.0f);
             const float dist_sq = math::length_squared(p_cur - (p_prev + seg * t_proj));

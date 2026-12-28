@@ -151,6 +151,85 @@ def test_curves_hair_and_uv(directory):
     assert filtered_delta / combined.mean() < 0.9 * split_delta / split.mean()
 
 
+def test_strand_anisotropy(directory):
+    # A bank of straight, parallel fibers. A narrow TT lobe concentrates a backlit
+    # highlight around the plane perpendicular to the tangent. A rough one spreads it.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=96, samples=8)
+    scene.render.hair_type = 'STRIP'
+    scene.eevee.pathtracing_max_bounces = 1
+    scene.eevee.use_pathtracing_cycles_alignment = True
+    scene.world = None
+    bpy.ops.object.camera_add(location=(0, -2, 0), rotation=(np.pi / 2, 0, 0))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 1
+    bpy.ops.object.light_add(type='SUN')
+    sun = bpy.context.object
+    sun.data.energy = 2
+    sun.data.angle = 0
+    curves = bpy.data.hair_curves.new('Straight')
+    curves.add_curves([4] * 16)
+    points = np.array([((i - 7.5) / 16, 0, z) for i in range(16) for z in (-0.8, -0.4, 0.4, 0.8)], 'f')
+    curves.attributes['position'].data.foreach_set('vector', points.ravel())
+    radius = curves.attributes.get('radius') or curves.attributes.new('radius', 'FLOAT', 'POINT')
+    radius.data.foreach_set('value', np.full(len(points), 0.023, dtype=np.float32))
+    strands = bpy.data.objects.new('Bristles', curves)
+    scene.collection.objects.link(strands)
+    mat = bpy.data.materials.new('Bristles')
+    curves.materials.append(mat)
+    tree = mat.node_tree
+    hair = tree.nodes.new('ShaderNodeBsdfHairPrincipled')
+    hair.model = 'CHIANG'
+    hair.parametrization = 'MELANIN'
+    hair.inputs['Melanin'].default_value = 0.136
+    hair.inputs['Radial Roughness'].default_value = 0.3
+    hair.inputs['Random Roughness'].default_value = 0
+    tree.links.new(hair.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+
+    def highlight(elevation, roughness):
+        sun.rotation_euler.x = np.radians(elevation - 90)
+        hair.inputs['Roughness'].default_value = roughness
+        image, _ = _render_np(scene, directory / f'bristle_{elevation}_{roughness}.exr')
+        mean = image[12:84, 12:84, :3].mean()
+        print('PT_BRISTLE', elevation, roughness, mean, flush=True)
+        return mean
+
+    assert highlight(0, 0.2) > 1.5 * highlight(0, 0.5) > 0
+    assert highlight(30, 0.5) > 1.5 * highlight(30, 0.2)
+
+    # Move the fibers behind the camera. At normal incidence the smooth and hard
+    # Chiang hemisphere weights coincide. The hair mix must not become diffuse roughness.
+    from test_pathtracing_surface import plane
+    scene.camera.location = (0, 0, 4)
+    scene.camera.rotation_euler = (0, 0, 0)
+    strands.location.z = 6
+    strands.rotation_euler.x = -np.pi / 2
+    _, mirror = plane('Mirror', 0, 4)
+    mirror.inputs['Metallic'].default_value = 1
+    mirror.inputs['Roughness'].default_value = 0
+    mirror.inputs['Base Color'].default_value = (1, 1, 1, 1)
+    scene.eevee.pathtracing_use_psr = False
+    scene.eevee.pathtracing_max_bounces = 2
+    sun.rotation_euler.x = 0
+    sun.data.energy = np.pi
+    sun.data.specular_factor = 0
+    sun.data.use_shadow = False
+    hair.parametrization = 'COLOR'
+    hair.inputs['Color'].default_value = (0.02, 0.02, 0.02, 1)
+    hair.inputs['IOR'].default_value = 1.5
+    hair.inputs['Radial Roughness'].default_value = 0.1
+    reflected = []
+    for aligned in (False, True):
+        scene.eevee.use_pathtracing_cycles_alignment = aligned
+        image, _ = _render_np(scene, directory / f'hair_mirror_{aligned}.exr')
+        reflected.append(image[12:84, 12:84, :3].mean())
+    print('PT_SECONDARY_HAIR', reflected, flush=True)
+    assert min(reflected) > 0.03
+    np.testing.assert_allclose(reflected[0], reflected[1], rtol=0.025, atol=0.001)
+
+
 def test_gpu_froxel_procedural_volume(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -489,6 +568,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         test_curves_hair_and_uv(d)
+        test_strand_anisotropy(d)
         test_gpu_froxel_procedural_volume(d)
         test_volume_emission_integral(d)
         test_volume_mesh_light(d)
