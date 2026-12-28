@@ -39,6 +39,7 @@ struct ComponentResources {
   [[push_constant]] const bool shared_lighting;
   [[push_constant]] const bool filter_direct;
   [[push_constant]] const bool sigma_sun;
+  [[push_constant]] const bool split_world_sun;
   [[push_constant]] const float2 jitter_delta;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
@@ -325,6 +326,9 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
         di = pt_safe_linear_rgb(
             ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) *
             pt_safe_linear_rgb(aux.diff_factor.rgb));
+        if (srt.split_world_sun) {
+          di += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
+        }
         si = pt_safe_linear_rgb(
             ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) *
             pt_safe_linear_rgb(aux.spec_factor.rgb));

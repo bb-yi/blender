@@ -435,6 +435,8 @@ bool pt_volume_same_layer(CompositeResources &srt,
   float3 upsampled_emission;
 
   const bool effective_sky = !surface && !volume && !alpha_composed;
+  const bool split_world_sun = srt.pathtracing_data.world_env_params.w > 0.0f;
+  bool use_center = !scaled;
   if (scaled) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
     const int2 b0 = clamp(int2(floor(fpos)), int2(0), trace_extent - 1);
@@ -491,12 +493,15 @@ bool pt_volume_same_layer(CompositeResources &srt,
                                     1.0f :
                                     clamp(st_sh_p * st_sh_p, 0.0f, 1.0f);
         /* 关键修复：sun_fraction 必须按邻域样本各自乘完阴影再混合！ */
-        const float3 st_dir_lit = pt_safe_linear_rgb(st_direct.rgb) *
-                                  mix(1.0f, st_shadow, clamp(st_aux.diff_factor.a, 0.0f, 1.0f));
+        const float sun_weight = split_world_sun ? 0.0f : clamp(st_aux.diff_factor.a, 0.0f, 1.0f);
+        const float3 st_dir_lit = pt_safe_linear_rgb(st_direct.rgb) * mix(1.0f, st_shadow, sun_weight);
         const float3 st_diff_fac = pt_safe_linear_rgb(st_aux.diff_factor.rgb);
         const float3 st_spec_fac = pt_safe_linear_rgb(st_aux.spec_factor.rgb);
 
         acc_diff += pt_safe_linear_rgb(ycocg_to_linear(st_diff_src) * st_diff_fac) * w;
+        if (split_world_sun) {
+          acc_diff += rgb9e5_decode(floatBitsToUint(st_aux.diff_factor.w)) * w;
+        }
         acc_spec += pt_safe_linear_rgb(ycocg_to_linear(st_spec_src) * st_spec_fac) * w;
         acc_dir += pt_safe_linear_rgb(st_dir_lit) * w;
         acc_emis += pt_safe_linear_rgb(st_aux.emission.rgb) * w;
@@ -519,23 +524,15 @@ bool pt_volume_same_layer(CompositeResources &srt,
       return;
     }
     else {
-      composed_diff = pt_safe_linear_rgb(
-          ycocg_to_linear(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
-      composed_spec = pt_safe_linear_rgb(
-          ycocg_to_linear(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
-          spec_factor);
-      const float sp = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
-      const float sh_c = (center_raw || isnan(sp) || isinf(sp)) ?
-                             1.0f :
-                             clamp(sp * sp, 0.0f, 1.0f);
-      upsampled_direct = pt_safe_linear_rgb(direct.rgb) *
-                         mix(1.0f, sh_c, clamp(aux.diff_factor.a, 0.0f, 1.0f));
-      upsampled_emission = direct_emission;
+      use_center = true;
     }
   }
-  else {
+  if (use_center) {
     composed_diff = pt_safe_linear_rgb(
         ycocg_to_linear(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
+    if (split_world_sun) {
+      composed_diff += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
+    }
     composed_spec = pt_safe_linear_rgb(
         ycocg_to_linear(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
         spec_factor);
@@ -543,8 +540,8 @@ bool pt_volume_same_layer(CompositeResources &srt,
     const float sh_c = (center_raw || isnan(shadow_packed) || isinf(shadow_packed)) ?
                            1.0f :
                            clamp(shadow_packed * shadow_packed, 0.0f, 1.0f);
-    upsampled_direct = pt_safe_linear_rgb(direct.rgb) *
-                       mix(1.0f, sh_c, clamp(aux.diff_factor.a, 0.0f, 1.0f));
+    const float sun_weight = split_world_sun ? 0.0f : clamp(aux.diff_factor.a, 0.0f, 1.0f);
+    upsampled_direct = pt_safe_linear_rgb(direct.rgb) * mix(1.0f, sh_c, sun_weight);
     upsampled_emission = direct_emission;
   }
 

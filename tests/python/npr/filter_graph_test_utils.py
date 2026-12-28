@@ -37,6 +37,15 @@ def new_filter_graph(scene=None):
     return graph
 
 
+def show_shadow_pass(scene):
+    graph = new_filter_graph(scene)
+    source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
+    target = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
+    target.execution_stage = 'BEFORE_COMPOSITE'
+    target.is_active_output = True
+    graph.links.new(source.outputs['Shadow'], target.inputs['Image'])
+
+
 def attach_filter_material(
         material,
         *,

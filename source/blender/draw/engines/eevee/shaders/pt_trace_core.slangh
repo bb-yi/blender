@@ -1745,14 +1745,18 @@ float3 pt_sample_disk_pos(float3 center, float3 dir, float radius, float u1, flo
   return hwrt_disk_position(center, dir, radius, float2(u1, u2));
 }
 
+float2 pt_world_uv(float3 dir)
+{
+  float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
+  float3 d = pt_safe_normalize(d_raw, dir);
+  return float2(0.5f - atan2(d.y, d.x) / (2.0f * PT_PI),
+                1.0f - acos(clamp(d.z, -1.0f, 1.0f)) / PT_PI);
+}
+
 float3 pt_eval_world_lod(float3 dir, float mip_lod)
 {
   if (pt.world_env_params.x > 0.5f) {
-    float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
-    float3 d = pt_safe_normalize(d_raw, dir);
-    float u = 0.5f - atan2(d.y, d.x) / (2.0f * PT_PI);
-    float v = 1.0f - acos(clamp(d.z, -1.0f, 1.0f)) / PT_PI;
-    return world_env.SampleLevel(float2(u, v), mip_lod).rgb * pt.world_env_params.y;
+    return world_env.SampleLevel(pt_world_uv(dir), mip_lod).rgb * pt.world_env_params.y;
   }
   return pt.background.rgb;
 }
@@ -1762,19 +1766,10 @@ float3 pt_eval_world(float3 dir)
   return pt_eval_world_lod(dir, 0.0f);
 }
 
-float pt_eval_world_env_pdf(float3 dir)
+float pt_world_pdf_uv(float2 uv, float sin_t)
 {
-  if (pt.sharc_auto_params.y < 0.5f) {
-    return 0.0f;
-  }
-  float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
-  float3 d = pt_safe_normalize(d_raw, dir);
-  float u = frac(0.5f - atan2(d.y, d.x) * (1.0f / (2.0f * PT_PI)));
-  float z_c = clamp(d.z, -1.0f, 1.0f);
-  float v = saturate(1.0f - acos(z_c) * PT_INV_PI);
-  float sin_t = sqrt(max(1.0f - z_c * z_c, 1e-8f));
   uint2 size = uint2(pt.sharc_auto_params.zw);
-  float2 p = float2(u, v) * float2(size);
+  float2 p = float2(frac(uv.x), saturate(uv.y)) * float2(size);
   uint2 cell = min(uint2(p), size - 1u);
   EnvAliasRecord rec = world_env_cdf_buf[cell.y * size.x + cell.x];
   if (rec.subtable_offset != 0u) {
@@ -1785,6 +1780,19 @@ float pt_eval_world_env_pdf(float3 dir)
   return rec.pdf / max(sin_t, 1e-4f);
 }
 
+float pt_eval_world_env_pdf(float3 dir)
+{
+  if (pt.sharc_auto_params.y < 0.5f) {
+    return 0.0f;
+  }
+  float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
+  float3 d = pt_safe_normalize(d_raw, dir);
+  float u = 0.5f - atan2(d.y, d.x) * (1.0f / (2.0f * PT_PI));
+  float z_c = clamp(d.z, -1.0f, 1.0f);
+  float v = 1.0f - acos(z_c) * PT_INV_PI;
+  return pt_world_pdf_uv(float2(u, v), sqrt(max(1.0f - z_c * z_c, 1e-8f)));
+}
+
 uint pt_pick_world_bin(float u, uint offset, uint count)
 {
   float sample_pos = u * float(count);
@@ -1793,8 +1801,28 @@ uint pt_pick_world_bin(float u, uint offset, uint count)
   return frac(sample_pos) < rec.prob ? cell : rec.alias_idx;
 }
 
-bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out_rad, out float out_pdf)
+float3 pt_world_direction(float2 uv, out float sin_t)
 {
+  float theta = (1.0f - uv.y) * PT_PI;
+  sin_t = sin(theta);
+  float phi = (0.5f - uv.x) * (2.0f * PT_PI);
+  float3 d_env = float3(sin_t * cos(phi), sin_t * sin(phi), cos(theta));
+  return pt_safe_normalize(
+      float3(dot(pt.w2e_c0.xyz, d_env), dot(pt.w2e_c1.xyz, d_env), dot(pt.w2e_c2.xyz, d_env)),
+      float3(0.0f, 0.0f, 1.0f));
+}
+
+/* The alpha mask has non-negative luminance even for HDR inputs with negative channels.
+ * Both proposals must partition exactly the same signal at their bilinear boundary. */
+float pt_world_partition_luma(float4 env)
+{
+  return max(max(pt_luma(env.rgb), env.a), 1e-20f);
+}
+
+bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out_rad,
+                             out float out_pdf, out float sun_fraction)
+{
+  sun_fraction = 0.0f;
   out_dir = float3(0.0f, 0.0f, 1.0f);
   out_rad = float3(0.0f, 0.0f, 0.0f);
   out_pdf = 0.0f;
@@ -1820,19 +1848,52 @@ bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out
   uint cx = picked - cy * size.x;
   float u = (float(cx) + ux) * inv_size.x;
   float v = (float(cy) + uy) * inv_size.y;
-  float theta = (1.0f - v) * PT_PI;
-  float sin_t = sin(theta);
-  float phi = (0.5f - u) * (2.0f * PT_PI);
-  float3 d_env = float3(sin_t * cos(phi), sin_t * sin(phi), cos(theta));
-  out_dir = pt_safe_normalize(
-      float3(dot(pt.w2e_c0.xyz, d_env), dot(pt.w2e_c1.xyz, d_env), dot(pt.w2e_c2.xyz, d_env)),
-      float3(0.0f, 0.0f, 1.0f));
+  float sin_t;
+  out_dir = pt_world_direction(float2(u, v), sin_t);
   out_pdf = rec.pdf / max(sin_t, 1e-4f);
   if (out_pdf <= 1e-8f) {
     return false;
   }
-  out_rad = pt_eval_world_lod(out_dir, 0.0f);
+  float4 env = world_env.SampleLevel(pt_world_uv(out_dir), 0.0f);
+  out_rad = env.rgb * pt.world_env_params.y;
+  sun_fraction = env.a / pt_world_partition_luma(env);
   return pt_max3(out_rad) > 1e-6f;
+}
+
+bool pt_sample_world_env_nee(inout PtRng rng, out float3 out_dir, out float3 out_rad, out float out_pdf)
+{
+  float unused;
+  return pt_sample_world_env_nee(rng, out_dir, out_rad, out_pdf, unused);
+}
+
+/* Sample the bilinear reconstruction itself. Each selected texel contributes a separable
+ * unit tent, including the part across the longitude seam. Keep the original sky PDF for
+ * BSDF MIS and the sample clamp, then reweight only the selected diffuse contribution. */
+bool pt_sample_world_sun(uint2 px, out float3 wi, out float3 radiance,
+                         out float sky_pdf, out float weight)
+{
+  const uint offset = uint(pt.world_env_params.z);
+  /* A second scramble of Sobol dimension zero would correlate the texel with the tent. */
+  uint seed = pt_hash_u32(px.x * 1973u + px.y * 9277u) ^ (pt.sample_index * 0x9e3779b9u);
+  float pick = float(pt_hash_u32(seed ^ 0x53554eu) >> 8u) * (1.0f / 16777216.0f);
+  uint index = pt_pick_world_bin(pick, offset, uint(pt.world_env_params.w));
+  EnvAliasRecord rec = world_env_cdf_buf[offset + index];
+  uint w, h, levels;
+  world_env.GetDimensions(0, w, h, levels);
+  uint2 texel = uint2(rec.subtable_offset % w, rec.subtable_offset / w);
+  float2 u = 2.0f * pt_stbn_2d(px, pt.sample_index, 4u) - 1.0f;
+  float2 tent = sign(u) * (1.0f - sqrt(1.0f - abs(u)));
+  float2 uv = (float2(texel) + 0.5f + tent) / float2(w, h);
+  /* U repeats. Reflect the half-texel overhang at each pole to integrate clamp-to-edge. */
+  uv.y = min(abs(uv.y), 2.0f - uv.y);
+  float sin_t;
+  wi = pt_world_direction(uv, sin_t);
+  sky_pdf = pt_world_pdf_uv(uv, sin_t);
+  float4 env = world_env.SampleLevel(uv, 0.0f);
+  radiance = env.rgb * pt.world_env_params.y;
+  /* (selected / total luminance) * sky_pdf / (selected / (integral * sin_t)). */
+  weight = sky_pdf * rec.pdf * sin_t / pt_world_partition_luma(env);
+  return sky_pdf > 1e-8f && env.a > 0.0f && pt_max3(radiance) > 1e-6f;
 }
 
 /* Constant worlds normally arrive through a diffuse continuation. When the path
@@ -2258,6 +2319,7 @@ struct PtDirectResult {
   float3 local_diff;
   float3 local_spec;
   float3 env_diff;
+  float3 world_sun_diff;
   float3 env_spec;
   float env_min_dist;
   float3 sun_direct;
@@ -2320,6 +2382,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       int2 light_texel,
                                       float eps,
                                       bool eval_sun_shadow,
+                                      bool split_world_sun,
                                       bool skip_analytical,
                                       bool has_continuation,
                                       bool allow_mesh_light,
@@ -2338,6 +2401,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
   res.local_diff = float3(0.0f, 0.0f, 0.0f);
   res.local_spec = float3(0.0f, 0.0f, 0.0f);
   res.env_diff = float3(0.0f, 0.0f, 0.0f);
+  res.world_sun_diff = float3(0.0f);
   res.env_spec = float3(0.0f, 0.0f, 0.0f);
   res.env_min_dist = 1.0e20f;
   res.local_min_dist = 1.0e20f;
@@ -2765,13 +2829,30 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
 
   /* HDRI 重要度 NEE + 与 BSDF MIS，消除纯间接光天窗/户外环境光噪点 */
   if (!world_env_disabled && pt.sharc_auto_params.y > 0.5f) {
-    float3 env_wi, env_rad;
-    float env_pdf;
-    if (pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf)) {
+    for (int sample_id = 0; sample_id < (split_world_sun ? 2 : 1); sample_id++) {
+      float3 env_wi, env_rad;
+      float env_pdf, weight;
+      const bool sun = sample_id == 1;
+      if (sun) {
+        if (!pt_sample_world_sun(px, env_wi, env_rad, env_pdf, weight)) {
+          continue;
+        }
+      }
+      else {
+        float sun_fraction;
+        if (!pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf, sun_fraction)) {
+          continue;
+        }
+        weight = split_world_sun ? 1.0f - sun_fraction : 1.0f;
+        if (weight == 0.0f && spec_is_albedo && pt_max3(spec_col) <= 0.0f &&
+            (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u) {
+          continue;
+        }
+      }
       float ndotl = dot(n, env_wi);
       if (ndotl > 0.0f && dot(horizon, env_wi) > 0.0f) {
         float3 str = pt_trace_shadow_trans(hit_p + horizon * eps, env_wi, 1.0e20f, eps, true, uint2(0u), source_segment);
-        if (pt_max3(str) > 0.0f || eval_matte) {
+        if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
           float3 hv = pt_safe_normalize(env_wi + wo, n);
           float ndoth = saturate(dot(n, hv));
           float vdoth = saturate(dot(wo, hv));
@@ -2796,7 +2877,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
             }
           }
           float3 u_diff = env_rad * (ndotl * mis_ed / env_pdf) * (diff_col * PT_INV_PI);
-          float3 u_spec = env_rad * (ndotl * mis_es / env_pdf) * spec_brdf;
+          float3 u_spec = sun ? float3(0.0f) : env_rad * (ndotl * mis_es / env_pdf) * spec_brdf;
           if (eval_matte) {
             float3 u_sum = pt_clamp_luma(u_diff + u_spec, pt.clamp_direct);
             if (pt_valid_radiance(u_sum)) {
@@ -2804,13 +2885,24 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                 pt_clamp_luma(u_spec, pt.clamp_direct);
             }
           }
+          else if (!sun) {
+            /* Film averages visibility ratios. Keep the original sky sample for this pass
+             * so changing the radiance estimator cannot change the ratio's denominator. */
+            pt_accumulate_visibility(res, u_diff + u_spec, str);
+          }
           float3 c_diff = str * u_diff;
           float3 c_spec = str * u_spec;
           float3 c_sum = pt_clamp_luma(c_diff + c_spec, pt.clamp_direct);
           if (pt_valid_radiance(c_sum)) {
-            res.env_diff += pt_clamp_luma(c_diff, pt.clamp_direct);
-            res.env_spec += pt_clamp_luma(c_spec, pt.clamp_direct);
-            res.env_min_dist = min(res.env_min_dist, 10.0f);
+            float3 diffuse = pt_clamp_luma(c_diff, pt.clamp_direct) * weight;
+            if (sun) {
+              res.world_sun_diff = diffuse;
+            }
+            else {
+              res.env_diff += diffuse;
+              res.env_spec += pt_clamp_luma(c_spec, pt.clamp_direct);
+              res.env_min_dist = min(res.env_min_dist, 10.0f);
+            }
           }
         }
       }
@@ -6303,6 +6395,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
   d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
   d_res.env_diff = float3(0.0f, 0.0f, 0.0f);
+  d_res.world_sun_diff = float3(0.0f);
   d_res.env_spec = float3(0.0f, 0.0f, 0.0f);
   d_res.env_min_dist = 1.0e20f;
   d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
@@ -6348,6 +6441,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
           exit_lobe ? 1.0f : psr_rough,
           px, (psr_replaced || (exit_lobe && !diffuse_transmission)) ? int2(-1) : light_texel,
           psr_eps, !sigma_receiver,
+          pt.world_env_params.w > 0.0f && !is_shadow_catcher && !psr_replaced &&
+              !primary_hair && !primary_sss && !scatter && !diffuse_transmission &&
+              pt_max3(psr_diff) > 0.0f,
           primary_skip_analytical,
           max_b > 1u,
           !psr_replaced || max_b > 1u,
@@ -7318,8 +7414,14 @@ void pt_trace_pixel(uint2 px, uint2 res)
       sigma_receiver && d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
                       0.0f);
   aux.spec_factor = float4(spec_factor, pos_t.w);
-  if (dlss_rr_mode && separate_volume) {
-    aux.diff_factor.w = asfloat(pt_rgb9e5_pack(prim_vol_em));
+  /* Restore the compact source after REBLUR, before applying diffuse pass controls. Shared
+   * lighting applies the camera medium at full resolution in the composite pass. */
+  const bool split_world_sun = pt.world_env_params.w > 0.0f;
+  const float3 packed_light = split_world_sun ?
+      d_res.world_sun_diff * fg_alpha_tr * (shared_lighting ? float3(1.0f) : prim_vol_tr) :
+      prim_vol_em;
+  if (split_world_sun || (dlss_rr_mode && separate_volume)) {
+    aux.diff_factor.w = asfloat(pt_rgb9e5_pack(packed_light));
   }
   /* Shared composition takes emission from the full-resolution raster. Keep the camera
    * segment outside the surface signals so neither NPR nor ReSTIR applies it twice. */
@@ -7414,9 +7516,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     PathTracingAux prev_aux = out_aux_buf[aux_index];
     aux.diff_factor.rgb = lerp(prev_aux.diff_factor.rgb, aux.diff_factor.rgb, sub_w);
     /* The packed RGB9E5 bits can represent a non-finite float. Blend decoded colors. */
-    if (dlss_rr_mode && separate_volume) {
-      float3 prev_em = pt_rgb9e5_unpack(asuint(prev_aux.diff_factor.w));
-      aux.diff_factor.w = asfloat(pt_rgb9e5_pack(lerp(prev_em, prim_vol_em, sub_w)));
+    if (split_world_sun || (dlss_rr_mode && separate_volume)) {
+      float3 prev_light = pt_rgb9e5_unpack(asuint(prev_aux.diff_factor.w));
+      aux.diff_factor.w = asfloat(pt_rgb9e5_pack(lerp(prev_light, packed_light, sub_w)));
     }
     else {
       aux.diff_factor.w = lerp(prev_aux.diff_factor.w, aux.diff_factor.w, sub_w);

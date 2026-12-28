@@ -210,6 +210,7 @@ struct PathTracingHistory {
   bool prev_shared_lighting = false;
   bool prev_filter_scatter_sun = false;
   bool prev_sigma_sun = false;
+  bool prev_split_world_sun = false;
   bool has_denoiser_prev = false;
   int prev_dlss_preset = 0;
 };
@@ -793,6 +794,7 @@ class PathTracingModule {
   /* --- 新增：64x32 HDRI Alias Table 与 SHaRC 自适应尺度跟踪 --- */
   draw::StorageArrayBuffer<EnvAliasRecord, 1> world_env_cdf_buf_{"PathTracingWorldEnvCdf"};
   bool world_env_cdf_valid_ = false;
+  int2 world_sun_table_ = int2(0);
   float auto_sharc_scale_ = 1.0f;
   float3 scene_bounds_min_ = float3(1e30f);
   float3 scene_bounds_max_ = float3(-1e30f);
@@ -929,7 +931,7 @@ class PathTracingModule {
   void fail_upload(const char *reason);
   bool sync_acceleration_structure();
   void sync_mesh_lights();
-  void update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h);
+  void update_world_alias_table(MutableSpan<float4> pixels, int dst_w, int dst_h);
   void build_mesh_light_records(MeshLightInstance &light);
   void cluster_mesh_lights(uint inst_em_start, uint inst_em_count);
   struct ComputeShader {

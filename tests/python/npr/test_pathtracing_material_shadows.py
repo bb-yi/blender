@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_shadow_precision_penumbra import fixture, render_mask
-from filter_graph_test_utils import new_filter_graph
+from filter_graph_test_utils import show_shadow_pass
 from test_pathtracing_curves_hair_and_froxel_volume import _configure_pt, _render_np
 
 
@@ -119,15 +119,6 @@ def run(directory):
             expected = [[value ** 5, 1, value ** 5] for value in (1.0, 0.625, 0.875)]
             np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape), atol=0.015)
     print('PT_MATERIAL_SHADOWS_OK', flush=True)
-
-
-def show_shadow_pass(scene):
-    graph = new_filter_graph(scene)
-    source = graph.nodes.new('EeveeFilterGraphNodeSceneColor')
-    target = graph.nodes.new('EeveeFilterGraphNodeStageOutput')
-    target.execution_stage = 'BEFORE_COMPOSITE'
-    target.is_active_output = True
-    graph.links.new(source.outputs['Shadow'], target.inputs['Image'])
 
 
 def check_direct(directory, kind):

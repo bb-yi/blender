@@ -187,7 +187,7 @@ struct [[host_shared]] PathTracingData {
   uint taa_history_valid;
   float2 curr_jitter;
   float2 prev_jitter;
-  float4 world_env_params;
+  float4 world_env_params; /* Enabled, strength, compact source alias table offset and length. */
   float4x4 world_to_env;
   float4 caustic_bounds_min;
   float4 caustic_bounds_max;
@@ -254,7 +254,7 @@ struct [[host_shared]] EnvAliasRecord {
   float prob;
   uint alias_idx;
   float pdf;
-  uint subtable_offset; /* Zero for leaf bins. */
+  uint subtable_offset; /* Zero for sky leaves. Source table entries store a flat texel index. */
 };
 
 struct [[host_shared]] InstanceRecord {
@@ -348,7 +348,8 @@ struct [[host_shared]] SharcScratchNode {
 };
 
 struct [[host_shared]] PathTracingAux {
-  float4 diff_factor; /* NRD factor and sun weight, or RR transmittance and RGB9E5 volume emission. */
+  /* NRD factor and SIGMA weight or RGB9E5 world diffuse. RR uses transmittance and volume emission. */
+  float4 diff_factor;
   float4 spec_factor;
   float4 emission; /* w: [0, 1] camera transmittance, -1 composited foreground, 2 shadow catcher. */
   float4 psr_throughput;

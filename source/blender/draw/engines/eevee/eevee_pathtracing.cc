@@ -3156,10 +3156,11 @@ bool PathTracingModule::init()
 }
 
 /* Reuse one solid-angle-weighted proposal for image and evaluated worlds. */
-void PathTracingModule::update_world_alias_table(Span<float4> pixels, int dst_w, int dst_h)
+void PathTracingModule::update_world_alias_table(MutableSpan<float4> pixels, int dst_w, int dst_h)
 {
-  const int width = std::min(dst_w, 256);
-  const int height = std::min(dst_h, 128);
+  constexpr int max_width = 256, max_height = 128;
+  const int width = std::min(dst_w, max_width);
+  const int height = std::min(dst_h, max_height);
   const int count = width * height;
   data_buf_.sharc_auto_params.z = float(width);
   data_buf_.sharc_auto_params.w = float(height);
@@ -3239,8 +3240,40 @@ void PathTracingModule::update_world_alias_table(Span<float4> pixels, int dst_w,
   };
 
   world_env_cdf_valid_ = sum_w > 1e-12;
+  world_sun_table_ = int2(0);
   if (world_env_cdf_valid_) {
-    world_env_cdf_buf_.resize(count + sub_count * bright_bins.size());
+    /* A compact HDR source can dominate diffuse visibility on an otherwise smooth receiver.
+     * Sample it once per pixel, independently of the ordinary sky proposal. Restrict the extra
+     * ray to a source contributing at least 1/16 of the flux in a single 256x128 bin. Include
+     * neighbors so the disc can straddle a bin or the longitude seam. */
+    const int peak = int(std::max_element(weights.begin(), weights.end()) - weights.begin());
+    const int sky_count = count + sub_count * int(bright_bins.size());
+    Vector<int> sun_texels;
+    Vector<double> sun_weights;
+    double sun_sum = 0.0;
+    if (width == max_width && height == max_height && weights[peak] * 16.0 >= sum_w) {
+      const int cx = peak % width, cy = peak / width;
+      const float dx = float(dst_w) / width, dy = float(dst_h) / height;
+      const int x0 = int(floorf((cx - 1) * dx));
+      const int x1 = int(ceilf((cx + 2) * dx));
+      const int y0 = std::max(0, int(floorf((cy - 1) * dy)));
+      const int y1 = std::min(dst_h, int(ceilf((cy + 2) * dy)));
+      for (int y = y0; y < y1; y++) {
+        for (int i = x0; i < x1; i++) {
+          const int index = y * dst_w + (i + dst_w) % dst_w;
+          float4 &pixel = pixels[index];
+          /* Alpha in this private RGB texture carries just the selected luminance. Hardware
+           * bilinear filtering then gives the exact overlap of the two proposals. */
+          pixel.w = std::max(0.0f, math::dot(pixel.xyz(), float3(0.2126f, 0.7152f, 0.0722f)));
+          if (pixel.w > 0.0f) {
+            sun_texels.append(index);
+            sun_weights.append(pixel.w);
+            sun_sum += pixel.w;
+          }
+        }
+      }
+    }
+    world_env_cdf_buf_.resize(sky_count + sun_texels.size());
     MutableSpan<EnvAliasRecord> records = world_env_cdf_buf_.as_span();
     build_table(records.take_front(count), weights, sum_w, 1.0 / (2.0 * M_PI * M_PI));
     int offset = count;
@@ -3259,6 +3292,18 @@ void PathTracingModule::update_world_alias_table(Span<float4> pixels, int dst_w,
       build_table(
           records.slice(offset, sub_count), {sub_weights, sub_count}, sub_sum, records[bin].pdf);
       offset += sub_count;
+    }
+    if (!sun_texels.is_empty()) {
+      world_sun_table_ = int2(sky_count, int(sun_texels.size()));
+      MutableSpan<EnvAliasRecord> sun = records.drop_front(sky_count);
+      build_table(sun, sun_weights, sun_sum, 1.0);
+      /* The texel tent integrates to one in pixel space. The latitude Jacobian is
+       * evaluated at the sampled direction, not at the center of the selected texel. */
+      const float integral = float(sun_sum * (2.0 * M_PI * M_PI) / (dst_w * dst_h));
+      for (const int i : sun.index_range()) {
+        sun[i].subtable_offset = uint32_t(sun_texels[i]);
+        sun[i].pdf = integral;
+      }
     }
   }
   else {
@@ -3736,7 +3781,7 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
               }
               col = float4(r, g, b, 1.0f);
             }
-            pixels[size_t(y) * size_t(dst_w) + size_t(x)] = col;
+            pixels[size_t(y) * size_t(dst_w) + size_t(x)] = float4(col.xyz(), 0.0f);
             env_avg_col += math::max(float3(col.x, col.y, col.z), float3(0.0f)) * w_om;
           }
         }
@@ -7890,8 +7935,8 @@ void PathTracingModule::end_sync()
     };
     uint64_t lighting_hash = 14695981039346656037ULL;
     lighting_hash = hash_bytes(lighting_hash, &data_buf_.background, sizeof(data_buf_.background));
-    lighting_hash = hash_bytes(
-        lighting_hash, &data_buf_.world_env_params, sizeof(data_buf_.world_env_params));
+    /* The last two components select a per-dispatch sampling table, not a light. */
+    lighting_hash = hash_bytes(lighting_hash, &data_buf_.world_env_params, sizeof(float2));
     if (data_buf_.world_env_params.x > 0.5f && !use_captured_world_ && world_env_image_) {
       /* Equal average colors do not imply equal directional illumination. */
       const uint32_t image_uid = world_env_image_->id.session_uid;
@@ -8417,6 +8462,7 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.push_constant("shared_lighting", shared);
   pass.push_constant("filter_direct", temporal && (data_buf_.pad0 & PT_DATA_FLAG_FILTER_DIRECT));
   pass.push_constant("sigma_sun", filtered && (data_buf_.pad0 & PT_DATA_FLAG_SIGMA_SUN));
+  pass.push_constant("split_world_sun", data_buf_.world_env_params.w > 0.0f);
   pass.push_constant("jitter_delta", float2(data_buf_.prev_jitter - data_buf_.curr_jitter));
   pass.push_constant("refraction_layer", refractor);
   pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
@@ -8685,13 +8731,21 @@ void PathTracingModule::render(draw::View &view,
                          sun->influence_shadow.z > 0.5f && sun->spot_flags.z > 0.0f &&
                          sun->excluded_shadow_sets == uint2(0u) &&
                          sun->excluded_light_sets == uint2(0u);
+  /* SIGMA and the sharp HDR contribution share the fourth diffuse guide component. */
+  const bool env_cdf_active = (data_buf_.world_env_params.x > 0.5f) && world_env_cdf_valid_;
+  const bool split_world_sun = env_cdf_active && world_sun_table_.y > 0 && !disable_nrd &&
+                               !use_dlss_rr && !sigma_sun && !debug_view_active();
+  data_buf_.world_env_params.z = split_world_sun ? float(world_sun_table_.x) : 0.0f;
+  data_buf_.world_env_params.w = split_world_sun ? float(world_sun_table_.y) : 0.0f;
   /* A raw frame advances the camera and can consume a lighting change without
    * updating the denoiser's history. Never reproject across that gap. */
   const bool denoiser_switched = history_.has_denoiser_prev != !disable_nrd ||
                                  history_.prev_use_dlss_rr != use_dlss_rr ||
                                  history_.prev_shared_lighting != shared_lighting ||
                                  history_.prev_filter_scatter_sun != filter_scatter_sun ||
+                                 history_.prev_split_world_sun != split_world_sun ||
                                  history_.prev_sigma_sun != sigma_sun;
+  history_.prev_split_world_sun = split_world_sun;
   history_.prev_sigma_sun = sigma_sun;
   history_.prev_filter_scatter_sun = filter_scatter_sun;
   history_.prev_use_dlss_rr = use_dlss_rr;
@@ -8703,7 +8757,6 @@ void PathTracingModule::render(draw::View &view,
 
   const float sharc_ui_scale = std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
   const float eff_sharc_scale = auto_sharc_scale_ * sharc_ui_scale;
-  const bool env_cdf_active = (data_buf_.world_env_params.x > 0.5f) && world_env_cdf_valid_;
   data_buf_.sharc_auto_params.x = auto_sharc_scale_;
   data_buf_.sharc_auto_params.y = env_cdf_active ? 1.0f : 0.0f;
 
@@ -9653,6 +9706,7 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
                       PT_DATA_FLAG_FILTER_DIRECT | PT_DATA_FLAG_USE_DEFORM_MV);
   data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
                     PT_DATA_FLAG_REFRACTION_LAYER;
+  data_buf_.world_env_params.z = data_buf_.world_env_params.w = 0.0f;
   data_buf_.caustic_bounds_min.w = 0.0f;
   if (trace_lighting) {
     gpu::RTPipeline *pipeline = trace_pipeline_get();
