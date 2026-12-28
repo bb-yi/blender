@@ -1417,6 +1417,11 @@ void Instance::draw_viewport()
     velocity.discard_pending_geometry();
     return;
   }
+  if (path_tracing.enabled() && is_navigating && !is_painting && !is_playback &&
+      draw_ctx->mode == DRWContext::VIEWPORT && draw_ctx->viewport)
+  {
+    GPU_viewport_request_low_latency(draw_ctx->viewport);
+  }
   render_sample();
   velocity.step_swap();
   if (!raytracing.hardware_shadow_error().empty()) {

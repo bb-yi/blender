@@ -63,6 +63,9 @@ class GHOST_IContext {
    */
   virtual GHOST_TSuccess swapBufferRelease() = 0;
 
+  /** Limit queued work for the current window frame before accepting the next input. */
+  virtual void requestLowLatencyFrame() {}
+
   /**
    * Pass the age (in ms) of the latest interactive input event consumed by the next frame.
    * Negative values indicate no new interactive input for this frame.

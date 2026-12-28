@@ -1077,6 +1077,16 @@ static void wm_draw_area_offscreen(bContext *C, wmWindow *win, ScrArea *area, bo
       wm_draw_region_unbind(&region);
     }
 
+    /* Viewport draws run on a shared off-screen context. Only the owning window presents. */
+    if (use_viewport) {
+      const GPUViewport *viewport = WM_draw_region_get_viewport(&region);
+      if (viewport && GPU_viewport_low_latency_requested(viewport)) {
+        GHOST_IWindow *window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
+        if (GHOST_IContext *context = window ? window->getDrawingContext() : nullptr) {
+          context->requestLowLatencyFrame();
+        }
+      }
+    }
     GPU_debug_group_end();
 
     region.runtime->do_draw = 0;

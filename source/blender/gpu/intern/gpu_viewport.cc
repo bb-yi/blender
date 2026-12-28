@@ -95,11 +95,22 @@ struct GPUViewport {
 enum {
   DO_UPDATE = (1 << 0),
   GPU_VIEWPORT_STEREO = (1 << 1),
+  GPU_VIEWPORT_LOW_LATENCY = (1 << 2),
 };
 
 void GPU_viewport_tag_update(GPUViewport *viewport)
 {
   viewport->flag |= DO_UPDATE;
+}
+
+void GPU_viewport_request_low_latency(GPUViewport *viewport)
+{
+  viewport->flag |= GPU_VIEWPORT_LOW_LATENCY;
+}
+
+bool GPU_viewport_low_latency_requested(const GPUViewport *viewport)
+{
+  return (viewport->flag & GPU_VIEWPORT_LOW_LATENCY) != 0;
 }
 
 void GPU_viewport_capture_shading_set(GPUViewport *viewport, int shading)
@@ -217,6 +228,9 @@ static void gpu_viewport_textures_free(GPUViewport *viewport)
 
 void GPU_viewport_bind(GPUViewport *viewport, int view, const rcti *rect)
 {
+  if (view == 0) {
+    viewport->flag &= ~GPU_VIEWPORT_LOW_LATENCY;
+  }
   int2 rect_size;
   /* add one pixel because of scissor test */
   rect_size[0] = BLI_rcti_size_x(rect) + 1;

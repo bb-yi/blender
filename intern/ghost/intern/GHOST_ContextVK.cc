@@ -1180,6 +1180,7 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
    * to be complete, it is also safe in the callback to clean up resources associated with the next
    * frame.
    */
+  low_latency_frame_ = false;
   render_frame_ = (render_frame_ + 1) % frame_data_.size();
   GHOST_Frame &submission_frame_data = frame_data_[render_frame_];
   /* Wait for previous time that the frame was used to finish rendering. Presenting can
@@ -1433,6 +1434,23 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
     return GHOST_kFailure;
   }
 
+  /* Let the current frame overlap event handling and drawing of the next one. Wait for the
+   * preceding submission before consuming new input so the queue cannot keep growing. Leave
+   * swap-chain image ownership, presentation fences and discard lifetimes unchanged. */
+  if (low_latency_frame_ && frame_data_.size() > 2) {
+    const size_t count = frame_data_.size();
+    const GHOST_Frame &previous = frame_data_[(render_frame_ + count - 1) % count];
+    if (previous.submitted && previous.submission_fence != VK_NULL_HANDLE) {
+      const auto wait_start = std::chrono::steady_clock::now();
+      VK_CHECK(device_vk.functions.vkWaitForFences(
+                   vk_device, 1, &previous.submission_fence, VK_TRUE, UINT64_MAX),
+               GHOST_kFailure);
+      const auto wait_end = std::chrono::steady_clock::now();
+      perf_stats_.fence_wait_ms +=
+          std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
+      pollCompletedFrameLatencies();
+    }
+  }
   return GHOST_kSuccess;
 }
 

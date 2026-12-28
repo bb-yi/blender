@@ -155,6 +155,10 @@ class GHOST_ContextVK : public GHOST_Context {
    */
   GHOST_TSuccess swapBufferRelease() override;
 
+  void requestLowLatencyFrame() override
+  {
+    low_latency_frame_ = true;
+  }
   void setNextFrameInputAgeMs(double input_age_ms) override;
   bool getSwapchainPerfStats(GHOST_SwapchainPerfStats &r_stats) override;
 
@@ -305,6 +309,7 @@ class GHOST_ContextVK : public GHOST_Context {
   std::vector<VkFence> fence_pile_;
   std::map<VkSwapchainKHR, std::vector<VkFence>> present_fences_;
 
+  bool low_latency_frame_ = false;
   double pending_input_age_ms_ = -1.0;
   GHOST_SwapchainPerfStats perf_stats_{};
 
