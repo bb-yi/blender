@@ -1152,9 +1152,20 @@ void Film::end_sync()
   inst_.manager->warm_shader_specialization(cryptomatte_post_ps_);
 }
 
-static bool use_trace_jitter(const PathTracingModule &pt)
+static bool use_trace_jitter(const Instance &inst)
 {
-  return pt.realtime_1spp() || pt.use_dlss_rr_get() || pt.sequence_render_active();
+  const PathTracingModule &pt = inst.path_tracing;
+  if (pt.realtime_1spp() || pt.sequence_render_active()) {
+    return true;
+  }
+  if (!pt.use_dlss_rr_get()) {
+    return false;
+  }
+  /* At native resolution, offline multisampling owns coverage, emission and AOVs. Switching
+   * denoisers must preserve the film's filter and sample positions for those raster layers. */
+  const int2 extent = inst.film.render_extent_get();
+  return inst.is_viewport() || inst.sampling.sample_count() == 1 ||
+         pt.trace_extent_get(extent) != extent;
 }
 
 float2 Film::freeze_sample_jitter()
@@ -1175,7 +1186,7 @@ float2 Film::pixel_jitter_get() const
   if (sample_jitter_frozen_) {
     return frozen_sample_jitter_;
   }
-  if (use_trace_jitter(inst_.path_tracing)) {
+  if (use_trace_jitter(inst_)) {
     const int2 extent = math::max(render_extent_get(), int2(1));
     const int2 trace = math::max(inst_.path_tracing.trace_extent_get(extent), int2(1));
     return inst_.path_tracing.trace_jitter_get() * (float2(extent) / float2(trace));
@@ -1302,7 +1313,7 @@ void Film::update_sample_table()
     }
     data_.samples_weight_total = -1.0f; /* Computed on GPU. */
   }
-  else if (use_trace_jitter(inst_.path_tracing)) {
+  else if (use_trace_jitter(inst_)) {
     const float2 offset = data_.subpixel_offset;
     const int2 base = int2(math::floor(offset));
     const float2 f = offset - float2(base);

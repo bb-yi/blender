@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pathtracing_surface as surface
-from test_pathtracing_m2_sequence_shadow_catcher import render_single_exr
+from test_pathtracing_m2_sequence_shadow_catcher import base_scene, render_single_exr
 
 
 ROWS = ('unlit', 'lit_add', 'principled')
@@ -321,6 +321,45 @@ def check(directory):
     print('PT_ALPHA_EMISSION_OK', flush=True)
 
 
+def check_native_film(directory):
+    # Half-opacity checks raster coverage. A fine checker also exposes filter and phase
+    # changes in the emissive detail even when the mean opacity remains unchanged.
+    scene, eevee = base_scene(surface.SIZE, surface.SIZE, SAMPLES)
+    scene.world = None
+    scene.render.film_transparent = True
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = SAMPLES
+    eevee.pathtracing_use_neeat = False
+    eevee.pathtracing_max_bounces = 1
+    bpy.ops.object.camera_add(location=(0, 0, 4))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = .9
+    card = panel('unlit', .5)
+    tree = card.active_material.node_tree
+    emission = next(n for n in tree.nodes if n.type == 'EMISSION')
+    checker = tree.nodes.new('ShaderNodeTexChecker')
+    checker.inputs['Scale'].default_value = 36.5
+    tree.links.new(checker.outputs['Color'], emission.inputs['Color'])
+
+    for backend in ('NONE', 'NRD_SH', 'AUTO'):
+        eevee.pathtracing_use_denoise = backend != 'NONE'
+        eevee.pathtracing_denoiser_backend = backend
+        image = render_single_exr(scene, directory / f'film-{backend}.exr')[3:-3, 3:-3]
+        assert np.isfinite(image).all() and abs(image[:, :, 3].mean() - .5) < .025
+        assert image[:, :, 0].std() > .05
+        if backend == 'NONE':
+            reference = image
+            continue
+        error = np.abs(image - reference).mean(axis=(0, 1))
+        print('PT_FILM', backend, eevee.pathtracing_active_denoiser_backend, error, flush=True)
+        expected = ('NRD',) if backend == 'NRD_SH' else ('NRD', 'DLSS-RR')
+        assert eevee.pathtracing_active_denoiser_backend in expected
+        assert eevee.pathtracing_active_res_scale == '100%'
+        assert error.max() < .001, error
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
+        check_native_film(Path(directory))
         check(Path(directory))
