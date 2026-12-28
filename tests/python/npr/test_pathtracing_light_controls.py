@@ -104,5 +104,96 @@ def test_light_controls(directory):
     print('PT_LIGHT_CONTROLS_OK', flush=True)
 
 
+def test_translucent_lighting(directory):
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    scene = setup_scene()
+    eevee = scene.eevee
+    eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_res_scale_mode = '100'
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = 8
+    eevee.use_pathtracing_cycles_alignment = True
+    eevee.pathtracing_max_bounces = 2
+    eevee.pathtracing_use_sharc = False
+    eevee.pathtracing_use_denoise = False
+    eevee.pathtracing_denoiser_backend = 'NONE'
+    eevee.use_shadows = True
+    sun = next(obj for obj in scene.objects if obj.type == 'LIGHT')
+    sun.data.energy = np.pi
+    sun.data.angle = 0
+    sun.rotation_euler = (0, np.pi, 0)
+    planes = {obj.active_material.name: obj for obj in scene.objects if obj.active_material}
+    planes['Opaque blue toon surface'].hide_render = True
+    receiver = planes['Red background']
+    tree = receiver.active_material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    front = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    back = tree.nodes.new('ShaderNodeBsdfTranslucent')
+    add = tree.nodes.new('ShaderNodeAddShader')
+    front.inputs['Color'].default_value = (.1, .2, .4, 1)
+    back.inputs['Color'].default_value = (.6, .4, .2, 1)
+    tree.links.new(front.outputs[0], add.inputs[0])
+    tree.links.new(back.outputs[0], add.inputs[1])
+    tree.links.new(back.outputs[0], output.inputs['Surface'])
+
+    def check(name, expected, passes=False):
+        layers = ('Diffuse Direct', 'Diffuse Color') if passes else ()
+        images = render(scene, directory / name, layers)
+        rgb = np.array(images['Image'][0][:3])
+        print('PT_TRANSLUCENT', name, rgb, flush=True)
+        np.testing.assert_allclose(rgb, expected, atol=.012)
+        if passes:
+            # Light passes are demodulated by the diffuse color before readback.
+            light = np.array(images['Diffuse Direct'][0][:3])
+            color = np.array(images['Diffuse Color'][0][:3])
+            print('PT_TRANSLUCENT_SPLIT', name, light, color, flush=True)
+            np.testing.assert_allclose(light * color, rgb, atol=.012)
+
+    check('back', (.6, .4, .2))
+    check('back_split', (.6, .4, .2), True)
+    # At a 30 degree tilt the shading normal can see a front light from the
+    # back, but the surface cannot. A rear light should reach it without self-shadow.
+    normal = tree.nodes.new('ShaderNodeCombineXYZ')
+    normal.inputs[0].default_value = .5
+    normal.inputs[2].default_value = np.sqrt(.75)
+    tree.links.new(normal.outputs[0], back.inputs['Normal'])
+    sun.rotation_euler.y = np.radians(-75)
+    sun.data.use_shadow = False
+    check('tilted_front', 0)
+    sun.data.use_shadow = True
+    sun.rotation_euler.y = np.pi
+    check('tilted_back', np.array((.6, .4, .2)) * np.sqrt(.75))
+    tree.links.remove(back.inputs['Normal'].links[0])
+    tree.links.new(add.outputs[0], output.inputs['Surface'])
+    check('mixed_back', (.6, .4, .2))
+    bpy.ops.mesh.primitive_plane_add(size=4, location=(0, 0, -1))
+    blocker = bpy.context.object
+    check('blocked', 0)
+    excluded = bpy.data.collections.new('Excluded blocker')
+    excluded.objects.link(blocker)
+    excluded.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    sun.light_linking.blocker_collection = excluded
+    check('shadow_link', (.6, .4, .2))
+    receivers = bpy.data.collections.new('Excluded receiver')
+    receivers.objects.link(receiver)
+    receivers.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+    sun.light_linking.receiver_collection = receivers
+    check('light_link', 0)
+    sun.light_linking.receiver_collection = None
+    sun.light_linking.blocker_collection = None
+    blocker.hide_render = True
+    sun.rotation_euler.y = 0
+    check('mixed_front', (.1, .2, .4))
+    sun.hide_render = True
+    background = scene.world.node_tree.nodes['Background']
+    background.inputs['Color'].default_value = (1, 1, 1, 1)
+    background.inputs['Strength'].default_value = 1
+    check('mixed_world', (.7, .6, .6))
+    check('mixed_world_split', (.7, .6, .6), True)
+    print('PT_TRANSLUCENT_OK', flush=True)
+
+
 with tempfile.TemporaryDirectory() as temp:
     test_light_controls(Path(temp))
+    test_translucent_lighting(Path(temp))
