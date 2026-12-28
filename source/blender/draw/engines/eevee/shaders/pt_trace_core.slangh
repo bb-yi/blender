@@ -2279,6 +2279,34 @@ void pt_accumulate_visibility(inout PtDirectResult res, float3 incident, float3 
   }
 }
 
+float3 pt_resampled_light_visibility(LightRecord light,
+                                     float3 hit_p,
+                                     float3 normal,
+                                     float3 wi,
+                                     float distance,
+                                     float eps,
+                                     bool allow_transparent,
+                                     uint2 source_segment = uint2(0xFFFFFFFFu))
+{
+  if (light.influence_shadow.z <= 0.5f) {
+    return float3(1.0f);
+  }
+  const float3 offset = normal * eps;
+  if (uint(light.position_type.w) == 5u) {
+    /* Keep the sampled triangle point fixed when offsetting the shadow origin.
+     * The unoffset distance can place the emitter itself inside the shadow segment.
+     * BSDF evaluation and MIS still use the original direction and distance. */
+    const float3 to_sample = wi * distance - offset;
+    distance = length(to_sample);
+    if (distance <= eps) {
+      return float3(1.0f);
+    }
+    wi = to_sample / distance;
+  }
+  return pt_trace_shadow_trans(hit_p + offset, wi, distance, eps, allow_transparent,
+                               light.excluded_shadow_sets, source_segment);
+}
+
 PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       float3 n,
                                       float3 horizon,
@@ -2658,9 +2686,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                            win_lid, win_wi, win_irrad, win_sdist) &&
         (allow_mesh_light || win_lid < nlights) && dot(horizon, win_wi) > 0.0f) {
       LightRecord wl = light_buf[win_lid];
-      float3 str = (wl.influence_shadow.z > 0.5f) ?
-                       pt_trace_shadow_trans(hit_p + horizon * eps, win_wi, win_sdist, eps, true, wl.excluded_shadow_sets, source_segment) :
-                       float3(1.0f, 1.0f, 1.0f);
+      float3 str = pt_resampled_light_visibility(
+          wl, hit_p, horizon, win_wi, win_sdist, eps, true, source_segment);
       if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
@@ -2949,8 +2976,12 @@ bool pt_eval_mesh_light(LightRecord l,
   float3 lp = l.position_type.xyz + l.direction_power.xyz * (1.0f - su) +
               l.spot_flags.xyz * (su * sv);
   float3 to_l = lp - hit_p;
-  float d2 = max(dot(to_l, to_l), 1e-4f);
+  float d2 = dot(to_l, to_l);
   out_sdist = sqrt(d2);
+  out_wi = float3(0.0f);
+  if (out_sdist <= 0.0f) {
+    return false;
+  }
   out_wi = to_l / out_sdist;
   /* Mesh emission is two-sided, including BSDF hits on back faces. */
   float cos_e = abs(dot(out_wi, l.area_right.xyz));
@@ -2974,7 +3005,7 @@ bool pt_eval_mesh_light(LightRecord l,
     bool front = dot(out_wi, l.area_right.xyz) < 0.0f;
     radiance = pt_surface_sample(mat, prim.material_triangle_and_sign, bary, front).emission;
   }
-  out_irrad = radiance * (max(l.color_radius.a, 1e-6f) * cos_e / d2);
+  out_irrad = radiance * (l.color_radius.a * cos_e / d2);
   return true;
 }
 
@@ -3853,9 +3884,8 @@ float3 pt_eval_bounce_direct(float3 hit_p,
                            win_lid, win_wi, win_irrad, win_sdist) &&
         (can_reach_emitter || win_lid < nlights)) {
       LightRecord wl = light_buf[win_lid];
-      float3 str = (wl.influence_shadow.z > 0.5f) ?
-                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
-                       float3(1.0f, 1.0f, 1.0f);
+      float3 str = pt_resampled_light_visibility(
+          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
@@ -3961,9 +3991,8 @@ float3 pt_eval_bounce_direct(float3 hit_p,
                            mesh_root, eps, int2(-1), receiver_light_set, rng,
                            win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
-      float3 str = (wl.influence_shadow.z > 0.5f) ?
-                       pt_trace_shadow_trans(hit_p + n * eps, win_wi, win_sdist, eps, allow_trans_shadow, wl.excluded_shadow_sets) :
-                       float3(1.0f, 1.0f, 1.0f);
+      float3 str = pt_resampled_light_visibility(
+          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);

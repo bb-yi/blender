@@ -73,6 +73,29 @@ def run(path):
     tree.links.new(shader.outputs[0], output.inputs['Surface'])
     physical = measure('ordinary-auto')
     assert physical > 0.4
+    # The emitting panel is the endpoint of the shadow ray. Uniformly scaling
+    # the scene down to millimetres must preserve its solid angle and radiance.
+    pt.pathtracing_max_bounces = 1
+    direct = measure('panel-direct')
+    clip_start = scene.camera.data.clip_start
+    scene.camera.data.clip_start = 0.001
+    scene.camera.location.z = 0.004
+    panel.location.z = 0.006
+    panel.scale = (0.002,) * 3
+    near = measure('panel-millimetres')
+    np.testing.assert_allclose(near, direct, rtol=0.12)
+    # An actual blocker between the camera and the emitter must still cast a shadow.
+    bpy.ops.mesh.primitive_plane_add(size=0.03, location=(0, 0, 0.005))
+    blocker = bpy.context.object
+    assert measure('panel-millimetres-blocked') < direct * 0.01
+    bpy.data.objects.remove(blocker, do_unlink=True)
+    bpy.context.view_layer.objects.active = panel
+    panel.select_set(True)
+    panel.scale = (1,) * 3
+    panel.location.z = 3
+    scene.camera.location.z = 2
+    scene.camera.data.clip_start = clip_start
+    pt.pathtracing_max_bounces = 4
     # Shadow thickness and the visibility of emitted light are independent controls.
     mat.pt_emission_mode = 'PHYSICAL'
     mat.thickness_mode = 'SLAB'
