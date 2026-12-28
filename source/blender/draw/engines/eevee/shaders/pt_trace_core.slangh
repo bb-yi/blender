@@ -5985,16 +5985,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
 
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
-  /* SIGMA can reconstruct one scalar penumbra. Use per-light color visibility for multiple
-   * suns, linked casters, alpha, transmission, and a hard sun with no angular radius. */
-  bool eval_sun_shadow = diffuse_transmission || (npr_components && !sigma_sun) ||
-                         dlss_rr_mode || pt.sun_light_count != 1u ||
-                         (pt.pad0 & (PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW)) != 0u;
-  if (!eval_sun_shadow) {
-    LightRecord sun = light_buf[sun_light_indices_buf[0]];
-    eval_sun_shadow = sun.spot_flags.z <= 0.0f || any(sun.excluded_shadow_sets) ||
-                      any(sun.excluded_light_sets);
-  }
+  bool eval_sun_shadow = diffuse_transmission || !sigma_sun;
   /* Mixed signals cannot be scaled independently after reconstruction. */
   const bool fold_local_into_nrd = !npr_components && !dlss_rr_mode &&
                                    pt.direct_scale == pt.indirect_scale &&
@@ -7585,12 +7576,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr))));
       out_direct_img[px] = float4(lerp(out_direct_img[px].rgb, cur_dir, sub_w),
                                   min(abs(motion.w), 65504.0f));
-      const float packed_penumbra =
-          d_res.has_sun ? ((sun_penumbra >= 1.0e5f) ?
-                               65504.0f :
-                               min(sun_penumbra * d_res.tan_sun_radius * 0.5f, 32768.0f)) :
-                          0.0f;
-      out_shadow_img[nrd_px] = float4(lerp(out_shadow_img[nrd_px].x, packed_penumbra, sub_w));
     }
     return;
   }

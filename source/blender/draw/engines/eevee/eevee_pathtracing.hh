@@ -209,6 +209,7 @@ struct PathTracingHistory {
   bool prev_use_dlss_rr = false;
   bool prev_shared_lighting = false;
   bool prev_filter_scatter_sun = false;
+  bool prev_sigma_sun = false;
   bool has_denoiser_prev = false;
   int prev_dlss_preset = 0;
 };

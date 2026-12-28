@@ -8668,12 +8668,31 @@ void PathTracingModule::render(draw::View &view,
                                   !use_dlss_rr && !shared_lighting && !debug_view_active() &&
                                   (channels & combined_channels) == combined_channels &&
                                   data_buf_.direct_scale == data_buf_.indirect_scale;
+  const int pt_spp = (realtime_1spp() || inst_.scene->eevee.pathtracing_debug_view != 0 ||
+                      inst_.scene->eevee.pathtracing_samples_initialized == 0) ?
+                         1 :
+                         std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
+  /* SIGMA encodes a single blocker distance or a fully lit sentinel. It cannot
+   * represent the fractional visibility of several samples in one denoising pass.
+   * Accumulate per-light radiance for those samples, including split passes. */
+  const LightRecord *sun = sun_light_indices_.size() == 1 ?
+                               &lights_[sun_light_indices_[0]] :
+                               nullptr;
+  const float3 to_sun = sun ? -float3(sun->direction_power) : float3(0.0f);
+  const bool sigma_sun = !disable_nrd && !use_dlss_rr && pt_spp == 1 && sun &&
+                         (!shared_lighting || lights_.size() == 1) && !has_transparent_shadows_ &&
+                         math::length_squared(to_sun) > 1e-12f &&
+                         sun->influence_shadow.z > 0.5f && sun->spot_flags.z > 0.0f &&
+                         sun->excluded_shadow_sets == uint2(0u) &&
+                         sun->excluded_light_sets == uint2(0u);
   /* A raw frame advances the camera and can consume a lighting change without
    * updating the denoiser's history. Never reproject across that gap. */
   const bool denoiser_switched = history_.has_denoiser_prev != !disable_nrd ||
                                  history_.prev_use_dlss_rr != use_dlss_rr ||
                                  history_.prev_shared_lighting != shared_lighting ||
-                                 history_.prev_filter_scatter_sun != filter_scatter_sun;
+                                 history_.prev_filter_scatter_sun != filter_scatter_sun ||
+                                 history_.prev_sigma_sun != sigma_sun;
+  history_.prev_sigma_sun = sigma_sun;
   history_.prev_filter_scatter_sun = filter_scatter_sun;
   history_.prev_use_dlss_rr = use_dlss_rr;
   history_.prev_shared_lighting = shared_lighting;
@@ -9014,13 +9033,6 @@ void PathTracingModule::render(draw::View &view,
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
   pt_volume_.ensure_dummy_3d();
 
-  /* SIGMA can modulate both lobes with the same visibility only for a single sun.
-   * Never apply a scalar shadow to unrelated local lights or colored transmission. */
-  const bool sigma_sun = shared_lighting && lights_.size() == 1 &&
-                         sun_light_indices_.size() == 1 && !has_transparent_shadows_ &&
-                         lights_[0].influence_shadow.z > 0.5f && lights_[0].spot_flags.z > 0.0f &&
-                         lights_[0].excluded_shadow_sets == uint2(0u) &&
-                         lights_[0].excluded_light_sets == uint2(0u);
   bool filter_direct = false;
   if (inst_.pipelines.needs_pt_components && !disable_nrd && !sigma_sun) {
     filter_direct = data_buf_.light_count > data_buf_.analytical_light_count ||
@@ -9183,10 +9195,6 @@ void PathTracingModule::render(draw::View &view,
   data_buf_.curr_view_to_clip = nrd_view_to_clip;
   data_buf_.curr_jitter = camera_jitter;
   data_buf_.prev_jitter = history_.prev_jitter;
-  const int pt_spp = (realtime_1spp() || inst_.scene->eevee.pathtracing_debug_view != 0 ||
-                      inst_.scene->eevee.pathtracing_samples_initialized == 0) ?
-                         1 :
-                         std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
   data_buf_.sub_sample_params = float4(1.0f, 0.0f, float(pt_spp), 1.0f);
   data_buf_.push_update();
 
@@ -9421,25 +9429,12 @@ void PathTracingModule::render(draw::View &view,
     nrd_input.output_specular = inst_.render_buffers.nrd_output_specular_tx;
     nrd_input.shadow = inst_.render_buffers.nrd_shadow_tx;
     nrd_input.shadow_output = inst_.render_buffers.nrd_shadow_output_tx;
-    nrd_input.has_sun = false;
-    for (const LightRecord &light : lights_) {
-      if (uint(light.position_type.w) == 1u && light.influence_shadow.z > 0.5f) {
-        const float3 to_sun = float3(-light.direction_power.x,
-                                     -light.direction_power.y,
-                                     -light.direction_power.z);
-        const float len_sq = math::length_squared(to_sun);
-        if (len_sq > 1e-12f) {
-          const float3 normalized = to_sun * (1.0f / math::sqrt(len_sq));
-          nrd_input.sun_direction[0] = normalized.x;
-          nrd_input.sun_direction[1] = normalized.y;
-          nrd_input.sun_direction[2] = normalized.z;
-          nrd_input.has_sun = true;
-          break;
-        }
-      }
-    }
-    if (shared_lighting) {
-      nrd_input.has_sun = sigma_sun;
+    nrd_input.has_sun = sigma_sun;
+    if (sigma_sun) {
+      const float3 normalized = math::normalize(to_sun);
+      nrd_input.sun_direction[0] = normalized.x;
+      nrd_input.sun_direction[1] = normalized.y;
+      nrd_input.sun_direction[2] = normalized.z;
     }
     nrd_input.validation = nullptr;
     if (validation_enabled) {

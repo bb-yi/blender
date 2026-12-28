@@ -124,8 +124,65 @@ def check_thin_coverage(directory):
         assert error < 0.20, ('Scaled wire has local gaps or excess coverage', scale, error)
 
 
+def check_sun_subsamples(directory):
+    """Several visibility samples must preserve the integrated shadow of a finite sun."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    size = 192
+    _configure_pt(scene, size=size, samples=32)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+    eevee = scene.eevee
+    eevee.pathtracing_preset = 'CUSTOM'
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = 32
+    eevee.pathtracing_denoiser_backend = 'NRD_SH'
+    eevee.pathtracing_use_restir_gi = False
+    eevee.pathtracing_use_psr = False
+    bpy.ops.object.camera_add(location=(0, 0, 3))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 3
+    # The overhead camera sees a six-pixel-wide shadow centered on the plane.
+    # The blocker is left of the measurement region and reflects no light.
+    for name, location, scale, albedo in (
+            ('Receiver', (0, 0, 0), (5, 5, 1), 0.7),
+            ('Blocker', (-0.5, 0, 0.5), (6 * 3 / size, 1.5, 1), 0.0)):
+        bpy.ops.mesh.primitive_plane_add(size=1, location=location)
+        plane = bpy.context.object
+        plane.scale = scale
+        material = bpy.data.materials.new(name)
+        plane.data.materials.append(material)
+        tree = material.node_tree
+        diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+        diffuse.inputs['Color'].default_value = (albedo, albedo, albedo, 1)
+        tree.links.new(diffuse.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    bpy.ops.object.light_add(type='SUN', location=(-2, 0, 2), rotation=(0, -np.pi / 4, 0))
+    sun = bpy.context.object.data
+    sun.energy = 6
+    sun.angle = 0.14
+    profiles = []
+    for samples, backend in ((1, 'Off'), (4, 'NRD')):
+        eevee.pathtracing_samples_per_pixel = samples
+        eevee.pathtracing_use_denoise = backend == 'NRD'
+        pixels, _ = _render_np(scene, directory / f'sun-{samples}.exr')
+        assert eevee.pathtracing_active_denoiser_backend == backend, eevee.pathtracing_active_denoiser_backend
+        assert eevee.pathtracing_active_res_scale == '100%', eevee.pathtracing_active_res_scale
+        row = pixels[64:128, 76:116, :3].mean(axis=(0, 2))
+        lit = (row[:5].mean() + row[-5:].mean()) * 0.5
+        assert lit > 0.2, 'Receiver is not illuminated'
+        profiles.append(1 - row[8:32] / lit)
+    raw, filtered = profiles
+    assert 5 < raw.sum() < 7, ('Unexpected control shadow', raw.sum())
+    ratio = filtered.sum() / raw.sum()
+    error = np.abs(filtered - raw).mean()
+    print('PT_SUN_SUBSAMPLES', ratio, error, flush=True)
+    assert 0.85 < ratio < 1.15, ('Sub-samples changed integrated visibility', ratio)
+    assert error < 0.08, ('Sub-samples changed the penumbra', error)
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
         check_thin_coverage(Path(tmp))
+        check_sun_subsamples(Path(tmp))
     print('PT_PRIMARY_DEPTH_OK', flush=True)
