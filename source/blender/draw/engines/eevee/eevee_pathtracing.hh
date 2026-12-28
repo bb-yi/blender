@@ -908,10 +908,7 @@ class PathTracingModule {
   }
   bool use_shared_lighting() const;
   bool needs_gpu_froxel_volume() const;
-  uint frame_counter_get() const
-  {
-    return history_.frame_counter;
-  }
+  float2 trace_jitter_get() const;
 
  private:
   void invalidate_all_temporal_history();

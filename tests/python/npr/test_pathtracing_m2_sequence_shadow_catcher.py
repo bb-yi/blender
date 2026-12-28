@@ -330,6 +330,46 @@ def test_4_sequence_motion_blur_low_samples(out_dir):
         assert mean_lum > 0.01, f'Expected non-empty motion blur frame {f}, got {mean_lum:.4f}'
 
 
+def test_sequence_strand_coverage(out_dir):
+    """Static half-pixel thread. Isolate raster coverage from stochastic illumination."""
+    scene, eevee = base_scene(96, 96, denoiser='NRD_SH')
+    scene.frame_start = 1
+    scene.frame_end = 3
+    eevee.pathtracing_res_scale_mode = '67'
+    eevee.pathtracing_seq_enable = True
+    eevee.pathtracing_seq_mode = 'FAST_AI'
+    eevee.pathtracing_seq_warmup = 3
+    eevee.pathtracing_seq_discard_first = 1
+    bpy.ops.object.camera_add(location=(0, 0, 3))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 3.0
+    bpy.ops.mesh.primitive_plane_add(size=5, location=(0, 0, -1))
+    bpy.context.object.data.materials.append(make_emissive_mat('Backdrop', (1, 1, 1), 1))
+    bpy.ops.mesh.primitive_plane_add(size=1, rotation=(0, 0, 0.21))
+    thread = bpy.context.object
+    thread.scale = (5, 0.5 * scene.camera.data.ortho_scale / 96, 1)
+    thread.data.materials.append(make_emissive_mat('Thread', (0.05, 0.05, 0.05), 1))
+
+    for samples, motion_blur in ((1, False), (4, False), (4, True)):
+        scene.render.use_motion_blur = motion_blur
+        eevee.motion_blur_steps = 1
+        eevee.pathtracing_seq_samples = samples
+        label = f'coverage_{samples}_mb{int(motion_blur)}'
+        scene.render.filepath = str(out_dir / (label + '_'))
+        assert bpy.ops.render.render(animation=True) == {'FINISHED'}
+        frames = np.stack([load_exr_rgba(out_dir / f'{label}_{f:04d}.exr', 96, 96)[..., 0]
+                           for f in (1, 2, 3)])
+        delta = float(np.abs(np.diff(frames, axis=0)).max())
+        print(f'PT_SEQUENCE_COVERAGE {label} max delta {delta}', flush=True)
+        assert np.all(frames.min(axis=(1, 2)) < .88), 'Thin foreground disappeared'
+        assert np.all(frames.mean(axis=(1, 2)) > .95), 'Missing emissive background'
+        if samples == 1:
+            assert delta > .02, '1 spp must retain progressive subpixel sampling'
+        else:
+            assert delta < .003, 'Changing sample coverage on static geometry'
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M2 Verification output dir: {out_dir}', flush=True)
@@ -337,6 +377,7 @@ def main():
     test_2_shadow_catcher(out_dir)
     test_3_holdout(out_dir)
     test_4_sequence_motion_blur_low_samples(out_dir)
+    test_sequence_strand_coverage(out_dir)
     print('\nPT_M2_VERIFY_OK', flush=True)
 
 

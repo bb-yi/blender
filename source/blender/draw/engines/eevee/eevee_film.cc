@@ -14,7 +14,6 @@
 
 #include "BLI_hash_c.hh"
 #include "BLI_listbase.hh"
-#include "BLI_rand_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_set.hh"
 
@@ -1179,12 +1178,9 @@ float2 Film::pixel_jitter_get() const
     return frozen_sample_jitter_;
   }
   if (use_trace_jitter(inst_.path_tracing)) {
-    const uint2 primes(2, 3);
-    double2 offset(0.0), sample;
-    BLI_halton_2d(primes, offset, (inst_.path_tracing.frame_counter_get() % 64u) + 1u, sample);
     const int2 extent = math::max(render_extent_get(), int2(1));
     const int2 trace = math::max(inst_.path_tracing.trace_extent_get(extent), int2(1));
-    return (float2(sample) - 0.5f) * (float2(extent) / float2(trace));
+    return inst_.path_tracing.trace_jitter_get() * (float2(extent) / float2(trace));
   }
   if (data_.sr_active) {
     return inst_.sampling.rng_2d_get(SAMPLING_FILTER_U) - 0.5f;

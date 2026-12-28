@@ -6,9 +6,13 @@
  * ingroup eevee
  */
 
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <tuple>
+
+#include "BLI_math_base.hh"
+#include "BLI_rand_c.hh"
 
 #include "DEG_depsgraph_query.hh"
 #include "GPU_context.hh"
@@ -83,6 +87,31 @@ bool PathTracingModule::is_first_kept_sequence_sample() const
     return false;
   }
   return uint64_t(inst_.sampling.sample_index()) == sequence_discard_samples_ + 1;
+}
+
+float2 PathTracingModule::trace_jitter_get() const
+{
+  /* REBLUR reconstructs illumination, not coverage. Film resolves each frame independently,
+   * so repeat a centered subpixel pattern for its kept samples. Lighting still uses the
+   * continuous frame counter. Keep progressive jitter for one sample and temporal upscaling. */
+  if (sequence_render_active() && denoise_enabled() && !use_dlss_rr_get() &&
+      ((inst_.scene->r.mode & R_MBLUR) == 0 || inst_.scene->eevee.motion_blur_steps <= 1))
+  {
+    const int count = int(inst_.sampling.sample_count()) - int(sequence_discard_samples_);
+    const int index = int(inst_.sampling.sample_index()) - int(sequence_discard_samples_) - 1;
+    if (count > 1 && index >= 0 && index < count) {
+      /* Centered golden-ratio lattice. Alternate opposite strata to avoid scanning across
+       * the pixel in sample order. */
+      const int stratum = (index & 1) ? count - 1 - index / 2 : index / 2;
+      const float x = float(stratum) + 0.5f - 0.5f * float(count);
+      const float step = 0.5f * (std::sqrt(5.0f) - 1.0f);
+      return float2(x / float(count), math::fract(x * step + 0.5f) - 0.5f);
+    }
+  }
+  const uint2 primes(2, 3);
+  double2 offset(0.0), sample;
+  BLI_halton_2d(primes, offset, (history_.frame_counter % 64u) + 1u, sample);
+  return float2(sample) - 0.5f;
 }
 
 bool PathTracingModule::needs_vector_pass() const
