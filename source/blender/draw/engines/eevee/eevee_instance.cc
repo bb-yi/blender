@@ -760,6 +760,15 @@ void Instance::end_sync()
                                                   shadows.viewport_history_invalidated() ||
                                                   viewport_soft_shadow_transform);
     if (is_viewport()) {
+      /* A preview may include fallback shaders. Start both the preview and the resolved
+       * film with a fresh sample, even on failure or a shader cache hit. */
+      const bool pending_materials = !is_image_render && !is_viewport_image_render &&
+                                     !path_tracing.enabled() && !path_tracing.pipeline_pending() &&
+                                     materials.queued_shaders_count > 0;
+      if (assign_if_different(material_preview_, pending_materials)) {
+        sampling.reset();
+        discard_viewport_history_ = true;
+      }
       const bool uses_scene_time = materials.has_time_dependent_materials() ||
                                    world.uses_scene_time() || filter_materials.uses_scene_time() ||
                                    lights.has_time_dependent_light_shaders() || volume.uses_scene_time();
@@ -892,7 +901,12 @@ bool Instance::do_planar_probe_sync() const
 
 void Instance::render_sample()
 {
-  if (sampling.finished_viewport()) {
+  /* Keep drawing new shader passes and edits immediately. Between changes, present the
+   * last preview instead of accumulating samples that the next pass will discard. */
+  const bool reuse_preview = material_preview_ && is_viewport() && !sampling.is_reset() &&
+                             film.get_data().use_history && !discard_viewport_history_ &&
+                             !is_playback && !is_navigating && !is_painting && !is_transforming;
+  if (sampling.finished_viewport() || reuse_preview) {
     /* The Draw Manager still performed a complete sync before this cached-film display. Keep
      * that sync-only capture so a converged redraw cannot hide a long synchronization spike. */
     DRW_submission_start();
