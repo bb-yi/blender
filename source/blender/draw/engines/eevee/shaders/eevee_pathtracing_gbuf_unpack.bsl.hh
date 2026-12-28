@@ -122,9 +122,20 @@ struct UnpackResources {
                                      PT_DATA_FLAG_HAS_VOLUMES)) == 0u);
 
   if (is_scaled) {
-    /* 在 uv_trace 上直接求精确主交点，并在周围 2x2 全分辨率 G-Buffer 像素中挑选深度最匹配的 texel，
-     * 彻底消除 50%/67%/75%/AUTO 模式下的 +0.5 full-res px 偏心与轮廓抖动。 */
-    const int2 b_px = clamp(int2(floor(uv_trace * float2(full_res) - 0.5f)), int2(0), full_res - 1);
+    /* Bound the primary query with the full-resolution footprint. */
+    const float2 trace_center = uv_trace * float2(full_res) - 0.5f;
+    const int2 b_px = clamp(int2(floor(trace_center)), int2(0), full_res - 1);
+    const uint excluded = PT_DATA_FLAG_HAS_VOLUMES | PT_DATA_FLAG_REFRACTION_LAYER |
+                          PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_DENOISE_OFF |
+                          PT_DATA_FLAG_RAW_ONLY | PT_DATA_FLAG_SHARED_LIGHTING;
+    const bool use_coverage =
+        (srt.pathtracing_data.pad0 & excluded) == 0u &&
+        (srt.pathtracing_data.vol_pad2 &
+         (PT_DATA_FLAG2_HAS_DEFERRED_ALPHA | PT_DATA_FLAG2_HAS_SHADOW_CATCHER)) == 0u;
+    int2 covered_px = src_px;
+    float covered_t = 0.0f;
+    float covered_depth = 0.0f;
+    float nearest_sq = 1.0e30f;
     bool any_geo = false;
     bool any_sky = false;
     float min_t = 1.0e30f;
@@ -139,6 +150,20 @@ struct UnpackResources {
           const float3 cand_ro = view.point_screen_to_world(float3(cuv, 0.0f));
           const float3 cand_wp = view.point_view_to_world(primary_view_position(view, cuv, cd));
           const float ct = length(cand_wp - cand_ro);
+          if (use_coverage) {
+            /* Prefer the original raster texel on exact ties at half resolution. */
+            const float2 offset = float2(cand) - trace_center;
+            const float dist_sq = dot(offset, offset);
+            /* Fractional scales overlap 2x2 footprints. Assign a covered pixel to
+             * one trace cell so that adjacent rays cannot dilate the silhouette. */
+            const bool owned = all(equal(int2(cuv * float2(res)), px));
+            if (owned && (raw_d > 0.0f ? all(equal(cand, src_px)) : dist_sq < nearest_sq)) {
+              nearest_sq = dist_sq;
+              covered_px = cand;
+              covered_depth = cd;
+              covered_t = ct;
+            }
+          }
           min_t = min(min_t, ct);
           max_t = max(max_t, ct);
         }
@@ -148,18 +173,51 @@ struct UnpackResources {
       }
     }
     if (any_geo) {
+      /* A coarse ray can miss a thin opaque silhouette. Keep its replacement
+       * ray, depth interval and G-buffer sample on the same raster texel. */
+      bool covered_query = false;
+      float3 query_ro = ro;
+      float3 query_dir = ray_dir_trace;
+      if (any_sky && use_coverage && covered_depth > 0.0f) {
+        /* Keep a sky-centered ray at broad silhouettes. Borrow a covered texel only
+         * when the adjacent rays on opposite sides can both miss the same strand. */
+        bool thin = false;
+        if (raw_d <= 0.0f) {
+          for (int axis = 0; axis < 2; axis++) {
+            const int2 d = (axis == 0) ? int2(1, 0) : int2(0, 1);
+            thin = thin || (texelFetch(srt.in_depth_tx, max(covered_px - d, int2(0)), 0).r == 0.0f &&
+                            texelFetch(srt.in_depth_tx, min(covered_px + d, full_res - 1), 0).r == 0.0f);
+          }
+        }
+        const gbuffer::Header covered = gbuf_reader.read_header(covered_px);
+        if ((raw_d > 0.0f || thin) && !covered.is_empty() && !covered.has_additional_data() &&
+            !covered.has_npr_payload())
+        {
+          covered_query = true;
+          min_t = covered_t;
+          max_t = covered_t;
+          const float2 cuv = (float2(covered_px) + 0.5f) / float2(full_res);
+          query_ro = view.point_screen_to_world(float3(cuv, 0.0f));
+          if (view.is_perspective()) {
+            const float3 ray = view.point_homogeneous_to_view(
+                float4(view.screen_to_ndc(cuv), 0.0f, 1.0f));
+            query_dir = normalize(view.normal_view_to_world(ray));
+          }
+        }
+      }
       const float tol_r = primary_query_tolerance(view, max_t);
-      float t_q_min = max(1e-4f, min_t - tol_r);
-      float t_q_max = max_t + tol_r;
+      const float t_q_min = max(1e-4f, min_t - tol_r);
+      const float t_q_max = max_t + tol_r;
       if (t_q_min < t_q_max) {
         rayQuery sq;
-        rayQueryInitialize(sq, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, t_q_min, ray_dir_trace, t_q_max);
+        rayQueryInitialize(
+            sq, srt.scene_as, gpu_RayFlagsNone, PT_RAY_CAMERA_MASK, query_ro, t_q_min, query_dir, t_q_max);
         while (rayQueryProceed(sq)) {
         }
         if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
           has_pre_hit = true;
           const float qt = rayQueryGetIntersectionT(sq, true);
-          pre_wp = ro + ray_dir_trace * qt;
+          pre_wp = query_ro + query_dir * qt;
           pre_hit_t = qt;
           pre_inst_id = rayQueryGetIntersectionInstanceCustomIndex(sq, true);
           pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(sq, true);
@@ -171,7 +229,11 @@ struct UnpackResources {
           const bool raster_alpha =
               deferred_alpha && !peel_alpha && pre_inst_id < srt.pathtracing_data.instance_count &&
               (srt.instance_buf[pre_inst_id].visibility_mask & PT_INST_FLAG_CAMERA_ALPHA) != 0u;
-          if (raster_alpha) {
+          if (covered_query) {
+            src_px = covered_px;
+            raw_d = covered_depth;
+          }
+          else if (raster_alpha) {
             has_pre_hit = raw_d > 0.0f &&
                           abs(primary_view_position(view, uv_trace, raw_d).z - pre_vz) <=
                               primary_query_tolerance(view, qt);

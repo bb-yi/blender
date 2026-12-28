@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""A thin receiver at a grazing angle must not shadow itself when the near clip moves."""
+"""Check primary depth at grazing angles and subpixel coverage at reduced trace scales."""
 
 from pathlib import Path
 import sys
@@ -62,7 +62,70 @@ def check(directory):
             assert np.mean(np.abs(small - control)) < 0.08 * control.mean(), 'Near clip changed lighting'
 
 
+def check_thin_coverage(directory):
+    """A subpixel opaque silhouette must retain its full-resolution coverage."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    size = 192
+    samples = 32
+    _configure_pt(scene, size=size, samples=samples)
+    eevee = scene.eevee
+    eevee.pathtracing_preset = 'CUSTOM'
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = samples
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_denoiser_backend = 'NRD_SH'
+    eevee.pathtracing_use_restir_gi = False
+    eevee.pathtracing_use_psr = False
+    background = scene.world.node_tree.nodes['Background']
+    background.inputs['Color'].default_value = (1, 1, 1, 1)
+    background.inputs['Strength'].default_value = 1
+    bpy.ops.object.camera_add(location=(0, 0, 3))
+    scene.camera = bpy.context.object
+    scene.camera.data.type = 'ORTHO'
+    scene.camera.data.ortho_scale = 3
+    pixel = scene.camera.data.ortho_scale / size
+    material = bpy.data.materials.new('Opaque wire')
+    tree = material.node_tree
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    diffuse.inputs['Color'].default_value = (0.04, 0.04, 0.04, 1)
+    tree.links.new(diffuse.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+    # Sample different subpixel phases with a fixed camera.
+    # Each 24-row band contains a single 0.45-pixel wire, surrounded by empty sky.
+    for i in range(8):
+        y = (i + 0.5) * 24 - size / 2 + (i + 0.5) / 8
+        bpy.ops.mesh.primitive_plane_add(size=1, location=(0, y * pixel, 0))
+        wire = bpy.context.object
+        wire.scale = (3.5, 0.45 * pixel, 1)
+        wire.rotation_euler.z = (1 if i % 2 else -1) * 0.06
+        wire.data.materials.append(material)
+
+    widths = {}
+    for scale in ('100', '67', '50'):
+        eevee.pathtracing_res_scale_mode = scale
+        rgba, _ = _render_np(scene, directory / f'thin-{scale}.exr')
+        assert eevee.pathtracing_active_denoiser_backend == 'NRD', eevee.pathtracing_active_denoiser_backend
+        assert eevee.pathtracing_active_res_scale == scale + '%', eevee.pathtracing_active_res_scale
+        # Integrate across each wire to allow reconstruction to spread the same
+        # energy over adjacent rows. Keep columns separate to catch broken lines.
+        luma = rgba[:, 16:-16, :3].mean(axis=2).reshape(8, 24, -1)
+        sky = luma[:, :3].mean()
+        assert sky > 0.8, 'Control sky is not illuminated'
+        widths[scale] = (1 - luma / sky).sum(axis=1)
+
+    control = widths['100']
+    # Expected integrated darkening is approximately 0.45 * (1 - 0.04) = 0.432.
+    assert 0.30 < control.mean() < 0.55, ('Unexpected full-resolution coverage', control.mean())
+    for scale in ('67', '50'):
+        ratio = widths[scale].mean() / control.mean()
+        error = np.abs(widths[scale] - control).mean() / control.mean()
+        print('PT_THIN_COVERAGE', scale, ratio, error, flush=True)
+        assert 0.88 <= ratio <= 1.12, ('Scaled wire lost or gained coverage', scale, ratio)
+        assert error < 0.20, ('Scaled wire has local gaps or excess coverage', scale, error)
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
+        check_thin_coverage(Path(tmp))
     print('PT_PRIMARY_DEPTH_OK', flush=True)
