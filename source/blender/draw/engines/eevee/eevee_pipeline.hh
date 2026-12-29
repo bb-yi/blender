@@ -772,6 +772,7 @@ class DeferredLayer : DeferredLayerBase {
   bool has_npr_aov_access_ = false;
   bool has_npr_refraction_ = false;
   bool needs_raster_alpha_ = false;
+  bool emission_only_ = true;
   struct LocalPlan;
   struct LocalImageJob {
     uint resource_id;
