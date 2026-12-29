@@ -24,6 +24,8 @@ static const uint RPTE_SHIFT_K_LESS_D_MINUS_1 = (1u << 2u);
 static const uint RPTE_SHIFT_K_IS_D = (1u << 3u);
 static const uint RPTE_SHIFT_KREL_MASK = (RPTE_SHIFT_K_IS_D | RPTE_SHIFT_K_LESS_D_MINUS_1);
 static const uint RPTE_PREV_SPEC = (1u << 29u);
+static const uint RPTE_ANALYTIC = (1u << 30u);
+static const uint RPTE_RC_IDX_PRIMARY = 1u;
 static const uint RPTE_RC_IDX_UNFOUND = 0u;
 static const uint RPTE_RC_IDX_FULL_REPLAY = 0xFFu;
 static const uint RPTE_RC_IDX_DIR_COPY = 0xFEu;
@@ -96,14 +98,17 @@ float2 pt_unpack_unorm16x2(uint packed)
   return float2(float(packed & 0xFFFFu), float(packed >> 16u)) * (1.0f / 65535.0f);
 }
 
-uint pt_pack_half2_u32(float2 v)
+/* Keep the previous primary instance and octahedral normal in the existing
+ * geometry buffer. Values outside the ID range disable the secondary lookup. */
+uint pt_rpte_history_word(float3 n, uint instance)
 {
-  return (f32tof16(v.x) & 0xFFFFu) | ((f32tof16(v.y) & 0xFFFFu) << 16u);
+  uint oct = pt_pack_oct(n);
+  return (min(instance, 0xFFFFu) << 16u) | ((oct >> 16u) & 0xFF00u) | ((oct >> 8u) & 0xFFu);
 }
 
-float2 pt_unpack_half2_u32(uint p)
+float3 pt_rpte_history_normal(uint word)
 {
-  return float2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
+  return pt_unpack_oct(((word & 0xFF00u) << 16u) | ((word & 0xFFu) << 8u));
 }
 
 uint pt_pack_rpte_flags(uint M, uint path_len, uint rc_idx, uint tech_4b, bool x1_spec)
@@ -163,6 +168,32 @@ float pt_rpte_target_pdf(float3 c)
   return pt_luma(pt_clamp_luma(max(c, float3(0.0f, 0.0f, 0.0f)), cap));
 }
 
+/* Section 6.1. The initial tree includes the diffuse NEE samples at x1.
+ * They share the same irradiance domain as BSDF continuations. Move the
+ * light-selection UCW into W, keeping F independent of the source receiver. */
+void pt_rpte_primary_nee(float3 irradiance, float weight, uint light_id, uint seed,
+                         float flux, float4 sky, float3 radiance, bool analytic,
+                         uint path_seed, inout PtRng wrs, inout PtRestirReservoir selected,
+                         inout float sum)
+{
+  if (weight <= 0.0f) {
+    return;
+  }
+  float3 value = irradiance / weight;
+  float w = pt_rpte_target_pdf(value) * weight;
+  sum += w;
+  if (w > 0.0f && wrs.next() * sum <= w) {
+    bool env = sky.w > 0.0f;
+    selected = pt_rpte_canonical(value, path_seed);
+    selected.desc_geo = uint4(light_id, seed, asuint(flux), pt_pack_oct(sky.xyz));
+    selected.desc_misc.x = pt_rgb9e5_pack(radiance);
+    selected.desc_misc.w = asuint(sky.w);
+    selected.desc_misc.y = pt_pack_rpte_flags(
+        1u, 2u, RPTE_RC_IDX_PRIMARY, RPTE_SHIFT_IS_NEE | (env ? RPTE_SHIFT_IS_ENV : 0u), false) |
+        (analytic ? RPTE_ANALYTIC : 0u);
+  }
+}
+
 /* A path without an admissible geometric connection is shifted in primary sample
  * space. Identify the actual transport event, including transparent crossings. */
 static const uint RPTE_EVENT_UNLIT = 1u;
@@ -170,7 +201,7 @@ static const uint RPTE_EVENT_SKY = 2u;
 static const uint RPTE_EVENT_EMISSION = 3u;
 static const uint RPTE_EVENT_NEE = 4u;
 
-void pt_rpte_stream_replay(uint step, uint event_id, float3 value, float inv_survival,
+bool pt_rpte_stream_replay(uint step, uint event_id, float3 value, float inv_survival,
                            uint seed, inout PtRng wrs, inout PtRestirReservoir selected,
                            inout float sum)
 {
@@ -180,7 +211,9 @@ void pt_rpte_stream_replay(uint step, uint event_id, float3 value, float inv_sur
     selected = pt_rpte_canonical(value, seed);
     selected.desc_misc.y = pt_pack_rpte_flags(1u, 0u, RPTE_RC_IDX_FULL_REPLAY, 0u, false);
     selected.desc_geo.zw = uint2(step, event_id);
+    return true;
   }
+  return false;
 }
 
 /* Only lobes with a matching directional evaluator can serve as either side

@@ -6,6 +6,7 @@
  * \ingroup eevee
  */
 
+#include <vector>
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -9433,97 +9434,103 @@ void PathTracingModule::render(draw::View &view,
   restir_reset_pending_ = false;
 
   if (!rpte_pairing_uploaded_) {
-    /* Novum 自逆对合配对表 (254x254, 230x230, 210x210): CPU 一次性生成 <2ms，绝不占主循环 */
-    constexpr int kPairDims[3] = {254, 230, 210};
-    constexpr size_t kTotalPairElems = 254 * 254 + 230 * 230 + 210 * 210;
-    Vector<int32_t> packed_tables(kTotalPairElems, 0);
-    size_t write_off = 0;
-    auto rng_step = [](uint32_t &s) -> uint32_t {
-      s = s * 747796405u + 2891336453u;
-      uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-      return (w >> 22u) ^ w;
-    };
-    for (int t = 0; t < 3; t++) {
-      const int D = kPairDims[t];
-      const int num_links = (D * D) / 2;
-      Vector<uint32_t> buf_a(size_t(D) * size_t(D));
-      Vector<uint32_t> buf_b(size_t(D) * size_t(D));
-      for (int i = 0; i < D * D; i++) {
-        buf_a[i] = uint32_t(i / 2);
-      }
-      uint32_t *src_b = buf_a.data();
-      uint32_t *dst_b = buf_b.data();
-      for (int it = 0; it < 16; it++) {
-        const int off = (it & 1);
-        for (int by = 0; by < D / 2; by++) {
-          for (int bx = 0; bx < D / 2; bx++) {
-            const int sx = (bx * 2 + off) % D;
-            const int sy = (by * 2 + off) % D;
-            const int idx[4] = {
-                sy * D + sx,
-                sy * D + ((sx + 1) % D),
-                ((sy + 1) % D) * D + sx,
-                ((sy + 1) % D) * D + ((sx + 1) % D),
-            };
-            uint32_t ids[4] = {src_b[idx[0]], src_b[idx[1]], src_b[idx[2]], src_b[idx[3]]};
-            uint32_t rstate = uint32_t((by * D + bx) * 1973u ^ (it * 2654435761u) ^ (D * 7919u));
-            for (int k = 3; k > 0; k--) {
-              const int j = int(rng_step(rstate) % uint32_t(k + 1));
-              std::swap(ids[k], ids[j]);
+    /* The random permutations are scene independent. Build them once per process. */
+    static const auto packed_tables = []() {
+      constexpr int kPairDims[3] = {254, 230, 210};
+      constexpr size_t kTotalPairElems = 254 * 254 + 230 * 230 + 210 * 210;
+      std::vector<int32_t> packed_tables(kTotalPairElems, 0);
+      size_t write_off = 0;
+      auto rng_step = [](uint32_t &s) -> uint32_t {
+        s = s * 747796405u + 2891336453u;
+        uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+        return (w >> 22u) ^ w;
+      };
+      for (int t = 0; t < 3; t++) {
+        const int D = kPairDims[t];
+        const int num_links = (D * D) / 2;
+        Vector<uint32_t> buf_a(size_t(D) * size_t(D));
+        Vector<uint32_t> buf_b(size_t(D) * size_t(D));
+        for (int i = 0; i < D * D; i++) {
+          buf_a[i] = uint32_t(i / 2);
+        }
+        uint32_t *src_b = buf_a.data();
+        uint32_t *dst_b = buf_b.data();
+        /* Eq. 3, sigma = 16 pixels (a uniform disk of radius 30). */
+        constexpr int sigma = 16;
+        for (int it = 0; it < sigma * sigma / 2; it++) {
+          const int off = (it & 1);
+          for (int by = 0; by < D / 2; by++) {
+            for (int bx = 0; bx < D / 2; bx++) {
+              const int sx = (bx * 2 + off) % D;
+              const int sy = (by * 2 + off) % D;
+              const int idx[4] = {
+                  sy * D + sx,
+                  sy * D + ((sx + 1) % D),
+                  ((sy + 1) % D) * D + sx,
+                  ((sy + 1) % D) * D + ((sx + 1) % D),
+              };
+              uint32_t ids[4] = {src_b[idx[0]], src_b[idx[1]], src_b[idx[2]], src_b[idx[3]]};
+              uint32_t rstate = uint32_t((by * D + bx) * 1973u ^ (it * 2654435761u) ^ (D * 7919u));
+              for (int k = 3; k > 0; k--) {
+                const int j = int(rng_step(rstate) % uint32_t(k + 1));
+                std::swap(ids[k], ids[j]);
+              }
+              for (int k = 0; k < 4; k++) {
+                dst_b[idx[k]] = ids[k];
+              }
             }
-            for (int k = 0; k < 4; k++) {
-              dst_b[idx[k]] = ids[k];
+          }
+          std::swap(src_b, dst_b);
+        }
+        Vector<int> slot0(num_links, -1), slot1(num_links, -1);
+        for (int y = 0; y < D; y++) {
+          for (int x = 0; x < D; x++) {
+            const uint32_t lid = src_b[y * D + x];
+            const int pxy = (y << 16) | x;
+            if (slot0[lid] < 0) {
+              slot0[lid] = pxy;
+            }
+            else {
+              slot1[lid] = pxy;
             }
           }
         }
-        std::swap(src_b, dst_b);
-      }
-      Vector<int> slot0(num_links, -1), slot1(num_links, -1);
-      for (int y = 0; y < D; y++) {
-        for (int x = 0; x < D; x++) {
-          const uint32_t lid = src_b[y * D + x];
-          const int pxy = (y << 16) | x;
-          if (slot0[lid] < 0) {
-            slot0[lid] = pxy;
+        for (int y = 0; y < D; y++) {
+          for (int x = 0; x < D; x++) {
+            const uint32_t lid = src_b[y * D + x];
+            const int my_xy = (y << 16) | x;
+            const int partner_xy = (slot0[lid] == my_xy) ? slot1[lid] : slot0[lid];
+            int dx = (partner_xy & 0xFFFF) - x;
+            int dy = (partner_xy >> 16) - y;
+            if (dx > D / 2) dx -= D;
+            if (dx < -D / 2) dx += D;
+            if (dy > D / 2) dy -= D;
+            if (dy < -D / 2) dy += D;
+            packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)] =
+                int32_t(uint32_t(uint16_t(dx)) | (uint32_t(uint16_t(dy)) << 16));
           }
-          else {
-            slot1[lid] = pxy;
+        }
+        for (int y = 0; y < D; y++) {
+          for (int x = 0; x < D; x++) {
+            const int32_t pd = packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)];
+            const int dx = int(int16_t(uint16_t(pd & 0xFFFF)));
+            const int dy = int(int16_t(uint16_t((pd >> 16) & 0xFFFF)));
+            BLI_assert(!(dx == 0 && dy == 0));
+            const int px2 = ((x + dx) % D + D) % D;
+            const int py2 = ((y + dy) % D + D) % D;
+            const int32_t pd_back = packed_tables[write_off + size_t(py2) * size_t(D) + size_t(px2)];
+            const int bdx = int(int16_t(uint16_t(pd_back & 0xFFFF)));
+            const int bdy = int(int16_t(uint16_t((pd_back >> 16) & 0xFFFF)));
+            BLI_assert(bdx == -dx && bdy == -dy);
+            (void)bdx;
+            (void)bdy;
           }
         }
+        write_off += size_t(D) * size_t(D);
       }
-      for (int y = 0; y < D; y++) {
-        for (int x = 0; x < D; x++) {
-          const uint32_t lid = src_b[y * D + x];
-          const int my_xy = (y << 16) | x;
-          const int partner_xy = (slot0[lid] == my_xy) ? slot1[lid] : slot0[lid];
-          int dx = (partner_xy & 0xFFFF) - x;
-          int dy = (partner_xy >> 16) - y;
-          if (dx > D / 2) dx -= D;
-          if (dx < -D / 2) dx += D;
-          if (dy > D / 2) dy -= D;
-          if (dy < -D / 2) dy += D;
-          packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)] =
-              int32_t(uint16_t(int16_t(dx))) | (int32_t(uint16_t(int16_t(dy))) << 16);
-        }
-      }
-      for (int y = 0; y < D; y++) {
-        for (int x = 0; x < D; x++) {
-          const int32_t pd = packed_tables[write_off + size_t(y) * size_t(D) + size_t(x)];
-          const int dx = int(int16_t(uint16_t(pd & 0xFFFF)));
-          const int dy = int(int16_t(uint16_t((pd >> 16) & 0xFFFF)));
-          BLI_assert(!(dx == 0 && dy == 0));
-          const int px2 = ((x + dx) % D + D) % D;
-          const int py2 = ((y + dy) % D + D) % D;
-          const int32_t pd_back = packed_tables[write_off + size_t(py2) * size_t(D) + size_t(px2)];
-          const int bdx = int(int16_t(uint16_t(pd_back & 0xFFFF)));
-          const int bdy = int(int16_t(uint16_t((pd_back >> 16) & 0xFFFF)));
-          BLI_assert(bdx == -dx && bdy == -dy);
-          (void)bdx;
-          (void)bdy;
-        }
-      }
-      write_off += size_t(D) * size_t(D);
-    }
+      return packed_tables;
+    }();
+    const size_t kTotalPairElems = packed_tables.size();
     rpte_pairing_buf_.resize(int64_t(kTotalPairElems));
     std::copy_n(packed_tables.data(), kTotalPairElems, rpte_pairing_buf_.data());
     rpte_pairing_buf_.push_update();

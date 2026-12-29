@@ -2530,6 +2530,10 @@ float pt_trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
 }
 
 struct PtDirectResult {
+  PtLightEndpoint endpoint;
+  float3 endpoint_diff;
+  float4 sky_dir_pdf;
+  float3 sky_radiance;
   float3 total;
   float3 unshadowed;
   float3 shadowed;
@@ -2910,6 +2914,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                                       PtHairChiang hair_chiang = (PtHairChiang)0)
 {
   PtDirectResult res;
+  res.endpoint = (PtLightEndpoint)0;
+  res.endpoint_diff = res.sky_radiance = float3(0.0f);
+  res.sky_dir_pdf = float4(0.0f);
   res.unshadowed = res.shadowed = float3(0.0f);
   res.total = float3(0.0f, 0.0f, 0.0f);
   res.sun_direct = float3(0.0f, 0.0f, 0.0f);
@@ -3268,7 +3275,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
     const float primary_domain_flux = light_bvh_buf[primary_root].bbox_min.w;
     if (pt_resample_lights(hit_p, n, wo, diff_col, spec_col, a, a2,
                            primary_root, eps, light_texel, receiver_light_set, rng,
-                           win_lid, win_wi, win_irrad, win_sdist) &&
+                           win_lid, win_wi, win_irrad, win_sdist, res.endpoint) &&
         (allow_mesh_light || win_lid < nlights) && dot(horizon, win_wi) > 0.0f) {
       LightRecord wl = light_buf[win_lid];
       float3 str = pt_resampled_light_visibility(
@@ -3345,6 +3352,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                             1.0f;
         float3 contrib = pt_clamp_luma(c_sum * c_scale, pt.clamp_direct);
         if (pt_valid_radiance(contrib)) {
+          res.endpoint_diff = c_diff * c_scale;
           if (is_emissive_mesh) {
             res.env_diff += c_diff * c_scale;
             res.env_spec += c_spec * c_scale;
@@ -3445,6 +3453,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
               res.world_sun_diff = diffuse;
             }
             else {
+              res.sky_dir_pdf = float4(env_wi, env_pdf);
+              res.sky_radiance = env_rad * weight;
               res.env_diff += diffuse;
               res.env_spec += pt_clamp_luma(c_spec, pt.clamp_direct);
               res.env_min_dist = min(res.env_min_dist, 10.0f);
@@ -4451,7 +4461,8 @@ float3 pt_eval_bounce_sheen(bool cycles_align,
   return sheen_tint * (sheen_w * min(charlie * g_sh, 4.0f));
 }
 
-float3 pt_eval_bounce_direct(float3 hit_p,
+float3 pt_eval_bounce_direct(inout PtLightEndpoint endpoint,
+                             float3 hit_p,
                              float3 n,
                              float3 wo,
                              float3 diff_col,
@@ -4575,7 +4586,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     if ((can_reach_emitter || pt.light_domain_counts.z > 0u) && has_all_root &&
         pt_resample_lights(hit_p, n, wo, diff_col, f0, a, a2,
                            all_root, eps, int2(-1), receiver_light_set, rng,
-                           win_lid, win_wi, win_irrad, win_sdist) &&
+                           win_lid, win_wi, win_irrad, win_sdist, endpoint) &&
         (can_reach_emitter || win_lid < nlights)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = pt_resampled_light_visibility(
@@ -4702,7 +4713,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     float win_sdist;
     if (pt_resample_lights(hit_p, n, wo, diff_col, f0, a, a2,
                            mesh_root, eps, int2(-1), receiver_light_set, rng,
-                           win_lid, win_wi, win_irrad, win_sdist)) {
+                           win_lid, win_wi, win_irrad, win_sdist, endpoint)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = pt_resampled_light_visibility(
           wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow, source_segment);
@@ -6123,7 +6134,15 @@ float3 pt_trace_path(float3 orig,
     uint2 bounce_source_segment = ((s.inst.visibility_mask & PT_INST_FLAG_CURVES_2PLANE) != 0u) ?
                                       uint2(h.inst_id, h.prim_idx >> 2u) :
                                       uint2(0xFFFFFFFFu);
-    float3 direct_b = pt_eval_bounce_direct(s.hp,
+    PtLightEndpoint endpoint = (PtLightEndpoint)0;
+#ifdef PT_RPTE_PASS
+    if (request == RPTE_EVENT_NEE) {
+      endpoint.id = replay.desc_geo.x;
+      endpoint.seed = replay.desc_geo.y;
+      endpoint.weight = asfloat(replay.desc_misc.x);
+    }
+#endif
+    float3 direct_b = pt_eval_bounce_direct(endpoint, s.hp,
                                             hair ? hair_nee_n : s.n,
                                             wo,
                                             s.diff_col,
@@ -6165,8 +6184,11 @@ float3 pt_trace_path(float3 orig,
         return nee_c;
       }
 #else
-      pt_rpte_stream_replay(step, RPTE_EVENT_NEE, nee_c, inv_survival, rpte_seed,
-                            wrs, out_rpte_cand, out_rpte_w_sum);
+      if (pt_rpte_stream_replay(step, RPTE_EVENT_NEE, nee_c, inv_survival, rpte_seed,
+                                wrs, out_rpte_cand, out_rpte_w_sum)) {
+        out_rpte_cand.desc_geo.xy = uint2(endpoint.id, endpoint.seed);
+        out_rpte_cand.desc_misc.x = asuint(endpoint.weight);
+      }
 #endif
     }
     else if (isolate_nee) {
@@ -6700,7 +6722,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool peel_alpha = false;
   bool is_shadow_catcher = false;
   float3 primary_radiance = float3(0.0f, 0.0f, 0.0f);
-  float3 prim_world_mv = float3(0.0f, 0.0f, 0.0f);
   float3 prim_off_n = n;
   float tracked_hist_age = 0.0f;
   uint p_inst_id = 0xFFFFFFFFu;
@@ -6788,7 +6809,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
       prim_dom_bounce = (primary.mat.flags >> PT_MAT_DOMINANT_SHIFT) & 0xFu;
       prim_psd_exclude = (primary.mat.flags & PT_MAT_FLAG_PSD_EXCLUDE) != 0u;
       prim_block_mv = (primary.mat.flags & PT_MAT_FLAG_BLOCK_MV) != 0u;
-      prim_world_mv = pt_to_prev_world(primary.inst, hit_p) - hit_p;
       /* A forward terminator offset can push a backlighting ray back through the sheet. */
       if (pt_cycles_aligned() && raster_hair == 0u && !diffuse_transmission) {
         float term_off = float(primary.inst.visibility_mask >> 16u) * (1.0f / 65535.0f);
@@ -6954,7 +6974,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
                 else {
                   float3 bg_dom_wi;
                   float bg_nee_domain_flux = 0.0f;
-                  bg_lit += pt_eval_bounce_direct(bg_s.hp,
+                  PtLightEndpoint endpoint = (PtLightEndpoint)0;
+                  bg_lit += pt_eval_bounce_direct(endpoint, bg_s.hp,
                                                   bg_s.n,
                                                   -ray_in,
                                                   bg_s.diff_col,
@@ -7005,10 +7026,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     fg_alpha_tr = saturate(pt_safe_vec3(fg_alpha_tr, float3(1.0f, 1.0f, 1.0f)));
   }
   if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
-    float2 rigid_mv = prim_mv_px;
-    float rigid_mv_z, rigid_vz;
-    pt_compute_motion_and_viewz(hit_p, hit_p + prim_world_mv, res, rigid_mv, rigid_mv_z, rigid_vz);
-    rpte_dual_mv_buf[aux_index] = pt_pack_half2_u32(rigid_mv);
+    /* Resolve snapshots the visible instance with the primary geometry. */
+    rpte_dual_mv_buf[aux_index] = p_inst_id;
   }
 
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
@@ -7348,7 +7367,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
 
   /* Evaluate glossy reflection at the camera hit, diffuse scattering at the exit. */
-  PtDirectResult d_res;
+  PtDirectResult d_res = (PtDirectResult)0;
   d_res.unshadowed = d_res.shadowed = float3(0.0f);
   d_res.total = float3(0.0f, 0.0f, 0.0f);
   d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
@@ -8483,6 +8502,34 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * outside RR so coverage is applied once, without removing PSR radiance. */
   const float3 camera_emission_tr = rr_raster_emission ? prim_vol_tr : float3(0.0f);
   const float3 rr_emission = max(emission - em_trans.rgb * camera_emission_tr, float3(0.0f));
+  /* Only transfer stochastic diffuse samples. Deterministic sun, shadow
+   * matte, NPR and separately filtered direct lobes retain their own outputs. */
+  if (use_restir_gi && sobol_active && !diffuse_transmission) {
+    float3 inv_albedo = 1.0f / max(diff_col, float3(1e-8f));
+    PtRng light_wrs;
+    light_wrs.state = pt_hash_u32(rpte_cand_seed_val ^ 0x4C494748u);
+    PtLightEndpoint endpoint = d_res.endpoint;
+    bool mesh = endpoint.id >= min(pt.analytical_light_count, pt.light_count);
+    bool analytic = !mesh && !npr_components && !shared_lighting && !npr_skip_direct &&
+                    !fold_local_into_nrd && !sigma_receiver;
+    if ((mesh || analytic) && endpoint.weight > 0.0f) {
+      pt_rpte_primary_nee(d_res.endpoint_diff * inv_albedo, endpoint.weight, endpoint.id,
+                          endpoint.seed, primary_nee_flux, float4(0.0f), float3(0.0f), analytic,
+                          rpte_cand_seed_val, light_wrs, rpte_cand, rpte_w_sum);
+      if (analytic) {
+        direct_lit = max(direct_lit - d_res.endpoint_diff, float3(0.0f));
+      }
+      else {
+        d_res.env_diff = max(d_res.env_diff - d_res.endpoint_diff, float3(0.0f));
+      }
+    }
+    if (d_res.sky_dir_pdf.w > 0.0f) {
+      pt_rpte_primary_nee(d_res.env_diff * inv_albedo, 1.0f / d_res.sky_dir_pdf.w,
+                          0xFFFFFFFFu, 0u, 0.0f, d_res.sky_dir_pdf, d_res.sky_radiance, false,
+                          rpte_cand_seed_val, light_wrs, rpte_cand, rpte_w_sum);
+      d_res.env_diff = float3(0.0f);
+    }
+  }
   const float3 rr_direct = (psr_replaced ? float3(0.0f) :
                                           direct_lit * prim_vol_tr * pt.direct_scale) + rr_emission;
   PathTracingAux aux;
@@ -9006,7 +9053,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
 
     float3 b_dom_wi_sh;
     float next_sh_nee_flux;
-    float3 direct_b = pt_eval_bounce_direct(
+    PtLightEndpoint endpoint = (PtLightEndpoint)0;
+    float3 direct_b = pt_eval_bounce_direct(endpoint,
         s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, false,
         (b < 4u && !terminal) ? (PT_RAY_DIFFUSE | PT_RAY_GLOSSY) : 0u, s.eps,
         sh_hit_ls, sh_hit_woff, rng, b_dom_wi_sh, next_sh_nee_flux);
@@ -9082,7 +9130,8 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
       float r0_sh = max(rough0, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
       float3 b_dom_wi_0;
       float unused_sh_nee_flux;
-      float3 direct_0 = pt_eval_bounce_direct(
+      PtLightEndpoint endpoint = (PtLightEndpoint)0;
+      float3 direct_0 = pt_eval_bounce_direct(endpoint,
           hit_p, n0, wo0, diff0, float3(0.0f), r0_sh, 0.0f, 0.03f, false, false, PT_RAY_DIFFUSE, eps0,
           sh_prim_recv_ls, sh_prim_world_off, rng, b_dom_wi_0, unused_sh_nee_flux);
       float3 demod_0 = max(diff0, float3(0.05f, 0.05f, 0.05f));

@@ -449,13 +449,15 @@ bool pt_ris_draw_candidate(uint i,
                            out float3 out_dir,
                            out float3 out_rad,
                            out float out_dist,
-                           out float out_inv_density)
+                           out float out_inv_density,
+                           out uint endpoint_seed)
 {
   out_id = 0xFFFFFFFFu;
   out_dir = float3(0.0f);
   out_rad = float3(0.0f);
   out_dist = 0.0f;
   out_inv_density = 0.0f;
+  endpoint_seed = 0u;
 
   const bool local = i < local_count;
   uint id;
@@ -489,6 +491,7 @@ bool pt_ris_draw_candidate(uint i,
 
   float3 direction, radiance;
   float dist;
+  endpoint_seed = rng.state;
   if (id >= pt.light_count ||
       !pt_eval_light_unshadowed(id, p, n, light_texel, receiver_light_set, rng, direction, radiance, dist) ||
       dist <= eps) {
@@ -600,6 +603,7 @@ bool pt_resample_lights_rgb(float3 p,
     uint id;
     float3 direction, radiance;
     float dist, inv_density;
+    uint endpoint_seed;
     if (!pt_ris_draw_candidate(i,
                                local_count,
                                global_count,
@@ -623,7 +627,7 @@ bool pt_resample_lights_rgb(float3 p,
                                direction,
                                radiance,
                                dist,
-                               inv_density)) {
+                               inv_density, endpoint_seed)) {
       continue;
     }
     LightRecord light = light_buf[id];
@@ -668,6 +672,14 @@ bool pt_resample_lights_rgb(float3 p,
  * of each ID, including duplicates. Invalid slots are null draws. The global draw
  * always has full support. A shared flux heuristic splits work between the two,
  * while each estimator divides by its own sampling density. */
+/* The light ID and its random dimensions specify a point on the emitter.
+ * RIS normalization is a sample weight, independent of the shading point. */
+struct PtLightEndpoint {
+  uint id;
+  uint seed;
+  float weight;
+};
+
 bool pt_resample_lights(float3 p,
                         float3 n,
                         float3 wo,
@@ -683,11 +695,25 @@ bool pt_resample_lights(float3 p,
                         out uint lid,
                         out float3 wi,
                         out float3 irrad,
-                        out float distance)
+                        out float distance,
+                        inout PtLightEndpoint endpoint)
 {
   lid = 0xFFFFFFFFu;
   wi = irrad = float3(0.0f);
   distance = 0.0f;
+  if (endpoint.weight > 0.0f) {
+    /* Section 6.2.3. Do not sample a new BVH leaf while replaying a path. */
+    lid = endpoint.id;
+    PtRng point_rng;
+    point_rng.state = endpoint.seed;
+    if (!pt_eval_light_unshadowed(
+            lid, p, n, light_texel, receiver_light_set, point_rng, wi, irrad, distance) ||
+        distance <= eps) {
+      return false;
+    }
+    irrad *= endpoint.weight;
+    return true;
+  }
   if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
     return false;
   }
@@ -723,6 +749,7 @@ bool pt_resample_lights(float3 p,
     uint id;
     float3 direction, radiance;
     float dist, inv_density;
+    uint endpoint_seed;
     if (!pt_ris_draw_candidate(i,
                                local_count,
                                global_count,
@@ -746,7 +773,7 @@ bool pt_resample_lights(float3 p,
                                direction,
                                radiance,
                                dist,
-                               inv_density)) {
+                               inv_density, endpoint_seed)) {
       continue;
     }
     LightRecord light = light_buf[id];
@@ -770,11 +797,14 @@ bool pt_resample_lights(float3 p,
       irrad = radiance;
       distance = dist;
       selected = target;
+      endpoint.id = id;
+      endpoint.seed = endpoint_seed;
     }
   }
   if (selected <= 0.0f || sum <= 0.0f) {
     return false;
   }
-  irrad *= sum / selected;
+  endpoint.weight = sum / selected;
+  irrad *= endpoint.weight;
   return true;
 }

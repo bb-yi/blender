@@ -16,7 +16,8 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
                                   int2 dst_px,
                                   float3 dst_x0,
                                   float3 dst_n0,
-                                  float dst_cam_dist)
+                                  float dst_cam_dist,
+                                  uint dst_instance)
 {
   PtRpteShiftOut res_out = (PtRpteShiftOut)0;
   float jac_denom = asfloat(src.desc_misc.z);
@@ -40,7 +41,51 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float cached_nee = asfloat(src.desc_misc.w);
   PtCameraHit camera = pt_camera_hit(float4(dst_x0, dst_cam_dist), dst_n0);
   float footprint = pt_rpte_primary_footprint(camera.distance, camera.wo, dst_n0);
+  uint receiver = 0u;
+  bool world_off = false;
+  if (dst_instance < pt.instance_count) {
+    InstanceRecord dst = instance_buf[dst_instance];
+    receiver = pt_inst_receiver_light_set(dst);
+    world_off = pt_inst_world_env_disabled(dst);
+  }
+  if (rc_idx == RPTE_RC_IDX_PRIMARY) {
+    /* The parameter is (light ID, emitter random numbers) or a world
+     * direction. These coordinates do not change when shifting the receiver. */
+    float3 wi, incident;
+    float distance;
+    if ((ptype & RPTE_SHIFT_IS_ENV) != 0u) {
+      if (world_off) {
+        return res_out;
+      }
+      wi = pt_unpack_oct(src.desc_geo.w);
+      float cosine_pdf = saturate(dot(dst_n0, wi)) * PT_INV_PI;
+      incident = rc_rad * pt_power_heuristic(cached_nee, cosine_pdf) *
+                 pt_rpte_transmittance(dst_x0, dst_n0, wi, 1.0e20f, camera.epsilon);
+    }
+    else {
+      PtRng light_rng;
+      light_rng.state = src.desc_geo.y;
+      uint lid = src.desc_geo.x;
+      if (!pt_eval_light_unshadowed(lid, dst_x0, dst_n0, dst_px, receiver,
+                                    light_rng, wi, incident, distance) ||
+          distance <= camera.epsilon || dot(dst_n0, wi) <= 0.0f) {
+        return res_out;
+      }
+      LightRecord light = light_buf[lid];
+      float mis = pt_direct_mis(light, wi, distance, dot(dst_n0, wi) * PT_INV_PI,
+                                asfloat(src.desc_geo.z));
+      incident *= light.influence_shadow.x * mis * pt_resampled_light_visibility(
+          light, dst_x0, dst_n0, wi, distance, camera.epsilon, true, uint2(0xFFFFFFFFu));
+    }
+    res_out.contrib = incident * (saturate(dot(dst_n0, wi)) * PT_INV_PI);
+    res_out.jacobian = res_out.new_cached_jac = 1.0f;
+    res_out.valid = pt_rpte_target_pdf(res_out.contrib) > 0.0f;
+    return res_out;
+  }
   if (rc_idx == RPTE_RC_IDX_DIR_COPY) {
+    if (world_off) {
+      return res_out;
+    }
     float3 dir_sky = pt_unpack_oct(src.desc_geo.w);
     float pdf0 = dot(dst_n0, dir_sky) * PT_INV_PI;
     if (pdf0 <= 0.0f) {
@@ -78,7 +123,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     prefix_thp = pt_trace_path(dst_x0 + dst_n0 * camera.epsilon, dir, float3(1.0f), budget,
                                false, PT_RAY_DIFFUSE, pt.camera_pos_pad.xyz, uint2(dst_px),
                                false, pdf, 0.99f, 0.0f, cone, PtInteriorList::empty(), false,
-                               0u, 0u, false, pt.light_bvh_fluxes.x, hitdist, pos, norm,
+                               0u, receiver, world_off, pt.light_bvh_fluxes.x, hitdist, pos, norm,
                                true, src.tail.z, footprint, src, prefix, unused, unused_sum, path_rng);
     if (rc_idx == RPTE_RC_IDX_FULL_REPLAY) {
       res_out.contrib = prefix_thp;
@@ -165,7 +210,8 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     nee_rng.state = src.desc_geo.w;
     float3 unused_wi;
     float unused_flux;
-    value = pt_eval_bounce_direct(
+    PtLightEndpoint endpoint = (PtLightEndpoint)0;
+    value = pt_eval_bounce_direct(endpoint,
         s1.hp, s1.n, wo1, s1.diff_col, s1.f0, s1.rough, 0.0f, 0.0f, false, rc_idx == 2u,
         src.desc_misc.w, s1.eps, pt_inst_receiver_light_set(inst), pt_inst_world_env_disabled(inst),
         nee_rng, unused_wi, unused_flux, saturate(s1.mat.emission.w), 1.5f, float3(1.0f),
@@ -283,24 +329,42 @@ void pt_rpte_temporal_main(uint2 px)
   float2 trace_jitter_delta = (pt.prev_jitter - pt.curr_jitter) * (float2(res) / full_res_f);
   int2 hist_px = int2(-1, -1);
   bool found_hist = false;
+  float2 past = float2(px) + trace_jitter_delta + float2(motion.x, -motion.y);
   [loop] for (int mv_try = 0; mv_try < 2; mv_try++) {
-    float2 mv_use = (mv_try == 0) ? motion.xy : pt_unpack_half2_u32(rpte_dual_mv_buf[self_idx]);
-    int2 cand_px = int2(round(float2(px) + trace_jitter_delta + float2(mv_use.x, -mv_use.y)));
+    int2 cand_px = int2(round(past));
     if (cand_px.x < 0 || cand_px.y < 0 || cand_px.x >= int(res.x) || cand_px.y >= int(res.y)) {
       continue;
     }
     uint h_idx = uint(cand_px.y) * res.x + uint(cand_px.x);
+    uint4 surface = rpte_temporal_buf[h_idx];
+    uint iid = surface.w >> 16u;
+    float3 previous = asfloat(surface.xyz);
+    float3 current = previous;
+    bool tracked = iid < min(pt.instance_count, 0xFFFFu);
+    if (tracked) {
+      current = pt_from_prev_world(instance_buf[iid], previous);
+    }
+    if (mv_try == 0) {
+      /* Dual motion: Y is the reprojected pixel, possibly an occluder.
+       * Project the old occluder into this frame (Z), then try Y + (x - Z).
+       * A zero-weight occluder still provides a valid motion estimate. */
+      float2 delta;
+      float vz, dz;
+      pt_compute_motion_and_viewz(current, previous, res, delta, dz, vz);
+      past = tracked ? float2(px) + trace_jitter_delta + float2(delta.x, -delta.y) : float2(-1.0f);
+      if (all(int2(round(past)) == cand_px)) {
+        past = float2(-1.0f);
+      }
+    }
     PtRestirReservoir hr = rpte_res_prev[h_idx];
     uint h_M_raw = hr.desc_misc.y & 0xFFu;
     if (h_M_raw == 0u || asfloat(hr.desc_misc.z) < 0.0f) {
       continue;
     }
     uint h_mid = hr.tail.w & 0x00FFFFFFu;
-    uint4 prev_geo = rpte_temporal_buf[h_idx];
-    float3 prev_x0 = float3(asfloat(prev_geo.x), asfloat(prev_geo.y), asfloat(prev_geo.z));
-    float3 prev_n0 = pt_unpack_oct(prev_geo.w);
+    float3 prev_n0 = pt_rpte_history_normal(surface.w);
     if (h_mid == curr_mid && dot(curr_n0, prev_n0) >= 0.90f) {
-      float3 dp = prev_x0 - curr_x0;
+      float3 dp = current - curr_x0;
       float tol = 0.02f + curr_cam_d * 0.015f;
       if (abs(dot(dp, curr_n0)) <= tol && length(dp) <= tol * 25.0f) {
         hist_px = cand_px;
@@ -317,7 +381,7 @@ void pt_rpte_temporal_main(uint2 px)
   PtRestirReservoir hist_r = rpte_res_prev[hist_idx];
   uint4 prev_geo = rpte_temporal_buf[hist_idx];
   float3 prev_x0 = float3(asfloat(prev_geo.x), asfloat(prev_geo.y), asfloat(prev_geo.z));
-  float3 prev_n0 = pt_unpack_oct(prev_geo.w);
+  float3 prev_n0 = pt_rpte_history_normal(prev_geo.w);
 
   bool dlss_rr_mode = (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
   float dup_d = float(rpte_dup_map_buf[hist_idx]) * (1.0f / 255.0f);
@@ -343,7 +407,8 @@ void pt_rpte_temporal_main(uint2 px)
   PtRestirReservoir hist_r_curr = hist_r;
   uint hist_rc_idx = (hist_r.desc_misc.y >> 16u) & 0xFFu;
   uint hist_rc_iid = hist_r.desc_geo.x;
-  if (hist_rc_idx != RPTE_RC_IDX_DIR_COPY && hist_rc_iid < pt.instance_count) {
+  if (hist_rc_idx >= 2u && hist_rc_idx < RPTE_RC_IDX_DIR_COPY &&
+      hist_rc_iid < pt.instance_count) {
     InstanceRecord hist_inst = instance_buf[hist_rc_iid];
     uint hist_rec_idx = (hist_inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u ?
                             pt_curve_segment_index(hist_inst.visibility_mask, hist_r.desc_geo.y) :
@@ -360,8 +425,10 @@ void pt_rpte_temporal_main(uint2 px)
     }
   }
 
-  PtRpteShiftOut fwd = pt_rpte_eval_shift(hist_r_curr, int2(px), curr_x0, curr_n0, curr_cam_d);
-  PtRpteShiftOut bwd = pt_rpte_eval_shift(curr_r, hist_px, prev_x0, prev_n0, curr_cam_d);
+  PtRpteShiftOut fwd = pt_rpte_eval_shift(
+      hist_r_curr, int2(px), curr_x0, curr_n0, curr_cam_d, rpte_dual_mv_buf[self_idx]);
+  PtRpteShiftOut bwd = pt_rpte_eval_shift(
+      curr_r, hist_px, prev_x0, prev_n0, curr_cam_d, prev_geo.w >> 16u);
 
   float fwd_phat = fwd.valid ? pt_rpte_target_pdf(fwd.contrib) : 0.0f;
   float bwd_phat = bwd.valid ? pt_rpte_target_pdf(bwd.contrib) : 0.0f;
@@ -483,7 +550,7 @@ void pt_rpte_spatial_main(uint3 gid)
       nb,
       nb_pt.xyz,
       pt_safe_normalize(nb_nr.xyz, float3(0, 0, 1)),
-      nb_pt.w);
+      nb_pt.w, rpte_dual_mv_buf[nb_idx]);
   if (!sout.valid) {
     rpte_shift_buf[shift_idx] = uint4(0u, 0u, 0u, 0u);
     return;
@@ -505,12 +572,9 @@ void pt_rpte_resolve_main(uint2 px)
 
   float4 pos_t = gbuf_pos_t.Load(int3(px, 0));
   float4 nr = gbuf_norm_rough.Load(int3(px, 0));
-  if (pos_t.w >= 0.0f) {
-    rpte_temporal_buf[self_idx] = uint4(asuint(pos_t.x),
-                                        asuint(pos_t.y),
-                                        asuint(pos_t.z),
-                                        pt_pack_oct(pt_safe_normalize(nr.xyz, float3(0, 0, 1))));
-  }
+  uint iid = pos_t.w >= 0.0f ? rpte_dual_mv_buf[self_idx] : 0xFFFFFFFFu;
+  rpte_temporal_buf[self_idx] = uint4(
+      asuint(pos_t.xyz), pt_rpte_history_word(pt_safe_normalize(nr.xyz, float3(0, 0, 1)), iid));
 
   PtRestirReservoir self_r = rpte_res_curr[self_idx];
   uint self_M = self_r.desc_misc.y & 0xFFu;
@@ -578,7 +642,8 @@ void pt_rpte_resolve_main(uint2 px)
   float c_tot = c_self + total_nb_M;
   float canon_mis = (c_tot > 0.0f) ? (c_self / c_tot) : 1.0f;
   float w_sum = 0.0f;
-  float3 shading_vec = float3(0.0f, 0.0f, 0.0f);
+  float3 shading_vec = float3(0.0f);
+  float3 analytical = float3(0.0f);
 
   int win_t = -1;
   float3 win_F = self_F;
@@ -626,7 +691,13 @@ void pt_rpte_resolve_main(uint2 px)
       continue;
     }
     w_sum += rw;
-    shading_vec += fwd_F * (nb_mis * nb_W[t] * fwd_jac);
+    float3 sample = fwd_F * (nb_mis * nb_W[t] * fwd_jac);
+    if ((rpte_res_curr[nb_idx[t]].desc_misc.y & RPTE_ANALYTIC) != 0u) {
+      analytical += sample;
+    }
+    else {
+      shading_vec += sample;
+    }
     if (s_rng.next() < (rw / w_sum)) {
       win_t = int(t);
       win_F = fwd_F;
@@ -638,7 +709,12 @@ void pt_rpte_resolve_main(uint2 px)
 
   float rw_canon = canon_mis * self_phat * self_W;
   w_sum += rw_canon;
-  shading_vec += self_F * (canon_mis * self_W);
+  if ((self_r.desc_misc.y & RPTE_ANALYTIC) != 0u) {
+    analytical += self_F * (canon_mis * self_W);
+  }
+  else {
+    shading_vec += self_F * (canon_mis * self_W);
+  }
   if (rw_canon > 0.0f && s_rng.next() < (rw_canon / w_sum)) {
     win_t = -1;
   }
@@ -674,6 +750,7 @@ void pt_rpte_resolve_main(uint2 px)
   float3 true_diff_alb = pt_safe_rgb(gbuf_diff.Load(int3(px, 0)).rgb);
   float3 diff_alb_eff = pt_safe_rgb(dlss_rr_mode ? aux.spec_factor.rgb : true_diff_alb);
   float3 new_indir_diff = pt_safe_rgb(irr_clean * diff_alb_eff * tr_pack);
+  float3 direct = pt_safe_rgb(analytical * diff_alb_eff * tr_pack);
 
   if ((pt.pad0 & (PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_SHARED_LIGHTING)) ==
       PT_DATA_FLAG_NPR_COMPONENTS)
@@ -686,10 +763,15 @@ void pt_rpte_resolve_main(uint2 px)
   if (dlss_rr_mode) {
     float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
     float3 base_hdr = pt_safe_rgb(aux.psr_throughput.rgb);
-    float3 final_hdr = pt_safe_rgb(base_hdr + new_indir_diff * pt.indirect_scale);
+    float3 final_hdr = pt_safe_rgb(
+        base_hdr + new_indir_diff * pt.indirect_scale + direct * pt.direct_scale);
     out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(final_hdr * dlss_exp), 1.0f);
   }
   else {
+    if (pt_max3(direct) > 0.0f) {
+      float4 base = out_direct_img[px];
+      out_direct_img[px] = float4(pt_clamp_fp16_preserving_hue(base.rgb + direct), base.w);
+    }
     float nrd_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
     bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
     float3 diff_factor = max(pt_safe_rgb(aux.diff_factor.rgb),
