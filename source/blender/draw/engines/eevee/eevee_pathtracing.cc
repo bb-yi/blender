@@ -9054,29 +9054,34 @@ void PathTracingModule::ensure_active_mat_textures()
   /* Reuse the raster image cache and its color management, partial updates and mip chain.
    * Resolve after draw-manager uploads, outside sync (creating mips can bind a shader).
    * The RT descriptor supplies its own sampler, leaving the shared texture unmodified. */
-  Vector<ImageAvgKey> current_keys;
-  current_keys.reserve(mat_tex_list_.size());
-  for (const MatTexSlotEntry &entry : mat_tex_list_) {
-    current_keys.append(ImageAvgKey{entry.image, entry.framenr});
-  }
-  if (mat_textures_dirty_ || active_mat_textures_.is_empty() ||
-      active_mat_tex_keys_ != current_keys)
+  const auto matches = [](const MatTexSlotEntry &entry, const ImageAvgKey &key) {
+    return ImageAvgKey{entry.image, entry.framenr} == key;
+  };
+  if (!mat_textures_dirty_ && !active_mat_textures_.is_empty() &&
+      std::equal(mat_tex_list_.begin(),
+                 mat_tex_list_.end(),
+                 active_mat_tex_keys_.begin(),
+                 active_mat_tex_keys_.end(),
+                 matches))
   {
-    for (gpu::Texture *texture : active_mat_textures_) {
-      if (texture != nullptr) {
-        retired_textures_.append({texture, 4});
-      }
-    }
-    active_mat_textures_.clear();
-    active_mat_textures_.reserve(mat_tex_list_.size());
-    for (MatTexSlotEntry &entry : mat_tex_list_) {
-      active_mat_textures_.append(
-          BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(entry.image),
-                                        entry.has_iuser ? &entry.iuser : nullptr));
-    }
-    active_mat_tex_keys_ = std::move(current_keys);
-    mat_textures_dirty_ = false;
+    return;
   }
+  for (gpu::Texture *texture : active_mat_textures_) {
+    if (texture != nullptr) {
+      retired_textures_.append({texture, 4});
+    }
+  }
+  active_mat_textures_.clear();
+  active_mat_textures_.reserve(mat_tex_list_.size());
+  active_mat_tex_keys_.clear();
+  active_mat_tex_keys_.reserve(mat_tex_list_.size());
+  for (MatTexSlotEntry &entry : mat_tex_list_) {
+    active_mat_tex_keys_.append(ImageAvgKey{entry.image, entry.framenr});
+    active_mat_textures_.append(
+        BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(entry.image),
+                                      entry.has_iuser ? &entry.iuser : nullptr));
+  }
+  mat_textures_dirty_ = false;
 }
 
 void PathTracingModule::invalidate_all_temporal_history()
