@@ -10,7 +10,7 @@ struct PtRpteShiftOut {
   float new_cached_jac;
 };
 
-/* 核心 Hybrid Shift（支持 DIR_COPY、rcIdx==2 零前缀快路径、rcIdx 3..5 轻量化前缀重放） */
+/* Hybrid shift (Eq. 2). The first diffuse vertex has no random prefix. */
 [noinline]
 PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
                                   int2 dst_px,
@@ -38,35 +38,59 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
 
   float3 rc_rad = pt_rgb9e5_unpack(src.desc_misc.x);
   float cached_nee = asfloat(src.desc_misc.w);
-  float eps0 = max(1e-4f, dst_cam_dist * 1e-5f);
-
+  PtCameraHit camera = pt_camera_hit(float4(dst_x0, dst_cam_dist), dst_n0);
+  float footprint = pt_rpte_primary_footprint(camera.distance, camera.wo, dst_n0);
   if (rc_idx == RPTE_RC_IDX_DIR_COPY) {
     float3 dir_sky = pt_unpack_oct(src.desc_geo.w);
-    float cos0 = dot(dst_n0, dir_sky);
-    if (cos0 <= 1e-4f) {
+    float pdf0 = dot(dst_n0, dir_sky) * PT_INV_PI;
+    if (pdf0 <= 0.0f) {
       return res_out;
     }
-    if (!pt_rpte_visibility_ok(dst_x0, dst_n0, dir_sky, 1.0e20f, eps0)) {
-      return res_out;
-    }
-    float pdf0 = cos0 * PT_INV_PI;
-    float3 sky_raw = (cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
-    float mis_w = (cached_nee > 0.0f && pt.sharc_auto_params.y > 0.5f) ?
-                      pt_power_heuristic(pdf0, cached_nee) :
-                      1.0f;
-    res_out.contrib = sky_raw * mis_w;
+    float3 tr = pt_rpte_transmittance(dst_x0, dst_n0, dir_sky, 1.0e20f, camera.epsilon);
+    float mis = cached_nee > 0.0f ? pt_power_heuristic(pdf0, cached_nee) : 1.0f;
+    res_out.contrib = pt_clamp_luma(tr * rc_rad * mis, pt.clamp_direct);
     res_out.jacobian = pdf0 / jac_denom;
     res_out.new_cached_jac = pdf0;
-    res_out.valid = (pt_rpte_target_pdf(res_out.contrib) > 0.0f);
+    res_out.valid = pt_rpte_target_pdf(res_out.contrib) > 0.0f;
     return res_out;
   }
 
-  float3 prefix_x0 = dst_x0;
-  float3 prefix_n0 = dst_n0;
+  PtRptePrefix prefix;
+  prefix.position = dst_x0;
+  prefix.normal = prefix.offset_normal = dst_n0;
+  prefix.epsilon = camera.epsilon;
+  prefix.cone = camera.cone;
+  prefix.joint_pdf = 0.0f;
   float3 prefix_thp = float3(1.0f, 1.0f, 1.0f);
-  float prefix_last_pdf = 0.0f;
+  if (rc_idx > 2u) {
+    PtRng path_rng;
+    path_rng.state = src.tail.z;
+    float3 dir = pt_sample_cosine_hemisphere(path_rng.next(), path_rng.next(), dst_n0);
+    float pdf = max(dot(dst_n0, dir), 1e-4f) * PT_INV_PI;
+    PtRayCone cone = camera.cone;
+    cone.expand_from_pdf(pdf);
+    float hitdist, unused_sum;
+    bool missed;
+    float4 pos, norm;
+    PtRestirReservoir unused;
+    uint budget = ((pt.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) != 0u &&
+                   (pt.vol_pad2 & (PT_DATA_FLAG2_FINAL_RENDER | PT_DATA_FLAG2_REFERENCE_PRESET)) == 0u) ? min(pt.max_bounces, 3u) : pt.max_bounces;
+    prefix_thp = pt_trace_path(dst_x0 + dst_n0 * camera.epsilon, dir, float3(1.0f), budget,
+                               false, PT_RAY_DIFFUSE, pt.camera_pos_pad.xyz, uint2(dst_px),
+                               false, pdf, 0.99f, 0.0f, cone, PtInteriorList::empty(), false,
+                               0u, 0u, false, pt.light_bvh_fluxes.x, hitdist, pos, norm,
+                               true, src.tail.z, footprint, src, prefix, unused, unused_sum, path_rng);
+    if (rc_idx == RPTE_RC_IDX_FULL_REPLAY) {
+      res_out.contrib = prefix_thp;
+      res_out.jacobian = res_out.new_cached_jac = 1.0f;
+      res_out.valid = pt_rpte_target_pdf(prefix_thp) > 0.0f;
+      return res_out;
+    }
+    if (prefix.joint_pdf <= 0.0f || pt_max3(prefix_thp) <= 0.0f) {
+      return res_out;
+    }
+  }
 
-  /* 解析 x_k 位置（仅 Temporal Forward 时才将上帧位置同步至当前帧） */
   float3 x1 = float3(asfloat(src.x1_pos_n.x), asfloat(src.x1_pos_n.y), asfloat(src.x1_pos_n.z));
   float3 n1 = pt_unpack_oct(src.x1_pos_n.w);
   uint inst_id = src.desc_geo.x;
@@ -86,102 +110,20 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     return res_out;
   }
 
-  /* N5 实时取舍: rc_idx 3..5 前缀重放采用 fast guide 解码与空介质栈以保住 Compute 占用率 */
-  if (rc_idx > 2u && rc_idx <= 5u) {
-    PtRng r_rng;
-    r_rng.state = src.tail.z;
-    float3 rp_dir = pt_sample_cosine_hemisphere(r_rng.next(), r_rng.next(), dst_n0);
-    float3 rp_orig = dst_x0 + dst_n0 * eps0;
-    uint rp_mask = PT_RAY_DIFFUSE;
-    PtInteriorList rp_il = PtInteriorList::empty();
-    float rp_wl = 0.0f;
-    bool prefix_ok = false;
-
-    [loop] for (uint b = 1u; b + 1u < rc_idx; b++) {
-      PtHit ph = pt_trace_ray_ser(scene_as, 0u, rp_mask, rp_orig, 1e-4f, rp_dir, 1.0e20f, false, 0u);
-      if (!ph.hit) {
-        break;
-      }
-      PtHitSurface ps;
-      if (!pt_decode_fast_guide_surface(ph, rp_orig, rp_dir, 0.02f, ps) ||
-          pt_ray_skips_material(rp_mask, ps.mat.flags)) {
-        break;
-      }
-      if (b + 2u == rc_idx) {
-        /* 到达 x_{k-1}：计算真实向 x_k 的 BSDF 与目标 PDF，消除 §8 假定 pdf=1 的偏差 */
-        float3 to_x1 = pt_safe_normalize(x1 - ps.hp, ps.n);
-        float ndotv_p = max(dot(ps.n, -rp_dir), 1e-4f);
-        float ndotl_p = dot(ps.n, to_x1);
-        if (ndotl_p <= 1e-4f) {
-          break;
-        }
-        float rp_r = max(ps.rough, 0.02f);
-        float rp_a = rp_r * rp_r;
-        float rp_a2 = rp_a * rp_a;
-        float3 ms_p = pt_multi_scatter_specular(rp_a, ndotv_p, ps.f0);
-        float3 df_p = pt_bounce_diffuse_weight(
-            ps, -rp_dir, to_x1, rp_a, ndotv_p, ndotl_p, saturate(ps.mat.emission.w));
-        float3 hv_p = pt_safe_normalize(to_x1 - rp_dir, ps.n);
-        float3 sp_p = ms_p * pt_fresnel_schlick(ps.f0, saturate(dot(-rp_dir, hv_p))) *
-                      (pt_ggx_dist(saturate(dot(ps.n, hv_p)), rp_a2) *
-                       pt_smith_g1(ndotv_p, rp_a2) * pt_smith_g2_over_g1(ndotv_p, ndotl_p, rp_a2) /
-                       max(4.0f * ndotl_p * ndotv_p, 1e-4f));
-        float pdf_p = pt_eval_bsdf_pdf(ps.n, -rp_dir, to_x1, ps.diff_col, ps.f0, rp_a2);
-        if (pdf_p <= 1e-6f) {
-          break;
-        }
-        prefix_thp *= (df_p * PT_INV_PI + sp_p) * ndotl_p / pdf_p;
-        prefix_x0 = ps.hp;
-        prefix_n0 = ps.n;
-        prefix_last_pdf = pdf_p;
-        prefix_ok = true;
-        break;
-      }
-      PtBsdfSample bs;
-      pt_sample_surface_bsdf(ps, -rp_dir, rp_dir, false, rp_wl, rp_il, r_rng, bs);
-      rp_mask = pt_bsdf_ray_mask(bs);
-      prefix_thp *= bs.step_w;
-      if (pt_max3(prefix_thp) <= 1e-4f) {
-        break;
-      }
-      if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 1u) {
-        float rr = clamp(pt_luma(prefix_thp) * 1.5f, 0.05f, 0.95f);
-        if (r_rng.next() > rr) {
-          break;
-        }
-        prefix_thp /= rr;
-      }
-      rp_orig = bs.did_refract ? (ps.hp - ps.off_n * ps.eps) : (ps.hp + ps.off_n * ps.eps);
-      rp_dir = pt_safe_normalize(bs.next_dir, ps.n);
-    }
-    if (!prefix_ok) {
-      return res_out;
-    }
-  }
-  else if (rc_idx != 2u) {
-    return res_out;
-  }
-
-  float3 seg = x1 - prefix_x0;
+  float3 seg = x1 - prefix.position;
   float dist2 = dot(seg, seg);
   if (dist2 <= 1e-6f) {
     return res_out;
   }
   float dist = sqrt(dist2);
   float3 wi01 = seg / dist;
-  float cos0 = dot(prefix_n0, wi01);
-  float cos1 = dot(n1, -wi01);
-  if (cos0 <= 1e-4f || cos1 <= 1e-4f) {
+  float cos0 = dot(prefix.normal, wi01);
+  float cos1 = abs(dot(n1, -wi01));
+  if (cos0 <= 0.0f || cos1 <= 0.0f) {
     return res_out;
   }
-  if (!pt_rpte_visibility_ok(prefix_x0, prefix_n0, wi01, dist, eps0)) {
-    return res_out;
-  }
-
-  float pdf0_new = (rc_idx == 2u) ? (cos0 * PT_INV_PI) : prefix_last_pdf;
+  float pdf0_new = rc_idx == 2u ? cos0 * PT_INV_PI : prefix.joint_pdf;
   float geom_new = cos1 / dist2;
-  PtCameraHit camera = pt_camera_hit(float4(dst_x0, dst_cam_dist), dst_n0);
-  float footprint = pt_rpte_primary_footprint(camera.distance, camera.wo, dst_n0);
   if (!pt_rpte_footprints_ok(footprint, dist2, pdf0_new, cos1, 0.0f, 0.0f)) {
     return res_out;
   }
@@ -189,95 +131,67 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   bool k_is_d = (ptype & RPTE_SHIFT_K_IS_D) != 0u;
   bool k_is_dm1 = (ptype & RPTE_SHIFT_KREL_MASK) == 0u;
   bool is_nee_p = (ptype & RPTE_SHIFT_IS_NEE) != 0u;
-
-  if (k_is_d) {
-    float3 em_raw = (cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
-    float nee_sa = (cached_nee > 0.0f) ? (cached_nee * dist2 / cos1) : 0.0f;
-    float mis_w = (nee_sa > 0.0f) ? pt_power_heuristic(pdf0_new, nee_sa) : 1.0f;
-    res_out.contrib = prefix_thp * em_raw * mis_w;
-    float jac_num = pdf0_new * geom_new;
-    res_out.jacobian = jac_num / jac_denom;
-    res_out.new_cached_jac = jac_num;
-    res_out.valid = (pt_rpte_target_pdf(res_out.contrib) > 0.0f);
+  prefix_thp *= pt_rpte_transmittance(
+      prefix.position, prefix.offset_normal, wi01, dist, prefix.epsilon);
+  if (pt_max3(prefix_thp) <= 0.0f) {
     return res_out;
   }
-
-  PtHit h1;
+  if (rc_idx == 2u) {
+    prefix.cone.expand_from_pdf(pdf0_new);
+  }
+  prefix.cone.propagate(dist);
+  PtHit h1 = (PtHit)0;
   h1.hit = true;
   h1.inst_id = inst_id;
   h1.prim_idx = prim_idx;
   h1.bary = bary1;
   h1.t = dist;
   PtHitSurface s1;
-  if (!pt_decode_fast_guide_surface(h1, prefix_x0, wi01, 0.02f, s1)) {
+  if (!pt_decode_hit_surface(h1, prefix.position, wi01, prefix.cone.width, true, s1) ||
+      !pt_rpte_directional_surface(s1) ||
+      pt_ray_skips_material((flags & RPTE_PREV_SPEC) != 0u ? PT_RAY_GLOSSY : PT_RAY_DIFFUSE,
+                            s1.mat.flags)) {
     return res_out;
   }
-
   float3 wo1 = -wi01;
-  float ndotv1 = max(dot(s1.n, wo1), 1e-4f);
-  float ndotl1 = dot(s1.n, rc_wi);
-  if (ndotl1 <= 1e-4f) {
-    return res_out;
+  float jac_num = pdf0_new * geom_new;
+  float3 value;
+  if (k_is_d) {
+    float mis = pt_emission_mis(pdf0_new, s1.mat, inst, prim_idx, dist, cos1, cached_nee);
+    value = s1.mat_emis * mis;
   }
-  float r1 = max(s1.rough, 0.02f);
-  float a1 = r1 * r1;
-  float a1_2 = a1 * a1;
-  float3 ms1 = pt_multi_scatter_specular(a1, ndotv1, s1.f0);
-  float3 diff1;
-  if (k_is_dm1 && is_nee_p) {
-    /* Invert the same combined closure used to encode incident direct light. */
-    float3 espec1 = saturate(pt_approx_spec_integral_ggx(s1.f0, a1, ndotv1) * ms1);
-    diff1 = s1.diff_col * (float3(1.0f) - espec1);
-  }
-  else {
-    diff1 = pt_bounce_diffuse_weight(
-        s1, wo1, rc_wi, a1, ndotv1, ndotl1, saturate(s1.mat.emission.w));
-  }
-
-  float3 hv1 = pt_safe_normalize(rc_wi + wo1, s1.n);
-  float ndoth1 = saturate(dot(s1.n, hv1));
-  float vdoth1 = saturate(dot(wo1, hv1));
-  float D1 = pt_ggx_dist(ndoth1, a1_2);
-  float G1 = pt_smith_g1(ndotv1, a1_2) * pt_smith_g2_over_g1(ndotv1, ndotl1, a1_2);
-  float3 spec_brdf1 = ms1 * pt_fresnel_schlick(s1.f0, vdoth1) * (D1 * G1 / max(4.0f * ndotl1 * ndotv1, 1e-4f));
-  float3 diff_brdf1 = diff1 * PT_INV_PI;
-
-  float p_diff = pt_bounce_diffuse_probability(s1.diff_col, s1.f0, a1, ndotv1);
-  float pdf_diff1 = ndotl1 * PT_INV_PI;
-  float pdf_spec1 = pt_bounded_vndf_pdf(ndotv1, ndoth1, a1_2);
-  float pdf1_marg = p_diff * pdf_diff1 + (1.0f - p_diff) * pdf_spec1;
-  if (x1_spec_lobe &&
-      !pt_rpte_footprints_ok(footprint, dist2, pdf0_new, cos1, pdf1_marg, cos0)) {
-    return res_out;
-  }
-
-  float3 f1_eval;
-  float pdf1_lobe;
-  if (k_is_dm1 && is_nee_p) {
-    f1_eval = diff_brdf1 + spec_brdf1;
-    pdf1_lobe = (cached_nee > 0.0f) ? cached_nee : 1.0f;
-  }
-  else if (x1_spec_lobe) {
-    f1_eval = spec_brdf1;
-    pdf1_lobe = max((1.0f - p_diff) * pdf_spec1, 1e-6f);
+  else if (k_is_dm1 && is_nee_p) {
+    PtRng nee_rng;
+    nee_rng.state = src.desc_geo.w;
+    float3 unused_wi;
+    float unused_flux;
+    value = pt_eval_bounce_direct(
+        s1.hp, s1.n, wo1, s1.diff_col, s1.f0, s1.rough, 0.0f, 0.0f, false, rc_idx == 2u,
+        src.desc_misc.w, s1.eps, pt_inst_receiver_light_set(inst), pt_inst_world_env_disabled(inst),
+        nee_rng, unused_wi, unused_flux, saturate(s1.mat.emission.w), 1.5f, float3(1.0f),
+        0.0f, 0.0f, float3(1.0f), uint2(0xFFFFFFFFu), s1.mat.flags);
   }
   else {
-    f1_eval = diff_brdf1;
-    pdf1_lobe = max(p_diff * pdf_diff1, 1e-6f);
+    float joint, marginal;
+    float3 step_w = pt_rpte_lobe(s1, wo1, rc_wi, x1_spec_lobe, joint, marginal);
+    if (joint <= 0.0f || (x1_spec_lobe && !pt_rpte_footprints_ok(
+            footprint, dist2, pdf0_new, cos1, marginal, cos0))) {
+      return res_out;
+    }
+    float mis = 1.0f;
+    if (k_is_dm1 && cached_nee > 0.0f) {
+      mis = (ptype & RPTE_SHIFT_IS_ENV) != 0u ? pt_power_heuristic(marginal, cached_nee) :
+                                               marginal / (marginal + cached_nee);
+    }
+    value = step_w * rc_rad * mis;
+    jac_num *= joint;
   }
-
-  float3 L_in1 = (k_is_dm1 && cached_nee > 0.0f) ? (rc_rad * cached_nee) : rc_rad;
-  float mis_w = 1.0f;
-  if (k_is_dm1 && cached_nee > 0.0f) {
-    mis_w = is_nee_p ? pt_power_heuristic(cached_nee, pdf1_marg) :
-                       pt_power_heuristic(pdf1_marg, cached_nee);
-  }
-
-  res_out.contrib = prefix_thp * (f1_eval * ndotl1 / pdf1_lobe) * L_in1 * mis_w;
-  float jac_num = (k_is_dm1 && is_nee_p) ? (pdf0_new * geom_new) : (pdf0_new * geom_new * pdf1_lobe);
+  bool reference = (pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u;
+  float cap = k_is_d && rc_idx == 2u ? pt.clamp_direct : pt_indirect_path_cap(reference, false);
+  res_out.contrib = pt_clamp_luma(prefix_thp * value, cap);
   res_out.jacobian = jac_num / jac_denom;
   res_out.new_cached_jac = jac_num;
-  res_out.valid = (pt_rpte_target_pdf(res_out.contrib) > 0.0f);
+  res_out.valid = jac_num > 0.0f && pt_rpte_target_pdf(res_out.contrib) > 0.0f;
   return res_out;
 }
 

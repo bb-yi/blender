@@ -449,6 +449,38 @@ def test_light_change(out_dir):
     assert lit > 0.01 and dark_max <= 1e-6, (lit, dark_max)
 
 
+def test_transparent_transport(out_dir):
+    tint = np.array([0.9, 0.4, 0.1])
+    for enabled in (False, True):
+        means = []
+        for filtered in (False, True):
+            scene, eevee = base_scene(160, 160, samples=16, use_rpte=enabled)
+            eevee.pathtracing_max_bounces = 2
+            eevee.pathtracing_use_rr = False
+            eevee.pathtracing_use_neeat = False
+            floor = make_principled_mat('Floor', (0.8, 0.8, 0.8))
+            floor.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0.0
+            panels = [(0.0, floor, 0.0), (3.0, make_emissive_mat('Light', (0.8,) * 3, 1.0), np.pi)]
+            if filtered:
+                film = bpy.data.materials.new('Filter')
+                tree = film.node_tree
+                tree.nodes.clear()
+                layer = tree.nodes.new('ShaderNodeBsdfTransparent')
+                layer.inputs['Color'].default_value = (*tint, 1.0)
+                tree.links.new(layer.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+                panels.append((2.5, film, 0.0))
+            for z, mat, rotation in panels:
+                bpy.ops.mesh.primitive_plane_add(size=15.0, location=(0, 0, z), rotation=(rotation, 0, 0))
+                bpy.context.object.data.materials.append(mat)
+            bpy.ops.object.camera_add(location=(0, 0, 2))
+            scene.camera = bpy.context.object
+            path = out_dir / f'transmission_{int(enabled)}_{int(filtered)}.exr'
+            means.append(render_single_exr(scene, path)[56:104, 56:104, :3].mean(axis=(0, 1)))
+        ratio = means[1] / means[0]
+        print(f'RPTE_TRANSMISSION enabled={enabled} RGB={ratio}', flush=True)
+        assert np.allclose(ratio, tint, rtol=0.06, atol=0.005), ratio
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M4 Verification output dir: {out_dir}', flush=True)
@@ -461,6 +493,7 @@ def main():
     test_7_rpte_multi_spp_accumulation(out_dir)
     test_canonical_coverage(out_dir)
     test_light_change(out_dir)
+    test_transparent_transport(out_dir)
     print('\nPT_M4_VERIFY_OK', flush=True)
 
 

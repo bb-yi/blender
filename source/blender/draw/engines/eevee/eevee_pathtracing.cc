@@ -5629,7 +5629,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       if (tree_info && tree_info->uses_forward_pipeline(*material)) {
         mat_flags |= PT_MAT_FLAG_FORWARD;
       }
-      if (em.is_unlit) {
+      /* A standalone Transparent BSDF is a straight-through RGB layer. Mixed
+       * closures get their premultiplied result from the surface lattice. */
+      if (em.is_unlit || (em.transparent_closure && em.surface_channels == 0u)) {
         mat_flags |= PT_MAT_FLAG_UNLIT;
       }
       const bool dynamic_shadow_transport =

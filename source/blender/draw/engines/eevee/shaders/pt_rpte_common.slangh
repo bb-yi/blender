@@ -23,6 +23,7 @@ static const uint RPTE_SHIFT_IS_ENV = (1u << 1u);
 static const uint RPTE_SHIFT_K_LESS_D_MINUS_1 = (1u << 2u);
 static const uint RPTE_SHIFT_K_IS_D = (1u << 3u);
 static const uint RPTE_SHIFT_KREL_MASK = (RPTE_SHIFT_K_IS_D | RPTE_SHIFT_K_LESS_D_MINUS_1);
+static const uint RPTE_PREV_SPEC = (1u << 29u);
 static const uint RPTE_RC_IDX_UNFOUND = 0u;
 static const uint RPTE_RC_IDX_FULL_REPLAY = 0xFFu;
 static const uint RPTE_RC_IDX_DIR_COPY = 0xFEu;
@@ -162,6 +163,76 @@ float pt_rpte_target_pdf(float3 c)
   return pt_luma(pt_clamp_luma(max(c, float3(0.0f, 0.0f, 0.0f)), cap));
 }
 
+/* A path without an admissible geometric connection is shifted in primary sample
+ * space. Identify the actual transport event, including transparent crossings. */
+static const uint RPTE_EVENT_UNLIT = 1u;
+static const uint RPTE_EVENT_SKY = 2u;
+static const uint RPTE_EVENT_EMISSION = 3u;
+static const uint RPTE_EVENT_NEE = 4u;
+
+void pt_rpte_stream_replay(uint step, uint event_id, float3 value, float inv_survival,
+                           uint seed, inout PtRng wrs, inout PtRestirReservoir selected,
+                           inout float sum)
+{
+  float w = pt_rpte_target_pdf(value) * inv_survival;
+  sum += w;
+  if (w > 0.0f && wrs.next() * sum <= w) {
+    selected = pt_rpte_canonical(value, seed);
+    selected.desc_misc.y = pt_pack_rpte_flags(1u, 0u, RPTE_RC_IDX_FULL_REPLAY, 0u, false);
+    selected.desc_geo.zw = uint2(step, event_id);
+  }
+}
+
+/* Only lobes with a matching directional evaluator can serve as either side
+ * of a reconnection. Other closures keep their native sampling via PSS replay. */
+bool pt_rpte_directional_surface(PtHitSurface s)
+{
+  return s.trans == 0.0f && s.mat.extra_params.x == 0.0f && s.mat.sheen_params.w == 0.0f &&
+         s.mat.specular_tint.w == 0.0f && s.mat.sss_params.w <= 0.0f &&
+         (s.mat.flags & (PT_MAT_FLAG_TRANSLUCENT | PT_MAT_FLAG_IS_HAIR)) == 0u;
+}
+
+#ifdef PT_RPTE_PASS
+struct PtRptePrefix {
+  float3 position;
+  float3 normal;
+  float3 offset_normal;
+  float epsilon;
+  float joint_pdf;
+  PtRayCone cone;
+};
+
+/* Evaluate the selected lobe, including its discrete probability. The marginal
+ * density only enters emitter MIS and the footprint test. */
+float3 pt_rpte_lobe(PtHitSurface s, float3 wo, float3 wi, bool spec,
+                     out float joint, out float marginal)
+{
+  joint = marginal = 0.0f;
+  if (dot(s.n, wi) <= 0.0f || dot(s.off_n, wi) <= 0.0f || (spec && s.rough < 0.02f)) {
+    return float3(0.0f);
+  }
+  float nv = max(dot(s.n, wo), 1e-4f);
+  float nl = max(dot(s.n, wi), 1e-4f);
+  float r = max(s.rough, 0.02f);
+  float a = r * r;
+  float a2 = a * a;
+  float pd = pt_bounce_diffuse_probability(s.diff_col, s.f0, a, nv, s.mat.flags);
+  marginal = pt_eval_bsdf_pdf(s.n, wo, wi, s.diff_col, s.f0, a2, true, s.mat.flags);
+  if (!spec) {
+    joint = pd * nl * PT_INV_PI;
+    return pt_bounce_diffuse_weight(s, wo, wi, a, nv, nl, saturate(s.mat.emission.w)) /
+           max(pd, 1e-3f);
+  }
+  float3 h = pt_safe_normalize(wi + wo, s.n);
+  float nh = saturate(dot(s.n, h));
+  joint = (1.0f - pd) * pt_bounded_vndf_pdf(nv, nh, a2);
+  float3 f = pt_surface_fresnel(s.f0, saturate(dot(wo, h)), s.mat.flags);
+  float3 ms = pt_multi_scatter_specular(a, nv, s.f0, s.mat.flags);
+  float g = pt_smith_g1(nv, a2) * pt_smith_g2_over_g1(nv, nl, a2);
+  return f * ms * (pt_ggx_dist(nh, a2) * g / max(4.0f * nv * joint, 1e-20f));
+}
+#endif
+
 float3 pt_from_prev_world(InstanceRecord inst, float3 prev_wp)
 {
   float3 p = prev_wp - inst.prev_o2w_c3.xyz;
@@ -236,16 +307,9 @@ bool pt_rpte_pair_compatible(
   return true;
 }
 
-bool pt_rpte_visibility_ok(float3 a, float3 n_a, float3 dir, float max_dist, float eps)
+/* Transmittance is part of the measurement contribution, including for sky rays. */
+float3 pt_rpte_transmittance(float3 a, float3 n, float3 dir, float distance, float eps)
 {
-  float3 ro = a + ((dot(dir, n_a) >= 0.0f) ? n_a : -n_a) * eps;
-  if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) {
-    return pt_max3(pt_trace_shadow_trans(ro, dir, max_dist, eps, false)) > 0.25f;
-  }
-  float tmax = min(max(max_dist - eps * 2.0f, 0.0f), max_dist * 0.9985f);
-  if (tmax <= 1e-4f) {
-    return true;
-  }
-  PtHit vh = pt_shadow_hit(ro, dir, 1e-4f, tmax, uint2(0u), true);
-  return !vh.hit;
+  float3 origin = a + (dot(dir, n) >= 0.0f ? n : -n) * eps;
+  return pt_trace_shadow_trans(origin, dir, distance, eps, true);
 }
