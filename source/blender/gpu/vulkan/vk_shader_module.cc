@@ -62,11 +62,16 @@ void VKShaderModule::finalize(StringRefNull name)
 
 void VKShaderModule::build_sources_hash(StringRef extra)
 {
-  DefaultHash<std::string> hasher;
   BLI_assert(!combined_sources.empty());
-  std::string key = combined_sources;
-  key.append(extra.data(), extra.size());
-  uint64_t hash = hasher(key);
+  /* Stream DJB2 directly over `combined_sources` and `extra` (matching `hash_string` in
+   * BLI_hash.hh) to avoid copying large preprocessed GLSL strings into a temporary buffer. */
+  uint64_t hash = 5381;
+  for (char c : combined_sources) {
+    hash = hash * 33 + c;
+  }
+  for (char c : extra) {
+    hash = hash * 33 + c;
+  }
   std::stringstream ss;
   ss << std::setfill('0') << std::setw(sizeof(uint64_t) * 2) << std::hex << hash;
   sources_hash = ss.str();

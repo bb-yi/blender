@@ -80,9 +80,9 @@ class VKShaderModule {
   /**
    * Build the sources hash from the combined_sources.
    *
-   * \param extra: Additional data folded into the hash. This is used to distinguish cache entries
-   * with differing SPIR-V binary even though the sources are identical (e.g., the injected
-   * OpString shader name or potentially in the future whether debug information was generated).
+   * \param extra: Additional data folded into the hash to distinguish cache entries with
+   * differing SPIR-V binaries for identical GLSL sources (e.g., stage, optimization mode, or
+   * RenderDoc OpString debug metadata).
    */
   void build_sources_hash(StringRef extra);
 };

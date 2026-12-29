@@ -75,32 +75,25 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
                                              VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 
-  /* 确保之前的 Compute (sharc_resolve / gbuf_unpack) 及 TLAS 构建对追踪 Pass 可见 */
+  /* RenderGraph (`VKRTDispatchNode` + `VKResourceAccessInfo`) emits exact per-resource barriers
+   * for all bound UBOs, SSBOs (including RW SSBOs via `rw_mask`), samplers, and storage images
+   * both before and after this node. However, `VK_ACCESS_WRITE_MASK` does not include
+   * `VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR` and refitted BLAS buffers are not directly
+   * linked to this node, so keep a narrow AS-build -> trace barrier here without stalling
+   * unrelated graphics/compute/transfer work. */
   VkMemoryBarrier pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  pre_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
-                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_TRANSFER_WRITE_BIT |
-                              VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-  pre_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                              VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-  const VkPipelineStageFlags rt_stage = (p->cmd_trace_rays != nullptr) ?
-                                            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR :
-                                            0;
-  funcs.vkCmdPipelineBarrier(
-      vk_cmd,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-          VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | rt_stage,
-      dst_stage,
-      0,
-      1,
-      &pre_barrier,
-      0,
-      nullptr,
-      0,
-      nullptr);
+  pre_barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  pre_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+  funcs.vkCmdPipelineBarrier(vk_cmd,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             dst_stage,
+                             0,
+                             1,
+                             &pre_barrier,
+                             0,
+                             nullptr,
+                             0,
+                             nullptr);
 
   if (p->is_compute) {
     funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
@@ -119,22 +112,6 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
         vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->layout, 0, 1, &p->desc_set, 0, nullptr);
     p->cmd_trace_rays(vk_cmd, &p->rgen, &p->miss, &p->hit, &p->call, p->width, p->height, 1);
   }
-
-  /* 确保写出的 SSBO (aux_buf / caustic_buf / sharc_buf) 对后续降噪与合成 Pass 可见 */
-  VkMemoryBarrier post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  post_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  post_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  funcs.vkCmdPipelineBarrier(
-      vk_cmd,
-      dst_stage,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | rt_stage,
-      0,
-      1,
-      &post_barrier,
-      0,
-      nullptr,
-      0,
-      nullptr);
 }
 
 static void rt_free_payload(void *user_data)

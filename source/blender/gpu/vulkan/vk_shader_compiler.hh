@@ -16,7 +16,9 @@
 
 #include "shaderc/shaderc.hpp"
 
+#include <atomic>
 #include <mutex>
+#include <thread>
 
 namespace blender::gpu {
 class VKShader;
@@ -29,6 +31,10 @@ class VKShaderModule;
  * batch based compilation.
  */
 class VKShaderCompiler : public ShaderCompiler {
+ private:
+  std::atomic<bool> cache_cleanup_cancel_ = false;
+  std::thread cache_cleanup_thread_;
+
  public:
   VKShaderCompiler();
   ~VKShaderCompiler() override;

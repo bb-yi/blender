@@ -103,6 +103,7 @@ struct DlssPayload {
   int spec_reproj_mode = 0;
   float mv_scale[2] = {1.0f, 1.0f};
   float jitter[2];
+  float frame_time_delta_ms = 16.67f;
   bool reset;
   bool auto_exp = true;
   bool has_spec_hitt;
@@ -192,9 +193,10 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     }
   }
   if (st->handle != nullptr) {
-    params->Set(NVSDK_NGX_Parameter_Reset, p->reset ? 1 : 0);
+    params->Set(NVSDK_NGX_Parameter_Reset, (p->reset || need_create) ? 1 : 0);
     // 固定 1.0 预曝光，保证输入输出 HDR 亮度比例严格 1:1
     params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
+    params->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, p->frame_time_delta_ms);
     params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, p->jitter[0]);
     params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, p->jitter[1]);
     params->Set(NVSDK_NGX_Parameter_MV_Scale_X, p->mv_scale[0]);
@@ -394,10 +396,11 @@ bool dlss_rr_denoise(const DlssRrInput &input)
     st->key = input.viewport_id;
     g_dlss_states->push_back(st);
   }
-  if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
-      st->out_w != input.out_width || st->out_h != input.out_height ||
-      st->preset != input.preset || st->auto_exp != input.auto_exposure)
-  {
+  const bool reconfigure = (st->trace_w != input.trace_width ||
+                            st->trace_h != input.trace_height || st->out_w != input.out_width ||
+                            st->out_h != input.out_height || st->preset != input.preset ||
+                            st->auto_exp != input.auto_exposure);
+  if (reconfigure) {
     /* Only the submitting thread owns the configuration. Wait for any pending creation
      * before replacing the handle, including when its first callback has yet to run. */
     if (st->trace_w != 0) {
@@ -430,7 +433,9 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   p->mv_scale[1] = input.mv_scale[1];
   p->jitter[0] = input.camera_jitter[0];
   p->jitter[1] = input.camera_jitter[1];
-  p->reset = input.reset_history;
+  p->frame_time_delta_ms = (input.frame_time_delta_ms > 0.0f) ? input.frame_time_delta_ms :
+                                                                16.67f;
+  p->reset = input.reset_history || reconfigure;
   p->auto_exp = input.auto_exposure;
   p->has_matrices = (input.world_to_view != nullptr && input.view_to_clip != nullptr);
   if (p->has_matrices) {

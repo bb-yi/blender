@@ -65,6 +65,7 @@ struct NrdState {
   bool has_prev = false;
   bool force_reset = false;
   bool is_animation = false;
+  bool is_navigating = false;
 };
 
 /* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
@@ -73,40 +74,48 @@ static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>(
 static uint64_t g_nrd_use_seq = 0;
 static constexpr size_t kMaxNrdViewports = 4;
 
-static nrd::Resource nrd_resource(Texture *texture)
+static nrd::Resource nrd_resource(Texture *texture, bool read_only)
 {
   VKTexture *vk_texture = static_cast<VKTexture *>(texture);
   nrd::Resource resource = {};
   resource.vk.image = (VKNonDispatchableHandle)vk_texture->vk_image_handle();
   resource.vk.format = (VKEnum)to_vk_format(vk_texture->device_format_get());
-  resource.state.access = nri::AccessBits::SHADER_RESOURCE_STORAGE;
+  resource.state.access = read_only ? nri::AccessBits::SHADER_RESOURCE :
+                                      nri::AccessBits::SHADER_RESOURCE_STORAGE;
   resource.state.layout = nri::Layout::GENERAL;
   resource.state.stages = nri::StageBits::COMPUTE_SHADER;
   return resource;
 }
 
-static nrd::RelaxSettings make_relax_settings(bool is_animation, int width, int height)
+static nrd::RelaxSettings make_relax_settings(
+    bool is_animation, bool is_navigating, int width, int height)
 {
   nrd::RelaxSettings settings = {};
-  settings.diffuseMaxAccumulatedFrameNum = is_animation ? 64 : 30;
-  settings.specularMaxAccumulatedFrameNum = is_animation ? 64 : 30;
-  settings.diffuseMaxFastAccumulatedFrameNum = is_animation ? 8 : 6;
-  settings.specularMaxFastAccumulatedFrameNum = is_animation ? 8 : 6;
-  /* In offline multi-sample renders, do not bake wide HistoryFix frames into Film. */
-  settings.historyFixFrameNum = is_animation ? 0 : 3;
+  const bool nav_viewport = !is_animation && is_navigating;
+  settings.diffuseMaxAccumulatedFrameNum = is_animation ? 64 : (nav_viewport ? 12 : 30);
+  settings.specularMaxAccumulatedFrameNum = is_animation ? 64 : (nav_viewport ? 12 : 30);
+  settings.diffuseMaxFastAccumulatedFrameNum = is_animation ? 8 : (nav_viewport ? 3 : 6);
+  settings.specularMaxFastAccumulatedFrameNum = is_animation ? 8 : (nav_viewport ? 3 : 6);
+  /* In offline multi-sample renders, do not bake wide HistoryFix frames into Film.
+   * During interactive navigation, keep HistoryFix below maxFastAccumulatedFrameNum (3). */
+  settings.historyFixFrameNum = is_animation ? 0 : (nav_viewport ? 2 : 3);
   const float radius_scale = std::clamp(
       float(std::min(width, height)) / 1080.0f, 0.25f, 1.0f);
   settings.historyFixBasePixelStride = 2u * std::max(1u, uint32_t(7.0f * radius_scale + 0.5f));
   settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
   /* Both diffuse and specular lobes are traced every frame without checkerboarding.
-   * Disabling diffuse pre-pass avoids smearing shadows and turning sparse GI samples into blobs. */
-  settings.diffusePrepassBlurRadius = 0.0f;
-  settings.specularPrepassBlurRadius = (is_animation ? 16.0f : 20.0f) * radius_scale;
+   * Keep offline multi-sample RELAX crisp (0 diffuse pre-pass, tight specular edge stopping) while
+   * using wider pre-pass and curved-surface specular slack in 1-spp interactive viewports. */
+  settings.diffusePrepassBlurRadius = is_animation ? 0.0f : (12.0f * radius_scale);
+  settings.specularPrepassBlurRadius = (is_animation ? 16.0f : 35.0f) * radius_scale;
   settings.minHitDistanceWeight = 0.05f;
+  settings.spatialVarianceEstimationHistoryThreshold = nav_viewport ? 2 : 3;
   settings.diffusePhiLuminance = is_animation ? 2.0f : 2.5f;
-  settings.specularPhiLuminance = 2.0f;
-  settings.specularMinLuminanceWeight = 0.04f;
-  settings.lobeAngleFraction = 0.35f;
+  settings.specularPhiLuminance = is_animation ? 2.0f : 3.0f;
+  settings.specularMinLuminanceWeight = is_animation ? 0.04f : 0.08f;
+  settings.lobeAngleFraction = is_animation ? 0.35f : 0.5f;
+  settings.specularLobeAngleSlack = is_animation ? 0.15f : 1.5f;
+  settings.specularVarianceBoost = is_animation ? 0.0f : 0.5f;
   settings.roughnessFraction = 0.15f;
   settings.atrousIterationNum = 5;
   settings.depthThreshold = 0.003f;
@@ -116,12 +125,13 @@ static nrd::RelaxSettings make_relax_settings(bool is_animation, int width, int 
    * dropping 20-30% of energy (ventana, corridor, gallery, luces). Match NRD's default (false). */
   settings.enableAntiFirefly = false;
   settings.enableRoughnessEdgeStopping = true;
-  settings.fastHistoryClampingSigmaScale = is_animation ? 2.5f : 2.0f;
-  settings.antilagSettings.accelerationAmount = is_animation ? 0.2f : 0.3f;
-  settings.antilagSettings.resetAmount = is_animation ? 0.3f : 0.5f;
-  /* Also relax variance-clamping sensitivity slightly so sparse indoor GI accumulates energy cleanly. */
-  settings.antilagSettings.spatialSigmaScale = 4.5f;
-  settings.antilagSettings.temporalSigmaScale = 0.75f;
+  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : (nav_viewport ? 1.35f : 2.5f);
+  settings.antilagSettings.accelerationAmount = is_animation ? 0.2f : (nav_viewport ? 0.75f : 0.3f);
+  settings.antilagSettings.resetAmount = is_animation ? 0.3f : (nav_viewport ? 0.85f : 0.5f);
+  /* Tighten anti-lag thresholds during camera navigation to kill thin-volume/shadow ghosting,
+   * while keeping relaxed static/offline thresholds so sparse indoor GI accumulates cleanly. */
+  settings.antilagSettings.spatialSigmaScale = nav_viewport ? 3.0f : 4.5f;
+  settings.antilagSettings.temporalSigmaScale = nav_viewport ? 0.45f : 0.75f;
   return settings;
 }
 
@@ -181,7 +191,8 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     return false;
   }
 
-  nrd::RelaxSettings settings = make_relax_settings(state.is_animation, width, height);
+  nrd::RelaxSettings settings = make_relax_settings(
+      state.is_animation, state.is_navigating, width, height);
   state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
 
   state.sigma_settings = nrd::SigmaSettings{};
@@ -347,10 +358,12 @@ bool nrd_denoise(const NrdDenoiseInput &input)
 
   NrdFramePayload *payload = new NrdFramePayload();
   payload->state = state;
-  if (state->is_animation != input.is_animation) {
+  if (state->is_animation != input.is_animation || state->is_navigating != input.is_navigating) {
     state->is_animation = input.is_animation;
+    state->is_navigating = input.is_navigating;
     payload->update_relax_settings = true;
-    payload->relax_settings = make_relax_settings(input.is_animation, input.width, input.height);
+    payload->relax_settings = make_relax_settings(
+        input.is_animation, input.is_navigating, input.width, input.height);
   }
   payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
                             input.shadow_output != nullptr;
@@ -364,10 +377,10 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   }
 
   nrd::CommonSettings &common_settings = payload->common_settings;
-  /* Offline samples advance by a fixed step. File writes, shader compilation and
-   * render farm load must not affect temporal accumulation. Use NRD's 60 Hz reference
-   * step here and let NRD measure actual draw intervals in the viewport. */
-  common_settings.timeDeltaBetweenFrames = input.is_animation ? 1000.0f / 60.0f : 0.0f;
+  /* Use caller-supplied frame delta when positive; otherwise fall back to a 60 Hz reference step
+   * so offline renders, shader compilation, or transient stalls do not skew temporal accumulation. */
+  common_settings.timeDeltaBetweenFrames =
+      (input.frame_time_delta_ms > 0.0f) ? input.frame_time_delta_ms : 16.67f;
   if (input.view_to_clip) {
     std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
     std::memcpy(common_settings.viewToClipMatrixPrev,
@@ -427,41 +440,54 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   common_settings.isHistoryConfidenceAvailable = false;
   common_settings.enableValidation = payload->has_validation;
 
-  payload->motion = nrd_resource(input.motion);
-  payload->normal_roughness = nrd_resource(input.normal_roughness);
-  payload->viewz = nrd_resource(input.viewz);
-  payload->diff_in = nrd_resource(input.color);
-  payload->diff_out = nrd_resource(input.output);
-  payload->spec_in = nrd_resource(input.specular);
-  payload->spec_out = nrd_resource(input.output_specular);
+  auto is_read_only_input = [&](const Texture *tex) {
+    return tex != input.output && tex != input.output_specular &&
+           (!payload->shadow_enabled || tex != input.shadow_output) &&
+           (!payload->has_validation || tex != input.validation);
+  };
+  const bool motion_ro = is_read_only_input(input.motion);
+  const bool normal_roughness_ro = is_read_only_input(input.normal_roughness);
+  const bool viewz_ro = is_read_only_input(input.viewz);
+  const bool color_ro = is_read_only_input(input.color);
+  const bool specular_ro = is_read_only_input(input.specular);
+
+  payload->motion = nrd_resource(input.motion, motion_ro);
+  payload->normal_roughness = nrd_resource(input.normal_roughness, normal_roughness_ro);
+  payload->viewz = nrd_resource(input.viewz, viewz_ro);
+  payload->diff_in = nrd_resource(input.color, color_ro);
+  payload->diff_out = nrd_resource(input.output, false);
+  payload->spec_in = nrd_resource(input.specular, specular_ro);
+  payload->spec_out = nrd_resource(input.output_specular, false);
 
   render_graph::VKResourceAccessInfo access_info;
-  auto add_image = [&](Texture *tex) {
+  auto add_image = [&](Texture *tex, bool read_only) {
     VKTexture *vk_tex = static_cast<VKTexture *>(tex);
     access_info.images.append({
         vk_tex->vk_image_handle(),
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VkAccessFlags(read_only ? VK_ACCESS_SHADER_READ_BIT :
+                                  (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)),
         VK_IMAGE_ASPECT_COLOR_BIT,
         {},
     });
   };
-  add_image(input.motion);
-  add_image(input.normal_roughness);
-  add_image(input.viewz);
-  add_image(input.color);
-  add_image(input.output);
-  add_image(input.specular);
-  add_image(input.output_specular);
+  add_image(input.motion, motion_ro);
+  add_image(input.normal_roughness, normal_roughness_ro);
+  add_image(input.viewz, viewz_ro);
+  add_image(input.color, color_ro);
+  add_image(input.output, false);
+  add_image(input.specular, specular_ro);
+  add_image(input.output_specular, false);
 
   if (payload->shadow_enabled) {
-    payload->shadow_in = nrd_resource(input.shadow);
-    payload->shadow_out = nrd_resource(input.shadow_output);
-    add_image(input.shadow);
-    add_image(input.shadow_output);
+    const bool shadow_ro = is_read_only_input(input.shadow);
+    payload->shadow_in = nrd_resource(input.shadow, shadow_ro);
+    payload->shadow_out = nrd_resource(input.shadow_output, false);
+    add_image(input.shadow, shadow_ro);
+    add_image(input.shadow_output, false);
   }
   if (payload->has_validation) {
-    payload->validation = nrd_resource(input.validation);
-    add_image(input.validation);
+    payload->validation = nrd_resource(input.validation, false);
+    add_image(input.validation, false);
   }
 
   render_graph::VKNrdDenoiseNode::CreateInfo create_info(access_info);

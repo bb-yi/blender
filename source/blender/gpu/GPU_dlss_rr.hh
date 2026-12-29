@@ -18,6 +18,8 @@ struct DlssRrInput {
   int out_width = 0;
   int out_height = 0;
   float camera_jitter[2] = {0.0f, 0.0f};
+  /* Frame delta in milliseconds (<= 0 falls back to 16.67 ms / 60 Hz reference step). */
+  float frame_time_delta_ms = 0.0f;
   bool reset_history = false;
   bool auto_exposure = true;
   int preset = 0;

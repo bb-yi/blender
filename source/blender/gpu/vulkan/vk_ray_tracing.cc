@@ -82,6 +82,9 @@ static bool enqueue_acceleration_structure_build(
     const VkDeviceSize size,
     const char *name)
 {
+  if (scratch.is_allocated() && VkDeviceSize(scratch.size_in_bytes()) < size) {
+    scratch.free();
+  }
   if (!scratch.is_allocated()) {
     const auto &properties =
         VKBackend::get().device.physical_device_acceleration_structure_properties_get();
@@ -135,6 +138,9 @@ VKTopLevelAS::~VKTopLevelAS()
   if (vk_acceleration_structure_ && !borrowed_) {
     discard_pool.discard_acceleration_structure(vk_acceleration_structure_);
     vk_acceleration_structure_ = VK_NULL_HANDLE;
+  }
+  if (scratch_buffer_.is_allocated()) {
+    scratch_buffer_.free();
   }
   if (buffer_.is_allocated()) {
     buffer_.free();
@@ -361,12 +367,11 @@ bool VKTopLevelAS::build()
   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
       vk_acceleration_structure_;
   build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
-  VKBuffer scratch;
   const VkDeviceSize scratch_size = do_update ?
                                         vk_acceleration_structure_build_sizes_info.updateScratchSize :
                                         vk_acceleration_structure_build_sizes_info.buildScratchSize;
   if (!enqueue_acceleration_structure_build(
-          build_acceleration_structure_info_, scratch, scratch_size, name_get()))
+          build_acceleration_structure_info_, scratch_buffer_, scratch_size, name_get()))
   {
     return false;
   }

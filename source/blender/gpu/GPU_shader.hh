@@ -496,7 +496,7 @@ class StaticShader : NonCopyable {
   }
 
   /* Schedule the shader to be compile in a worker thread. */
-  void ensure_compile_async()
+  void ensure_compile_async(CompilationPriority priority = CompilationPriority::High)
   {
     if (is_ready()) {
       return;
@@ -515,7 +515,7 @@ class StaticShader : NonCopyable {
     if (!shader_ && !failed_ && !compilation_handle_) {
       BLI_assert(!info_name_.empty());
       const GPUShaderCreateInfo *create_info = GPU_shader_create_info_get(info_name_.c_str());
-      compilation_handle_ = GPU_shader_async_compilation(create_info);
+      compilation_handle_ = GPU_shader_async_compilation(create_info, priority);
     }
   }
 

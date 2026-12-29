@@ -147,13 +147,28 @@ class ScopedShadercCompiler {
 
 }  // namespace
 
+static std::optional<std::string> cache_dir_get();
+static void cache_dir_clear_old_impl(const std::string &dir, const std::atomic<bool> *cancel);
+
 VKShaderCompiler::VKShaderCompiler()
     : ShaderCompiler(GPU_max_parallel_compilations(), GPUWorker::ContextType::Main, true)
 {
+  /* Run cache expiry and size-cap trimming off the main/compiler threads on startup so the
+   * SPIR-V cache stays bounded even if Blender exits abnormally or runs short sessions. */
+  if (const std::optional<std::string> dir = cache_dir_get(); dir && !dir->empty()) {
+    std::string cache_dir = *dir;
+    cache_cleanup_thread_ = std::thread([this, cache_dir = std::move(cache_dir)]() {
+      cache_dir_clear_old_impl(cache_dir, &cache_cleanup_cancel_);
+    });
+  }
 }
 
 VKShaderCompiler::~VKShaderCompiler()
 {
+  cache_cleanup_cancel_.store(true, std::memory_order_relaxed);
+  if (cache_cleanup_thread_.joinable()) {
+    cache_cleanup_thread_.join();
+  }
   /* Join all compilation workers before draining the pooled shaderc::Compiler instances. */
   destruct_compilation_worker();
   shaderc_compiler_pool().clear();
@@ -330,33 +345,119 @@ static void write_spirv_to_disk(VKShaderModule &shader_module)
   CLOG_TRACE(&LOG, "write SpirV to disk %s", spirv_path.c_str());
 }
 
-void VKShaderCompiler::cache_dir_clear_old()
+static std::atomic<bool> g_cache_cleanup_active = false;
+static std::atomic<int64_t> g_cache_last_cleanup_sec = -1;
+
+static void cache_dir_clear_old_impl(const std::string &dir, const std::atomic<bool> *cancel)
 {
-  const std::optional<std::string> dir = cache_dir_get();
-  if (!dir) {
+  if (dir.empty()) {
     return;
   }
+  if (g_cache_cleanup_active.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  struct ActiveGuard {
+    ~ActiveGuard()
+    {
+      g_cache_cleanup_active.store(false, std::memory_order_release);
+    }
+  } active_guard;
 
   /* A shader cache can contain hundreds of thousands of files. Expiry needs neither a
    * sorted file browser list nor a separate stat per path on platforms that return the
    * modification time with the directory entry. Other Blender instances may evict files. */
   namespace fs = std::filesystem;
-  const auto cutoff = fs::file_time_type::clock::now() - std::chrono::days(30);
-  const fs::path path = std::u8string(dir->begin(), dir->end());
+  constexpr uint64_t kMaxCacheBytes = 1024ULL * 1024ULL * 1024ULL;   /* 1 GiB cap */
+  constexpr uint64_t kTargetCacheBytes = 768ULL * 1024ULL * 1024ULL; /* trim to 768 MiB */
+  const auto now = fs::file_time_type::clock::now();
+  const auto cutoff = now - std::chrono::days(30);
+  const auto tmp_cutoff = now - std::chrono::hours(1);
+  const auto protect_recent = now - std::chrono::minutes(10);
+  const fs::path path = std::u8string(dir.begin(), dir.end());
+
+  struct CacheEntry {
+    std::u8string filename;
+    fs::file_time_type modified;
+    uint64_t size;
+  };
+  Vector<CacheEntry> evictable_entries;
+  uint64_t total_bytes = 0;
+
   std::error_code error;
   for (fs::directory_iterator it(path, error), end; !error && it != end; it.increment(error)) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) {
+      return;
+    }
     std::error_code entry_error;
-    if (!fs::is_regular_file(it->symlink_status(entry_error))) {
+    if (!fs::is_regular_file(it->symlink_status(entry_error)) || entry_error) {
       continue;
     }
     const auto modified = it->last_write_time(entry_error);
-    if (!entry_error && modified < cutoff) {
-      fs::remove(it->path(), entry_error);
+    if (entry_error) {
+      continue;
+    }
+    const fs::path entry_path = it->path();
+    std::u8string filename_u8 = entry_path.filename().u8string();
+    const StringRef filename(reinterpret_cast<const char *>(filename_u8.data()),
+                             int64_t(filename_u8.size()));
+    const bool is_tmp = filename.find(".tmp-") != StringRef::not_found;
+    if (modified < cutoff || (is_tmp && modified < tmp_cutoff)) {
+      fs::remove(entry_path, entry_error);
+      continue;
+    }
+    const uint64_t file_size = it->file_size(entry_error);
+    if (entry_error) {
+      continue;
+    }
+    total_bytes += file_size;
+    if (modified < protect_recent) {
+      evictable_entries.append({std::move(filename_u8), modified, file_size});
     }
   }
   if (error) {
     CLOG_DEBUG(&LOG, "Cannot enumerate SPIR-V cache: %s", error.message().c_str());
+    return;
   }
+
+  if (total_bytes > kMaxCacheBytes && !evictable_entries.is_empty()) {
+    std::sort(evictable_entries.begin(),
+              evictable_entries.end(),
+              [](const CacheEntry &a, const CacheEntry &b) { return a.modified < b.modified; });
+    for (const CacheEntry &entry : evictable_entries) {
+      if (total_bytes <= kTargetCacheBytes ||
+          (cancel && cancel->load(std::memory_order_relaxed)))
+      {
+        break;
+      }
+      std::error_code rm_error;
+      if (fs::remove(path / fs::path(entry.filename), rm_error) && !rm_error) {
+        total_bytes = (total_bytes > entry.size) ? (total_bytes - entry.size) : 0;
+      }
+    }
+  }
+
+  if (!cancel || !cancel->load(std::memory_order_relaxed)) {
+    const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+    g_cache_last_cleanup_sec.store(now_sec, std::memory_order_relaxed);
+  }
+}
+
+void VKShaderCompiler::cache_dir_clear_old()
+{
+  const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+  const int64_t last_sec = g_cache_last_cleanup_sec.load(std::memory_order_relaxed);
+  if (last_sec >= 0 && (now_sec - last_sec) < 600) {
+    return;
+  }
+  const std::optional<std::string> dir = cache_dir_get();
+  if (!dir || dir->empty()) {
+    return;
+  }
+  cache_dir_clear_old_impl(*dir, nullptr);
 }
 
 /** \} */
@@ -630,12 +731,15 @@ static bool compile_ex(shaderc::Compiler &compiler,
     do_optimize = false;
   }
 
-  /* The cached SPIR-V binary contains an injected OpString, which depends on the shader name.
-   * Include the name in the cache key so an entry is only reused for an identical result. This
-   * also invalidates older caches that stored the SPIR-V without the injected OpString.
-   * Keep unoptimized and fallback results separate so an unoptimized binary can never poison
-   * the optimized cache entry. */
-  const std::string optimized_hash_extra = std::string("op_string:") + full_name;
+  const bool debug_info = (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) != 0;
+  /* Do not embed per-material shader names (OpString) into normal SPIR-V binaries or cache keys:
+   * identical vertex/fragment stages across materials then deduplicate in both vk-spirv-cache and
+   * driver VkPipelineCache. VkShaderModule debug object labels still carry `full_name`. Only
+   * inject OpString when RenderDoc debugging is active without full shader debug info. */
+  const bool inject_op_string = !debug_info && ((G.debug & G_DEBUG_GPU_RENDERDOC) != 0);
+  const std::string optimized_hash_extra =
+      inject_op_string ? (std::string("op_string:") + full_name) :
+                         (std::string("spirv-v2:") + std::string(to_stage_name(stage)));
   const std::string unoptimized_hash_extra = optimized_hash_extra + ":unoptimized-v1";
   const std::string fallback_hash_extra = optimized_hash_extra + ":unoptimized-fallback-v1";
   std::string fallback_sources_hash;
@@ -657,7 +761,6 @@ static bool compile_ex(shaderc::Compiler &compiler,
   }
 
   const bool spirv_1_4 = VKBackend::get().device.extensions_get().spirv_1_4;
-  const bool debug_info = (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) != 0;
   shaderc::CompileOptions options = shaderc_compiler_pool().clone_options(
       spirv_1_4, do_optimize, debug_info);
 
@@ -764,9 +867,7 @@ static bool compile_ex(shaderc::Compiler &compiler,
       return false;
     }
     Span<uint32_t> compilation_result_span(begin, end - begin);
-    if ((G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) == 0 &&
-        compilation_result_span[3] < SPIRV_MAX_ID_BOUND)
-    {
+    if (inject_op_string && compilation_result_span[3] < SPIRV_MAX_ID_BOUND) {
       const VKDevice &device = VKBackend::get().device;
       const bool stage_use_ray_query = stage != shaderc_geometry_shader &&
                                        shader.use_ray_query_get();
