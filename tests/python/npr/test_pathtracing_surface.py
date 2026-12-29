@@ -63,7 +63,7 @@ def check_npr_denoising(scene, path):
     npr.links.new(multiply.outputs[0], dest)
     tree.nodes['Material Output'].nprtree = npr
     bpy.ops.object.light_add(type='AREA', location=(0, 0, 2))
-    bpy.context.object.data.energy = 70
+    bpy.context.object.data.energy = 140
     bpy.context.object.data.size = 5
     _, light = plane('Indirect light', 4, 5)
     light.inputs['Emission Color'].default_value = (1, 1, 1, 1)
