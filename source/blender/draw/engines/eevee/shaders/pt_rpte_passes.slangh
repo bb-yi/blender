@@ -764,7 +764,7 @@ void pt_rpte_resolve_main(uint2 px)
                                                float3(0.05f, 0.05f, 0.05f));
     float3 diff_tot = new_indir_diff + pt_safe_rgb(aux.psr_throughput.rgb);
     float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(diff_tot / diff_factor, nrd_lim));
-    out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(diff_in), pt_safe_float(aux.psr_throughput.w));
+    out_diffuse_img[nrd_px] = float4(diff_in, pt_safe_float(aux.psr_throughput.w));
   }
 }
 #endif

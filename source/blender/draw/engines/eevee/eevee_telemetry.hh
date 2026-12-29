@@ -186,6 +186,7 @@ enum class TelemetryStageId : uint8_t {
   PTTrace,
   PTRPTE,
   PTDenoiseDLSSRR,
+  PTDenoiseOIDN3,
   PTDenoiseNRD,
   PTResolveComponents,
   PTComposite,

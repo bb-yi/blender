@@ -557,7 +557,7 @@ float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, fl
     const float3 diff_in = rgi_clamp_fp16(rgi_clamp_luma(diff_tot / diff_factor, nrd_lim));
     imageStore(srt.out_diffuse_img,
                nrd_px,
-               float4(rgi_linear_to_ycocg(diff_in), aux.psr_throughput.w));
+               float4(diff_in, aux.psr_throughput.w));
   }
 }
 

@@ -397,26 +397,28 @@ bool pt_volume_same_layer(CompositeResources &srt,
       return;
     }
     if (mode < 1.5f) {
-      debug_color = ycocg_to_linear(denoised.rgb) * diff_factor;
+      debug_color = pt_safe_linear_rgb(denoised.rgb) * diff_factor;
     }
     else if (mode < 2.5f) {
-      debug_color = ycocg_to_linear(denoised_spec.rgb) * spec_factor;
+      debug_color = pt_safe_linear_rgb(denoised_spec.rgb) * spec_factor;
     }
     else if (mode < 3.5f) {
-      debug_color = ycocg_to_linear(raw.rgb) * diff_factor;
+      debug_color = pt_safe_linear_rgb(raw.rgb) * diff_factor;
     }
     else if (mode < 4.5f) {
-      debug_color = ycocg_to_linear(raw_spec.rgb) * spec_factor;
+      debug_color = pt_safe_linear_rgb(raw_spec.rgb) * spec_factor;
     }
     else if (mode < 5.5f) {
-      debug_color = float3(raw.a);
+      const float hd = max(raw.a, 0.0f);
+      debug_color = float3(hd / (hd + 1.0f));
     }
     else if (mode < 6.5f) {
-      debug_color = float3(raw_spec.a);
+      const float hd = max(raw_spec.a, 0.0f);
+      debug_color = float3(hd / (hd + 1.0f));
     }
     else if (mode < 7.5f) {
-      debug_color = ycocg_to_linear(denoised.rgb) * diff_factor +
-                    ycocg_to_linear(denoised_spec.rgb) * spec_factor;
+      debug_color = pt_safe_linear_rgb(denoised.rgb) * diff_factor +
+                    pt_safe_linear_rgb(denoised_spec.rgb) * spec_factor;
     }
     else if (mode < 8.5f) {
       debug_color = direct.rgb + direct_emission;
@@ -498,11 +500,11 @@ bool pt_volume_same_layer(CompositeResources &srt,
         const float3 st_diff_fac = pt_safe_linear_rgb(st_aux.diff_factor.rgb);
         const float3 st_spec_fac = pt_safe_linear_rgb(st_aux.spec_factor.rgb);
 
-        acc_diff += pt_safe_linear_rgb(ycocg_to_linear(st_diff_src) * st_diff_fac) * w;
+        acc_diff += pt_safe_linear_rgb(pt_safe_linear_rgb(st_diff_src) * st_diff_fac) * w;
         if (split_world_sun) {
           acc_diff += rgb9e5_decode(floatBitsToUint(st_aux.diff_factor.w)) * w;
         }
-        acc_spec += pt_safe_linear_rgb(ycocg_to_linear(st_spec_src) * st_spec_fac) * w;
+        acc_spec += pt_safe_linear_rgb(pt_safe_linear_rgb(st_spec_src) * st_spec_fac) * w;
         acc_dir += pt_safe_linear_rgb(st_dir_lit) * w;
         acc_emis += pt_safe_linear_rgb(st_aux.emission.rgb) * w;
         w_sum += w;
@@ -529,12 +531,12 @@ bool pt_volume_same_layer(CompositeResources &srt,
   }
   if (use_center) {
     composed_diff = pt_safe_linear_rgb(
-        ycocg_to_linear(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
+        pt_safe_linear_rgb(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
     if (split_world_sun) {
       composed_diff += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
     }
     composed_spec = pt_safe_linear_rgb(
-        ycocg_to_linear(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
+        pt_safe_linear_rgb(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
         spec_factor);
     const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
     const float sh_c = (center_raw || isnan(shadow_packed) || isinf(shadow_packed)) ?
@@ -569,7 +571,7 @@ bool pt_volume_same_layer(CompositeResources &srt,
       radiance = float3(0.0f);
     }
     else {
-      const float3 raw_bg = ycocg_to_linear(raw.rgb);
+      const float3 raw_bg = pt_safe_linear_rgb(raw.rgb);
       if (max(max(raw_bg.r, raw_bg.g), raw_bg.b) <= 1e-6f &&
           max(max(aux.emission.r, aux.emission.g), aux.emission.b) <= 1e-6f)
       {

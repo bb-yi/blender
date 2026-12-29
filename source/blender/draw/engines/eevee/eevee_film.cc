@@ -1158,7 +1158,7 @@ static bool use_trace_jitter(const Instance &inst)
   if (pt.realtime_1spp() || pt.sequence_render_active()) {
     return true;
   }
-  if (!pt.use_dlss_rr_get()) {
+  if (!pt.use_reconstruction()) {
     return false;
   }
   /* At native resolution, offline multisampling owns coverage, emission and AOVs. Switching

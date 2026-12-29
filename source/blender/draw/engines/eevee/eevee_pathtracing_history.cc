@@ -40,6 +40,7 @@ struct AnimationHistory {
 #ifdef WITH_VULKAN_BACKEND
     for (auto &view : views) {
       gpu::dlss_rr_destroy_viewport(&view.second);
+      gpu::oidn3_destroy_viewport(&view.second);
       gpu::nrd_destroy_viewport(&view.second);
     }
 #endif
@@ -94,7 +95,7 @@ float2 PathTracingModule::trace_jitter_get() const
   /* REBLUR reconstructs illumination, not coverage. Film resolves each frame independently,
    * so repeat a centered subpixel pattern for its kept samples. Lighting still uses the
    * continuous frame counter. Keep progressive jitter for one sample and temporal upscaling. */
-  if (sequence_render_active() && denoise_enabled() && !use_dlss_rr_get()) {
+  if (sequence_render_active() && denoise_enabled() && !use_reconstruction()) {
     const int count = int(inst_.sampling.kept_sample_count());
     const int index = int(inst_.sampling.sample_index()) - int(inst_.sampling.discard_count()) - 1;
     if (count > 1 && index >= 0 && index < count) {

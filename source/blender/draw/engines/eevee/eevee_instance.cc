@@ -361,7 +361,10 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request,
                      path_tracing.enabled() || path_tracing.pipeline_pending(),
                      PATH_TRACING_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing(), RAYTRACING_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request,
+                     raytracing.use_raytracing() && !path_tracing.enabled() &&
+                         !path_tracing.pipeline_pending(),
+                     RAYTRACING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_hardware_shadows(), HARDWARE_SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
@@ -403,9 +406,7 @@ void Instance::init(const int2 &output_res,
   }
   skip_render_ = (!path_tracing_ready && !is_viewport()) || !is_loaded(needed_shaders) ||
                  !film.is_valid_render_extent();
-  /* A disk cache hit takes only a few redraws. Avoid building a second scene and its
-   * shadow acceleration structures for a preview that would not be presented. */
-  if (path_tracing.pipeline_pending() && BLI_time_now_seconds() - pt_compile_start_ < 0.2) {
+  if (path_tracing.pipeline_pending()) {
     skip_render_ = true;
   }
 
@@ -756,9 +757,20 @@ void Instance::end_sync()
                                                 (scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
                                                 (scene->eevee.flag &
                                                  SCE_EEVEE_SHADOW_JITTERED_VIEWPORT);
+    bool hwrt_shadow_ready_transition = false;
+    if (raytracing.use_hardware_shadows()) {
+      const bool wait_shadow_ready = !is_viewport() || is_viewport_image_render || is_image_render;
+      hwrt_shadow_ready_transition = path_tracing.ensure_shadow_pipeline(wait_shadow_ready);
+    }
+    const bool hwrt_nav_throttle_reset = raytracing.consume_hardware_nav_throttle_reset();
     discard_viewport_history_ = is_viewport() && (pt_preview_ended_ ||
                                                   shadows.viewport_history_invalidated() ||
-                                                  viewport_soft_shadow_transform);
+                                                  viewport_soft_shadow_transform ||
+                                                  hwrt_shadow_ready_transition ||
+                                                  hwrt_nav_throttle_reset);
+    if (is_viewport() && (hwrt_shadow_ready_transition || hwrt_nav_throttle_reset)) {
+      sampling.reset();
+    }
     if (is_viewport()) {
       /* A preview may include fallback shaders. Start both the preview and the resolved
        * film with a fresh sample, even on failure or a shader cache hit. */
@@ -802,7 +814,7 @@ void Instance::end_sync()
     pipelines.end_sync();
     path_tracing.end_sync();
     if (path_tracing.enabled() && path_tracing.pipeline_pending()) {
-      /* This frame was synchronized for PT. The next sync can build the Screen Trace preview. */
+      /* Pipeline compilation started during sync. Wait until ready instead of rendering. */
       pt_compile_start_ = BLI_time_now_seconds();
       skip_render_ = true;
     }
@@ -927,6 +939,9 @@ void Instance::render_sample()
       /* TODO(@pragma37): There seems to be an issue where multiple `step_object_sync` calls on the
        * same step can cause mismatching `has_motion` values between sync. */
       render_sync();
+    }
+    if (!path_tracing.wait_render_pipelines(render)) {
+      return;
     }
   }
 
@@ -1266,7 +1281,14 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       ScopedTelemetrySample wait(telemetry, TelemetryStageId::SampleQueueWait);
       samples_in_flight->begin_work();
     }
+    const uint64_t sample_before = sampling.sample_index();
     this->render_sample();
+
+    if (RE_engine_test_break(engine)) {
+      samples_in_flight->end_work();
+      telemetry.reset();
+      return false;
+    }
 
     if (!raytracing.hardware_shadow_error().empty()) {
       samples_in_flight->end_work();
@@ -1274,6 +1296,16 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       RE_engine_report(engine, RPT_ERROR, error);
       RE_engine_set_error_message(engine, error);
       telemetry.reset();
+      return false;
+    }
+
+    if (sampling.sample_index() == sample_before) {
+      samples_in_flight->end_work();
+      telemetry.reset();
+      if (!info_.empty()) {
+        RE_engine_set_error_message(engine, info_.c_str());
+        info_ = "";
+      }
       return false;
     }
 
@@ -1385,12 +1417,12 @@ void Instance::draw_viewport()
 {
   if (path_tracing.pipeline_pending()) {
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);
-    info_append_i18n("Compiling EEVEE Path Tracing pipelines (Screen Trace preview)");
+    DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
+    GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
+    info_append("{}", path_tracing.compile_status_message());
     DRW_viewport_request_redraw();
-    if (skip_render_ && is_loaded(needed_shaders)) {
-      velocity.discard_pending_geometry();
-      return;
-    }
+    velocity.discard_pending_geometry();
+    return;
   }
   if (skip_render_ || !is_loaded(needed_shaders) || !raytracing.hardware_shadow_error().empty()) {
     GPU_viewport_capture_shading_set(draw_ctx->viewport, -1);

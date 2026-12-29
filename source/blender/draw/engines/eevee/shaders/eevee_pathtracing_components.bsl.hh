@@ -324,13 +324,13 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       if (srt.shared_lighting) {
         const PathTracingAux aux = srt.in_aux_buf[uint(p.y * trace_size.x + p.x)];
         di = pt_safe_linear_rgb(
-            ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) *
+            pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) *
             pt_safe_linear_rgb(aux.diff_factor.rgb));
         if (srt.split_world_sun) {
           di += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
         }
         si = pt_safe_linear_rgb(
-            ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) *
+            pt_safe_linear_rgb(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) *
             pt_safe_linear_rgb(aux.spec_factor.rgb));
       }
       else {

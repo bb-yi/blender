@@ -1200,6 +1200,21 @@ float3 pt_trace_shadow_trans(float3 origin,
                           (PT_MAT_FLAG_THIN_WALLED | PT_MAT_FLAG_SHADOW_THIN_WALLED)) != 0u ?
                              1u :
                              0u;
+      /* In Cycles-aligned PT mode, entering a closed solid dielectric from air
+       * (front-face hit, dot(sh_n, dir) < 0) blocks unbent direct shadow rays so
+       * water droplets and solid glass cast real shadows. Exiting a single water-air
+       * interface from inside (back-face hit, Snell's window onto underwater pool or
+       * directly under a droplet base) keeps transmitting refracted sunlight. */
+      if (pt_cycles_aligned() && (flags & 1u) == 0u && mt > 0.0f) {
+        float3 sh_n_solid = pt_transform_normal(
+            inst.o2w_c0.xyz,
+            inst.o2w_c1.xyz,
+            inst.o2w_c2.xyz,
+            pt_unpack_oct_normal_snorm16x2(sh_prim.normal_packed));
+        if (dot(sh_n_solid, dir) < 0.0f) {
+          params.z = 0.0f;
+        }
+      }
       const float2 weights = hwrt_shadow_weights(params, ma, flags, cutout, 1.0f);
       trans *= float3(weights.x) + weights.y * saturate(base_c);
       if (hwrt_shadow_extinguished(trans)) {
@@ -1994,6 +2009,14 @@ float pt_reblur_norm_hitdist(float hit_dist, float view_z, float roughness)
   float smc = (1.0f - exp2(-200.0f * r * r)) * sqrt(r);
   float scale = (3.0f + abs(view_z) * 0.1f) * lerp(20.0f, 1.0f, smc);
   return saturate(hit_dist / max(scale, 1e-4f));
+}
+
+float pt_relax_hitdist(float hit_dist)
+{
+  if (isnan(hit_dist) || isinf(hit_dist) || hit_dist <= 0.0f) {
+    return 0.0f;
+  }
+  return clamp(hit_dist, 0.0f, 65504.0f);
 }
 
 float3 pt_clamp_luma(float3 c, float limit)
@@ -3935,7 +3958,8 @@ float3 pt_eval_bounce_direct(float3 hit_p,
                              float3 coat_tint = float3(1.0f, 1.0f, 1.0f),
                              float sheen_w = 0.0f,
                              float sheen_r = 0.5f,
-                             float3 sheen_tint = float3(1.0f, 1.0f, 1.0f))
+                             float3 sheen_tint = float3(1.0f, 1.0f, 1.0f),
+                             uint2 source_segment = uint2(0xFFFFFFFFu))
 {
   float3 total = float3(0.0f, 0.0f, 0.0f);
   out_dom_wi = n;
@@ -3978,7 +4002,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
         if (pt_eval_light_unshadowed(sid, hit_p, n, int2(-1), receiver_light_set, rng, swi, sirrad, sdist) && sdist > eps) {
           sirrad *= float(pt.sun_light_count);
           float3 str = (sl.influence_shadow.z > 0.5f) ?
-                           pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, allow_trans_shadow, sl.excluded_shadow_sets) :
+                           pt_trace_shadow_trans(hit_p + n * eps, swi, sdist, eps, allow_trans_shadow, sl.excluded_shadow_sets, source_segment) :
                            float3(1.0f, 1.0f, 1.0f);
           if (pt_max3(str) > 0.0f) {
             float ndotl = max(dot(n, swi), 0.0f);
@@ -4029,7 +4053,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
         (can_reach_emitter || win_lid < nlights)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = pt_resampled_light_visibility(
-          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow);
+          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow, source_segment);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
@@ -4091,7 +4115,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
     }
     LightRecord l = light_buf[lid];
     float3 str = (l.influence_shadow.z > 0.5f) ?
-                     pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, allow_trans_shadow, l.excluded_shadow_sets) :
+                     pt_trace_shadow_trans(hit_p + n * eps, wi, sdist, eps, allow_trans_shadow, l.excluded_shadow_sets, source_segment) :
                      float3(1.0f, 1.0f, 1.0f);
     if (pt_max3(str) <= 0.0f) {
       continue;
@@ -4136,7 +4160,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
                            win_lid, win_wi, win_irrad, win_sdist)) {
       LightRecord wl = light_buf[win_lid];
       float3 str = pt_resampled_light_visibility(
-          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow);
+          wl, hit_p, n, win_wi, win_sdist, eps, allow_trans_shadow, source_segment);
       if (pt_max3(str) > 0.0f) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
@@ -4191,7 +4215,7 @@ float3 pt_eval_bounce_direct(float3 hit_p,
       float ndotl = dot(n, env_wi);
       if (ndotl > 0.0f) {
         float3 str = pt_trace_shadow_trans(
-            hit_p + n * eps, env_wi, 1.0e20f, eps, allow_trans_shadow);
+            hit_p + n * eps, env_wi, 1.0e20f, eps, allow_trans_shadow, uint2(0u), source_segment);
         if (pt_max3(str) > 0.0f) {
           float3 hv = pt_safe_normalize(env_wi + wo, n);
           float ndoth = saturate(dot(n, hv));
@@ -4370,7 +4394,12 @@ bool pt_decode_hit_surface(PtHit h,
     s.tan_w = s.w_tan_raw;
     s.bitan_w = cross(s.n, s.tan_w);
     s.hp = ray_orig + ray_dir * h.t;
-    s.eps = max(1e-4f, h.t * 1e-5f);
+    const float curve_r_local = f16tof32(cs.flags_radius & 0xFFFFu);
+    const float inst_scale = max(length(s.inst.o2w_c0.xyz),
+                                 max(length(s.inst.o2w_c1.xyz), length(s.inst.o2w_c2.xyz)));
+    const float curve_r = curve_r_local * max(inst_scale, 1e-4f);
+    s.eps = (curve_r > 1e-6f) ? clamp(curve_r * 0.25f, 2e-6f, max(1e-4f, h.t * 1e-5f)) :
+                                max(1.5e-5f, h.t * 1e-5f);
     s.thin_walled = true;
     s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
     if (geometry_only) {
@@ -5271,8 +5300,10 @@ float3 pt_trace_path(float3 orig,
     if (hair) {
       float3 front, back;
       float4 front_r_tt, back_r_tt;
+      float h_sec = rng.next() * 2.0f - 1.0f;
+      float cos_gamma_sec = sqrt(saturate(1.0f - h_sec * h_sec));
       hair_transmit = pt_hair_side(s.mat.extra_params.y, s.mat.params.w, s.mat.emission.w,
-                                   saturate(dot(wo, s.n)), 1.0f, rng.next(), s.diff_col,
+                                   saturate(dot(wo, s.n)), cos_gamma_sec, rng.next(), s.diff_col,
                                    front, back, front_r_tt, back_r_tt);
       if (hair_transmit) {
         s.n = -s.n;
@@ -5363,7 +5394,7 @@ float3 pt_trace_path(float3 orig,
         PtDiffuseEvent event = pt_subsurface_walk(h.inst_id, s.hp, s.n, s.off_n, s.diff_col,
                                                   s.mat.sss_params.rgb, s.mat.sss_anisotropy,
                                                   (s.mat.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u,
-                                                  s.eps, rng);
+                                                  s.eps, rng, h.prim_idx);
         if (pt_max3(event.color) <= 0.0f) {
           break;
         }
@@ -5403,6 +5434,9 @@ float3 pt_trace_path(float3 orig,
         continuation |= PT_RAY_GLOSSY;
       }
     }
+    uint2 bounce_source_segment = ((s.inst.visibility_mask & PT_INST_FLAG_CURVES_2PLANE) != 0u) ?
+                                      uint2(h.inst_id, h.prim_idx >> 2u) :
+                                      uint2(0xFFFFFFFFu);
     float3 direct_b = pt_eval_bounce_direct(s.hp,
                                             s.n,
                                             wo,
@@ -5426,7 +5460,8 @@ float3 pt_trace_path(float3 orig,
                                             max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f)),
                                             max(s.mat.sheen_params.w, 0.0f),
                                             clamp(s.mat.film_params.z, 0.0f, 1.0f),
-                                            max(s.mat.sheen_params.rgb, float3(0.0f, 0.0f, 0.0f)));
+                                            max(s.mat.sheen_params.rgb, float3(0.0f, 0.0f, 0.0f)),
+                                            bounce_source_segment);
     cur_recv_ls = hit_recv_ls;
     cur_world_off = hit_world_off;
     cur_nee_domain_flux = next_nee_domain_flux;
@@ -5715,6 +5750,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                        dot(sky_v_tr, float3(1.0f / 3.0f)));
     const bool sub_accum_sky = (pt.sub_sample_params.y > 0.5f);
     const float sub_w_sky = pt.sub_sample_params.x;
+    const float3 sky_vol_fac = max(sky_alb, float3(0.05f, 0.05f, 0.05f));
     if (sub_accum_sky) {
       if (has_sky_vol) {
         out_aux_buf[aux_index].emission = lerp(
@@ -5733,16 +5769,18 @@ void pt_trace_pixel(uint2 px, uint2 res)
             lerp(out_diffuse_img[nrd_px].rgb, cur_d, sub_w_sky), 1.0f);
       }
       else if (has_sky_vol) {
-        float3 cur_y = pt_linear_to_ycocg(pt_clamp_fp16_preserving_hue(sky_v_insc));
-        out_diffuse_img[nrd_px] = float4(
-            lerp(out_diffuse_img[nrd_px].rgb, cur_y, sub_w_sky), 1.0f);
+        float nrd_sky_vz_s = (sky_vz < 1.0e9f) ? sky_vz : -5.0f;
+        float4 cur_d = float4(pt_clamp_fp16_preserving_hue(sky_v_insc / sky_vol_fac),
+                              clamp(abs(nrd_sky_vz_s) * 0.05f, 0.05f, 1.0f));
+        out_diffuse_img[nrd_px] = lerp(out_diffuse_img[nrd_px], cur_d, sub_w_sky);
       }
       return;
     }
     PathTracingAux aux;
     /* At reduced trace resolution a sky sample may also cover a raster surface. */
     const float3 camera_emission_tr = rr_raster_emission ? sky_v_tr : float3(0.0f);
-    aux.diff_factor = float4(dlss_rr_mode ? camera_emission_tr : float3(1.0f), 0.0f);
+    aux.diff_factor = float4(
+        dlss_rr_mode ? camera_emission_tr : (has_sky_vol ? sky_vol_fac : float3(1.0f)), 0.0f);
     if (dlss_rr_mode && separate_volume) {
       aux.diff_factor.w = asfloat(pt_rgb9e5_pack(sky_v_em));
     }
@@ -5761,16 +5799,17 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else if (has_sky_vol) {
       float nrd_sky_vz = (sky_vz < 1.0e9f) ? sky_vz : -5.0f;
-      out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(pt_clamp_fp16_preserving_hue(sky_v_insc)), 1.0f);
-      out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(sky_v_insc / sky_vol_fac),
+                                       clamp(abs(nrd_sky_vz) * 0.05f, 0.05f, 1.0f));
+      out_specular_img[nrd_px] = float4(0.0f);
       out_direct_img[px] = float4(0.0f);
       out_viewz_img[nrd_px] = float4(nrd_sky_vz);
       out_normal_roughness_img[nrd_px] =
           pt_pack_nrd_normal_roughness(sky_n, sky_r, 0.0f);
     }
     else {
-      out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(pt_safe_rgb(sky)), 1.0f);
-      out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+      out_diffuse_img[nrd_px] = float4(pt_safe_rgb(sky), 0.0f);
+      out_specular_img[nrd_px] = float4(0.0f);
       out_direct_img[px] = float4(0.0f);
       out_viewz_img[nrd_px] = float4(1.0e10f);
       out_normal_roughness_img[nrd_px] =
@@ -5866,6 +5905,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float3 prim_off_n = n;
   float tracked_hist_age = 0.0f;
   uint p_inst_id = 0xFFFFFFFFu;
+  uint p_prim_idx = 0xFFFFFFFFu;
+  bool p_is_curve = false;
+  float p_curve_eps = 0.0f;
   float4 sss_params = float4(0.0f);
   float sss_anisotropy = 0.0f;
   bool sss_legacy = false;
@@ -5914,6 +5956,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (prim_h.hit &&
         pt_decode_hit_surface(prim_h, camera.origin, ray_in, 0.0f, false, primary, true)) {
       p_inst_id = prim_h.inst_id;
+      p_prim_idx = prim_h.prim_idx;
+      if ((primary.inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u) {
+        p_is_curve = true;
+        p_curve_eps = primary.eps;
+      }
       if ((primary.inst.visibility_mask & PT_INST_FLAG_CURVES_2PLANE) != 0u) {
         source_segment = uint2(p_inst_id, prim_h.prim_idx >> 2u);
       }
@@ -6180,6 +6227,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float3 hair_front = float3(0.0f), hair_back = float3(0.0f);
   float4 hair_front_r_tt = float4(0.0f), hair_back_r_tt = float4(0.0f);
   if (primary_hair) {
+    eps = p_is_curve ? min(eps, p_curve_eps) : min(eps, max(1.5e-5f, cam_hit_t * 1e-5f));
     primary_hair_transmit = pt_hair_side(
         float(raster_hair & 255u) / 255.0f, f16tof32(raster_hair >> 16u), 1.0f,
         saturate(dot(prim_off_n, wo)), float((raster_hair >> 8u) & 255u) / 255.0f,
@@ -6216,6 +6264,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float guide_mv_z = prim_mv_z;
   float3 psr_thp_out = float3(1.0f, 1.0f, 1.0f);
   bool psr_replaced = false;
+  bool use_virtual_receiver = false;
 
   /* 统一路径追踪作业槽（1 个漫反 + 最多 2 个高光/折射），彻底消除 7 次内联膨胀 */
   bool has_diff_job = false;
@@ -6358,7 +6407,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         psr_diffuse_event = pt_subsurface_walk(ph.inst_id, ps.hp, ps.n, ps.off_n, ps.diff_col,
                                                ps.mat.sss_params.rgb, ps.mat.sss_anisotropy,
                                                (ps.mat.flags & PT_MAT_FLAG_SSS_LEGACY) != 0u,
-                                               ps.eps, rng);
+                                               ps.eps, rng, ph.prim_idx);
       }
 
       if (max_b > 1u && pt_max3(psr_diffuse_event.color) > 1e-4f) {
@@ -6437,7 +6486,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
   else if (prim_scatter) {
     diffuse_event = pt_subsurface_walk(p_inst_id, hit_p, n, prim_off_n, diff_col,
-                                       sss_params.rgb, sss_anisotropy, sss_legacy, eps, rng);
+                                       sss_params.rgb, sss_anisotropy, sss_legacy, eps, rng,
+                                       p_prim_idx);
     eval_sun_shadow = true;
   }
   const bool scatter = prim_scatter || psr_scatter;
@@ -6449,7 +6499,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   bool prim_want_diff = !npr_skip_diff_ind &&
                         (pt_max3(diff_col) > (prim_pixel_needs_split ? 0.0f : 1e-5f));
   bool prim_want_spec = !npr_skip_spec_ind &&
-                        ((prim_pixel_needs_split || is_unbiased_ref) ?
+                        ((prim_pixel_needs_split || is_unbiased_ref || pt_cycles_aligned()) ?
                              pt_max3(spec_col) > 0.0f :
                              (pt_max3(spec_col) > 1e-4f &&
                               !(prim_want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f)));
@@ -6564,7 +6614,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
     }
     if (psr_replaced) {
-      emission += psr_thp_out * (d_res.total + d_res.env_diff + d_res.env_spec);
+      if (!dlss_rr_mode && !is_unbiased_ref && !npr_components &&
+          (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u)
+      {
+        indir_diff += psr_thp_out * (d_res.sun_diff + d_res.local_diff + d_res.env_diff);
+        indir_spec += psr_thp_out * (d_res.sun_spec + d_res.local_spec + d_res.env_spec);
+      }
+      else {
+        emission += psr_thp_out * (d_res.total + d_res.env_diff + d_res.env_spec);
+      }
       d_res.total = float3(0.0f, 0.0f, 0.0f);
       d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
       d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
@@ -6842,20 +6900,28 @@ void pt_trace_pixel(uint2 px, uint2 res)
       guide_r = clamp(w_s * roughness + w_t * t_r + w_r * r_r, 0.0f, 1.0f);
       const bool follow_transmission = !prim_block_mv && t_hit_bg &&
                                        (prim_dom_bounce == 0u || prim_dom_bounce == 2u);
-      if (pt_cycles_aligned() && !prim_thin && roughness < 0.15f) {
-        /* REBLUR needs the lobe at the virtual receiver. Keep the distance measured by the
-         * same probe, independent of stochastic reflections and termination at glass exits. */
-        const bool virtual_receiver = follow_transmission && !dlss_rr_mode && max_b > 1u;
-        guide_n = virtual_receiver ? t_n : n;
-        guide_r = virtual_receiver ? t_r : roughness;
-        if (virtual_receiver) {
+      use_virtual_receiver = follow_transmission && !dlss_rr_mode && max_b > 1u &&
+                             (fr_prim < 0.05f);
+      if (!prim_thin && roughness < 0.15f && (dlss_rr_mode ? pt_cycles_aligned() : true)) {
+        guide_n = use_virtual_receiver ? t_n : n;
+        guide_r = use_virtual_receiver ? t_r : roughness;
+        if (use_virtual_receiver) {
           spec_hitdist = probe_dist;
         }
       }
-      guide_diff_alb = max(w_s * diff_col + w_t * t_diff + w_r * r_diff,
-                           float3(1e-4f, 1e-4f, 1e-4f));
-      guide_spec_alb = max(w_s * spec_col + w_t * t_spec + w_r * r_spec,
-                           float3(0.0f, 0.0f, 0.0f));
+      if (!dlss_rr_mode && !npr_components && !is_unbiased_ref &&
+          (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u && !psr_replaced && !prim_thin &&
+          roughness < 0.15f && spec_job_count == 2 && !use_virtual_receiver)
+      {
+        guide_diff_alb = max(trans_col, float3(0.05f, 0.05f, 0.05f));
+        guide_spec_alb = max(spec_col, float3(0.04f, 0.04f, 0.04f));
+      }
+      else {
+        guide_diff_alb = max(w_s * diff_col + w_t * t_diff + w_r * r_diff,
+                             float3(1e-4f, 1e-4f, 1e-4f));
+        guide_spec_alb = max(w_s * spec_col + w_t * t_spec + w_r * r_spec,
+                             float3(0.0f, 0.0f, 0.0f));
+      }
       if (follow_transmission) {
         if (dlss_rr_mode) {
           pt_compute_motion_and_viewz(
@@ -7103,6 +7169,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
   float4 diff_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
   bool sharc_hit_b1 = false;
   /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 + Disocclusion 补采样 */
+  const bool smooth_trans_split = !dlss_rr_mode && !npr_components && !is_unbiased_ref &&
+                                  (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u && !psr_replaced &&
+                                  !prim_thin && trans_w > 0.01f && !diffuse_transmission &&
+                                  roughness < 0.15f && !has_diff_job && spec_job_count == 2 &&
+                                  !use_virtual_receiver;
   if (sobol_active && max_b > 1u) {
   const int total_jobs = 3 + int(extra_diff_spp);
   /* A transmitted diffuse path adds to the reflected one. Keep both lobes' cosine
@@ -7250,7 +7321,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
     else {
       rng = path_rng;
     }
-    if (is_diff_job) {
+    if (smooth_trans_split && job == 1) {
+      indir_diff += j_rad;
+      diff_hitdist = j_hd;
+    }
+    else if (smooth_trans_split && job == 2) {
+      indir_spec += j_rad;
+      spec_hitdist = j_hd;
+    }
+    else if (is_diff_job) {
       if (use_restir_gi) {
         indir_diff += j_rad * diff_col;
       }
@@ -7357,6 +7436,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         guide_r = lerp(guide_r, 0.72f, gw);
         guide_n = pt_safe_normalize(lerp(guide_n, pv.guide_normal, gw), -ray_in);
         guide_diff_alb = lerp(guide_diff_alb, pv.guide_albedo, gw);
+        diff_hitdist = lerp(diff_hitdist, 0.1f, gw);
       }
     }
 #endif
@@ -7605,7 +7685,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                    (nrd_local_d + d_res.env_diff + caustic_diff) * prim_vol_tr + prim_vol_insc) :
                                   psr_thp_out;
       aux.psr_throughput = float4(nrd_extra_diff,
-                                  pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
+                                  pt_relax_hitdist(diff_hitdist));
     }
   }
   else {
@@ -7750,6 +7830,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * independently of the user clamp, which applies to path contributions. */
   const float nrd_demod_limit = (is_unbiased_ref || (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u) ?
                                     0.0f : 256.0f;
+  /* Specular demodulation divides by tiny dielectric F0 (~0.05), amplifying isolated
+   * glossy hits 20x into 1px spikes that RELAX A-Trous rejects as sharp edges.
+   * Cap glossy demodulated specular smoothly by roughness while keeping mirrors HDR. */
+  const float nrd_spec_demod_limit =
+      (is_unbiased_ref || (pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u) ?
+          0.0f :
+          lerp(64.0f, 24.0f, smoothstep(0.06f, 0.35f, guide_r));
   float3 full_hdr = float3(0.0f);
   if (dlss_rr_mode) {
     const float dlss_exp_s = max(pt.pt_tuning_f.w, 1e-4f);
@@ -7772,9 +7859,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     else {
       const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
-      const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
-      float4 cur_d = float4(pt_linear_to_ycocg(diff_in), pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
-      float4 cur_s = float4(pt_linear_to_ycocg(spec_in), pt_reblur_norm_hitdist(spec_hitdist, guide_vz, guide_r));
+      const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_spec_demod_limit));
+      float4 cur_d = float4(diff_in, pt_relax_hitdist(diff_hitdist));
+      float4 cur_s = float4(spec_in, pt_relax_hitdist(spec_hitdist));
       out_diffuse_img[nrd_px] = lerp(out_diffuse_img[nrd_px], cur_d, sub_w);
       out_specular_img[nrd_px] = lerp(out_specular_img[nrd_px], cur_s, sub_w);
       float3 cur_dir = pt_clamp_fp16_preserving_hue(
@@ -7824,11 +7911,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
   }
   else {
     const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
-    const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
-    out_diffuse_img[nrd_px] = float4(
-        pt_linear_to_ycocg(diff_in), pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
-    out_specular_img[nrd_px] = float4(
-        pt_linear_to_ycocg(spec_in), pt_reblur_norm_hitdist(spec_hitdist, guide_vz, guide_r));
+    const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_spec_demod_limit));
+    out_diffuse_img[nrd_px] = float4(diff_in, pt_relax_hitdist(diff_hitdist));
+    out_specular_img[nrd_px] = float4(spec_in, pt_relax_hitdist(spec_hitdist));
     /* Keep raster depth for reconstruction even when glass, PSR or volumes
      * move the temporal guide to a different surface. Zero denotes a miss. */
     out_direct_img[px] = float4(

@@ -22,7 +22,7 @@
 #include "DRW_gpu_wrapper.hh"
 #include "DNA_image_types.h"
 #include "DNA_mesh_types.h"
-#include "GPU_dlss_rr.hh"
+#include "DNA_scene_types.h"
 #include "GPU_index_buffer.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_rt_pipeline.hh"
@@ -210,7 +210,7 @@ struct PathTracingHistory {
   uint64_t last_sharc_light_hash = 0;
   float prev_sharc_scale_eff = 1.0f;
   float prev_sharc_roughness = 0.35f;
-  bool prev_use_dlss_rr = false;
+  PathTracingEEVEE_DenoiserBackend prev_denoiser = PATHTRACING_EEVEE_DENOISER_NONE;
   bool prev_shared_lighting = false;
   bool prev_camera_alpha_peel = false;
   bool prev_filter_scatter_sun = false;
@@ -804,7 +804,11 @@ class PathTracingModule {
   float3 scene_bounds_max_ = float3(-1e30f);
   bool prev_use_sharc_ = false;
   bool taa_history_valid_ = false;
-  gpu::DlssRrStatus dlss_rr_status_ = gpu::DlssRrStatus::Unavailable;
+  PathTracingEEVEE_DenoiserBackend resolved_denoiser_ = PATHTRACING_EEVEE_DENOISER_NONE;
+  bool reconstruction_pending_ = false;
+  bool oidn3_runtime_failed_ = false;
+  int compile_done_ = 0;
+  int compile_total_ = 0;
   bool denoiser_inputs_pending_ = false;
   bool dlss_rr_runtime_failed_ = false;
   float debug_view_ = 0.0f;
@@ -912,10 +916,15 @@ class PathTracingModule {
 
   int2 trace_extent_get(const int2 &full_extent) const;
   void resolve_denoiser(bool preview = false);
-  bool use_dlss_rr_get() const
+  /** Full-resolution temporal reconstruction consumes combined HDR and separate albedos. */
+  bool use_reconstruction() const
   {
-    return enabled_ && dlss_rr_status_ == gpu::DlssRrStatus::Ready && !dlss_rr_runtime_failed_;
+    return enabled_ && (resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR ||
+                        resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_OIDN3);
   }
+  std::string compile_status_message() const;
+  bool wait_render_pipelines(RenderEngine *engine);
+  bool ensure_shadow_pipeline(bool wait_ready);
   bool use_shared_lighting() const;
   bool needs_gpu_froxel_volume() const;
   bool volume_object_rejected(const Object *ob) const
@@ -952,10 +961,11 @@ class PathTracingModule {
   ComputeShader trace_compute_shader();
   SerShader trace_ser_shader();
   bool request_viewport_pipelines();
+  bool poll_pipelines_ready(int *r_done = nullptr, int *r_total = nullptr);
   gpu::RTPipeline *trace_pipeline_get();
   bool use_camera_alpha_peel() const;
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
-  gpu::RTDispatchBindings trace_bindings(bool use_dlss_rr);
+  gpu::RTDispatchBindings trace_bindings(bool reconstruct);
   void resolve_components(draw::View &view, bool temporal, DeferredLayer &layer);
   void allocate_surfaces();
   void evaluate_surfaces(draw::View &view);
@@ -966,7 +976,6 @@ class PathTracingModule {
                                  int end,
                                  int depth = 0);
   void ensure_active_mat_textures();
-  void ensure_shadow_pipeline(bool wait_ready);
   void defer_sync(const draw::ObjectRef &ref, ReplayKind kind, int index = 0);
   void replay_sync();
   void begin_full_sync_state(uint64_t deg_update,

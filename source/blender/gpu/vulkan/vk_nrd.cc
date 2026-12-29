@@ -85,39 +85,43 @@ static nrd::Resource nrd_resource(Texture *texture)
   return resource;
 }
 
-static nrd::ReblurSettings make_reblur_settings(bool is_animation, int width, int height)
+static nrd::RelaxSettings make_relax_settings(bool is_animation, int width, int height)
 {
-  nrd::ReblurSettings settings = {};
-  settings.maxAccumulatedFrameNum = 31;
-  /* 视口交互优先响应速度（6 帧 / 1.5 sigma）；离线动画渲染优先时域稳态（10 帧 / 2.0 sigma），
-   * 避免单帧低频噪声随动画播放产生“沸腾闪烁（Temporal Boiling）”。 */
-  settings.maxFastAccumulatedFrameNum = is_animation ? 10 : 6;
-  settings.maxStabilizedFrameNum = 31;
-  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : 1.5f;
-  settings.minMaterialForDiffuse = 0.0f;
-  settings.minMaterialForSpecular = 0.0f;
-  settings.enableAntiFirefly = true;
-  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
-  /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
-  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
-  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
-  /* REBLUR expresses these radii in input pixels. Our resource always matches its
-   * rect, so NRD's dynamic-resolution scale is 1 even for a small trace buffer.
-   * Keep a similar footprint across viewport sizes and resolution presets. */
-  /* The offline sequence preset uses very few samples per frame. Preserve a wider
-   * history repair kernel on small frames to stabilize reflections. */
+  nrd::RelaxSettings settings = {};
+  settings.diffuseMaxAccumulatedFrameNum = is_animation ? 64 : 30;
+  settings.specularMaxAccumulatedFrameNum = is_animation ? 64 : 30;
+  settings.diffuseMaxFastAccumulatedFrameNum = is_animation ? 8 : 6;
+  settings.specularMaxFastAccumulatedFrameNum = is_animation ? 8 : 6;
+  /* In offline multi-sample renders, do not bake wide HistoryFix frames into Film. */
+  settings.historyFixFrameNum = is_animation ? 0 : 3;
   const float radius_scale = std::clamp(
-      float(std::min(width, height)) / 1080.0f, is_animation ? 0.25f : 0.125f, 1.0f);
-  settings.diffusePrepassBlurRadius = 28.0f * radius_scale;
-  settings.specularPrepassBlurRadius = 30.0f * radius_scale;
-  settings.maxBlurRadius *= radius_scale;
-  /* History repair samples a 5x5 kernel at half this stride on the first frame.
-   * Scale it with the other filters and keep the tap spacing integral. */
+      float(std::min(width, height)) / 1080.0f, 0.25f, 1.0f);
   settings.historyFixBasePixelStride = 2u * std::max(1u, uint32_t(7.0f * radius_scale + 0.5f));
   settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
-  /* Reject samples off the current tangent plane before newly exposed facets have
-   * enough temporal samples for REBLUR's normal rejection. */
-  settings.planeDistanceSensitivity = 0.005f;
+  /* Both diffuse and specular lobes are traced every frame without checkerboarding.
+   * Disabling diffuse pre-pass avoids smearing shadows and turning sparse GI samples into blobs. */
+  settings.diffusePrepassBlurRadius = 0.0f;
+  settings.specularPrepassBlurRadius = (is_animation ? 16.0f : 20.0f) * radius_scale;
+  settings.minHitDistanceWeight = 0.05f;
+  settings.diffusePhiLuminance = is_animation ? 2.0f : 2.5f;
+  settings.specularPhiLuminance = 2.0f;
+  settings.specularMinLuminanceWeight = 0.04f;
+  settings.lobeAngleFraction = 0.35f;
+  settings.roughnessFraction = 0.15f;
+  settings.atrousIterationNum = 5;
+  settings.depthThreshold = 0.003f;
+  settings.minMaterialForDiffuse = 0.0f;
+  settings.minMaterialForSpecular = 0.0f;
+  /* RELAX's RCRS anti-firefly clamps sparse valid GI hits in indoor/small-light scenes,
+   * dropping 20-30% of energy (ventana, corridor, gallery, luces). Match NRD's default (false). */
+  settings.enableAntiFirefly = false;
+  settings.enableRoughnessEdgeStopping = true;
+  settings.fastHistoryClampingSigmaScale = is_animation ? 2.5f : 2.0f;
+  settings.antilagSettings.accelerationAmount = is_animation ? 0.2f : 0.3f;
+  settings.antilagSettings.resetAmount = is_animation ? 0.3f : 0.5f;
+  /* Also relax variance-clamping sensitivity slightly so sparse indoor GI accumulates energy cleanly. */
+  settings.antilagSettings.spatialSigmaScale = 4.5f;
+  settings.antilagSettings.temporalSigmaScale = 0.75f;
   return settings;
 }
 
@@ -134,12 +138,12 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     state.initialized = false;
   }
 
-  state.denoiser_id = nrd::Identifier(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
+  state.denoiser_id = nrd::Identifier(nrd::Denoiser::RELAX_DIFFUSE_SPECULAR);
   state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
 
   nrd::DenoiserDesc denoiser_descs[2] = {};
   denoiser_descs[0].identifier = state.denoiser_id;
-  denoiser_descs[0].denoiser = nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
+  denoiser_descs[0].denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
   denoiser_descs[1].identifier = state.shadow_denoiser_id;
   denoiser_descs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
 
@@ -177,7 +181,7 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     return false;
   }
 
-  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation, width, height);
+  nrd::RelaxSettings settings = make_relax_settings(state.is_animation, width, height);
   state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
 
   state.sigma_settings = nrd::SigmaSettings{};
@@ -242,8 +246,8 @@ struct NrdFramePayload {
   NrdState *state = nullptr;
   nrd::CommonSettings common_settings = {};
   nrd::SigmaSettings sigma_settings = {};
-  bool update_reblur_settings = false;
-  nrd::ReblurSettings reblur_settings = {};
+  bool update_relax_settings = false;
+  nrd::RelaxSettings relax_settings = {};
   bool shadow_enabled = false;
   bool has_validation = false;
   nrd::Resource motion = {};
@@ -264,8 +268,8 @@ static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   NrdState &state = *payload->state;
 
   state.integration.NewFrame();
-  if (payload->update_reblur_settings) {
-    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->reblur_settings);
+  if (payload->update_relax_settings) {
+    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->relax_settings);
   }
   if (payload->shadow_enabled) {
     state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
@@ -345,8 +349,8 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   payload->state = state;
   if (state->is_animation != input.is_animation) {
     state->is_animation = input.is_animation;
-    payload->update_reblur_settings = true;
-    payload->reblur_settings = make_reblur_settings(input.is_animation, input.width, input.height);
+    payload->update_relax_settings = true;
+    payload->relax_settings = make_relax_settings(input.is_animation, input.width, input.height);
   }
   payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
                             input.shadow_output != nullptr;

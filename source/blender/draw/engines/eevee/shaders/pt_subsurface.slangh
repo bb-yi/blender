@@ -62,7 +62,8 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
                                   float anisotropy,
                                   bool legacy,
                                   float eps,
-                                  inout PtRng rng)
+                                  inout PtRng rng,
+                                  uint entry_prim_idx = 0xFFFFFFFFu)
 {
   PtDiffuseEvent result = {position, normal, geometric, color};
   if (any(isnan(color)) || any(isinf(color)) || any(isnan(radius)) || any(isinf(radius)) ||
@@ -75,14 +76,19 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     return result;
   }
   const float3 safe_radius = clamp(radius, float3(0.0f), float3(1.0e4f));
-  if (pt_max3(safe_radius) <= eps || pt_max3(color) <= 0.0f || instance_id >= pt.instance_count) {
+  const float min_pos_r = min(
+      safe_radius.x > 0.0f ? safe_radius.x : 1.0e4f,
+      min(safe_radius.y > 0.0f ? safe_radius.y : 1.0e4f,
+          safe_radius.z > 0.0f ? safe_radius.z : 1.0e4f));
+  const float walk_eps = clamp(min_pos_r * 0.1f, 1e-6f, min(eps, 2e-5f));
+  if (pt_max3(safe_radius) <= walk_eps || pt_max3(color) <= 0.0f || instance_id >= pt.instance_count) {
     return result;
   }
   const InstanceRecord inst = instance_buf[instance_id];
   const float3 albedo = saturate(color);
   float g = (isnan(anisotropy) || isinf(anisotropy)) ? 0.0f : clamp(anisotropy, -0.99f, 0.99f);
   float3 alpha;
-  float3 sigma = 1.0f / max(safe_radius, eps);
+  float3 sigma = 1.0f / max(safe_radius, walk_eps);
   if (legacy && g >= 0.0f) {
     alpha = pt_legacy_scatter_albedo(albedo, g);
     sigma /= 1.0f - g;
@@ -98,7 +104,7 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
   weight *= min(alpha / 0.2f, 1.0f);
   alpha = max(alpha, 0.2f);
   float3 dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -geometric);
-  float3 origin = position - geometric * eps;
+  float3 origin = position - geometric * walk_eps;
   result.color = float3(0.0f);
   /* Bound traversal cost for real-time shading. Russian roulette handles the long tail,
    * while an open mesh or a walk without an exit contributes no escaping energy. */
@@ -120,6 +126,11 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     while (q.Proceed()) {
       if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
           q.CandidateInstanceID() == instance_id) {
+        if (step == 0u && entry_prim_idx != 0xFFFFFFFFu &&
+            q.CandidatePrimitiveIndex() == entry_prim_idx &&
+            q.CandidateTriangleRayT() < walk_eps * 4.0f) {
+          continue;
+        }
         q.CommitNonOpaqueTriangleHit();
       }
     }

@@ -532,6 +532,7 @@ static constexpr std::array<TelemetryStageInfo, stage_count> telemetry_stage_inf
     {TelemetryStageId::PTTrace, "PT.Trace", "Main View/Deferred/Path Tracing/Trace"},
     {TelemetryStageId::PTRPTE, "PT.RPTE", "Main View/Deferred/Path Tracing/RPTE"},
     {TelemetryStageId::PTDenoiseDLSSRR, "PT.Denoise.DLSS_RR", "Main View/Deferred/Path Tracing/DLSS-RR"},
+    {TelemetryStageId::PTDenoiseOIDN3, "PT.Denoise.OIDN3", "Main View/Deferred/Path Tracing/OIDN3"},
     {TelemetryStageId::PTDenoiseNRD, "PT.Denoise.NRD", "Main View/Deferred/Path Tracing/NRD"},
     {TelemetryStageId::PTResolveComponents,
      "PT.ResolveComponents",
@@ -853,11 +854,13 @@ void TelemetryModule::frame_end()
   }
   snapshot_features();
   if (current_frame_.features.path_tracing && inst_.scene != nullptr) {
-    current_frame_.pt_spp = (inst_.path_tracing.realtime_1spp() ||
+    const int user_pt_spp = (inst_.path_tracing.realtime_1spp() ||
                              inst_.scene->eevee.pathtracing_debug_view != 0 ||
                              inst_.scene->eevee.pathtracing_samples_initialized == 0) ?
                                 1 :
                                 std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
+    current_frame_.pt_spp = (user_pt_spp > 1) ? user_pt_spp :
+                                                std::max(1, inst_.sampling.auto_pt_spp());
     if (Scene *orig_scene = DEG_get_original(inst_.scene);
         orig_scene != nullptr && orig_scene->runtime != nullptr)
     {
@@ -1655,6 +1658,7 @@ int TelemetryModule::gpu_begin(const TelemetryStageId stage)
             TelemetryStageId::PTTrace,
             TelemetryStageId::PTRPTE,
             TelemetryStageId::PTDenoiseDLSSRR,
+            TelemetryStageId::PTDenoiseOIDN3,
             TelemetryStageId::PTDenoiseNRD,
             TelemetryStageId::PTResolveComponents,
             TelemetryStageId::PTComposite,

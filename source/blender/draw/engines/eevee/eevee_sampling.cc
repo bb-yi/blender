@@ -8,6 +8,7 @@
  * Random number generator, contains persistent state and sample count logic.
  */
 
+#include "DNA_camera_types.h"
 #include "RNA_access.hh"
 
 #include "BKE_colortools.hh"
@@ -89,11 +90,52 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
                            scene_ref->eevee.motion_blur_steps :
                            1;
   discard_count_ = 0;
+  auto_pt_spp_ = 1;
   const bool sequence = inst_.path_tracing.sequence_render_active();
   if (sequence) {
     sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
   }
   sample_count_ = divide_ceil_u(sample_count_, motion_blur_steps_);
+
+  const Object *cam_ob = scene_ref != nullptr ? scene_ref->camera : nullptr;
+  const bool has_cam_dof = (cam_ob != nullptr && cam_ob->type == OB_CAMERA &&
+                            cam_ob->data != nullptr &&
+                            (id_cast<const blender::Camera *>(cam_ob->data)->dof.flag &
+                             CAM_DOF_ENABLED) != 0);
+  const bool dof_jitter_active = scene_ref != nullptr &&
+                                 ((scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER) != 0) &&
+                                 has_cam_dof;
+  const bool user_explicit_pt_spp = scene_ref != nullptr &&
+                                    scene_ref->eevee.pathtracing_samples_initialized != 0 &&
+                                    scene_ref->eevee.pathtracing_samples_per_pixel > 1;
+  const int pt_channels = (scene_ref != nullptr &&
+                           scene_ref->eevee.pathtracing_channels_initialized != 0) ?
+                              scene_ref->eevee.pathtracing_channels :
+                              15;
+  const int pt_denoiser_pref = (scene_ref != nullptr &&
+                                scene_ref->eevee.pathtracing_feature_initialized != 0) ?
+                                   scene_ref->eevee.pathtracing_denoiser_backend :
+                                   PATHTRACING_EEVEE_DENOISER_AUTO;
+  const bool pt_denoise_on = (pt_channels & PATHTRACING_EEVEE_CHANNEL_DENOISE) != 0 &&
+                             pt_denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE &&
+                             std::getenv("EEVEE_PT_NO_NRD") == nullptr &&
+                             !inst_.path_tracing.sequence_unbiased_final();
+  if (pt_enabled && !inst_.is_viewport() && !sequence && motion_blur_steps_ == 1 &&
+      scene_ref != nullptr && pt_denoise_on &&
+      scene_ref->eevee.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
+      scene_ref->eevee.pathtracing_debug_view == 0 && !inst_.path_tracing.realtime_1spp() &&
+      !user_explicit_pt_spp)
+  {
+    if (sample_count_ >= 32) {
+      auto_pt_spp_ = dof_jitter_active ? 2 : 4;
+    }
+    else if (sample_count_ >= 16 && !dof_jitter_active) {
+      auto_pt_spp_ = 2;
+    }
+    if (auto_pt_spp_ > 1) {
+      sample_count_ = divide_ceil_u(sample_count_, uint64_t(auto_pt_spp_));
+    }
+  }
 
   if (scene_ref != nullptr && (scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER)) {
     if (sample_count_ == infinite_sample_count_) {
@@ -169,6 +211,7 @@ void Sampling::init(const Object &probe_object)
 
   sample_count_ = max_ii(1, lightprobe.grid_bake_samples);
   discard_count_ = 0;
+  auto_pt_spp_ = 1;
   sample_ = 0;
   start_render_time_ = BLI_time_now_seconds();
 }

@@ -719,12 +719,6 @@ void RayTraceModule::render_hardware_shadows(View &view,
                                          !inst_.is_viewport_image_render;
     const bool nav_throttle = is_interactive_viewport &&
                               (inst_.is_navigating || inst_.is_transforming);
-    if (prev_hwrt_nav_throttled_ && !nav_throttle && !hit) {
-      inst_.sampling.reset();
-    }
-    if (!hit) {
-      prev_hwrt_nav_throttled_ = nav_throttle;
-    }
     const int sample_count = nav_throttle ? 1 :
                                             clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
     const bool success = inst_.path_tracing.render_hardware_shadows(
@@ -756,6 +750,17 @@ void RayTraceModule::render_hardware_shadows(View &view,
     }
     return;
   }
+}
+
+bool RayTraceModule::consume_hardware_nav_throttle_reset()
+{
+  const bool is_interactive_viewport = inst_.is_viewport() && !inst_.is_image_render &&
+                                       !inst_.is_viewport_image_render;
+  const bool nav_throttle = is_interactive_viewport && use_hardware_shadows() &&
+                            (inst_.is_navigating || inst_.is_transforming);
+  const bool reset = prev_hwrt_nav_throttled_ && !nav_throttle;
+  prev_hwrt_nav_throttled_ = nav_throttle;
+  return reset;
 }
 
 }  // namespace blender::eevee

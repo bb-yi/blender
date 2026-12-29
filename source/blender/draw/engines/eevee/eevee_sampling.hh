@@ -50,6 +50,8 @@ class Sampling {
   uint64_t dof_sample_count_ = 1;
   /** Motion blur steps. */
   uint64_t motion_blur_steps_ = 1;
+  /** Automatic offline PT sub-samples per denoised Film frame (1 when unused). */
+  int auto_pt_spp_ = 1;
   /** Increases if the view and the scene is static. Does increase sequentially. */
   int64_t viewport_sample_ = 0;
   /** Tag to reset sampling for the next sample. */
@@ -133,6 +135,11 @@ class Sampling {
   bool has_multiple_shutter_steps() const
   {
     return motion_blur_steps_ > 1;
+  }
+
+  int auto_pt_spp() const
+  {
+    return auto_pt_spp_;
   }
 
   void set_discard_count(uint64_t count)

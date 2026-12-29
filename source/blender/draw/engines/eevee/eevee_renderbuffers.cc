@@ -205,7 +205,8 @@ int RenderBuffers::acquire(int2 extent)
 
   const bool pt_on = inst_.path_tracing.enabled();
   const int2 nrd_extent = pt_on ? inst_.path_tracing.trace_extent_get(extent) : int2(1);
-  const int2 pt_output_extent = pt_on && inst_.path_tracing.use_dlss_rr_get() ? extent : nrd_extent;
+  const int2 pt_output_extent = pt_on && inst_.path_tracing.use_reconstruction() ? extent :
+                                                                                   nrd_extent;
   nrd_normal_roughness_tx.acquire_2d(
       nrd_extent, nrd_normal_roughness_format, usage_attachment_read_write);
   dlss_normal_roughness_tx.acquire_2d(

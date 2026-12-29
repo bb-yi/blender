@@ -70,9 +70,7 @@ void RayTraceModule::init()
   /* Always initialize thickness, for the ray-cast node. */
   data_.thickness = ray_tracing_options_.screen_trace_thickness;
 
-  tracing_method_ = inst_.path_tracing.pipeline_pending() ?
-                        RAYTRACE_EEVEE_METHOD_SCREEN :
-                        RaytraceEEVEE_Method(sce_eevee.ray_tracing_method);
+  tracing_method_ = RaytraceEEVEE_Method(sce_eevee.ray_tracing_method);
   const bool pt = inst_.path_tracing.enabled();
   const bool realtime_shadows = ELEM(tracing_method_,
                                      RAYTRACE_EEVEE_METHOD_SCREEN,
@@ -149,7 +147,7 @@ void RayTraceModule::sync()
   forward_material_replay_ = false;
   Texture &depth_tx = inst_.render_buffers.depth_tx;
 
-  if (!use_raytracing_) {
+  if (!use_raytracing_ || inst_.path_tracing.enabled() || inst_.path_tracing.pipeline_pending()) {
     /* Do not request raytracing shaders if not needed. */
     return;
   }

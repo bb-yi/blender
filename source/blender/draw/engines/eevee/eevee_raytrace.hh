@@ -360,6 +360,7 @@ class RayTraceModule {
   }
   bool material_hardware_shadows_supported() const;
   void resolve_shadow_backend();
+  bool consume_hardware_nav_throttle_reset();
   void add_shadow_shell_geometry(GPUMaterial *material, gpu::Batch *batch,
                                  gpu::VertBuf *positions, ResourceHandle handle);
   template<typename Pass>

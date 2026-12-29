@@ -1532,6 +1532,10 @@ void view3d_draw_region_info(const bContext *C, ARegion *region)
     }
   }
 
+  /* If in Quad-view only draw on the top-left region. */
+  const bool region_ok = (region->alignment != RGN_ALIGN_QSPLIT ||
+                          region->runtime->quadview_index == bke::ARegionQuadviewIndex::TopLeft);
+
   if ((v3d->flag2 & V3D_HIDE_OVERLAYS) == 0) {
     int xoffset = rect->xmin + (0.5f * U.widget_unit);
     int yoffset = rect->ymax - (0.1f * U.widget_unit);
@@ -1548,10 +1552,6 @@ void view3d_draw_region_info(const bContext *C, ARegion *region)
     BLF_enable(font_id, BLF_SHADOW);
     BLF_shadow_offset(font_id, 0, 0);
     BLF_shadow(font_id, FontShadowType::Outline, shadow_color);
-
-    /* If in Quad-view only draw on the top-left region. */
-    bool region_ok = (region->alignment != RGN_ALIGN_QSPLIT ||
-                      region->runtime->quadview_index == bke::ARegionQuadviewIndex::TopLeft);
 
     if ((v3d->overlay.flag & V3D_OVERLAY_HIDE_TEXT) == 0) {
       if ((U.uiflag & USER_SHOW_FPS) && ED_screen_animation_no_scrub(wm) && region_ok) {
@@ -1573,10 +1573,10 @@ void view3d_draw_region_info(const bContext *C, ARegion *region)
         /* draw below the viewport name */
         draw_grid_unit_name(scene, region, v3d, xoffset, &yoffset);
       }
+    }
 
-      if (region_ok) {
-        DRW_draw_region_engine_info(xoffset, &yoffset, VIEW3D_OVERLAY_LINEHEIGHT);
-      }
+    if (region_ok) {
+      DRW_draw_region_engine_info(xoffset, &yoffset, VIEW3D_OVERLAY_LINEHEIGHT);
     }
 
     if (v3d->overlay.flag & V3D_OVERLAY_PERFORMANCE && region_ok) {
@@ -1593,6 +1593,30 @@ void view3d_draw_region_info(const bContext *C, ARegion *region)
     /* Set the size back to the default hard-coded size. Otherwise anyone drawing after this,
      * without setting explicit size, will draw with widget size. That is probably ideal,
      * but size should be set at the calling site not just carried over from here. */
+    BLF_default_size(UI_DEFAULT_TEXT_POINTS);
+    BLF_disable(font_id, BLF_SHADOW);
+  }
+  else if (region_ok) {
+    /* Still draw engine compile/error status (no-op when info is empty) even when overlays are
+     * hidden so cold PT shader/pipeline compilation is visible. */
+    int xoffset = rect->xmin + (0.5f * U.widget_unit);
+    int yoffset = rect->ymax - (0.1f * U.widget_unit);
+
+    const uiFontStyle *fstyle = UI_FSTYLE_WIDGET;
+    ui::fontstyle_set(fstyle);
+    BLF_default_size(fstyle->points);
+    BLF_set_default();
+
+    const int font_id = BLF_default();
+    float text_color[4], shadow_color[4];
+    ED_view3d_text_colors_get(scene, v3d, text_color, shadow_color);
+    BLF_color4fv(font_id, text_color);
+    BLF_enable(font_id, BLF_SHADOW);
+    BLF_shadow_offset(font_id, 0, 0);
+    BLF_shadow(font_id, FontShadowType::Outline, shadow_color);
+
+    DRW_draw_region_engine_info(xoffset, &yoffset, VIEW3D_OVERLAY_LINEHEIGHT);
+
     BLF_default_size(UI_DEFAULT_TEXT_POINTS);
     BLF_disable(font_id, BLF_SHADOW);
   }
