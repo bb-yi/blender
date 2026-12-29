@@ -476,7 +476,7 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
             sub = col.column(align=True)
             sub.active = not is_ref
             sub.prop(props, "pathtracing_denoiser_backend", text="Denoiser")
-            if not is_ref and props.pathtracing_denoiser_backend == 'AUTO':
+            if not is_ref and props.pathtracing_denoiser_backend in {'AUTO', 'OIDN3'}:
                 info = sub.row(align=True)
                 info.enabled = False
                 split = info.split(factor=0.4, align=True)

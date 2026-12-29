@@ -98,6 +98,9 @@ if(WITH_VULKAN_BACKEND)
   )
 
   add_definitions(-DWITH_VULKAN_BACKEND)
+  if(WITH_OIDN3_VULKAN)
+    add_definitions(-DWITH_OIDN3_VULKAN)
+  endif()
 endif()
 
 if(WITH_GHOST_DEBUG)

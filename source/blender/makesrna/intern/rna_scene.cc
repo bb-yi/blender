@@ -1958,6 +1958,13 @@ static std::string rna_SceneEEVEE_performance_string(
         if (scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
           return "DLSS-RR (Pending)";
         }
+        if (scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_OIDN3) {
+#  ifdef WITH_OIDN3_VULKAN
+          return "OIDN3 (Pending)";
+#  else
+          return "NRD (Pending)";
+#  endif
+        }
       }
       /* Reading telemetry must not initialize a GPU backend. Only the renderer
        * knows if the current frame needs separate lighting components. */
@@ -2174,6 +2181,18 @@ static int rna_SceneEEVEE_pt_active_res_scale_length(PointerRNA *ptr)
   return rna_SceneEEVEE_performance_string_length(
       ptr, SceneEEVEEPerformanceString::PtActiveResScale);
 }
+
+#  ifndef WITH_OIDN3_VULKAN
+static int rna_SceneEEVEE_pathtracing_denoiser_backend_get(PointerRNA *ptr)
+{
+  /* Show the fallback for files created with the experimental build.
+   * Preserve the saved choice until the user edits it. */
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  const int backend = eevee->pathtracing_denoiser_backend;
+  return backend == PATHTRACING_EEVEE_DENOISER_OIDN3 ? PATHTRACING_EEVEE_DENOISER_NRD_SH :
+                                                       backend;
+}
+#  endif
 
 static int rna_SceneEEVEE_pathtracing_viewport_samples_get(PointerRNA *ptr)
 {
@@ -10584,7 +10603,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "pathtracing_use_denoise", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(
       prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DENOISE);
-  RNA_def_property_ui_text(prop, "Denoise", "Enable real-time denoising (DLSS-RR or NRD)");
+  RNA_def_property_ui_text(prop, "Denoise", "Enable real-time path tracing denoising");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
@@ -10656,6 +10675,14 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   static const EnumPropertyItem pathtracing_denoiser_backend_items[] = {
       {PATHTRACING_EEVEE_DENOISER_AUTO, "AUTO", 0, "Auto", "Share NRD with separate lighting passes, otherwise prefer DLSS-RR when available"},
       {PATHTRACING_EEVEE_DENOISER_DLSS_RR, "DLSS_RR", 0, "DLSS Ray Reconstruction", "Reconstruct Combined with DLSS-RR and filter separate lighting passes independently"},
+#  ifdef WITH_OIDN3_VULKAN
+      {PATHTRACING_EEVEE_DENOISER_OIDN3,
+       "OIDN3",
+       0,
+       "Open Image Denoise 3 (Experimental)",
+       "Reconstruct Combined with the Vulkan temporal filter and filter separate lighting "
+       "passes independently. Uses NRD if unavailable"},
+#  endif
       {PATHTRACING_EEVEE_DENOISER_NRD_SH, "NRD_SH", 0, "NRD", "NVIDIA Real-Time Denoisers"},
       {PATHTRACING_EEVEE_DENOISER_NONE, "NONE", 0, "Off", "No denoiser"},
       {0, nullptr, 0, nullptr, nullptr},
@@ -10663,6 +10690,10 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "pathtracing_denoiser_backend", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_denoiser_backend");
   RNA_def_property_enum_items(prop, pathtracing_denoiser_backend_items);
+#  ifndef WITH_OIDN3_VULKAN
+  RNA_def_property_enum_funcs(
+      prop, "rna_SceneEEVEE_pathtracing_denoiser_backend_get", nullptr, nullptr);
+#  endif
   RNA_def_property_ui_text(prop, "Denoiser", "Real-time denoising backend");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
@@ -10694,7 +10725,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                                 "rna_SceneEEVEE_pt_active_denoiser_backend_length",
                                 nullptr);
   RNA_def_property_clear_flag(prop, PROP_IDPROPERTY | PROP_EDITABLE);
-  RNA_def_property_ui_text(prop, "Active Denoiser", "Resolved path tracing denoiser for Auto mode");
+  RNA_def_property_ui_text(prop, "Active Denoiser", "Active path tracing denoiser");
 
   prop = RNA_def_property(srna, "pathtracing_active_res_scale", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop,

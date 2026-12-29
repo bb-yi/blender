@@ -232,6 +232,7 @@ class VKDevice : public NonCopyable {
    * Both fields are protected by orphaned_data.mutex_get().
    */
   TimelineValue timeline_value_ = 0;
+  TimelineValue recording_timeline_ = 0;
   bool has_pending_render_graphs_ = false;
   std::atomic<TimelineValue> queue_submitted_timeline_ = 0;
   std::mutex queue_submitted_mutex_;
@@ -470,6 +471,12 @@ class VKDevice : public NonCopyable {
   std::mutex &queue_mutex_get()
   {
     return *queue_mutex_;
+  }
+
+  /** Valid only on the submission thread while recording external commands. */
+  TimelineValue recording_timeline() const
+  {
+    return recording_timeline_;
   }
   VkSemaphore timeline_semaphore_get() const
   {

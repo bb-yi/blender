@@ -60,8 +60,6 @@ VKImageView::VKImageView(VKImageView &&other) : info(other.info)
 {
   vk_image_view_ = other.vk_image_view_;
   other.vk_image_view_ = VK_NULL_HANDLE;
-  vk_format_ = other.vk_format_;
-  other.vk_format_ = VK_FORMAT_UNDEFINED;
 }
 
 }  // namespace blender::gpu

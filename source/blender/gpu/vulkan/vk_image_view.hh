@@ -45,7 +45,6 @@ struct VKImageViewInfo {
 
 class VKImageView : NonCopyable {
   VkImageView vk_image_view_ = VK_NULL_HANDLE;
-  VkFormat vk_format_ = VK_FORMAT_UNDEFINED;
 
  public:
   const VKImageViewInfo info;
@@ -62,7 +61,7 @@ class VKImageView : NonCopyable {
 
   VkFormat vk_format() const
   {
-    return vk_format_;
+    return info.vk_format;
   }
 };
 

@@ -22,6 +22,7 @@ struct VKRTDispatchData {
 struct VKRTDispatchCreateInfo : NonCopyable {
   VKRTDispatchData rt_node = {};
   const VKResourceAccessInfo &resources;
+  bool read_only_inputs = false;
   VKRTDispatchCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
 };
 
@@ -42,6 +43,13 @@ class VKRTDispatchNode : public VKNodeInfo<VKNodeType::RT_DISPATCH,
                    const CreateInfo &create_info) override
   {
     create_info.resources.build_links(resources, links);
+    if (create_info.read_only_inputs) {
+      for (VKRenderGraphImage &image : links.images) {
+        if (image.vk_access_flags == VK_ACCESS_SHADER_READ_BIT) {
+          image.vk_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+      }
+    }
   }
 
   void build_commands(VKCommandBufferInterface &command_buffer,

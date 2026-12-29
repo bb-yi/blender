@@ -173574,3 +173574,15 @@ msgstr "命中缓存"
 
 msgid "Viewport: Enable Profiler and redraw a 3D Viewport to capture real timings."
 msgstr "视图：请启用性能分析器并重绘 3D 视图以采集实测耗时。"
+
+msgid "Open Image Denoise 3 (Experimental)"
+msgstr "Open Image Denoise 3（实验性）"
+
+msgid "Reconstruct Combined with the Vulkan temporal filter and filter separate lighting passes independently. Uses NRD if unavailable"
+msgstr "使用 Vulkan 时域滤波器重建合成图像，并单独过滤各光照通道；不可用时回退到 NRD"
+
+msgid "Active path tracing denoiser"
+msgstr "当前启用的路径追踪降噪器"
+
+msgid "Enable real-time path tracing denoising"
+msgstr "启用实时路径追踪降噪"

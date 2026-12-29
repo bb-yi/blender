@@ -300,6 +300,7 @@ set(VULKAN_SRC
   vulkan/vk_device_submission.cc
   vulkan/vk_dlss_rr.cc
   vulkan/vk_nrd.cc
+  vulkan/vk_oidn3.cc
   vulkan/vk_fence.cc
   vulkan/vk_framebuffer.cc
   vulkan/vk_image_view.cc
@@ -531,6 +532,68 @@ if(WITH_VULKAN_BACKEND)
   set(EEVEE_PT_SDK_DIR "${CMAKE_SOURCE_DIR}/../../third_party/eevee-pt" CACHE PATH
     "Directory containing EEVEE PT denoiser SDKs")
   set(EEVEE_PT_NRD_ROOT "${EEVEE_PT_SDK_DIR}/NRD-4.18.0")
+  if(WITH_OIDN3_VULKAN)
+    set(OIDN3_VULKAN_ROOT "" CACHE PATH "Install prefix of the Vulkan-only BlenderOIDN3 SDK")
+    if(OIDN3_VULKAN_ROOT STREQUAL "")
+      get_filename_component(_oidn3_default_root "${EEVEE_PT_SDK_DIR}/oidn3-sdk" ABSOLUTE)
+      if(EXISTS "${_oidn3_default_root}/bin/BlenderOIDN3.dll")
+        set(OIDN3_VULKAN_ROOT "${_oidn3_default_root}")
+      endif()
+      unset(_oidn3_default_root)
+    endif()
+    if(NOT IS_ABSOLUTE "${OIDN3_VULKAN_ROOT}")
+      message(FATAL_ERROR "Set OIDN3_VULKAN_ROOT to an absolute OIDN 3 install prefix")
+    endif()
+    # bf_gpu also consumes the OpenImageDenoise 2 include directory. Keep the C declarations
+    # under a distinct path, without changing any other target's include or link search order.
+    foreach(_header IN ITEMS config.h oidn.h)
+      configure_file(
+        "${OIDN3_VULKAN_ROOT}/include/OpenImageDenoise/${_header}"
+        "${CMAKE_CURRENT_BINARY_DIR}/oidn3/${_header}"
+        COPYONLY
+      )
+    endforeach()
+    set(_oidn3_dlls "")
+    foreach(_module IN ITEMS BlenderOIDN3 BlenderOIDN3_core BlenderOIDN3_device_vulkan)
+      set(_dll "${OIDN3_VULKAN_ROOT}/bin/${_module}.dll")
+      if(NOT EXISTS "${_dll}")
+        message(FATAL_ERROR "Missing ${_dll}. Build OIDN 3 with -DOIDN_LIBRARY_NAME=BlenderOIDN3")
+      endif()
+      if(NOT _module STREQUAL "BlenderOIDN3_core")
+        # Renaming the original DLLs would still import the Cycles copy of the core library.
+        file(STRINGS "${_dll}" _core_import REGEX "^BlenderOIDN3_core[.]dll$" LIMIT_COUNT 1)
+        if(NOT _core_import)
+          message(FATAL_ERROR "${_dll} must be linked against BlenderOIDN3_core.dll")
+        endif()
+        unset(_core_import)
+      endif()
+      list(APPEND _oidn3_dlls "${_dll}")
+    endforeach()
+    install(FILES ${_oidn3_dlls} DESTINATION "blender.shared/oidn3")
+    unset(_oidn3_dlls)
+    unset(_dll)
+    set(_oidn3_notices "")
+    foreach(_notice IN ITEMS
+      LICENSE.txt
+      third-party-programs.txt
+      third-party-programs-DPCPP.txt
+      third-party-programs-oneTBB.txt
+    )
+      set(_notice_file "${OIDN3_VULKAN_ROOT}/share/doc/OpenImageDenoise/${_notice}")
+      if(EXISTS "${_notice_file}")
+        list(APPEND _oidn3_notices "${_notice_file}")
+      endif()
+    endforeach()
+    if(_oidn3_notices)
+      install(FILES ${_oidn3_notices} DESTINATION "blender.shared/oidn3")
+    endif()
+    unset(_oidn3_notices)
+    unset(_notice_file)
+    list(APPEND SRC
+      vulkan/vk_oidn3_api.cc
+      vulkan/vk_oidn3_api.hh
+    )
+  endif()
   set(_nrd_bin "${EEVEE_PT_NRD_ROOT}/_Bin/Release")
   if(WIN32 AND EXISTS "${_nrd_bin}/NRD.lib" AND EXISTS "${_nrd_bin}/NRI.lib")
     list(APPEND INC_SYS
@@ -995,6 +1058,9 @@ endif()
 
 blender_add_lib(bf_gpu "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::gpu ALIAS bf_gpu)
+if(WITH_OIDN3_VULKAN)
+  target_compile_definitions(bf_gpu PRIVATE WITH_OIDN3_VULKAN)
+endif()
 target_link_libraries(bf_gpu PUBLIC
   bf_compositor_shaders
   bf_draw_shaders

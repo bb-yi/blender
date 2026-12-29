@@ -385,7 +385,9 @@ void VKDevice::submission_runner(VKDevice *device)
         std::scoped_lock lock_resources(device->resources.mutex);
         command_builder.build_nodes(*render_graph, *command_buffer, node_handles);
       }
+      device->recording_timeline_ = submit_task->timeline;
       command_builder.record_commands(*render_graph, *command_buffer, node_handles);
+      device->recording_timeline_ = 0;
       num_nodes += node_handles.size();
     }
 

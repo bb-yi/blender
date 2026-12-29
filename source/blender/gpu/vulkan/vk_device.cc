@@ -116,6 +116,7 @@ void VKDevice::deinit()
   /* Release HWRT command buffers, pipelines and denoiser resources while the device and
    * allocator are still valid. The submission thread has finished using their outputs. */
   dlss_rr_shutdown();
+  oidn3_shutdown();
   nrd_shutdown();
 
   dummy_buffer.free();

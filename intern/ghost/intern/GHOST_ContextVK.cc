@@ -402,6 +402,11 @@ struct GHOST_InstanceVK {
 
   bool create_instance(uint32_t vulkan_api_version)
   {
+#ifdef WITH_OIDN3_VULKAN
+    /* The denoiser uses SPIR-V 1.5 and core buffer device addresses. This declares the
+     * application target. Devices below 1.2 can still run without the denoiser. */
+    vulkan_api_version = std::max(vulkan_api_version, VK_API_VERSION_1_2);
+#endif
     VkApplicationInfo vk_application_info = {VK_STRUCTURE_TYPE_APPLICATION_INFO,
                                              nullptr,
                                              "Blender",

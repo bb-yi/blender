@@ -35,4 +35,10 @@ bool dlss_rr_denoise(const DlssRrInput &input);
 void dlss_rr_destroy_viewport(const void *viewport_id);
 void dlss_rr_shutdown();
 
+/** Experimental temporal reconstruction with the same guide layout as RR. */
+DlssRrStatus oidn3_request(bool wait);
+bool oidn3_denoise(const DlssRrInput &input);
+void oidn3_destroy_viewport(const void *viewport_id);
+void oidn3_shutdown();
+
 }  // namespace blender::gpu

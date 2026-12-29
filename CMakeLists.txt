@@ -313,6 +313,9 @@ option(WITH_OPENIMAGEDENOISE "Enable OpenImageDenoise (Cycles denoiser and the c
 
 option(WITH_DLSS "Enable NVIDIA DLSS Ray Reconstruction support" OFF)
 
+option(WITH_OIDN3_VULKAN "Enable experimental OIDN 3 temporal reconstruction for EEVEE on Windows" OFF)
+mark_as_advanced(WITH_OIDN3_VULKAN)
+
 option(WITH_OPENSUBDIV "Enable OpenSubdiv for surface subdivision" ON)
 
 option(WITH_POTRACE "Enable features relying on Potrace" ON)
@@ -1599,6 +1602,10 @@ endif()
 # -----------------------------------------------------------------------------
 # Common Checks for Compatible Options
 
+if(WITH_OIDN3_VULKAN AND (NOT WIN32 OR NOT WITH_VULKAN_BACKEND OR WITH_PYTHON_MODULE))
+  message(FATAL_ERROR "WITH_OIDN3_VULKAN requires the Windows Blender executable with Vulkan")
+endif()
+
 # Add the default compiler SIMD flags if enabled
 #
 if(WITH_COMPILER_SIMD)
@@ -2579,6 +2586,7 @@ if(FIRST_RUN)
   info_cfg_option(WITH_MANIFOLD)
   info_cfg_option(WITH_MATERIALX)
   info_cfg_option(WITH_OPENIMAGEDENOISE)
+  info_cfg_option(WITH_OIDN3_VULKAN)
   info_cfg_option(WITH_OPENSUBDIV)
   info_cfg_option(WITH_OPENTIMELINEIO)
   info_cfg_option(WITH_OPENVDB)
