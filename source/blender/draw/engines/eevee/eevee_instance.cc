@@ -128,6 +128,32 @@ void Instance::init()
               scene, depsgraph, v3d, rv3d, size[0], size[1], &border, nullptr))
       {
         BLI_rcti_rctf_copy_floor(&rect, &border);
+        /* Without a render border BKE only crops the camera for opaque passepartout.
+         * A clipped camera pan otherwise resizes every NRD texture and pipeline per pixel.
+         * Pad into the masked region in bounded steps, keeping the visible projection. */
+        const SceneEEVEE &settings = scene->eevee;
+        if (camera && !(scene->r.mode & R_BORDER) && rv3d->camroll == 0.0f &&
+            (settings.flag & SCE_EEVEE_SSR_ENABLED) &&
+            settings.ray_tracing_method == RAYTRACE_EEVEE_METHOD_PATH_TRACING &&
+            settings.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_NRD_SH &&
+            (settings.pathtracing_channels & PATHTRACING_EEVEE_CHANNEL_DENOISE))
+        {
+          auto pad_clipped_axis = [](int &lo, int &hi, const int limit, const float span) {
+            if ((lo >= 0 && hi <= limit) || hi <= 0 || lo >= limit) {
+              return;
+            }
+            constexpr int tile = 64;
+            const int visible = std::min(hi, limit) - std::max(lo, 0);
+            /* Floor of the two moving endpoints can differ by a pixel between frames.
+             * Count tiles from the entire camera frame, not from the clipped edge. */
+            const int full = std::max(visible, int(std::min(float(limit), std::ceil(span))));
+            const int padded = full - ((full - visible) / tile) * tile;
+            lo = std::clamp(lo, 0, limit - padded);
+            hi = lo + padded;
+          };
+          pad_clipped_axis(rect.xmin, rect.xmax, size.x, BLI_rctf_size_x(&border));
+          pad_clipped_axis(rect.ymin, rect.ymax, size.y, BLI_rctf_size_y(&border));
+        }
       }
     }
     /* Clamp it to the viewport area. */
