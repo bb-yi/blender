@@ -25,7 +25,7 @@ static CLG_LogRef LOG = {"blender.gpu"};
 namespace blender::gpu {
 
 /* Publish a handle only after allocation, creation and device-address lookup have succeeded.
- * The caller owns the backing buffer even when creation fails. */
+ * Release the backing buffer if creation fails. */
 static bool create_acceleration_structure(VKBuffer &buffer,
                                           const VkDeviceSize size,
                                           const VkAccelerationStructureTypeKHR type,
@@ -34,6 +34,7 @@ static bool create_acceleration_structure(VKBuffer &buffer,
                                           VkDeviceAddress &r_address)
 {
   VKDevice &device = VKBackend::get().device;
+  const char *kind = type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ? "TLAS" : "BLAS";
   if (!buffer.create(size,
                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -43,7 +44,7 @@ static bool create_acceleration_structure(VKBuffer &buffer,
                      false,
                      name))
   {
-    CLOG_ERROR(&LOG, "Failed to allocate acceleration structure storage for %s", name);
+    CLOG_ERROR(&LOG, "Could not allocate %s storage.", kind);
     return false;
   }
   VkAccelerationStructureCreateInfoKHR info = {
@@ -56,7 +57,8 @@ static bool create_acceleration_structure(VKBuffer &buffer,
           device.vk_handle(), &info, nullptr, &handle) != VK_SUCCESS ||
       handle == VK_NULL_HANDLE)
   {
-    CLOG_ERROR(&LOG, "Failed to create acceleration structure for %s", name);
+    buffer.free();
+    CLOG_ERROR(&LOG, "Could not create %s.", kind);
     return false;
   }
   VkAccelerationStructureDeviceAddressInfoKHR address_info = {
@@ -65,7 +67,8 @@ static bool create_acceleration_structure(VKBuffer &buffer,
       device.vk_handle(), &address_info);
   if (address == 0) {
     VKDiscardPool::discard_pool_get().discard_acceleration_structure(handle);
-    CLOG_ERROR(&LOG, "Missing acceleration structure address for %s", name);
+    buffer.free();
+    CLOG_ERROR(&LOG, "Could not get %s device address.", kind);
     return false;
   }
   debug::object_label(handle, name);
@@ -98,7 +101,9 @@ static bool enqueue_acceleration_structure_build(
                    properties.minAccelerationStructureScratchOffsetAlignment);
   }
   if (!scratch.is_allocated() || scratch.device_address_get() == 0) {
-    CLOG_ERROR(&LOG, "Failed to allocate acceleration structure scratch for %s", name);
+    CLOG_ERROR(&LOG,
+               "Could not allocate acceleration structure scratch buffer (%s).",
+               name ? name : "unnamed");
     return false;
   }
   info.node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
@@ -269,7 +274,7 @@ bool VKTopLevelAS::build()
   }
 
   if (!instances_buffer_.is_allocated() || instances_buffer_.device_address_get() == 0) {
-    CLOG_ERROR(&LOG, "Failed to allocate TLAS instance storage for %s", name_get());
+    CLOG_ERROR(&LOG, "Could not allocate TLAS instance data.");
     return false;
   }
 
@@ -288,11 +293,12 @@ bool VKTopLevelAS::build()
       VKStagingBuffer staging_buffer(instances_buffer_, VKStagingBuffer::Direction::HostToDevice);
       VKBuffer &buffer = staging_buffer.host_buffer_get();
       if (buffer.is_allocated() && buffer.is_mapped()) {
-        staging_buffer.host_buffer_get().update_immediately(instances_.data());
+        buffer.update_immediately(instances_.data());
+        buffer.flush_mapped_memory();
         staging_buffer.copy_to_device(context);
       }
       else {
-        CLOG_ERROR(&LOG, "Failed to stage TLAS instances for %s", name_get());
+        CLOG_ERROR(&LOG, "Could not stage TLAS instance data.");
         return false;
       }
     }
@@ -647,6 +653,10 @@ bool VKBottomLevelAS::build()
           vk_acceleration_structure_build_sizes_info.buildScratchSize,
           name_get()))
   {
+    VKDiscardPool::discard_pool_get().discard_acceleration_structure(vk_acceleration_structure_);
+    vk_acceleration_structure_ = VK_NULL_HANDLE;
+    vk_device_address_ = 0;
+    buffer_->free();
     return false;
   }
   /* A pending Workbench TLAS still holds the BLAS pointer if extraction fails. */

@@ -7,6 +7,7 @@
 
 #include "BLI_time.hh"
 
+#include "GPU_context.hh"
 #include "GPU_dlss_rr.hh"
 #include "vk_backend.hh"
 #include "vk_context.hh"
@@ -52,16 +53,6 @@ static void ngx_init(void *data)
    * Feature creation and evaluation stay on the command recording thread. */
   VKBackend &backend = *static_cast<VKBackend *>(data);
   VKDevice &device = backend.device;
-  /* The recorder must be able to produce an image even if NGX fails after submission. */
-  VkFormatProperties properties = {};
-  vkGetPhysicalDeviceFormatProperties(
-      device.physical_device_get(), VK_FORMAT_R16G16B16A16_SFLOAT, &properties);
-  constexpr VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-                                         VK_FORMAT_FEATURE_BLIT_DST_BIT;
-  if ((properties.optimalTilingFeatures & blit) != blit) {
-    backend.dlss_rr_init.status = DlssRrStatus::Unavailable;
-    return;
-  }
   const wchar_t *app_data = L".";
   NVSDK_NGX_FeatureCommonInfo info = {};
   const double start = BLI_time_now_seconds();
@@ -113,16 +104,57 @@ struct DlssPayload {
   NVSDK_NGX_Resource_VK color, depth, diff_alb, spec_alb, norm_rough, motion, spec_hitt, output;
 };
 
+/* NGX runs when the graph is recorded, after the caller has queued the composite.
+ * Never let a failed invocation present an uninitialized or a previous frame's image.
+ * Both resources are RGBA16F in GENERAL layout; the source is already pre-exposed. */
+static void dlss_raw_fallback(VkCommandBuffer cmd, const DlssPayload &p, const char *reason)
+{
+  if (!p.state->failed.exchange(true)) {
+    fprintf(stderr, "[PT_DENOISE] DLSS_RR failed at %s; presenting current raw image\n", reason);
+  }
+  const auto &fn = VKBackend::get().device.functions;
+  VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+  barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+  barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.memoryBarrierCount = 1;
+  dep.pMemoryBarriers = &barrier;
+  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  VkImageBlit region = {};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.srcOffsets[1] = {p.trace_w, p.trace_h, 1};
+  region.dstOffsets[1] = {p.out_w, p.out_h, 1};
+  fn.vkCmdBlitImage(cmd,
+                    p.color.Resource.ImageViewInfo.Image,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    p.output.Resource.ImageViewInfo.Image,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    1,
+                    &region,
+                    VK_FILTER_NEAREST);
+  barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+  barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+  fn.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 {
   const DlssPayload *p = static_cast<const DlssPayload *>(user_data);
   DlssState *st = p->state;
+  if (st->failed.load()) {
+    dlss_raw_fallback(vk_cmd, *p, "previous invocation");
+    return;
+  }
   const bool need_create = st->handle == nullptr;
   NVSDK_NGX_Parameter *params = nullptr;
   const NVSDK_NGX_Result allocation = NVSDK_NGX_VULKAN_AllocateParameters(&params);
   if (NVSDK_NGX_FAILED(allocation)) {
     fprintf(stderr, "DLSS-RR parameter allocation failed: 0x%08x\n", unsigned(allocation));
-    st->failed = true;
+    dlss_raw_fallback(vk_cmd, *p, "AllocateParameters");
     return;
   }
   if (need_create) {
@@ -186,10 +218,10 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
     const NVSDK_NGX_Result creation = NVSDK_NGX_VULKAN_CreateFeature(
         vk_cmd, NVSDK_NGX_Feature_RayReconstruction, params, &st->handle);
-    if (NVSDK_NGX_FAILED(creation)) {
+    if (NVSDK_NGX_FAILED(creation) || !st->handle) {
       fprintf(stderr, "DLSS-RR feature creation failed: 0x%08x\n", unsigned(creation));
       st->handle = nullptr;
-      st->failed = true;
+      dlss_raw_fallback(vk_cmd, *p, "CreateFeature");
     }
   }
   if (st->handle != nullptr) {
@@ -272,7 +304,7 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
         vk_cmd, st->handle, params, nullptr);
     if (NVSDK_NGX_FAILED(evaluation)) {
       fprintf(stderr, "DLSS-RR evaluation failed: 0x%08x\n", unsigned(evaluation));
-      st->failed = true;
+      dlss_raw_fallback(vk_cmd, *p, "EvaluateFeature");
     }
     else if (need_create && std::getenv("EEVEE_PT_DEBUG_RESET")) {
       printf("PTDBG NGX DLSS-RR evaluated %dx%d -> %dx%d\n",
@@ -292,61 +324,6 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
   }
   NVSDK_NGX_VULKAN_DestroyParameters(params);
-}
-
-/* The composite is already queued when the worker records NGX. On failure, it still
- * expects full-resolution, pre-exposed radiance from this frame. Queued invocations
- * sharing a failed feature need the same treatment until the caller switches backend. */
-static void dlss_record_or_resample(VkCommandBuffer cmd, void *user_data)
-{
-  const DlssPayload &p = *static_cast<const DlssPayload *>(user_data);
-  if (!p.state->failed) {
-    dlss_record_commands(cmd, user_data);
-    if (!p.state->failed && p.state->handle) {
-      return;
-    }
-    p.state->failed = true;
-  }
-
-  const auto &fn = VKBackend::get().device.functions;
-  /* The graph tracks shader access to both images in GENERAL. Transition just these
-   * subresources for the transfer and restore the graph's layout before returning. */
-  VkImageMemoryBarrier2 images[2] = {};
-  for (int i = 0; i < 2; i++) {
-    VkImageMemoryBarrier2 &b = images[i];
-    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    b.dstAccessMask = i ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b.newLayout = i ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b.image = (i ? p.output : p.color).Resource.ImageViewInfo.Image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  }
-  VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep.imageMemoryBarrierCount = 2;
-  dep.pImageMemoryBarriers = images;
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
-  VkImageBlit region = {};
-  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  region.srcOffsets[1] = {p.trace_w, p.trace_h, 1};
-  region.dstOffsets[1] = {p.out_w, p.out_h, 1};
-  fn.vkCmdBlitImage(cmd,
-                    images[0].image,
-                    images[0].newLayout,
-                    images[1].image,
-                    images[1].newLayout,
-                    1,
-                    &region,
-                    VK_FILTER_NEAREST);
-  for (VkImageMemoryBarrier2 &b : images) {
-    std::swap(b.srcStageMask, b.dstStageMask);
-    std::swap(b.srcAccessMask, b.dstAccessMask);
-    std::swap(b.oldLayout, b.newLayout);
-  }
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
 }
 
 static void dlss_free_payload(void *user_data) { delete static_cast<DlssPayload *>(user_data); }
@@ -396,11 +373,30 @@ bool dlss_rr_denoise(const DlssRrInput &input)
     st->key = input.viewport_id;
     g_dlss_states->push_back(st);
   }
+  if (!input.color || !input.output || input.color == input.output || input.trace_width <= 0 ||
+      input.trace_height <= 0 || input.out_width <= 0 || input.out_height <= 0)
+  {
+    return false;
+  }
+  const VkFormat color_fmt = to_vk_format(
+      static_cast<VKTexture *>(input.color)->device_format_get());
+  const VkFormat out_fmt = to_vk_format(
+      static_cast<VKTexture *>(input.output)->device_format_get());
+  if (color_fmt != VK_FORMAT_R16G16B16A16_SFLOAT || color_fmt != out_fmt) {
+    return false;
+  }
   const bool reconfigure = (st->trace_w != input.trace_width ||
                             st->trace_h != input.trace_height || st->out_w != input.out_width ||
                             st->out_h != input.out_height || st->preset != input.preset ||
                             st->auto_exp != input.auto_exposure);
   if (reconfigure) {
+    VkFormatProperties props = {};
+    vkGetPhysicalDeviceFormatProperties(vk_backend->device.physical_device_get(), color_fmt, &props);
+    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((props.optimalTilingFeatures & required) != required) {
+      return false;
+    }
     /* Only the submitting thread owns the configuration. Wait for any pending creation
      * before replacing the handle, including when its first callback has yet to run. */
     if (st->trace_w != 0) {
@@ -410,7 +406,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
         st->handle = nullptr;
       }
     }
-    st->failed = false;
+    st->failed.store(false);
     st->trace_w = input.trace_width;
     st->trace_h = input.trace_height;
     st->out_w = input.out_width;
@@ -418,7 +414,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
     st->preset = input.preset;
     st->auto_exp = input.auto_exposure;
   }
-  if (st->failed) {
+  if (st->failed.load()) {
     return false;
   }
   DlssPayload *p = new DlssPayload();
@@ -476,7 +472,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   add_img(input.output, true);
 
   render_graph::VKDlssDenoiseNode::CreateInfo ci(access_info);
-  ci.dlss_node.record_fn = dlss_record_or_resample;
+  ci.dlss_node.record_fn = dlss_record_commands;
   ci.dlss_node.free_fn = dlss_free_payload;
   ci.dlss_node.user_data = p;
   context->render_graph().add_node(ci);
@@ -487,7 +483,14 @@ void dlss_rr_destroy_viewport(const void *viewport_id)
 {
   for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
     if ((*it)->key == viewport_id) {
-      GPU_finish();
+      if ((*it)->trace_w != 0 && GPU_context_active_get() == nullptr) {
+        /* The queued callback still owns this state. Drain at shutdown. */
+        (*it)->key = nullptr;
+        return;
+      }
+      if ((*it)->trace_w != 0) {
+        GPU_finish();
+      }
       if ((*it)->handle) {
         NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
       }

@@ -171,6 +171,14 @@ void VKDiscardPool::destroy_discarded_resources(VKDevice &device, TimelineValue 
     device.functions.vkDestroyBufferView(device.vk_handle(), vk_buffer_view, nullptr);
   });
 
+  /* Drop each AS handle before recycling its backing buffer when both expire on the same
+   * timeline. The render graph can extend buffer lifetime beyond the AS lifetime. */
+  acceleration_structures_.remove_old(
+      current_timeline, [&](VkAccelerationStructureKHR vk_acceleration_structure) {
+        device.functions.vkDestroyAccelerationStructureKHR(
+            device.vk_handle(), vk_acceleration_structure, nullptr);
+      });
+
   buffers_.remove_old(
       current_timeline, [&](std::pair<ResourceHandle, VmaAllocation> buffer_allocation) {
         VkBuffer vk_buffer = device.resources.remove_buffer(buffer_allocation.first);
@@ -195,12 +203,6 @@ void VKDiscardPool::destroy_discarded_resources(VKDevice &device, TimelineValue 
   descriptor_pools_.remove_old(
       current_timeline, [&](std::pair<VkDescriptorPool, VKDescriptorPools *> descriptor_pool) {
         descriptor_pool.second->recycle(descriptor_pool.first);
-      });
-
-  acceleration_structures_.remove_old(
-      current_timeline, [&](VkAccelerationStructureKHR vk_acceleration_structure) {
-        device.functions.vkDestroyAccelerationStructureKHR(
-            device.vk_handle(), vk_acceleration_structure, nullptr);
       });
 }
 
