@@ -7988,21 +7988,35 @@ void PathTracingModule::end_sync()
       const size_t pixels = size_t(buffer->x) * size_t(buffer->y);
       alpha_data.append(uint32_t(buffer->x));
       alpha_data.append(uint32_t(buffer->y));
-      alpha_data.resize(alpha_data.size() + (pixels + 1) / 2, 0u);
       const int channels = buffer->channels ? buffer->channels : 4;
-      for (size_t p = 0; p < pixels; p++) {
-        float a = 1.0f;
-        if (image->alpha_mode != IMA_ALPHA_IGNORE) {
-          if (buffer->float_buffer.data && channels == 4) {
-            a = buffer->float_buffer.data[p * 4 + 3];
-          }
-          else if (!buffer->float_buffer.data && buffer->byte_buffer.data) {
-            a = float(buffer->byte_buffer.data[p * 4 + 3]) / 255.0f;
-          }
+      const size_t words = (pixels + 1) / 2;
+      alpha_data.resize(alpha_data.size() + words);
+      uint32_t *packed = alpha_data.data() + size_t(offset) + 2;
+      auto pack_alpha = [&](auto alpha16) {
+        for (size_t i = 0; i < pixels / 2; i++) {
+          packed[i] = alpha16(2 * i) | (alpha16(2 * i + 1) << 16);
         }
-        const float clamped = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
-        alpha_data[size_t(offset) + 2 + p / 2] |= uint32_t(clamped * 65535.0f + 0.5f) <<
-                                                  ((p % 2) * 16);
+        if (pixels % 2) {
+          packed[words - 1] = alpha16(pixels - 1);
+        }
+      };
+      if (image->alpha_mode == IMA_ALPHA_IGNORE || (buffer->float_buffer.data && channels != 4)) {
+        std::fill_n(packed, words, 0xFFFFFFFFu);
+        if (pixels % 2) {
+          packed[words - 1] = 0xFFFFu;
+        }
+      }
+      else if (const float *rgba = buffer->float_buffer.data) {
+        pack_alpha([rgba](size_t p) {
+          const float a = rgba[p * 4 + 3];
+          const float clamped = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
+          return uint32_t(clamped * 65535.0f + 0.5f);
+        });
+      }
+      else {
+        /* UNORM8 to UNORM16 is exact byte replication (65535 / 255 = 257). */
+        const uchar *bytes = buffer->byte_buffer.data;
+        pack_alpha([bytes](size_t p) { return uint32_t(bytes[p * 4 + 3]) * 257u; });
       }
       BKE_image_release_ibuf(image, buffer, lock);
       img_offsets.add_overwrite(image, offset);
