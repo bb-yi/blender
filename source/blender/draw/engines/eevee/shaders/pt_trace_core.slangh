@@ -326,6 +326,7 @@ static const uint PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY = (1u << 7u);
 static const uint PT_DATA_FLAG2_NAVIGATING = (1u << 8u);
 static const uint PT_DATA_FLAG2_VOLUMETRIC_SHADOWS = (1u << 9u);
 static const uint PT_DATA_FLAG2_CYCLES_ALIGNMENT = (1u << 10u);
+static const uint PT_DATA_FLAG2_FULL_SPEC_DEPTH = (1u << 11u);
 
 static const uint PT_DATA_FLAG2_HAS_DEFERRED_ALPHA = (1u << 12u);
 
@@ -1173,9 +1174,10 @@ float3 pt_trace_shadow_trans(float3 origin,
             ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
         float sh_lod = pt_tri_lod_const(pid, inst, mat);
         if (mat.tex_indices0.x >= 0) {
-          const float3 base_rgb = pt_sample_mat_tex(
-              mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 16u)) != 0u).rgb;
-          base_c = saturate(base_rgb * mat.tex_tint.rgb);
+          float4 btex = pt_sample_mat_tex(
+              mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f, (mat.tex_indices1.w & (1u << 16u)) != 0u);
+          base_c = saturate(btex.rgb * mat.tex_tint.rgb);
+          /* Alpha is read from its own socket, not the Base Color texture. */
         }
         if (mat.tex_indices1.y >= 0) {
           float4 atex = pt_sample_mat_tex(
@@ -5092,9 +5094,10 @@ bool pt_decode_hit_surface(PtHit h,
   s.base_col = s.mat.base_color.rgb;
   s.alpha_op = clamp(s.mat.extra_params.w, 0.0f, 1.0f);
   if (s.mat.tex_indices0.x >= 0) {
-    const float3 base_rgb = pt_sample_mat_tex(
-        s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 16u)) != 0u).rgb;
-    s.base_col = saturate(base_rgb * s.mat.tex_tint.rgb);
+    float4 btex = pt_sample_mat_tex(
+        s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd, (ch_pack & (1u << 16u)) != 0u);
+    s.base_col = saturate(btex.rgb * s.mat.tex_tint.rgb);
+    /* Alpha is read from its own socket, not the Base Color texture. */
   }
 
   s.rough = clamp(s.mat.params.x, 0.0f, 1.0f);
@@ -5703,6 +5706,8 @@ float3 pt_trace_path(float3 orig,
   bool diffuse_path = ray_mask == PT_RAY_DIFFUSE;
   float prev_bsdf_pdf = start_bsdf_pdf;
   float scatter_dist = 0.0f;
+  float delta_chain_dist = 0.0f;
+  bool hitdist_recorded = false;
   float start_r = clamp(start_rough, 0.0f, 0.99f);
   float prev_alpha = start_r * start_r;
   float prev_alpha2 = prev_alpha * prev_alpha;
@@ -5721,6 +5726,10 @@ float3 pt_trace_path(float3 orig,
     const float emitter_cap = (psr_bounces == 0u && b == 1u && glass_bonus == 0u) ?
                                   pt.clamp_direct : path_b_cap;
     if (!h.hit) {
+      if (!hitdist_recorded) {
+        first_hitdist = 1.0e4f;
+        hitdist_recorded = true;
+      }
       if (!recorded_b1) {
         recorded_b1 = true;
         out_b1_pos_dist = float4(dir, -2.0f);
@@ -5778,12 +5787,14 @@ float3 pt_trace_path(float3 orig,
     throughput *= pt_eval_volume_transmittance(interior_list, h.t);
     cone.propagate(h.t);
     scatter_dist += h.t;
-    if (b == 1u) {
-      first_hitdist = scatter_dist;
-    }
+    delta_chain_dist += h.t;
 
     PtHitSurface s;
     if (!pt_decode_hit_surface(h, orig, dir, cone.width, true, s)) {
+      if (!hitdist_recorded) {
+        first_hitdist = delta_chain_dist;
+        hitdist_recorded = true;
+      }
       break;
     }
     if (pt_ray_skips_material(ray_mask, s.mat.flags)) {
@@ -5815,6 +5826,10 @@ float3 pt_trace_path(float3 orig,
       continue;
     }
 
+    if (!hitdist_recorded && (!path_is_delta || (s.trans <= 0.25f && s.rough >= 0.04f))) {
+      first_hitdist = delta_chain_dist;
+      hitdist_recorded = true;
+    }
     if (!recorded_b1) {
       recorded_b1 = true;
       bool b1_reusable = (s.trans <= 0.25f) && ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
@@ -5903,7 +5918,7 @@ float3 pt_trace_path(float3 orig,
                                (hit_recv_ls != 0u || hit_world_off);
     /* At or before the reconnection vertex, SHaRC has no sampled outgoing direction. */
     bool is_final_render = (pt.vol_pad2 & PT_DATA_FLAG2_FINAL_RENDER) != 0u;
-    bool sharc_path_ok = !scatter && !path_is_delta && (glass_bonus == 0u) &&
+    bool sharc_path_ok = !scatter && !path_is_delta &&
                          !linked_sharc_bypass && (!is_final_render || b >= 2u) &&
                          (!record_rpte ||
                           (rpte_rc_idx != RPTE_RC_IDX_UNFOUND && rpte_rc_idx < b + 1u));
@@ -6162,6 +6177,10 @@ float3 pt_trace_path(float3 orig,
       glass_bonus++;
     }
     else {
+      if (!hitdist_recorded && b == 1u && !bs.did_refract) {
+        first_hitdist = delta_chain_dist;
+        hitdist_recorded = true;
+      }
       b++;
     }
     orig = bs.did_refract ? (s.hp - s.off_n * s.eps) : (s.hp + s.off_n * s.eps);
@@ -7444,7 +7463,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
           t_hit_bg = true;
           t_curved_bend = !prim_thin && (dot(probe_d, ray_in) < 0.985f);
           t_n = pt_safe_normalize(mul(xform_t, -probe_d), -ray_in);
-          t_r = 1.0f;
+          t_r = (dlss_rr_mode && pt_cycles_aligned() && !prim_thin && roughness < 0.15f) ?
+                    roughness :
+                    1.0f;
           t_diff = sqrt(sky_bg / (1.0f + pt_max3(sky_bg)));
           t_spec = float3(0.0f, 0.0f, 0.0f);
           probe_dist += 1.0e4f;
@@ -7626,7 +7647,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
         guide_spec_alb = max(w_s * spec_col + w_t * t_spec + w_r * r_spec,
                              float3(0.0f, 0.0f, 0.0f));
       }
-      if (follow_transmission) {
+      if (!prim_block_mv && t_hit_bg &&
+          (prim_dom_bounce == 0u || prim_dom_bounce == 2u))
+      {
         if (dlss_rr_mode) {
           pt_compute_motion_and_viewz(
               t_virt_wp, t_prev_virt_wp, res, guide_mv_px, guide_mv_z, guide_vz);
@@ -7780,13 +7803,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
 
     if (has_spec_sample) {
-      /* Keep the glossy shortcut for interactive and reconstructed images. The separate
-       * refraction pass disables denoising even when the main image is reconstructed. */
-      const uint spec_mode = PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_REFRACTION_LAYER |
-                             PT_DATA_FLAG_USE_SHARC | PT_DATA_FLAG_USE_RESTIR_GI;
-      const bool raw_final = (pt.vol_pad2 & PT_DATA_FLAG2_FINAL_RENDER) != 0u &&
-                             (pt.pad0 & spec_mode) == PT_DATA_FLAG_DENOISE_OFF;
-      if (!raw_final && !is_unbiased_ref && roughness > 0.45f && pt_max3(spec_col) < 0.08f) {
+      if (!is_unbiased_ref && (pt.vol_pad2 & PT_DATA_FLAG2_FULL_SPEC_DEPTH) == 0u &&
+          roughness > 0.45f && pt_max3(spec_col) < 0.08f) {
         spec_max_b = min(max_b, 2u);
       }
       spec_orig[0] = spec_orig_cand;

@@ -140,6 +140,7 @@
 #define PT_DATA_FLAG2_NAVIGATING (1u << 8u)
 #define PT_DATA_FLAG2_VOLUMETRIC_SHADOWS (1u << 9u)
 #define PT_DATA_FLAG2_CYCLES_ALIGNMENT (1u << 10u)
+#define PT_DATA_FLAG2_FULL_SPEC_DEPTH (1u << 11u)
 #define PT_DATA_FLAG2_HAS_DEFERRED_ALPHA (1u << 12u)
 /* Bits 13..14 live in eevee_pathtracing_ray_flags.h. */
 #define PT_DATA_FLAG2_DIRECT_RECONSTRUCT (1u << 15u)
