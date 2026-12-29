@@ -502,6 +502,28 @@ def test_transparent_transport(out_dir):
         assert np.allclose(ratio, tint, rtol=0.06, atol=0.005), ratio
 
 
+def test_offline_glossy_depth(out_dir):
+    # Isolate the camera's rough specular lobe. Specular contributions from
+    # the third and fourth segments must survive enabling diffuse reservoirs.
+    means = []
+    for enabled in (False, True):
+        scene, eevee = base_scene(160, 160, samples=64, use_rpte=enabled)
+        eevee.pathtracing_use_rr = False
+        eevee.pathtracing_max_bounces = 4
+        add_room(0.0, (0.85,) * 3, tag='Dark', back_color=(0.03,) * 3, spot_energy=1600.0)
+        for mat in bpy.data.materials:
+            if mat.name.startswith('Dark'):
+                spec = 0.5 if mat.name == 'Dark_Back' else 0.0
+                mat.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = spec
+        bpy.ops.object.camera_add(location=(0.0, -1.8, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
+        scene.camera = bpy.context.object
+        path = out_dir / f'glossy_depth_{int(enabled)}.exr'
+        means.append(float(render_single_exr(scene, path)[56:104, 56:104, :3].mean()))
+    off, on = means
+    print(f'RPTE_GLOSSY_DEPTH OFF={off:.6f} ON={on:.6f}', flush=True)
+    assert off > 0.01 and abs(on - off) <= 0.05 * off, means
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M4 Verification output dir: {out_dir}', flush=True)
@@ -516,6 +538,7 @@ def main():
     test_light_change(out_dir)
     test_transparent_transport(out_dir)
     test_unified_nee(out_dir)
+    test_offline_glossy_depth(out_dir)
     print('\nPT_M4_VERIFY_OK', flush=True)
 
 

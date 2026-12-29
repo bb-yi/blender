@@ -9741,8 +9741,8 @@ void PathTracingModule::render(draw::View &view,
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
   const bool use_froxel = needs_gpu_froxel_volume();
   const bool use_volumetric_shadows = (inst_.scene->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
-  const bool full_spec_depth = !inst_.is_viewport() && disable_nrd && !reconstruct &&
-                               !use_sharc && !use_restir_gi;
+  /* Diffuse path reuse leaves the separate glossy continuation budget intact. */
+  const bool full_spec_depth = !inst_.is_viewport() && disable_nrd && !reconstruct && !use_sharc;
   const bool direct_reconstruct =
       reconstruct && use_oidn3 && inst_.scene->eevee.pathtracing_feature_initialized != 0 &&
       inst_.scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_OIDN3 &&
