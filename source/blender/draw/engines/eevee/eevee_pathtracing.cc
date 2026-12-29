@@ -9424,11 +9424,13 @@ void PathTracingModule::render(draw::View &view,
   prev_use_restir_gi_ = use_restir_gi;
   restir_reset_pending_ = false;
 
-  if (!rpte_pairing_uploaded_) {
-    /* Novum 自逆对合配对表 (254x254, 230x230, 210x210): CPU 一次性生成 <2ms，绝不占主循环 */
+  /* Only the active ReSTIR spatial passes read the pairing table. A new image render
+   * creates a new instance, so avoid generating and uploading it for ordinary PT. */
+  if (use_restir_gi && !rpte_pairing_uploaded_) {
     constexpr int kPairDims[3] = {254, 230, 210};
     constexpr size_t kTotalPairElems = 254 * 254 + 230 * 230 + 210 * 210;
-    Vector<int32_t> packed_tables(kTotalPairElems, 0);
+    rpte_pairing_buf_.resize(int64_t(kTotalPairElems));
+    int32_t *packed_tables = rpte_pairing_buf_.data();
     size_t write_off = 0;
     auto rng_step = [](uint32_t &s) -> uint32_t {
       s = s * 747796405u + 2891336453u;
@@ -9516,8 +9518,6 @@ void PathTracingModule::render(draw::View &view,
       }
       write_off += size_t(D) * size_t(D);
     }
-    rpte_pairing_buf_.resize(int64_t(kTotalPairElems));
-    std::copy_n(packed_tables.data(), kTotalPairElems, rpte_pairing_buf_.data());
     rpte_pairing_buf_.push_update();
     rpte_pairing_uploaded_ = true;
   }
