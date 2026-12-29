@@ -143,19 +143,6 @@ void Film::init_aovs(const Set<std::string> &passes_used_by_viewport_compositor)
   }
 }
 
-float *Film::read_aov(ViewLayerAOV *aov)
-{
-  gpu::Texture *pass_tx = this->get_aov_texture(aov);
-
-  if (pass_tx == nullptr) {
-    return nullptr;
-  }
-
-  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
-
-  return static_cast<float *>(GPU_texture_read(pass_tx, GPU_DATA_FLOAT, 0));
-}
-
 gpu::Texture *Film::get_aov_texture(ViewLayerAOV *aov)
 {
   bool is_value = (aov->type == AOV_TYPE_VALUE);
@@ -786,8 +773,14 @@ void Film::init(const int2 &extent, const rcti *output_rect)
                                                                 PASS_STORAGE_COLOR;
     }
 
-    data_.aov_color_len = aovs_info.color_len;
-    data_.aov_value_len = aovs_info.value_len;
+    /* Material and filter nodes sample the current RenderBuffers, not Film history.
+     * Keep the raw AOV slots intact even when Combined needs no accumulated layers. */
+    const bool accumulate_aovs = !inst_.is_viewport() ||
+                                 inst_.v3d->shading.render_pass != EEVEE_RENDER_PASS_COMBINED ||
+                                 inst_.is_viewport_compositor_used || nr_mask_aov_ ||
+                                 data_.sr_active;
+    data_.aov_color_len = accumulate_aovs ? aovs_info.color_len : 0;
+    data_.aov_value_len = accumulate_aovs ? aovs_info.value_len : 0;
 
     data_.color_len += data_.aov_color_len;
     data_.value_len += data_.aov_value_len;

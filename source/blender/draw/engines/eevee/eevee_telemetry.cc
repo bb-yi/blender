@@ -1802,7 +1802,8 @@ void TelemetryModule::pass_readback_add(const TelemetryPassReadbackType type,
                                         const int width,
                                         const int height,
                                         const int channels,
-                                        const double elapsed_seconds)
+                                        const double elapsed_seconds,
+                                        const bool batched)
 {
   if (!enabled() || !frame_active_ || type == TelemetryPassReadbackType::Count || width <= 0 ||
       height <= 0 || channels <= 0)
@@ -1811,8 +1812,14 @@ void TelemetryModule::pass_readback_add(const TelemetryPassReadbackType type,
   }
 
   TelemetryPassReadbackSample &sample = current_frame_.pass_readbacks[int(type)];
-  if (current_frame_.runtime_mode == TelemetryRuntimeMode::FinalRender && name && name[0]) {
-    const int node = scope_begin(TelemetryStageId::PassReadback, name);
+  if (current_frame_.runtime_mode == TelemetryRuntimeMode::FinalRender && name && name[0] &&
+      (!batched || elapsed_seconds > 0.0))
+  {
+    const char *scope = batched ?
+                            (type == TelemetryPassReadbackType::AOV ? "AOV Batch" :
+                                                                      "Render Pass Batch") :
+                            name;
+    const int node = scope_begin(TelemetryStageId::PassReadback, scope);
     stage_add(TelemetryStageId::PassReadback, elapsed_seconds);
     scope_end(node, elapsed_seconds);
   }

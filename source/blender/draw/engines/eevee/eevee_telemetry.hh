@@ -487,7 +487,8 @@ class TelemetryModule {
                          int width,
                          int height,
                          int channels,
-                         double elapsed_seconds);
+                         double elapsed_seconds,
+                         bool batched = false);
 
   std::string viewport_summary_line() const;
   Vector<std::string> viewport_overlay_lines(bool include_stage_list) const;

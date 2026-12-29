@@ -78,6 +78,15 @@ class VKTexture : public Texture {
   bool has_data_ = false;
   bool allow_host_image_copy_ = false;
 
+  struct ReadbackBatch;
+  void enqueue_read(ReadbackBatch &batch, int mip, eGPUDataFormat format, void *data);
+  void enqueue_read_sub(ReadbackBatch &batch,
+                        int mip,
+                        eGPUDataFormat format,
+                        const int region[6],
+                        IndexRange layers,
+                        void *r_data);
+
  public:
   VKTexture(const char *name) : Texture(name) {}
 
@@ -99,6 +108,7 @@ class VKTexture : public Texture {
                            std::optional<int> layer);
   void swizzle_set(const char swizzle_mask[4]) override;
   void read(int mip, eGPUDataFormat format, void *data) override;
+  static void read_batch(Span<Texture *> textures, MutableSpan<float *> results);
   void read_sub(
       int mip, eGPUDataFormat format, const int region[6], IndexRange layers, void *r_data);
   void update_sub(int mip,

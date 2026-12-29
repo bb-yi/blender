@@ -185,7 +185,6 @@ class Film {
   bool dlss_mask_valid();
 
   float *read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset);
-  float *read_aov(ViewLayerAOV *aov);
   float *read_native_postfx_output(ViewLayerNativePostFXOutput *output);
 
   gpu::Texture *get_pass_texture(eViewLayerEEVEEPassType pass_type, int layer_offset);

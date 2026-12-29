@@ -1131,6 +1131,34 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
                                 BLI_time_now_seconds() - readback_start_time);
   };
 
+  Vector<gpu::Texture *> textures;
+  Vector<RenderPass *> passes;
+  const auto read_batch = [&](const TelemetryPassReadbackType type) {
+    if (textures.is_empty()) {
+      return;
+    }
+    const double start = record_readbacks ? BLI_time_now_seconds() : 0.0;
+    Array<float *> results(textures.size());
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+    GPU_texture_read_batch(textures, results);
+    if (record_readbacks) {
+      /* Record a single timing scope while keeping all pass names and output sizes. */
+      double elapsed = BLI_time_now_seconds() - start;
+      for (const RenderPass *rp : passes) {
+        telemetry.pass_readback_add(
+            type, rp->name, rp->rectx, rp->recty, rp->channels, elapsed, passes.size() > 1);
+        elapsed = 0.0;
+      }
+    }
+    BLI_mutex_lock(&render->update_render_passes_mutex);
+    for (const int i : passes.index_range()) {
+      RE_pass_set_buffer_data(passes[i], results[i]);
+    }
+    BLI_mutex_unlock(&render->update_render_passes_mutex);
+    textures.clear();
+    passes.clear();
+  };
+
   for (auto i : IndexRange(EEVEE_RENDER_PASS_MAX_BIT + 1)) {
     eViewLayerEEVEEPassType pass_type = eViewLayerEEVEEPassType(pass_bits & (1 << i));
     if (pass_type == 0) {
@@ -1142,6 +1170,15 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
       RenderPass *rp = RE_pass_find_by_name(
           render_layer, pass_names[pass_offset].c_str(), view_name);
       if (!rp) {
+        continue;
+      }
+      /* Combined owns the geometry-line composite and DLSS completion. RGB passes
+       * require a separate packing step. Only group direct texture reads. */
+      if (pass_type != EEVEE_RENDER_PASS_COMBINED && !Film::pass_is_float3(pass_type)) {
+        if (gpu::Texture *texture = film.get_pass_texture(pass_type, pass_offset)) {
+          textures.append(texture);
+          passes.append(rp);
+        }
         continue;
       }
       const double readback_start_time = record_readbacks ? BLI_time_now_seconds() : 0.0;
@@ -1163,6 +1200,8 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     }
   }
 
+  read_batch(TelemetryPassReadbackType::RenderPass);
+
   if (view_layer->eevee.use_pass_geometry_line) {
     if (RenderPass *pass = RE_pass_find_by_name(render_layer, "Geometry Line", view_name)) {
       const double start = record_readbacks ? BLI_time_now_seconds() : 0.0;
@@ -1175,7 +1214,7 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     }
   }
 
-  /* AOVs. */
+  /* AOVs share the same producer. Collect the layer views before synchronizing the GPU. */
   for (ViewLayerAOV &aov : view_layer->aovs) {
     if ((aov.flag & AOV_CONFLICT) != 0) {
       continue;
@@ -1184,20 +1223,12 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     if (!rp) {
       continue;
     }
-    const double readback_start_time = record_readbacks ? BLI_time_now_seconds() : 0.0;
-    float *result = film.read_aov(&aov);
-
-    if (result) {
-      record_readback(TelemetryPassReadbackType::AOV, aov.name, rp, readback_start_time);
-      BLI_mutex_lock(&render->update_render_passes_mutex);
-      /* WORKAROUND: We use texture read to avoid using a frame-buffer to get the render result.
-       * However, on some implementation, we need a buffer with a few extra bytes for the read to
-       * happen correctly (see #GLTexture::read()). So we need a custom memory allocation. */
-      /* Avoid #memcpy(), replace the pointer directly. */
-      RE_pass_set_buffer_data(rp, result);
-      BLI_mutex_unlock(&render->update_render_passes_mutex);
+    if (gpu::Texture *texture = film.get_aov_texture(&aov)) {
+      textures.append(texture);
+      passes.append(rp);
     }
   }
+  read_batch(TelemetryPassReadbackType::AOV);
 
   /* Render Texture snapshots are exported directly, without main-camera post effects. */
   for (const SceneRenderTexture *render_texture =
