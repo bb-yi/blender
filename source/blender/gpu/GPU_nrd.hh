@@ -48,6 +48,8 @@ struct NrdDenoiseInput {
   float camera_jitter_prev[2] = {0.0f, 0.0f};
   /* Frame delta in milliseconds (<= 0 falls back to 16.67 ms / 60 Hz reference step). */
   float frame_time_delta_ms = 0.0f;
+  /* One-shot image renders can recycle the integration, never the history. */
+  bool is_still_render = false;
   bool reset_history = false;
   const float *view_to_clip = nullptr;
   const float *world_to_view = nullptr;

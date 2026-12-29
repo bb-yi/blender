@@ -64,6 +64,7 @@ struct NrdState {
   float prev_world_to_view[16] = {};
   bool has_prev = false;
   bool force_reset = false;
+  bool is_still_render = false;
   bool is_animation = false;
   bool is_navigating = false;
 };
@@ -218,12 +219,14 @@ static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width,
       found = s;
       break;
     }
+    if (s->key == nullptr) {
+      found = s;
+    }
   }
 
   if (found == nullptr) {
     if (states.size() < kMaxNrdViewports) {
       found = new NrdState();
-      found->key = key;
       states.push_back(found);
     }
     else {
@@ -237,11 +240,11 @@ static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width,
         found->integration.Destroy();
         found->initialized = false;
       }
-      found->key = key;
       found->has_prev = false;
     }
   }
 
+  found->key = key;
   found->last_used_seq = ++g_nrd_use_seq;
   if (!nrd_init_state(*found, device, width, height)) {
     return nullptr;
@@ -399,6 +402,7 @@ bool nrd_denoise(const NrdDenoiseInput &input)
     state->has_prev = true;
   }
 
+  state->is_still_render = input.is_still_render;
   const bool reset_history = input.reset_history || state->force_reset;
   if (reset_history && std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("[NRD] reset_history=1 (input=%d, force=%d, key=%p, size=%dx%d)\n",
@@ -511,6 +515,22 @@ void nrd_destroy_viewport(const void *viewport_id)
       if (state->initialized) {
         /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
         GPU_finish();
+        /* Keep at most one idle integration within the existing LRU. Do not pin large
+         * offline renders, or retain any views of the caller's transient images. */
+        constexpr double max_idle_memory_mb = 512.0;
+        if (state->is_still_render &&
+            state->integration.GetTotalMemoryUsageInMb() <= max_idle_memory_mb &&
+            std::none_of(states.begin(), states.end(), [](const NrdState *s) {
+              return s->key == nullptr;
+            }))
+        {
+          state->integration.DestroyCachedDescriptors();
+          state->key = nullptr;
+          state->has_prev = false;
+          state->force_reset = true;
+          state->frame_index = 0;
+          return;
+        }
         state->integration.Destroy();
       }
       states.erase(it);

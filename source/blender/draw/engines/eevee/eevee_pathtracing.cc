@@ -10121,6 +10121,7 @@ void PathTracingModule::render(draw::View &view,
 
     gpu::NrdDenoiseInput nrd_input;
     nrd_input.viewport_id = animation_slot_ ? static_cast<const void *>(animation_slot_) : this;
+    nrd_input.is_still_render = !inst_.is_viewport() && !animation_slot_ && !seq_active;
     nrd_input.is_animation = !inst_.is_viewport();
     nrd_input.is_navigating = is_navigating;
     nrd_input.frame_time_delta_ms = frame_dt_ms;
