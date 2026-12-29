@@ -173575,6 +173575,93 @@ msgstr "命中缓存"
 msgid "Viewport: Enable Profiler and redraw a 3D Viewport to capture real timings."
 msgstr "视图：请启用性能分析器并重绘 3D 视图以采集实测耗时。"
 
+msgid "Sequence Render System"
+msgstr "序列渲染系统"
+
+msgid "Use dedicated path tracing sequence sampling, cut detection and cache policy for final renders"
+msgstr "在最终渲染中使用专用的路径追踪序列采样、切镜检测与缓存策略"
+
+msgid "Sequence rendering accumulation mode"
+msgstr "序列渲染累积模式"
+
+msgid "Fast AI Sequence (Post-Denoise)"
+msgstr "快速 AI 序列（后降噪）"
+
+msgid "Denoise each sample with DLSS-RR / NRD before accumulating into Film"
+msgstr "在累积到胶片前，使用 DLSS-RR / NRD 对每个采样进行降噪"
+
+msgid "Unbiased Final (Pre-Denoise)"
+msgstr "无偏最终渲染（前降噪）"
+
+msgid "Force 100% native resolution, disable SHaRC and AI temporal reprojection for pure Monte Carlo averaging"
+msgstr "强制使用 100% 原生分辨率，禁用 SHaRC 与 AI 时域重投影，以进行纯蒙特卡洛平均"
+
+msgid "Samples / Frame"
+msgstr "每帧采样数"
+
+msgid "Number of kept path tracing sub-samples per output frame"
+msgstr "每个输出帧保留的路径追踪子采样数"
+
+msgid "Discard Cold Samples"
+msgstr "丢弃冷启动采样"
+
+msgid "Discard initial sub-samples per frame before accumulating into Film"
+msgstr "在累积到胶片前丢弃每帧最初的子采样"
+
+msgid "Cut / Start Warm-up"
+msgstr "切镜 / 起始预热"
+
+msgid "Number of silent warm-up frames rendered on sequence start or camera hard cuts"
+msgstr "在序列开始或摄像机硬切时静默渲染的预热帧数"
+
+msgid "Cut Distance"
+msgstr "切镜距离"
+
+msgid "Camera translation threshold between frames that triggers a hard cut reset"
+msgstr "触发硬切重置的帧间摄像机位移阈值"
+
+msgid "Cut Angle"
+msgstr "切镜角度"
+
+msgid "Camera rotation threshold (degrees) between frames that triggers a hard cut reset"
+msgstr "触发硬切重置的帧间摄像机旋转阈值（角度）"
+
+msgid "GI Cache Policy"
+msgstr "GI 缓存策略"
+
+msgid "How the world-space SHaRC cache behaves across sequence frames"
+msgstr "世界空间 SHaRC 缓存跨序列帧的行为方式"
+
+msgid "Preserve world-space SHaRC cache across consecutive frames"
+msgstr "在连续帧之间保留世界空间 SHaRC 缓存"
+
+msgid "Cut Reset + Fast Decay"
+msgstr "切镜重置 + 快速衰减"
+
+msgid "Reset SHaRC on camera cuts and decay stale radiance when objects or lights change"
+msgstr "在摄像机硬切时重置 SHaRC，并在物体或灯光变化时衰减旧辐射度"
+
+msgid "Disabled in Sequence"
+msgstr "序列中禁用"
+
+msgid "Disable SHaRC during sequence rendering for unbiased multi-bounce indirect lighting"
+msgstr "在序列渲染期间禁用 SHaRC，以获得无偏的多次弹射间接光照"
+
+msgid "Lock Auto-Exposure"
+msgstr "锁定自动曝光"
+
+msgid "Disable DLSS-RR auto-exposure to prevent brightness pumping in sequences"
+msgstr "禁用 DLSS-RR 自动曝光，防止序列渲染中出现亮度呼吸闪烁"
+
+msgid "Deformation MVs"
+msgstr "形变运动矢量"
+
+msgid "Use per-vertex deformation motion vectors during sequence rendering"
+msgstr "在序列渲染期间使用逐顶点形变运动矢量"
+
+msgid "No final render captured yet."
+msgstr "尚未记录最终渲染。"
+
 msgid "Open Image Denoise 3 (Experimental)"
 msgstr "Open Image Denoise 3（实验性）"
 

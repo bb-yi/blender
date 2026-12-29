@@ -1368,8 +1368,8 @@ void TelemetryModule::maybe_publish_cached_viewport()
     const bool sample_complete = (record->sample_count < 0xFFFFFFu) &&
                                  (uint64_t(record->sample_index) >= record->sample_count);
     const bool elapsed = (source_state_->last_outliner_notify_time == 0.0) ||
-                         ((now - source_state_->last_outliner_notify_time) >= 0.35);
-    /* Throttle Outliner rebuilds to ~3 Hz during continuous sampling so rows remain readable. */
+                         ((now - source_state_->last_outliner_notify_time) >= 0.10);
+    /* Throttle Outliner rebuilds to ~10 Hz during continuous sampling for responsive feedback. */
     if (sample_just_started || sample_complete || elapsed) {
       source_state_->last_outliner_notify_time = now;
       WM_main_add_notifier(NC_SPACE | ND_SPACE_OUTLINER | NA_EDITED, notify_scene);
@@ -2241,9 +2241,10 @@ std::string TelemetryModule::viewport_summary_line() const
         ft.has_hand_latency ?
             fmt::format("Hand {:.0f} ms (Q{})", ft.hand_latency_ms, ft.in_flight_frames) :
             fmt::format("Hand Idle (Q{})", ft.in_flight_frames);
-    const std::string mode_part = is_nav ? "Nav" :
-                                           fmt::format("S {}", sample_progress_string(*record));
-    line1 = fmt::format("{} | {} | [{}] [{}]", frame_part, hand_part, bottleneck, mode_part);
+    const std::string sample_part = fmt::format("S {}", sample_progress_string(*record));
+    line1 = is_nav ?
+                fmt::format("{} | {} | [{}] [{}] [Nav]", frame_part, hand_part, bottleneck, sample_part) :
+                fmt::format("{} | {} | [{}] [{}]", frame_part, hand_part, bottleneck, sample_part);
   }
 
   std::string gpu_part;

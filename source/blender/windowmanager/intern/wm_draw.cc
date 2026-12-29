@@ -1860,15 +1860,20 @@ void wm_draw_update(bContext *C)
         }
         if (win.runtime->perf_frame_interval_count > 0) {
           double sorted[60];
-          double sum = 0.0;
           const int count = win.runtime->perf_frame_interval_count;
           for (int i = 0; i < count; i++) {
-            const double v = win.runtime->perf_frame_intervals_ms[i];
-            sorted[i] = v;
-            sum += v;
+            sorted[i] = win.runtime->perf_frame_intervals_ms[i];
           }
           std::sort(sorted, sorted + count);
-          timing.avg_frame_interval_ms = sum / double(count);
+          /* Compute average frame time & FPS from the most recent 16 frames for faster reaction,
+           * while keeping the full 60-frame window for P95 spike tracking. */
+          const int avg_count = std::min(count, 16);
+          double avg_sum = 0.0;
+          for (int i = 0; i < avg_count; i++) {
+            const int idx = (win.runtime->perf_frame_interval_cursor - 1 - i + 60) % 60;
+            avg_sum += win.runtime->perf_frame_intervals_ms[idx];
+          }
+          timing.avg_frame_interval_ms = avg_sum / double(avg_count);
           const int p95_idx = std::min(count - 1, int(std::ceil(double(count) * 0.95)) - 1);
           timing.p95_frame_interval_ms = sorted[std::max(0, p95_idx)];
           if (timing.avg_frame_interval_ms > 0.01) {
