@@ -60,7 +60,11 @@ void DepthOfField::init()
   }
   /* Reminder: These are parameters not interpolated by motion blur. */
   int sce_flag = sce_eevee.flag;
-  do_jitter_ = (sce_flag & SCE_EEVEE_DOF_JITTER) != 0;
+  const bool pt_physical_dof = !inst_.is_viewport() && inst_.path_tracing.enabled() &&
+                               sce_eevee.pathtracing_cycles_alignment != 0 &&
+                               inst_.sampling.dof_ring_count_get() > 0 &&
+                               inst_.sampling.kept_sample_count() >= 4;
+  do_jitter_ = ((sce_flag & SCE_EEVEE_DOF_JITTER) != 0) || pt_physical_dof;
   user_overblur_ = sce_eevee.bokeh_overblur / 100.0f;
   fx_max_coc_ = sce_eevee.bokeh_max_size;
   data_.scatter_color_threshold = sce_eevee.bokeh_threshold;
@@ -126,9 +130,20 @@ void DepthOfField::sync()
    * of its images, so handle its depth of field in the post effect. */
   const bool has_world_gbuffer = inst_.pipelines.deferred.has_world_surface() ||
                                  inst_.pipelines.background.has_surface_sky();
+  const bool pt_physical_dof = !inst_.is_viewport() && inst_.path_tracing.enabled() &&
+                               inst_.scene->eevee.pathtracing_cycles_alignment != 0 &&
+                               !camera.is_panoramic() && !has_world_gbuffer &&
+                               inst_.sampling.dof_ring_count_get() > 0 &&
+                               inst_.sampling.kept_sample_count() >= 4;
   /* Balance blur radius between fx dof and jitter dof. */
-  if (do_jitter_ && (inst_.sampling.dof_ring_count_get() > 0) && !camera.is_panoramic() &&
-      !inst_.is_viewport() && !has_world_gbuffer)
+  if (pt_physical_dof) {
+    /* Use pure 3D thin-lens camera jitter in Cycles-aligned offline PT and bypass 2D
+     * post-process screen-space DOF so reflections and refractions keep true optical focus. */
+    jitter_radius = aperture;
+    fx_radius = 0.0f;
+  }
+  else if (do_jitter_ && (inst_.sampling.dof_ring_count_get() > 0) && !camera.is_panoramic() &&
+           !inst_.is_viewport() && !has_world_gbuffer)
   {
     /* Compute a minimal overblur radius to fill the gaps between the samples.
      * This is just the simplified form of dividing the area of the bokeh by

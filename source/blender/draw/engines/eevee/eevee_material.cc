@@ -231,6 +231,68 @@ static bool node_tree_uses_outline_control(const bNodeTree &ntree, Set<const bNo
   return false;
 }
 
+static bool node_tree_uses_hardware_shadow_query(const bNodeTree &ntree,
+                                                 Set<const bNodeTree *> &visited)
+{
+  if (!visited.add(&ntree)) {
+    return false;
+  }
+
+  for (const bNode *node = static_cast<const bNode *>(ntree.nodes.first()); node != nullptr;
+       node = node->next)
+  {
+    if (node->is_muted()) {
+      continue;
+    }
+    if (ELEM(node->type_legacy,
+             SH_NODE_SHADER_INFO,
+             SH_NODE_SHADERTORGB,
+             SH_NODE_LIGHT_ACCUMULATION,
+             SH_NODE_FOREACH_LIGHT_INPUT,
+             SH_NODE_FOREACH_LIGHT_OUTPUT,
+             SH_NODE_GLSL_FUNCTION,
+             SH_NODE_PRINCIPLED_NPR,
+             SH_NODE_CUSTOM_NPR_SURFACE,
+             SH_NODE_NPR_SURFACE_DIFFUSION,
+             SH_NODE_SHADOW_RAYCAST))
+    {
+      return true;
+    }
+    if (node->type_legacy == NODE_GROUP && node->id != nullptr &&
+        node_tree_uses_hardware_shadow_query(*reinterpret_cast<const bNodeTree *>(node->id),
+                                             visited))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool material_node_trees_use_outline_control(const bNodeTree *nodetree, const bNodeTree *npr_tree)
+{
+  Set<const bNodeTree *> visited;
+  if (nodetree != nullptr && node_tree_uses_outline_control(*nodetree, visited)) {
+    return true;
+  }
+  if (npr_tree != nullptr && node_tree_uses_outline_control(*npr_tree, visited)) {
+    return true;
+  }
+  return false;
+}
+
+bool material_node_trees_use_hardware_shadow_query(const bNodeTree *nodetree,
+                                                   const bNodeTree *npr_tree)
+{
+  Set<const bNodeTree *> visited;
+  if (nodetree != nullptr && node_tree_uses_hardware_shadow_query(*nodetree, visited)) {
+    return true;
+  }
+  if (npr_tree != nullptr && node_tree_uses_hardware_shadow_query(*npr_tree, visited)) {
+    return true;
+  }
+  return false;
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Material
  *
@@ -460,25 +522,54 @@ bool MaterialModule::has_visible_outline_materials() const
   return false;
 }
 
-/* The shader inliner also collects outputs from groups. Never replace an authored EEVEE
- * graph, even when it is deliberately unconnected or supplied by a group. */
-static bool has_eevee_material_output(const bNodeTree &tree, Set<const bNodeTree *> &visited)
+static bool output_node_has_connected_shader(const bNode &output)
+{
+  if (output.is_muted()) {
+    return false;
+  }
+  const bNodeSocket *surface = output.input_by_identifier("Surface"_ustr);
+  if (surface && surface->link && surface->link->is_used()) {
+    return true;
+  }
+  const bNodeSocket *volume = output.input_by_identifier("Volume"_ustr);
+  if (volume && volume->link && volume->link->is_used()) {
+    return true;
+  }
+  return false;
+}
+
+/* The shader inliner also collects outputs from groups. Never replace an active, connected
+ * EEVEE or All material output, even when supplied by a node group. */
+static bool has_active_connected_eevee_output(const bNodeTree &tree,
+                                              Set<const bNodeTree *> &visited)
 {
   if (!visited.add(&tree)) {
     return false;
   }
   tree.ensure_topology_cache();
-  for (const bNode *node : tree.nodes_by_type("ShaderNodeOutputMaterial"_ustr)) {
-    if (ELEM(node->custom1, SHD_OUTPUT_ALL, SHD_OUTPUT_EEVEE)) {
+  const bNode *eevee_out = ntreeShaderOutputNode(const_cast<bNodeTree *>(&tree), SHD_OUTPUT_EEVEE);
+  if (eevee_out != nullptr && eevee_out->type_legacy == SH_NODE_OUTPUT_MATERIAL &&
+      ELEM(eevee_out->custom1, SHD_OUTPUT_ALL, SHD_OUTPUT_EEVEE) &&
+      output_node_has_connected_shader(*eevee_out))
+  {
+    return true;
+  }
+  if (const bNode *gbuf_out = ntreeShaderGBufferOutputNode(&tree);
+      gbuf_out != nullptr && !gbuf_out->is_muted() && ntreeShaderGBufferOutputHasInputs(*gbuf_out))
+  {
+    return true;
+  }
+  if (const bNode *ray_out = ntreeShaderRaySurfaceOutputNode(&tree);
+      ray_out != nullptr && !ray_out->is_muted())
+  {
+    const bNodeSocket *ray_surface = ray_out->input_by_identifier("Surface"_ustr);
+    if (ray_surface && ray_surface->link && ray_surface->link->is_used()) {
       return true;
     }
   }
-  if (ntreeShaderGBufferOutputNode(&tree) || ntreeShaderRaySurfaceOutputNode(&tree)) {
-    return true;
-  }
   for (const bNode *group : tree.group_nodes()) {
     if (!group->is_muted() && group->id &&
-        has_eevee_material_output(*reinterpret_cast<const bNodeTree *>(group->id), visited))
+        has_active_connected_eevee_output(*reinterpret_cast<const bNodeTree *>(group->id), visited))
     {
       return true;
     }
@@ -506,18 +597,14 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
     {
       bNodeTree &tree = *material->nodetree;
       tree.ensure_topology_cache();
-      const Span<bNode *> outputs = tree.nodes_by_type("ShaderNodeOutputMaterial"_ustr);
-      if (!outputs.is_empty() && outputs.first()->custom1 == SHD_OUTPUT_CYCLES) {
-        Set<const bNodeTree *> visited;
-        if (!has_eevee_material_output(tree, visited)) {
-          const bNode *output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_CYCLES);
-          const bNodeSocket *surface = output ? output->input_by_identifier("Surface"_ustr) :
-                                                nullptr;
-          if (surface && surface->link && surface->link->is_used() && !output->is_muted() &&
-              !output->id)
-          {
-            info.pt_output_override = output;
-          }
+      Set<const bNodeTree *> visited;
+      if (!has_active_connected_eevee_output(tree, visited)) {
+        const bNode *output = ntreeShaderOutputNode(&tree, SHD_OUTPUT_CYCLES);
+        if (output != nullptr && output->type_legacy == SH_NODE_OUTPUT_MATERIAL &&
+            output->custom1 == SHD_OUTPUT_CYCLES && !output->id &&
+            output_node_has_connected_shader(*output))
+        {
+          info.pt_output_override = output;
         }
       }
     }
@@ -541,13 +628,10 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
     bNode *shell = material_outline_shell_node_get(material);
     info.has_outline_shell = shell != nullptr;
     info.outline_shell_bounds_inflation = material_outline_shell_bounds_inflation(shell);
-    Set<const bNodeTree *> visited;
-    if (material->nodetree != nullptr) {
-      info.uses_outline_control = node_tree_uses_outline_control(*material->nodetree, visited);
-    }
-    if (!info.uses_outline_control && info.npr_tree != nullptr) {
-      info.uses_outline_control = node_tree_uses_outline_control(*info.npr_tree, visited);
-    }
+    info.uses_outline_control = material_node_trees_use_outline_control(material->nodetree,
+                                                                        info.npr_tree);
+    info.uses_hardware_shadow_query = material_node_trees_use_hardware_shadow_query(
+        material->nodetree, info.npr_tree);
     return info;
   });
 }
@@ -1306,7 +1390,18 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
       }
     }
     if (is_shadow_caster && !disable_depth_offset_shadow) {
-      mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
+      const bool use_shadow_maps = (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+                                   !inst_.path_tracing.enabled() &&
+                                   !inst_.path_tracing.pipeline_pending() &&
+                                   !inst_.raytracing.hardware_shadows_requested();
+      if (use_shadow_maps) {
+        mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
+        mat.shadow.casts_shadow = mat.shadow.sub_pass != nullptr;
+      }
+      else {
+        mat.shadow = MaterialPass();
+        mat.shadow.casts_shadow = blender_mat->eevee_domain != MA_EEVEE_DOMAIN_FILTER;
+      }
     }
 
     if (geometry_type == MAT_GEOM_MESH) {
@@ -1627,7 +1722,14 @@ ShaderGroups MaterialModule::default_materials_load(bool block_until_ready)
   request_shader(default_surface, MAT_PIPE_PREPASS_DEFERRED, MAT_GEOM_MESH);
   request_shader(default_surface, MAT_PIPE_PREPASS_DEFERRED_VELOCITY, MAT_GEOM_MESH);
   request_shader(default_surface, MAT_PIPE_DEFERRED, MAT_GEOM_MESH);
-  request_shader(default_surface, MAT_PIPE_SHADOW, MAT_GEOM_MESH);
+  const bool use_shadow_maps = inst_.scene != nullptr &&
+                               (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+                               !inst_.path_tracing.enabled() &&
+                               !inst_.path_tracing.pipeline_pending() &&
+                               !inst_.raytracing.hardware_shadows_requested();
+  if (use_shadow_maps) {
+    request_shader(default_surface, MAT_PIPE_SHADOW, MAT_GEOM_MESH);
+  }
 
   return shaders_are_ready ? DEFAULT_MATERIALS : NONE;
 }

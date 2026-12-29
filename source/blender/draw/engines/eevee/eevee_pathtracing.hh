@@ -961,7 +961,7 @@ class PathTracingModule {
   ComputeShader trace_compute_shader();
   SerShader trace_ser_shader();
   bool request_viewport_pipelines();
-  bool poll_pipelines_ready(int *r_done = nullptr, int *r_total = nullptr);
+  bool poll_pipelines_ready(int *r_done = nullptr, int *r_total = nullptr, bool wait_aux = true);
   gpu::RTPipeline *trace_pipeline_get();
   bool use_camera_alpha_peel() const;
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
@@ -969,7 +969,7 @@ class PathTracingModule {
   void resolve_components(draw::View &view, bool temporal, DeferredLayer &layer);
   void allocate_surfaces();
   void evaluate_surfaces(draw::View &view);
-  void light_sync(draw::ObjectRef &ob_ref);
+  void light_sync(draw::ObjectRef &ob_ref, int instance_index = 0);
   void build_light_bvh(Span<LocalLightBounds> mesh_bounds);
   uint build_light_bvh_recursive(MutableSpan<LocalLightBounds> bounds,
                                  int start,

@@ -53,6 +53,12 @@
 #ifndef PT_MAT_FLAG_TRANSPARENT_TRANSMISSION
 #  define PT_MAT_FLAG_TRANSPARENT_TRANSMISSION (1u << 29u)
 #endif
+#ifndef PT_MAT_FLAG_COLOR_GLOSSY
+#  define PT_MAT_FLAG_COLOR_GLOSSY (1u << 30u)
+#endif
+#ifndef PT_MAT_FLAG_SINGLE_GGX
+#  define PT_MAT_FLAG_SINGLE_GGX (1u << 31u)
+#endif
 #ifndef PT_RAY_RAYCAST
 #  define PT_RAY_RAYCAST (1u << 7u)
 #endif
@@ -135,6 +141,8 @@
 #define PT_DATA_FLAG2_VOLUMETRIC_SHADOWS (1u << 9u)
 #define PT_DATA_FLAG2_CYCLES_ALIGNMENT (1u << 10u)
 #define PT_DATA_FLAG2_HAS_DEFERRED_ALPHA (1u << 12u)
+/* Bits 13..14 live in eevee_pathtracing_ray_flags.h. */
+#define PT_DATA_FLAG2_DIRECT_RECONSTRUCT (1u << 15u)
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
 #define PT_VDB_FLAG_EMIT_CAMERA_ONLY (1u << 1u)

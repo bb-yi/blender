@@ -38,6 +38,8 @@ PtHit pt_trace_ray_ser(RaytracingAccelerationStructure as_accel,
   r.TMin = t_min;
   r.Direction = dir;
   r.TMax = t_max;
+  /* All PT TLAS geometry is opaque triangles with no AnyHit shaders. */
+  const uint eff_flags = ray_flags | RAY_FLAG_FORCE_OPAQUE;
 
 #if PT_USE_SER != 0
   if (do_reorder) {
@@ -45,12 +47,28 @@ PtHit pt_trace_ray_ser(RaytracingAccelerationStructure as_accel,
     payload.dummy = 0u;
     /* 本渲染器没有 AnyHit 着色器，强制不透明可跳过任何 HitGroup 回调开销。 */
     HitObject hit_obj = HitObject::TraceRay(
-        as_accel, ray_flags | RAY_FLAG_FORCE_OPAQUE, mask, 0u, 0u, 0u, r, payload);
-    /* 按 命中/未命中 + 材质类型 + 实例低位 合并 8bit 一致性提示，聚拢同材质同纹理线程。 */
-    uint hint = hit_obj.IsHit() ?
-                    ((mat_hint & 3u) | ((hit_obj.GetInstanceID() & 0x3Fu) << 2u)) :
-                    0xFFu;
-    ReorderThread(hit_obj, hint, 8u);
+        as_accel, eff_flags, mask, 0u, 0u, 0u, r, payload);
+    /* 12-bit SER coherence hint (MSB -> LSB):
+     *   bit 11     : hit (0) vs miss (1), eliminating hit/miss hint collisions
+     *   bits 10..9 : ray class (0=diffuse, 1=glossy, 2=transmission, 3=other)
+     *   bits 8..1  : hit instance bucket (8b XOR-folded) / miss sky octant
+     *   bit 0      : coarse primitive chunk to cluster material slots on large meshes */
+    uint ray_class = (mat_hint != 0u) ?
+                         (mat_hint & 3u) :
+                         (((mask & 0x20u) != 0u) ? 2u : (((mask & 0x10u) != 0u) ? 1u : 0u));
+    uint hint;
+    if (hit_obj.IsHit()) {
+      uint iid = hit_obj.GetInstanceID();
+      uint inst_bucket = (iid ^ (iid >> 8u)) & 0xFFu;
+      uint prim_bucket = (hit_obj.GetPrimitiveIndex() >> 9u) & 1u;
+      hint = (ray_class << 9u) | (inst_bucket << 1u) | prim_bucket;
+    }
+    else {
+      uint octant = ((dir.x >= 0.0f) ? 1u : 0u) | ((dir.y >= 0.0f) ? 2u : 0u) |
+                    ((dir.z >= 0.0f) ? 4u : 0u);
+      hint = (1u << 11u) | (ray_class << 9u) | (octant << 6u);
+    }
+    ReorderThread(hit_obj, hint, 12u);
 
     PtHit res;
     res.hit = hit_obj.IsHit();
@@ -70,8 +88,8 @@ PtHit pt_trace_ray_ser(RaytracingAccelerationStructure as_accel,
   }
 #endif
 
-  RayQuery<RAY_FLAG_NONE> q;
-  q.TraceRayInline(as_accel, ray_flags, mask, r);
+  RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+  q.TraceRayInline(as_accel, eff_flags, mask, r);
   while (q.Proceed()) {
   }
 

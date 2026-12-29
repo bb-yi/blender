@@ -207,7 +207,7 @@ struct UnpackResources {
       if (t_q_min < t_q_max) {
         rayQuery sq;
         rayQueryInitialize(
-            sq, srt.scene_as, gpu_RayFlagsNone, PT_RAY_CAMERA_MASK, query_ro, t_q_min, query_dir, t_q_max);
+            sq, srt.scene_as, gpu_RayFlagsOpaque, PT_RAY_CAMERA_MASK, query_ro, t_q_min, query_dir, t_q_max);
         while (rayQueryProceed(sq)) {
         }
         if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
@@ -291,7 +291,7 @@ struct UnpackResources {
     if (recover_from_sky) {
       rayQuery tq;
       rayQueryInitialize(
-          tq, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, 1e-4f, ray_dir_trace, 1.0e20f);
+          tq, srt.scene_as, gpu_RayFlagsOpaque, 0x04u, ro, 1e-4f, ray_dir_trace, 1.0e20f);
       while (rayQueryProceed(tq)) {
       }
       if (rayQueryGetIntersectionType(tq, true) != gpu_RayQueryCommittedIntersectionNone) {
@@ -378,7 +378,7 @@ struct UnpackResources {
     if (t_cur < t_max_q) {
       rayQuery snap_q;
       rayQueryInitialize(
-          snap_q, srt.scene_as, gpu_RayFlagsNone, 0x04u, ro, t_cur, ray_dir, t_max_q);
+          snap_q, srt.scene_as, gpu_RayFlagsOpaque, 0x04u, ro, t_cur, ray_dir, t_max_q);
       while (rayQueryProceed(snap_q)) {
       }
       if (rayQueryGetIntersectionType(snap_q, true) != gpu_RayQueryCommittedIntersectionNone) {
@@ -398,7 +398,7 @@ struct UnpackResources {
     rayQuery fg_q;
     rayQueryInitialize(fg_q,
                        srt.scene_as,
-                       gpu_RayFlagsNone,
+                       gpu_RayFlagsOpaque,
                        0x04u,
                        ro,
                        1e-4f,
@@ -581,9 +581,17 @@ struct UnpackResources {
   if (allow_obj_mv && snapped_inst_id < srt.pathtracing_data.instance_count) {
     const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
     use_raster = use_raster || (inst.visibility_mask & PT_INST_FLAG_DEFORMING) != 0u;
-    prev_wp = (inst.prev_object_to_world *
-               (inverse(inst.object_to_world) * float4(wp, 1.0f)))
-                  .xyz;
+    /* Static instances have identical current/previous transforms: skip per-pixel inverse(mat4). */
+    const bool inst_moved =
+        any(notEqual(inst.object_to_world[3], inst.prev_object_to_world[3])) ||
+        any(notEqual(inst.object_to_world[0], inst.prev_object_to_world[0])) ||
+        any(notEqual(inst.object_to_world[1], inst.prev_object_to_world[1])) ||
+        any(notEqual(inst.object_to_world[2], inst.prev_object_to_world[2]));
+    if (inst_moved) {
+      prev_wp = (inst.prev_object_to_world *
+                 (inverse(inst.object_to_world) * float4(wp, 1.0f)))
+                    .xyz;
+    }
   }
   /* Rigid transforms give exact reprojection across a shutter. For vertex motion use a
    * linear extrapolation of the raster vector, falling back to the other shutter endpoint. */

@@ -34,13 +34,22 @@ void SphereProbeModule::init()
 
 void SphereProbeModule::begin_sync()
 {
+  remap_ps_.init();
+  convolve_ps_.init();
+  sum_sh_ps_.init();
+  sum_sun_ps_.init();
+  select_ps_.init();
+
+  if (instance_.path_tracing.enabled() || instance_.path_tracing.pipeline_pending()) {
+    return;
+  }
+
   LightProbeModule &light_probes = instance_.light_probes;
   SphereProbeData &world_data = *static_cast<SphereProbeData *>(&light_probes.world_sphere_);
   {
     gpu::Shader *shader = instance_.shaders.static_shader_get(SPHERE_PROBE_REMAP);
 
     PassSimple &pass = remap_ps_;
-    pass.init();
     pass.specialize_constant(shader, "extract_sh", &extract_sh_);
     pass.specialize_constant(shader, "extract_sun", &extract_sun_);
     pass.shader_set(shader);
@@ -58,7 +67,6 @@ void SphereProbeModule::begin_sync()
   }
   {
     PassSimple &pass = convolve_ps_;
-    pass.init();
     pass.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_CONVOLVE));
     pass.bind_texture("cubemap_tx", &cubemap_tx_);
     pass.bind_texture("in_atlas_mip_tx", &convolve_input_);
@@ -72,7 +80,6 @@ void SphereProbeModule::begin_sync()
   }
   {
     PassSimple &pass = sum_sh_ps_;
-    pass.init();
     pass.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_IRRADIANCE));
     pass.push_constant("probe_remap_dispatch_size", &dispatch_probe_pack_);
     pass.bind_ssbo("in_sh", &tmp_spherical_harmonics_);
@@ -82,7 +89,6 @@ void SphereProbeModule::begin_sync()
   }
   {
     PassSimple &pass = sum_sun_ps_;
-    pass.init();
     pass.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_SUNLIGHT));
     pass.push_constant("sun_id", &extract_sun_index_);
     pass.push_constant("probe_remap_dispatch_size", &dispatch_probe_pack_);
@@ -94,7 +100,6 @@ void SphereProbeModule::begin_sync()
   }
   {
     PassSimple &pass = select_ps_;
-    pass.init();
     pass.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_SELECT));
     pass.push_constant("lightprobe_sphere_count", &lightprobe_sphere_count_);
     pass.bind_ssbo("lightprobe_sphere_buf", &data_buf_);
@@ -256,6 +261,26 @@ void SphereProbeModule::remap_to_octahedral_projection(const SphereProbeAtlasCoo
                                                        bool extract_spherical_harmonics,
                                                        int extract_sun_index)
 {
+  if (remap_ps_.is_empty()) {
+    SphereProbeData &world_data = *static_cast<SphereProbeData *>(
+        &instance_.light_probes.world_sphere_);
+    gpu::Shader *shader = instance_.shaders.static_shader_get(SPHERE_PROBE_REMAP);
+    remap_ps_.specialize_constant(shader, "extract_sh", &extract_sh_);
+    remap_ps_.specialize_constant(shader, "extract_sun", &extract_sun_);
+    remap_ps_.shader_set(shader);
+    remap_ps_.bind_texture("cubemap_tx", &cubemap_tx_);
+    remap_ps_.bind_texture("atlas_tx", &probes_tx_);
+    remap_ps_.bind_image("atlas_img", &probes_tx_);
+    remap_ps_.bind_ssbo("out_sh", &tmp_spherical_harmonics_);
+    remap_ps_.bind_ssbo("out_sun", &tmp_sunlight_);
+    remap_ps_.push_constant("do_remap_mip0", &do_remap_mip0_);
+    remap_ps_.push_constant("probe_coord_packed", reinterpret_cast<int4 *>(&probe_sampling_coord_));
+    remap_ps_.push_constant("write_coord_packed", reinterpret_cast<int4 *>(&probe_write_coord_));
+    remap_ps_.push_constant("world_coord_packed", reinterpret_cast<int4 *>(&world_data.atlas_coord));
+    remap_ps_.bind_resources(instance_.uniform_data);
+    remap_ps_.dispatch(&dispatch_probe_pack_);
+  }
+
   /* Update shader parameters that change per dispatch. */
   probe_sampling_coord_ = atlas_coord.as_sampling_coord();
   probe_write_coord_ = atlas_coord.as_write_coord(0);
@@ -268,6 +293,21 @@ void SphereProbeModule::remap_to_octahedral_projection(const SphereProbeAtlasCoo
   instance_.manager->submit(remap_ps_);
 
   if (convolve_octahedral) {
+    if (convolve_ps_.is_empty()) {
+      convolve_ps_.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_CONVOLVE));
+      convolve_ps_.bind_texture("cubemap_tx", &cubemap_tx_);
+      convolve_ps_.bind_texture("in_atlas_mip_tx", &convolve_input_);
+      convolve_ps_.bind_image("out_atlas_mip_img", &convolve_output_);
+      convolve_ps_.push_constant("probe_coord_packed",
+                                 reinterpret_cast<int4 *>(&probe_sampling_coord_));
+      convolve_ps_.push_constant("write_coord_packed",
+                                 reinterpret_cast<int4 *>(&probe_write_coord_));
+      convolve_ps_.push_constant("read_coord_packed",
+                                 reinterpret_cast<int4 *>(&probe_read_coord_));
+      convolve_ps_.push_constant("read_lod", &convolve_lod_);
+      convolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+      convolve_ps_.dispatch(&dispatch_probe_convolve_);
+    }
     /* Populate the mip levels */
     for (auto i : IndexRange(SPHERE_PROBE_MIPMAP_LEVELS - 1)) {
       convolve_lod_ = i;
@@ -284,9 +324,27 @@ void SphereProbeModule::remap_to_octahedral_projection(const SphereProbeAtlasCoo
 
   /* This is only true for the world probe. */
   if (extract_spherical_harmonics) {
+    if (sum_sh_ps_.is_empty()) {
+      sum_sh_ps_.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_IRRADIANCE));
+      sum_sh_ps_.push_constant("probe_remap_dispatch_size", &dispatch_probe_pack_);
+      sum_sh_ps_.bind_ssbo("in_sh", &tmp_spherical_harmonics_);
+      sum_sh_ps_.bind_ssbo("out_sh", &spherical_harmonics_);
+      sum_sh_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sum_sh_ps_.dispatch(1);
+    }
     instance_.manager->submit(sum_sh_ps_);
   }
   if (extract_sun_) {
+    if (sum_sun_ps_.is_empty()) {
+      sum_sun_ps_.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_SUNLIGHT));
+      sum_sun_ps_.push_constant("sun_id", &extract_sun_index_);
+      sum_sun_ps_.push_constant("probe_remap_dispatch_size", &dispatch_probe_pack_);
+      sum_sun_ps_.bind_ssbo("in_sun", &tmp_sunlight_);
+      sum_sun_ps_.bind_ssbo("sunlight_buf", &instance_.world.sunlight);
+      sum_sun_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sum_sun_ps_.dispatch(1);
+      sum_sun_ps_.barrier(GPU_BARRIER_UNIFORM);
+    }
     extract_sun_index_ = extract_sun_index;
     instance_.manager->submit(sum_sun_ps_);
   }
@@ -352,9 +410,27 @@ void SphereProbeModule::set_view(View & /*view*/)
   data_buf_.push_update();
 
   lightprobe_sphere_count_ = probe_id;
-  dispatch_probe_select_.x = divide_ceil_u(lightprobe_sphere_count_,
-                                           SPHERE_PROBE_SELECT_GROUP_SIZE);
-  instance_.manager->submit(select_ps_);
+  const bool skip_select = instance_.path_tracing.enabled() &&
+                           !instance_.path_tracing.uses_world_capture() &&
+                           !instance_.pipelines.needs_pt_colors &&
+                           instance_.pipelines.forward.is_empty() && probe_active.is_empty() &&
+                           !instance_.volume.enabled() &&
+                           !instance_.light_probes.world_sphere_.use_for_render;
+  if (!skip_select) {
+    if (select_ps_.is_empty()) {
+      select_ps_.shader_set(instance_.shaders.static_shader_get(SPHERE_PROBE_SELECT));
+      select_ps_.push_constant("lightprobe_sphere_count", &lightprobe_sphere_count_);
+      select_ps_.bind_ssbo("lightprobe_sphere_buf", &data_buf_);
+      instance_.volume_probes.bind_resources(select_ps_);
+      instance_.sampling.bind_resources(select_ps_);
+      select_ps_.bind_resources(instance_.uniform_data);
+      select_ps_.dispatch(&dispatch_probe_select_);
+      select_ps_.barrier(GPU_BARRIER_UNIFORM);
+    }
+    dispatch_probe_select_.x = divide_ceil_u(lightprobe_sphere_count_,
+                                             SPHERE_PROBE_SELECT_GROUP_SIZE);
+    instance_.manager->submit(select_ps_);
+  }
 
   sync_display(probe_active);
 }

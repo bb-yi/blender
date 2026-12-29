@@ -97,14 +97,23 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
   }
   sample_count_ = divide_ceil_u(sample_count_, motion_blur_steps_);
 
-  const Object *cam_ob = scene_ref != nullptr ? scene_ref->camera : nullptr;
-  const bool has_cam_dof = (cam_ob != nullptr && cam_ob->type == OB_CAMERA &&
-                            cam_ob->data != nullptr &&
-                            (id_cast<const blender::Camera *>(cam_ob->data)->dof.flag &
-                             CAM_DOF_ENABLED) != 0);
-  const bool dof_jitter_active = scene_ref != nullptr &&
-                                 ((scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER) != 0) &&
-                                 has_cam_dof;
+  const Object *cam_ob = inst_.camera_eval_object != nullptr ?
+                             inst_.camera_eval_object :
+                             (scene_ref != nullptr ? scene_ref->camera : nullptr);
+  const blender::Camera *cam_data = (cam_ob != nullptr && cam_ob->type == OB_CAMERA &&
+                                     cam_ob->data != nullptr) ?
+                                        id_cast<const blender::Camera *>(cam_ob->data) :
+                                        nullptr;
+  const bool has_cam_dof = (cam_data != nullptr &&
+                            (cam_data->dof.flag & CAM_DOF_ENABLED) != 0 &&
+                            cam_data->type != CAM_PANO);
+  const bool explicit_dof_jitter = scene_ref != nullptr &&
+                                   ((scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER) != 0);
+  const bool motion_blur_requested = !inst_.is_viewport() && inst_.motion_blur.is_requested();
+  const bool auto_pt_dof_jitter = !explicit_dof_jitter && pt_enabled && !inst_.is_viewport() &&
+                                  !inst_.is_dlss_guide_render && scene_ref != nullptr &&
+                                  scene_ref->eevee.pathtracing_cycles_alignment != 0 &&
+                                  has_cam_dof && sample_count_ >= 4;
   const bool user_explicit_pt_spp = scene_ref != nullptr &&
                                     scene_ref->eevee.pathtracing_samples_initialized != 0 &&
                                     scene_ref->eevee.pathtracing_samples_per_pixel > 1;
@@ -120,6 +129,9 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
                              pt_denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE &&
                              std::getenv("EEVEE_PT_NO_NRD") == nullptr &&
                              !inst_.path_tracing.sequence_unbiased_final();
+  /* Cap auto_pt_spp_ <= 2 at >= 32 spp (with motion_blur_steps_ == 1) so NRD/DLSS-RR/OIDN3/SHaRC
+   * retain >= 16 temporal frames and >= 4 auto-split shutter intervals on moving stills while
+   * giving static indoor scenes with R_MBLUR enabled 2x Frame-0 samples and faster offline NRD. */
   if (pt_enabled && !inst_.is_viewport() && !sequence && motion_blur_steps_ == 1 &&
       scene_ref != nullptr && pt_denoise_on &&
       scene_ref->eevee.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
@@ -127,9 +139,6 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
       !user_explicit_pt_spp)
   {
     if (sample_count_ >= 32) {
-      auto_pt_spp_ = dof_jitter_active ? 2 : 4;
-    }
-    else if (sample_count_ >= 16 && !dof_jitter_active) {
       auto_pt_spp_ = 2;
     }
     if (auto_pt_spp_ > 1) {
@@ -137,7 +146,7 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
     }
   }
 
-  if (scene_ref != nullptr && (scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER)) {
+  if (explicit_dof_jitter) {
     if (sample_count_ == infinite_sample_count_) {
       /* Special case for viewport continuous rendering. We clamp to a max sample
        * to avoid the jittered dof never converging. */
@@ -153,6 +162,18 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
       dof_sample_count_ = sampling_web_sample_count_get(dof_web_density_, dof_ring_count_);
       sample_count_ = divide_ceil_u(sample_count_, dof_sample_count_) * dof_sample_count_;
     }
+  }
+  else if (auto_pt_dof_jitter) {
+    /* Preserve the exact sample budget without web-ring inflation. When single-step motion blur
+     * may auto-split the shutter, keep a 4-sample lens period so split_motion_blur_steps() can
+     * divide the shutter while dof_disk_sample_get() stratifies across all sample groups. */
+    const bool may_auto_split_shutter = motion_blur_requested && !sequence &&
+                                        motion_blur_steps_ == 1 &&
+                                        scene_ref->eevee.time_limit <= 0.0f &&
+                                        sample_count_ >= 8 && (sample_count_ % 4) == 0;
+    dof_sample_count_ = may_auto_split_shutter ? 4 : sample_count_;
+    dof_ring_count_ = math::max<uint64_t>(
+        1, sampling_web_ring_count_get(dof_web_density_, dof_sample_count_));
   }
   else {
     dof_ring_count_ = 0;
@@ -489,9 +510,21 @@ void Sampling::dof_disk_sample_get(float *r_radius, float *r_theta) const
      * between shutter intervals to cover the aperture even at two samples per time. */
     const int i = index % count;
     const bool center = (count & 1) && i == count - 1;
-    const float phase = float(index / count) / float(motion_blur_steps_);
+    const int group = index / count;
+    const uint64_t phase_count = math::max(
+        motion_blur_steps_, math::max<uint64_t>(1, sample_count_ / uint64_t(count)));
+    const float phase = float(group) / float(phase_count);
     const float step = 0.5f * (std::sqrt(5.0f) - 1.0f);
-    *r_radius = center ? 0.0f : std::sqrt(float((i & ~1) + 1 + (count & 1)) / float(count));
+    uint32_t bits = uint32_t(group);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    bits = (bits << 16u) | (bits >> 16u);
+    const float vdc = float(bits) * 2.3283064365386963e-10f;
+    const float r_sub = math::fract(vdc + 0.5f / float(phase_count));
+    *r_radius = center ? 0.0f :
+                         std::sqrt((float((i & ~1) + (count & 1)) + 2.0f * r_sub) / float(count));
     *r_theta = float(M_PI) * (math::fract(phase + step * float(i / 2)) + float(i & 1));
     return;
   }

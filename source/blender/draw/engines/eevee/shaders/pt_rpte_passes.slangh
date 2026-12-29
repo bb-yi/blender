@@ -14,7 +14,6 @@ struct PtRpteShiftOut {
 [noinline]
 PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
                                   int2 dst_px,
-                                  bool is_temporal_fwd,
                                   float3 dst_x0,
                                   float3 dst_n0,
                                   float dst_cam_dist)
@@ -82,9 +81,6 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
                         pt_curve_segment_index(inst.visibility_mask, prim_idx) : prim_idx;
   if ((inst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) != 0u || record_idx >= inst.primitive_count) {
     return res_out;
-  }
-  if (is_temporal_fwd) {
-    x1 = pt_from_prev_world(inst, x1);
   }
 
   /* N5 实时取舍: rc_idx 3..5 前缀重放采用 fast guide 解码与空介质栈以保住 Compute 占用率 */
@@ -416,9 +412,30 @@ void pt_rpte_temporal_main(uint2 px)
   float3 hist_F = pt_rgb9e5_unpack(hist_r.tail.y);
   float hist_phat = pt_rpte_target_pdf(hist_F);
 
-  /* Forward 传 true (prev->curr 同步动态 x1); Backward 对本帧 curr_r 传 false (§2) */
-  PtRpteShiftOut fwd = pt_rpte_eval_shift(hist_r, int2(px), true, curr_x0, curr_n0, curr_cam_d);
-  PtRpteShiftOut bwd = pt_rpte_eval_shift(curr_r, hist_px, false, prev_x0, prev_n0, curr_cam_d);
+  /* Pre-sync hist_r x1 (prev -> curr world) before shifting so both forward and backward calls
+   * pass runtime-only arguments and Slang does not specialize/clone [noinline] pt_rpte_eval_shift. */
+  PtRestirReservoir hist_r_curr = hist_r;
+  uint hist_rc_idx = (hist_r.desc_misc.y >> 16u) & 0xFFu;
+  uint hist_rc_iid = hist_r.desc_geo.x;
+  if (hist_rc_idx != RPTE_RC_IDX_DIR_COPY && hist_rc_iid < pt.instance_count) {
+    InstanceRecord hist_inst = instance_buf[hist_rc_iid];
+    uint hist_rec_idx = (hist_inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u ?
+                            pt_curve_segment_index(hist_inst.visibility_mask, hist_r.desc_geo.y) :
+                            hist_r.desc_geo.y;
+    if ((hist_inst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) == 0u &&
+        hist_rec_idx < hist_inst.primitive_count)
+    {
+      float3 x1_new = pt_from_prev_world(
+          hist_inst,
+          float3(asfloat(hist_r.x1_pos_n.x),
+                 asfloat(hist_r.x1_pos_n.y),
+                 asfloat(hist_r.x1_pos_n.z)));
+      hist_r_curr.x1_pos_n.xyz = asuint(x1_new);
+    }
+  }
+
+  PtRpteShiftOut fwd = pt_rpte_eval_shift(hist_r_curr, int2(px), curr_x0, curr_n0, curr_cam_d);
+  PtRpteShiftOut bwd = pt_rpte_eval_shift(curr_r, hist_px, prev_x0, prev_n0, curr_cam_d);
 
   float fwd_phat = fwd.valid ? pt_rpte_target_pdf(fwd.contrib) : 0.0f;
   float bwd_phat = bwd.valid ? pt_rpte_target_pdf(bwd.contrib) : 0.0f;
@@ -452,22 +469,13 @@ void pt_rpte_temporal_main(uint2 px)
     if (isnan(W_fin) || isinf(W_fin)) {
       W_fin = 0.0f;
     }
-    PtRestirReservoir out_r = hist_r;
+    PtRestirReservoir out_r = hist_r_curr;
     uint next_stag = min(stag_age + 1u, 255u);
     out_r.desc_misc.y = (hist_r.desc_misc.y & 0xFFFFFF00u) | (new_M & 0xFFu);
     out_r.desc_misc.z = asuint(fwd.new_cached_jac);
     out_r.tail.x = asuint(W_fin);
     out_r.tail.y = pt_rgb9e5_pack(fwd.contrib);
     out_r.tail.w = (curr_mid & 0x00FFFFFFu) | (next_stag << 24u);
-    uint rc_iid = out_r.desc_geo.x;
-    if (((out_r.desc_misc.y >> 16u) & 0xFFu) != RPTE_RC_IDX_DIR_COPY && rc_iid < pt.instance_count) {
-      float3 x1_new = pt_from_prev_world(
-          instance_buf[rc_iid],
-          float3(asfloat(hist_r.x1_pos_n.x),
-                 asfloat(hist_r.x1_pos_n.y),
-                 asfloat(hist_r.x1_pos_n.z)));
-      out_r.x1_pos_n.xyz = asuint(x1_new);
-    }
     rpte_res_curr[self_idx] = out_r;
   }
   else {
@@ -547,7 +555,6 @@ void pt_rpte_spatial_main(uint3 gid)
   PtRpteShiftOut sout = pt_rpte_eval_shift(
       self_r,
       nb,
-      false,
       nb_pt.xyz,
       pt_safe_normalize(nb_nr.xyz, float3(0, 0, 1)),
       nb_pt.w);

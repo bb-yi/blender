@@ -728,14 +728,8 @@ void ShadowPipeline::render(View &view)
  *
  * \{ */
 
-void ScreenSpaceShadowFilter::sync()
+void ScreenSpaceShadowFilter::init_passes()
 {
-  const float white = 1.0f;
-  dummy_source_tx_.ensure_2d_array(
-      gpu::TextureFormat::SFLOAT_16, int2(1), 1, GPU_TEXTURE_USAGE_SHADER_READ, &white);
-  dummy_white_tx_.ensure_2d(
-      gpu::TextureFormat::SFLOAT_16, int2(1), GPU_TEXTURE_USAGE_SHADER_READ, &white);
-
   horizontal_ps_.init();
   horizontal_ps_.state_set(DRW_STATE_WRITE_COLOR);
   horizontal_ps_.shader_set(inst_.shaders.static_shader_get(SHADOW_MASK_FILTER_LAYERED));
@@ -753,6 +747,26 @@ void ScreenSpaceShadowFilter::sync()
   vertical_ps_.push_constant("filter_direction", int2(0, 1));
   vertical_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 
+  passes_synced_ = true;
+}
+
+void ScreenSpaceShadowFilter::sync()
+{
+  const float white = 1.0f;
+  dummy_source_tx_.ensure_2d_array(
+      gpu::TextureFormat::SFLOAT_16, int2(1), 1, GPU_TEXTURE_USAGE_SHADER_READ, &white);
+  dummy_white_tx_.ensure_2d(
+      gpu::TextureFormat::SFLOAT_16, int2(1), GPU_TEXTURE_USAGE_SHADER_READ, &white);
+
+  horizontal_ps_.init();
+  vertical_ps_.init();
+  passes_synced_ = false;
+  if (!inst_.path_tracing.enabled() && !inst_.path_tracing.pipeline_pending() &&
+      inst_.render_buffers.data.shadow_id >= 0)
+  {
+    init_passes();
+  }
+
   this->release();
 }
 
@@ -769,6 +783,9 @@ void ScreenSpaceShadowFilter::render(View &view, int2 extent, gpu::Texture *dept
   if (source_tx_ == nullptr || source_tx_ == dummy_source_tx_.gpu_texture() || depth_tx == nullptr) {
     scene_shadow_tx_ = dummy_white_tx_.gpu_texture();
     return;
+  }
+  if (!passes_synced_) {
+    init_passes();
   }
 
   scratch_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16, extent, GPU_TEXTURE_USAGE_GENERAL);
@@ -2501,155 +2518,157 @@ void DeferredLayer::end_sync(bool is_first_pass,
       }
     }
 
-    {
-      PassSimple &pass = eval_light_ps_;
-      pass.init();
-
-      /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
-      if (closure_bits_ & CLOSURE_TRANSMISSION) {
-        PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
-        sub.shader_set(inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND));
-        sub.bind_resources(inst_.lights);
-        sub.bind_resources(inst_.shadows);
-        sub.bind_resources(inst_.hiz_buffer.front);
-        sub.bind_resources(inst_.uniform_data);
-        sub.bind_resources(inst_.sampling);
-        sub.bind_resources(inst_.render_textures);
-        sub.bind_texture("utility_tx", &inst_.pipelines.utility_tx);
-        sub.bind_texture("gbuf_header_tx", &inst_.gbuffer.header_tx);
-        sub.bind_image("gbuf_normal_img", &inst_.gbuffer.normal_tx);
-        sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL);
-        /* Render where there is transmission and the thickness from shadow bit is set. */
-        uint8_t stencil_bits = uint8_t(StencilBits::TRANSMISSION) |
-                               uint8_t(StencilBits::THICKNESS_FROM_SHADOW);
-        sub.state_stencil(0x0u, stencil_bits, stencil_bits);
-        sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
-        sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
-      }
+    eval_light_ps_.init();
+    combine_ps_.init();
+    if (!inst_.path_tracing.enabled()) {
       {
-        const bool use_transmission = (closure_bits_ & CLOSURE_TRANSMISSION) != 0;
-        const bool use_split_indirect = do_split_direct_indirect_radiance(inst_) ||
-                                        use_npr_radiance;
-        const bool use_lightprobe_eval = do_merge_direct_indirect_eval(inst_);
-        PassSimple::Sub &sub = pass.sub("Eval.Light");
-        /* Stencil rejects pixels without GBuffer data. Do not also depth-test this fullscreen pass:
-         * materials that write gl_FragDepth can move the prepass depth outside the fullscreen
-         * triangle compare range, leaving valid GBuffer pixels unlit. */
-        /* WORKAROUND: Avoid rasterizer discard by enabling stencil write, but the shaders actually
-         * use no fragment output. */
-        sub.state_set(deferred_light_state);
-        sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-        sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
-        sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
-        const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
-        auto set_specialization_constants =
-            [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
-              sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
-              sub.specialize_constant(sh, "use_split_indirect", use_split_indirect);
-              sub.specialize_constant(sh, "use_lightprobe_eval", use_lightprobe_eval);
-              sub.specialize_constant(sh, "use_transmission", use_transmission);
-              sub.specialize_constant(sh, "use_hardware_rt_shadows",
-                                        inst_.raytracing.hardware_shadow_ready());
-              sub.specialize_constant(sh, "shadow_ray_count", &shadow_scene.ray_count);
-              sub.specialize_constant(sh, "shadow_ray_step_count", &shadow_scene.step_count);
-            };
-        /* Submit the more costly ones first to avoid long tail in occupancy.
-         * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
+        PassSimple &pass = eval_light_ps_;
 
-        for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
-          gpu::Shader *sh = inst_.shaders.static_shader_get(
-              eShaderType(DEFERRED_LIGHT_SINGLE + i));
-          set_specialization_constants(sub, sh, false);
-          sub.shader_set(sh);
-          sub.bind_image("direct_radiance_imgs", &direct_radiance_txs_);
-          sub.bind_image("indirect_radiance_1_img", &indirect_result_.closures[0]);
-          sub.bind_image("indirect_radiance_2_img", &indirect_result_.closures[1]);
-          sub.bind_image("indirect_radiance_3_img", &indirect_result_.closures[2]);
-          sub.bind_resources(inst_.uniform_data);
-          sub.bind_resources(inst_.gbuffer);
-          sub.bind_texture("hardware_shadow_visibility_tx",
-                             inst_.raytracing.hardware_shadow_visibility_tx());
-          sub.bind_texture("hardware_shadow_overlap_tx",
-                           inst_.raytracing.hardware_shadow_overlap_tx());
+        /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
+        if (closure_bits_ & CLOSURE_TRANSMISSION) {
+          PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
+          sub.shader_set(inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND));
           sub.bind_resources(inst_.lights);
-          inst_.lights.bind_light_shader_resources(sub);
           sub.bind_resources(inst_.shadows);
+          sub.bind_resources(inst_.hiz_buffer.front);
+          sub.bind_resources(inst_.uniform_data);
           sub.bind_resources(inst_.sampling);
           sub.bind_resources(inst_.render_textures);
-          sub.bind_resources(inst_.hiz_buffer.front);
-          bind_npr_shadow_surface(sub, inst_, true);
-          sub.bind_resources(inst_.sphere_probes);
-          sub.bind_resources(inst_.volume_probes);
-          uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
-                                 uint8_t(StencilBits::CLOSURE_COUNT_1) |
-                                 uint8_t(StencilBits::TRANSMISSION);
-          const uint8_t closure_stencil = uint8_t((i + 1) << 4);
-          sub.state_stencil(0x0u, closure_stencil, compare_mask);
+          sub.bind_texture("utility_tx", &inst_.pipelines.utility_tx);
+          sub.bind_texture("gbuf_header_tx", &inst_.gbuffer.header_tx);
+          sub.bind_image("gbuf_normal_img", &inst_.gbuffer.normal_tx);
+          sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL);
+          /* Render where there is transmission and the thickness from shadow bit is set. */
+          uint8_t stencil_bits = uint8_t(StencilBits::TRANSMISSION) |
+                                 uint8_t(StencilBits::THICKNESS_FROM_SHADOW);
+          sub.state_stencil(0x0u, stencil_bits, stencil_bits);
           sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
-          if (use_transmission) {
-            /* Separate pass for transmission BSDF as their evaluation is quite costly. */
-            set_specialization_constants(sub, sh, true);
+          sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+        }
+        {
+          const bool use_transmission = (closure_bits_ & CLOSURE_TRANSMISSION) != 0;
+          const bool use_split_indirect = do_split_direct_indirect_radiance(inst_) ||
+                                          use_npr_radiance;
+          const bool use_lightprobe_eval = do_merge_direct_indirect_eval(inst_);
+          PassSimple::Sub &sub = pass.sub("Eval.Light");
+          /* Stencil rejects pixels without GBuffer data. Do not also depth-test this fullscreen pass:
+           * materials that write gl_FragDepth can move the prepass depth outside the fullscreen
+           * triangle compare range, leaving valid GBuffer pixels unlit. */
+          /* WORKAROUND: Avoid rasterizer discard by enabling stencil write, but the shaders actually
+           * use no fragment output. */
+          sub.state_set(deferred_light_state);
+          sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+          sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
+          sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
+          const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
+          auto set_specialization_constants =
+              [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
+                sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
+                sub.specialize_constant(sh, "use_split_indirect", use_split_indirect);
+                sub.specialize_constant(sh, "use_lightprobe_eval", use_lightprobe_eval);
+                sub.specialize_constant(sh, "use_transmission", use_transmission);
+                sub.specialize_constant(sh, "use_hardware_rt_shadows",
+                                          inst_.raytracing.hardware_shadow_ready());
+                sub.specialize_constant(sh, "shadow_ray_count", &shadow_scene.ray_count);
+                sub.specialize_constant(sh, "shadow_ray_step_count", &shadow_scene.step_count);
+              };
+          /* Submit the more costly ones first to avoid long tail in occupancy.
+           * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
+
+          for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
+            gpu::Shader *sh = inst_.shaders.static_shader_get(
+                eShaderType(DEFERRED_LIGHT_SINGLE + i));
+            set_specialization_constants(sub, sh, false);
             sub.shader_set(sh);
-            sub.state_stencil(
-                0x0u, closure_stencil | uint8_t(StencilBits::TRANSMISSION), compare_mask);
+            sub.bind_image("direct_radiance_imgs", &direct_radiance_txs_);
+            sub.bind_image("indirect_radiance_1_img", &indirect_result_.closures[0]);
+            sub.bind_image("indirect_radiance_2_img", &indirect_result_.closures[1]);
+            sub.bind_image("indirect_radiance_3_img", &indirect_result_.closures[2]);
+            sub.bind_resources(inst_.uniform_data);
+            sub.bind_resources(inst_.gbuffer);
+            sub.bind_texture("hardware_shadow_visibility_tx",
+                               inst_.raytracing.hardware_shadow_visibility_tx());
+            sub.bind_texture("hardware_shadow_overlap_tx",
+                             inst_.raytracing.hardware_shadow_overlap_tx());
+            sub.bind_resources(inst_.lights);
+            inst_.lights.bind_light_shader_resources(sub);
+            sub.bind_resources(inst_.shadows);
+            sub.bind_resources(inst_.sampling);
+            sub.bind_resources(inst_.render_textures);
+            sub.bind_resources(inst_.hiz_buffer.front);
+            bind_npr_shadow_surface(sub, inst_, true);
+            sub.bind_resources(inst_.sphere_probes);
+            sub.bind_resources(inst_.volume_probes);
+            uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
+                                   uint8_t(StencilBits::CLOSURE_COUNT_1) |
+                                   uint8_t(StencilBits::TRANSMISSION);
+            const uint8_t closure_stencil = uint8_t((i + 1) << 4);
+            sub.state_stencil(0x0u, closure_stencil, compare_mask);
             sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+            if (use_transmission) {
+              /* Separate pass for transmission BSDF as their evaluation is quite costly. */
+              set_specialization_constants(sub, sh, true);
+              sub.shader_set(sh);
+              sub.state_stencil(
+                  0x0u, closure_stencil | uint8_t(StencilBits::TRANSMISSION), compare_mask);
+              sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+            }
           }
         }
       }
-    }
-    {
-      PassSimple &pass = combine_ps_;
-      pass.init();
-      gpu::Shader *sh = inst_.shaders.static_shader_get(DEFERRED_COMBINE);
-      /* TODO(fclem): Could specialize directly with the pass index but this would break it for
-       * OpenGL and Vulkan implementation which aren't fully supporting the specialize
-       * constant. */
-      pass.specialize_constant(sh,
-                               "render_pass_diffuse_light_enabled",
-                               (rbuf_data.diffuse_light_id != -1) ||
-                                   (rbuf_data.diffuse_color_id != -1));
-      pass.specialize_constant(sh,
-                               "render_pass_specular_light_enabled",
-                               (rbuf_data.specular_light_id != -1) ||
-                                   (rbuf_data.specular_color_id != -1));
-      pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
-      pass.specialize_constant(
-          sh, "use_radiance_feedback", use_feedback_output_ && do_modify_radiance(inst_));
-      pass.specialize_constant(sh, "render_pass_normal_enabled", rbuf_data.normal_id != -1);
-      pass.specialize_constant(sh, "render_pass_position_enabled", rbuf_data.position_id != -1);
-      pass.specialize_constant(
-          sh, "render_passes_denoising_depth_enabled", rbuf_data.denoising_depth_id != -1);
-      pass.specialize_constant(
-          sh, "render_passes_denoising_normal_enabled", rbuf_data.denoising_normal_id != -1);
-      pass.specialize_constant(
-          sh, "render_passes_denoising_roughness_enabled", rbuf_data.denoising_roughness_id != -1);
-      pass.specialize_constant(sh,
-                               "render_passes_denoising_diffuse_albedo_enabled",
-                               rbuf_data.denoising_diffuse_albedo_id != -1);
-      pass.specialize_constant(sh,
-                               "render_passes_denoising_specular_albedo_enabled",
-                               rbuf_data.denoising_specular_albedo_id != -1);
-      pass.specialize_constant(sh,
-                               "use_albedo_roughness_weighting",
-                               (inst_.view_layer->eevee.denoising_pass_flags &
-                                EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
-      pass.shader_set(sh);
-      /* Use stencil test to reject pixels not written by this layer. */
-      pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL | DRW_STATE_STENCIL_NEQUAL);
-      /* Render where stencil is not 0. */
-      pass.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::HEADER_BITS));
-      pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);
-      pass.bind_texture("indirect_radiance_1_tx", &indirect_result_.closures[0]);
-      pass.bind_texture("indirect_radiance_2_tx", &indirect_result_.closures[1]);
-      pass.bind_texture("indirect_radiance_3_tx", &indirect_result_.closures[2]);
-      pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
-      pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
-      pass.bind_image("radiance_feedback_img", &radiance_feedback_tx_);
-      pass.bind_resources(inst_.gbuffer);
-      pass.bind_resources(inst_.uniform_data);
-      pass.bind_resources(inst_.hiz_buffer.front);
-      pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-      pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+      {
+        PassSimple &pass = combine_ps_;
+        gpu::Shader *sh = inst_.shaders.static_shader_get(DEFERRED_COMBINE);
+        /* TODO(fclem): Could specialize directly with the pass index but this would break it for
+         * OpenGL and Vulkan implementation which aren't fully supporting the specialize
+         * constant. */
+        pass.specialize_constant(sh,
+                                 "render_pass_diffuse_light_enabled",
+                                 (rbuf_data.diffuse_light_id != -1) ||
+                                     (rbuf_data.diffuse_color_id != -1));
+        pass.specialize_constant(sh,
+                                 "render_pass_specular_light_enabled",
+                                 (rbuf_data.specular_light_id != -1) ||
+                                     (rbuf_data.specular_color_id != -1));
+        pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
+        pass.specialize_constant(
+            sh, "use_radiance_feedback", use_feedback_output_ && do_modify_radiance(inst_));
+        pass.specialize_constant(sh, "render_pass_normal_enabled", rbuf_data.normal_id != -1);
+        pass.specialize_constant(sh, "render_pass_position_enabled", rbuf_data.position_id != -1);
+        pass.specialize_constant(
+            sh, "render_passes_denoising_depth_enabled", rbuf_data.denoising_depth_id != -1);
+        pass.specialize_constant(
+            sh, "render_passes_denoising_normal_enabled", rbuf_data.denoising_normal_id != -1);
+        pass.specialize_constant(
+            sh, "render_passes_denoising_roughness_enabled", rbuf_data.denoising_roughness_id != -1);
+        pass.specialize_constant(sh,
+                                 "render_passes_denoising_diffuse_albedo_enabled",
+                                 rbuf_data.denoising_diffuse_albedo_id != -1);
+        pass.specialize_constant(sh,
+                                 "render_passes_denoising_specular_albedo_enabled",
+                                 rbuf_data.denoising_specular_albedo_id != -1);
+        pass.specialize_constant(sh,
+                                 "use_albedo_roughness_weighting",
+                                 (inst_.view_layer->eevee.denoising_pass_flags &
+                                  EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
+        pass.shader_set(sh);
+        /* Use stencil test to reject pixels not written by this layer. */
+        pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL | DRW_STATE_STENCIL_NEQUAL);
+        /* Render where stencil is not 0. */
+        pass.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::HEADER_BITS));
+        pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);
+        pass.bind_texture("indirect_radiance_1_tx", &indirect_result_.closures[0]);
+        pass.bind_texture("indirect_radiance_2_tx", &indirect_result_.closures[1]);
+        pass.bind_texture("indirect_radiance_3_tx", &indirect_result_.closures[2]);
+        pass.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
+        pass.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
+        pass.bind_image("radiance_feedback_img", &radiance_feedback_tx_);
+        pass.bind_resources(inst_.gbuffer);
+        pass.bind_resources(inst_.uniform_data);
+        pass.bind_resources(inst_.hiz_buffer.front);
+        pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+        pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+      }
     }
   }
 }

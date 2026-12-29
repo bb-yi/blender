@@ -23,8 +23,9 @@ struct SharcResolveResources {
     return;
   }
 
-  SharcSlot slot = srt.sharc_buf[idx];
-  if (slot.key_lo == PT_SHARC_KEY_EMPTY) {
+  /* Read only key_lo (4B) first so empty/tombstone slots skip loading the full 80B struct. */
+  const uint key_lo = srt.sharc_buf[idx].key_lo;
+  if (key_lo == PT_SHARC_KEY_EMPTY) {
     return;
   }
 
@@ -36,6 +37,7 @@ struct SharcResolveResources {
     srt.sharc_buf[idx].accum_b = 0u;
     srt.sharc_buf[idx].accum_samples = 0u;
     srt.sharc_buf[idx].age = 0u;
+    srt.sharc_buf[idx].pad0 = 0u;
     srt.sharc_buf[idx].resolved = float4(0.0f);
     srt.sharc_buf[idx].accum_dir_x = 0u;
     srt.sharc_buf[idx].accum_dir_y = 0u;
@@ -45,11 +47,56 @@ struct SharcResolveResources {
     return;
   }
 
-  if (slot.key_lo == PT_SHARC_KEY_TOMBSTONE) {
+  if (key_lo == PT_SHARC_KEY_TOMBSTONE) {
     return;
   }
 
   const bool has_decay = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DECAY_SHARC) != 0u;
+  const uint accum_samples = srt.sharc_buf[idx].accum_samples;
+  const uint accum_dir_w = srt.sharc_buf[idx].accum_dir_w;
+  const bool has_new_data = (accum_samples > 0u) || (accum_dir_w > 0u);
+  /* 1-based monotonic frame stamp (0 reserved for uninitialized/newly-claimed slots). */
+  const uint frame_stamp = (srt.pathtracing_data.sample_index == 0xFFFFFFFFu) ?
+                               1u :
+                               (srt.pathtracing_data.sample_index + 1u);
+
+  /* Lazy expiry for untouched occupied slots: zero writes while still within the 90-frame TTL.
+   * guiding_vmf direction/concentration (s/len(s) and len(s)/w) are invariant to scalar decay,
+   * and deferred decay pow(0.96, dt) is applied once new data or decay arrives. */
+  if (!has_new_data && !has_decay) {
+    const uint last_touch = srt.sharc_buf[idx].age;
+    if (last_touch == 0u || frame_stamp < last_touch) {
+      srt.sharc_buf[idx].age = frame_stamp;
+      srt.sharc_buf[idx].pad0 = frame_stamp;
+      return;
+    }
+    if ((frame_stamp - last_touch) <= 90u) {
+      return;
+    }
+    /* Write tombstone so linear-probing chains remain intact for later entries. */
+    srt.sharc_buf[idx].key_lo = PT_SHARC_KEY_TOMBSTONE;
+    srt.sharc_buf[idx].key_hi = 0u;
+    srt.sharc_buf[idx].age = 0u;
+    srt.sharc_buf[idx].pad0 = 0u;
+    srt.sharc_buf[idx].resolved = float4(0.0f);
+    srt.sharc_buf[idx].guiding_vmf = float4(0.0f);
+    return;
+  }
+
+  SharcSlot slot = srt.sharc_buf[idx];
+  const uint last_touch = slot.age;
+  if (!has_new_data && last_touch != 0u && frame_stamp >= last_touch &&
+      (frame_stamp - last_touch) > 90u)
+  {
+    srt.sharc_buf[idx].key_lo = PT_SHARC_KEY_TOMBSTONE;
+    srt.sharc_buf[idx].key_hi = 0u;
+    srt.sharc_buf[idx].age = 0u;
+    srt.sharc_buf[idx].pad0 = 0u;
+    srt.sharc_buf[idx].resolved = float4(0.0f);
+    srt.sharc_buf[idx].guiding_vmf = float4(0.0f);
+    return;
+  }
+
   float3 prev_rad = slot.resolved.rgb;
   float prev_w = slot.resolved.a;
   if (any(isnan(prev_rad)) || any(isinf(prev_rad)) || isnan(prev_w) || isinf(prev_w)) {
@@ -62,10 +109,8 @@ struct SharcResolveResources {
     prev_w = min(prev_w, 4.0f);
   }
 
-  bool any_update = false;
-  if (slot.accum_samples > 0u) {
-    any_update = true;
-    const float inv_n = 1.0f / (1024.0f * float(slot.accum_samples));
+  if (accum_samples > 0u) {
+    const float inv_n = 1.0f / (1024.0f * float(accum_samples));
     float3 frame_rad = float3(float(slot.accum_r), float(slot.accum_g), float(slot.accum_b)) *
                        inv_n;
     if (any(isnan(frame_rad)) || any(isinf(frame_rad))) {
@@ -81,8 +126,8 @@ struct SharcResolveResources {
       frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
     }
     /* 对齐 NVIDIA SHARC 256 帧稳态累积窗口，解除 alpha >= 0.03f 硬下限消除体素频闪 */
-    const float new_w = min(prev_w + float(slot.accum_samples), 256.0f);
-    float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.004f, 1.0f);
+    const float new_w = min(prev_w + float(accum_samples), 256.0f);
+    float alpha = clamp(float(accum_samples) / max(new_w, 1.0f), 0.004f, 1.0f);
     if (has_decay) {
       alpha = max(alpha, 0.20f);
     }
@@ -92,17 +137,23 @@ struct SharcResolveResources {
     slot.resolved.a = has_decay ? (min(prev_w, 4.0f) * 0.75f) : prev_w;
   }
 
-  /* 亮度加权方向矩 EMA：亮面样本自动压住暗面样本权重，持续锁向窄缝亮区 */
-  const float g_decay = has_decay ? 0.5f : 0.96f;
+  /* 亮度加权方向矩 EMA：亮面样本自动压住暗面样本权重，持续锁向窄缝亮区。
+   * Catch up deferred 0.96^k decay across skipped idle frames using slot.pad0. */
+  const uint last_decay = slot.pad0;
+  const uint decay_dt = (last_decay != 0u && frame_stamp > last_decay) ?
+                            min(frame_stamp - last_decay, 90u) :
+                            1u;
+  const float base_decay = has_decay ? 0.5f : 0.96f;
+  const float g_decay = (decay_dt > 1u) ? (base_decay * pow(0.96f, float(decay_dt - 1u))) :
+                                          base_decay;
   float3 g_xyz = (any(isnan(slot.guiding_vmf.xyz)) || any(isinf(slot.guiding_vmf.xyz))) ?
                      float3(0.0f) :
                      slot.guiding_vmf.xyz;
   float g_w = (isnan(slot.guiding_vmf.w) || isinf(slot.guiding_vmf.w)) ? 0.0f : slot.guiding_vmf.w;
   float3 s_ema = g_xyz * g_decay;
   float w_ema = g_w * g_decay;
-  if (slot.accum_dir_w > 0u) {
-    any_update = true;
-    const float w_f = float(slot.accum_dir_w) * (1.0f / 4096.0f);
+  if (accum_dir_w > 0u) {
+    const float w_f = float(accum_dir_w) * (1.0f / 4096.0f);
     const float3 s_f = float3(float(slot.accum_dir_x),
                               float(slot.accum_dir_y),
                               float(slot.accum_dir_z)) *
@@ -120,20 +171,10 @@ struct SharcResolveResources {
   }
   slot.guiding_vmf = float4(s_ema, w_ema);
 
-  if (any_update) {
-    slot.age = 0u;
+  if (has_new_data || last_touch == 0u || frame_stamp < last_touch) {
+    slot.age = frame_stamp;
   }
-  else {
-    slot.age = slot.age + 1u;
-    if (slot.age > 90u) {
-      /* Write tombstone so linear-probing chains remain intact for later entries. */
-      slot.key_lo = PT_SHARC_KEY_TOMBSTONE;
-      slot.key_hi = 0u;
-      slot.age = 0u;
-      slot.resolved = float4(0.0f);
-      slot.guiding_vmf = float4(0.0f);
-    }
-  }
+  slot.pad0 = frame_stamp;
 
   slot.accum_r = 0u;
   slot.accum_g = 0u;

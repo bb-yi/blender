@@ -211,10 +211,26 @@ bool pt_volume_same_layer(CompositeResources &srt,
   /* A camera medium attenuates only the unoccluded background. Raster volumes
    * resolve after this pass and already account for their own transparency. */
   const float camera_tr = volume && film_transp ? saturate(aux.emission.w) : 1.0f;
+  const bool force_raw = (srt.raw_only != 0.0f) ||
+                         ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RAW_ONLY) != 0u);
+  const bool has_deferred_alpha =
+      (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
+  const bool pt_direct_reconstruct =
+      is_dlss_rr && !force_raw && srt.debug_view < 0.5f && !film_transp && !shared_lighting &&
+      (srt.pathtracing_data.pad0 &
+       (PT_DATA_FLAG_NPR_COMPONENTS | PT_DATA_FLAG_REFRACTION_LAYER)) == 0u &&
+      (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_DIRECT_RECONSTRUCT) != 0u;
+  const bool full_beauty_channels =
+      srt.use_direct >= 0.5f && srt.use_diffuse >= 0.5f && srt.use_specular >= 0.5f;
   const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
-  /* An analytically composited foreground can cover an unlit or empty raster sample. */
+  /* An analytically composited foreground can cover an unlit or empty raster sample.
+   * Keep un-peeled raster dithered alpha on the raster plate so RR cannot suppress
+   * stochastic coverage; non-alpha sky/unlit stays on the reconstructed plate for
+   * silhouette alignment with direct 1:1 Film accumulation. */
   if (srt.debug_view < 0.5f && !is_sc && !alpha_composed && (surface || !volume) &&
-      (shared_lighting || header.has_npr_payload() || (!volume && (unlit || !surface))))
+      (shared_lighting || header.has_npr_payload() ||
+       (!volume && (unlit || !surface) &&
+        !(pt_direct_reconstruct && full_beauty_channels && !has_deferred_alpha))))
   {
     const float4 primary = texelFetch(srt.primary_tx, texel, 0);
     float3 radiance = surface ? primary.rgb * srt.use_direct : primary.rgb;
@@ -252,8 +268,6 @@ bool pt_volume_same_layer(CompositeResources &srt,
     frag_out.color = float4(radiance, primary.a * camera_tr);
     return;
   }
-  const bool force_raw = (srt.raw_only != 0.0f) ||
-                         ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RAW_ONLY) != 0u);
 
   /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
   const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
@@ -268,6 +282,13 @@ bool pt_volume_same_layer(CompositeResources &srt,
     if (force_raw) {
       const float3 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel).rgb;
       dlss_rgb = max(raw, float3(0.0f)) * dlss_inv_exp;
+    }
+    else if (pt_direct_reconstruct) {
+      /* OIDN3 outputs un-jittered linear HDR display-center pixels at out_width x out_height.
+       * Fetch 1:1 without the -curr_jitter 2x2 bilinear re-shift or RCAS to eliminate double-blur. */
+      const int2 display_nrd_texel = int2(texel.x, extent.y - 1 - texel.y);
+      const float3 center_rgb = texelFetch(srt.denoised_tx, display_nrd_texel, 0).rgb;
+      dlss_rgb = max(center_rgb, float3(0.0f)) * dlss_inv_exp;
     }
     else {
       const float self_d = texelFetch(srt.hiz_tx, texel, 0).r;

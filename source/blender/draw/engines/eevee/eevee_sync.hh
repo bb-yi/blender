@@ -24,6 +24,10 @@
 
 #include <memory>
 
+namespace blender {
+struct ViewLayer;
+}
+
 namespace blender::eevee {
 
 using namespace draw;
@@ -102,6 +106,15 @@ class SyncModule {
   uint64_t hardware_raytrace_scene_signature_ = 0;
   uint64_t hardware_raytrace_sync_generation_ = 0;
   bool pending_shadow_shells_ = false;
+  bool hwrt_capture_skip_evaluated_ = false;
+  bool skip_hwrt_capture_this_sync_ = false;
+  bool prev_hwrt_scene_unused_ = false;
+  uint64_t prev_hwrt_deg_update_ = 0;
+  uint64_t prev_hwrt_gpu_pass_count_ = 0;
+  const blender::Material *prev_hwrt_mat_override_ = nullptr;
+  int prev_hwrt_eevee_flag_ = 0;
+  const ViewLayer *prev_hwrt_view_layer_ = nullptr;
+  bool prev_hwrt_is_viewport_ = false;
   const Object *untraced_shadow_caster_ = nullptr;
   /* Keep draws sharing a material and expansion budget batched together. */
   Map<std::pair<PassMain::Sub *, int>, PassMain::Sub *> tessellation_passes_;
@@ -162,6 +175,7 @@ class SyncModule {
                    struct HairParticleInfo const *hair_particle = nullptr);
 
  private:
+  bool should_skip_hwrt_capture();
   int raycast_batch_id(gpu::Batch *batch);
   void capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_handle,
                                               uint32_t shadow_blocker_set,

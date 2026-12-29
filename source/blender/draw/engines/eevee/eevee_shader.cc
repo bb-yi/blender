@@ -742,9 +742,17 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         DEFERRED_LIGHT_TRIPLE,
         DEFERRED_LIGHT_SINGLE,
         DEFERRED_LIGHT_DOUBLE,
-        DEFERRED_COMBINE,
+        DEFERRED_COMBINE};
+    request(DEFERRED_LIGHTING_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {
         DEFERRED_AOV_CLEAR,
-        (GPU_stencil_export_support() ? DEFERRED_TILE_CLASSIFY : DEFERRED_TILE_CLASSIFY_FALLBACK),
+        (GPU_stencil_export_support() ? DEFERRED_TILE_CLASSIFY : DEFERRED_TILE_CLASSIFY_FALLBACK)};
+    request(DEFERRED_GBUFFER_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {
         OUTLINE_DETECT,
         OUTLINE_DETECT_CACHED,
         OUTLINE_DETECT_SCALED,
@@ -766,43 +774,54 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         OUTLINE_RESOLVE_SCALED,
         OUTLINE_RESOLVE_SCALED_PACKED,
         OUTLINE_UPSAMPLE};
-    request(DEFERRED_LIGHTING_SHADERS, AS_SPAN(shader_list));
+    request(OUTLINE_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {AMBIENT_OCCLUSION_PASS};
     request(AMBIENT_OCCLUSION_SHADERS, AS_SPAN(shader_list));
   }
   {
-    const eShaderType shader_list[] = {RENDERPASS_CLEAR,
-                                       RENDER_TEXTURE_EXTRACT_RGBA16F,
-                                       RENDER_TEXTURE_EXTRACT_RGBA32F,
-                                       RENDER_TEXTURE_EXTRACT_R16F,
-                                       RENDER_TEXTURE_EXTRACT_R32F,
-                                       RENDER_TEXTURE_EXPORT_COLOR,
-                                       RENDER_TEXTURE_EXPORT_VALUE,
-                                       NATIVE_POSTFX_OUTPUT_EXTRACT,
-                                       NATIVE_POSTFX_OUTPUT_PACK_COLOR,
-                                       NATIVE_POSTFX_OUTPUT_PACK_VALUE,
-                                       FILM_COPY,
-                                       FILM_COMP,
-                                       FILM_COMP_LINEAR,
-                                       FILM_PRE_FX_CAPTURE,
-                                       FILM_COMP_PANORAMIC,
-                                       FILM_COMP_LINEAR_PANORAMIC,
+    const eShaderType shader_list[] = {RENDERPASS_CLEAR, FILM_COPY, FILM_COMP_LINEAR};
+    request(FILM_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {FILM_COMP, FILM_FRAG};
+    request(FILM_RASTER_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {FILM_COMP_PANORAMIC, FILM_COMP_LINEAR_PANORAMIC};
+    request(FILM_PANORAMIC_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {FILM_PRE_FX_CAPTURE,
                                        FILM_CRYPTOMATTE_POST,
-                                       FILM_FRAG,
                                        FILM_PASS_CONVERT_COMBINED,
                                        FILM_PASS_CONVERT_COMBINED_32,
                                        FILM_PASS_CONVERT_DEPTH,
                                        FILM_PASS_CONVERT_VALUE,
                                        FILM_PASS_CONVERT_COLOR,
                                        FILM_PASS_CONVERT_CRYPTOMATTE,
-                                       DLSS5_COLOR_CONVERT,
+                                       NATIVE_POSTFX_OUTPUT_EXTRACT,
+                                       NATIVE_POSTFX_OUTPUT_PACK_COLOR,
+                                       NATIVE_POSTFX_OUTPUT_PACK_VALUE};
+    request(FILM_RENDER_PASS_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {RENDER_TEXTURE_EXTRACT_RGBA16F,
+                                       RENDER_TEXTURE_EXTRACT_RGBA32F,
+                                       RENDER_TEXTURE_EXTRACT_R16F,
+                                       RENDER_TEXTURE_EXTRACT_R32F,
+                                       RENDER_TEXTURE_EXPORT_COLOR,
+                                       RENDER_TEXTURE_EXPORT_VALUE};
+    request(RENDER_TEXTURE_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {DLSS5_COLOR_CONVERT,
                                        DLSS5_HDR_RECONSTRUCT,
                                        DLSS5_DEPTH_CONVERT,
                                        DLSS5_VELOCITY_CONVERT,
                                        DLSS_SR_PREPARE};
-    request(FILM_SHADERS, AS_SPAN(shader_list));
+    request(DLSS5_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {
@@ -849,8 +868,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     request(FAST_GI_SHADERS, AS_SPAN(shader_list));
   }
   {
-    const eShaderType shader_list[] = {LIGHT_CULLING_DEBUG,
-                                       LIGHT_CULLING_SELECT,
+    const eShaderType shader_list[] = {LIGHT_CULLING_SELECT,
                                        LIGHT_CULLING_SORT,
                                        LIGHT_CULLING_TILE,
                                        LIGHT_CULLING_ZBIN,
@@ -939,17 +957,18 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     request(SHADOW_MOMENT_SHADERS, AS_SPAN(shader_list));
   }
   {
+    const eShaderType shader_list[] = {
+        PATHTRACING_COMPOSITE, PATHTRACING_GBUF_UNPACK, PATHTRACING_SHARC_RESOLVE};
+    request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
+  }
+  {
     const eShaderType shader_list[] = {PATHTRACING_CAUSTICS,
-                                       PATHTRACING_COMPOSITE,
                                        PATHTRACING_COMPONENTS,
-                                       PATHTRACING_GBUF_UNPACK,
                                        PATHTRACING_NEEAT_RESOLVE,
-                                       PATHTRACING_RESTIR_GI,
-                                       PATHTRACING_SHARC_RESOLVE,
                                        PATHTRACING_LIGHT_SHADERS,
                                        PATHTRACING_VALIDATION,
                                        PATHTRACING_WORLD};
-    request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
+    request(PATH_TRACING_EXTRA_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {SUBSURFACE_CONVOLVE, SUBSURFACE_SETUP};
@@ -1418,8 +1437,6 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_pathtracing_gbuf_unpack";
     case PATHTRACING_NEEAT_RESOLVE:
       return "eevee_pathtracing_neeat_resolve";
-    case PATHTRACING_RESTIR_GI:
-      return "eevee_pathtracing_restir_gi";
     case PATHTRACING_SHARC_RESOLVE:
       return "eevee_pathtracing_sharc_resolve";
     case PATHTRACING_LIGHT_SHADERS:
@@ -4730,11 +4747,32 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
     decal_mask = DECAL_ALL & ~blender_mat->decal_exclude;
     graph_key = uint64_t(decal_mask);
   }
+  const bool uses_hardware_shadow_query =
+      node_tree_info ? node_tree_info->uses_hardware_shadow_query :
+                       material_node_trees_use_hardware_shadow_query(nodetree, npr_tree);
+  const bool needs_forward_hardware_shadows =
+      pipeline_type == MAT_PIPE_FORWARD && probe_capture == MAT_PROBE_NONE;
+  const bool needs_thickness_hardware_shadows =
+      blender_mat != nullptr && (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW) != 0 &&
+      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD);
   const bool compile_hardware_shadows =
       allow_hardware_shadows && geometry_type == MAT_GEOM_MESH &&
       GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support() &&
       ELEM(probe_capture, MAT_PROBE_NONE, MAT_PROBE_PLANAR, MAT_PROBE_REFLECTION) &&
-      pipeline_supports_material_hardware_shadows(pipeline_type);
+      pipeline_supports_material_hardware_shadows(pipeline_type) &&
+      (needs_forward_hardware_shadows || needs_thickness_hardware_shadows ||
+       uses_hardware_shadow_query);
+  const bool has_outline_control =
+      node_tree_info ? node_tree_info->uses_outline_control :
+                       material_node_trees_use_outline_control(nodetree, npr_tree);
+  const bool clears_outline_output =
+      pipeline_type == MAT_PIPE_FORWARD ||
+      (pipeline_type == MAT_PIPE_DEFERRED && blender_mat != nullptr &&
+       (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0);
+  const bool compile_use_outline =
+      !outline_shell && use_outline && (probe_capture == MAT_PROBE_NONE) &&
+      ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD) &&
+      (has_outline_control || clears_outline_output);
   const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
                                            blender_mat->blend_flag;
   uint64_t shader_uuid = shader_uuid_from_material_type(
@@ -4744,7 +4782,7 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       thickness_type,
       probe_capture,
       blend_flags,
-      outline_shell ? false : use_outline,
+      compile_use_outline,
       outline_shell ? false : material_depth_offset_affects_lighting(blender_mat),
       (uint64_t(decal_mask) << (MAT_UUID_DECAL_MASK_SHIFT - MAT_UUID_EXTRA_SHIFT)) |
           (uint64_t(compile_hardware_shadows) << (MAT_UUID_HW_SHADOW_BIT - MAT_UUID_EXTRA_SHIFT)) |

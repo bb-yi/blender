@@ -214,6 +214,9 @@ class ScreenSpaceShadowFilter {
   gpu::Texture *depth_tx_ = nullptr;
   gpu::Texture *scene_shadow_tx_ = nullptr;
   int source_layer_ = 0;
+  bool passes_synced_ = false;
+
+  void init_passes();
 
  public:
   ScreenSpaceShadowFilter(Instance &inst) : inst_(inst) {}

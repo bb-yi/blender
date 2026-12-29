@@ -207,6 +207,463 @@ float pt_direct_mis(LightRecord light, float3 wi, float distance, float bsdf_pdf
   return pdf / max(pdf + bsdf_pdf, 1e-20f);
 }
 
+/* Zero-F0 guarded Schlick Fresnel for RIS candidate weighting: a surface with
+ * f0 == 0 has no specular lobe and must never receive fake grazing white Fresnel. */
+float3 pt_ris_fresnel_schlick(float3 f0, float vdoth)
+{
+  if (pt_max3(f0) <= 0.0f) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  float u = saturate(1.0f - saturate(vdoth));
+  float u2 = u * u;
+  return f0 + (float3(1.0f, 1.0f, 1.0f) - f0) * (u2 * u2 * u);
+}
+
+/* Overflow-safe Euclidean RGB norm (Cauchy-Schwarz MSE-optimal scalar RIS target):
+ * avoids Rec.709 blue starvation (0.0722 weight) that causes 10x chromatic fireflies
+ * on colored multi-light scenes. */
+float pt_rgb_ris_target(float3 c)
+{
+  float m = pt_max3(c);
+  if (m <= 0.0f) {
+    return 0.0f;
+  }
+  float3 s = c / m;
+  return m * sqrt(dot(s, s));
+}
+
+/* Glossy-aware BVH node importance: weights base flux/orientation importance by the
+ * upper-hemisphere horizon bound and the closest GGX half-vector alignment (`ndoth`)
+ * inside the node's bounding cone around mirror reflection `refl`. A strictly positive
+ * conservative floor preserves full support (zero bias). */
+float pt_bvh_importance_glossy(float3 p,
+                               float3 n,
+                               float3 wo,
+                               float3 refl,
+                               float a2_eff,
+                               float w_diff,
+                               float w_spec,
+                               float4 bbox_min,
+                               float4 bbox_max,
+                               float4 cone_axis)
+{
+  const float base_imp = pt_bvh_importance(p, bbox_min, bbox_max, cone_axis);
+  if (base_imp <= 0.0f) {
+    return 0.0f;
+  }
+  const float3 center = 0.5f * (bbox_min.xyz + bbox_max.xyz);
+  const float3 extent = 0.5f * (bbox_max.xyz - bbox_min.xyz);
+  const float3 to_c = center - p;
+  const float d2 = dot(to_c, to_c);
+  const float r2 = dot(extent, extent);
+  float ndotl_max = 1.0f;
+  float ndoth_best = 1.0f;
+  if (d2 > r2) {
+    const float d = sqrt(max(d2, 1e-8f));
+    const float r = sqrt(max(r2, 0.0f));
+    const float3 dir_c = to_c / d;
+    const float sin_u = min(r / d, 1.0f);
+    const float cos_u = sqrt(max(0.0f, 1.0f - sin_u * sin_u));
+    const float cos_n = dot(dir_c, n);
+    if (cos_n < -sin_u) {
+      ndotl_max = 0.0f;
+    }
+    else if (cos_n < cos_u) {
+      const float sin_n = sqrt(max(0.0f, 1.0f - cos_n * cos_n));
+      ndotl_max = saturate(cos_n * cos_u + sin_n * sin_u);
+    }
+    const float cos_r = dot(dir_c, refl);
+    if (cos_r < cos_u) {
+      const float3 perp = refl - dir_c * cos_r;
+      const float plen = length(perp);
+      const float3 wi_best = (plen > 1e-6f) ? (dir_c * cos_u + (perp / plen) * sin_u) : dir_c;
+      const float3 hv_sum = wi_best + wo;
+      const float hv_len2 = dot(hv_sum, hv_sum);
+      ndoth_best = (hv_len2 > 1e-8f) ? saturate(dot(n, hv_sum) * rsqrt(hv_len2)) : 0.0f;
+    }
+  }
+  const float d_best = min(pt_ggx_dist(ndoth_best, a2_eff), 64.0f);
+  const float brdf_bound = (w_diff + w_spec * d_best) * ndotl_max;
+  const float floor_w = 1e-3f * max(w_diff + w_spec, 1e-6f);
+  return base_imp * max(brdf_bound, floor_w);
+}
+
+bool pt_neeat_sample_global_glossy(float3 p,
+                                   float3 n,
+                                   float3 wo,
+                                   float3 refl,
+                                   float a2_eff,
+                                   float w_diff,
+                                   float w_spec,
+                                   uint bvh_root,
+                                   inout PtRng rng,
+                                   out uint out_light_id,
+                                   out float out_sel_pdf)
+{
+  out_light_id = 0u;
+  out_sel_pdf = 0.0f;
+  if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
+    return false;
+  }
+  float u = rng.next();
+  uint node_idx = bvh_root;
+  float pdf = 1.0f;
+  for (int depth = 0; depth < PT_LIGHT_BVH_MAX_DEPTH; depth++) {
+    LightBVHNode node = light_bvh_buf[node_idx];
+    if (node.is_leaf != 0u) {
+      if (node.right_or_count == 0u) {
+        return false;
+      }
+      uint pick = min(uint(u * float(node.right_or_count)), node.right_or_count - 1u);
+      uint lid = light_bvh_indices_buf[node.left_or_first + pick];
+      pdf *= (1.0f / float(node.right_or_count));
+      pt_unwrap_light_cluster(lid, pdf, rng);
+      out_light_id = lid;
+      out_sel_pdf = pdf;
+      return true;
+    }
+    LightBVHNode left = light_bvh_buf[node.left_or_first];
+    LightBVHNode right = light_bvh_buf[node.right_or_count];
+    float il = pt_bvh_importance_glossy(
+        p, n, wo, refl, a2_eff, w_diff, w_spec, left.bbox_min, left.bbox_max, left.cone_axis);
+    float ir = pt_bvh_importance_glossy(
+        p, n, wo, refl, a2_eff, w_diff, w_spec, right.bbox_min, right.bbox_max, right.cone_axis);
+    if (il + ir <= 0.0f) {
+      return false;
+    }
+    float pl = pt_bvh_left_probability(il, ir);
+    if (u < pl) {
+      u = u / pl;
+      pdf *= pl;
+      node_idx = node.left_or_first;
+    }
+    else {
+      u = (u - pl) / (1.0f - pl);
+      pdf *= (1.0f - pl);
+      node_idx = node.right_or_count;
+    }
+  }
+  return false;
+}
+
+void pt_eval_ris_candidate_brdf(float3 n,
+                                float3 wo,
+                                float ndotv,
+                                float3 direction,
+                                float ndotl_t,
+                                float3 diff_col,
+                                float3 spec_col,
+                                bool has_spec,
+                                float a,
+                                float a2,
+                                LightRecord light,
+                                out float3 out_diff_brdf,
+                                out float3 out_spec_brdf)
+{
+  out_diff_brdf = diff_col * (PT_INV_PI * light.influence_shadow.x);
+  out_spec_brdf = float3(0.0f, 0.0f, 0.0f);
+  if (has_spec && light.influence_shadow.y > 0.0f) {
+    float3 hv_t = pt_safe_normalize(direction + wo, n);
+    float ndoth_t = saturate(dot(n, hv_t));
+    float vdoth_t = saturate(dot(wo, hv_t));
+    float d_t = pt_ggx_dist(ndoth_t, a2);
+    float g_t = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, max(ndotl_t, 1e-4f), a2);
+    float3 spec_f_t = pt_multi_scatter_specular(a, ndotv, spec_col) *
+                      pt_ris_fresnel_schlick(spec_col, vdoth_t);
+    out_spec_brdf = spec_f_t *
+                    (d_t * g_t / max(4.0f * max(ndotl_t, 1e-4f) * ndotv, 1e-4f)) *
+                    light.influence_shadow.y;
+  }
+}
+
+void pt_ris_plan_counts(float3 diff_col,
+                        float3 spec_col,
+                        bool has_spec,
+                        float a,
+                        int2 light_texel,
+                        bool use_cell,
+                        out uint out_count,
+                        out uint out_local_count,
+                        out uint out_global_count,
+                        out bool out_glossy_bvh)
+{
+  const uint base_count = clamp(pt.pt_tuning.y, 2u, 8u);
+  const bool is_glossy = has_spec && (a < 0.1225f); /* r < 0.35 */
+  const bool is_primary = (light_texel.x >= 0);
+  const bool is_navigating = (pt.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) != 0u;
+  const bool is_offline =
+      (pt.vol_pad2 & (PT_DATA_FLAG2_FINAL_RENDER | PT_DATA_FLAG2_REFERENCE_PRESET)) != 0u;
+
+  uint count = base_count;
+  if (is_glossy && is_primary) {
+    if (is_navigating) {
+      count = max(base_count, 8u);
+    }
+    else if (is_offline) {
+      count = clamp(max(base_count * 2u, 12u), 8u, 16u);
+    }
+    else {
+      count = clamp(max(base_count * 2u, 10u), 8u, 12u);
+    }
+  }
+
+  uint local_count = 0u;
+  if (use_cell) {
+    if (is_glossy) {
+      /* Diffuse-only ReGIR cells miss narrow GGX reflection lobes; allocate the
+       * majority of draws to glossy-guided LightBVH while keeping local cell MIS. */
+      const bool spec_dominant = (pt_max3(diff_col) <= 1e-4f);
+      local_count = spec_dominant ? min(2u, count / 4u) : (count / 3u);
+    }
+    else {
+      local_count = count - 1u;
+    }
+  }
+
+  out_count = count;
+  out_local_count = local_count;
+  out_global_count = count - local_count;
+  out_glossy_bvh = is_glossy;
+}
+
+bool pt_ris_draw_candidate(uint i,
+                           uint local_count,
+                           uint global_count,
+                           bool use_cell,
+                           NEEATTileSlot cell,
+                           float total_cell_p,
+                           bool glossy_bvh,
+                           float3 p,
+                           float3 n,
+                           float3 wo,
+                           float3 refl,
+                           float a2_eff,
+                           float w_diff,
+                           float w_spec,
+                           uint bvh_root,
+                           float eps,
+                           int2 light_texel,
+                           uint receiver_light_set,
+                           inout PtRng rng,
+                           out uint out_id,
+                           out float3 out_dir,
+                           out float3 out_rad,
+                           out float out_dist,
+                           out float out_inv_density)
+{
+  out_id = 0xFFFFFFFFu;
+  out_dir = float3(0.0f);
+  out_rad = float3(0.0f);
+  out_dist = 0.0f;
+  out_inv_density = 0.0f;
+
+  const bool local = i < local_count;
+  uint id;
+  float global_pdf = 0.0f;
+  if (local) {
+    float u_slot = rng.next() * total_cell_p;
+    float cdf = 0.0f;
+    uint picked_slot = 0u;
+    for (uint s = 0u; s < 8u; s++) {
+      float sp = (s < 4u) ? cell.cand_probs0[s] : cell.cand_probs1[s - 4u];
+      if (sp > 0.0f) {
+        cdf += sp;
+        picked_slot = s;
+        if (u_slot <= cdf) {
+          break;
+        }
+      }
+    }
+    id = (picked_slot < 4u) ? cell.cand_lights0[picked_slot] :
+                              cell.cand_lights1[picked_slot - 4u];
+  }
+  else {
+    bool sampled = glossy_bvh ?
+                       pt_neeat_sample_global_glossy(
+                           p, n, wo, refl, a2_eff, w_diff, w_spec, bvh_root, rng, id, global_pdf) :
+                       pt_neeat_sample_global(p, bvh_root, rng, id, global_pdf);
+    if (!sampled) {
+      return false;
+    }
+  }
+
+  float3 direction, radiance;
+  float dist;
+  if (id >= pt.light_count ||
+      !pt_eval_light_unshadowed(id, p, n, light_texel, receiver_light_set, rng, direction, radiance, dist) ||
+      dist <= eps) {
+    return false;
+  }
+
+  float inv_density = 1.0f / max(float(global_count) * global_pdf, 1e-20f);
+  if (use_cell) {
+    float p_local_sum = 0.0f;
+    float h_pdf_sum = 0.0f;
+    float h_pdf_cnt = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+      if (cell.cand_lights0[j] == id && cell.cand_probs0[j] > 0.0f) {
+        p_local_sum += cell.cand_probs0[j];
+        h_pdf_sum += cell.cand_bvh_pdf0[j];
+        h_pdf_cnt += 1.0f;
+      }
+      if (cell.cand_lights1[j] == id && cell.cand_probs1[j] > 0.0f) {
+        p_local_sum += cell.cand_probs1[j];
+        h_pdf_sum += cell.cand_bvh_pdf1[j];
+        h_pdf_cnt += 1.0f;
+      }
+    }
+    if (p_local_sum > 0.0f) {
+      float p_local = p_local_sum / total_cell_p;
+      float h_pdf = max(h_pdf_sum / max(h_pdf_cnt, 1.0f), 1e-12f);
+      float denom = float(local_count) * p_local + float(global_count) * h_pdf;
+      inv_density = (local ? 1.0f : (h_pdf / max(global_pdf, 1e-20f))) / max(denom, 1e-20f);
+    }
+  }
+
+  out_id = id;
+  out_dir = direction;
+  out_rad = radiance;
+  out_dist = dist;
+  out_inv_density = inv_density;
+  return true;
+}
+
+/* RGB-channel-coupled multi-light reservoir (upstream 9395ef2 pattern): couples R/G/B
+ * reservoir draws via a single uniform `u` so unoccluded colored multi-light sums stay
+ * exact and achromatic scenes share one shadow ray (`chosen_draw.x == .y == .z`), while
+ * strongly chromatic multi-light scenes trace up to 3 deduplicated visibility rays. */
+struct PtRgbResampledLights {
+  uint3  lid;
+  uint3  chosen_draw;
+  float3 wi[3];
+  float3 irrad[3];
+  float  distance[3];
+  float3 rgb_sum;
+  float3 diff_frac;
+};
+
+bool pt_resample_lights_rgb(float3 p,
+                            float3 n,
+                            float3 wo,
+                            float3 diff_col,
+                            float3 spec_col,
+                            float a,
+                            float a2,
+                            uint bvh_root,
+                            float eps,
+                            int2 light_texel,
+                            uint receiver_light_set,
+                            inout PtRng rng,
+                            out PtRgbResampledLights out_res)
+{
+  out_res.lid = uint3(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+  out_res.chosen_draw = uint3(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+  [unroll] for (uint ch = 0u; ch < 3u; ch++) {
+    out_res.wi[ch] = float3(0.0f);
+    out_res.irrad[ch] = float3(0.0f);
+    out_res.distance[ch] = 0.0f;
+  }
+  out_res.rgb_sum = float3(0.0f);
+  out_res.diff_frac = float3(0.0f);
+
+  if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
+    return false;
+  }
+  uint cell_idx = 0u;
+  bool use_cell = (bvh_root == pt.light_bvh_roots.w) && pt_regir_lookup(p, rng, cell_idx);
+  NEEATTileSlot cell = (NEEATTileSlot)0;
+  float total_cell_p = 0.0f;
+  if (use_cell) {
+    cell = neeat_tile_buf[cell_idx];
+    total_cell_p = dot(cell.cand_probs0, float4(1.0f)) + dot(cell.cand_probs1, float4(1.0f));
+    use_cell = (total_cell_p > 0.5f);
+  }
+
+  const bool has_spec = pt_max3(spec_col) > 0.0f;
+  uint count, local_count, global_count;
+  bool glossy_bvh;
+  pt_ris_plan_counts(
+      diff_col, spec_col, has_spec, a, light_texel, use_cell, count, local_count, global_count, glossy_bvh);
+
+  const float ndotv = max(dot(n, wo), 1e-4f);
+  const float3 refl = pt_safe_normalize(reflect(-wo, n), n);
+  const float a2_eff = max(a2, 0.0025f);
+  const float w_diff = pt_rgb_ris_target(diff_col) * PT_INV_PI;
+  const float w_spec = has_spec ?
+                           (pt_rgb_ris_target(pt_multi_scatter_specular(a, ndotv, spec_col) *
+                                              pt_ris_fresnel_schlick(spec_col, ndotv)) /
+                            max(4.0f * ndotv, 0.25f)) :
+                           0.0f;
+
+  float3 selected_target = float3(0.0f);
+  for (uint i = 0u; i < count; i++) {
+    uint id;
+    float3 direction, radiance;
+    float dist, inv_density;
+    if (!pt_ris_draw_candidate(i,
+                               local_count,
+                               global_count,
+                               use_cell,
+                               cell,
+                               total_cell_p,
+                               glossy_bvh,
+                               p,
+                               n,
+                               wo,
+                               refl,
+                               a2_eff,
+                               w_diff,
+                               w_spec,
+                               bvh_root,
+                               eps,
+                               light_texel,
+                               receiver_light_set,
+                               rng,
+                               id,
+                               direction,
+                               radiance,
+                               dist,
+                               inv_density)) {
+      continue;
+    }
+    LightRecord light = light_buf[id];
+    float ndotl_t = saturate(dot(n, direction));
+    float3 diff_brdf_t, spec_brdf_t;
+    pt_eval_ris_candidate_brdf(
+        n, wo, ndotv, direction, ndotl_t, diff_col, spec_col, has_spec, a, a2, light, diff_brdf_t, spec_brdf_t);
+    float3 c_diff = radiance * diff_brdf_t * ndotl_t;
+    float3 c_spec = radiance * spec_brdf_t * ndotl_t;
+    float3 target_rgb = c_diff + c_spec;
+    float3 weight_rgb = target_rgb * inv_density;
+    if (!pt_valid_radiance(weight_rgb) || !all(weight_rgb >= float3(0.0f)) || pt_max3(weight_rgb) <= 0.0f) {
+      continue;
+    }
+    out_res.rgb_sum += weight_rgb;
+    float u = rng.next();
+    [unroll] for (uint ch = 0u; ch < 3u; ch++) {
+      if (weight_rgb[ch] > 0.0f && u * out_res.rgb_sum[ch] <= weight_rgb[ch]) {
+        out_res.lid[ch] = id;
+        out_res.chosen_draw[ch] = i;
+        out_res.wi[ch] = direction;
+        out_res.distance[ch] = dist;
+        out_res.irrad[ch] = radiance;
+        selected_target[ch] = target_rgb[ch];
+        out_res.diff_frac[ch] = c_diff[ch] / max(target_rgb[ch], 1e-20f);
+      }
+    }
+  }
+
+  if (pt_max3(out_res.rgb_sum) <= 0.0f) {
+    return false;
+  }
+  [unroll] for (uint ch = 0u; ch < 3u; ch++) {
+    if (out_res.chosen_draw[ch] != 0xFFFFFFFFu && selected_target[ch] > 0.0f) {
+      out_res.irrad[ch] *= out_res.rgb_sum[ch] / selected_target[ch];
+    }
+  }
+  return true;
+}
+
 /* Condition on the populated cell. Its actual discrete distribution is the frequency
  * of each ID, including duplicates. Invalid slots are null draws. The global draw
  * always has full support. A shared flux heuristic splits work between the two,
@@ -234,7 +691,6 @@ bool pt_resample_lights(float3 p,
   if (bvh_root == PT_BVH_ROOT_INVALID || bvh_root >= pt.light_bvh_node_count) {
     return false;
   }
-  uint count = clamp(pt.pt_tuning.y, 2u, 8u);
   uint cell_idx = 0u;
   bool use_cell = (bvh_root == pt.light_bvh_roots.w) && pt_regir_lookup(p, rng, cell_idx);
   NEEATTileSlot cell = (NEEATTileSlot)0;
@@ -244,82 +700,71 @@ bool pt_resample_lights(float3 p,
     total_cell_p = dot(cell.cand_probs0, float4(1.0f)) + dot(cell.cand_probs1, float4(1.0f));
     use_cell = (total_cell_p > 0.5f);
   }
-  uint local_count = use_cell ? count - 1u : 0u;
-  uint global_count = count - local_count;
-  float ndotv = max(dot(n, wo), 1e-4f);
+
+  const bool has_spec = pt_max3(spec_col) > 0.0f;
+  uint count, local_count, global_count;
+  bool glossy_bvh;
+  pt_ris_plan_counts(
+      diff_col, spec_col, has_spec, a, light_texel, use_cell, count, local_count, global_count, glossy_bvh);
+
+  const float ndotv = max(dot(n, wo), 1e-4f);
+  const float3 refl = pt_safe_normalize(reflect(-wo, n), n);
+  const float a2_eff = max(a2, 0.0025f);
+  const float w_diff = pt_rgb_ris_target(diff_col) * PT_INV_PI;
+  const float w_spec = has_spec ?
+                           (pt_rgb_ris_target(pt_multi_scatter_specular(a, ndotv, spec_col) *
+                                              pt_ris_fresnel_schlick(spec_col, ndotv)) /
+                            max(4.0f * ndotv, 0.25f)) :
+                           0.0f;
+
   float sum = 0.0f;
   float selected = 0.0f;
   for (uint i = 0u; i < count; i++) {
-    bool local = i < local_count;
     uint id;
-    float global_pdf = 0.0f;
-    if (local) {
-      float u_slot = rng.next() * total_cell_p;
-      float cdf = 0.0f;
-      uint picked_slot = 0u;
-      for (uint s = 0u; s < 8u; s++) {
-        float sp = (s < 4u) ? cell.cand_probs0[s] : cell.cand_probs1[s - 4u];
-        if (sp > 0.0f) {
-          cdf += sp;
-          picked_slot = s;
-          if (u_slot <= cdf) {
-            break;
-          }
-        }
-      }
-      id = (picked_slot < 4u) ? cell.cand_lights0[picked_slot] :
-                                cell.cand_lights1[picked_slot - 4u];
-    }
-    else if (!pt_neeat_sample_global(p, bvh_root, rng, id, global_pdf)) {
-      continue;
-    }
     float3 direction, radiance;
-    float dist;
-    if (id >= pt.light_count ||
-        !pt_eval_light_unshadowed(id, p, n, light_texel, receiver_light_set, rng, direction, radiance, dist) ||
-        dist <= eps) {
+    float dist, inv_density;
+    if (!pt_ris_draw_candidate(i,
+                               local_count,
+                               global_count,
+                               use_cell,
+                               cell,
+                               total_cell_p,
+                               glossy_bvh,
+                               p,
+                               n,
+                               wo,
+                               refl,
+                               a2_eff,
+                               w_diff,
+                               w_spec,
+                               bvh_root,
+                               eps,
+                               light_texel,
+                               receiver_light_set,
+                               rng,
+                               id,
+                               direction,
+                               radiance,
+                               dist,
+                               inv_density)) {
       continue;
     }
-    float inv_density = 1.0f / max(float(global_count) * global_pdf, 1e-20f);
     LightRecord light = light_buf[id];
-    if (use_cell) {
-      float p_local_sum = 0.0f;
-      float h_pdf_sum = 0.0f;
-      float h_pdf_cnt = 0.0f;
-      for (uint j = 0u; j < 4u; j++) {
-        if (cell.cand_lights0[j] == id && cell.cand_probs0[j] > 0.0f) {
-          p_local_sum += cell.cand_probs0[j];
-          h_pdf_sum += cell.cand_bvh_pdf0[j];
-          h_pdf_cnt += 1.0f;
-        }
-        if (cell.cand_lights1[j] == id && cell.cand_probs1[j] > 0.0f) {
-          p_local_sum += cell.cand_probs1[j];
-          h_pdf_sum += cell.cand_bvh_pdf1[j];
-          h_pdf_cnt += 1.0f;
-        }
-      }
-      if (p_local_sum > 0.0f) {
-        float p_local = p_local_sum / total_cell_p;
-        float h_pdf = max(h_pdf_sum / max(h_pdf_cnt, 1.0f), 1e-12f);
-        float denom = float(local_count) * p_local + float(global_count) * h_pdf;
-        inv_density = (local ? 1.0f : (h_pdf / max(global_pdf, 1e-20f))) / max(denom, 1e-20f);
-      }
-    }
     float ndotl_t = saturate(dot(n, direction));
-    float3 hv_t = pt_safe_normalize(direction + wo, n);
-    float ndoth_t = saturate(dot(n, hv_t));
-    float vdoth_t = saturate(dot(wo, hv_t));
-    float d_t = pt_ggx_dist(ndoth_t, a2);
-    float g_t = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, max(ndotl_t, 1e-4f), a2);
-    float3 spec_f_t = pt_multi_scatter_specular(a, ndotv, spec_col) *
-                      pt_fresnel_schlick(spec_col, vdoth_t);
-    float3 spec_brdf_t = spec_f_t * (d_t * g_t / max(4.0f * max(ndotl_t, 1e-4f) * ndotv, 1e-4f));
-    float3 brdf_t = diff_col * (PT_INV_PI * light.influence_shadow.x) +
-                    spec_brdf_t * light.influence_shadow.y;
-    float target = pt_luma(radiance * brdf_t) * ndotl_t;
+    float3 diff_brdf_t, spec_brdf_t;
+    pt_eval_ris_candidate_brdf(
+        n, wo, ndotv, direction, ndotl_t, diff_col, spec_col, has_spec, a, a2, light, diff_brdf_t, spec_brdf_t);
+    float3 contrib_rgb = radiance * (diff_brdf_t + spec_brdf_t) * ndotl_t;
+    if (!pt_valid_radiance(contrib_rgb)) {
+      continue;
+    }
+    float target = pt_rgb_ris_target(max(contrib_rgb, float3(0.0f)));
     float weight = target * inv_density;
+    if (isnan(weight) || isinf(weight) || weight <= 0.0f) {
+      continue;
+    }
     sum += weight;
-    if (weight > 0.0f && rng.next() * sum <= weight) {
+    if (rng.next() * sum <= weight) {
       lid = id;
       wi = direction;
       irrad = radiance;
@@ -327,7 +772,7 @@ bool pt_resample_lights(float3 p,
       selected = target;
     }
   }
-  if (selected <= 0.0f) {
+  if (selected <= 0.0f || sum <= 0.0f) {
     return false;
   }
   irrad *= sum / selected;

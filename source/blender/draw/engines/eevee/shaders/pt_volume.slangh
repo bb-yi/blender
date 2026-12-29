@@ -142,11 +142,15 @@ float3 pt_eval_vdb_direct_nee(float3 x_vol,
         irrad = l.color_radius.rgb * l.direction_power.w * cos_l * cust * spread_att / max(PT_PI * d2, 1e-3f);
       }
       else if (lt == 2u) {
-        float ca = dot(-wi, l.direction_power.xyz);
-        float out_a = l.spot_flags.x * 0.5f;
-        float in_a = out_a * (1.0f - l.spot_flags.y);
-        if (ca < cos(out_a)) continue;
-        irrad *= smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
+        /* Cycles cosine-space spot blend over (1 - cos(angle / 2)) * blend,
+         * preserving exact hard-edge behavior when blend == 0. */
+        float edge = cos(l.spot_flags.x * 0.5f);
+        float offset = dot(-wi, l.direction_power.xyz) - edge;
+        float width = (1.0f - edge) * saturate(l.spot_flags.y);
+        float spot = (width > 0.0f) ? smoothstep(0.0f, 1.0f, offset / width) :
+                                      (offset >= 0.0f ? 1.0f : 0.0f);
+        if (spot <= 0.0f) continue;
+        irrad *= spot;
       }
       float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
       float3 c_unsh = irrad * (phase * max(l.volume_factor, 0.0f));

@@ -1194,6 +1194,7 @@ void ShadowModule::begin_sync()
 
     PassMain &pass = tilemap_usage_ps_;
     pass.init();
+    tilemap_usage_transparent_ps_ = nullptr;
 
     if (inst_.is_baking()) {
       SurfelBuf &surfels_buf = inst_.volume_probes.bake.surfels_buf_;
@@ -1216,6 +1217,14 @@ void ShadowModule::begin_sync()
       sub.dispatch(&inst_.volume_probes.bake.dispatch_per_surfel_);
 
       /* Skip opaque and transparent tagging for light baking. */
+      return;
+    }
+
+    const bool shadow_maps_enabled =
+        (inst_.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+        !inst_.path_tracing.enabled() && !inst_.path_tracing.pipeline_pending() &&
+        !inst_.raytracing.hardware_shadows_requested();
+    if (!shadow_maps_enabled) {
       return;
     }
 
@@ -1263,7 +1272,9 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
                                bool has_position_dependent_shadows,
                                bool has_offset_shadows)
 {
-  if ((is_alpha_blend && !inst_.is_baking()) || has_offset_shadows) {
+  if (tilemap_usage_transparent_ps_ != nullptr &&
+      ((is_alpha_blend && !inst_.is_baking()) || has_offset_shadows))
+  {
     tilemap_usage_transparent_ps_->draw(box_batch_, ob_handle.res_handle);
   }
 
@@ -1479,7 +1490,7 @@ void ShadowModule::end_sync()
   };
   discard_unused(objects_);
   discard_unused(instance_batches_);
-  if (strict) {
+  if (strict || !enabled_) {
     tilemap_pool.last_free_len = tilemap_pool.free_indices.size();
     debug_draw_ready_ = false;
     return;

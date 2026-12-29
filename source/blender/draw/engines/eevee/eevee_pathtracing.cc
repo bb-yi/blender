@@ -21,12 +21,14 @@
 #include "BKE_colorband.hh"
 #include "BKE_curves.hh"
 #include "BKE_geometry_set.hh"
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_light.h"
 #include "BKE_material.hh"
 #include "DEG_depsgraph_query.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
@@ -178,14 +180,54 @@ static const bNodeSocket *ray_surface_socket(const bNodeTree &ntree)
   return socket && socket->link && !socket->link->is_muted() ? socket : nullptr;
 }
 
-const bNode *output_socket_node(bNodeTree &ntree,
-                                const int output_type,
-                                const char *socket_name,
-                                const bNode *output_override = nullptr)
+static bool output_node_socket_connected(const bNode *node, const char *socket_name)
+{
+  if (!node || node->is_muted()) {
+    return false;
+  }
+  const bNodeSocket *socket = bke::node_find_socket(*node, SOCK_IN, UString(socket_name));
+  return socket && socket->link && !socket->link->is_muted();
+}
+
+static const bNode *resolve_shader_output_node(bNodeTree &ntree,
+                                               const int output_type,
+                                               const char *socket_name,
+                                               const bNode *output_override,
+                                               const bool cycles_fallback)
 {
   const bNode *output = output_override ? output_override :
                                           ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
-  if (!output || output->type_legacy != output_type) {
+  if (output && output->type_legacy == output_type &&
+      output_node_socket_connected(output, socket_name))
+  {
+    return output;
+  }
+  if (cycles_fallback && output_override == nullptr) {
+    /* Fall back to an active Cycles output only when no active connected EEVEE/ALL output exists. */
+    const bool has_eevee_output = output && output->type_legacy == output_type &&
+                                  (output_node_socket_connected(output, "Surface") ||
+                                   output_node_socket_connected(output, "Volume"));
+    if (!has_eevee_output) {
+      const bNode *cycles_out = ntreeShaderOutputNode(&ntree, SHD_OUTPUT_CYCLES);
+      if (cycles_out && cycles_out->type_legacy == output_type &&
+          output_node_socket_connected(cycles_out, socket_name))
+      {
+        return cycles_out;
+      }
+    }
+  }
+  return output;
+}
+
+const bNode *output_socket_node(bNodeTree &ntree,
+                                const int output_type,
+                                const char *socket_name,
+                                const bNode *output_override = nullptr,
+                                const bool cycles_fallback = false)
+{
+  const bNode *output = resolve_shader_output_node(
+      ntree, output_type, socket_name, output_override, cycles_fallback);
+  if (!output || output->type_legacy != output_type || output->is_muted()) {
     return nullptr;
   }
   const bNodeSocket *socket = bke::node_find_socket(*output, SOCK_IN, UString(socket_name));
@@ -197,7 +239,8 @@ const bNode *surface_shader_node(bNodeTree &ntree,
                                  const int output_type,
                                  bool *r_has_ray_surface = nullptr,
                                  const bNodeSocket **r_output_socket = nullptr,
-                                 const bNode *output_override = nullptr)
+                                 const bNode *output_override = nullptr,
+                                 const bool cycles_fallback = false)
 {
   const bNodeSocket *socket = nullptr;
   if (output_type == SH_NODE_OUTPUT_MATERIAL) {
@@ -207,9 +250,9 @@ const bNode *surface_shader_node(bNodeTree &ntree,
     }
   }
   if (!socket) {
-    const bNode *output = output_override ? output_override :
-                                            ntreeShaderOutputNode(&ntree, SHD_OUTPUT_EEVEE);
-    if (output && output->type_legacy == output_type) {
+    const bNode *output = resolve_shader_output_node(
+        ntree, output_type, "Surface", output_override, cycles_fallback);
+    if (output && output->type_legacy == output_type && !output->is_muted()) {
       socket = bke::node_find_socket(*output, SOCK_IN, UString("Surface"));
     }
   }
@@ -1065,6 +1108,8 @@ struct ExtractedMaterial {
   bool diffuse_ray_transparent = false;
   bool glossy_ray_transparent = false;
   bool transmission_ray_transparent = false;
+  bool diffuse_only = false;
+  uint glossy_flags = 0u;
   uint surface_channels = 0;
   const bNode *ray_length_map_node = nullptr;
   bool ray_length_invert = false;
@@ -2247,9 +2292,14 @@ void extract_surface_node(const bNode *node,
     out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.roughness = 1.0f;
     out.metallic = 0.0f;
+    /* A standalone Diffuse BSDF has no dielectric specular coat. */
+    out.specular_ior_level = 0.0f;
+    out.diffuse_only = true;
     out.is_fallback = false;
   }
   else if (node->type_legacy == SH_NODE_BSDF_GLOSSY) {
+    out.glossy_flags = PT_MAT_FLAG_COLOR_GLOSSY |
+                       (node->custom1 == SHD_GLOSSY_MULTI_GGX ? 0u : PT_MAT_FLAG_SINGLE_GGX);
     out.base_color = color("Color", out.base_color, &out.base_color_resolved);
     out.base_color_tex = image_slot("Color", SOCK_RGBA);
     out.roughness = value("Roughness", 0.5f);
@@ -2587,6 +2637,15 @@ void extract_surface_node(const bNode *node,
                                                             m1.transmission_tex);
     out.thin_walled = m1.thin_walled || m2.thin_walled;
     out.is_translucent = m1.is_translucent || m2.is_translucent;
+    const bool has_linked_fac = !is_add && factor != nullptr && factor->link != nullptr &&
+                                factor->link->is_used();
+    out.diffuse_only = m1.diffuse_only && m2.diffuse_only;
+    if (out.diffuse_only) {
+      out.specular_ior_level = 0.0f;
+    }
+    out.glossy_flags = (!has_linked_fac && m1.diffuse_only) ? m2.glossy_flags :
+                       (!has_linked_fac && m2.diffuse_only) ? m1.glossy_flags :
+                                                              (m1.glossy_flags & m2.glossy_flags);
     out.base_color_resolved = m1.base_color_resolved && m2.base_color_resolved;
     out.is_fallback = m1.is_fallback && m2.is_fallback;
   }
@@ -2963,9 +3022,12 @@ bool PathTracingModule::use_ser_pipeline() const
     return false;
   }
   if (settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_AUTO) {
-    /* Use the dedicated SER volume kernels in both the viewport and final renders.
-     * The surface-only viewport keeps its lightweight compute pipeline. */
-    return !inst_.is_viewport() || inst_.is_viewport_image_render || !use_surface_shader();
+    /* Use SER for final renders, volume scenes, and complex multi-material viewports;
+     * keep lightweight Compute Surface for simple viewports. */
+    const bool complex_scene = data_buf_.instance_count > 64u ||
+                               std::max(active_mat_textures_.size(), mat_tex_list_.size()) > 16;
+    return !inst_.is_viewport() || inst_.is_viewport_image_render || !use_surface_shader() ||
+           complex_scene;
   }
   return settings.pathtracing_tracing_backend == PATHTRACING_EEVEE_TRACE_RAYGEN_SER;
 }
@@ -3069,7 +3131,7 @@ bool PathTracingModule::ensure_shadow_pipeline(bool wait_ready)
 #endif
 }
 
-bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total)
+bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total, const bool wait_aux)
 {
   int done = 0;
   int total = 0;
@@ -3106,14 +3168,17 @@ bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total)
     }
   }
   if (sharc_enabled(settings)) {
-    total++;
-    if (sharc_train_pipeline_ != nullptr ||
-        gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv()))
-    {
-      done++;
-    }
-    else {
-      ready = false;
+    const bool sharc_ready =
+        sharc_train_pipeline_ != nullptr ||
+        gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv());
+    if (wait_aux) {
+      total++;
+      if (sharc_ready) {
+        done++;
+      }
+      else {
+        ready = false;
+      }
     }
   }
   if ((path_tracing_features(settings) & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0) {
@@ -3121,15 +3186,18 @@ bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total)
                         const char *pname,
                         const char *spv_ptr,
                         int spv_sz) {
-      total++;
-      if (slot != nullptr ||
+      const bool rpte_ready =
+          slot != nullptr ||
           gpu::GPU_rt_compute_pipeline_request(
-              pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4)))
-      {
-        done++;
-      }
-      else {
-        ready = false;
+              pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
+      if (wait_aux) {
+        total++;
+        if (rpte_ready) {
+          done++;
+        }
+        else {
+          ready = false;
+        }
       }
     };
     req_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", &datatoc_pt_rpte_dupmap_spv[0][0], datatoc_pt_rpte_dupmap_spv_size);
@@ -3137,6 +3205,8 @@ bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total)
     req_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size);
     req_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
   }
+#else
+  UNUSED_VARS(wait_aux);
 #endif
   if (r_done != nullptr) {
     *r_done = done;
@@ -3150,7 +3220,9 @@ bool PathTracingModule::poll_pipelines_ready(int *r_done, int *r_total)
 bool PathTracingModule::request_viewport_pipelines()
 {
   const bool defer_wait = inst_.is_viewport() && !inst_.is_viewport_image_render;
-  const bool ready = poll_pipelines_ready(&compile_done_, &compile_total_);
+  /* In viewport, gate first-frame readiness only on the primary trace kernel while SHaRC/RPTE
+   * still compile asynchronously in the background. Final renders wait for all enabled passes. */
+  const bool ready = poll_pipelines_ready(&compile_done_, &compile_total_, !defer_wait);
   /* Final renders prewarm RT/Compute pipelines asynchronously in parallel with shader compilation,
    * without deferring the actual render frame. */
   return !defer_wait || (ready && !reconstruction_pending_);
@@ -3229,8 +3301,33 @@ bool PathTracingModule::init()
   else if (enabled_ && !was_pending) {
     /* Kick off RT/Compute pipeline and explicit reconstruction denoiser prewarm asynchronously
      * without deferring Frame 1, so end_sync() still builds scene state before pipeline_pending_
-     * is latched. */
-    poll_pipelines_ready(&compile_done_, &compile_total_);
+     * is latched. Skip eager SURFACE prewarm when volume shading may be active so end_sync()
+     * compiles the exact SIMPLE_VOL / full kernel directly on Frame 1 instead of two kernels. */
+    bool may_have_volume = has_volumes_ ||
+                           (inst_.depsgraph != nullptr &&
+                            DEG_id_type_any_exists(inst_.depsgraph, ID_VO));
+    if (!may_have_volume &&
+        (path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_VOLUME) != 0)
+    {
+      blender::World *bl_world = inst_.scene->world;
+      if (inst_.view_layer != nullptr && inst_.depsgraph != nullptr) {
+        if (blender::World *world_override = DEG_get_evaluated(
+                inst_.depsgraph, inst_.view_layer->world_override))
+        {
+          bl_world = world_override;
+        }
+      }
+      if (bl_world != nullptr && bl_world->nodetree != nullptr &&
+          output_socket_node(*bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume", nullptr, true) !=
+              nullptr)
+      {
+        may_have_volume = true;
+      }
+    }
+    if (!may_have_volume) {
+      const bool defer_wait = inst_.is_viewport() && !inst_.is_viewport_image_render;
+      poll_pipelines_ready(&compile_done_, &compile_total_, !defer_wait);
+    }
 #  ifdef WITH_VULKAN_BACKEND
     if (denoise_enabled()) {
       const int backend = inst_.scene->eevee.pathtracing_feature_initialized ?
@@ -3692,6 +3789,14 @@ void PathTracingModule::begin_sync()
   int diff_bounces = (feat_init && inst_.scene->eevee.pathtracing_diffuse_bounces > 0) ?
                          inst_.scene->eevee.pathtracing_diffuse_bounces :
                          4;
+  /* In Cycles-aligned offline renders, the DNA default diffuse_bounces=4 truncates bounces
+   * 5..8 in enclosed multi-bounce rooms before cold-start SHaRC converges. Match max_bounces
+   * (up to 8) while preserving any explicit non-default pathtracing_diffuse_bounces limit. */
+  if (!inst_.is_viewport() && inst_.scene->eevee.pathtracing_cycles_alignment != 0 &&
+      diff_bounces == 4 && data_buf_.max_bounces > 4u)
+  {
+    diff_bounces = std::min<int>(int(data_buf_.max_bounces), 8);
+  }
   /* 不再强压 diff_bounces=2：命中 SHaRC 时本身会提前 break，未命中时保留后续反弹避免能量丢失变暗 */
   const int neeat_cand = (feat_init && inst_.scene->eevee.pathtracing_neeat_candidates > 0) ?
                              inst_.scene->eevee.pathtracing_neeat_candidates :
@@ -3816,11 +3921,13 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
   ExtractedVolume world_vol;
   const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
   if (bl_world != nullptr && bl_world->nodetree != nullptr) {
-    if (const bNode *w_node = surface_shader_node(*bl_world->nodetree, SH_NODE_OUTPUT_WORLD)) {
+    if (const bNode *w_node = surface_shader_node(
+            *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, nullptr, nullptr, nullptr, true))
+    {
       extract_world_node(w_node, world_info, image_avg_cache_, 0, cycles_align);
     }
     if (const bNode *wv_node = output_socket_node(
-            *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume"))
+            *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume", nullptr, true))
     {
       extract_full_volume_node(wv_node, world_vol, image_avg_cache_);
     }
@@ -4196,7 +4303,7 @@ static const bNode *light_emission_node(const bNode &surface, float &inverse_ran
   return emission;
 }
 
-void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
+void PathTracingModule::light_sync(draw::ObjectRef &ob_ref, const int instance_index)
 {
   if (!inst_.use_scene_lights()) {
     return;
@@ -4207,7 +4314,23 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
     return;
   }
 
-  const float4x4 object_to_world = ob_ref.object_to_world(0);
+  /* Cycles stores portal status as an ID property, not an LA_* flag. A portal guides
+   * environment sampling and is not a separate emitter, regardless of its saved wattage. */
+  if (light->type == LA_AREA) {
+    const IDProperty *cycles = light->id.system_properties ?
+                                   IDP_GetPropertyTypeFromGroup(
+                                       light->id.system_properties, "cycles", IDP_GROUP) :
+                                   nullptr;
+    if (cycles == nullptr && light->id.properties != nullptr) {
+      cycles = IDP_GetPropertyTypeFromGroup(light->id.properties, "cycles", IDP_GROUP);
+    }
+    const IDProperty *portal = IDP_GetPropertyFromGroup_null(cycles, "is_portal");
+    if (portal && ELEM(portal->type, IDP_BOOLEAN, IDP_INT) && IDP_int_or_bool_get(portal)) {
+      return;
+    }
+  }
+
+  const float4x4 object_to_world = ob_ref.object_to_world(instance_index);
   const float3 position = object_to_world.location();
   const float3 forward = math::normalize(
       math::transform_direction(object_to_world, float3(0.0f, 0.0f, -1.0f)));
@@ -4286,16 +4409,13 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
     const float half_s = std::clamp(light->area_spread * 0.5f,
                                     1e-3f,
                                     float(M_PI) * 0.5f - 1e-3f);
-    area_tan_spread = tanf(half_s);
-    float flux = 0.0f;
-    const int steps = 64;
-    const float dtheta = half_s / float(steps);
-    for (int s = 0; s < steps; s++) {
-      const float th = (float(s) + 0.5f) * dtheta;
-      const float att = std::max(1.0f - tanf(th) / area_tan_spread, 0.0f);
-      flux += att * cosf(th) * sinf(th) * dtheta;
-    }
-    area_spread_norm = 1.0f / std::max(2.0f * flux, 1e-4f);
+    /* Normalized flux is 1 - a/tan(a). Evaluate in double precision to avoid
+     * cancellation at narrow angles without a 64-step integration loop. */
+    const double a = double(half_s);
+    const double tan_a = std::tan(a);
+    area_tan_spread = float(tan_a);
+    const double denom = tan_a - a;
+    area_spread_norm = float(denom > 1e-12 ? (tan_a / denom) : (3.0 / (a * a)));
   }
 
   float custom_att_inv_sqr = 0.0f;
@@ -4560,7 +4680,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   }
 
   if (ob_ref.object->type == OB_LAMP) {
-    light_sync(ob_ref);
+    for (int i = 0; i < ob_ref.instances_count(); i++) {
+      light_sync(ob_ref, i);
+    }
     return;
   }
 
@@ -4573,7 +4695,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
     bool has_mat = false;
     if (vmat && vmat->nodetree) {
       if (const bNode *vn = output_socket_node(
-              *vmat->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
+              *vmat->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", nullptr, true))
       {
         extract_full_volume_node(vn, ev, image_avg_cache_);
         has_mat = ev.valid;
@@ -4670,6 +4792,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
   if (mesh == nullptr) {
     return;
   }
+  if (mesh->runtime && mesh->runtime->wrapper_type == ME_WRAPPER_TYPE_BMESH) {
+    BKE_mesh_wrapper_ensure_mdata(mesh);
+  }
 
   /* 若 Mesh 仅连接了 Volume 输出且未连接 Surface 输出，则作为局域体积盒加入 volume_buf_，
    * 绝不加入不透明 TLAS 遮挡光线。 */
@@ -4678,8 +4803,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                         inst_.materials.material_override :
                                         BKE_object_material_get_eval(ob, 1);
     if (mat0 != nullptr && mat0->nodetree != nullptr) {
-      const bNode *sn = surface_shader_node(*mat0->nodetree, SH_NODE_OUTPUT_MATERIAL);
-      const bNode *vn = output_socket_node(*mat0->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume");
+      const bNode *sn = surface_shader_node(
+          *mat0->nodetree, SH_NODE_OUTPUT_MATERIAL, nullptr, nullptr, nullptr, true);
+      const bNode *vn = output_socket_node(
+          *mat0->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", nullptr, true);
       if (sn == nullptr && vn != nullptr) {
         ExtractedVolume ev;
         extract_full_volume_node(vn, ev, image_avg_cache_);
@@ -5306,7 +5433,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
           }
         }
         if (const bNode *vol_node = output_socket_node(
-                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", output_override))
+                *material->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume", output_override, true))
         {
           ExtractedVolume interior;
           extract_full_volume_node(vol_node, interior, image_avg_cache_);
@@ -5408,10 +5535,31 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       if (em.transmission_ray_transparent) {
         mat_flags |= PT_MAT_FLAG_TRANSPARENT_TRANSMISSION;
       }
+      mat_flags |= em.glossy_flags;
       const uint dom_b = uint(std::clamp(int(material->pt_dominant_bounce), 0, 3));
+      auto auto_nested_priority = [](const float ior) -> uint {
+        /* Monotonic IOR -> 1..14 priority buckets so higher-IOR media (e.g. Glass 1.516)
+         * strictly outrank lower-IOR overlapping media (e.g. Water 1.333) without ties. */
+        static constexpr float kThresholds[13] = {
+            1.15f, 1.25f, 1.32f, 1.35f, 1.40f, 1.44f, 1.48f,
+            1.505f, 1.535f, 1.58f, 1.65f, 1.75f, 2.00f,
+        };
+        uint slot = 1u;
+        for (const float threshold : kThresholds) {
+          if (ior >= threshold) {
+            slot++;
+          }
+          else {
+            break;
+          }
+        }
+        return slot;
+      };
+      const bool is_solid_transmissive = (mat_flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
+                                         (mat_flags & PT_MAT_FLAG_THIN_WALLED) == 0u;
       const uint prio = (material->pt_flags & MA_PT_PRIORITY_INIT) ?
                             uint(std::clamp(int(material->pt_nested_priority), 0, 14)) :
-                            14u;
+                            (is_solid_transmissive ? auto_nested_priority(em.ior) : 14u);
       mat_flags |= (dom_b << PT_MAT_DOMINANT_SHIFT) | (prio << PT_MAT_NESTED_SHIFT);
       if (material->pt_flags & MA_PT_PSD_EXCLUDE) {
         mat_flags |= PT_MAT_FLAG_PSD_EXCLUDE;
@@ -5931,13 +6079,15 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
 
   /* 统计总线段数（64-bit 防溢出），并按单物体/全场景三角形预算自适应选择单/双十字带与确定性抽稀。 */
   int64_t total_seg_count = 0;
+  int64_t valid_curve_count = 0;
   for (const int ci : cg.curves_range()) {
     const int n = points_by_curve[ci].size();
     if (n >= 2) {
       total_seg_count += int64_t(n - 1);
+      valid_curve_count++;
     }
   }
-  if (total_seg_count <= 0) {
+  if (total_seg_count <= 0 || valid_curve_count <= 0) {
     return false;
   }
   constexpr int64_t kMaxCurveTrisPerObject = 4'000'000;
@@ -5983,17 +6133,114 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
                                       fabsf(cam.winmat[0][0]),
                                   100.0f);
   const float px_width = median_r * focal_px / cam_dist;
+  /* Limit subpixel tessellation error independently of the physical strand width. */
+  const float pixel_size = cam_dist / (focal_px * std::max(object_scale, 1e-8f));
+  const float pixel_tolerance = (inst_.is_viewport() ? 0.05f : 0.025f) * pixel_size;
   /* In final renders keep all strands that fit the triangle budget. Camera-dependent
    * thinning changes strand coverage and shadow density between animation frames. */
   const double lod_keep_ratio = (inst_.is_viewport() && px_width < 0.25f) ?
                                     std::clamp(double(px_width) / 0.25, 0.25, 1.0) :
                                     1.0;
 
-  const int planes = (total_seg_count * 4 <= obj_tri_budget) ? 2 : 1;
+  const OffsetIndices control_points = cg.points_by_curve();
+  const VArray<int8_t> types = cg.curve_types();
+  const std::optional<float> uniform_radius = radius.get_if_single();
+  auto eval_and_simplify_curve = [&](const int ci,
+                                     Vector<float3, 64> &pos,
+                                     Vector<float, 64> &radii,
+                                     Vector<int, 32> &kept_pts) {
+    const IndexRange pts(points_by_curve[ci].size());
+    const IndexRange src = control_points[ci];
+    pos.resize(pts.size());
+    if (types[ci] == CURVE_TYPE_BEZIER) {
+      bke::curves::bezier::calculate_evaluated_positions(
+          positions.slice(src),
+          cg.handle_positions_left()->slice(src),
+          cg.handle_positions_right()->slice(src),
+          cg.bezier_evaluated_offsets_for_curve(ci),
+          pos.as_mutable_span());
+    }
+    else {
+      cg.interpolate_to_evaluated(ci, positions.slice(src), pos.as_mutable_span());
+    }
+    radii.resize(pts.size());
+    if (uniform_radius) {
+      radii.fill(*uniform_radius);
+    }
+    else {
+      cg.interpolate_to_evaluated(
+          ci, radius.get_internal_span().slice(src), radii.as_mutable_span());
+    }
+    kept_pts.clear();
+    kept_pts.append(pts[0]);
+    if (pts.size() > 3) {
+      for (int k = 1; k + 1 < pts.size(); k++) {
+        const float3 &p_prev = pos[kept_pts.last()];
+        const float3 &p_cur = pos[pts[k]];
+        const float3 &p_next = pos[pts[k + 1]];
+        const float3 seg = p_next - p_prev;
+        const float seg_len_sq = math::length_squared(seg);
+        const float tolerance = std::max(0.08f * radii[pts[k]], pixel_tolerance);
+        if (seg_len_sq > 1e-10f) {
+          const float t_proj = std::clamp(math::dot(p_cur - p_prev, seg) / seg_len_sq, 0.0f, 1.0f);
+          const float dist_sq = math::length_squared(p_cur - (p_prev + seg * t_proj));
+          const float interpolated_radius = math::interpolate(
+              radii[kept_pts.last()], radii[pts[k + 1]], t_proj);
+          if (dist_sq < tolerance * tolerance &&
+              std::abs(interpolated_radius - radii[pts[k]]) < tolerance)
+          {
+            continue;
+          }
+        }
+        kept_pts.append(pts[k]);
+      }
+    }
+    else {
+      for (int k = 1; k + 1 < pts.size(); k++) {
+        kept_pts.append(pts[k]);
+      }
+    }
+    kept_pts.append(pts[pts.size() - 1]);
+  };
+
+  /* Estimate post-simplification segment density BEFORE thinning strands so highly-subdivided
+   * straight/long curves (e.g. fur) are not aggressively deleted while using <1% of budget. */
+  double est_simp_ratio = 1.0;
+  int64_t est_total_segs = total_seg_count;
+  if (double(total_seg_count) * lod_keep_ratio * 4.0 > double(obj_tri_budget)) {
+    cg.ensure_can_interpolate_to_evaluated();
+    Vector<float3, 64> probe_pos;
+    Vector<float, 64> probe_radii;
+    Vector<int, 32> probe_kept;
+    constexpr int kMaxProbeCurves = 256;
+    const int curves_num = cg.curves_num();
+    const int probe_count = std::min(curves_num, kMaxProbeCurves);
+    int64_t probe_raw_segs = 0;
+    int64_t probe_simp_segs = 0;
+    for (int pi = 0; pi < probe_count; pi++) {
+      const int ci = int((int64_t(pi) * int64_t(curves_num)) / int64_t(probe_count));
+      const int n = points_by_curve[ci].size();
+      if (n < 2) {
+        continue;
+      }
+      eval_and_simplify_curve(ci, probe_pos, probe_radii, probe_kept);
+      probe_raw_segs += int64_t(n - 1);
+      probe_simp_segs += std::max<int64_t>(1, int64_t(probe_kept.size()) - 1);
+    }
+    if (probe_raw_segs > 0) {
+      /* Include a 15% headroom factor so spatially hashed selection fits the triangle budget. */
+      est_simp_ratio = std::clamp(
+          (double(probe_simp_segs) / double(probe_raw_segs)) * 1.15, 0.01, 1.0);
+      est_total_segs = std::max<int64_t>(
+          valid_curve_count, int64_t(std::ceil(double(total_seg_count) * est_simp_ratio)));
+    }
+  }
+
+  const int planes = (est_total_segs * 4 <= obj_tri_budget) ? 2 : 1;
   double keep_ratio = lod_keep_ratio;
-  if (double(total_seg_count) * keep_ratio * double(planes * 2) > double(obj_tri_budget)) {
+  if (double(est_total_segs) * keep_ratio * double(planes * 2) > double(obj_tri_budget)) {
     keep_ratio = std::clamp(
-        double(obj_tri_budget) / double(total_seg_count * int64_t(planes * 2)), 1e-4, 1.0);
+        double(obj_tri_budget) / double(est_total_segs * int64_t(planes * 2)), 1e-4, 1.0);
   }
 
   auto curve_selected = [&](int ci) -> bool {
@@ -6009,50 +6256,41 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
     return (double(h) / 4294967296.0) < keep_ratio;
   };
 
-  int64_t planned_tris = 0;
-  int64_t planned_verts = 0;
+  int64_t selected_raw_segs = 0;
   Vector<int> selected_curves;
-  selected_curves.reserve(size_t(std::min<int64_t>(cg.curves_num(), 65536)));
+  selected_curves.reserve(size_t(std::min<int64_t>(valid_curve_count, 65536)));
   for (const int ci : cg.curves_range()) {
     const int n = points_by_curve[ci].size();
     if (n < 2 || !curve_selected(ci)) {
       continue;
     }
-    const int64_t segs = int64_t(n - 1);
-    const int64_t c_tris = segs * int64_t(planes * 2);
-    if (planned_tris + c_tris > obj_tri_budget) {
-      continue;
-    }
-    planned_tris += c_tris;
-    planned_verts += int64_t(n) * 2 * int64_t(planes);
+    selected_raw_segs += int64_t(n - 1);
     selected_curves.append(ci);
   }
-  if (planned_tris <= 0 || planned_verts <= 0) {
-    /* Fallback: keep the first valid curve clipped to obj_tri_budget. */
+  if (selected_curves.is_empty()) {
     for (const int ci : cg.curves_range()) {
       const int n = points_by_curve[ci].size();
       if (n >= 2) {
-        const int max_segs = int(std::min<int64_t>(int64_t(n - 1), obj_tri_budget / int64_t(planes * 2)));
-        if (max_segs >= 1) {
-          selected_curves.append(ci);
-          planned_tris = int64_t(max_segs) * int64_t(planes * 2);
-          planned_verts = int64_t(max_segs + 1) * 2 * int64_t(planes);
-        }
+        selected_curves.append(ci);
+        selected_raw_segs = int64_t(n - 1);
         break;
       }
     }
   }
-  if (planned_tris <= 0 || planned_verts <= 0 || planned_tris > INT32_MAX ||
-      planned_verts > INT32_MAX)
-  {
+  const int max_segs_budget = int(std::min<int64_t>(obj_tri_budget / int64_t(planes * 2), INT32_MAX / 8));
+  if (selected_curves.is_empty() || max_segs_budget < 1) {
     return false;
   }
-  const int tri_count = int(planned_tris);
-  const int vert_count = int(planned_verts);
-  /* Compensate only for strands actually dropped. A fixed object-space minimum turns
-   * tapered hairs into opaque strips and scales up their shadows on instanced objects. */
-  const float radius_scale = float(std::min(
-      std::sqrt(double(total_seg_count * int64_t(planes * 2)) / double(planned_tris)), 4.0));
+  const int64_t est_selected_segs = std::min<int64_t>(
+      max_segs_budget,
+      std::max<int64_t>(selected_curves.size(),
+                        int64_t(std::ceil(double(selected_raw_segs) * est_simp_ratio))));
+  const int plan_sig = int(
+      std::min<int64_t>(int64_t(selected_curves.size()) * 4 + int64_t(planes), INT32_MAX));
+  /* Compensate only for strands actually dropped. Dropping collinear segments along a strand
+   * does not change strand width; widening only scales with the dropped strand fraction. */
+  const double strand_keep = double(selected_curves.size()) / double(valid_curve_count);
+  const float radius_scale = float(std::min(1.0 / std::sqrt(std::max(strand_keep, 1e-4)), 4.0));
   const Object *orig_ob = ob->id.orig_id ? reinterpret_cast<const Object *>(ob->id.orig_id) : ob;
   const Curves *orig_curves = (orig_ob->data != nullptr && orig_ob->type == OB_CURVES) ?
                                   id_cast<const Curves *>(orig_ob->data) :
@@ -6095,12 +6333,12 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
   const bool geometry_dirty = first_use && ((inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY) ||
                                              (hair_particle && hair_particle->recalc_flags));
   if (geometry_dirty || geometry.curve_key != curve_key || geometry.positions != position_key ||
-      geometry.planned_curve_tri_count != tri_count || geometry.cached_tri_count <= 0 ||
+      geometry.planned_curve_tri_count != plan_sig || geometry.cached_tri_count <= 0 ||
       !geometry.blas)
   {
     const bool promote_to_dynamic = geometry.blas && !geometry.blas_allow_update &&
-                                    geometry.planned_curve_tri_count == tri_count;
-    if (geometry.planned_curve_tri_count != tri_count || geometry.cached_tri_count <= 0 ||
+                                    geometry.planned_curve_tri_count == plan_sig;
+    if (geometry.planned_curve_tri_count != plan_sig || geometry.cached_tri_count <= 0 ||
         !geometry.blas || promote_to_dynamic)
     {
       if (geometry.blas) {
@@ -6108,43 +6346,30 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
       }
       geometry = ObjectGeometry{};
       geometry.blas_allow_update = promote_to_dynamic;
-      primitives_layout_dirty_ = true;
+      curve_segs_layout_dirty_ = true;
     }
     geometry.curve_key = curve_key;
     geometry.positions = position_key;
     geometry.geometry_update_sync = sync_id_;
 
-    gpu::VertBufPtr vertices;
+    Vector<float3> verts_vec;
     Vector<uint32_t> indices_vec;
-    MutableSpan<float3> verts;
-    const int max_segs_budget = tri_count / (planes * 2);
     try {
-      const GPUVertFormat format = GPU_vertformat_from_attribute(
-          "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-      vertices = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
-      vertices->allocate(vert_count);
-      verts = vertices->data<float3>();
-      indices_vec.resize(size_t(tri_count) * 3u);
+      const int64_t reserve_segs = std::min<int64_t>(est_selected_segs, max_segs_budget);
+      const int64_t reserve_verts = std::min<int64_t>(
+          (reserve_segs + selected_curves.size()) * 2 * int64_t(planes), INT32_MAX / 4);
+      verts_vec.reserve(size_t(reserve_verts));
+      indices_vec.reserve(size_t(reserve_segs) * size_t(planes * 2) * 3u);
       geometry.local_primitives.clear_and_shrink();
       geometry.local_tri_aux.clear_and_shrink();
-      geometry.local_curve_segs.resize(max_segs_budget);
+      geometry.local_curve_segs.clear();
+      geometry.local_curve_segs.reserve(size_t(reserve_segs));
     }
     catch (const std::bad_alloc &) {
       std::fprintf(stderr,
-                   "EEVEE PT Curves: out of memory allocating '%s' (%d tris, %d verts); skipped.\n",
+                   "EEVEE PT Curves: out of memory allocating '%s' (%lld est segs); skipped.\n",
                    ob->id.name + 2,
-                   tri_count,
-                   vert_count);
-      geometry.local_curve_segs.clear_and_shrink();
-      return false;
-    }
-    if (verts.data() == nullptr || indices_vec.data() == nullptr ||
-        geometry.local_curve_segs.data() == nullptr)
-    {
-      std::fprintf(stderr,
-                   "EEVEE PT Curves: null buffer allocation for '%s' (%d tris); skipped.\n",
-                   ob->id.name + 2,
-                   tri_count);
+                   static_cast<long long>(est_selected_segs));
       geometry.local_curve_segs.clear_and_shrink();
       return false;
     }
@@ -6157,195 +6382,161 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
     }
     const bool has_curve_uv = bool(curve_uvs);
 
-    int v_idx = 0;
-    int t_idx = 0;
-    int seg_idx = 0;
     float3 lmin(1e30f), lmax(-1e30f);
     Vector<int, 32> kept_pts;
     /* Evaluate only the strands that fit the budget. Building the full evaluated position
      * cache and radius array first can cost gigabytes even for a small selected subset. */
     cg.ensure_can_interpolate_to_evaluated();
-    const OffsetIndices control_points = cg.points_by_curve();
-    const VArray<int8_t> types = cg.curve_types();
-    const std::optional<float> uniform_radius = radius.get_if_single();
     Vector<float3, 64> pos;
     Vector<float, 64> radii;
-    /* Limit subpixel tessellation error independently of the physical strand width. */
-    const float pixel_size = cam_dist / (focal_px * std::max(object_scale, 1e-8f));
-    const float pixel_tolerance = (inst_.is_viewport() ? 0.05f : 0.025f) * pixel_size;
-    for (const int ci : selected_curves) {
-      const IndexRange pts(points_by_curve[ci].size());
-      const int remain_segs = max_segs_budget - seg_idx;
-      if (remain_segs < 1 || pts.size() < 2) {
-        break;
-      }
-      const IndexRange src = control_points[ci];
-      pos.resize(pts.size());
-      if (types[ci] == CURVE_TYPE_BEZIER) {
-        bke::curves::bezier::calculate_evaluated_positions(
-            positions.slice(src),
-            cg.handle_positions_left()->slice(src),
-            cg.handle_positions_right()->slice(src),
-            cg.bezier_evaluated_offsets_for_curve(ci),
-            pos.as_mutable_span());
-      }
-      else {
-        cg.interpolate_to_evaluated(ci, positions.slice(src), pos.as_mutable_span());
-      }
-      radii.resize(pts.size());
-      if (uniform_radius) {
-        radii.fill(*uniform_radius);
-      }
-      else {
-        cg.interpolate_to_evaluated(
-            ci, radius.get_internal_span().slice(src), radii.as_mutable_span());
-      }
-      kept_pts.clear();
-      kept_pts.append(pts[0]);
-      if (pts.size() > 3) {
-        for (int k = 1; k + 1 < pts.size(); k++) {
-          const float3 &p_prev = pos[kept_pts.last()];
-          const float3 &p_cur = pos[pts[k]];
-          const float3 &p_next = pos[pts[k + 1]];
-          const float3 seg = p_next - p_prev;
-          const float seg_len_sq = math::length_squared(seg);
-          const float tolerance = std::max(0.08f * radii[pts[k]], pixel_tolerance);
-          if (seg_len_sq > 1e-10f) {
-            const float t_proj = std::clamp(math::dot(p_cur - p_prev, seg) / seg_len_sq, 0.0f, 1.0f);
-            const float dist_sq = math::length_squared(p_cur - (p_prev + seg * t_proj));
-            const float interpolated_radius = math::interpolate(
-                radii[kept_pts.last()], radii[pts[k + 1]], t_proj);
-            if (dist_sq < tolerance * tolerance &&
-                std::abs(interpolated_radius - radii[pts[k]]) < tolerance)
-            {
-              continue;
-            }
-          }
-          kept_pts.append(pts[k]);
+    try {
+      for (const int ci : selected_curves) {
+        const int remain_segs = max_segs_budget - int(geometry.local_curve_segs.size());
+        if (remain_segs < 1 || points_by_curve[ci].size() < 2) {
+          break;
         }
-      }
-      else {
-        for (int k = 1; k + 1 < pts.size(); k++) {
-          kept_pts.append(pts[k]);
+        eval_and_simplify_curve(ci, pos, radii, kept_pts);
+        const int max_pts = std::min<int>(int(kept_pts.size()), remain_segs + 1);
+        if (max_pts < 2 ||
+            int64_t(verts_vec.size()) + int64_t(max_pts) * 2 * int64_t(planes) > INT32_MAX)
+        {
+          break;
         }
-      }
-      kept_pts.append(pts[pts.size() - 1]);
-      const int max_pts = std::min<int>(int(kept_pts.size()), remain_segs + 1);
-      if (max_pts < 2) {
-        break;
-      }
 
-      /* Deterministic golden-angle twist for single-plane ribbons so dense fur stays volumetric. */
-      const float curve_ang = float(ci) * 2.39996323f;
-      const float ca = cosf(curve_ang);
-      const float sa = sinf(curve_ang);
-      int base_v[2] = {0, 0};
-      for (int s = 0; s < planes; s++) {
-        base_v[s] = v_idx;
-        for (int k = 0; k < max_pts; k++) {
-          const int i_cur = kept_pts[k];
-          const int i_prev = kept_pts[std::max(0, k - 1)];
-          const int i_next = kept_pts[std::min(max_pts - 1, k + 1)];
-          const float3 p = pos[i_cur];
-          const float3 dir = pos[i_next] - pos[i_prev];
+        /* Deterministic golden-angle twist for single-plane ribbons so dense fur stays volumetric. */
+        const float curve_ang = float(ci) * 2.39996323f;
+        const float ca = cosf(curve_ang);
+        const float sa = sinf(curve_ang);
+        int base_v[2] = {0, 0};
+        for (int s = 0; s < planes; s++) {
+          base_v[s] = int(verts_vec.size());
+          for (int k = 0; k < max_pts; k++) {
+            const int i_cur = kept_pts[k];
+            const int i_prev = kept_pts[std::max(0, k - 1)];
+            const int i_next = kept_pts[std::min(max_pts - 1, k + 1)];
+            const float3 p = pos[i_cur];
+            const float3 dir = pos[i_next] - pos[i_prev];
+            const float len = math::length(dir);
+            const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
+            const float3 up = fabsf(tang.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) :
+                                                      float3(1.0f, 0.0f, 0.0f);
+            const float3 ax = math::normalize(math::cross(up, tang));
+            const float3 ay = math::cross(tang, ax);
+            const float3 side = (planes == 2) ? ((s == 0) ? ax : ay) : (ax * ca + ay * sa);
+            const float r = std::max(radii[i_cur], 0.0f) * radius_scale;
+            const float3 q0 = p - side * r;
+            const float3 q1 = p + side * r;
+            verts_vec.append(q0);
+            verts_vec.append(q1);
+            lmin = math::min(lmin, math::min(q0, q1));
+            lmax = math::max(lmax, math::max(q0, q1));
+          }
+        }
+        /* 严格按段序发射三角形：1-plane 每段 2 三角，2-plane 每段 4 三角，
+         * 令 shader 可直接用 prim_idx >> 1 或 prim_idx >> 2 O(1) 索引 CurveSegRecord！ */
+        const float inv_pts = 1.0f / float(std::max(max_pts - 1, 1));
+        const float2 cuv = has_curve_uv ? curve_uvs.varray[ci] : float2(0.0f);
+        for (int k = 0; k + 1 < max_pts; k++) {
+          const int i0 = kept_pts[k];
+          const int i1 = kept_pts[k + 1];
+          const float3 dir = pos[i1] - pos[i0];
           const float len = math::length(dir);
           const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
-          const float3 up = fabsf(tang.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) :
-                                                    float3(1.0f, 0.0f, 0.0f);
-          const float3 ax = math::normalize(math::cross(up, tang));
-          const float3 ay = math::cross(tang, ax);
-          const float3 side = (planes == 2) ? ((s == 0) ? ax : ay) : (ax * ca + ay * sa);
-          const float r = std::max(radii[i_cur], 0.0f) * radius_scale;
-          const float3 q0 = p - side * r;
-          const float3 q1 = p + side * r;
-          verts[v_idx++] = q0;
-          verts[v_idx++] = q1;
-          lmin = math::min(lmin, math::min(q0, q1));
-          lmax = math::max(lmax, math::max(q0, q1));
-        }
-      }
-      /* 严格按段序发射三角形：1-plane 每段 2 三角，2-plane 每段 4 三角，
-       * 令 shader 可直接用 prim_idx >> 1 或 prim_idx >> 2 O(1) 索引 CurveSegRecord！ */
-      const float inv_pts = 1.0f / float(std::max(max_pts - 1, 1));
-      const float2 cuv = has_curve_uv ? curve_uvs.varray[ci] : float2(0.0f);
-      for (int k = 0; k + 1 < max_pts; k++) {
-        const int i0 = kept_pts[k];
-        const int i1 = kept_pts[k + 1];
-        const float3 dir = pos[i1] - pos[i0];
-        const float len = math::length(dir);
-        const float3 tang = (len > 1e-6f) ? (dir / len) : float3(0.0f, 0.0f, 1.0f);
-        const float r0 = std::max(radii[i0], 0.0f) * radius_scale;
-        const float u0 = float(k) * inv_pts;
-        const float u1 = float(k + 1) * inv_pts;
-        CurveSegRecord &cs = geometry.local_curve_segs[seg_idx++];
-        cs.tangent_packed = pt_pack_oct_normal_snorm16x2(tang);
-        if (has_curve_uv) {
-          cs.uv_packed = pt_float_to_half_bits(cuv.x) | (pt_float_to_half_bits(cuv.y) << 16u);
-          cs.flags_radius = pt_float_to_half_bits(r0) | (1u << 16u);
-        }
-        else {
-          cs.uv_packed = pt_float_to_half_bits(u0) | (pt_float_to_half_bits(u1) << 16u);
-          cs.flags_radius = pt_float_to_half_bits(r0);
-        }
-        cs.material_id = 0u;
-        for (int s = 0; s < planes; s++) {
-          const uint32_t v0 = uint32_t(base_v[s] + k * 2 + 0);
-          const uint32_t v1 = uint32_t(base_v[s] + k * 2 + 1);
-          const uint32_t v2 = uint32_t(base_v[s] + (k + 1) * 2 + 0);
-          const uint32_t v3 = uint32_t(base_v[s] + (k + 1) * 2 + 1);
-          indices_vec[size_t(t_idx) * 3u + 0u] = v0;
-          indices_vec[size_t(t_idx) * 3u + 1u] = v1;
-          indices_vec[size_t(t_idx) * 3u + 2u] = v3;
-          t_idx++;
-          indices_vec[size_t(t_idx) * 3u + 0u] = v0;
-          indices_vec[size_t(t_idx) * 3u + 1u] = v3;
-          indices_vec[size_t(t_idx) * 3u + 2u] = v2;
-          t_idx++;
+          const float r0 = std::max(radii[i0], 0.0f) * radius_scale;
+          const float u0 = float(k) * inv_pts;
+          const float u1 = float(k + 1) * inv_pts;
+          CurveSegRecord cs = {};
+          cs.tangent_packed = pt_pack_oct_normal_snorm16x2(tang);
+          if (has_curve_uv) {
+            cs.uv_packed = pt_float_to_half_bits(cuv.x) | (pt_float_to_half_bits(cuv.y) << 16u);
+            cs.flags_radius = pt_float_to_half_bits(r0) | (1u << 16u);
+          }
+          else {
+            cs.uv_packed = pt_float_to_half_bits(u0) | (pt_float_to_half_bits(u1) << 16u);
+            cs.flags_radius = pt_float_to_half_bits(r0);
+          }
+          cs.material_id = 0u;
+          geometry.local_curve_segs.append(cs);
+          for (int s = 0; s < planes; s++) {
+            const uint32_t v0 = uint32_t(base_v[s] + k * 2 + 0);
+            const uint32_t v1 = uint32_t(base_v[s] + k * 2 + 1);
+            const uint32_t v2 = uint32_t(base_v[s] + (k + 1) * 2 + 0);
+            const uint32_t v3 = uint32_t(base_v[s] + (k + 1) * 2 + 1);
+            indices_vec.append(v0);
+            indices_vec.append(v1);
+            indices_vec.append(v3);
+            indices_vec.append(v0);
+            indices_vec.append(v3);
+            indices_vec.append(v2);
+          }
         }
       }
     }
-    const int actual_tris = t_idx;
-    const int actual_segs = seg_idx;
-    if (actual_tris <= 0 || actual_segs <= 0 || v_idx <= 0) {
+    catch (const std::bad_alloc &) {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: out of memory building '%s'; skipped.\n",
+                   ob->id.name + 2);
       geometry.local_curve_segs.clear_and_shrink();
       return false;
     }
-    if (v_idx < vert_count) {
-      vertices->resize(v_idx);
+    const int actual_tris = int(indices_vec.size() / 3u);
+    const int actual_segs = int(geometry.local_curve_segs.size());
+    const int actual_verts = int(verts_vec.size());
+    if (actual_tris <= 0 || actual_segs <= 0 || actual_verts <= 0) {
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
     }
-    if (actual_tris != tri_count) {
-      indices_vec.resize(size_t(actual_tris) * 3u);
+    gpu::VertBufPtr vertices;
+    try {
+      const GPUVertFormat format = GPU_vertformat_from_attribute(
+          "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+      vertices = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
+      vertices->allocate(actual_verts);
     }
-    if (actual_segs != max_segs_budget) {
-      geometry.local_curve_segs.resize(actual_segs);
+    catch (const std::bad_alloc &) {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: out of memory allocating VertBuf for '%s' (%d verts); skipped.\n",
+                   ob->id.name + 2,
+                   actual_verts);
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
     }
+    MutableSpan<float3> verts = vertices->data<float3>();
+    if (verts.data() == nullptr) {
+      std::fprintf(stderr,
+                   "EEVEE PT Curves: null vertex buffer allocation for '%s' (%d tris); skipped.\n",
+                   ob->id.name + 2,
+                   actual_tris);
+      geometry.local_curve_segs.clear_and_shrink();
+      return false;
+    }
+    std::memcpy(verts.data(), verts_vec.data(), size_t(actual_verts) * sizeof(float3));
+    verts_vec.clear_and_shrink();
     geometry.local_min = lmin;
     geometry.local_max = lmax;
     gpu::IndexBufPtr ibuf(GPU_indexbuf_build_from_memory(GPU_PRIM_TRIS,
                                                         indices_vec.data(),
                                                         int32_t(actual_tris),
                                                         0,
-                                                        int32_t(v_idx - 1),
+                                                        int32_t(actual_verts - 1),
                                                         false));
     if (geometry.blas && geometry.cached_tri_count != actual_tris) {
       retired_geometry_.append({std::move(geometry.blas), 4});
       geometry.blas.reset();
-      primitives_layout_dirty_ = true;
       curve_segs_layout_dirty_ = true;
     }
     if (!geometry.upload_indexed_triangles(*ibuf, *vertices, actual_tris, geometry.blas_allow_update)) {
       reject_geometry(geometry);
       return false;
     }
-    primitives_dirty_ = true;
-    geometry.planned_curve_tri_count = tri_count;
+    geometry.planned_curve_tri_count = plan_sig;
     if (planes == 1 || keep_ratio < 0.999999) {
       std::fprintf(stderr,
-                   "EEVEE PT Curves: object '%s' (%lld segs) budgeted to %lld planned / %d actual tris "
+                   "EEVEE PT Curves: object '%s' (%lld raw -> %lld est segs) built %d actual tris "
                    "(planes=%d, keep=%.3f, radius_scale=%.2fx).\n",
                    ob->id.name + 2,
                    static_cast<long long>(total_seg_count),
-                   static_cast<long long>(planned_tris),
+                   static_cast<long long>(est_total_segs),
                    actual_tris,
                    planes,
                    keep_ratio,
@@ -6415,6 +6606,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
     if (appearance_only(*mat, em, has_ray_surface)) {
       mrec.flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
     }
+    mrec.flags |= em.glossy_flags;
     mrec.base_color = em.base_color;
     mrec.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
     mrec.emission = float4(em.emission, 0.0f);
@@ -8790,7 +8982,11 @@ void PathTracingModule::render(draw::View &view,
       (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
   const bool seq_active = sequence_render_active();
   const bool seq_unbiased = sequence_unbiased_final();
+  const bool is_navigating = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                             (inst_.is_navigating || inst_.is_transforming);
+  const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
   const bool caustic_active = has_caustic_glass_ && !is_ref_preset && !seq_unbiased &&
+                              !cycles_align && !is_navigating &&
                               ((feat_flags & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
   const bool seq_sharc_disabled =
       seq_active && (inst_.scene->eevee.pathtracing_seq_sharc_policy ==
@@ -8916,19 +9112,14 @@ void PathTracingModule::render(draw::View &view,
                               1 :
                               std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
   const int pt_spp = (user_pt_spp > 1) ? user_pt_spp : std::max(1, inst_.sampling.auto_pt_spp());
-  /* SIGMA encodes a single blocker distance or a fully lit sentinel. It cannot
-   * represent the fractional visibility of several samples in one denoising pass.
-   * Accumulate per-light radiance for those samples, including split passes. */
+  /* NRD SIGMA 5x5 penumbra estimation dilates fine wire-mesh shadows in viewport and
+   * adds 5 GPU dispatches/frame. Route sun direct light through primary direct sampling
+   * in both viewport and F12 for 1:1 sharpness and parity. */
   const LightRecord *sun = sun_light_indices_.size() == 1 ?
                                &lights_[sun_light_indices_[0]] :
                                nullptr;
   const float3 to_sun = sun ? -float3(sun->direction_power) : float3(0.0f);
-  const bool sigma_sun = inst_.is_viewport() && !disable_nrd && !reconstruct && pt_spp == 1 && sun &&
-                         (!shared_lighting || lights_.size() == 1) && !has_transparent_shadows_ &&
-                         math::length_squared(to_sun) > 1e-12f &&
-                         sun->influence_shadow.z > 0.5f && sun->spot_flags.z > 0.0f &&
-                         sun->excluded_shadow_sets == uint2(0u) &&
-                         sun->excluded_light_sets == uint2(0u);
+  const bool sigma_sun = false;
   /* The receiver velocity cannot track an independently moving occluder. When Film has
    * several samples and local lights are enumerated, reconstruct their diffuse term in the
    * current frame. Keep noisy light selection, split passes and viewport samples in REBLUR. */
@@ -8967,7 +9158,9 @@ void PathTracingModule::render(draw::View &view,
   history_.has_denoiser_prev = false;
 
   const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
-  const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
+  const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0) &&
+                         (data_buf_.light_bvh_roots.w != PT_BVH_ROOT_INVALID) &&
+                         (data_buf_.light_count > data_buf_.sun_light_count + 8u);
 
   const float sharc_ui_scale = std::clamp(data_buf_.pt_tuning_f.x, 0.25f, 4.0f);
   const float eff_sharc_scale = auto_sharc_scale_ * sharc_ui_scale;
@@ -8985,8 +9178,24 @@ void PathTracingModule::render(draw::View &view,
   history_.prev_sharc_roughness = data_buf_.pt_tuning_f.y;
 
   /* 旧 BSL ReSTIR GI 已被 Stage C2 4-Pass ReSTIR PT-E 替代，仅留 1 槽占位以省去多余显存 */
-  const bool use_restir_gi = !is_ref_preset && !seq_unbiased &&
-                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
+  const bool viewport_nonblocking_aux = inst_.is_viewport() && !inst_.is_viewport_image_render;
+  const bool use_restir_gi_wanted = !is_ref_preset && !seq_unbiased &&
+                                    ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
+  bool rpte_ready = true;
+#ifdef WITH_EEVEE_PT_SER
+  if (use_restir_gi_wanted && viewport_nonblocking_aux && GPU_ray_query_support()) {
+    auto poll_rpte = [](gpu::RTPipeline *slot, const char *pname, const char *spv_ptr, int spv_sz) {
+      return slot != nullptr ||
+             gpu::GPU_rt_compute_pipeline_request(
+                 pname, Span<uint32_t>(reinterpret_cast<const uint32_t *>(spv_ptr), spv_sz / 4));
+    };
+    rpte_ready = poll_rpte(rpte_dupmap_pipe_, "EEVEE_RPTE_DUP", &datatoc_pt_rpte_dupmap_spv[0][0], datatoc_pt_rpte_dupmap_spv_size) &&
+                 poll_rpte(rpte_temporal_pipe_, "EEVEE_RPTE_TMP", &datatoc_pt_rpte_temporal_spv[0][0], datatoc_pt_rpte_temporal_spv_size) &&
+                 poll_rpte(rpte_spatial_pipe_, "EEVEE_RPTE_SPA", &datatoc_pt_rpte_spatial_spv[0][0], datatoc_pt_rpte_spatial_spv_size) &&
+                 poll_rpte(rpte_resolve_pipe_, "EEVEE_RPTE_RES", &datatoc_pt_rpte_resolve_spv[0][0], datatoc_pt_rpte_resolve_spv_size);
+  }
+#endif
+  const bool use_restir_gi = use_restir_gi_wanted && rpte_ready;
   const size_t needed_restir = 1u;
   if (restir_buf_gpu_size_ != needed_restir) {
     restir_curr_buf_.resize(needed_restir);
@@ -9264,12 +9473,12 @@ void PathTracingModule::render(draw::View &view,
     prev_onion_cell_size_ = regir_cell_sz;
   }
 
-  /* Separate true camera position (used by rays & SHaRC LOD) from the world-snapped
-   * ReGIR Onion grid origin so small camera shifts never invalidate candidate cells. */
-  const float3 cam_loc = main_view.location();
+  /* Separate jittered thin-lens ray origin (used by rays & SHaRC LOD) from the unjittered
+   * world-snapped ReGIR Onion grid origin so small camera shifts never invalidate cells. */
+  const float3 regir_cam_loc = main_view.location();
   const float regir_snap = std::max(regir_cell_sz * 2.0f, 0.1f);
-  const float3 regir_origin = math::floor(cam_loc / regir_snap + float3(0.5f)) * regir_snap;
-  data_buf_.camera_pos_pad = float4(cam_loc, 0.0f);
+  const float3 regir_origin = math::floor(regir_cam_loc / regir_snap + float3(0.5f)) * regir_snap;
+  data_buf_.camera_pos_pad = float4(view.location(), 0.0f);
   data_buf_.regir_center_cell = float4(regir_origin, regir_cell_sz);
   data_buf_.regir_onion_factors = float4(
       float(onion_num_layer_groups_), onion_cubic_root_factor_, onion_linear_factor_, 0.5f);
@@ -9340,9 +9549,12 @@ void PathTracingModule::render(draw::View &view,
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
   const bool use_froxel = needs_gpu_froxel_volume();
   const bool use_volumetric_shadows = (inst_.scene->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
-  const bool is_navigating = inst_.is_viewport() && !inst_.is_viewport_image_render &&
-                               (inst_.is_navigating || inst_.is_transforming);
-  const bool cycles_align = (inst_.scene->eevee.pathtracing_cycles_alignment != 0);
+  const bool direct_reconstruct =
+      reconstruct && use_oidn3 && inst_.scene->eevee.pathtracing_feature_initialized != 0 &&
+      inst_.scene->eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_OIDN3 &&
+      !debug_view_active() && !film_transparent && !inst_.pipelines.needs_pt_components &&
+      !inst_.camera.is_panoramic() && inst_.film.scaling_factor_get() == 1 &&
+      !inst_.dlss_sr.active();
   data_buf_.vol_pad2 =
       (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
       (has_deferred_alpha_ ? PT_DATA_FLAG2_HAS_DEFERRED_ALPHA : 0u) |
@@ -9357,7 +9569,8 @@ void PathTracingModule::render(draw::View &view,
       (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
       (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |
       (use_froxel && use_volumetric_shadows ? PT_DATA_FLAG2_VOLUMETRIC_SHADOWS : 0u) |
-      (cycles_align ? PT_DATA_FLAG2_CYCLES_ALIGNMENT : 0u);
+      (cycles_align ? PT_DATA_FLAG2_CYCLES_ALIGNMENT : 0u) |
+      (direct_reconstruct ? PT_DATA_FLAG2_DIRECT_RECONSTRUCT : 0u);
   if (use_froxel) {
     const VolumesInfoData &vdata = inst_.volume.data_get();
     const float ortho_z_off = main_view.is_persp() ? 0.0f : main_view.near_clip();
@@ -9519,30 +9732,27 @@ void PathTracingModule::render(draw::View &view,
     inst_.raytracing.report_hardware_shadow_error("failed to create the PT ray tracing pipeline");
     return;
   }
-  {
-    /* Pooled NRD/trace textures can carry stale NaNs or HDR values from prior compositor or
-     * refraction passes; clear them before unpack/trace/NRD so sky and edge texels stay clean. */
+  if (inst_.pipelines.needs_pt_components || sigma_sun) {
+    /* Primary trace & active denoiser overwrite every full-coverage target unconditionally,
+     * and inactive denoiser / component targets are 1x1 dummies; clear only targets that may
+     * retain unwritten pooled pixels. */
     const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     auto clear_pooled = [&](draw::TextureFromPool &tex) {
       if (gpu::Texture *gpu_tex = tex) {
         GPU_texture_clear(gpu_tex, GPU_DATA_FLOAT, zero4);
       }
     };
-    clear_pooled(inst_.render_buffers.nrd_normal_roughness_tx);
-    clear_pooled(inst_.render_buffers.dlss_normal_roughness_tx);
-    clear_pooled(inst_.render_buffers.nrd_viewz_tx);
-    clear_pooled(inst_.render_buffers.nrd_diffuse_tx);
-    clear_pooled(inst_.render_buffers.nrd_specular_tx);
-    clear_pooled(inst_.render_buffers.nrd_motion_tx);
-    clear_pooled(inst_.render_buffers.nrd_output_tx);
-    clear_pooled(inst_.render_buffers.nrd_output_specular_tx);
-    clear_pooled(inst_.render_buffers.nrd_direct_tx);
-    clear_pooled(inst_.render_buffers.nrd_shadow_tx);
-    clear_pooled(inst_.render_buffers.nrd_shadow_output_tx);
-    clear_pooled(inst_.render_buffers.nrd_direct_diffuse_tx);
-    clear_pooled(inst_.render_buffers.nrd_direct_specular_tx);
-    clear_pooled(inst_.render_buffers.nrd_indirect_diffuse_tx);
-    clear_pooled(inst_.render_buffers.nrd_indirect_specular_tx);
+    if (sigma_sun) {
+      clear_pooled(inst_.render_buffers.nrd_shadow_output_tx);
+    }
+    if (inst_.pipelines.needs_pt_components) {
+      clear_pooled(inst_.render_buffers.nrd_direct_diffuse_tx);
+      clear_pooled(inst_.render_buffers.nrd_direct_specular_tx);
+      if (!shared_lighting) {
+        clear_pooled(inst_.render_buffers.nrd_indirect_diffuse_tx);
+        clear_pooled(inst_.render_buffers.nrd_indirect_specular_tx);
+      }
+    }
   }
   {
     {
@@ -9571,8 +9781,13 @@ void PathTracingModule::render(draw::View &view,
     gpu::RTDispatchBindings b = trace_bindings(reconstruct);
 
 #ifdef WITH_EEVEE_PT_SER
-    if (use_sharc && GPU_ray_query_support()) {
-      if (sharc_train_pipeline_ == nullptr) {
+    const bool run_sharc_train_this_frame =
+        !(is_navigating && inst_.is_viewport()) || ((history_.frame_counter & 1u) == 0u);
+    if (use_sharc && run_sharc_train_this_frame && GPU_ray_query_support()) {
+      if (sharc_train_pipeline_ == nullptr &&
+          (!viewport_nonblocking_aux ||
+           gpu::GPU_rt_compute_pipeline_request("EEVEE_PT_SHARC_TRAIN", sharc_train_spv())))
+      {
         sharc_train_pipeline_ = gpu::GPU_rt_compute_pipeline_create("EEVEE_PT_SHARC_TRAIN",
                                                                   sharc_train_spv());
       }
@@ -9586,7 +9801,7 @@ void PathTracingModule::render(draw::View &view,
           return;
         }
       }
-      else {
+      else if (!viewport_nonblocking_aux) {
         inst_.raytracing.report_hardware_shadow_error("failed to create the PT SHaRC pipeline");
         return;
       }
@@ -9693,6 +9908,23 @@ void PathTracingModule::render(draw::View &view,
     }
 #endif
   }
+  /* Compute frame delta in milliseconds before publishing the current sample time.
+   * Multi-sample offline stills and intra-frame samples share the same scene instant
+   * (dt_frames == 0); scale their delta to a sub-frame slice rather than a full 16.67 ms
+   * 60 Hz frame step so temporal denoisers do not over-decay static accumulation. */
+  const float scene_fps = float(inst_.scene->r.frs_sec) /
+                          std::max(1.0f, float(inst_.scene->r.frs_sec_base));
+  const float dt_frames = sample_time - history_.prev_sample_time;
+  float frame_dt_ms = 16.67f;
+  if (!inst_.is_viewport()) {
+    if (!new_session && dt_frames > 1e-4f && scene_fps > 1e-3f) {
+      frame_dt_ms = std::clamp((dt_frames / scene_fps) * 1000.0f, 1.0f, 250.0f);
+    }
+    else if (!new_session && scene_fps > 1e-3f) {
+      const float samples_per_frame = std::max(1.0f, float(inst_.sampling.kept_sample_count()));
+      frame_dt_ms = std::clamp((1000.0f / scene_fps) / samples_per_frame, 1.0f, 16.67f);
+    }
+  }
   /* Match the time and matrices of the last sample consumed by the denoiser. */
   history_.prev_sample_time = sample_time;
   history_.prev_world_to_view = nrd_world_to_view;
@@ -9704,6 +9936,8 @@ void PathTracingModule::render(draw::View &view,
     gpu::NrdDenoiseInput nrd_input;
     nrd_input.viewport_id = animation_slot_ ? static_cast<const void *>(animation_slot_) : this;
     nrd_input.is_animation = !inst_.is_viewport();
+    nrd_input.is_navigating = is_navigating;
+    nrd_input.frame_time_delta_ms = frame_dt_ms;
     nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
     nrd_input.specular = inst_.render_buffers.nrd_specular_tx;
     nrd_input.normal_roughness = inst_.render_buffers.nrd_normal_roughness_tx;
@@ -9760,6 +9994,7 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.trace_height = trace_extent.y;
       dlss_in.out_width = extent.x;
       dlss_in.out_height = extent.y;
+      dlss_in.frame_time_delta_ms = frame_dt_ms;
       dlss_in.reset_history = nrd_input.reset_history;
       if (use_oidn3) {
         /* Blender moves the projected image by +j, so texel centers are +j from
@@ -9878,7 +10113,6 @@ void PathTracingModule::render(draw::View &view,
       ScopedTelemetrySample res_sample(inst_.telemetry, TelemetryStageId::PTResolveComponents);
       resolve_components(view, denoised && component_history, layer);
     }
-    inst_.hiz_buffer.update();
     combined_fb.bind();
     {
       ScopedTelemetrySample comp_sample(inst_.telemetry, TelemetryStageId::PTComposite);
@@ -9964,7 +10198,6 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
   /* Emission-only materials still need zero light channels and their own pass values. */
   resolve_components(view, false, layer);
   if (trace_lighting) {
-    inst_.hiz_buffer.update();
     combined_fb.bind();
     inst_.manager->submit(composite_pass_, view);
   }

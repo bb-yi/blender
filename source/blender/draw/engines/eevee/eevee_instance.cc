@@ -341,47 +341,102 @@ void Instance::init(const int2 &output_res,
   volume.init();
   lookdev.init(&lookdev_rect);
 
+  const bool dlss5_enabled = scene->eevee.dlss5_mode == SCE_EEVEE_DLSSNR &&
+                             scene->eevee.dlss5_intensity != 0.0f;
+
   /* Offline NR leases its animation session before initializing the device. Warming up
    * the temporary per-frame session here would create and immediately discard a device. */
-  if (is_viewport() && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-      scene->eevee.dlss5_mode == SCE_EEVEE_DLSSNR && scene->eevee.dlss5_intensity != 0.0f)
-  {
+  if (is_viewport() && GPU_backend_get_type() == GPU_BACKEND_VULKAN && dlss5_enabled) {
     dlss5.warmup();
   }
 
   /* Request static shaders */
-  ShaderGroups shader_request = DEFERRED_LIGHTING_SHADERS | SHADOW_SHADERS | FILM_SHADERS |
-                                HIZ_SHADERS | SPHERE_PROBE_SHADERS | VOLUME_PROBE_SHADERS |
-                                LIGHT_CULLING_SHADERS;
+  const bool pt_mode = path_tracing.enabled() || path_tracing.pipeline_pending();
+  const bool is_panoramic = camera.is_panoramic();
+  bool has_render_textures = false;
+  for (const SceneRenderTexture *render_texture = static_cast<const SceneRenderTexture *>(
+           scene->eevee.render_textures.first_);
+       render_texture != nullptr;
+       render_texture = render_texture->next)
+  {
+    if (render_texture->enabled && render_texture->camera != nullptr) {
+      has_render_textures = true;
+      break;
+    }
+  }
+  const bool need_film_raster = !is_panoramic && (!pt_mode || dlss_sr.active());
+  const bool need_film_render_pass =
+      is_viewport_compositor_used || film.pre_fx_needs_capture() ||
+      (film.cryptomatte_layer_len_get() > 0 && (!is_viewport() || is_viewport_compositor_used)) ||
+      native_postfx_outputs.color_len_get() > 0 || native_postfx_outputs.value_len_get() > 0;
+  const RenderBuffersInfoData &rbuf_passes = render_buffers.data;
+  const bool pt_pass_split_light = rbuf_passes.shadow_id >= 0 ||
+                                   rbuf_passes.diffuse_light_id >= 0 ||
+                                   rbuf_passes.specular_light_id >= 0 ||
+                                   rbuf_passes.filter_light != int4(-1);
+  const bool pt_validation_enabled =
+      scene->eevee.pathtracing_channels_initialized &&
+      (scene->eevee.pathtracing_channels & PATHTRACING_EEVEE_CHANNEL_VALIDATION) != 0;
+  const bool need_pt_extra = pt_mode &&
+                             (pipelines.needs_pt_components || pt_pass_split_light ||
+                              path_tracing.uses_world_capture() || pt_validation_enabled);
+  const bool need_outline = scene->eevee.use_outline != 0 &&
+                            materials.has_visible_outline_materials();
+
+  ShaderGroups shader_request = DEFERRED_GBUFFER_SHADERS | FILM_SHADERS | HIZ_SHADERS;
+  SET_FLAG_FROM_TEST(shader_request, !pt_mode, DEFERRED_LIGHTING_SHADERS);
+  SET_FLAG_FROM_TEST(
+      shader_request,
+      !pt_mode && ((scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 || rbuf_passes.shadow_id >= 0),
+      SHADOW_SHADERS);
+  SET_FLAG_FROM_TEST(
+      shader_request,
+      !pt_mode || needs_lightprobe_sphere_passes() || path_tracing.uses_world_capture(),
+      SPHERE_PROBE_SHADERS);
+  SET_FLAG_FROM_TEST(
+      shader_request, !pt_mode || DEG_id_type_any_exists(depsgraph, ID_LP), VOLUME_PROBE_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, !pt_mode, LIGHT_CULLING_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, need_film_raster, FILM_RASTER_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, is_panoramic, FILM_PANORAMIC_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, need_film_render_pass, FILM_RENDER_PASS_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, need_outline, OUTLINE_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, has_render_textures, RENDER_TEXTURE_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, dlss5_enabled || dlss_sr.active(), DLSS5_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, depth_of_field.enabled(), DEPTH_OF_FIELD_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, needs_planar_probe_passes(), DEFERRED_PLANAR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, needs_lightprobe_sphere_passes(), DEFERRED_CAPTURE_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, motion_blur.postfx_enabled(), MOTION_BLUR_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi(), FAST_GI_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request,
-                     path_tracing.enabled() || path_tracing.pipeline_pending(),
-                     PATH_TRACING_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request,
-                     raytracing.use_raytracing() && !path_tracing.enabled() &&
-                         !path_tracing.pipeline_pending(),
-                     RAYTRACING_SHADERS);
-  SET_FLAG_FROM_TEST(shader_request, raytracing.use_hardware_shadows(), HARDWARE_SHADOW_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi() && !pt_mode, FAST_GI_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, pt_mode, PATH_TRACING_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, need_pt_extra, PATH_TRACING_EXTRA_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing() && !pt_mode, RAYTRACING_SHADERS);
+  SET_FLAG_FROM_TEST(
+      shader_request,
+      raytracing.use_hardware_shadows() && (!pt_mode || raytracing.has_material_shadow_shaders()),
+      HARDWARE_SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
   const bool use_probe_hwrt_shadows = raytracing.use_hardware_shadows();
-  const bool use_deferred_light_hwrt_shadows =
-      raytracing.use_hardware_shadows() && !path_tracing.enabled();
+  const bool use_deferred_light_hwrt_shadows = raytracing.use_hardware_shadows() && !pt_mode;
   loaded_shaders = ShaderGroups::NONE;
   loaded_shaders |= shaders.static_shaders_load_async(shader_request, use_probe_hwrt_shadows);
+  if (pt_mode) {
+    /* LightModule::end_sync() always binds light culling passes even in PT mode.
+     * Preload them asynchronously in parallel without blocking cold-start readiness. */
+    loaded_shaders |= shaders.static_shaders_load_async(LIGHT_CULLING_SHADERS,
+                                                        use_probe_hwrt_shadows);
+  }
   loaded_shaders |= materials.default_materials_load_async();
 
-  if (is_image_render) {
+  const bool request_deferred_lighting =
+      (shader_request & DEFERRED_LIGHTING_SHADERS) != ShaderGroups::NONE;
+  if (is_image_render && request_deferred_lighting) {
     /* Ensure all deferred shaders have been compiled to kick-start asynchronous specialization. */
     loaded_shaders |= shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS,
                                                         use_probe_hwrt_shadows);
   }
 
-  if (loaded_shaders & DEFERRED_LIGHTING_SHADERS) {
+  if (request_deferred_lighting && (loaded_shaders & DEFERRED_LIGHTING_SHADERS)) {
     bool ready = shaders.request_specializations(
         is_image_render,
         render_buffers.data.shadow_id,
@@ -407,6 +462,11 @@ void Instance::init(const int2 &output_res,
   skip_render_ = (!path_tracing_ready && !is_viewport()) || !is_loaded(needed_shaders) ||
                  !film.is_valid_render_extent();
   if (path_tracing.pipeline_pending()) {
+    /* Keep sync gated while PT pipelines compile: the first sync after core static shaders load
+     * already runs with path_tracing.enabled() == true (queuing scene materials, MAT_PIPE_PT_SURFACE,
+     * textures and TLAS in parallel before pipeline_pending_ latches in path_tracing.end_sync()).
+     * Once pipeline_pending_ is latched, path_tracing.init() sets enabled_ = false; running sync in
+     * that state would make DeferredLayer/ShadowModule/Film/VolumeModule compile pruned raster shaders. */
     skip_render_ = true;
   }
 
@@ -710,18 +770,23 @@ void Instance::end_sync()
     return;
   }
 
+  const bool use_outline = scene->eevee.use_outline != 0 &&
+                           materials.has_visible_outline_materials();
   {
     ScopedTelemetrySample phase(telemetry, TelemetryStageId::SyncEndShaderReadiness);
     bool use_sss = pipelines.deferred.closure_bits_get() & CLOSURE_SSS;
     bool use_volume = volume.will_enable();
+    bool use_raster_volume = use_volume && volume.use_raster_volume();
 
     ShaderGroups request_bits = NONE;
     SET_FLAG_FROM_TEST(request_bits, use_sss, SUBSURFACE_SHADERS);
     SET_FLAG_FROM_TEST(request_bits, use_volume, VOLUME_EVAL_SHADERS);
     SET_FLAG_FROM_TEST(request_bits,
-                       use_volume && raytracing.use_hardware_shadows() &&
-                           volume.use_raster_volume(),
+                       use_raster_volume && raytracing.use_hardware_shadows(),
                        VOLUME_HWRT_SHADERS);
+    SET_FLAG_FROM_TEST(request_bits, use_outline, OUTLINE_SHADERS);
+    SET_FLAG_FROM_TEST(request_bits, use_raster_volume, SPHERE_PROBE_SHADERS);
+    SET_FLAG_FROM_TEST(request_bits, use_raster_volume, VOLUME_PROBE_SHADERS);
     loaded_shaders |= shaders.static_shaders_load_async(request_bits);
     needed_shaders |= request_bits;
 
@@ -804,6 +869,12 @@ void Instance::end_sync()
       pipelines.needs_pt_global_components |= pass_split_light;
       pipelines.needs_pt_components |= pipelines.deferred.has_npr_payload() || pass_split_light;
       pipelines.needs_pt_colors |= pipelines.needs_pt_components;
+      if (pipelines.needs_pt_components && !is_loaded(PATH_TRACING_EXTRA_SHADERS)) {
+        loaded_shaders |= shaders.static_shaders_load_async(PATH_TRACING_EXTRA_SHADERS);
+        if (is_image_render) {
+          loaded_shaders |= shaders.static_shaders_wait_ready(PATH_TRACING_EXTRA_SHADERS);
+        }
+      }
       path_tracing.resolve_denoiser();
     }
     sampling.end_sync();
@@ -818,7 +889,9 @@ void Instance::end_sync()
       pt_compile_start_ = BLI_time_now_seconds();
       skip_render_ = true;
     }
-    outline.sync();
+    if (!use_outline || is_loaded(OUTLINE_SHADERS)) {
+      outline.sync();
+    }
   }
 
   {

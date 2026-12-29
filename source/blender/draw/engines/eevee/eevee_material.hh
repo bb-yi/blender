@@ -60,6 +60,9 @@ bool material_tessellation_settings_get(blender::Material *mat,
                                         ShaderTessellationSettings &r_settings);
 bool material_output_has_depth_offset(bNodeTree *nodetree);
 bool material_depth_offset_uses_lights(GPUMaterial *gpumat);
+bool material_node_trees_use_outline_control(const bNodeTree *nodetree, const bNodeTree *npr_tree);
+bool material_node_trees_use_hardware_shadow_query(const bNodeTree *nodetree,
+                                                   const bNodeTree *npr_tree);
 
 /** Evaluated node-tree properties. Owned by one MaterialModule sync, never shared across frames.
  */
@@ -73,6 +76,7 @@ struct MaterialNodeTreeInfo {
   Span<const GPUMaterialAttribute *> local_attributes;
   bool has_tessellation = false;
   bool uses_outline_control = false;
+  bool uses_hardware_shadow_query = false;
   bool has_depth_offset = false;
   bool has_outline_shell = false;
   bool uses_forward_mesh_surface = false;
@@ -501,6 +505,7 @@ struct ShaderKey {
 struct MaterialPass {
   GPUMaterial *gpumat = nullptr;
   PassMain::Sub *sub_pass = nullptr;
+  bool casts_shadow = false;
 };
 
 struct Material {

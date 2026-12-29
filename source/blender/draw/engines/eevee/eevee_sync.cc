@@ -873,7 +873,7 @@ void SyncModule::sync_pointcloud(const ObjectRef &ob_ref)
   }
 
   /* The hardware scene only contains triangle batches. Keep native shadows for these casters. */
-  if (material.shadow.sub_pass) {
+  if (material.shadow.casts_shadow) {
     untraced_shadow_caster_ = ob_handle.object;
   }
   sync_common_passes(material, [&](const MaterialPass &pass) {
@@ -1029,7 +1029,8 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
     }
   }
 
-  const bool hardware_caster = material.shadow.sub_pass && inst_.raytracing.use_hardware_shadows();
+  const bool hardware_caster = !should_skip_hwrt_capture() && material.shadow.casts_shadow &&
+                               inst_.raytracing.use_hardware_shadows();
   /* Use the particle sub-key for both TLAS lookup and the hardware caster entry. */
   const bool traced = (inst_.path_tracing.enabled() || hardware_caster) &&
                       inst_.path_tracing.curves_sync(ob_handle, hair_particle);

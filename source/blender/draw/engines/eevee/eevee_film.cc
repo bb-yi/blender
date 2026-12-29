@@ -1168,6 +1168,27 @@ static bool use_trace_jitter(const Instance &inst)
          pt.trace_extent_get(extent) != extent;
 }
 
+/* OIDN3 reconstructs in linear HDR space onto display pixel centers with natural ~1px AA.
+ * Bypass Film's spatial filter for OIDN3 so combined_tx is accumulated 1:1 without double-blur,
+ * while keeping DLSS-RR on Film's linear Blackman-Harris filter (matching Cycles's pixel filter
+ * and avoiding DLSS-RR's perceptual dark-edge halos) and preserving exact raster filtering for
+ * transparent film and NPR/split passes. */
+static bool use_direct_pt_reconstruction(const Instance &inst)
+{
+  const PathTracingModule &pt = inst.path_tracing;
+  const SceneEEVEE &eevee = inst.scene->eevee;
+  const bool is_oidn3 = eevee.pathtracing_feature_initialized != 0 &&
+                        eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_OIDN3;
+  if (!pt.use_reconstruction() || !is_oidn3 || pt.debug_view_active()) {
+    return false;
+  }
+  if (inst.scene->r.alphamode == R_ALPHAPREMUL || inst.pipelines.needs_pt_components) {
+    return false;
+  }
+  return !inst.camera.is_panoramic() && inst.film.scaling_factor_get() == 1 &&
+         !inst.dlss_sr.active();
+}
+
 float2 Film::freeze_sample_jitter()
 {
   sample_jitter_frozen_ = false;
@@ -1312,6 +1333,13 @@ void Film::update_sample_table()
       }
     }
     data_.samples_weight_total = -1.0f; /* Computed on GPU. */
+  }
+  else if (use_direct_pt_reconstruction(inst_)) {
+    /* Reconstructed OIDN3 plates are already centered on display pixels in linear HDR. */
+    data_.samples[0].texel = int2(0, 0);
+    data_.samples[0].weight = 1.0f;
+    data_.samples_weight_total = 1.0f;
+    data_.samples_len = 1;
   }
   else if (use_trace_jitter(inst_)) {
     const float2 offset = data_.subpixel_offset;

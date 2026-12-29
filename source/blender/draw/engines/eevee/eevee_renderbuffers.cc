@@ -12,6 +12,8 @@
  * Input needs to be jittered so that the filter converges to the right result.
  */
 
+#include <cstdlib>
+
 #include "GPU_texture.hh"
 
 #include "DRW_render.hh"
@@ -204,20 +206,31 @@ int RenderBuffers::acquire(int2 extent)
                                                  GPU_TEXTURE_USAGE_SHADER_WRITE;
 
   const bool pt_on = inst_.path_tracing.enabled();
+  const bool pt_reconstruct = pt_on && inst_.path_tracing.use_reconstruction();
   const int2 nrd_extent = pt_on ? inst_.path_tracing.trace_extent_get(extent) : int2(1);
-  const int2 pt_output_extent = pt_on && inst_.path_tracing.use_reconstruction() ? extent :
-                                                                                   nrd_extent;
+  const int2 pt_output_extent = pt_reconstruct ? extent : nrd_extent;
+  const int2 nrd_only_extent = (pt_on && !pt_reconstruct) ? nrd_extent : int2(1);
+  const int2 dlss_only_extent = pt_reconstruct ? nrd_extent : int2(1);
+  const int pt_channels = inst_.scene->eevee.pathtracing_channels_initialized ?
+                              inst_.scene->eevee.pathtracing_channels :
+                              15;
+  const bool nrd_validation_enabled =
+      pt_on && !pt_reconstruct &&
+      ((pt_channels & PATHTRACING_EEVEE_CHANNEL_VALIDATION) != 0 ||
+       std::getenv("EEVEE_PT_NRD_VALIDATE") != nullptr);
+  const int2 nrd_validation_extent = nrd_validation_enabled ? nrd_extent : int2(1);
   nrd_normal_roughness_tx.acquire_2d(
-      nrd_extent, nrd_normal_roughness_format, usage_attachment_read_write);
+      nrd_only_extent, nrd_normal_roughness_format, usage_attachment_read_write);
   dlss_normal_roughness_tx.acquire_2d(
-      nrd_extent, color_format, usage_attachment_read_write);
+      dlss_only_extent, color_format, usage_attachment_read_write);
   nrd_viewz_tx.acquire_2d(nrd_extent, nrd_viewz_format, usage_attachment_read_write);
   nrd_diffuse_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_motion_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_output_tx.acquire_2d(pt_output_extent, color_format, usage_attachment_read_write);
-  nrd_output_specular_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
-  nrd_validation_tx.acquire_2d(nrd_extent, nrd_validation_format, usage_attachment_read_write);
+  nrd_output_specular_tx.acquire_2d(nrd_only_extent, color_format, usage_attachment_read_write);
+  nrd_validation_tx.acquire_2d(
+      nrd_validation_extent, nrd_validation_format, usage_attachment_read_write);
   nrd_direct_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   /* Keep the descriptor layout fixed. The PT shader skips every component store on ordinary
    * materials, so only valid placeholder descriptors are needed there. */
@@ -238,7 +251,7 @@ int RenderBuffers::acquire(int2 extent)
                                    GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   nrd_shadow_tx.acquire_2d(nrd_extent, float_format, usage_attachment_read_write);
   nrd_shadow_output_tx.acquire_2d(
-      nrd_extent, gpu::TextureFormat::UNORM_8, usage_attachment_read_write);
+      nrd_only_extent, gpu::TextureFormat::UNORM_8, usage_attachment_read_write);
 
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);

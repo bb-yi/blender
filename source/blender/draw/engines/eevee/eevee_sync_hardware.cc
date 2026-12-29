@@ -18,10 +18,12 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_rotation.hh"
 #include "BLI_string_utf8.hh"
+#include "DEG_depsgraph.hh"
 #include "DNA_image_types.h"
 #include "DNA_node_types.h"
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
+#include "GPU_pass.hh"
 #include "GPU_vertex_format.hh"
 #include "NOD_shader.h"
 #include "NOD_socket_value_inference.hh"
@@ -730,8 +732,29 @@ void SyncModule::begin_sync()
   hardware_raytrace_scene_entries_.clear();
   pending_shadow_materials_.clear();
   pending_shadow_shells_ = false;
+  hwrt_capture_skip_evaluated_ = false;
+  skip_hwrt_capture_this_sync_ = false;
   hardware_raytrace_scene_signature_ = 0;
   untraced_shadow_caster_ = nullptr;
+}
+
+bool SyncModule::should_skip_hwrt_capture()
+{
+  if (!hwrt_capture_skip_evaluated_) {
+    hwrt_capture_skip_evaluated_ = true;
+    const uint64_t deg_update = inst_.depsgraph ? DEG_get_update_count(inst_.depsgraph) : 0;
+    const uint64_t gpu_pass_count = GPU_pass_global_compilation_count();
+    const int eevee_flag = inst_.scene ? inst_.scene->eevee.flag : 0;
+    skip_hwrt_capture_this_sync_ =
+        prev_hwrt_scene_unused_ && inst_.is_viewport() && inst_.path_tracing.enabled() &&
+        !inst_.is_baking() && !inst_.raytracing.has_material_shadow_shaders() &&
+        !inst_.raytracing.use_hardware_raycast() && deg_update != 0 &&
+        deg_update == prev_hwrt_deg_update_ && gpu_pass_count == prev_hwrt_gpu_pass_count_ &&
+        inst_.materials.material_override == prev_hwrt_mat_override_ &&
+        eevee_flag == prev_hwrt_eevee_flag_ && inst_.view_layer == prev_hwrt_view_layer_ &&
+        inst_.is_viewport() == prev_hwrt_is_viewport_;
+  }
+  return skip_hwrt_capture_this_sync_;
 }
 
 GPUMaterial *MaterialModule::shadow_shader_get(blender::Material *material,
@@ -882,14 +905,16 @@ void SyncModule::capture_hardware_raytrace_scene_entry(const ObjectHandle &ob_ha
                                                        int material_slot,
                                                        bool is_sculpt)
 {
-  if (geom == nullptr || !GPU_viewport_hardware_raytracing_support() || inst_.is_baking()) {
+  if (geom == nullptr || !GPU_viewport_hardware_raytracing_support() || inst_.is_baking() ||
+      should_skip_hwrt_capture())
+  {
     return;
   }
   if (inst_.raytracing.use_hardware_shadows() && material.outline_shell_shadow.sub_pass &&
       ob_handle.object->type == OB_MESH) {
     capture_shadow_shell(ob_handle, shadow_blocker_set, material, geom, material_slot);
   }
-  const bool casts_shadow = material.shadow.sub_pass != nullptr;
+  const bool casts_shadow = material.shadow.casts_shadow;
   const bool hardware_shadow_caster = inst_.raytracing.use_hardware_shadows() && casts_shadow;
   if (hardware_shadow_caster && material.tessellation_level > 0) {
     untraced_shadow_caster_ = ob_handle.object;
@@ -995,8 +1020,29 @@ void SyncModule::resolve_shadow_materials()
 void SyncModule::finalize_hardware_raytrace_scene_entries()
 {
   if (!inst_.raytracing.use_hardware_scene()) {
+    prev_hwrt_scene_unused_ = inst_.is_viewport() && inst_.path_tracing.enabled() &&
+                              !inst_.is_baking() &&
+                              !inst_.raytracing.has_material_shadow_shaders() &&
+                              !inst_.raytracing.use_hardware_raycast() &&
+                              inst_.materials.queued_shaders_count == 0;
+    if (prev_hwrt_scene_unused_) {
+      prev_hwrt_deg_update_ = inst_.depsgraph ? DEG_get_update_count(inst_.depsgraph) : 0;
+      prev_hwrt_gpu_pass_count_ = GPU_pass_global_compilation_count();
+      prev_hwrt_mat_override_ = inst_.materials.material_override;
+      prev_hwrt_eevee_flag_ = inst_.scene ? inst_.scene->eevee.flag : 0;
+      prev_hwrt_view_layer_ = inst_.view_layer;
+      prev_hwrt_is_viewport_ = inst_.is_viewport();
+    }
     hardware_raytrace_scene_entries_.clear();
     return;
+  }
+  prev_hwrt_scene_unused_ = false;
+  if (skip_hwrt_capture_this_sync_) {
+    /* Defensive recovery if HWRT demand unexpectedly appeared after skipping per-object capture. */
+    if (inst_.is_viewport()) {
+      inst_.sampling.reset();
+      DRW_viewport_request_redraw();
+    }
   }
   const bool shadows = inst_.raytracing.use_hardware_shadows();
   const bool raycast = inst_.raytracing.use_hardware_raycast();

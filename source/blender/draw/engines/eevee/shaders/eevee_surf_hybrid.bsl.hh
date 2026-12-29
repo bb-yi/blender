@@ -235,9 +235,19 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
     sd.light_accum.transmission_color *= light_sample_rcp;
     sd.light_accum.transmission_light *= alpha_rcp;
 
-    if (uni.uniform_buf.render_pass.diffuse_light_id >= 0 &&
-        uni.uniform_buf.render_pass.diffuse_color_id >= 0)
-    {
+    /* The deferred combine pass normally adds the stored light passes back to Combined.
+     * PT skips that pass for camera rays and reads this output directly. Keep writing the
+     * requested passes, but carry each light contribution exactly once in the camera result.
+     * The actual emission pass was stored above, before any custom lighting was added. */
+    constexpr uint pt_cam_mask = DRAW_CONTEXT_PATH_TRACING | DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE |
+                                 DRAW_CONTEXT_SPHERE_PROBE_CAPTURE |
+                                 DRAW_CONTEXT_PLANAR_PROBE_CAPTURE;
+    const bool pt_combined = ((uni.pipeline_buf.draw_context & pt_cam_mask) ==
+                              DRAW_CONTEXT_PATH_TRACING) &&
+                             (uni.pipeline_buf.ray_type == RAY_TYPE_CAMERA);
+    const bool store_diffuse = uni.uniform_buf.render_pass.diffuse_light_id >= 0 &&
+                               uni.uniform_buf.render_pass.diffuse_color_id >= 0;
+    if (store_diffuse) {
       has_light_passes = true;
       render_passes.store_color(out_texel,
                                 uni.uniform_buf.render_pass.diffuse_light_id,
@@ -246,13 +256,13 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
                                 uni.uniform_buf.render_pass.diffuse_color_id,
                                 float4(sd.light_accum.diffuse_color, 1.0f));
     }
-    else {
+    if (!store_diffuse || pt_combined) {
       sd.emission += sd.light_accum.diffuse_light;
     }
 
-    if (uni.uniform_buf.render_pass.specular_light_id >= 0 &&
-        uni.uniform_buf.render_pass.specular_color_id >= 0)
-    {
+    const bool store_specular = uni.uniform_buf.render_pass.specular_light_id >= 0 &&
+                                uni.uniform_buf.render_pass.specular_color_id >= 0;
+    if (store_specular) {
       has_light_passes = true;
       render_passes.store_color(
           out_texel,
@@ -264,7 +274,7 @@ void surf_hybrid_impl([[resource_table]] KernelGlobals &kg,
           uni.uniform_buf.render_pass.specular_color_id,
           float4(sd.light_accum.glossy_color + sd.light_accum.transmission_color, 1.0f));
     }
-    else {
+    if (!store_specular || pt_combined) {
       sd.emission += sd.light_accum.glossy_light;
       sd.emission += sd.light_accum.transmission_light;
     }
