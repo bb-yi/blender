@@ -121,10 +121,36 @@ PtRestirReservoir pt_rpte_empty_reservoir()
   return r;
 }
 
+/* An identity sample has support at the current pixel only. It participates in
+ * initial RIS even for zero radiance, but has no outgoing shift to other pixels. */
+PtRestirReservoir pt_rpte_canonical(float3 contribution, uint seed)
+{
+  PtRestirReservoir r = pt_rpte_empty_reservoir();
+  r.desc_misc.y = pt_pack_rpte_flags(1u, 0u, RPTE_RC_IDX_UNFOUND, 0u, false);
+  r.desc_misc.z = asuint(1.0f);
+  r.tail.y = pt_rgb9e5_pack(contribution);
+  r.tail.z = seed;
+  return r;
+}
+
 uint pt_rpte_cand_seed(uint2 px, uint frame)
 {
   uint s = pt_hash_u32((px.x * 1973u + px.y * 9277u) ^ (frame * 2654435761u) ^ 0x52505445u);
   return (s == 0u) ? 1u : s;
+}
+
+/* ReSTIR PT Enhanced, Eq. 5. Both tests use area densities. The primary
+ * footprint is a property of the camera ray, not a random BSDF direction. */
+float pt_rpte_primary_footprint(float distance, float3 wo, float3 n)
+{
+  return 0.0002f * 4.0f * PT_PI * distance * distance / max(abs(dot(wo, n)), 1e-6f);
+}
+
+bool pt_rpte_footprints_ok(float primary, float dist2, float pdf_in, float cos_in,
+                           float pdf_out, float cos_out)
+{
+  return pdf_in > 0.0f && dist2 > 1e-6f &&
+         dist2 >= primary * max(pdf_in * abs(cos_in), pdf_out * abs(cos_out));
 }
 
 float pt_rpte_target_pdf(float3 c)

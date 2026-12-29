@@ -392,6 +392,63 @@ def test_7_rpte_multi_spp_accumulation(out_dir):
     assert 0.65 <= ratio <= 1.45, f'RPTE multi-SPP energy ratio out of [0.65, 1.45]: {ratio:.3f}'
 
 
+def diffuse_bounce_room(roughness, bounces, enabled, samples):
+    scene, eevee = base_scene(160, 160, samples=samples, use_rpte=enabled)
+    eevee.pathtracing_max_bounces = bounces
+    eevee.pathtracing_diffuse_bounces = bounces
+    eevee.pathtracing_use_rr = False
+    eevee.pathtracing_samples_per_pixel = 1
+    add_room(0.0, (0.9, 0.1, 0.08), accent_rough=roughness, accent_spec=0.0)
+    for mat in bpy.data.materials:
+        if mat.name.startswith('Room_'):
+            mat.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0.0
+    bpy.ops.object.camera_add(location=(0.0, -1.8, 0.0), rotation=(np.pi / 2, 0.0, 0.0))
+    scene.camera = bpy.context.object
+    return scene, eevee
+
+
+def test_canonical_coverage(out_dir):
+    # Specular is zero. Changing the unsampled lobe's roughness must not remove diffuse NEE.
+    # Four segments also exercise paths with both local and reconnectable contributions.
+    for depth in (2, 4):
+        for rough in (0.24, 0.26):
+            means = []
+            for enabled in (False, True):
+                scene, _ = diffuse_bounce_room(rough, depth, enabled, 16)
+                tag = f'coverage_{depth}_{rough:.2f}_{int(enabled)}'
+                roi = render_single_exr(scene, out_dir / f'{tag}.exr')[56:104, 56:104, :3]
+                means.append(float(roi.mean(axis=(0, 1)) @ [0.2126, 0.7152, 0.0722]))
+            off, on = means
+            print(f'RPTE_COVERAGE depth={depth} rough={rough} OFF={off:.6f} ON={on:.6f}', flush=True)
+            assert off > 0.01 and abs(on - off) <= 0.10 * off, (depth, rough, means)
+
+
+def test_light_change(out_dir):
+    # Keep the lamp and camera in place. A change in radiance invalidates the cached
+    # light suffix even when the primary surface, motion vectors and light count match.
+    scene, eevee = diffuse_bounce_room(0.95, 2, True, 1)
+    scene.frame_start = 1
+    scene.frame_end = 10
+    eevee.pathtracing_seq_enable = True
+    eevee.pathtracing_seq_mode = 'FAST_AI'
+    eevee.pathtracing_seq_samples = 1
+    eevee.pathtracing_seq_discard_first = 0
+    eevee.pathtracing_seq_warmup = 0
+    lamp = bpy.data.objects['Room_Spot'].data
+    for frame, power in ((1, 800.0), (4, 800.0), (5, 0.0), (10, 0.0)):
+        lamp.energy = power
+        lamp.keyframe_insert(data_path='energy', frame=frame)
+    scene.frame_set(1)
+    scene.render.filepath = str(out_dir / 'lamp_')
+    assert bpy.ops.render.render(animation=True) == {'FINISHED'}
+    frames = [load_exr_rgba(out_dir / f'lamp_{i:04d}.exr', 160, 160)[56:104, 56:104, :3]
+              for i in range(4, 11)]
+    lit = float(frames[0].mean())
+    dark_max = float(np.max(np.abs(frames[1:])))
+    print(f'RPTE_LIGHT_CHANGE lit={lit:.6f} dark_max={dark_max:.8g}', flush=True)
+    assert lit > 0.01 and dark_max <= 1e-6, (lit, dark_max)
+
+
 def main():
     out_dir = parse_output_dir()
     print(f'M4 Verification output dir: {out_dir}', flush=True)
@@ -402,6 +459,8 @@ def main():
     test_5_multibounce_glossy_diffuse(out_dir)
     test_6_sequence_persistence_and_unbiased(out_dir)
     test_7_rpte_multi_spp_accumulation(out_dir)
+    test_canonical_coverage(out_dir)
+    test_light_change(out_dir)
     print('\nPT_M4_VERIFY_OK', flush=True)
 
 

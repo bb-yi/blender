@@ -30,6 +30,9 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     return res_out;
   }
   uint rc_idx = (flags >> 16u) & 0xFFu;
+  if (rc_idx == RPTE_RC_IDX_UNFOUND) {
+    return res_out;
+  }
   uint ptype = (flags >> 24u) & 0xFu;
   bool x1_spec_lobe = ((flags >> 28u) & 1u) != 0u;
 
@@ -177,6 +180,11 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
 
   float pdf0_new = (rc_idx == 2u) ? (cos0 * PT_INV_PI) : prefix_last_pdf;
   float geom_new = cos1 / dist2;
+  PtCameraHit camera = pt_camera_hit(float4(dst_x0, dst_cam_dist), dst_n0);
+  float footprint = pt_rpte_primary_footprint(camera.distance, camera.wo, dst_n0);
+  if (!pt_rpte_footprints_ok(footprint, dist2, pdf0_new, cos1, 0.0f, 0.0f)) {
+    return res_out;
+  }
 
   bool k_is_d = (ptype & RPTE_SHIFT_K_IS_D) != 0u;
   bool k_is_dm1 = (ptype & RPTE_SHIFT_KREL_MASK) == 0u;
@@ -238,6 +246,10 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float pdf_diff1 = ndotl1 * PT_INV_PI;
   float pdf_spec1 = pt_bounded_vndf_pdf(ndotv1, ndoth1, a1_2);
   float pdf1_marg = p_diff * pdf_diff1 + (1.0f - p_diff) * pdf_spec1;
+  if (x1_spec_lobe &&
+      !pt_rpte_footprints_ok(footprint, dist2, pdf0_new, cos1, pdf1_marg, cos0)) {
+    return res_out;
+  }
 
   float3 f1_eval;
   float pdf1_lobe;

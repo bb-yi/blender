@@ -5686,6 +5686,9 @@ float3 pt_trace_path(float3 orig,
   float rpte_rc_jac = 0.0f;
   bool rpte_x1_spec = false;
   float3 rpte_suffix_thp = float3(1.0f, 1.0f, 1.0f);
+  /* GRIS requires full support from the canonical domain. Accumulate only
+   * contributions that have no shift descriptor, never the whole path again. */
+  float3 canonical_only = float3(0.0f);
   bool recorded_b1 = false;
   float3 accum = float3(0.0f, 0.0f, 0.0f);
   uint glass_bonus = 0u;
@@ -5711,14 +5714,18 @@ float3 pt_trace_path(float3 orig,
   float start_r = clamp(start_rough, 0.0f, 0.99f);
   float prev_alpha = start_r * start_r;
   float prev_alpha2 = prev_alpha * prev_alpha;
+  float rpte_prev_cos = 0.0f;
 
   [loop] for (uint b = 1u, step = 0u; b < max_bounces && step < max_bounces + 64u; step++) {
     PtHit h = pt_trace_ray_ser(
         scene_as, 0u, ray_mask, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, ray_mask >> 4u);
     if (interior_list.is_empty()) {
       const float distance = h.hit ? h.t : pt.world_vol_emission.w;
+      float3 segment = float3(0.0f);
       pt_integrate_bounce_volume(
-          orig, dir, distance, b + psr_bounces, px, path_b_cap, rng, throughput, accum);
+          orig, dir, distance, b + psr_bounces, px, path_b_cap, rng, throughput, segment);
+      accum += segment;
+      canonical_only += segment;
     }
     /* The BSDF and light samples of the same emitter must use the same clamp.
      * Transparent cutouts do not scatter. Refraction and PSR do, even when they
@@ -5748,7 +5755,10 @@ float3 pt_trace_path(float3 orig,
       float3 sky_rad = sky_raw_env * sky_mis;
       float3 sky_c = pt_clamp_luma(throughput * sky_rad, emitter_cap);
       accum += sky_c;
-      if (record_rpte) {
+      if (record_rpte && b != 1u && rpte_rc_idx == RPTE_RC_IDX_UNFOUND) {
+        canonical_only += sky_c;
+      }
+      else if (record_rpte) {
         float wi_r = pt_rpte_target_pdf(sky_c);
         out_rpte_w_sum += wi_r;
         if (wi_r > 0.0f && rng.next() * out_rpte_w_sum <= wi_r) {
@@ -5810,7 +5820,9 @@ float3 pt_trace_path(float3 orig,
       if ((!diffuse_path || (s.mat.flags & PT_MAT_FLAG_APPEARANCE_ONLY) == 0u) &&
           pt_light_affects_receiver(s.inst.emissive_excluded_light_sets, cur_recv_ls)) {
         float mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir), cur_nee_domain_flux);
-        accum += pt_clamp_luma(throughput * s.mat_emis * mis, emitter_cap);
+        float3 emission = pt_clamp_luma(throughput * s.mat_emis * mis, emitter_cap);
+        accum += emission;
+        canonical_only += emission;
       }
       throughput *= s.transmittance;
       if (pt_max3(throughput) < 1.0e-5f || ++alpha_skips >= 32u) break;
@@ -5837,11 +5849,14 @@ float3 pt_trace_path(float3 orig,
       out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
     }
 
+    /* The roughness threshold belongs to the preceding sampled lobe. At the
+     * first hit it is diffuse. Test the inverse footprint once the outgoing
+     * lobe is known, not against the roughness of an unselected glossy lobe. */
     if (record_rpte && rpte_rc_idx == RPTE_RC_IDX_UNFOUND &&
-        s.trans <= 0.25f && s.rough >= 0.25f && b <= 4u)
+        prev_alpha2 >= 0.2f * 0.2f && s.trans <= 0.25f && b <= 4u)
     {
-      float fwd_fp = (h.t * h.t) / max(prev_bsdf_pdf * abs(dot(dir, s.n)), 1e-5f);
-      if (fwd_fp >= rpte_primary_fp || b == 1u) {
+      if (pt_rpte_footprints_ok(
+              rpte_primary_fp, h.t * h.t, prev_bsdf_pdf, dot(dir, s.n), 0.0f, 0.0f)) {
         rpte_rc_idx = b + 1u;
         rpte_rc_geo = uint4(h.inst_id, h.prim_idx, pt_pack_unorm16x2(h.bary), 0u);
         rpte_x1_pos_n = uint4(asuint(s.hp.x), asuint(s.hp.y), asuint(s.hp.z), pt_pack_oct(s.n));
@@ -5854,7 +5869,10 @@ float3 pt_trace_path(float3 orig,
       float emis_mis = pt_emission_mis(prev_bsdf_pdf, s.mat, s.inst, h.prim_idx, scatter_dist, dot(s.gn, dir), cur_nee_domain_flux);
       float3 em_c = pt_clamp_luma(throughput * (s.mat_emis * emis_mis), emitter_cap);
       accum += em_c;
-      if (record_rpte && pt_luma(em_c) > 1e-5f && rpte_rc_idx != RPTE_RC_IDX_UNFOUND) {
+      if (rpte_rc_idx == RPTE_RC_IDX_UNFOUND) {
+        canonical_only += em_c;
+      }
+      else if (record_rpte) {
         float wi_e = pt_rpte_target_pdf(em_c);
         out_rpte_w_sum += wi_e;
         if (wi_e > 0.0f && rng.next() * out_rpte_w_sum <= wi_e) {
@@ -6064,7 +6082,10 @@ float3 pt_trace_path(float3 orig,
     }
     float3 nee_c = pt_clamp_luma(throughput * direct_b, path_b_cap);
     accum += nee_c;
-    if (isolate_nee && rpte_rc_idx != RPTE_RC_IDX_UNFOUND) {
+    if (rpte_rc_idx == RPTE_RC_IDX_UNFOUND) {
+      canonical_only += nee_c;
+    }
+    else if (isolate_nee) {
       float wi_n = pt_rpte_target_pdf(nee_c);
       out_rpte_w_sum += wi_n;
       if (wi_n > 0.0f && rng.next() * out_rpte_w_sum <= wi_n) {
@@ -6135,6 +6156,13 @@ float3 pt_trace_path(float3 orig,
       pt_sample_surface_bsdf(s, wo, dir, true, hero_wl, interior_list, rng, bs);
     }
     float3 next_d_n = pt_safe_normalize(bs.next_dir, bs.did_refract ? -s.n : s.n);
+    if (record_rpte && rpte_rc_idx == b + 1u && !bs.diffuse &&
+        (bs.step_is_delta || bs.did_refract ||
+         !pt_rpte_footprints_ok(rpte_primary_fp, h.t * h.t, prev_bsdf_pdf, dot(dir, s.n),
+                                bs.scatter_pdf, b == 1u ? prev_bsdf_pdf * PT_PI : rpte_prev_cos)))
+    {
+      rpte_rc_idx = RPTE_RC_IDX_UNFOUND;
+    }
     if (record_rpte && rpte_rc_idx == b + 1u) {
       rpte_rc_geo.w = pt_pack_oct(next_d_n);
       rpte_x1_spec = !bs.diffuse;
@@ -6188,7 +6216,17 @@ float3 pt_trace_path(float3 orig,
     prev_bsdf_pdf = (at_exit || hair) ? bs.scatter_pdf :
                     bs.step_is_delta ? 0.0f :
                     pt_eval_bsdf_pdf(s.n, wo, dir, s.diff_col, s.f0, bs.alpha2, allow_diffuse, s.mat.flags);
+    rpte_prev_cos = dot(s.n, dir);
     prev_alpha2 = bs.step_is_delta ? 0.0f : clamp(bs.lobe_alpha2, 0.0f, 0.9606f);
+  }
+  if (record_rpte) {
+    /* Stream the local stratum last so it does not perturb BSDF replay dimensions.
+     * Its reverse shift has zero support, hence the canonical MIS weight is one. */
+    float w = pt_rpte_target_pdf(canonical_only);
+    out_rpte_w_sum += w;
+    if (w > 0.0f && rng.next() * out_rpte_w_sum <= w) {
+      out_rpte_cand = pt_rpte_canonical(canonical_only, rpte_seed);
+    }
   }
   return accum;
 }
@@ -7889,8 +7927,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     diff_pdf = max(dot(n, diff_dir), 1e-4f) * PT_INV_PI;
     diff_cone = base_cone;
     diff_cone.expand_from_pdf(diff_pdf);
-    rpte_primary_fp =
-        0.0002f * (cam_hit_t * cam_hit_t * 4.0f * PT_PI) / max(abs(dot(diff_dir, n)), 0.15f);
+    rpte_primary_fp = pt_rpte_primary_footprint(cam_hit_t, wo, n);
   }
   float4 diff_b1_pos_dist = float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 diff_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
@@ -8391,10 +8428,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         cur_r = rpte_cand;
       }
       else {
-        cur_r.desc_misc.y = pt_pack_rpte_flags(1u, 0u, RPTE_RC_IDX_UNFOUND, 0u, false);
-        cur_r.desc_misc.z = asuint(1.0f);
-        cur_r.tail.x = asuint(0.0f);
-        cur_r.tail.z = rpte_cand_seed_val;
+        cur_r = pt_rpte_canonical(float3(0.0f), rpte_cand_seed_val);
         cur_r.tail.w = prim_mid & 0x00FFFFFFu;
       }
     }

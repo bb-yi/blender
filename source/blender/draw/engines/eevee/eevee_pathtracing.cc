@@ -8549,10 +8549,16 @@ void PathTracingModule::end_sync()
       sharc_light_hash = hash_bytes(sharc_light_hash, &l.position_type, sizeof(l.position_type));
       sharc_light_hash = hash_bytes(
           sharc_light_hash, &l.direction_power, sizeof(l.direction_power));
+      sharc_light_hash = hash_bytes(sharc_light_hash, &l.spot_flags, sizeof(l.spot_flags));
+      sharc_light_hash = hash_bytes(sharc_light_hash, &l.area_right, sizeof(l.area_right));
+      sharc_light_hash = hash_bytes(sharc_light_hash, &l.area_up, sizeof(l.area_up));
     }
-    if (has_surface_view_ && (lighting_hash != history_.last_lighting_hash ||
-                              sharc_light_hash != history_.last_sharc_light_hash))
-    {
+    /* Reconnecting the prefix cannot re-evaluate a cached incident radiance suffix.
+     * Reject that temporal proposal on lighting changes, independently of denoiser
+     * history. The current frame's initial and spatial sampling are still valid. */
+    const bool radiance_changed = sharc_light_hash != history_.last_sharc_light_hash;
+    restir_reset_pending_ |= radiance_changed;
+    if (has_surface_view_ && radiance_changed) {
       surface_lighting_dirty_ = true;
     }
     if (history_.nrd_session_started && lighting_hash != history_.last_lighting_hash) {
@@ -8562,7 +8568,7 @@ void PathTracingModule::end_sync()
       }
       sharc_decay_pending_ = true;
     }
-    else if (history_.nrd_session_started && (sharc_light_hash != history_.last_sharc_light_hash)) {
+    else if (history_.nrd_session_started && radiance_changed) {
       /* 仅光源或自发光分布变化时才快速衰减 SHaRC 历史，避免移动几何体误清空静态场景缓存。 */
       sharc_decay_pending_ = true;
     }
