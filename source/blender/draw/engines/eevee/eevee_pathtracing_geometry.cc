@@ -202,6 +202,7 @@ bool PathTracingModule::sync_acceleration_structure()
   base_tlas_instances_ = tlas_instances_;
   base_instance_meshes_ = instance_meshes_;
   has_shell_instances_ = false;
+  shell_sync_id_ = 0;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("PTDBG tlas=%s instances=%d unique_geometry=%d upload_triangles=%d\n",
            rebuild ? "build" : (update ? "update" : "reuse"),
@@ -215,6 +216,12 @@ bool PathTracingModule::sync_acceleration_structure()
 void PathTracingModule::sync_shadow_shells()
 {
   if (!enabled_ && !scene_only_) {
+    return;
+  }
+  /* Shell positions are generated once per hardware scene sync. Reuse the matching
+   * TLAS and buffers across samples, including when there are no shell casters. */
+  const uint64_t generation = inst_.sync.hardware_raytrace_sync_generation();
+  if (shell_sync_id_ == generation) {
     return;
   }
   Vector<const HardwareRaytraceSceneEntry *> shells;
@@ -260,10 +267,10 @@ void PathTracingModule::sync_shadow_shells()
       data_buf_.push_update();
       has_shell_instances_ = false;
     }
+    shell_sync_id_ = generation;
     return;
   }
 
-  shell_sync_id_++;
   const int total_instances = base_instance_count_ + int(shells.size());
   instance_buf_.resize(std::max(1, total_instances));
   Vector<MaterialRecord> shell_materials;
@@ -318,7 +325,7 @@ void PathTracingModule::sync_shadow_shells()
       fail_upload("failed to build shadow shell BLAS");
       return;
     }
-    sg.last_used_sync = shell_sync_id_;
+    sg.last_used_sync = generation;
     shell_blases.append(sg.blas.get());
 
     const int dst = base_instance_count_ + i;
@@ -372,7 +379,7 @@ void PathTracingModule::sync_shadow_shells()
   /* Retire stale shell BLASes. */
   Vector<ShellKey> stale_shells;
   for (const auto &item : shell_geometry_.items()) {
-    if (item.value.last_used_sync != shell_sync_id_) {
+    if (item.value.last_used_sync != generation) {
       stale_shells.append(item.key);
     }
   }
@@ -432,6 +439,7 @@ void PathTracingModule::sync_shadow_shells()
   data_buf_.instance_count = uint(total_instances);
   data_buf_.push_update();
   has_shell_instances_ = true;
+  shell_sync_id_ = generation;
 }
 
 }  // namespace blender::eevee
