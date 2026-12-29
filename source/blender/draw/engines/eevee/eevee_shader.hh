@@ -327,6 +327,7 @@ enum ShaderGroups : uint64_t {
   RENDER_TEXTURE_SHADERS = uint64_t(1) << 33,
   DLSS5_SHADERS = uint64_t(1) << 34,
   PATH_TRACING_EXTRA_SHADERS = uint64_t(1) << 35,
+  SHADOW_FILTER_SHADERS = uint64_t(1) << 36,
 };
 ENUM_OPERATORS(ShaderGroups)
 
@@ -356,7 +357,8 @@ class ShaderModule {
                        int shadow_ray_step_count,
                        bool use_split_indirect,
                        bool use_lightprobe_eval,
-                       bool use_hardware_rt_shadows)
+                       bool use_hardware_rt_shadows,
+                       bool use_transmission)
     {
       BLI_assert(render_buffers_shadow_id >= -1);
       BLI_assert(shadow_ray_count >= 1 && shadow_ray_count <= 4);
@@ -368,6 +370,7 @@ class ShaderModule {
       hash_value_ = (hash_value_ << 1) | uint64_t(use_split_indirect);
       hash_value_ = (hash_value_ << 1) | uint64_t(use_lightprobe_eval);
       hash_value_ = (hash_value_ << 1) | uint64_t(use_hardware_rt_shadows);
+      hash_value_ = (hash_value_ << 1) | uint64_t(use_transmission);
     }
 
     uint64_t hash() const
@@ -433,12 +436,14 @@ class ShaderModule {
   bool static_shaders_has_failed(ShaderGroups request_bits);
 
   bool request_specializations(bool block_until_ready,
+                               int closure_count,
+                               bool has_transmission,
                                int render_buffers_shadow_id,
                                int shadow_ray_count,
                                int shadow_ray_step_count,
                                bool use_split_indirect,
                                bool use_lightprobe_eval,
-                               bool use_hardware_rt_shadows = false);
+                               bool use_hardware_rt_shadows);
 
   struct MaterialShaderRequest {
     eMaterialPipeline pipeline_type = MAT_PIPE_DEFERRED;

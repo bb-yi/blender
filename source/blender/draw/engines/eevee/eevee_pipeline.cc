@@ -2550,6 +2550,23 @@ void DeferredLayer::end_sync(bool is_first_pass,
           const bool use_split_indirect = do_split_direct_indirect_radiance(inst_) ||
                                           use_npr_radiance;
           const bool use_lightprobe_eval = do_merge_direct_indirect_eval(inst_);
+          const int light_closure_count = min_ii(3, closure_count_);
+          const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
+          /* Decals and NPR can change the required variants until layer sync. A ready layer
+           * must not mark a pending layer ready. Light baking uses its own shader set. */
+          if (!inst_.is_baking() && light_closure_count > 0 &&
+              !inst_.shaders.request_specializations(inst_.is_image_render,
+                                                     light_closure_count,
+                                                     use_transmission,
+                                                     rbuf_data.shadow_id,
+                                                     shadow_scene.ray_count,
+                                                     shadow_scene.step_count,
+                                                     use_split_indirect,
+                                                     use_lightprobe_eval,
+                                                     inst_.raytracing.use_hardware_shadows()))
+          {
+            inst_.loaded_shaders &= ~DEFERRED_LIGHTING_SHADERS;
+          }
           PassSimple::Sub &sub = pass.sub("Eval.Light");
           /* Stencil rejects pixels without GBuffer data. Do not also depth-test this fullscreen pass:
            * materials that write gl_FragDepth can move the prepass depth outside the fullscreen
@@ -2560,7 +2577,6 @@ void DeferredLayer::end_sync(bool is_first_pass,
           sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
           sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
           sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
-          const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
           auto set_specialization_constants =
               [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
                 sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
@@ -2575,7 +2591,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
           /* Submit the more costly ones first to avoid long tail in occupancy.
            * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
 
-          for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
+          for (int i = light_closure_count - 1; i >= 0; i--) {
             gpu::Shader *sh = inst_.shaders.static_shader_get(
                 eShaderType(DEFERRED_LIGHT_SINGLE + i));
             set_specialization_constants(sub, sh, false);

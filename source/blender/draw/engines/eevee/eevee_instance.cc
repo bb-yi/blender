@@ -334,6 +334,23 @@ void Instance::init(const int2 &output_res,
   motion_blur.init();
   main_view.init();
   light_probes.init();
+  const bool has_probes = DEG_id_type_any_exists(depsgraph, ID_LP);
+  if (is_image_render) {
+    /* Capture variants are selected before object sync. Include the data of hidden instance
+     * prototypes without expanding their duplicates or relying on the previous viewport sync. */
+    planar_probes.update_probes_ = false;
+    sphere_probes.update_probes_next_sample_ = false;
+    if (has_probes) {
+      DEG_foreach_ID(depsgraph, [&](ID *id) {
+        if (id->id_type() == ID_LP) {
+          const blender::LightProbe *probe = DEG_get_evaluated(depsgraph,
+                                                               id_cast<blender::LightProbe *>(id));
+          planar_probes.update_probes_ |= probe->type == LIGHTPROBE_TYPE_PLANE;
+          sphere_probes.update_probes_next_sample_ |= probe->type == LIGHTPROBE_TYPE_SPHERE;
+        }
+      });
+    }
+  }
   planar_probes.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
@@ -385,16 +402,21 @@ void Instance::init(const int2 &output_res,
 
   ShaderGroups shader_request = DEFERRED_GBUFFER_SHADERS | FILM_SHADERS | HIZ_SHADERS;
   SET_FLAG_FROM_TEST(shader_request, !pt_mode, DEFERRED_LIGHTING_SHADERS);
+  /* Match ShadowModule::end_sync(). A strict hardware request never uses native shadow maps,
+   * even if the selected backend cannot satisfy it. The screen filter reads the pass instead. */
   SET_FLAG_FROM_TEST(
       shader_request,
-      !pt_mode && ((scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 || rbuf_passes.shadow_id >= 0),
+      !pt_mode && (scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+          !raytracing.hardware_shadows_requested(),
       SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(
-      shader_request,
-      !pt_mode || needs_lightprobe_sphere_passes() || path_tracing.uses_world_capture(),
-      SPHERE_PROBE_SHADERS);
-  SET_FLAG_FROM_TEST(
-      shader_request, !pt_mode || DEG_id_type_any_exists(depsgraph, ID_LP), VOLUME_PROBE_SHADERS);
+      shader_request, !pt_mode && rbuf_passes.shadow_id >= 0, SHADOW_FILTER_SHADERS);
+  /* World selection can run without a local sphere capture. Keep its compute shaders warm. */
+  SET_FLAG_FROM_TEST(shader_request,
+                     !pt_mode || (is_image_render && has_probes) ||
+                         needs_lightprobe_sphere_passes() || path_tracing.uses_world_capture(),
+                     SPHERE_PROBE_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, !pt_mode || has_probes, VOLUME_PROBE_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, !pt_mode, LIGHT_CULLING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, need_film_raster, FILM_RASTER_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, is_panoramic, FILM_PANORAMIC_SHADERS);
@@ -417,7 +439,6 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
   const bool use_probe_hwrt_shadows = raytracing.use_hardware_shadows();
-  const bool use_deferred_light_hwrt_shadows = raytracing.use_hardware_shadows() && !pt_mode;
   loaded_shaders = ShaderGroups::NONE;
   loaded_shaders |= shaders.static_shaders_load_async(shader_request, use_probe_hwrt_shadows);
   if (pt_mode) {
@@ -427,26 +448,6 @@ void Instance::init(const int2 &output_res,
                                                         use_probe_hwrt_shadows);
   }
   loaded_shaders |= materials.default_materials_load_async();
-
-  const bool request_deferred_lighting =
-      (shader_request & DEFERRED_LIGHTING_SHADERS) != ShaderGroups::NONE;
-  if (is_image_render && request_deferred_lighting) {
-    /* Ensure all deferred shaders have been compiled to kick-start asynchronous specialization. */
-    loaded_shaders |= shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS,
-                                                        use_probe_hwrt_shadows);
-  }
-
-  if (request_deferred_lighting && (loaded_shaders & DEFERRED_LIGHTING_SHADERS)) {
-    bool ready = shaders.request_specializations(
-        is_image_render,
-        render_buffers.data.shadow_id,
-        shadows.get_data().ray_count,
-        shadows.get_data().step_count,
-        DeferredLayer::do_split_direct_indirect_radiance(*this),
-        DeferredLayer::do_merge_direct_indirect_eval(*this),
-        use_deferred_light_hwrt_shadows);
-    SET_FLAG_FROM_TEST(loaded_shaders, ready, DEFERRED_LIGHTING_SHADERS);
-  }
 
   if (is_image_render) {
     loaded_shaders |= shaders.static_shaders_wait_ready(shader_request, use_probe_hwrt_shadows);
@@ -510,6 +511,9 @@ bool Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   motion_blur.init();
   main_view.init();
   light_probes.init();
+  const bool has_probes = DEG_id_type_any_exists(depsgraph, ID_LP);
+  planar_probes.update_probes_ = has_probes;
+  sphere_probes.update_probes_next_sample_ = has_probes;
   planar_probes.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
@@ -519,6 +523,7 @@ bool Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
 
   needed_shaders = IRRADIANCE_BAKE_SHADERS | LIGHT_CULLING_SHADERS | SHADOW_SHADERS |
                    SURFEL_SHADERS;
+  SET_FLAG_FROM_TEST(needed_shaders, render_buffers.data.shadow_id >= 0, SHADOW_FILTER_SHADERS);
   shaders.static_shaders_load_async(needed_shaders);
   loaded_shaders = shaders.static_shaders_wait_ready(needed_shaders);
   if (shaders.static_shaders_has_failed(needed_shaders)) {

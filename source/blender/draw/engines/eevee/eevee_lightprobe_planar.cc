@@ -68,12 +68,6 @@ void PlanarProbeModule::init()
       inst_.sampling.reset();
     }
   }
-  else {
-    /* TODO(jbakker): should we check on the subtype as well? Now it also populates even when
-     * there are other light probes in the scene. */
-    update_probes_ = DEG_id_type_any_exists(inst_.depsgraph, ID_LP);
-  }
-
   do_display_draw_ = false;
 
   eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
