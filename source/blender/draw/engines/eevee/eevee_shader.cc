@@ -4772,8 +4772,15 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       !outline_shell && use_outline && (probe_capture == MAT_PROBE_NONE) &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD) &&
       (has_outline_control || clears_outline_output);
-  const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
-                                           blender_mat->blend_flag;
+  char blend_flags = blender_mat->blend_flag;
+  /* Only shadow passes consume these options. Hardware visibility and draw state are
+   * derived from the original material, independently of the surface program. */
+  if (pipeline_type != MAT_PIPE_SHADOW) {
+    blend_flags &= ~(MA_BL_TRANSPARENT_SHADOW | MA_BL_CULL_BACKFACE_SHADOW);
+  }
+  else if (outline_shell) {
+    blend_flags |= MA_BL_TRANSPARENT_SHADOW;
+  }
   uint64_t shader_uuid = shader_uuid_from_material_type(
       pipeline_type,
       geometry_type,
