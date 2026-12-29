@@ -105,7 +105,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   prefix.normal = prefix.offset_normal = dst_n0;
   prefix.epsilon = camera.epsilon;
   prefix.cone = camera.cone;
-  prefix.joint_pdf = 0.0f;
+  prefix.joint_pdf = prefix.marginal_pdf = 0.0f;
   float3 prefix_thp = float3(1.0f, 1.0f, 1.0f);
   if (rc_idx > 2u) {
     PtRng path_rng;
@@ -137,7 +137,6 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   }
 
   float3 x1 = float3(asfloat(src.x1_pos_n.x), asfloat(src.x1_pos_n.y), asfloat(src.x1_pos_n.z));
-  float3 n1 = pt_unpack_oct(src.x1_pos_n.w);
   uint inst_id = src.desc_geo.x;
   uint prim_idx = src.desc_geo.y;
   float2 bary1 = pt_unpack_unorm16x2(src.desc_geo.z);
@@ -163,15 +162,11 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float dist = sqrt(dist2);
   float3 wi01 = seg / dist;
   float cos0 = dot(prefix.normal, wi01);
-  float cos1 = abs(dot(n1, -wi01));
-  if (cos0 <= 0.0f || cos1 <= 0.0f) {
+  if (cos0 <= 0.0f) {
     return res_out;
   }
-  float pdf0_new = rc_idx == 2u ? cos0 * PT_INV_PI : prefix.joint_pdf;
-  float geom_new = cos1 / dist2;
-  if (!pt_rpte_footprints_ok(footprint, dist2, pdf0_new, cos1, 0.0f, 0.0f)) {
-    return res_out;
-  }
+  float pdf0_new = rc_idx == 2u ? cos0 * PT_INV_PI : prefix.marginal_pdf;
+  float joint0 = rc_idx == 2u ? pdf0_new : prefix.joint_pdf;
 
   bool k_is_d = (ptype & RPTE_SHIFT_K_IS_D) != 0u;
   bool k_is_dm1 = (ptype & RPTE_SHIFT_KREL_MASK) == 0u;
@@ -199,10 +194,14 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     return res_out;
   }
   float3 wo1 = -wi01;
-  float jac_num = pdf0_new * geom_new;
+  float footprint_cos = dot(s1.n, wo1);
+  if (!pt_rpte_footprints_ok(footprint, dist2, pdf0_new, footprint_cos, 0.0f, 0.0f)) {
+    return res_out;
+  }
+  float jac_num = joint0 * abs(dot(s1.gn, wo1)) / dist2;
   float3 value;
   if (k_is_d) {
-    float mis = pt_emission_mis(pdf0_new, s1.mat, inst, prim_idx, dist, cos1, cached_nee);
+    float mis = pt_emission_mis(pdf0_new, s1.mat, inst, prim_idx, dist, dot(s1.gn, wo1), cached_nee);
     value = s1.mat_emis * mis;
   }
   else if (k_is_dm1 && is_nee_p) {
@@ -221,7 +220,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     float joint, marginal;
     float3 step_w = pt_rpte_lobe(s1, wo1, rc_wi, x1_spec_lobe, joint, marginal);
     if (joint <= 0.0f || (x1_spec_lobe && !pt_rpte_footprints_ok(
-            footprint, dist2, pdf0_new, cos1, marginal, cos0))) {
+            footprint, dist2, pdf0_new, footprint_cos, marginal, cos0))) {
       return res_out;
     }
     float mis = 1.0f;
@@ -485,7 +484,12 @@ void pt_rpte_temporal_main(uint2 px)
 #endif
 
 #ifdef PT_RPTE_SPATIAL_PASS
-void pt_rpte_spatial_main(uint3 gid)
+/* Section 6.2.2. Compact valid pixel-neighbor pairs from both ends so
+ * replay lanes are contiguous. Only the original source owns its shift slot. */
+groupshared uint2 rpte_pairs[64];
+groupshared uint rpte_pair_count[2];
+
+void pt_rpte_enqueue_pair(uint3 gid)
 {
   uint2 res = pt.resolution;
   uint tex_idx = gid.z;
@@ -545,6 +549,33 @@ void pt_rpte_spatial_main(uint3 gid)
     return;
   }
 
+  uint queue = (self_rc_idx > 2u && self_rc_idx != RPTE_RC_IDX_DIR_COPY) ? 1u : 0u;
+  uint slot;
+  InterlockedAdd(rpte_pair_count[queue], 1u, slot);
+  rpte_pairs[queue == 1u ? slot : 63u - slot] = uint2(self_idx, nb_idx);
+}
+
+void pt_rpte_spatial_main(uint3 gid)
+{
+  uint lane = (gid.y & 7u) * 8u + (gid.x & 7u);
+  if (lane < 2u) {
+    rpte_pair_count[lane] = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  pt_rpte_enqueue_pair(gid);
+  /* Inactive edge pixels must reach both barriers. */
+  GroupMemoryBarrierWithGroupSync();
+  if (lane >= rpte_pair_count[1] && lane < 64u - rpte_pair_count[0]) {
+    return;
+  }
+  uint2 pair = rpte_pairs[lane];
+  uint2 res = pt.resolution;
+  uint nb_idx = pair.y;
+  int2 nb = int2(nb_idx % res.x, nb_idx / res.x);
+  uint shift_idx = gid.z * (res.x * res.y) + pair.x;
+  PtRestirReservoir self_r = rpte_res_curr[pair.x];
+  float4 nb_pt = gbuf_pos_t.Load(int3(nb, 0));
+  float4 nb_nr = gbuf_norm_rough.Load(int3(nb, 0));
   PtRpteShiftOut sout = pt_rpte_eval_shift(
       self_r,
       nb,

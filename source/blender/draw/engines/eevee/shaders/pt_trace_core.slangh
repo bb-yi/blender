@@ -5937,6 +5937,7 @@ float3 pt_trace_path(float3 orig,
       prefix.normal = s.n;
       prefix.offset_normal = s.off_n;
       prefix.epsilon = s.eps;
+      prefix.marginal_pdf = pdf;
       prefix.cone = cone;
       prefix.cone.expand_from_pdf(spec ? pdf : dot(s.n, to_k) * PT_INV_PI);
       return throughput * weight;
@@ -6142,34 +6143,46 @@ float3 pt_trace_path(float3 orig,
       endpoint.weight = asfloat(replay.desc_misc.x);
     }
 #endif
-    float3 direct_b = pt_eval_bounce_direct(endpoint, s.hp,
-                                            hair ? hair_nee_n : s.n,
-                                            wo,
-                                            s.diff_col,
-                                            s.f0,
-                                            s.rough,
-                                            coat_w,
-                                            coat_r,
-                                            multi_light_nee,
-                                            allow_trans_shadow,
-                                            continuation,
-                                            s.eps,
-                                            hit_recv_ls,
-                                            hit_world_off,
-                                            nee_rng,
-                                            b_dom_wi,
-                                            next_nee_domain_flux,
-                                            /* Curves store the Chiang weight in the diffuse sigma lane. */
-                                            hair ? 0.0f : clamp(s.mat.emission.w, 0.0f, 1.0f),
-                                            max(s.mat.coat_tint.w, 1.0f),
-                                            max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f)),
-                                            max(s.mat.sheen_params.w, 0.0f),
-                                            clamp(s.mat.film_params.z, 0.0f, 1.0f),
-                                            max(s.mat.sheen_params.rgb, float3(0.0f, 0.0f, 0.0f)),
-                                            bounce_source_segment,
-                                            s.mat.flags,
-                                            sec_hc,
-                                            sec_hair_side_w);
+    float3 direct_b = float3(0.0f);
+    next_nee_domain_flux = 0.0f;
+#ifdef PT_RPTE_PASS
+    /* Replaying a prefix consumes no light dimensions. A BSDF emitter
+     * hit still needs the previous vertex's competing proposal for MIS. */
+    if (request == RPTE_EVENT_NEE ||
+        (replay_k == RPTE_RC_IDX_FULL_REPLAY && step < replay.desc_geo.z &&
+         (replay.desc_geo.w == RPTE_EVENT_EMISSION || replay.desc_geo.w == RPTE_EVENT_UNLIT)))
+#endif
+    {
+      direct_b = pt_eval_bounce_direct(endpoint,
+                                       s.hp,
+                                       hair ? hair_nee_n : s.n,
+                                       wo,
+                                       s.diff_col,
+                                       s.f0,
+                                       s.rough,
+                                       coat_w,
+                                       coat_r,
+                                       multi_light_nee,
+                                       allow_trans_shadow,
+                                       continuation,
+                                       s.eps,
+                                       hit_recv_ls,
+                                       hit_world_off,
+                                       nee_rng,
+                                       b_dom_wi,
+                                       next_nee_domain_flux,
+                                       /* Curves store the Chiang weight in the diffuse sigma lane. */
+                                       hair ? 0.0f : clamp(s.mat.emission.w, 0.0f, 1.0f),
+                                       max(s.mat.coat_tint.w, 1.0f),
+                                       max(s.mat.coat_tint.rgb, float3(0.0f, 0.0f, 0.0f)),
+                                       max(s.mat.sheen_params.w, 0.0f),
+                                       clamp(s.mat.film_params.z, 0.0f, 1.0f),
+                                       max(s.mat.sheen_params.rgb, float3(0.0f, 0.0f, 0.0f)),
+                                       bounce_source_segment,
+                                       s.mat.flags,
+                                       sec_hc,
+                                       sec_hair_side_w);
+    }
     cur_recv_ls = hit_recv_ls;
     cur_world_off = hit_world_off;
     cur_nee_domain_flux = next_nee_domain_flux;

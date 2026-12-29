@@ -232,6 +232,7 @@ struct PtRptePrefix {
   float3 offset_normal;
   float epsilon;
   float joint_pdf;
+  float marginal_pdf;
   PtRayCone cone;
 };
 

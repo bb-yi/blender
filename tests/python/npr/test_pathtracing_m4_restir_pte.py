@@ -449,33 +449,54 @@ def test_light_change(out_dir):
     assert lit > 0.01 and dark_max <= 1e-6, (lit, dark_max)
 
 
+def emitter_panels(enabled, nee, filtered=False):
+    # Partial workgroups exercise the spatial queue at both image boundaries.
+    tint = (0.9, 0.4, 0.1)
+    scene, eevee = base_scene(173, 155, samples=16, use_rpte=enabled)
+    eevee.pathtracing_max_bounces = 2
+    eevee.pathtracing_use_rr = False
+    eevee.pathtracing_use_neeat = nee
+    floor = make_principled_mat('Floor', (0.8, 0.8, 0.8))
+    floor.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0.0
+    panels = [(0.0, floor, 0.0), (3.0, make_emissive_mat('Light', (0.8,) * 3, 1.0), np.pi)]
+    if filtered:
+        film = bpy.data.materials.new('Filter')
+        tree = film.node_tree
+        tree.nodes.clear()
+        layer = tree.nodes.new('ShaderNodeBsdfTransparent')
+        layer.inputs['Color'].default_value = (*tint, 1.0)
+        tree.links.new(layer.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+        panels.append((2.5, film, 0.0))
+    for z, mat, rotation in panels:
+        bpy.ops.mesh.primitive_plane_add(size=15.0, location=(0, 0, z), rotation=(rotation, 0, 0))
+        bpy.context.object.data.materials.append(mat)
+    bpy.ops.object.camera_add(location=(0, 0, 2))
+    scene.camera = bpy.context.object
+    return scene
+
+
+def test_unified_nee(out_dir):
+    # Adding NEE to the same path tree must retain energy and reuse the direct sample.
+    values = []
+    for enabled in (False, True):
+        scene = emitter_panels(enabled, True)
+        path = out_dir / f'unified_nee_{int(enabled)}.exr'
+        roi = render_single_exr(scene, path)[53:101, 62:110, 0]
+        values.append((float(roi.mean()), float(roi.std())))
+    (off, off_std), (on, on_std) = values
+    print(f'RPTE_UNIFIED_NEE mean={off:.6f}/{on:.6f} std={off_std:.6f}/{on_std:.6f}', flush=True)
+    assert off > 0.1 and abs(off - on) < off * 0.05, values
+    assert on_std < off_std * 0.65, values
+
+
 def test_transparent_transport(out_dir):
     tint = np.array([0.9, 0.4, 0.1])
     for enabled in (False, True):
         means = []
         for filtered in (False, True):
-            scene, eevee = base_scene(160, 160, samples=16, use_rpte=enabled)
-            eevee.pathtracing_max_bounces = 2
-            eevee.pathtracing_use_rr = False
-            eevee.pathtracing_use_neeat = False
-            floor = make_principled_mat('Floor', (0.8, 0.8, 0.8))
-            floor.node_tree.nodes['Principled BSDF'].inputs['Specular IOR Level'].default_value = 0.0
-            panels = [(0.0, floor, 0.0), (3.0, make_emissive_mat('Light', (0.8,) * 3, 1.0), np.pi)]
-            if filtered:
-                film = bpy.data.materials.new('Filter')
-                tree = film.node_tree
-                tree.nodes.clear()
-                layer = tree.nodes.new('ShaderNodeBsdfTransparent')
-                layer.inputs['Color'].default_value = (*tint, 1.0)
-                tree.links.new(layer.outputs[0], tree.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
-                panels.append((2.5, film, 0.0))
-            for z, mat, rotation in panels:
-                bpy.ops.mesh.primitive_plane_add(size=15.0, location=(0, 0, z), rotation=(rotation, 0, 0))
-                bpy.context.object.data.materials.append(mat)
-            bpy.ops.object.camera_add(location=(0, 0, 2))
-            scene.camera = bpy.context.object
+            scene = emitter_panels(enabled, False, filtered)
             path = out_dir / f'transmission_{int(enabled)}_{int(filtered)}.exr'
-            means.append(render_single_exr(scene, path)[56:104, 56:104, :3].mean(axis=(0, 1)))
+            means.append(render_single_exr(scene, path)[53:101, 62:110, :3].mean(axis=(0, 1)))
         ratio = means[1] / means[0]
         print(f'RPTE_TRANSMISSION enabled={enabled} RGB={ratio}', flush=True)
         assert np.allclose(ratio, tint, rtol=0.06, atol=0.005), ratio
@@ -494,6 +515,7 @@ def main():
     test_canonical_coverage(out_dir)
     test_light_change(out_dir)
     test_transparent_transport(out_dir)
+    test_unified_nee(out_dir)
     print('\nPT_M4_VERIFY_OK', flush=True)
 
 
