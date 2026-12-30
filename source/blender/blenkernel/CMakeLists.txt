@@ -204,6 +204,7 @@ set(SRC
   intern/mesh_normals.cc
   intern/mesh_remap.cc
   intern/mesh_remesh_voxel.cc
+  intern/mesh_remesh_voxel_estimate.cc
   intern/mesh_runtime.cc
   intern/mesh_sample.cc
   intern/mesh_tangent.cc
@@ -211,6 +212,7 @@ set(SRC
   intern/mesh_topology_state.cc
   intern/mesh_validate.cc
   intern/mesh_wrapper.cc
+  intern/modifier_memory_guard.cc
   intern/modifier.cc
   intern/movieclip.cc
   intern/multires.cc
@@ -468,6 +470,7 @@ set(SRC
   BKE_mesh_mirror.hh
   BKE_mesh_remap.hh
   BKE_mesh_remesh_voxel.hh
+  BKE_mesh_remesh_voxel_estimate.hh
   BKE_mesh_runtime.hh
   BKE_mesh_sample.hh
   BKE_mesh_tangent.hh
@@ -475,6 +478,7 @@ set(SRC
   BKE_mesh_types.hh
   BKE_mesh_wrapper.hh
   BKE_modifier.hh
+  BKE_modifier_memory_guard.hh
   BKE_movieclip.hh
   BKE_multires.hh
   BKE_nla.hh

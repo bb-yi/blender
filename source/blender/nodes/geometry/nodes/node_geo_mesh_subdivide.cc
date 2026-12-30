@@ -2,7 +2,14 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <mutex>
+
+#include "BLI_mutex.hh"
+
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_subdiv.hh"
+
+#include "DEG_depsgraph_query.hh"
 #include "BKE_subdiv_mesh.hh"
 
 #include "GEO_foreach_geometry.hh"
@@ -73,11 +80,32 @@ static void node_geo_exec(GeoNodeExecParams params)
     return;
   }
 
+  Mutex guard_err_mutex;
+  std::string guard_err;
   geometry::foreach_real_geometry(geometry_set, [&](GeometrySet &geometry_set) {
     if (const Mesh *mesh = geometry_set.get_mesh()) {
+      const bke::ModifierMemoryGuardResult guard = bke::modifier_memory_guard_subdiv(
+          "Subdivide Mesh", mesh->verts_num, mesh->corners_num, level);
+      if (!guard.fits) {
+        std::scoped_lock lock(guard_err_mutex);
+        if (guard_err.empty()) {
+          guard_err = guard.error_message;
+        }
+        return;
+      }
       geometry_set.replace_mesh(simple_subdivide_mesh(*mesh, level));
     }
   });
+  if (!guard_err.empty()) {
+    bke::modifier_memory_guard_record_refusal(guard_err);
+    if (const Depsgraph *dg = params.depsgraph(); dg != nullptr && DEG_get_mode(dg) == DAG_EVAL_RENDER) {
+      bke::modifier_memory_guard_log_render_skip(
+          params.self_object() ? params.self_object()->id.name + 2 : "<object>",
+          "Subdivide Mesh",
+          guard_err);
+    }
+    params.error_message_add(NodeWarningType::Error, guard_err);
+  }
 #else
   params.error_message_add(NodeWarningType::Error,
                            TIP_("Disabled, Blender was compiled without OpenSubdiv"));

@@ -15,11 +15,14 @@
 #include "BLT_translation.hh"
 
 #include "DNA_modifier_types.h"
+#include "DNA_object_types.h"
 #include "DNA_screen_types.h"
 
 #include "BKE_mesh.hh"
 #include "BKE_mesh_remesh_voxel.hh"
 #include "BKE_mesh_runtime.hh"
+#include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
@@ -32,6 +35,8 @@
 
 #include "GEO_randomize.hh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -130,21 +135,47 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   RemeshModifierData *rmd = (RemeshModifierData *)md;
   Mesh *result;
 
+  /* Angelo: an error passes the mesh through. Since Blender 5.3 (1422f044cbf) the modifier stack
+   * replaces the mesh with the result, so a null one would empty the object. */
+  /* Angelo: nothing to remesh (a Build before its start frame, a Mask hiding everything) stays
+   * empty in every mode, after each mode's settings are validated. Dualcon reads the input's bounds,
+   * which an empty mesh has none of (upstream main dereferences the empty optional). */
+  const bool empty = mesh->verts_num == 0;
   if (rmd->mode == MOD_REMESH_VOXEL) {
     /* OpenVDB modes. */
     if (rmd->voxel_size == 0.0f) {
       BKE_modifier_set_error(ctx->object, md, "Zero voxel size cannot be solved");
-      return nullptr;
+      return mesh;
+    }
+    if (empty) {
+      return mesh;
     }
     result = BKE_mesh_remesh_voxel(mesh, rmd->voxel_size, rmd->adaptivity, 0.0f, ctx->object, md);
     if (result == nullptr) {
-      return nullptr;
+      return mesh;
     }
   }
   else {
     if (rmd->scale == 0.0f) {
       BKE_modifier_set_error(ctx->object, md, "Zero scale cannot be solved");
-      return nullptr;
+      return mesh;
+    }
+    if (empty) {
+      return mesh;
+    }
+    /* Octree DualCon shrinks the object by scale inside the octree grid (~6 * (2^depth * scale)^2). */
+    const int depth = std::clamp(int(rmd->depth), 1, 16);
+    const double s = std::clamp(double(rmd->scale), 0.05, 1.0);
+    const double est_verts = 6.0 * std::pow(2.0, double(depth) * 2.0) * s * s;
+    const bke::ModifierMemoryGuardResult guard = bke::modifier_memory_guard_check(
+        "Remesh (Octree)", est_verts, est_verts * 4.0, 320.0, 48.0);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+      }
+      return mesh;
     }
 
     DualConOutput *output;

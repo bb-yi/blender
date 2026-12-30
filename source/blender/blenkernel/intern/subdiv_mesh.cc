@@ -108,6 +108,8 @@ struct SubdivMeshContext {
   /* Per-subdivided vertex counter of averaged values. */
   int *accumulated_counters;
   bool have_displacement;
+  bool has_vert_interp;
+  bool has_loop_interp;
 
   /* Write optimal display edge tags into a boolean array rather than the final bit vector
    * to avoid race conditions when setting bits. */
@@ -887,6 +889,11 @@ static bool subdiv_mesh_topology_info(const ForeachContext *foreach_context,
                                          subdiv_context->subdiv_corner_attr_spans);
 
   subdiv_mesh_ctx_cache_custom_data_layers(subdiv_context);
+  subdiv_context->has_vert_interp = !subdiv_context->coarse_vert_attr_spans.is_empty() ||
+                                    !subdiv_context->coarse_dverts.is_empty();
+  subdiv_context->has_loop_interp = !subdiv_context->coarse_corner_attr_spans.is_empty() ||
+                                    !subdiv_context->coarse_CD_NORMAL.is_empty() ||
+                                    !subdiv_context->coarse_CD_ORIGSPACE_MLOOP.is_empty();
   subdiv_mesh_prepare_accumulator(subdiv_context, num_vertices);
   subdiv_context->subdiv_face_dot_tags = Array<bool>(num_vertices, false);
   if (subdiv_context->settings->use_optimal_display) {
@@ -984,7 +991,12 @@ static void evaluate_vert_and_apply_displacement_interpolate(
     mul_v3_fl(D, inv_num_accumulated);
   }
   /* Interpolate custom data and evaluate position. */
-  subdiv_vert_data_interpolate(ctx, subdiv_vert_index, vert_interpolation, u, v);
+  if (ctx->has_vert_interp) {
+    subdiv_vert_data_interpolate(ctx, subdiv_vert_index, vert_interpolation, u, v);
+  }
+  else if (!ctx->coarse_vert_origindex.is_empty()) {
+    ctx->subdiv_vert_origindex[subdiv_vert_index] = ORIGINDEX_NONE;
+  }
   subdiv_position = eval_limit_point(ctx->subdiv, ptex_face_index, u, v);
   /* Apply displacement. */
   add_v3_v3(subdiv_position, D);
@@ -1080,7 +1092,9 @@ static void subdiv_mesh_vert_edge(const ForeachContext *foreach_context,
 {
   SubdivMeshContext *ctx = static_cast<SubdivMeshContext *>(foreach_context->user_data);
   SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
-  subdiv_mesh_ensure_vert_interpolation(ctx, tls, coarse_face_index, coarse_corner);
+  if (ctx->has_vert_interp) {
+    subdiv_mesh_ensure_vert_interpolation(ctx, tls, coarse_face_index, coarse_corner);
+  }
   evaluate_vert_and_apply_displacement_interpolate(
       ctx, ptex_face_index, u, v, tls->vert_interpolation, subdiv_vert_index);
 }
@@ -1124,8 +1138,13 @@ static void subdiv_mesh_vert_inner(const ForeachContext *foreach_context,
   SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
   Subdiv *subdiv = ctx->subdiv;
   const IndexRange coarse_face = ctx->coarse_faces[coarse_face_index];
-  subdiv_mesh_ensure_vert_interpolation(ctx, tls, coarse_face_index, coarse_corner);
-  subdiv_vert_data_interpolate(ctx, subdiv_vert_index, tls->vert_interpolation, u, v);
+  if (ctx->has_vert_interp) {
+    subdiv_mesh_ensure_vert_interpolation(ctx, tls, coarse_face_index, coarse_corner);
+    subdiv_vert_data_interpolate(ctx, subdiv_vert_index, tls->vert_interpolation, u, v);
+  }
+  else if (!ctx->coarse_vert_origindex.is_empty()) {
+    ctx->subdiv_vert_origindex[subdiv_vert_index] = ORIGINDEX_NONE;
+  }
   ctx->subdiv_positions[subdiv_vert_index] = eval_final_point(subdiv, ptex_face_index, u, v);
   subdiv_mesh_tag_center_vert(coarse_face, subdiv_vert_index, u, v, ctx);
   subdiv_vert_orco_evaluate(ctx, ptex_face_index, u, v, subdiv_vert_index);
@@ -1255,10 +1274,14 @@ static void subdiv_mesh_loop(const ForeachContext *foreach_context,
                              const int subdiv_edge_index)
 {
   SubdivMeshContext *ctx = static_cast<SubdivMeshContext *>(foreach_context->user_data);
-  SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
-  subdiv_mesh_ensure_loop_interpolation(ctx, tls, coarse_face_index, coarse_corner);
-  subdiv_interpolate_corner_data(ctx, subdiv_loop_index, tls->loop_interpolation, u, v);
-  subdiv_eval_uv_layer(ctx, subdiv_loop_index, ptex_face_index, u, v);
+  if (ctx->has_loop_interp) {
+    SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
+    subdiv_mesh_ensure_loop_interpolation(ctx, tls, coarse_face_index, coarse_corner);
+    subdiv_interpolate_corner_data(ctx, subdiv_loop_index, tls->loop_interpolation, u, v);
+  }
+  if (!ctx->uv_maps.is_empty()) {
+    subdiv_eval_uv_layer(ctx, subdiv_loop_index, ptex_face_index, u, v);
+  }
   ctx->subdiv_corner_verts[subdiv_loop_index] = subdiv_vert_index;
   ctx->subdiv_corner_edges[subdiv_loop_index] = subdiv_edge_index;
 }

@@ -88,6 +88,7 @@
 #include "BKE_mesh_runtime.hh"
 #include "BKE_mesh_wrapper.hh"
 #include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_nla.hh"
 #include "BKE_node.hh"
 #include "BKE_object.hh"
@@ -4699,8 +4700,13 @@ static wmOperatorStatus object_convert_exec(bContext *C, wmOperator *op)
 
     CustomData_MeshMasks customdata_mask_prev = scene->customdata_mask;
     CustomData_MeshMasks_update(&scene->customdata_mask, &CD_MASK_MESH);
+    bke::ModifierMemoryGuardApplyScope apply_guard;
     BKE_scene_graph_update_tagged(depsgraph, bmain);
     scene->customdata_mask = customdata_mask_prev;
+    if (!apply_guard.error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, apply_guard.error.c_str());
+      return OPERATOR_CANCELLED;
+    }
   }
 
   bool mball_converted = false;

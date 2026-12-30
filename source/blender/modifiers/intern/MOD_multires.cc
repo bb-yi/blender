@@ -22,6 +22,7 @@
 #include "BKE_customdata.hh"
 #include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_multires.hh"
 #include "BKE_paint.hh"
 #include "BKE_subdiv.hh"
@@ -186,6 +187,24 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   BKE_multires_subdiv_settings_init(&subdiv_settings, mmd);
   if (subdiv_settings.level == 0) {
     return result;
+  }
+  const int eval_level = multires_get_level(DEG_get_evaluated_scene(ctx->depsgraph),
+                                            ctx->object,
+                                            mmd,
+                                            (ctx->flag & MOD_APPLY_RENDER) != 0,
+                                            (ctx->flag & MOD_APPLY_IGNORE_SIMPLIFY) != 0);
+  bke::ModifierMemoryGuardResult guard;
+  if (eval_level > 0) {
+    guard = bke::modifier_memory_guard_subdiv(
+        "Multires", mesh->verts_num, mesh->corners_num, eval_level);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, md, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", md->name, guard.error_message);
+      }
+      return result;
+    }
   }
   MultiresRuntimeData *runtime_data = multires_ensure_runtime(mmd);
   bke::subdiv::Subdiv *subdiv = subdiv_descriptor_ensure(mmd, &subdiv_settings, mesh);

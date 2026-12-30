@@ -34,6 +34,7 @@
 #include "BKE_mesh.hh"
 #include "BKE_mesh_wrapper.hh"
 #include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_object_deform.h"
 #include "BKE_object_types.hh"
 
@@ -548,6 +549,23 @@ static Mesh *arrayModifier_doArray(ArrayModifierData *amd,
   }
 
   count = std::max(count, 1);
+
+  bke::ModifierMemoryGuardResult guard;
+  if (count > 1) {
+    const double est_v = double(count) * double(chunk_nverts) + double(start_cap_nverts) +
+                         double(end_cap_nverts);
+    const double est_c = double(count) * double(chunk_nloops) + double(start_cap_nloops) +
+                         double(end_cap_nloops);
+    guard = bke::modifier_memory_guard_check("Array", est_v, est_c, 128.0, 32.0);
+    if (!guard.fits) {
+      BKE_modifier_set_error(ctx->object, &amd->modifier, "%s", guard.error_message.c_str());
+      if ((ctx->flag & MOD_APPLY_RENDER) != 0) {
+        bke::modifier_memory_guard_log_render_skip(
+            ctx->object ? (ctx->object->id.name + 2) : "", amd->modifier.name, guard.error_message);
+      }
+      return mesh;
+    }
+  }
 
   /* The number of verts, edges, loops, faces, before eventually merging doubles */
   result_nverts = chunk_nverts * count + start_cap_nverts + end_cap_nverts;

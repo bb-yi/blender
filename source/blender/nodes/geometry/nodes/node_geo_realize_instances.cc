@@ -4,7 +4,14 @@
 
 #include "node_geometry_util.hh"
 
+#include "DNA_pointcloud_types.h"
+
+#include "BKE_curves.hh"
 #include "BKE_instances.hh"
+#include "BKE_mesh.hh"
+#include "BKE_modifier_memory_guard.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "GEO_realize_instances.hh"
 
@@ -93,6 +100,120 @@ static void node_geo_exec(GeoNodeExecParams params)
   geometry::VariedDepthOptions varied_depth_option;
   varied_depth_option.depths = evaluator.get_evaluated<int>(evaluated_depth_index);
   varied_depth_option.selection = evaluator.get_evaluated_selection_as_mask();
+
+  bke::ModifierMemoryGuardResult guard;
+  {
+    /* Recursively estimate total realized verts/points/corners across meshes, curves, pointclouds,
+     * nested instances, and Collection/Object instance references up to each instance's depth. */
+    struct GeomCounts {
+      double verts = 0.0;
+      double corners = 0.0;
+    };
+    constexpr double OVERFLOW_CAP = 1e12;
+    auto estimate_gs = [&](const auto &self,
+                           const bke::GeometrySet &gs,
+                           int remaining_depth,
+                           int guard_depth) -> GeomCounts {
+      GeomCounts out;
+      if (const Mesh *m = gs.get_mesh()) {
+        out.verts += double(m->verts_num);
+        out.corners += double(m->corners_num);
+      }
+      if (const Curves *c = gs.get_curves()) {
+        out.verts += double(c->geometry.wrap().points_num());
+      }
+      if (const PointCloud *pc = gs.get_pointcloud()) {
+        out.verts += double(pc->totpoint);
+      }
+      if ((remaining_depth == 0) ||
+          (remaining_depth < 0 && remaining_depth != geometry::VariedDepthOptions::MAX_DEPTH) ||
+          guard_depth <= 0)
+      {
+        return out;
+      }
+      if (const bke::Instances *sub_inst = gs.get_instances()) {
+        const Span<bke::InstanceReference> srefs = sub_inst->references();
+        const Span<int> shandles = sub_inst->reference_handles();
+        Array<GeomCounts> ref_counts(srefs.size());
+        Array<bool> ref_done(srefs.size(), false);
+        const int next_depth = remaining_depth == geometry::VariedDepthOptions::MAX_DEPTH ?
+                                   geometry::VariedDepthOptions::MAX_DEPTH :
+                                   remaining_depth - 1;
+        for (const int h : shandles) {
+          if (h < 0 || h >= srefs.size()) {
+            continue;
+          }
+          if (!ref_done[h]) {
+            ref_done[h] = true;
+            const bke::InstanceReference &r = srefs[h];
+            if (r.type() == bke::InstanceReference::Type::GeometrySet) {
+              ref_counts[h] = self(self, r.geometry_set(), next_depth, guard_depth - 1);
+            }
+            else if (r.type() != bke::InstanceReference::Type::None) {
+              bke::GeometrySet tmp_gs;
+              r.to_geometry_set(tmp_gs);
+              ref_counts[h] = self(self, tmp_gs, next_depth, guard_depth - 1);
+            }
+          }
+          out.verts += ref_counts[h].verts;
+          out.corners += ref_counts[h].corners;
+          if (out.verts > OVERFLOW_CAP || out.corners > OVERFLOW_CAP) {
+            return out;
+          }
+        }
+      }
+      return out;
+    };
+
+    const Span<bke::InstanceReference> refs = instances.references();
+    const Span<int> handles = instances.reference_handles();
+    Map<std::pair<int, int>, GeomCounts> top_cache;
+    double total_v = 0.0;
+    double total_c = 0.0;
+    varied_depth_option.selection.foreach_index([&](const int64_t i) {
+      if (total_v > OVERFLOW_CAP || total_c > OVERFLOW_CAP) {
+        return;
+      }
+      const int h = handles[i];
+      if (h < 0 || h >= refs.size()) {
+        return;
+      }
+      const int d_raw = varied_depth_option.depths[i];
+      if (d_raw == 0 || (d_raw < 0 && d_raw != geometry::VariedDepthOptions::MAX_DEPTH)) {
+        return;
+      }
+      const int eff_depth = (d_raw == geometry::VariedDepthOptions::MAX_DEPTH) ?
+                                geometry::VariedDepthOptions::MAX_DEPTH :
+                                std::min(d_raw - 1, 16);
+      const GeomCounts &cnt = top_cache.lookup_or_add_cb({h, eff_depth}, [&]() {
+        const bke::InstanceReference &ref = refs[h];
+        if (ref.type() == bke::InstanceReference::Type::GeometrySet) {
+          return estimate_gs(estimate_gs, ref.geometry_set(), eff_depth, 16);
+        }
+        if (ref.type() != bke::InstanceReference::Type::None) {
+          bke::GeometrySet tmp_gs;
+          ref.to_geometry_set(tmp_gs);
+          return estimate_gs(estimate_gs, tmp_gs, eff_depth, 16);
+        }
+        return GeomCounts{};
+      });
+      total_v += cnt.verts;
+      total_c += cnt.corners;
+    });
+    guard = bke::modifier_memory_guard_check("Realize Instances", total_v, total_c, 128.0, 32.0);
+    if (!guard.fits) {
+      bke::modifier_memory_guard_record_refusal(guard.error_message);
+      if (const Depsgraph *dg = params.depsgraph(); dg != nullptr && DEG_get_mode(dg) == DAG_EVAL_RENDER) {
+        bke::modifier_memory_guard_log_render_skip(
+            params.self_object() ? params.self_object()->id.name + 2 : "<object>",
+            "Realize Instances",
+            guard.error_message);
+      }
+      params.error_message_add(NodeWarningType::Error, guard.error_message);
+      params.set_output("Geometry"_ustr, std::move(geometry_set));
+      return;
+    }
+  }
 
   geometry::RealizeInstancesOptions options;
   options.keep_original_ids = false;

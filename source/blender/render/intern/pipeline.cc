@@ -54,6 +54,7 @@
 #include "BKE_image_save.hh"
 #include "BKE_layer.hh"
 #include "BKE_main.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_pointcache.h"
@@ -1082,7 +1083,14 @@ static void do_render_engine(Render *re)
   re->display->current_scene_update(re->scene);
   const double start = record_eevee_frame(re) ? BLI_time_now_seconds() : 0.0;
   re->profiler_engine_active = start != 0.0;
-  RE_engine_render(re, false);
+  {
+    bke::ModifierMemoryGuardRenderScope render_guard;
+    RE_engine_render(re, false);
+    if (!render_guard.error.empty()) {
+      BKE_report(re->reports, RPT_ERROR, render_guard.error.c_str());
+      G.is_break = true;
+    }
+  }
   re->profiler_engine_active = false;
   if (start) {
     re->profiler_timing.engine_ms += (BLI_time_now_seconds() - start) * 1000.0;
@@ -1620,7 +1628,16 @@ static void do_render_full_pipeline(Render *re, double preparation_start)
   /* ensure no rendered results are cached from previous animated sequences */
   BKE_image_all_free_anim_ibufs(re->main, re->r.cfra);
 
-  if (RE_engine_render(re, true)) {
+  bool external_engine_rendered = false;
+  {
+    bke::ModifierMemoryGuardRenderScope render_guard;
+    external_engine_rendered = RE_engine_render(re, true);
+    if (!render_guard.error.empty()) {
+      BKE_report(re->reports, RPT_ERROR, render_guard.error.c_str());
+      G.is_break = true;
+    }
+  }
+  if (external_engine_rendered) {
     /* in this case external render overrides all */
   }
   else if (RE_seq_render_active(re->scene, &re->r)) {

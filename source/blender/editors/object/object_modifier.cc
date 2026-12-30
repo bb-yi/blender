@@ -60,8 +60,10 @@
 #include "BKE_mball.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
+#include "BKE_mesh_remesh_voxel_estimate.hh"
 #include "BKE_mesh_runtime.hh"
 #include "BKE_modifier.hh"
+#include "BKE_modifier_memory_guard.hh"
 #include "BKE_multires.hh"
 #include "BKE_object.hh"
 #include "BKE_object_deform.h"
@@ -225,6 +227,12 @@ ModifierData *modifier_add(
     else if (type == eModifierType_Skin) {
       /* ensure skin-node customdata exists */
       BKE_mesh_ensure_skin_customdata(id_cast<Mesh *>(ob->data));
+    }
+    else if (type == eModifierType_Remesh) {
+      if (ob->type == OB_MESH && ob->data != nullptr) {
+        reinterpret_cast<RemeshModifierData *>(new_md)->voxel_size =
+            bke::voxel_remesh_default_size(*id_cast<const Mesh *>(ob->data));
+      }
     }
   }
 
@@ -837,10 +845,15 @@ static Mesh *create_applied_mesh_for_modifier(Depsgraph *depsgraph,
       add_shapekey_layers(*mesh_temp, *mesh);
     }
 
+    bke::ModifierMemoryGuardApplyScope apply_guard;
     if (mti->modify_geometry_set) {
       bke::GeometrySet geometry_set = bke::GeometrySet::from_mesh(
           mesh_temp, bke::GeometryOwnershipType::Owned);
       mti->modify_geometry_set(md_eval, &mectx, &geometry_set);
+      if (!apply_guard.error.empty()) {
+        BKE_report(reports, RPT_ERROR, apply_guard.error.c_str());
+        return nullptr;
+      }
       if (!geometry_set.has_mesh()) {
         BKE_report(reports, RPT_ERROR, "Evaluated geometry from modifier does not contain a mesh");
         return nullptr;
@@ -849,6 +862,14 @@ static Mesh *create_applied_mesh_for_modifier(Depsgraph *depsgraph,
     }
     else {
       result = mti->modify_mesh(md_eval, &mectx, mesh_temp);
+      if (!apply_guard.error.empty()) {
+        if (mesh_temp != result && result != nullptr) {
+          BKE_id_free(nullptr, result);
+        }
+        BKE_id_free(nullptr, mesh_temp);
+        BKE_report(reports, RPT_ERROR, apply_guard.error.c_str());
+        return nullptr;
+      }
       if (mesh_temp != result) {
         BKE_id_free(nullptr, mesh_temp);
       }
