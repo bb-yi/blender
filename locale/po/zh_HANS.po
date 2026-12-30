@@ -170048,7 +170048,7 @@ msgid "Include all light groups; disable to use the selected Lightgroup ID"
 msgstr "包含所有灯光组；关闭后仅使用指定灯光组 ID"
 
 msgid "Indirect Diffuse"
-msgstr "Indirect Diffuse"
+msgstr "间接漫射"
 
 msgid "Indirect Specular"
 msgstr "Indirect Specular"
@@ -173673,3 +173673,53 @@ msgstr "当前启用的路径追踪降噪器"
 
 msgid "Enable real-time path tracing denoising"
 msgstr "启用实时路径追踪降噪"
+
+# Custom NPR Surface node translations
+msgid "Custom NPR Surface"
+msgstr "自定义 NPR 表面"
+
+msgid "Combine manual stylized direct shading with physical indirect GI, reflections, and refraction"
+msgstr "将手动计算的风格化直接着色与物理间接 GI、反射和折射结合"
+
+msgid "Direct Shading"
+msgstr "直接着色"
+
+msgid "Manually computed stylized direct lighting result; replaces physical analytic direct lighting"
+msgstr "手动计算的风格化直接光照结果；替代物理分析直接光照"
+
+msgid "True 1.0 surface diffuse albedo for receiving and bouncing indirect GI, emissive meshes, and HDRI"
+msgstr "真实 1.0 尺度的表面漫射反照率，用于接收与反弹间接 GI、自发光网格和 HDRI"
+
+msgid "Indirect Reflection"
+msgstr "间接反射"
+
+msgid "Transmission Roughness"
+msgstr "透射糙度"
+
+msgctxt "NPR"
+msgid "Transmission Mode"
+msgstr "透射模式"
+
+msgid "Transmission closure type"
+msgstr "透射闭包类型"
+
+msgctxt "NPR"
+msgid "Solid Glass"
+msgstr "实体玻璃"
+
+msgid "Physical refraction with IOR and roughness"
+msgstr "带折射率与糙度的物理折射"
+
+msgctxt "NPR"
+msgid "Thin Glass"
+msgstr "薄壁玻璃"
+
+msgid "Thin-walled glass transmission"
+msgstr "薄壁玻璃透射"
+
+msgctxt "NPR"
+msgid "Translucent"
+msgstr "半透"
+
+msgid "Diffuse back-surface translucency"
+msgstr "漫射背面半透"
