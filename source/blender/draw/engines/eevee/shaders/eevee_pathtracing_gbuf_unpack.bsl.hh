@@ -730,7 +730,7 @@ struct UnpackResources {
       float best_gap = 1.0e30f;
       float best_age = 0.0f;
       const float vz_scale = max(abs(prev_vz), 0.5f);
-      const float max_gap = vz_scale * 0.20f + 0.10f;
+      const float max_gap = vz_scale * 0.08f + 0.04f;
       for (int dy = 0; dy <= 1; dy++) {
         for (int dx = 0; dx <= 1; dx++) {
           const int2 np = clamp(base_p + int2(dx, dy), int2(0), res - 1);

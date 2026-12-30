@@ -629,6 +629,57 @@ void VKBackend::detect_workarounds(VKDevice &device)
       device.supports_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 #endif
 
+#ifdef WITH_OIDN3_VULKAN
+  {
+    uint32_t loader_version = VK_API_VERSION_1_2;
+    if (volk::vkEnumerateInstanceVersion != nullptr) {
+      volk::vkEnumerateInstanceVersion(&loader_version);
+    }
+    const bool oidn_has_vk13 = (loader_version >= VK_API_VERSION_1_3) &&
+                               (device.physical_device_properties_get().apiVersion >=
+                                VK_API_VERSION_1_3);
+    if (oidn_has_vk13) {
+      VkPhysicalDeviceShaderFloat16Int8Features oidn_float16_int8 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+      VkPhysicalDeviceVulkanMemoryModelFeatures oidn_memory_model = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+      VkPhysicalDeviceShaderIntegerDotProductFeatures oidn_int_dot = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+      VkPhysicalDeviceSubgroupSizeControlFeatures oidn_subgroup_size = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+#  ifdef VK_KHR_cooperative_matrix
+      VkPhysicalDeviceCooperativeMatrixFeaturesKHR oidn_coop_mat = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+      const bool has_coop_ext = device.supports_extension(
+          VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#  else
+      const bool has_coop_ext = false;
+#  endif
+      VkPhysicalDeviceFeatures2 oidn_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      oidn_query.pNext = &oidn_float16_int8;
+      oidn_float16_int8.pNext = &oidn_memory_model;
+      oidn_memory_model.pNext = &oidn_int_dot;
+      oidn_int_dot.pNext = &oidn_subgroup_size;
+#  ifdef VK_KHR_cooperative_matrix
+      oidn_subgroup_size.pNext = has_coop_ext ? &oidn_coop_mat : nullptr;
+#  else
+      oidn_subgroup_size.pNext = nullptr;
+#  endif
+      volk::vkGetPhysicalDeviceFeatures2(device.physical_device_get(), &oidn_query);
+#  ifdef VK_KHR_cooperative_matrix
+      extensions.oidn3_cooperative_matrix =
+          has_coop_ext && oidn_coop_mat.cooperativeMatrix && oidn_float16_int8.shaderInt8 &&
+          oidn_memory_model.vulkanMemoryModel && oidn_memory_model.vulkanMemoryModelDeviceScope &&
+          oidn_subgroup_size.subgroupSizeControl && oidn_subgroup_size.computeFullSubgroups;
+#  endif
+      extensions.oidn3_integer_dot_product = (oidn_int_dot.shaderIntegerDotProduct == VK_TRUE);
+      extensions.oidn3_shader_float16 = (oidn_float16_int8.shaderFloat16 == VK_TRUE);
+      extensions.oidn3_storage_image_write_without_format =
+          (device.physical_device_features_get().shaderStorageImageWriteWithoutFormat == VK_TRUE);
+    }
+  }
+#endif
+
   /* AMD GPUs don't support texture formats that use are aligned to 24 or 48 bits. */
   if (GPU_type_matches(GPU_DEVICE_ATI, GPU_OS_ANY, GPU_DRIVER_ANY) ||
       GPU_type_matches(GPU_DEVICE_APPLE, GPU_OS_MAC, GPU_DRIVER_ANY))

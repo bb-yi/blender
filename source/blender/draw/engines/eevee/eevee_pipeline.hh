@@ -1000,6 +1000,11 @@ class DeferredPipeline {
     return header_layer_count() >= GBUF_NPR_HEADER_LAYER_COUNT;
   }
 
+  bool has_npr_pass() const
+  {
+    return !opaque_layer_.npr_ps_.is_empty();
+  }
+
   /* Return the maximum amount of gbuffer layer needed. */
   int closure_layer_count() const
   {

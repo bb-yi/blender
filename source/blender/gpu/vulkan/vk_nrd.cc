@@ -103,14 +103,14 @@ static nrd::ReblurSettings make_reblur_settings(bool use_sh, int width, int heig
   settings.historyFixBasePixelStride = 2u * std::max(1u, uint32_t(7.0f * radius_scale + 0.5f));
   settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
   settings.fastHistoryClampingSigmaScale = 2.0f;
-  settings.diffusePrepassBlurRadius = 30.0f * radius_scale;
+  settings.diffusePrepassBlurRadius = 8.0f * radius_scale;
   settings.specularPrepassBlurRadius = 50.0f * radius_scale;
-  settings.minHitDistanceWeight = 0.05f;
-  settings.minBlurRadius = 0.5f * radius_scale;
-  settings.maxBlurRadius = 30.0f * radius_scale;
+  settings.minHitDistanceWeight = 0.02f;
+  settings.minBlurRadius = 0.0f;
+  settings.maxBlurRadius = 24.0f * radius_scale;
   /* Stock NRD 4.18 lobe angle; SH mode uses official NRD-Sample 1.333 factor. */
   settings.lobeAngleFraction = use_sh ? (0.15f * 1.333f) : 0.15f;
-  settings.planeDistanceSensitivity = 0.02f;
+  settings.planeDistanceSensitivity = 0.01f;
   settings.fireflySuppressorMinRelativeScale = 2.5f;
   /* Preserve packed surface, specular-only, and strand material IDs across spatial taps. */
   settings.minMaterialForDiffuse = 0.0f;
@@ -118,7 +118,7 @@ static nrd::ReblurSettings make_reblur_settings(bool use_sh, int width, int heig
   settings.enableAntiFirefly = true;
   settings.checkerboardMode = nrd::CheckerboardMode::OFF;
   settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
-  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
+  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.05f, 20.0f};
   return settings;
 }
 

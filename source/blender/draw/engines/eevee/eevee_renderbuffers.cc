@@ -238,8 +238,14 @@ int RenderBuffers::acquire(int2 extent)
   nrd_motion_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_output_tx.acquire_2d(pt_output_extent, color_format, usage_attachment_read_write);
   nrd_output_specular_tx.acquire_2d(nrd_only_extent, color_format, usage_attachment_read_write);
-  nrd_diffuse_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
-  nrd_specular_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
+  nrd_diffuse_sh1_tx.acquire_2d(
+      pt_reconstruct ? dlss_only_extent : sh_extent,
+      pt_reconstruct ? float_format : color_format,
+      usage_attachment_read_write);
+  nrd_specular_sh1_tx.acquire_2d(
+      pt_reconstruct ? dlss_only_extent : sh_extent,
+      pt_reconstruct ? float_format : color_format,
+      usage_attachment_read_write);
   nrd_output_diffuse_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
   nrd_output_specular_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
   nrd_validation_tx.acquire_2d(

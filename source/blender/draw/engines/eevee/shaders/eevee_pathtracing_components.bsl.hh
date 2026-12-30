@@ -245,6 +245,12 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   float best_weight = 0.0f;
   float4 weights = float4(0.0f);
   float2 direct_moment = float2(0.0f);
+  float3 d_peak0 = float3(0.0f), d_peak1 = float3(0.0f);
+  float d_peak0_w = 0.0f, d_peak1_w = 0.0f;
+  float d_peak0_l = -1.0f, d_peak1_l = -1.0f;
+  float3 s_peak0 = float3(0.0f), s_peak1 = float3(0.0f);
+  float s_peak0_w = 0.0f, s_peak1_w = 0.0f;
+  float s_peak0_l = -1.0f, s_peak1_l = -1.0f;
   /* Reconstruct noisy local lights over a small footprint. REBLUR and deterministic light
    * only need the bilinear footprint. Test the actual raster texel used by gbuf_unpack. */
   /* RR has no per-lobe output. Keep the larger footprint for its raw indirect samples. */
@@ -355,12 +361,74 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
         di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);
         si = pt_safe_linear_rgb(texelFetch(srt.specular_indirect_tx, p, 0).rgb);
       }
-      light.diffuse_indirect += di * diff_scale * iw;
-      light.specular_indirect += si * spec_scale * rw;
+      const float3 di_s = di * diff_scale;
+      const float3 si_s = si * spec_scale;
+      light.diffuse_indirect += di_s * iw;
+      light.specular_indirect += si_s * rw;
+      if (filter_indirect) {
+        const float dl = dot(di_s, float3(0.2126f, 0.7152f, 0.0722f));
+        if (dl > d_peak0_l) {
+          d_peak1 = d_peak0;
+          d_peak1_w = d_peak0_w;
+          d_peak1_l = d_peak0_l;
+          d_peak0 = di_s;
+          d_peak0_w = iw;
+          d_peak0_l = dl;
+        }
+        else if (dl > d_peak1_l) {
+          d_peak1 = di_s;
+          d_peak1_w = iw;
+          d_peak1_l = dl;
+        }
+        if (rw > 0.0f) {
+          const float sl = dot(si_s, float3(0.2126f, 0.7152f, 0.0722f));
+          if (sl > s_peak0_l) {
+            s_peak1 = s_peak0;
+            s_peak1_w = s_peak0_w;
+            s_peak1_l = s_peak0_l;
+            s_peak0 = si_s;
+            s_peak0_w = rw;
+            s_peak0_l = sl;
+          }
+          else if (sl > s_peak1_l) {
+            s_peak1 = si_s;
+            s_peak1_w = rw;
+            s_peak1_l = sl;
+          }
+        }
+      }
     }
     if (dw > best_weight) {
       motion = mv.xyz;
       best_weight = dw;
+    }
+  }
+  if (filter_indirect) {
+    const float d_rest_w = weights.y - d_peak0_w - d_peak1_w;
+    if (d_rest_w > 0.25f * weights.y && d_peak0_w > 0.0f) {
+      const float3 d_rest = max(
+          light.diffuse_indirect - d_peak0 * d_peak0_w - d_peak1 * d_peak1_w, float3(0.0f));
+      const float d_rest_l = dot(d_rest / d_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
+      const float d_cap = max(d_rest_l * 2.5f, 1e-4f);
+      if (d_peak0_l > d_cap) {
+        light.diffuse_indirect -= d_peak0 * (1.0f - d_cap / d_peak0_l) * d_peak0_w;
+      }
+      if (d_peak1_w > 0.0f && d_peak1_l > d_cap) {
+        light.diffuse_indirect -= d_peak1 * (1.0f - d_cap / d_peak1_l) * d_peak1_w;
+      }
+    }
+    const float s_rest_w = weights.w - s_peak0_w - s_peak1_w;
+    if (s_rest_w > 0.25f * weights.w && s_peak0_w > 0.0f) {
+      const float3 s_rest = max(
+          light.specular_indirect - s_peak0 * s_peak0_w - s_peak1 * s_peak1_w, float3(0.0f));
+      const float s_rest_l = dot(s_rest / s_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
+      const float s_cap = max(s_rest_l * 2.5f, 1e-4f);
+      if (s_peak0_l > s_cap) {
+        light.specular_indirect -= s_peak0 * (1.0f - s_cap / s_peak0_l) * s_peak0_w;
+      }
+      if (s_peak1_w > 0.0f && s_peak1_l > s_cap) {
+        light.specular_indirect -= s_peak1 * (1.0f - s_cap / s_peak1_l) * s_peak1_w;
+      }
     }
   }
   const float4 inv = 1.0f / max(weights, float4(1e-8f));

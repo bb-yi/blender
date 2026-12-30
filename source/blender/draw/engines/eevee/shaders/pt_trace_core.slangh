@@ -2207,7 +2207,7 @@ float pt_reblur_norm_hitdist(float hit_dist, float view_z, float roughness)
 {
   float r = saturate(roughness);
   float smc = (1.0f - exp2(-200.0f * r * r)) * sqrt(r);
-  float scale = (3.0f + abs(view_z) * 0.1f) * lerp(20.0f, 1.0f, smc);
+  float scale = (3.0f + abs(view_z) * 0.05f) * lerp(20.0f, 1.0f, smc);
   return saturate(hit_dist / max(scale, 1e-4f));
 }
 
@@ -2747,6 +2747,8 @@ struct PtDirectResult {
   float3 env_diff_dir;
   float3 env_spec_dir;
   float env_min_dist;
+  float blocker_min_dist;
+  float local_blocker_min_dist;
   float3 sun_direct;
   float3 sun_diff;
   float3 sun_spec;
@@ -3062,15 +3064,17 @@ void pt_accumulate_visibility(inout PtDirectResult res, float3 incident, float3 
   }
 }
 
-float3 pt_resampled_light_visibility(LightRecord light,
-                                     float3 hit_p,
-                                     float3 normal,
-                                     float3 wi,
-                                     float distance,
-                                     float eps,
-                                     bool allow_transparent,
-                                     uint2 source_segment = uint2(0xFFFFFFFFu))
+float3 pt_resampled_light_visibility_ex(LightRecord light,
+                                        float3 hit_p,
+                                        float3 normal,
+                                        float3 wi,
+                                        float distance,
+                                        float eps,
+                                        bool allow_transparent,
+                                        uint2 source_segment,
+                                        out float out_blocker_t)
 {
+  out_blocker_t = 1.0e20f;
   if (light.influence_shadow.z <= 0.5f) {
     return float3(1.0f);
   }
@@ -3086,8 +3090,22 @@ float3 pt_resampled_light_visibility(LightRecord light,
     }
     wi = to_sample / distance;
   }
-  return pt_trace_shadow_trans(hit_p + offset, wi, distance, eps, allow_transparent,
-                               light.excluded_shadow_sets, source_segment);
+  return pt_trace_shadow_trans_impl(hit_p + offset, wi, distance, eps, allow_transparent,
+                                    light.excluded_shadow_sets, source_segment, out_blocker_t);
+}
+
+float3 pt_resampled_light_visibility(LightRecord light,
+                                     float3 hit_p,
+                                     float3 normal,
+                                     float3 wi,
+                                     float distance,
+                                     float eps,
+                                     bool allow_transparent,
+                                     uint2 source_segment = uint2(0xFFFFFFFFu))
+{
+  float unused_blocker_t;
+  return pt_resampled_light_visibility_ex(
+      light, hit_p, normal, wi, distance, eps, allow_transparent, source_segment, unused_blocker_t);
 }
 
 PtDirectResult pt_eval_primary_direct(float3 hit_p,
@@ -3143,6 +3161,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
   res.env_diff_dir = float3(0.0f, 0.0f, 0.0f);
   res.env_spec_dir = float3(0.0f, 0.0f, 0.0f);
   res.env_min_dist = 1.0e20f;
+  res.blocker_min_dist = 1.0e20f;
+  res.local_blocker_min_dist = 1.0e20f;
   res.local_min_dist = 1.0e20f;
   res.has_sun = false;
   res.sun_dir = float3(0.0f, 0.0f, 1.0f);
@@ -3333,8 +3353,15 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
 
       float3 shadow_tr = float3(1.0f, 1.0f, 1.0f);
       if ((ltype != 1u || eval_sun_shadow) && cast_shadow) {
-        shadow_tr = pt_trace_shadow_trans(
-            hit_p + horizon * eps, wi, sdist, eps, true, l.excluded_shadow_sets, source_segment);
+        float blocker_t;
+        shadow_tr = pt_trace_shadow_trans_impl(
+            hit_p + horizon * eps, wi, sdist, eps, true, l.excluded_shadow_sets, source_segment,
+            blocker_t);
+        if (pt_max3(shadow_tr) < 0.5f && blocker_t < 1.0e19f && ltype != 1u &&
+            !(separate_delta_local && (ltype == 0u || ltype == 2u) && l.color_radius.w == 0.0f))
+        {
+          res.local_blocker_min_dist = min(res.local_blocker_min_dist, blocker_t);
+        }
         if (pt_max3(shadow_tr) <= 0.0f && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u && !eval_matte) {
           continue;
         }
@@ -3512,8 +3539,17 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
                            win_lid, win_wi, win_irrad, win_sdist, res.endpoint) &&
         (allow_mesh_light || win_lid < nlights) && dot(horizon, win_wi) > 0.0f) {
       LightRecord wl = light_buf[win_lid];
-      float3 str = pt_resampled_light_visibility(
-          wl, hit_p, horizon, win_wi, win_sdist, eps, true, source_segment);
+      float win_blocker_t;
+      float3 str = pt_resampled_light_visibility_ex(
+          wl, hit_p, horizon, win_wi, win_sdist, eps, true, source_segment, win_blocker_t);
+      if (pt_max3(str) < 0.5f && win_blocker_t < 1.0e19f) {
+        if (uint(wl.position_type.w) == 5u) {
+          res.blocker_min_dist = min(res.blocker_min_dist, win_blocker_t);
+        }
+        else {
+          res.local_blocker_min_dist = min(res.local_blocker_min_dist, win_blocker_t);
+        }
+      }
       if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
         float ndotl = max(dot(n, win_wi), 0.0f);
         float3 hv = pt_safe_normalize(win_wi + wo, n);
@@ -3667,8 +3703,13 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       }
       float ndotl = dot(n, env_wi);
       if (ndotl > 0.0f && dot(horizon, env_wi) > 0.0f) {
-        float3 str = pt_trace_shadow_trans(
-            hit_p + horizon * eps, env_wi, 1.0e20f, eps, true, uint2(0u), source_segment);
+        float env_blocker_t;
+        float3 str = pt_trace_shadow_trans_impl(
+            hit_p + horizon * eps, env_wi, 1.0e20f, eps, true, uint2(0u), source_segment,
+            env_blocker_t);
+        if (!sun && pt_max3(str) < 0.5f && env_blocker_t < 1.0e19f) {
+          res.blocker_min_dist = min(res.blocker_min_dist, env_blocker_t);
+        }
         if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
           float3 hv = pt_safe_normalize(env_wi + wo, n);
           float ndoth = saturate(dot(n, hv));
@@ -7193,6 +7234,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     out_motion_img[nrd_px] = float4(pt_safe_float2(sky_mv), pt_safe_float(sky_mv_z), 0.0f);
     out_shadow_img[nrd_px] = float4(pt_rr_sky_distance(dlss_rr_mode && abs(sky_vz) >= 1.0e9f));
+    if (dlss_rr_mode && (pt.vol_pad2 & PT_DATA_FLAG2_OIDN3_MODE) == 0u) {
+      out_diffuse_sh1_img[nrd_px] = float4(pt_rr_sky_distance(abs(sky_vz) >= 1.0e9f));
+      out_specular_sh1_img[nrd_px] = float4(0.0f);
+    }
     if (npr_components) {
       out_pt_npr_diffuse_direct_img[px] = float4(0.0f);
       out_pt_npr_specular_direct_img[px] = float4(0.0f);
@@ -7951,6 +7996,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
   d_res.env_diff_dir = float3(0.0f, 0.0f, 0.0f);
   d_res.env_spec_dir = float3(0.0f, 0.0f, 0.0f);
   d_res.env_min_dist = 1.0e20f;
+  d_res.blocker_min_dist = 1.0e20f;
+  d_res.local_blocker_min_dist = 1.0e20f;
   d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
   d_res.sun_diff = float3(0.0f);
   d_res.sun_spec = float3(0.0f);
@@ -8044,6 +8091,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
         d_res.sun_direct += light.sun_diff;
         d_res.local_min_dist = min(d_res.local_min_dist, light.local_min_dist);
         d_res.env_min_dist = min(d_res.env_min_dist, light.env_min_dist);
+        d_res.blocker_min_dist = min(d_res.blocker_min_dist, light.blocker_min_dist);
+        d_res.local_blocker_min_dist = min(d_res.local_blocker_min_dist, light.local_blocker_min_dist);
         d_res.shadowed += light.shadowed;
         d_res.unshadowed += light.unshadowed;
       }
@@ -8908,6 +8957,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
   /* Like direct light and emission, the split pass describes the surface before
    * the camera medium. Keep the attenuation along the reflected path. */
   const float3 npr_specular_indirect = pt_safe_rgb(indir_spec + npr_reflected);
+  const float3 npr_diffuse_indirect = psr_replaced ? float3(0.0f) : pt_safe_rgb(indir_diff);
   if (npr_components && shared_lighting && psr_replaced) {
     indir_diff = float3(0.0f);
     indir_spec = npr_specular_indirect;
@@ -9042,6 +9092,16 @@ void pt_trace_pixel(uint2 px, uint2 res)
         spec_sh_dir += d_res.local_spec_dir * local_vol_luma;
         spec_sh_w += max(pt_luma(nrd_local_spec), 0.0f);
       }
+    }
+  }
+
+  if (!psr_replaced && !is_shadow_catcher) {
+    float shadow_hd = d_res.blocker_min_dist;
+    if (fold_local_into_nrd || dlss_rr_mode) {
+      shadow_hd = min(shadow_hd, d_res.local_blocker_min_dist);
+    }
+    if (shadow_hd < 1.0e19f) {
+      diff_hitdist = (diff_hitdist > 0.0f) ? min(diff_hitdist, shadow_hd) : shadow_hd;
     }
   }
 
@@ -9364,6 +9424,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (sun_receiver) {
       visibility = sun_penumbra >= 1.0e5f ? 1.0f : 0.0f;
     }
+    const float3 npr_diff_ind_out =
+        psr_replaced ?
+            float3(0.0f) :
+            (is_shadow_catcher ? indir_diff : pt_safe_rgb(npr_diffuse_indirect * fg_alpha_tr));
     if (sub_accum) {
       out_pt_npr_diffuse_direct_img[px] = lerp(
           out_pt_npr_diffuse_direct_img[px],
@@ -9377,7 +9441,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       if (!shared_lighting) {
         out_pt_npr_diffuse_indirect_img[px] = float4(
             lerp(out_pt_npr_diffuse_indirect_img[px].rgb,
-                 pt_clamp_fp16_preserving_hue(psr_replaced ? float3(0.0f) : indir_diff),
+                 pt_clamp_fp16_preserving_hue(npr_diff_ind_out),
                  sub_w),
             1.0f);
         out_pt_npr_specular_indirect_img[px] = float4(
@@ -9394,7 +9458,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                                   sun_receiver ? 1.0f : 0.0f);
       if (!shared_lighting) {
         out_pt_npr_diffuse_indirect_img[px] = float4(
-            pt_clamp_fp16_preserving_hue(psr_replaced ? float3(0.0f) : indir_diff), 1.0f);
+            pt_clamp_fp16_preserving_hue(npr_diff_ind_out), 1.0f);
         out_pt_npr_specular_indirect_img[px] = float4(
             pt_clamp_fp16_preserving_hue(is_shadow_catcher ? indir_spec : npr_specular_indirect), 1.0f);
       }
@@ -9446,6 +9510,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float merged_hd = (prev_hd > 0.0f && safe_hd > 0.0f) ? min(prev_hd, safe_hd) :
                                                              max(prev_hd, safe_hd);
       out_shadow_img[nrd_px] = float4(merged_hd);
+      if ((pt.vol_pad2 & PT_DATA_FLAG2_OIDN3_MODE) == 0u) {
+        float prev_dhd = out_diffuse_sh1_img[nrd_px].x;
+        float safe_dhd = (diff_hitdist > 0.0f) ? clamp(diff_hitdist, 0.0f, 65504.0f) : 0.0f;
+        float merged_dhd = (prev_dhd > 0.0f && safe_dhd > 0.0f) ? min(prev_dhd, safe_dhd) :
+                                                                  max(prev_dhd, safe_dhd);
+        out_diffuse_sh1_img[nrd_px] = float4(merged_dhd);
+      }
     }
     else {
       const float3 diff_in = pt_clamp_fp16_preserving_hue(
@@ -9525,6 +9596,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
     out_motion_img[nrd_px] = float4(guide_mv_px, guide_mv_z, 0.0f);
     /* 未发镜面射线传 0.0f（紧贴表面 MV），击中天空的高光射线传 65504.0f 对齐主天空 */
     out_shadow_img[nrd_px] = float4(pt_rr_hit_distance(spec_hitdist, spec_traced, spec_missed_env));
+    if (!oidn3_mode) {
+      const float safe_diff_hd = (diff_hitdist > 0.0f) ? clamp(diff_hitdist, 0.0f, 65504.0f) : 0.0f;
+      out_diffuse_sh1_img[nrd_px] = float4(safe_diff_hd);
+      const float mv_len = length(guide_mv_px);
+      const float rr_resp =
+          (is_disoccluded && mv_len > 0.5f) ? 0.85f :
+          ((hist_frames_est < 1.5f && mv_len > 1.0f) ? 0.5f : 0.0f);
+      out_specular_sh1_img[nrd_px] = float4(rr_resp);
+    }
   }
   else {
     const float3 diff_in = pt_clamp_fp16_preserving_hue(

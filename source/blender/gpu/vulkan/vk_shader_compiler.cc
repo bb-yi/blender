@@ -709,6 +709,13 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
   {
     do_optimize = false;
   }
+  /* WORKAROUND: Performance-optimized SPIR-V for the ray-query G-Buffer unpack compute shader
+   * miscompiles transparent-peel and foreground-alpha ray-query loops on NVIDIA Vulkan drivers,
+   * causing raster-rejected pixels to fall through to sky. Keep it unoptimized (hashed under
+   * `:unoptimized-v1` in vk-spirv-cache). */
+  if (stage == shaderc_compute_shader && shader.name_get() == "eevee_pathtracing_gbuf_unpack") {
+    do_optimize = false;
+  }
 
   /* Keep performance optimization enabled up to 1 MiB for dynamic material shaders and static
    * compute shaders (e.g. eevee_volume_scatter_with_hwrt, which drops from 7.3s to 1.2s PSO).

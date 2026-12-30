@@ -9,6 +9,7 @@
 #  include <array>
 #  include <atomic>
 #  include <cstdio>
+#  include <cstdlib>
 #  include <deque>
 #  include <list>
 #  include <memory>
@@ -34,9 +35,13 @@ void oidn3_shutdown() {}
 namespace {
 
 struct View {
-  VkImage image;
-  VkImageView view;
-  VkFormat format;
+  VkImage image = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  bool operator==(const View &other) const
+  {
+    return image == other.image && view == other.view && format == other.format;
+  }
 };
 
 constexpr int slot_count = 8;
@@ -44,27 +49,24 @@ constexpr const char *names[slot_count] = {
     "color", "depth", "diffuseAlbedo", "specularAlbedo", "normal", "roughness", "motion", "output"};
 constexpr int channels[slot_count] = {3, 1, 3, 3, 3, 1, 3, 3};
 
-/* The SDK caches descriptor sets on the texture wrappers. Keep the wrappers through execution,
- * not just until the render graph releases its recorded node. */
-struct Frameset {
-  uint64_t timeline;
-  OIDNTexture textures[slot_count] = {};
-  ~Frameset()
-  {
-    for (OIDNTexture texture : textures) {
-      if (texture) {
-        oidn3_api()->oidnReleaseTexture(texture);
-      }
-    }
-  }
+/* The SDK caches descriptor sets on the texture wrappers. Keep retired wrappers alive until
+ * the recording timeline that last used them has finished executing. */
+struct RetiredTexture {
+  uint64_t timeline = 0;
+  OIDNTexture texture = nullptr;
 };
+
+/* Share one OIDNDevice across viewport states and resizes to avoid recompiling shaders. */
+OIDNDevice g_oidn_device = nullptr;
+bool g_oidn_device_failed = false;
 
 struct State {
   const void *key;
   std::array<int, 4> size;
-  OIDNDevice device = nullptr;
   OIDNFilter filter = nullptr;
-  std::deque<Frameset> pending;
+  View cached_views[slot_count] = {};
+  OIDNTexture cached_textures[slot_count] = {};
+  std::deque<RetiredTexture> retired;
   std::atomic<bool> failed = false;
 
   State(const void *id, const std::array<int, 4> &dims) : key(id), size(dims) {}
@@ -74,16 +76,26 @@ struct State {
     if (filter) {
       api->oidnReleaseFilter(filter);
     }
-    pending.clear();
-    if (device) {
-      api->oidnReleaseDevice(device);
+    for (OIDNTexture &texture : cached_textures) {
+      if (texture) {
+        api->oidnReleaseTexture(texture);
+        texture = nullptr;
+      }
     }
+    for (RetiredTexture &entry : retired) {
+      if (entry.texture) {
+        api->oidnReleaseTexture(entry.texture);
+      }
+    }
+    retired.clear();
   }
 
   bool healthy(const char *stage)
   {
     const char *message = nullptr;
-    if (oidn3_api()->oidnGetDeviceError(device, &message) != OIDN_ERROR_NONE) {
+    if (!g_oidn_device ||
+        oidn3_api()->oidnGetDeviceError(g_oidn_device, &message) != OIDN_ERROR_NONE)
+    {
       fprintf(stderr, "[PT_OIDN3] %s failed: %s\n", stage, message ? message : "unknown");
       failed.store(true);
       return false;
@@ -114,36 +126,106 @@ static bool execute(VkCommandBuffer cmd, const Frame &frame)
   }
   const OIDN3API *api = oidn3_api();
   const std::scoped_lock lock(vk.queue_mutex_get());
-  while (!s.pending.empty() && s.pending.front().timeline <= completed) {
-    s.pending.pop_front();
+  while (!s.retired.empty() && s.retired.front().timeline <= completed) {
+    if (s.retired.front().texture) {
+      api->oidnReleaseTexture(s.retired.front().texture);
+    }
+    s.retired.pop_front();
   }
-  if (!s.device) {
-    s.device = api->oidnNewVulkanDevice(vk.instance_get(), vk.physical_device_get(),
-                                        vk.vk_handle(), vk.queue_get(), vk.queue_family_get());
-    if (!s.healthy("create device") || !s.device) {
+  if (!g_oidn_device) {
+    if (g_oidn_device_failed) {
+      s.failed.store(true);
       return false;
     }
-    /* Do not advertise optional physical-device features that GHOST did not enable. */
-    api->oidnCommitDevice(s.device);
+    g_oidn_device = api->oidnNewVulkanDevice(vk.instance_get(), vk.physical_device_get(),
+                                             vk.vk_handle(), vk.queue_get(), vk.queue_family_get());
+    if (!g_oidn_device || !s.healthy("create device")) {
+      if (g_oidn_device) {
+        api->oidnReleaseDevice(g_oidn_device);
+        g_oidn_device = nullptr;
+      }
+      g_oidn_device_failed = true;
+      s.failed.store(true);
+      return false;
+    }
+    const VKExtensions &ext = vk.extensions_get();
+    const bool enable_coop = ext.oidn3_cooperative_matrix;
+    const bool enable_int_dot = ext.oidn3_integer_dot_product;
+    const bool enable_fp16 = ext.oidn3_shader_float16;
+    const char *fp16_in_env = std::getenv("EEVEE_PT_OIDN3_FP16_INPUT");
+    const bool enable_fp16_input = enable_fp16 &&
+                                   !(fp16_in_env != nullptr && std::atoi(fp16_in_env) == 0);
+    const char *fast_env = std::getenv("EEVEE_PT_OIDN3_FAST_MODE");
+    const bool enable_fast_mode = enable_coop && enable_fp16 &&
+                                  !(fast_env != nullptr && std::atoi(fast_env) == 0);
+    if (enable_coop) {
+      api->oidnSetDeviceBool(g_oidn_device, "vulkanCooperativeMatrix", true);
+    }
+    if (enable_int_dot) {
+      api->oidnSetDeviceBool(g_oidn_device, "vulkanIntegerDotProduct", true);
+    }
+    if (enable_fp16) {
+      api->oidnSetDeviceBool(g_oidn_device, "vulkanShaderFloat16", true);
+      if (enable_fp16_input) {
+        api->oidnSetDeviceBool(g_oidn_device, "vulkanFloat16Input", true);
+      }
+    }
+    if (ext.oidn3_storage_image_write_without_format) {
+      api->oidnSetDeviceBool(g_oidn_device, "vulkanStorageImageWriteWithoutFormat", true);
+    }
+    if (enable_fast_mode) {
+      api->oidnSetDeviceBool(g_oidn_device, "vulkanFastMode", true);
+    }
+    int temporal_scale = 100;
+    if (const char *scale_env = std::getenv("EEVEE_PT_OIDN3_TEMPORAL_SCALE")) {
+      temporal_scale = std::clamp(std::atoi(scale_env), 50, 100);
+      api->oidnSetDeviceInt(g_oidn_device, "vulkanTemporalScale", temporal_scale);
+    }
+    api->oidnCommitDevice(g_oidn_device);
     if (!s.healthy("commit device")) {
+      api->oidnReleaseDevice(g_oidn_device);
+      g_oidn_device = nullptr;
+      g_oidn_device_failed = true;
+      s.failed.store(true);
       return false;
     }
-    s.filter = api->oidnNewFilter(s.device, "RTViewportTemporalDenoiseUpscale");
+    if (std::getenv("EEVEE_PT_DEBUG_RESET") != nullptr) {
+      printf("PTDBG OIDN3 device coopmat=%d intdot=%d fp16=%d fp16_in=%d fast=%d "
+             "storage_wo_fmt=%d scale=%d\n",
+             int(enable_coop),
+             int(enable_int_dot),
+             int(enable_fp16),
+             int(enable_fp16_input),
+             int(enable_fast_mode),
+             int(ext.oidn3_storage_image_write_without_format),
+             temporal_scale);
+      fflush(stdout);
+    }
+  }
+  if (!s.filter) {
+    s.filter = api->oidnNewFilter(g_oidn_device, "RTViewportTemporalDenoiseUpscale");
     if (!s.healthy("new filter") || !s.filter) {
       return false;
     }
   }
-  Frameset &resources = s.pending.emplace_back();
-  resources.timeline = vk.recording_timeline();
+  const uint64_t recording_tl = vk.recording_timeline();
   for (int i = 0; i < slot_count; ++i) {
     const View &v = frame.views[i];
+    if (s.cached_textures[i] != nullptr && s.cached_views[i] == v) {
+      continue;
+    }
+    if (s.cached_textures[i] != nullptr) {
+      s.retired.push_back({recording_tl, s.cached_textures[i]});
+      s.cached_textures[i] = nullptr;
+    }
     const int offset = i == slot_count - 1 ? 2 : 0;
     OIDNTexture tex = api->oidnNewSharedTextureFromVulkan(
-        s.device, v.view, v.image, int(v.format), s.size[offset], s.size[offset + 1], channels[i]);
-    resources.textures[i] = tex;
+        g_oidn_device, v.view, v.image, int(v.format), s.size[offset], s.size[offset + 1], channels[i]);
     if (!s.healthy(names[i]) || !tex) {
       return false;
     }
+    s.cached_textures[i] = tex;
+    s.cached_views[i] = v;
     api->oidnSetFilterTexture(s.filter, names[i], tex, 0, 0, 0, 0);
   }
   api->oidnSetFilterFloat2(s.filter, "jitterOffset", frame.jitter[0], frame.jitter[1]);
@@ -321,6 +403,11 @@ void oidn3_destroy_viewport(const void *id)
 void oidn3_shutdown()
 {
   states.clear();
+  if (g_oidn_device) {
+    oidn3_api()->oidnReleaseDevice(g_oidn_device);
+    g_oidn_device = nullptr;
+  }
+  g_oidn_device_failed = false;
 }
 #endif
 

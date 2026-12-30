@@ -121,11 +121,15 @@ struct DlssPayload {
   bool reset;
   bool auto_exp = true;
   float pre_exposure = 1.0f;
-  bool has_spec_hitt;
+  bool has_spec_hitt = false;
+  bool has_diff_hitt = false;
+  bool has_resp_mask = false;
+  int resp_mode = 0;
   bool has_matrices = false;
   float world_to_view[16] = {};
   float view_to_clip[16] = {};
-  NVSDK_NGX_Resource_VK color, depth, diff_alb, spec_alb, norm_rough, motion, spec_hitt, output;
+  NVSDK_NGX_Resource_VK color, depth, diff_alb, spec_alb, norm_rough, motion, spec_hitt, diff_hitt,
+      resp_mask, output;
 };
 
 /* NGX runs when the graph is recorded, after the caller has queued the composite.
@@ -271,6 +275,20 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
       if (p->has_spec_hitt) {
         params->Set(NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance,
                     const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_hitt));
+      }
+      if (p->has_diff_hitt) {
+        params->Set(NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance,
+                    const_cast<NVSDK_NGX_Resource_VK *>(&p->diff_hitt));
+      }
+      if (p->has_resp_mask) {
+        const char *mask_param = NVSDK_NGX_Parameter_DLSSD_ResponsivityMask;
+        if (p->resp_mode == 2) {
+          mask_param = NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask;
+        }
+        else if (p->resp_mode == 3) {
+          mask_param = NVSDK_NGX_Parameter_DLSS_DisocclusionMask;
+        }
+        params->Set(mask_param, const_cast<NVSDK_NGX_Resource_VK *>(&p->resp_mask));
       }
       if (p->has_matrices) {
         std::memcpy(w2v_fixed, p->world_to_view, sizeof(w2v_fixed));
@@ -476,6 +494,19 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   if (p->has_spec_hitt) {
     p->spec_hitt = wrap_vk_tex(input.specular_hit_distance, false);
   }
+  const char *diff_hd_env = std::getenv("EEVEE_PT_DLSS_DIFF_HITDIST");
+  const bool use_diff_hd = !(diff_hd_env != nullptr && std::atoi(diff_hd_env) == 0);
+  p->has_diff_hitt = use_diff_hd && (input.diffuse_hit_distance != nullptr);
+  if (p->has_diff_hitt) {
+    p->diff_hitt = wrap_vk_tex(input.diffuse_hit_distance, false);
+  }
+  const char *resp_env = std::getenv("EEVEE_PT_DLSS_RESP_MODE");
+  const int resp_mode = (resp_env != nullptr) ? std::atoi(resp_env) : 1;
+  p->resp_mode = resp_mode;
+  p->has_resp_mask = (resp_mode > 0 && resp_mode <= 3) && (input.responsivity_mask != nullptr);
+  if (p->has_resp_mask) {
+    p->resp_mask = wrap_vk_tex(input.responsivity_mask, false);
+  }
   p->output = wrap_vk_tex(input.output, true);
 
   render_graph::VKResourceAccessInfo access_info;
@@ -494,8 +525,14 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   add_img(input.specular_albedo, false);
   add_img(input.normal_roughness, false);
   add_img(input.motion, false);
-  if (input.specular_hit_distance != nullptr) {
+  if (p->has_spec_hitt) {
     add_img(input.specular_hit_distance, false);
+  }
+  if (p->has_diff_hitt) {
+    add_img(input.diffuse_hit_distance, false);
+  }
+  if (p->has_resp_mask) {
+    add_img(input.responsivity_mask, false);
   }
   add_img(input.output, true);
 

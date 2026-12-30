@@ -12,6 +12,8 @@ struct DlssRrInput {
   Texture *normal_roughness = nullptr;
   Texture *motion = nullptr;
   Texture *specular_hit_distance = nullptr;
+  Texture *diffuse_hit_distance = nullptr;
+  Texture *responsivity_mask = nullptr;
   Texture *output = nullptr;
   int trace_width = 0;
   int trace_height = 0;

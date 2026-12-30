@@ -544,9 +544,6 @@ class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
         sub = col.column()
         sub.active = (props.pathtracing_preset != 'REFERENCE')
         sub.prop(props, "pathtracing_realtime_1spp")
-        checkerboard = sub.row()
-        checkerboard.enabled = False
-        checkerboard.prop(props, "pathtracing_use_checkerboard")
 
 
 class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):

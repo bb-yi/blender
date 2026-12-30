@@ -171,6 +171,7 @@ bool VolumeModule::use_raster_volume() const
   return !inst_.path_tracing.enabled() || inst_.pipelines.forward.has_surface_draws() ||
          inst_.pipelines.deferred.has_refraction_layers() ||
          inst_.pipelines.deferred.has_npr_payload() ||
+         inst_.pipelines.deferred.has_npr_pass() ||
          (inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
 }
 

@@ -10368,6 +10368,8 @@ void PathTracingModule::render(draw::View &view,
       }
       else {
         dlss_in.specular_hit_distance = inst_.render_buffers.nrd_shadow_tx;
+        dlss_in.diffuse_hit_distance = inst_.render_buffers.nrd_diffuse_sh1_tx;
+        dlss_in.responsivity_mask = inst_.render_buffers.nrd_specular_sh1_tx;
         const char *jsign_env = std::getenv("EEVEE_PT_DLSS_JITTER_SIGN");
         const float jsign = (jsign_env != nullptr) ?
                                 ((std::atoi(jsign_env) < 0) ? -1.0f : 1.0f) :

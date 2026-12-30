@@ -403,9 +403,17 @@ struct GHOST_InstanceVK {
   bool create_instance(uint32_t vulkan_api_version)
   {
 #ifdef WITH_OIDN3_VULKAN
-    /* The denoiser uses SPIR-V 1.5 and core buffer device addresses. This declares the
-     * application target. Devices below 1.2 can still run without the denoiser. */
-    vulkan_api_version = std::max(vulkan_api_version, VK_API_VERSION_1_2);
+  /* OIDN 3 optional Vulkan accelerators (cooperative matrix, integer dot product,
+   * FP16 input, fast mode) require Vulkan 1.3. Probe loader version first so older
+   * Vulkan 1.2 loaders still initialize cleanly. */
+  uint32_t loader_version = VK_API_VERSION_1_2;
+  if (volk::vkEnumerateInstanceVersion != nullptr) {
+    volk::vkEnumerateInstanceVersion(&loader_version);
+  }
+  const uint32_t oidn_target_api = (loader_version >= VK_API_VERSION_1_3) ?
+                                       VK_API_VERSION_1_3 :
+                                       VK_API_VERSION_1_2;
+  vulkan_api_version = std::max(vulkan_api_version, oidn_target_api);
 #endif
     VkApplicationInfo vk_application_info = {VK_STRUCTURE_TYPE_APPLICATION_INFO,
                                              nullptr,
@@ -629,6 +637,75 @@ struct GHOST_InstanceVK {
     if (!use_hardware_raytracing) {
       device.extensions.disable(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
     }
+#endif
+
+#ifdef WITH_OIDN3_VULKAN
+    VkPhysicalDeviceShaderFloat16Int8Features oidn_float16_int8 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDeviceVulkanMemoryModelFeatures oidn_memory_model = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures oidn_int_dot = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    VkPhysicalDeviceSubgroupSizeControlFeatures oidn_subgroup_size = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+#  ifdef VK_KHR_cooperative_matrix
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR oidn_coop_mat = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+#  endif
+    bool oidn_has_vk13 = false;
+    bool oidn_enable_coop_mat = false;
+    bool oidn_enable_int_dot = false;
+    bool oidn_enable_float16 = false;
+    {
+      uint32_t loader_version = VK_API_VERSION_1_2;
+      if (volk::vkEnumerateInstanceVersion != nullptr) {
+        volk::vkEnumerateInstanceVersion(&loader_version);
+      }
+      oidn_has_vk13 = (loader_version >= VK_API_VERSION_1_3) &&
+                      (device.properties.properties.apiVersion >= VK_API_VERSION_1_3);
+    }
+    if (oidn_has_vk13) {
+      VkPhysicalDeviceFeatures2 oidn_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      oidn_query.pNext = &oidn_float16_int8;
+      oidn_float16_int8.pNext = &oidn_memory_model;
+      oidn_memory_model.pNext = &oidn_int_dot;
+      oidn_int_dot.pNext = &oidn_subgroup_size;
+#  ifdef VK_KHR_cooperative_matrix
+      const bool has_coop_ext = device.extensions.is_enabled(
+          VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+      oidn_subgroup_size.pNext = has_coop_ext ? &oidn_coop_mat : nullptr;
+#  else
+      const bool has_coop_ext = false;
+      oidn_subgroup_size.pNext = nullptr;
+#  endif
+      volk::vkGetPhysicalDeviceFeatures2(device.vk_physical_device, &oidn_query);
+      oidn_float16_int8.pNext = nullptr;
+      oidn_memory_model.pNext = nullptr;
+      oidn_int_dot.pNext = nullptr;
+      oidn_subgroup_size.pNext = nullptr;
+#  ifdef VK_KHR_cooperative_matrix
+      oidn_coop_mat.pNext = nullptr;
+      oidn_enable_coop_mat = has_coop_ext && oidn_coop_mat.cooperativeMatrix &&
+                             oidn_float16_int8.shaderInt8 &&
+                             oidn_memory_model.vulkanMemoryModel &&
+                             oidn_memory_model.vulkanMemoryModelDeviceScope &&
+                             oidn_subgroup_size.subgroupSizeControl &&
+                             oidn_subgroup_size.computeFullSubgroups;
+      if (has_coop_ext && !oidn_enable_coop_mat) {
+        device.extensions.disable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+      }
+#  endif
+      oidn_enable_int_dot = (oidn_int_dot.shaderIntegerDotProduct == VK_TRUE);
+      oidn_enable_float16 = (oidn_float16_int8.shaderFloat16 == VK_TRUE);
+    }
+    else {
+#  ifdef VK_KHR_cooperative_matrix
+      device.extensions.disable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#  endif
+    }
+#endif
+
+#ifdef _WIN32
 
     /* Intel 7th to 10th Gen Processor iGPUs show a black screen at application startup when using
      * VK_EXT_vertex_input_dynamic_state. The used driver version for these iGPUs is 101.2xxx or
@@ -682,6 +759,11 @@ struct GHOST_InstanceVK {
       device_features.shaderStorageImageReadWithoutFormat = VK_TRUE;
       device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     }
+#ifdef WITH_OIDN3_VULKAN
+    if (oidn_has_vk13 && device.features.features.shaderStorageImageWriteWithoutFormat) {
+      device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    }
+#endif
 
     VkDeviceCreateInfo device_create_info = {};
     device_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -947,6 +1029,33 @@ struct GHOST_InstanceVK {
         ser_ext_query.pNext = nullptr;
         feature_struct_ptr.push_back(&ser_ext_query);
       }
+    }
+#endif
+
+#ifdef WITH_OIDN3_VULKAN
+    if (oidn_enable_float16 || oidn_enable_coop_mat) {
+      oidn_float16_int8.shaderFloat16 = oidn_enable_float16 ? VK_TRUE : VK_FALSE;
+      oidn_float16_int8.shaderInt8 = oidn_enable_coop_mat ? VK_TRUE : VK_FALSE;
+      feature_struct_ptr.push_back(&oidn_float16_int8);
+    }
+    if (oidn_enable_coop_mat) {
+      oidn_memory_model.vulkanMemoryModel = VK_TRUE;
+      oidn_memory_model.vulkanMemoryModelDeviceScope = VK_TRUE;
+      oidn_memory_model.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+      feature_struct_ptr.push_back(&oidn_memory_model);
+
+      oidn_subgroup_size.subgroupSizeControl = VK_TRUE;
+      oidn_subgroup_size.computeFullSubgroups = VK_TRUE;
+      feature_struct_ptr.push_back(&oidn_subgroup_size);
+#  ifdef VK_KHR_cooperative_matrix
+      oidn_coop_mat.cooperativeMatrix = VK_TRUE;
+      oidn_coop_mat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+      feature_struct_ptr.push_back(&oidn_coop_mat);
+#  endif
+    }
+    if (oidn_enable_int_dot) {
+      oidn_int_dot.shaderIntegerDotProduct = VK_TRUE;
+      feature_struct_ptr.push_back(&oidn_int_dot);
     }
 #endif
 
@@ -2272,6 +2381,11 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append("VK_EXT_ray_tracing_invocation_reorder");
     optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+#ifdef WITH_OIDN3_VULKAN
+#  ifdef VK_KHR_cooperative_matrix
+    optional_device_extensions.append(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#  endif
+#endif
 
     if (!instance_vk.select_physical_device(preferred_device_, required_device_extensions)) {
       return GHOST_kFailure;
