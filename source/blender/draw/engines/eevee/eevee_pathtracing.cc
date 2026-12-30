@@ -4549,23 +4549,30 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref, const int instance_i
       const uint recalc = inst_.get_recalc_flags(ob_ref);
       if (inst_.is_viewport()) {
         /* Interactive light-shader edits in the viewport do not alter CPU LightRecord fields.
-         * Reset history on explicit shading edits, but only decay SHaRC during playback so
-         * animated light shaders do not wipe NRD/DLSS-RR and SHaRC every frame. */
-        if (!inst_.is_playback && (recalc & ID_RECALC_SHADING) != 0u) {
+         * Reset history on explicit shading/parameter/nodetree edits, but only decay SHaRC
+         * during playback so animated light shaders do not wipe NRD/DLSS-RR and SHaRC. */
+        constexpr uint kLightShaderEditFlags = ID_RECALC_SHADING | ID_RECALC_PARAMETERS |
+                                               ID_RECALC_NTREE_OUTPUT;
+        if (!inst_.is_playback && (recalc & kLightShaderEditFlags) != 0u) {
           lighting_reset_pending_ = true;
           sharc_reset_pending_ = true;
         }
         else if (history_.nrd_session_started &&
-                 (recalc & (ID_RECALC_SHADING | ID_RECALC_ANIMATION)) != 0u)
+                 (recalc & (kLightShaderEditFlags | ID_RECALC_ANIMATION)) != 0u)
         {
           sharc_decay_pending_ = true;
         }
       }
-      else if (history_.nrd_session_started && inst_.lights.has_time_dependent_light_shaders()) {
+      else if (history_.nrd_session_started) {
         /* Consecutive F12 animation frames recreate/re-sync Instance with ID_RECALC_ALL; never
-         * hard-reset denoiser/SHaRC history from recalc flags. Decay SHaRC only when light
-         * shaders actually depend on scene time. */
-        sharc_decay_pending_ = true;
+         * hard-reset denoiser/SHaRC history from recalc flags. Decay SHaRC when light shaders
+         * depend on scene time or carry animation data (keyframes/drivers). */
+        const bool has_animated_light_shader = inst_.lights.has_time_dependent_light_shaders() ||
+                                               (light->nodetree != nullptr &&
+                                                light->nodetree->adt != nullptr);
+        if (has_animated_light_shader) {
+          sharc_decay_pending_ = true;
+        }
       }
     }
   }

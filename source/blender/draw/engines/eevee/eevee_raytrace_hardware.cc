@@ -163,6 +163,8 @@ void RayTraceModule::resolve_hardware_material_demand()
    * shadow maps are disabled under PT and VOLUME_SCATTER_WITH_HWRT is the only
    * shadow path for those froxels. */
   const bool needs_raster_volume_shadows =
+      use_raytracing_ && !inst_.camera.is_panoramic() &&
+      GPU_viewport_hardware_raytracing_support() &&
       inst_.volume.will_enable() && inst_.volume.use_raster_volume() &&
       (inst_.world.has_volume_scatter() || inst_.pipelines.volume.has_scatter());
   if (inst_.path_tracing.enabled() && !has_forward_hardware_shadows_ &&
