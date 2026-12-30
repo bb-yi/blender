@@ -360,6 +360,23 @@ void Instance::init(const int2 &output_res,
   motion_blur.init();
   main_view.init();
   light_probes.init();
+  const bool has_probes = DEG_id_type_any_exists(depsgraph, ID_LP);
+  if (is_image_render) {
+    /* Capture variants are selected before object sync. Include the data of hidden instance
+     * prototypes without expanding their duplicates or relying on the previous viewport sync. */
+    planar_probes.update_probes_ = false;
+    sphere_probes.update_probes_next_sample_ = false;
+    if (has_probes) {
+      DEG_foreach_ID(depsgraph, [&](ID *id) {
+        if (id->id_type() == ID_LP) {
+          const blender::LightProbe *probe = DEG_get_evaluated(depsgraph,
+                                                               id_cast<blender::LightProbe *>(id));
+          planar_probes.update_probes_ |= probe->type == LIGHTPROBE_TYPE_PLANE;
+          sphere_probes.update_probes_next_sample_ |= probe->type == LIGHTPROBE_TYPE_SPHERE;
+        }
+      });
+    }
+  }
   planar_probes.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
@@ -411,16 +428,21 @@ void Instance::init(const int2 &output_res,
 
   ShaderGroups shader_request = DEFERRED_GBUFFER_SHADERS | FILM_SHADERS | HIZ_SHADERS;
   SET_FLAG_FROM_TEST(shader_request, !pt_mode, DEFERRED_LIGHTING_SHADERS);
+  /* Match ShadowModule::end_sync(). A strict hardware request never uses native shadow maps,
+   * even if the selected backend cannot satisfy it. The screen filter reads the pass instead. */
   SET_FLAG_FROM_TEST(
       shader_request,
-      !pt_mode && ((scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 || rbuf_passes.shadow_id >= 0),
+      !pt_mode && (scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0 &&
+          !raytracing.hardware_shadows_requested(),
       SHADOW_SHADERS);
   SET_FLAG_FROM_TEST(
-      shader_request,
-      !pt_mode || needs_lightprobe_sphere_passes() || path_tracing.uses_world_capture(),
-      SPHERE_PROBE_SHADERS);
-  SET_FLAG_FROM_TEST(
-      shader_request, !pt_mode || DEG_id_type_any_exists(depsgraph, ID_LP), VOLUME_PROBE_SHADERS);
+      shader_request, !pt_mode && rbuf_passes.shadow_id >= 0, SHADOW_FILTER_SHADERS);
+  /* World selection can run without a local sphere capture. Keep its compute shaders warm. */
+  SET_FLAG_FROM_TEST(shader_request,
+                     !pt_mode || (is_image_render && has_probes) ||
+                         needs_lightprobe_sphere_passes() || path_tracing.uses_world_capture(),
+                     SPHERE_PROBE_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, !pt_mode || has_probes, VOLUME_PROBE_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, !pt_mode, LIGHT_CULLING_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, need_film_raster, FILM_RASTER_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, is_panoramic, FILM_PANORAMIC_SHADERS);
@@ -443,7 +465,6 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, scene->eevee.filter_graph != nullptr, FILTER_GRAPH_SHADERS);
 
   const bool use_probe_hwrt_shadows = raytracing.use_hardware_shadows();
-  const bool use_deferred_light_hwrt_shadows = raytracing.use_hardware_shadows() && !pt_mode;
   loaded_shaders = ShaderGroups::NONE;
   loaded_shaders |= shaders.static_shaders_load_async(shader_request, use_probe_hwrt_shadows);
   if (pt_mode) {
@@ -453,26 +474,6 @@ void Instance::init(const int2 &output_res,
                                                         use_probe_hwrt_shadows);
   }
   loaded_shaders |= materials.default_materials_load_async();
-
-  const bool request_deferred_lighting =
-      (shader_request & DEFERRED_LIGHTING_SHADERS) != ShaderGroups::NONE;
-  if (is_image_render && request_deferred_lighting) {
-    /* Ensure all deferred shaders have been compiled to kick-start asynchronous specialization. */
-    loaded_shaders |= shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS,
-                                                        use_probe_hwrt_shadows);
-  }
-
-  if (request_deferred_lighting && (loaded_shaders & DEFERRED_LIGHTING_SHADERS)) {
-    bool ready = shaders.request_specializations(
-        is_image_render,
-        render_buffers.data.shadow_id,
-        shadows.get_data().ray_count,
-        shadows.get_data().step_count,
-        DeferredLayer::do_split_direct_indirect_radiance(*this),
-        DeferredLayer::do_merge_direct_indirect_eval(*this),
-        use_deferred_light_hwrt_shadows);
-    SET_FLAG_FROM_TEST(loaded_shaders, ready, DEFERRED_LIGHTING_SHADERS);
-  }
 
   if (is_image_render) {
     loaded_shaders |= shaders.static_shaders_wait_ready(shader_request, use_probe_hwrt_shadows);
@@ -536,6 +537,9 @@ bool Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   motion_blur.init();
   main_view.init();
   light_probes.init();
+  const bool has_probes = DEG_id_type_any_exists(depsgraph, ID_LP);
+  planar_probes.update_probes_ = has_probes;
+  sphere_probes.update_probes_next_sample_ = has_probes;
   planar_probes.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
@@ -545,6 +549,7 @@ bool Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
 
   needed_shaders = IRRADIANCE_BAKE_SHADERS | LIGHT_CULLING_SHADERS | SHADOW_SHADERS |
                    SURFEL_SHADERS;
+  SET_FLAG_FROM_TEST(needed_shaders, render_buffers.data.shadow_id >= 0, SHADOW_FILTER_SHADERS);
   shaders.static_shaders_load_async(needed_shaders);
   loaded_shaders = shaders.static_shaders_wait_ready(needed_shaders);
   if (shaders.static_shaders_has_failed(needed_shaders)) {
@@ -1152,6 +1157,34 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
                                 BLI_time_now_seconds() - readback_start_time);
   };
 
+  Vector<gpu::Texture *> textures;
+  Vector<RenderPass *> passes;
+  const auto read_batch = [&](const TelemetryPassReadbackType type) {
+    if (textures.is_empty()) {
+      return;
+    }
+    const double start = record_readbacks ? BLI_time_now_seconds() : 0.0;
+    Array<float *> results(textures.size());
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+    GPU_texture_read_batch(textures, results);
+    if (record_readbacks) {
+      /* Record a single timing scope while keeping all pass names and output sizes. */
+      double elapsed = BLI_time_now_seconds() - start;
+      for (const RenderPass *rp : passes) {
+        telemetry.pass_readback_add(
+            type, rp->name, rp->rectx, rp->recty, rp->channels, elapsed, passes.size() > 1);
+        elapsed = 0.0;
+      }
+    }
+    BLI_mutex_lock(&render->update_render_passes_mutex);
+    for (const int i : passes.index_range()) {
+      RE_pass_set_buffer_data(passes[i], results[i]);
+    }
+    BLI_mutex_unlock(&render->update_render_passes_mutex);
+    textures.clear();
+    passes.clear();
+  };
+
   for (auto i : IndexRange(EEVEE_RENDER_PASS_MAX_BIT + 1)) {
     eViewLayerEEVEEPassType pass_type = eViewLayerEEVEEPassType(pass_bits & (1 << i));
     if (pass_type == 0) {
@@ -1163,6 +1196,15 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
       RenderPass *rp = RE_pass_find_by_name(
           render_layer, pass_names[pass_offset].c_str(), view_name);
       if (!rp) {
+        continue;
+      }
+      /* Combined owns the geometry-line composite and DLSS completion. RGB passes
+       * require a separate packing step. Only group direct texture reads. */
+      if (pass_type != EEVEE_RENDER_PASS_COMBINED && !Film::pass_is_float3(pass_type)) {
+        if (gpu::Texture *texture = film.get_pass_texture(pass_type, pass_offset)) {
+          textures.append(texture);
+          passes.append(rp);
+        }
         continue;
       }
       const double readback_start_time = record_readbacks ? BLI_time_now_seconds() : 0.0;
@@ -1184,6 +1226,8 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     }
   }
 
+  read_batch(TelemetryPassReadbackType::RenderPass);
+
   if (view_layer->eevee.use_pass_geometry_line) {
     if (RenderPass *pass = RE_pass_find_by_name(render_layer, "Geometry Line", view_name)) {
       const double start = record_readbacks ? BLI_time_now_seconds() : 0.0;
@@ -1196,7 +1240,7 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     }
   }
 
-  /* AOVs. */
+  /* AOVs share the same producer. Collect the layer views before synchronizing the GPU. */
   for (ViewLayerAOV &aov : view_layer->aovs) {
     if ((aov.flag & AOV_CONFLICT) != 0) {
       continue;
@@ -1205,20 +1249,12 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
     if (!rp) {
       continue;
     }
-    const double readback_start_time = record_readbacks ? BLI_time_now_seconds() : 0.0;
-    float *result = film.read_aov(&aov);
-
-    if (result) {
-      record_readback(TelemetryPassReadbackType::AOV, aov.name, rp, readback_start_time);
-      BLI_mutex_lock(&render->update_render_passes_mutex);
-      /* WORKAROUND: We use texture read to avoid using a frame-buffer to get the render result.
-       * However, on some implementation, we need a buffer with a few extra bytes for the read to
-       * happen correctly (see #GLTexture::read()). So we need a custom memory allocation. */
-      /* Avoid #memcpy(), replace the pointer directly. */
-      RE_pass_set_buffer_data(rp, result);
-      BLI_mutex_unlock(&render->update_render_passes_mutex);
+    if (gpu::Texture *texture = film.get_aov_texture(&aov)) {
+      textures.append(texture);
+      passes.append(rp);
     }
   }
+  read_batch(TelemetryPassReadbackType::AOV);
 
   /* Render Texture snapshots are exported directly, without main-camera post effects. */
   for (const SceneRenderTexture *render_texture =

@@ -818,12 +818,6 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
     writes.append(w);
   }
 
-  constexpr uint64_t kDefaultTraceRwMask = (1ULL << 6u) | (1ULL << 7u) | (1ULL << 9u) |
-                                             (1ULL << 13u) | (1ULL << 15u) | (1ULL << 32u) |
-                                             (1ULL << 49u) | (1ULL << 50u) | (1ULL << 51u) |
-                                             (1ULL << 52u) | (1ULL << 53u) | (1ULL << 55u);
-  const uint64_t rw_mask = (b.rw_ssbo_binding_mask != 0) ? b.rw_ssbo_binding_mask :
-                                                           kDefaultTraceRwMask;
   Vector<VkDescriptorBufferInfo> ssbo_infos(b.ssbos.size());
   for (int i = 0; i < b.ssbos.size(); i++) {
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -855,7 +849,7 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
       vk_ssbo->ensure_allocated();
       ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
       VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
-      if (w.dstBinding < 64u && (rw_mask & (1ULL << w.dstBinding)) != 0) {
+      if (w.dstBinding < 64u && (b.rw_ssbo_binding_mask & (1ULL << w.dstBinding)) != 0) {
         access |= VK_ACCESS_SHADER_WRITE_BIT;
       }
       access_info.buffers.append({vk_ssbo->resource(), access});

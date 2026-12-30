@@ -931,8 +931,6 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        SHADOW_PAGE_FREE,
                                        SHADOW_PAGE_MASK,
                                        SHADOW_PAGE_DILATE,
-                                       SHADOW_MASK_FILTER,
-                                       SHADOW_MASK_FILTER_LAYERED,
                                        SHADOW_TILEMAP_AMEND,
                                        SHADOW_TILEMAP_BOUNDS,
                                        SHADOW_TILEMAP_BOUNDS_STABILIZE,
@@ -946,6 +944,10 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        SHADOW_TILEMAP_TAG_USAGE_TRANSPARENT,
                                        SHADOW_VIEW_VISIBILITY};
     request(SHADOW_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {SHADOW_MASK_FILTER, SHADOW_MASK_FILTER_LAYERED};
+    request(SHADOW_FILTER_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {SHADOW_NODE_CACHE_RESOLVE,
@@ -1009,6 +1011,8 @@ bool ShaderModule::static_shaders_has_failed(const ShaderGroups request_bits)
 }
 
 bool ShaderModule::request_specializations(bool block_until_ready,
+                                           int closure_count,
+                                           bool has_transmission,
                                            int render_buffers_shadow_id,
                                            int shadow_ray_count,
                                            int shadow_ray_step_count,
@@ -1016,61 +1020,56 @@ bool ShaderModule::request_specializations(bool block_until_ready,
                                            bool use_lightprobe_eval,
                                            bool use_hardware_rt_shadows)
 {
+  BLI_assert(closure_count >= 1 && closure_count <= 3);
   std::lock_guard lock(mutex_);
+  const auto key = [&](bool use_transmission) {
+    return SpecializationsKey(render_buffers_shadow_id,
+                              shadow_ray_count,
+                              shadow_ray_step_count,
+                              use_split_indirect,
+                              use_lightprobe_eval,
+                              use_hardware_rt_shadows,
+                              use_transmission);
+  };
 
-  Vector<AsyncSpecializationHandle> &handles = specialization_handles_.lookup_or_add_cb(
-      {render_buffers_shadow_id,
-       shadow_ray_count,
-       shadow_ray_step_count,
-       use_split_indirect,
-       use_lightprobe_eval,
-       use_hardware_rt_shadows},
-      [&]() {
-        Vector<AsyncSpecializationHandle> handles;
-        const auto pipeline = GPU_backend_get_type() == GPU_BACKEND_VULKAN ?
-                                  deferred_pipeline_state(DEFERRED_LIGHT_SINGLE) :
-                                  nullptr;
-        gpu::Shader *shaders[3];
-        for (int i : IndexRange(3)) {
-          shaders[i] = static_shader_get(eShaderType(DEFERRED_LIGHT_SINGLE + i));
-          if (shaders[i] == nullptr) {
-            return handles;
-          }
-        }
-
-        for (gpu::Shader *shader : shaders) {
-          ShaderSpecialization specialization;
-          specialization.shader = shader;
-          specialization.graphics_pipeline = pipeline;
-          gpu::shader::SpecializationConstants &constants = specialization.constants;
-          constants = GPU_shader_get_default_constant_state(shader);
-
-          auto set_value = [&](const char *name, auto value) {
-            constants.set_value(GPU_shader_get_constant(shader, name), value);
-          };
-
-          for (bool use_transmission : {false, true}) {
-            set_value("render_pass_shadow_id", render_buffers_shadow_id);
-            set_value("use_split_indirect", use_split_indirect);
-            set_value("use_lightprobe_eval", use_lightprobe_eval);
-            set_value("use_transmission", use_transmission);
-            set_value("use_hardware_rt_shadows", use_hardware_rt_shadows);
-            set_value("shadow_ray_count", shadow_ray_count);
-            set_value("shadow_ray_step_count", shadow_ray_step_count);
-            handles.append(GPU_shader_async_specialization(specialization));
-          }
-        }
-
-        return handles;
-      });
-
-  if (handles.is_empty()) {
-    return false;
+  /* Each layer draws a prefix of the single/double/triple variants. Grow each prefix only
+   * when needed, including when a later sync replaces a fallback material. */
+  const IndexRange variants(1 + int(has_transmission));
+  std::shared_ptr<const gpu::shader::PipelineState> pipeline;
+  for (const int variant : variants) {
+    const bool use_transmission = variant != 0;
+    auto &handles = specialization_handles_.lookup_or_add_default(key(use_transmission));
+    while (handles.size() < closure_count) {
+      gpu::Shader *shader = static_shader_get(eShaderType(DEFERRED_LIGHT_SINGLE + handles.size()));
+      if (!shader) {
+        return false;
+      }
+      if (!pipeline && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+        pipeline = deferred_pipeline_state(DEFERRED_LIGHT_SINGLE);
+      }
+      ShaderSpecialization specialization{shader, GPU_shader_get_default_constant_state(shader),
+                                          pipeline};
+      auto set_value = [&](const char *name, auto value) {
+        specialization.constants.set_value(GPU_shader_get_constant(shader, name), value);
+      };
+      set_value("render_pass_shadow_id", render_buffers_shadow_id);
+      set_value("use_split_indirect", use_split_indirect);
+      set_value("use_lightprobe_eval", use_lightprobe_eval);
+      set_value("use_transmission", use_transmission);
+      set_value("use_hardware_rt_shadows", use_hardware_rt_shadows);
+      set_value("shadow_ray_count", shadow_ray_count);
+      set_value("shadow_ray_step_count", shadow_ray_step_count);
+      handles.append(GPU_shader_async_specialization(specialization));
+    }
   }
 
+  /* Queue the whole layer before waiting. Other views may have requested a longer prefix. */
   bool is_ready = true;
-  for (AsyncSpecializationHandle &handle : handles) {
-    is_ready &= GPU_shader_async_specialization_is_ready(handle, block_until_ready);
+  for (const int variant : variants) {
+    auto &handles = specialization_handles_.lookup(key(variant != 0));
+    for (AsyncSpecializationHandle &handle : handles.as_mutable_span().take_front(closure_count)) {
+      is_ready &= GPU_shader_async_specialization_is_ready(handle, block_until_ready);
+    }
   }
 
   return is_ready;
@@ -4773,8 +4772,15 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
       !outline_shell && use_outline && (probe_capture == MAT_PROBE_NONE) &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_DEFERRED_NPR, MAT_PIPE_FORWARD) &&
       (has_outline_control || clears_outline_output);
-  const char blend_flags = outline_shell ? (blender_mat->blend_flag | MA_BL_TRANSPARENT_SHADOW) :
-                                           blender_mat->blend_flag;
+  char blend_flags = blender_mat->blend_flag;
+  /* Only shadow passes consume these options. Hardware visibility and draw state are
+   * derived from the original material, independently of the surface program. */
+  if (pipeline_type != MAT_PIPE_SHADOW) {
+    blend_flags &= ~(MA_BL_TRANSPARENT_SHADOW | MA_BL_CULL_BACKFACE_SHADOW);
+  }
+  else if (outline_shell) {
+    blend_flags |= MA_BL_TRANSPARENT_SHADOW;
+  }
   uint64_t shader_uuid = shader_uuid_from_material_type(
       pipeline_type,
       geometry_type,

@@ -10,6 +10,7 @@ bypass the SPIR-V disk cache and force compilation; ordinary repeated runs cover
 """
 
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -68,6 +69,24 @@ def render_probe(kind, directory):
             assert min(rgb) > 0.01, f"{kind} frame {frame}: unlit or shader-error pixel {rgb}"
         finally:
             bpy.data.images.remove(image)
+    scene.eevee.use_performance_profiler = True
+    scene.eevee.use_performance_profiler_stage_list = True
+
+    def material_requests():
+        # A cold shader queue can add another sync. Compare the settled render for each graph.
+        for _ in range(2):
+            assert bpy.ops.render.render() == {"FINISHED"}
+        report = scene.eevee.performance_profiler_render_report
+        match = re.search(r"Total requests=(\d+)", report)
+        assert match, report
+        return int(match[1])
+
+    capture = material_requests()
+    bpy.data.objects.remove(probe, do_unlink=True)
+    empty = material_requests()
+    bpy.ops.object.lightprobe_add(type="VOLUME")
+    volume = material_requests()
+    assert capture > empty == volume, (kind, capture, empty, volume)
     print("PROBE_ANIMATION_PASS", kind, flush=True)
 
 

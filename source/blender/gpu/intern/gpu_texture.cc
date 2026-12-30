@@ -21,6 +21,10 @@
 #include "gpu_shader_private.hh"
 #include "gpu_texture_private.hh"
 
+#ifdef WITH_VULKAN_BACKEND
+#  include "vk_texture.hh"
+#endif
+
 namespace blender {
 
 namespace gpu {
@@ -595,6 +599,25 @@ void GPU_texture_read(Texture *texture, eGPUDataFormat data_format, int mip_leve
       "The host-read usage flag must be specified up-front. Only textures which require data "
       "reads should be flagged, allowing the backend to make certain optimizations.");
   texture->read(mip_level, data_format, dst);
+}
+
+void GPU_texture_read_batch(Span<Texture *> textures, MutableSpan<float *> results)
+{
+  BLI_assert(textures.size() == results.size());
+#ifdef WITH_VULKAN_BACKEND
+  if (textures.size() > 1 && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    for (const int i : textures.index_range()) {
+      BLI_assert(GPU_texture_usage(textures[i]) & GPU_TEXTURE_USAGE_HOST_READ);
+      const size_t size = textures[i]->read_size_get(0, GPU_DATA_FLOAT);
+      results[i] = static_cast<float *>(MEM_new_uninitialized(size, __func__));
+    }
+    VKTexture::read_batch(textures, results);
+    return;
+  }
+#endif
+  for (const int i : textures.index_range()) {
+    results[i] = static_cast<float *>(GPU_texture_read(textures[i], GPU_DATA_FLOAT, 0));
+  }
 }
 
 size_t Texture::read_size_get(int mip, eGPUDataFormat format) const

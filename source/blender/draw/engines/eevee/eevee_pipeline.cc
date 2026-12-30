@@ -2232,6 +2232,7 @@ void DeferredLayer::begin_sync(bool refraction_layer)
   has_npr_aov_access_ = false;
   has_npr_refraction_ = false;
   needs_raster_alpha_ = false;
+  emission_only_ = true;
   local_images_.clear();
   local_plans_.clear();
   surface_layer_count_ = 0;
@@ -2521,7 +2522,22 @@ void DeferredLayer::end_sync(bool is_first_pass,
     eval_light_ps_.init();
     combine_ps_.init();
     if (!inst_.path_tracing.enabled()) {
-      {
+      /* GBUF_UNLIT stores emission directly in Combined. Keep classification and combine
+       * for depth, normals and auxiliary outputs. The shadow pass itself needs Eval.Light. */
+      const bool skip_lighting = emission_only_ && closure_bits_ == CLOSURE_EMISSION &&
+                                 is_first_pass && is_last_pass && !next_layer_has_transmission &&
+                                 this == &inst_.pipelines.deferred.opaque_layer_ &&
+                                 rbuf_data.shadow_id == -1 && !use_split_radiance_ &&
+                                 !use_feedback_output_ && !has_stencil_ && !has_outline_ &&
+                                 !has_principled_npr_v2_ && !has_surface_diffusion_ &&
+                                 !use_depth_offset_lighting_data_ && !has_screen_displace_ &&
+                                 local_images_.is_empty() && npr_ps_.is_empty() &&
+                                 world_surface_prepass_ps_.is_empty() && !composite_decals_ &&
+                                 !inst_.decals.has_final_color_draws() &&
+                                 !inst_.pipelines.forward.has_surface_draws() &&
+                                 !inst_.render_textures.has_enabled() && !inst_.is_baking() &&
+                                 !inst_.is_dlss_guide_render;
+      if (!skip_lighting) {
         PassSimple &pass = eval_light_ps_;
 
         /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
@@ -2550,6 +2566,29 @@ void DeferredLayer::end_sync(bool is_first_pass,
           const bool use_split_indirect = do_split_direct_indirect_radiance(inst_) ||
                                           use_npr_radiance;
           const bool use_lightprobe_eval = do_merge_direct_indirect_eval(inst_);
+          const int light_closure_count = min_ii(3, closure_count_);
+          const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
+          /* Decals and NPR can change the required variants until layer sync. A ready layer
+           * must not mark a pending layer ready. Light baking uses its own shader set. */
+          /* Final rendering repeats this sync after pending materials resolve. Queue the
+           * visible prefix now and only block on the actual layer used for drawing. */
+          const bool resync = inst_.is_image_render && !inst_.is_viewport() &&
+                              (inst_.materials.queued_shaders_count > 0 ||
+                               inst_.materials.queued_textures_count > 0);
+          if (!inst_.is_baking() && light_closure_count > 0 &&
+              !inst_.shaders.request_specializations(inst_.is_image_render && !resync,
+                                                     light_closure_count,
+                                                     use_transmission,
+                                                     rbuf_data.shadow_id,
+                                                     shadow_scene.ray_count,
+                                                     shadow_scene.step_count,
+                                                     use_split_indirect,
+                                                     use_lightprobe_eval,
+                                                     inst_.raytracing.use_hardware_shadows()) &&
+              !resync)
+          {
+            inst_.loaded_shaders &= ~DEFERRED_LIGHTING_SHADERS;
+          }
           PassSimple::Sub &sub = pass.sub("Eval.Light");
           /* Stencil rejects pixels without GBuffer data. Do not also depth-test this fullscreen pass:
            * materials that write gl_FragDepth can move the prepass depth outside the fullscreen
@@ -2560,7 +2599,6 @@ void DeferredLayer::end_sync(bool is_first_pass,
           sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
           sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
           sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
-          const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
           auto set_specialization_constants =
               [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
                 sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
@@ -2575,7 +2613,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
           /* Submit the more costly ones first to avoid long tail in occupancy.
            * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
 
-          for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
+          for (int i = light_closure_count - 1; i >= 0; i--) {
             gpu::Shader *sh = inst_.shaders.static_shader_get(
                 eShaderType(DEFERRED_LIGHT_SINGLE + i));
             set_specialization_constants(sub, sh, false);
@@ -2713,8 +2751,11 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat,
   eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
   const bool depth_only = !draw_state.color_write && draw_state.depth_write;
   if (depth_only) {
+    emission_only_ = false;
     return nullptr;
   }
+  /* Test the original bits before the synthetic emission used for empty closures. */
+  emission_only_ &= closure_bits == CLOSURE_EMISSION && !draw_state.is_outline_shell;
   if (closure_bits == eClosureBits(0)) {
     /* Fix the case where there is no active closure in the shader.
      * In this case we force the evaluation of emission to avoid disabling the entire layer by
@@ -2737,6 +2778,20 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat,
   const bool needs_front_light_shader = material_needs_front_light_shader_resources(gpumat,
                                                                                    closure_bits);
   const bool uses_hybrid_pipeline = material_uses_hybrid_pipeline(gpumat);
+  if (emission_only_) {
+    emission_only_ = !uses_hybrid_pipeline && !needs_front_light_shader &&
+                     !material_needs_lightprobe_resources(gpumat) &&
+                     !GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST) &&
+                     !GPU_material_flag_get(gpumat, GPU_MATFLAG_GLSL_SHADOW_ACCESS) &&
+                     !GPU_material_has_node_shadow_cache(gpumat) &&
+                     !GPU_material_has_depth_offset_output(gpumat);
+    for (const int channel : IndexRange(GPU_GBUFFER_OUTPUT_COUNT)) {
+      if (GPU_material_has_gbuffer_output(gpumat, eGPUMaterialGBufferOutput(channel))) {
+        emission_only_ = false;
+        break;
+      }
+    }
+  }
   if (needs_front_light_shader) {
     inst_.lights.tag_front_light_shader_needed();
   }
@@ -3097,7 +3152,7 @@ gpu::Texture *DeferredLayer::render(View &main_view,
     indirect_result_ = inst_.raytracing.alloc_dummy(rt_buffer);
   }
 
-  {
+  if (!eval_light_ps_.is_empty()) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainDeferredEvalLight);
     GPU_framebuffer_bind(combined_fb);
     inst_.manager->submit(eval_light_ps_, render_view);

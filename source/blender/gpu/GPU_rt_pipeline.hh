@@ -44,9 +44,10 @@ struct RTDispatchBindings {
     size_t size_in_bytes = 0;
   };
   Vector<RTInlineBuffer, 4> inline_ssbos;
-  /* Explicit bitmask of VkDescriptorSet binding numbers written by the shader.
-   * 0 selects the default PT trace-pass RW binding mask. */
-  uint64_t rw_ssbo_binding_mask = 0;
+  /* Writable descriptor bindings for PT tracing. An explicit zero means read-only SSBOs. */
+  uint64_t rw_ssbo_binding_mask = (1ULL << 6u) | (1ULL << 7u) | (1ULL << 9u) | (1ULL << 13u) |
+                                  (1ULL << 15u) | (1ULL << 32u) | (1ULL << 49u) | (1ULL << 50u) |
+                                  (1ULL << 51u) | (1ULL << 52u) | (1ULL << 53u) | (1ULL << 55u);
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t depth = 1;

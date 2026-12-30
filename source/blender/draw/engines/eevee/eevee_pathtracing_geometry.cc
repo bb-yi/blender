@@ -203,6 +203,7 @@ bool PathTracingModule::sync_acceleration_structure()
   base_tlas_instances_ = tlas_instances_;
   base_instance_meshes_ = instance_meshes_;
   has_shell_instances_ = false;
+  shell_sync_id_ = 0;
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("PTDBG tlas=%s instances=%d unique_geometry=%d upload_triangles=%d\n",
            rebuild ? "build" : (update ? "update" : "reuse"),
@@ -218,8 +219,8 @@ void PathTracingModule::sync_shadow_shells()
   if (!enabled_ && !scene_only_) {
     return;
   }
-  /* prepare_shadow_shell_batches writes positions once per scene sync. Other samples
-   * use the same geometry and instance data, including when the last shell was removed. */
+  /* Shell positions are generated once per hardware scene sync. Reuse the matching
+   * TLAS and buffers across samples, including when there are no shell casters. */
   const uint64_t generation = inst_.sync.hardware_raytrace_sync_generation();
   if (shell_sync_id_ == generation) {
     return;

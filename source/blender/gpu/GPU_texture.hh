@@ -19,6 +19,7 @@
 #include "BLI_bit_span.hh"
 #include "BLI_enum_flags.hh"
 #include "BLI_index_range.hh"
+#include "BLI_span.hh"
 
 #include "GPU_format.hh"
 
@@ -1077,6 +1078,9 @@ void *GPU_texture_read(gpu::Texture *texture, eGPUDataFormat data_format, int mi
  * Read the content of a \a mip_level from a \a texture into user-provided memory buffer \a dst.
  */
 void GPU_texture_read(gpu::Texture *texture, eGPUDataFormat data_format, int mip_level, void *dst);
+
+/** Read mip zero as floats, in input order. Each result is owned like #GPU_texture_read. */
+void GPU_texture_read_batch(Span<gpu::Texture *> textures, MutableSpan<float *> results);
 
 /**
  * Calculate memory size in bytes needed to read a \a mip_level from a \a texture.

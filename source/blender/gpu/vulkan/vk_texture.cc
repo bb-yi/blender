@@ -6,6 +6,8 @@
  * \ingroup gpu
  */
 
+#include <deque>
+
 #include "GPU_capabilities.hh"
 
 /* vk_common needs to be included first to ensure win32 vulkan API is fully initialized, before
@@ -26,6 +28,7 @@
 #include "vk_vertex_buffer.hh"
 
 #include "BKE_global.hh"
+#include "CLG_log.h"
 
 namespace blender::gpu {
 
@@ -382,8 +385,62 @@ void VKTexture::swizzle_set(const char swizzle_mask[4])
   memcpy(swizzle_, swizzle_mask, 4);
 }
 
+struct VKTexture::ReadbackBatch {
+  struct Transfer {
+    VKBuffer staging;
+    void *dst;
+    size_t samples;
+    eGPUDataFormat format;
+    TextureFormat host_format;
+    TextureFormat storage_format;
+  };
+
+  /* VKBuffer cannot be moved once the copy has been recorded. */
+  std::deque<Transfer> transfers;
+  size_t pending_bytes = 0;
+
+  void flush()
+  {
+    if (transfers.empty()) {
+      return;
+    }
+    const TimelineValue timeline = VKContext::get()->flush_render_graph(
+        RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH |
+        RenderGraphFlushFlags::WAIT_FOR_COMPLETION);
+    for (Transfer &transfer : transfers) {
+      if (timeline == 0) {
+        memset(transfer.dst,
+               0,
+               transfer.samples * to_bytesize(transfer.host_format, transfer.format));
+        continue;
+      }
+      transfer.staging.invalidate_mapped_memory();
+      convert_device_to_host(transfer.dst,
+                             transfer.staging.mapped_memory_get(),
+                             transfer.samples,
+                             transfer.format,
+                             transfer.host_format,
+                             transfer.storage_format);
+    }
+    transfers.clear();
+    pending_bytes = 0;
+  }
+};
+
 void VKTexture::read_sub(
     int mip, eGPUDataFormat format, const int region[6], const IndexRange layers, void *r_data)
+{
+  ReadbackBatch batch;
+  enqueue_read_sub(batch, mip, format, region, layers, r_data);
+  batch.flush();
+}
+
+void VKTexture::enqueue_read_sub(ReadbackBatch &batch,
+                                 int mip,
+                                 eGPUDataFormat format,
+                                 const int region[6],
+                                 const IndexRange layers,
+                                 void *r_data)
 {
   const int3 offset = int3(region[0], region[1], region[2]);
   const int3 extent = int3(region[3] - region[0], region[4] - region[1], region[5] - region[2]);
@@ -453,29 +510,63 @@ void VKTexture::read_sub(
   }
 
   /* Create and schedule transfer regions. */
-  Array<VKBuffer> staging_buffers(transfer_regions.size());
   VKContext &context = *VKContext::get();
-  context.rendering_end();
-  for (int index : transfer_regions.index_range()) {
-    const TransferRegion &transfer_region = transfer_regions[index];
-    VKBuffer &staging_buffer = staging_buffers[index];
-    size_t sample_len = transfer_region.sample_count();
-    size_t device_memory_size = sample_len * to_bytesize(device_format_);
-    staging_buffer.create(device_memory_size,
-                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                          /* Although we are only reading, we need to set the host access random
-                           * bit to improve the performance on AMD GPUs. */
-                          VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-                              VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                          0.2f,
-                          false,
-                          "VKTexture::read_sub");
+  for (const TransferRegion &transfer_region : transfer_regions) {
+    const size_t sample_len = transfer_region.sample_count();
+    const size_t device_memory_size = sample_len * sample_bytesize;
+    /* Bound the extra staging memory. A single large transfer still uses the normal
+     * region splitting above. Never split a small image just to fill the batch. */
+    constexpr size_t batch_limit = 128 * 1024 * 1024;
+    if (batch.pending_bytes + device_memory_size > batch_limit) {
+      batch.flush();
+    }
+    const size_t data_offset = full_transfer_region.result_offset(transfer_region.offset,
+                                                                  transfer_region.layers.start()) *
+                               host_sample_bytesize;
+    void *dst = static_cast<uint8_t *>(r_data) + data_offset;
+    /* Under memory pressure release earlier transfers and retry this region on its own. */
+    ReadbackBatch::Transfer *transfer = nullptr;
+    while (!VKBackend::get().device.submission_failed()) {
+      if (batch.transfers.empty()) {
+        context.rendering_end();
+      }
+      VKBuffer &staging = batch.transfers.emplace_back().staging;
+      if (staging.create(device_memory_size,
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                         /* Random host access improves read performance on AMD GPUs. */
+                         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                             VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                         0.2f,
+                         false,
+                         "VKTexture::read_sub"))
+      {
+        transfer = &batch.transfers.back();
+        break;
+      }
+      batch.transfers.pop_back();
+      if (batch.transfers.empty()) {
+        static CLG_LogRef log = {"gpu.vulkan"};
+        CLOG_ERROR(&log, "Failed to allocate %zu bytes for texture readback", device_memory_size);
+        break;
+      }
+      batch.flush();
+    }
+    if (!transfer) {
+      memset(dst, 0, sample_len * host_sample_bytesize);
+      continue;
+    }
+    transfer->dst = dst;
+    transfer->samples = sample_len;
+    transfer->format = format;
+    transfer->host_format = format_;
+    transfer->storage_format = data_storage_format;
+    batch.pending_bytes += device_memory_size;
 
     render_graph::VKCopyImageToBufferNode::CreateInfo copy_image_to_buffer = {};
     render_graph::VKCopyImageToBufferNode::Data &node_data = copy_image_to_buffer.node_data;
     node_data.src_image = vk_image_handle();
-    node_data.dst_buffer = staging_buffer.resource();
+    node_data.dst_buffer = transfer->staging.resource();
     node_data.region.imageOffset.x = transfer_region.offset.x;
     node_data.region.imageOffset.y = transfer_region.offset.y;
     node_data.region.imageOffset.z = transfer_region.offset.z;
@@ -493,36 +584,26 @@ void VKTexture::read_sub(
 
     context.render_graph().add_node(copy_image_to_buffer);
   }
-
-  /* Submit and wait for the transfers to be completed. */
-  const TimelineValue timeline = context.flush_render_graph(
-      RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH |
-      RenderGraphFlushFlags::WAIT_FOR_COMPLETION);
-  if (timeline == 0) {
-    memset(r_data, 0, full_transfer_region.sample_count() * to_bytesize(format_, format));
-    return;
-  }
-
-  /* Convert the data to r_data. */
-  for (int index : transfer_regions.index_range()) {
-    const TransferRegion &transfer_region = transfer_regions[index];
-    VKBuffer &staging_buffer = staging_buffers[index];
-    size_t sample_len = transfer_region.sample_count();
-
-    size_t data_offset = full_transfer_region.result_offset(transfer_region.offset,
-                                                            transfer_region.layers.start()) *
-                         host_sample_bytesize;
-    staging_buffer.invalidate_mapped_memory();
-    convert_device_to_host(static_cast<void *>(static_cast<uint8_t *>(r_data) + data_offset),
-                           staging_buffer.mapped_memory_get(),
-                           sample_len,
-                           format,
-                           format_,
-                           data_storage_format);
-  }
 }
 
 void VKTexture::read(int mip, eGPUDataFormat format, void *data)
+{
+  ReadbackBatch batch;
+  enqueue_read(batch, mip, format, data);
+  batch.flush();
+}
+
+void VKTexture::read_batch(Span<Texture *> textures, MutableSpan<float *> results)
+{
+  ReadbackBatch batch;
+  for (const int i : textures.index_range()) {
+    auto *texture = static_cast<VKTexture *>(textures[i]);
+    texture->enqueue_read(batch, 0, GPU_DATA_FLOAT, results[i]);
+  }
+  batch.flush();
+}
+
+void VKTexture::enqueue_read(ReadbackBatch &batch, int mip, eGPUDataFormat format, void *data)
 {
   BLI_assert(!(format_flag_ & GPU_FORMAT_COMPRESSED));
 
@@ -546,7 +627,7 @@ void VKTexture::read(int mip, eGPUDataFormat format, void *data)
   }
 
   int region[6] = {0, 0, 0, mip_size[0], mip_size[1], mip_size[2]};
-  read_sub(mip, format, region, IndexRange(layer_count()), data);
+  enqueue_read_sub(batch, mip, format, region, IndexRange(layer_count()), data);
 }
 
 void VKTexture::update_sub(int mip,

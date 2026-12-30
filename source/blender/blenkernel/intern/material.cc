@@ -2351,9 +2351,15 @@ void BKE_material_eval(Depsgraph *depsgraph, Material *material)
   const bool profile = DEG_material_eval_profile_enabled(depsgraph);
   const double start = profile ? BLI_time_now_seconds() : 0.0;
   int reason = material->gpumaterial.is_empty() ? 13 : 1;
-  if (DEG_get_mode(depsgraph) == DAG_EVAL_VIEWPORT && !material->gpumaterial.is_empty()) {
+  /* A render sequence keeps its evaluated materials between frames. Only the time-only
+   * path validates the animation state across all passes. Interactive edits must remain
+   * viewport-only, in particular when render callbacks tag other dependencies. */
+  const bool time_update = DEG_is_evaluating_time_update(depsgraph);
+  if (!material->gpumaterial.is_empty() &&
+      (DEG_get_mode(depsgraph) == DAG_EVAL_VIEWPORT || time_update))
+  {
     bool reused;
-    if (DEG_is_evaluating_time_update(depsgraph)) {
+    if (time_update) {
       Vector<double> state;
       reused = BKE_material_animation_state_get(*material, state, &reason) &&
                (GPU_material_animation_state_matches(&material->gpumaterial, state, &reason) ||
