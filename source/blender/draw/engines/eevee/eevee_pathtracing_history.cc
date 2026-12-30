@@ -133,10 +133,23 @@ float2 PathTracingModule::trace_jitter_get() const
       return float2(x / float(lattice), math::fract(x * step + 0.5f) - 0.5f);
     }
   }
-  /* Progressive jitter spans a trace pixel. Convert it to the raster units used by Film. */
+  /* Progressive jitter spans a trace pixel. Convert it to the raster units used by Film.
+   * For multi-sample offline image/animation renders (kept >= 8), index Halton by the
+   * per-frame kept sample index so every animation frame integrates the same stratified
+   * subpixel pattern instead of splitting Halton-64 into alternating even/odd frame halves
+   * (e.g. 1..32 vs 33..64 at 32 camera samples), which causes 15 Hz specular-edge strobing.
+   * Viewport and low-SPP (< 8) sequence renders keep cross-frame progression. */
   const uint2 primes(2, 3);
   double2 offset(0.0), sample;
-  BLI_halton_2d(primes, offset, (history_.frame_counter % 64u) + 1u, sample);
+  uint halton_index = (history_.frame_counter % 64u) + 1u;
+  if (!inst_.is_viewport() && inst_.is_image_render &&
+      inst_.sampling.kept_sample_count() >= 8 &&
+      inst_.sampling.sample_index() > inst_.sampling.discard_count())
+  {
+    const uint local_sample = uint(inst_.sampling.sample_index() - inst_.sampling.discard_count() - 1);
+    halton_index = (local_sample % 64u) + 1u;
+  }
+  BLI_halton_2d(primes, offset, halton_index, sample);
   const int2 extent = math::max(inst_.film.render_extent_get(), int2(1));
   const int2 trace = math::max(trace_extent_get(extent), int2(1));
   return (float2(sample) - 0.5f) * (float2(extent) / float2(trace));

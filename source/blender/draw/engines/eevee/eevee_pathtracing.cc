@@ -4545,9 +4545,28 @@ void PathTracingModule::light_sync(draw::ObjectRef &ob_ref, const int instance_i
     if (record.shader_slot != -1 && light->type != LA_SUN) {
       record.shader_inv_sqr_range = synced->local.local.influence_radius_invsqr_surface;
     }
-    if (record.shader_slot != -1 && inst_.get_recalc_flags(ob_ref) != 0) {
-      lighting_reset_pending_ = true;
-      sharc_reset_pending_ = true;
+    if (record.shader_slot != -1) {
+      const uint recalc = inst_.get_recalc_flags(ob_ref);
+      if (inst_.is_viewport()) {
+        /* Interactive light-shader edits in the viewport do not alter CPU LightRecord fields.
+         * Reset history on explicit shading edits, but only decay SHaRC during playback so
+         * animated light shaders do not wipe NRD/DLSS-RR and SHaRC every frame. */
+        if (!inst_.is_playback && (recalc & ID_RECALC_SHADING) != 0u) {
+          lighting_reset_pending_ = true;
+          sharc_reset_pending_ = true;
+        }
+        else if (history_.nrd_session_started &&
+                 (recalc & (ID_RECALC_SHADING | ID_RECALC_ANIMATION)) != 0u)
+        {
+          sharc_decay_pending_ = true;
+        }
+      }
+      else if (history_.nrd_session_started && inst_.lights.has_time_dependent_light_shaders()) {
+        /* Consecutive F12 animation frames recreate/re-sync Instance with ID_RECALC_ALL; never
+         * hard-reset denoiser/SHaRC history from recalc flags. Decay SHaRC only when light
+         * shaders actually depend on scene time. */
+        sharc_decay_pending_ = true;
+      }
     }
   }
   /* New lights always use nodes. The deprecated DNA use_nodes flag is set on file write. */
