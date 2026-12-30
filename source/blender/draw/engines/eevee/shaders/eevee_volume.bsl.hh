@@ -854,9 +854,7 @@ void layer_resolve_frag([[resource_table]] const LayerResolve &srt,
   float alpha_t = saturate(average(vol.transmittance));
   if (srt.operation == 1) {
     const float epsilon = 1.0e-4f;
-    color.rgb = mix(float3(0.0f),
-                    (color.rgb - vol.scattering) / max(vol.transmittance, float3(epsilon)),
-                    greaterThan(vol.transmittance, float3(epsilon)));
+    color.rgb = vol.remove_scattering(color.rgb);
     color.a = alpha_t > epsilon ? saturate(color.a / alpha_t) : 0.0f;
   }
   else {

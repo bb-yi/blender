@@ -99,16 +99,7 @@ bool forward_collect_receiver(LightEvalData &light_eval,
       receiver_id = resource_id;
 #  endif
 #  ifdef MAT_FORWARD_CLOSURE_RECEIVER
-      /* Match forward_lighting_eval's combine. Even a fully transparent output can have
-       * a lit add shader, so opacity by itself is not a valid receiver test. */
-      bool needs_shadow = false;
-      for (uint i = 0u; i < 3; i++) [[unroll]] {
-        if (light_eval.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
-          ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
-          needs_shadow = needs_shadow || cl.weight() > CLOSURE_WEIGHT_CUTOFF;
-        }
-      }
-      if (!needs_shadow) {
+      if (!forward_has_light_closure(sd, pipe, light_eval)) {
         forward_receiver_index = 0xffffffffu;
         return collect;
       }

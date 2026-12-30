@@ -163,6 +163,48 @@ class PathTracingRefractionTest(forward.ForwardRefractionTest):
                     expected = np.exp(-thickness * (1 - color))
                     np.testing.assert_allclose(value / clear, expected, atol=0.02)
 
+    def test_total_internal_reflection(self):
+        """Two 45-degree internal reflections must reach the same exit with a short budget."""
+        eevee = self.scene.eevee
+        eevee.pathtracing_preset = 'CUSTOM'
+        eevee.pathtracing_use_denoise = False
+        eevee.pathtracing_use_custom_samples = True
+        eevee.pathtracing_render_samples = 8
+        eevee.pathtracing_use_psr = False
+        eevee.pathtracing_use_restir_gi = False
+        eevee.pathtracing_use_rr = False
+        self.scene.world = None
+        self.back.data.materials[0] = forward.emission_material('Exit', (1, 1, 1))
+        self.back.location = (1, 0, -1)
+        self.back.dimensions.x = .75
+        # The central orthographic ray enters at x=0, turns at x+z=0 and x+z=1,
+        # then leaves at x=1. At both turns sin(theta_t)^2 = 1.5^2 / 2 > 1.
+        bpy.ops.mesh.primitive_cube_add(size=1)
+        prism = bpy.context.object
+        for vertex in prism.data.vertices:
+            vertex.co.x += .5 - vertex.co.z
+        prism.data.update()
+        material = bpy.data.materials.new('Prism')
+        prism.data.materials.append(material)
+        tree = material.node_tree
+        glass = tree.nodes.new('ShaderNodeBsdfGlass')
+        glass.inputs['IOR'].default_value = 1.5
+        glass.inputs['Roughness'].default_value = 0
+        glass.inputs['Color'].default_value = (1, 1, 1, 1)
+        tree.links.new(glass.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+        eevee.pathtracing_max_bounces = 8
+        deep = forward.center(forward.render('prism_deep'))[:3]
+        self.assertEqual(eevee.pathtracing_max_bounces, 8)
+        eevee.pathtracing_max_bounces = 3
+        short = forward.center(forward.render('prism_short'))[:3]
+        self.assertEqual(eevee.pathtracing_max_bounces, 3)
+        self.assertGreater(float(deep.min()), .8)
+        np.testing.assert_allclose(short, deep, atol=.03, rtol=0)
+        # Without internal reflections the ray stays at x=0 and misses the exit board.
+        glass.inputs['IOR'].default_value = 1
+        straight = forward.center(forward.render('prism_straight'))[:3]
+        np.testing.assert_allclose(straight, 0, atol=.01)
+
     def test_refracted_receiver_guides(self):
         """NRD should follow the tilted receiver through glass unless the surface is locked."""
         eevee = self.scene.eevee

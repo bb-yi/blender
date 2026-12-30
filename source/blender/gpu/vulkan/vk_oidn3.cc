@@ -272,7 +272,7 @@ bool oidn3_denoise(const DlssRrInput &input)
   auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
     return s.key == input.viewport_id;
   });
-  if (it != states.end() && it->size != size) {
+  if (it != states.end() && (it->size != size || (it->failed.load() && input.reset_history))) {
     oidn3_destroy_viewport(input.viewport_id);
     it = states.end();
   }

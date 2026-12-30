@@ -657,7 +657,11 @@ void pt_integrate_vdb_single_span(uint gi,
 
             float st_scalar = pt_max3(st);
             float p_real = saturate(st_scalar / track_maj);
-            if (eval_lighting && st_scalar > 1e-6f && rng.next() < p_real) {
+            if (!eval_lighting) {
+              /* Pure transmittance mode: unbiased ratio tracking (matches pt_volume_shadow_transmittance_vdb). */
+              thp *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
+            }
+            else if (st_scalar > 1e-6f && rng.next() < p_real) {
               float3 wp = ro + rd * t_dt;
               float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
               if (pt_max3(ss) > 1e-6f) {
@@ -893,7 +897,11 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
 
           float st_scalar = pt_max3(st);
           float p_real = saturate(st_scalar / track_maj);
-          if (eval_lighting && st_scalar > 1e-6f && rng.next() < p_real) {
+          if (!eval_lighting) {
+            /* Pure transmittance mode: unbiased ratio tracking (matches pt_volume_shadow_transmittance_vdb). */
+            thp *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
+          }
+          else if (st_scalar > 1e-6f && rng.next() < p_real) {
             float3 wp = ro + rd * t_dt;
             float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
             if (pt_max3(ss) > 1e-6f) {

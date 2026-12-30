@@ -952,8 +952,7 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
       copy_access.buffers.append(
           {item.blas->vk_buffer(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR});
       copy_access.buffers.append(
-          {item.new_buffer->resource(),
-           VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_WRITE_BIT});
+          {item.new_buffer->resource(), VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR});
     }
 
     context->rendering_end();
@@ -1004,12 +1003,7 @@ void GPU_ray_tracing_blas_compact(blender::Span<blender::gpu::BottomLevelAS *> b
         before_bytes += item.old_size;
         after_bytes += item.new_size;
       }
-      else {
-        VKDiscardPool::discard_pool_get().discard_acceleration_structure(item.new_as);
-        if (item.new_buffer) {
-          item.new_buffer->free();
-        }
-      }
+      /* apply_compaction() owns and discards item.new_as and item.new_buffer on failure. */
     }
   }
 

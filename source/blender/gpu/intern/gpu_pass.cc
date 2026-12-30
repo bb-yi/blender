@@ -23,7 +23,9 @@
 #include "GPU_pass.hh"
 #include "GPU_material_profile.hh"
 #include "GPU_vertex_format.hh"
+#include "gpu_backend.hh"
 #include "gpu_codegen.hh"
+#include "gpu_shader_private.hh"
 
 #include <mutex>
 #include <string>
@@ -408,7 +410,7 @@ void GPU_pass_cache_update()
 
 void GPU_pass_cache_wait_for_all()
 {
-  GPU_shader_compiler_wait_for_all();
+  gpu::GPUBackend::get()->get_compiler()->wait_for_shaders();
   g_cache->update();
 }
 

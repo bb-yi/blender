@@ -51,11 +51,14 @@ class VKDlssDenoiseNode : public VKNodeInfo<VKNodeType::DLSS_DENOISE,
   void build_commands(VKCommandBufferInterface &command_buffer,
                       Data &data,
                       Span<uint8_t> /*storage_push_constants*/,
-                      VKBoundPipelines & /*r_bound_pipelines*/) override
+                      VKBoundPipelines &r_bound_pipelines) override
   {
     VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
     if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
       data.record_fn(vk_cmd, data.user_data);
+      /* NGX Vulkan headers do not guarantee preservation of non-compute or dynamic state.
+       * Invalidate the entire render-graph state cache once per DLSS-RR evaluation. */
+      r_bound_pipelines = {};
     }
   }
 

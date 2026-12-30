@@ -118,12 +118,11 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
     bool missed;
     float4 pos, norm;
     PtRestirReservoir unused;
-    uint budget = ((pt.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) != 0u &&
-                   (pt.vol_pad2 & (PT_DATA_FLAG2_FINAL_RENDER | PT_DATA_FLAG2_REFERENCE_PRESET)) == 0u) ? min(pt.max_bounces, 3u) : pt.max_bounces;
+    uint budget = pt_navigation_budget() ? min(pt.max_bounces, 3u) : pt.max_bounces;
     prefix_thp = pt_trace_path(dst_x0 + dst_n0 * camera.epsilon, dir, float3(1.0f), budget,
                                false, PT_RAY_DIFFUSE, pt.camera_pos_pad.xyz, uint2(dst_px),
                                false, pdf, 0.99f, 0.0f, cone, PtInteriorList::empty(), false,
-                               0u, receiver, world_off, pt.light_bvh_fluxes.x, hitdist, pos, norm,
+                               0u, receiver, world_off, pt.light_bvh_fluxes.x, hitdist, missed, pos, norm,
                                true, src.tail.z, footprint, src, prefix, unused, unused_sum, path_rng);
     if (rc_idx == RPTE_RC_IDX_FULL_REPLAY) {
       res_out.contrib = prefix_thp;
@@ -807,10 +806,21 @@ void pt_rpte_resolve_main(uint2 px)
     bool shared_lighting = (pt.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
     float3 diff_factor = max(pt_safe_rgb(aux.diff_factor.rgb),
                              shared_lighting ? float3(1e-6f, 1e-6f, 1e-6f) :
-                                               float3(0.05f, 0.05f, 0.05f));
+                                               float3(0.02f, 0.02f, 0.02f));
     float3 diff_tot = new_indir_diff + pt_safe_rgb(aux.psr_throughput.rgb);
     float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(diff_tot / diff_factor, nrd_lim));
-    out_diffuse_img[nrd_px] = float4(diff_in, pt_safe_float(aux.psr_throughput.w));
+    if ((pt.vol_pad2 & PT_DATA_FLAG2_NRD_SH) != 0u) {
+      float3 guide_n = pt_safe_normalize(
+          gbuf_norm_rough.Load(int3(px, 0)).xyz, float3(0.0f, 0.0f, 1.0f));
+      float4 d_sh1 = float4(0.0f);
+      out_diffuse_img[nrd_px] = pt_reblur_pack_sh(
+          diff_in, pt_safe_float(aux.psr_throughput.w), guide_n, d_sh1);
+      out_diffuse_sh1_img[nrd_px] = d_sh1;
+    }
+    else {
+      out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(diff_in),
+                                       pt_safe_float(aux.psr_throughput.w));
+    }
   }
 }
 #endif

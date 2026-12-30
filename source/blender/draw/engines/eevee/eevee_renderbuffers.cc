@@ -210,6 +210,13 @@ int RenderBuffers::acquire(int2 extent)
   const int2 nrd_extent = pt_on ? inst_.path_tracing.trace_extent_get(extent) : int2(1);
   const int2 pt_output_extent = pt_reconstruct ? extent : nrd_extent;
   const int2 nrd_only_extent = (pt_on && !pt_reconstruct) ? nrd_extent : int2(1);
+  /* Refractors trace raw lighting after reconstruction. Their scaled composite still
+   * needs the packed normal at every trace pixel, independently of the opaque backend. */
+  const bool has_refractors = pt_on && inst_.pipelines.deferred.has_refraction_layers();
+  const char *sh_env = std::getenv("EEVEE_PT_NRD_SH");
+  nrd_use_sh = pt_on && !pt_reconstruct && sh_env && std::atoi(sh_env) != 0 &&
+               inst_.path_tracing.denoise_enabled();
+  const int2 sh_extent = nrd_use_sh ? nrd_extent : int2(1);
   const int2 dlss_only_extent = pt_reconstruct ? nrd_extent : int2(1);
   const int pt_channels = inst_.scene->eevee.pathtracing_channels_initialized ?
                               inst_.scene->eevee.pathtracing_channels :
@@ -220,7 +227,9 @@ int RenderBuffers::acquire(int2 extent)
        std::getenv("EEVEE_PT_NRD_VALIDATE") != nullptr);
   const int2 nrd_validation_extent = nrd_validation_enabled ? nrd_extent : int2(1);
   nrd_normal_roughness_tx.acquire_2d(
-      nrd_only_extent, nrd_normal_roughness_format, usage_attachment_read_write);
+      has_refractors ? nrd_extent : nrd_only_extent,
+      nrd_normal_roughness_format,
+      usage_attachment_read_write);
   dlss_normal_roughness_tx.acquire_2d(
       dlss_only_extent, color_format, usage_attachment_read_write);
   nrd_viewz_tx.acquire_2d(nrd_extent, nrd_viewz_format, usage_attachment_read_write);
@@ -229,6 +238,10 @@ int RenderBuffers::acquire(int2 extent)
   nrd_motion_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   nrd_output_tx.acquire_2d(pt_output_extent, color_format, usage_attachment_read_write);
   nrd_output_specular_tx.acquire_2d(nrd_only_extent, color_format, usage_attachment_read_write);
+  nrd_diffuse_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
+  nrd_specular_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
+  nrd_output_diffuse_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
+  nrd_output_specular_sh1_tx.acquire_2d(sh_extent, color_format, usage_attachment_read_write);
   nrd_validation_tx.acquire_2d(
       nrd_validation_extent, nrd_validation_format, usage_attachment_read_write);
   nrd_direct_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
@@ -239,8 +252,7 @@ int RenderBuffers::acquire(int2 extent)
   nrd_direct_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   /* Shared REBLUR already owns both indirect signals. Raw refractors and explicit RR still
    * require linear, camera-space samples in the auxiliary descriptors. */
-  const int2 indirect_extent = inst_.path_tracing.use_shared_lighting() &&
-                                       !inst_.pipelines.deferred.has_refraction_layers() ?
+  const int2 indirect_extent = inst_.path_tracing.use_shared_lighting() && !has_refractors ?
                                    int2(1) :
                                    component_extent;
   nrd_indirect_diffuse_tx.acquire_2d(indirect_extent, color_format, usage_attachment_read_write);
@@ -371,6 +383,10 @@ void RenderBuffers::release()
   nrd_motion_tx.release();
   nrd_output_tx.release();
   nrd_output_specular_tx.release();
+  nrd_diffuse_sh1_tx.release();
+  nrd_specular_sh1_tx.release();
+  nrd_output_diffuse_sh1_tx.release();
+  nrd_output_specular_sh1_tx.release();
   nrd_validation_tx.release();
   nrd_direct_tx.release();
   nrd_direct_diffuse_tx.release();

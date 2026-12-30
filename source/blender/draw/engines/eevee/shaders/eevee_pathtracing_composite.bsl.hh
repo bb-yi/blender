@@ -10,8 +10,9 @@
 
 #pragma once
 
-#include "eevee_gbuffer_types.bsl.hh"
+#include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_pathtracing_common.bsl.hh"
+#include "eevee_volume_lib.bsl.hh"
 #include "gpu_shader_shared_exponent.bsl.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
@@ -23,18 +24,23 @@ struct CompositeFragOut {
 
 struct CompositeResources {
   [[sampler(0)]] const sampler2D primary_tx;
-  [[sampler(1)]] const usampler2DArray header_tx;
+  [[sampler(1)]] const sampler2D refraction_background_tx;
   [[sampler(2)]] const sampler2D denoised_tx;
   [[sampler(3)]] const usampler2DArray components_tx;
   [[sampler(4)]] const sampler2D hiz_tx;
-  [[uniform(1)]] const PathTracingData &pathtracing_data;
+  [[sampler(5)]] const sampler2D nrd_normal_roughness_tx;
+  [[sampler(6)]] const sampler2D transmission_tx;
+  [[uniform(4)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
+  [[storage(1, read)]] const PrimarySurfaceRecord (&in_primary_surface_buf)[];
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
   [[image(2, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_spec_img;
   [[image(3, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_spec_img;
   [[image(4, read, SFLOAT_16_16_16_16)]] const image2D in_direct_img;
   [[image(5, read, UNORM_8)]] const image2D in_shadow_img;
   [[image(6, read, SFLOAT_32)]] const image2D in_viewz_img;
+  [[image(7, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_diff_sh1_img;
+  [[image(1, read, SFLOAT_16_16_16_16)]] const image2D in_denoised_spec_sh1_img;
   [[push_constant]] const float denoising_range;
   [[push_constant]] const float raw_only;
   [[push_constant]] const float debug_view;
@@ -42,6 +48,7 @@ struct CompositeResources {
   [[push_constant]] const float use_diffuse;
   [[push_constant]] const float use_specular;
   [[push_constant]] const float dlss_rcas;
+  [[push_constant]] const bool background_resolved;
 };
 
 float3 pt_rcas_tonemap(float3 c)
@@ -95,8 +102,7 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                           bool self_npr,
                           float self_vz)
 {
-  const gbuffer::Header n_header = gbuffer::Header::from_data(
-      texelFetch(srt.header_tx, int3(n_texel, 0), 0).r);
+  const gbuffer::Header n_header = gbuffer::read_header(n_texel);
   if ((!n_header.is_empty()) != self_surface || n_header.has_npr_payload() != self_npr) {
     return false;
   }
@@ -111,24 +117,105 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   return abs(n_vz - self_vz) <= 0.025f * max(self_vz, 0.1f);
 }
 
+struct RefractionFilter {
+  bool enabled;
+  bool opaque;
+  bool smooth_glass;
+  float3 tint;
+  float3 glass;
+};
+
+bool pt_same_refraction(CompositeResources &srt, int2 q, const RefractionFilter &glass_filter)
+{
+  if (!glass_filter.enabled && !glass_filter.opaque) {
+    return true;
+  }
+  const uint index = uint(q.y) * uint(imageSize(srt.in_radiance_img).x) + uint(q.x);
+  const bool glass = srt.in_primary_surface_buf[index].src_px_prim_pad.w == 2;
+  if (!glass || glass_filter.opaque) {
+    return !glass && glass_filter.opaque;
+  }
+  /* Compare the camera closure, not the virtual receiver used for denoising.
+   * The normalized inner product also rejects large changes in transmission strength.
+   * It reduces to the normal filter's cosine test for equal magnitudes. */
+  const float3 a = glass_filter.tint;
+  const float4 b = texelFetch(srt.transmission_tx, q, 0);
+  return b.a >= 0.0f && 2.0f * dot(a, b.rgb) >= 0.7f * (dot(a, a) + dot(b.rgb, b.rgb));
+}
+
 bool pt_volume_same_layer(CompositeResources &srt,
                           int2 q,
                           int2 trace_extent,
-                          int2 extent,
                           bool is_dlss_rr,
                           bool surface,
                           bool npr,
-                          float vz)
+                          float vz,
+                          const RefractionFilter &glass_filter)
 {
   if (is_dlss_rr) {
-    /* RR uses the direct image for its albedo guide. Look up the raster sample
-     * used for dithered coverage in gbuf_unpack instead. */
-    const float2 uv = (float2(q) + 0.5f) / float2(trace_extent);
-    const int2 raster = min(int2(uv * float2(extent)), extent - 1);
-    return pt_dlss_same_surface(srt, raster, surface, npr, vz);
+    /* RR stores albedo in the direct image. Use the raster coordinate chosen by unpack,
+     * which need not be the trace cell center at a silhouette. */
+    const uint index = uint(q.y) * uint(trace_extent.x) + uint(q.x);
+    const int2 raster = srt.in_primary_surface_buf[index].src_px_prim_pad.xy;
+    return pt_dlss_same_surface(srt, raster, surface, npr, vz) &&
+           pt_same_refraction(srt, q, glass_filter);
   }
   const float depth = imageLoad(srt.in_direct_img, q).a;
-  return (depth > 0.0f) == surface && abs(depth - vz) <= 0.015f * max(vz, 0.1f);
+  return (depth > 0.0f) == surface && abs(depth - vz) <= 0.015f * max(vz, 0.1f) &&
+         pt_same_refraction(srt, q, glass_filter);
+}
+
+RefractionFilter pt_refraction_filter(CompositeResources &srt,
+                                       const gbuffer::Reader &reader,
+                                       int2 texel)
+{
+  const gbuffer::Layers gbuf = reader.read_layers(texel);
+  const uint3 bins = gbuf.header.bin_index_per_layer();
+  RefractionFilter result;
+  result.tint = float3(0.0f);
+  result.glass = float3(0.0f);
+  result.enabled = false;
+  result.opaque = false;
+  result.smooth_glass = true;
+  for (int i = 0; i < 3; i++) {
+    if (i < int(gbuf.header.closure_len())) {
+      const ClosureUndetermined cl = gbuf.layer[i];
+      const bool glass = cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+                         cl.type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID;
+      if (glass || cl.type == CLOSURE_BSDF_TRANSLUCENT_ID) {
+        const float3 color = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) != 0u ?
+                                 reader.read_npr_radiance(texel, GBUF_NPR_COLOR_LAYER + bins[i]) :
+                                 cl.color;
+        result.tint += color;
+        if (glass) {
+          result.enabled = true;
+          result.smooth_glass = result.smooth_glass && cl.data.x < 0.02f;
+          result.glass += color;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/* No ray hit this layer. Approximate straight transmission from the saved background,
+ * never from a neighbouring refractor. primary_tx contains only emission and coverage. */
+float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 transmission)
+{
+  const float4 primary = texelFetch(srt.primary_tx, texel, 0);
+  float3 background = texelFetch(srt.refraction_background_tx, texel, 0).rgb;
+  if (srt.background_resolved) {
+    /* The layer resolve will apply the camera segment again over new coverage. */
+    [[resource_table]] const UnifiedVolumeData &volumes = resource_table_get(UnifiedVolumeData);
+    const float2 uv = (float2(texel) + 0.5f) *
+                      volumes.uniforms.uniform_buf.volumes.main_view_extent_inv;
+    const float depth = texelFetch(srt.hiz_tx, texel, 0).r;
+    background = volumes.resolve(float3(uv, depth)).remove_scattering(background);
+  }
+  /* The snapshot already includes the light channel strengths. */
+  const float3 transmitted = transmission * background;
+  return float4(pt_safe_linear_rgb(primary.rgb * srt.use_direct + transmitted * srt.use_specular),
+                primary.a);
 }
 
 [[vertex]] void composite_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
@@ -138,16 +225,18 @@ bool pt_volume_same_layer(CompositeResources &srt,
 
 [[fragment]] void composite_frag([[frag_coord]] const float4 frag_co,
                                  [[resource_table]] CompositeResources &srt,
+                                 [[resource_table]] const ::gbuffer::Reader &reader,
+                                 [[resource_table]] const UnifiedVolumeData &volumes,
                                  [[out]] CompositeFragOut &frag_out)
 {
   const int2 texel = int2(frag_co.xy);
-  const gbuffer::Header header = gbuffer::Header::from_data(
-      texelFetch(srt.header_tx, int3(texel, 0), 0).r);
+  const gbuffer::Header header = reader.read_header(texel);
   const bool surface = !header.is_empty();
   /* The light passes apply these factors separately. Leave emission and coverage alone. */
   const float direct_scale = srt.pathtracing_data.direct_scale;
   const float indirect_scale = srt.pathtracing_data.indirect_scale;
-  if (!surface && (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u) {
+  const bool refractor = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
+  if (!surface && refractor) {
     frag_out.color = texelFetch(srt.primary_tx, texel, 0);
     return;
   }
@@ -164,9 +253,21 @@ bool pt_volume_same_layer(CompositeResources &srt,
    * different layers. Reconstruct the camera medium from the closest ray that
    * terminates on the same layer, including rays that reach the background. */
   const bool scaled = any(notEqual(extent, trace_extent));
-  if (scaled && volume && srt.debug_view < 0.5f &&
-      (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) == 0u &&
-      (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u)
+  const bool alpha_volume = volume &&
+                            (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
+  RefractionFilter glass_filter;
+  glass_filter.enabled = false;
+  glass_filter.opaque = false;
+  glass_filter.smooth_glass = false;
+  glass_filter.tint = float3(0.0f);
+  glass_filter.glass = float3(0.0f);
+  const bool check_transmission = surface && !header.has_npr_payload() && header.has_transmission();
+  glass_filter.opaque = scaled && surface && !refractor && !header.has_npr_payload() &&
+                        !header.has_transmission();
+  bool rr_glass_edge = false;
+  if (srt.debug_view < 0.5f &&
+      ((scaled && (refractor || alpha_volume || glass_filter.opaque || check_transmission)) ||
+       (is_dlss_rr && check_transmission)))
   {
     const float vz = surface ?
                          min(pt_hiz_linear_view_z(texelFetch(srt.hiz_tx, texel, 0).r,
@@ -174,22 +275,52 @@ bool pt_volume_same_layer(CompositeResources &srt,
                              65504.0f) :
                          0.0f;
     const bool npr = header.has_npr_payload();
+    if (check_transmission) {
+      glass_filter = pt_refraction_filter(srt, reader, texel);
+    }
     const int2 center = trace_texel;
-    if (!pt_volume_same_layer(srt, center, trace_extent, extent, is_dlss_rr, surface, npr, vz)) {
+    bool matched = true;
+    if (!pt_volume_same_layer(
+            srt, center, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter))
+    {
       const float2 pos = uv_norm * float2(trace_extent) - 0.5f;
       float best = 1e10f;
-      for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
+      /* Thin opaque features can skip the entire nearest trace footprint. */
+      const int radius = (glass_filter.opaque && !is_dlss_rr && !volume) ? 4 : 1;
+      for (int dy = -radius; dy <= radius; dy++) {
+        for (int dx = -radius; dx <= radius; dx++) {
           const int2 q = clamp(center + int2(dx, dy), int2(0), trace_extent - 1);
           const float2 offset = float2(q) - pos;
           const float dist = dot(offset, offset);
           if (dist < best && any(notEqual(q, center)) &&
-              pt_volume_same_layer(srt, q, trace_extent, extent, is_dlss_rr, surface, npr, vz))
+              pt_volume_same_layer(
+                  srt, q, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter))
           {
             best = dist;
             trace_texel = q;
           }
         }
+      }
+      /* The search excludes center, so an unchanged coordinate means no match. */
+      matched = any(notEqual(trace_texel, center));
+      if (refractor && !npr && !matched) {
+        frag_out.color = pt_unsampled_refraction(srt, texel, glass_filter.glass);
+        return;
+      }
+    }
+    /* A thin pane has no same-layer support along at least one axis. Keep its
+     * matched camera ray. At an ordinary silhouette the interior neighbour still
+     * supports reconstruction, so exposing the noisy ray would cause shimmer. */
+    if (is_dlss_rr && matched && glass_filter.enabled && glass_filter.smooth_glass) {
+      rr_glass_edge = any(notEqual(trace_texel, center));
+      for (int axis = 0; axis < 2 && !rr_glass_edge; axis++) {
+        const int2 offset = axis == 0 ? int2(1, 0) : int2(0, 1);
+        const int2 a = clamp(center + offset, int2(0), trace_extent - 1);
+        const int2 b = clamp(center + offset * -1, int2(0), trace_extent - 1);
+        rr_glass_edge = !pt_volume_same_layer(
+                            srt, a, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter) &&
+                        !pt_volume_same_layer(
+                            srt, b, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter);
       }
     }
   }
@@ -240,10 +371,10 @@ bool pt_volume_same_layer(CompositeResources &srt,
         if (type != CLOSURE_NONE_ID) {
           const bool diffuse = gbuffer::is_diffuse_family(type);
           radiance += rgb9e5_decode(texelFetch(
-              srt.header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r) *
+              reader.gbuf_header_tx, int3(texel, GBUF_DIFFUSION_DIRECT_LAYER + bin), 0).r) *
               srt.use_direct * direct_scale;
           radiance += rgb9e5_decode(texelFetch(
-              srt.header_tx, int3(texel, GBUF_DIFFUSION_INDIRECT_LAYER + bin), 0).r) *
+              reader.gbuf_header_tx, int3(texel, GBUF_DIFFUSION_INDIRECT_LAYER + bin), 0).r) *
               (diffuse ? srt.use_diffuse : srt.use_specular) * indirect_scale;
         }
       }
@@ -256,7 +387,7 @@ bool pt_volume_same_layer(CompositeResources &srt,
     }
     if (header.has_npr_payload()) {
       radiance += rgb9e5_decode(texelFetch(
-          srt.header_tx, int3(texel, GBUF_NPR_RIM_LAYER), 0).r) * srt.use_direct;
+          reader.gbuf_header_tx, int3(texel, GBUF_NPR_RIM_LAYER), 0).r) * srt.use_direct;
     }
     if (volume && shared_lighting) {
       radiance = radiance * imageLoad(srt.in_direct_img, trace_texel).rgb +
@@ -271,15 +402,13 @@ bool pt_volume_same_layer(CompositeResources &srt,
 
   /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
   const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
-  const float4 denoised = is_dlss_rr ? textureLod(srt.denoised_tx, rr_uv, 0.0f) :
-                                      texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
   /* Camera coverage belongs to the full-resolution Eevee surface, including holdouts and
    * transparent film. The denoisers use alpha for guides and cannot reconstruct coverage. */
   const float4 primary = texelFetch(srt.primary_tx, texel, 0);
   const float transmittance = primary.a * camera_tr;
   if (is_dlss_rr && srt.debug_view < 0.5f) {
     float3 dlss_rgb;
-    if (force_raw) {
+    if (force_raw || (rr_glass_edge && !pt_direct_reconstruct)) {
       const float3 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel).rgb;
       dlss_rgb = max(raw, float3(0.0f)) * dlss_inv_exp;
     }
@@ -380,13 +509,37 @@ bool pt_volume_same_layer(CompositeResources &srt,
 
   const float4 raw = imageLoad(srt.in_radiance_img, trace_nrd_texel);
   const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, trace_nrd_texel);
-  const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
+  const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
+  const bool center_raw = force_raw || (!is_dlss_rr && abs(viewz) >= srt.denoising_range);
+  const float4 denoised = center_raw ? raw :
+                          is_dlss_rr ? textureLod(srt.denoised_tx, rr_uv, 0.0f) :
+                                       texelFetch(srt.denoised_tx, trace_nrd_texel, 0);
+  const float4 denoised_spec = (is_dlss_rr || center_raw) ?
+                                   raw_spec :
+                                   imageLoad(srt.in_denoised_spec_img, trace_nrd_texel);
+  const uint flags = srt.pathtracing_data.vol_pad2;
+  const bool nrd_sh = (flags & PT_DATA_FLAG2_NRD_SH) != 0u;
+  float3 view_dir_w = float3(0.0f, 0.0f, 1.0f);
+  if (nrd_sh) {
+    const float2 ndc = uv_norm * 2.0f - 1.0f;
+    const float4x4 P = srt.pathtracing_data.curr_view_to_clip;
+    const float4x4 W2V = srt.pathtracing_data.curr_world_to_view;
+    const bool is_persp = (P[3][3] < 0.5f);
+    const float3 ray_v = is_persp ?
+                             float3(ndc.x / max(abs(P[0][0]), 1e-5f) * (P[0][0] < 0.0f ? -1.0f : 1.0f),
+                                    ndc.y / max(abs(P[1][1]), 1e-5f) * (P[1][1] < 0.0f ? -1.0f : 1.0f),
+                                    -1.0f) :
+                             float3(0.0f, 0.0f, -1.0f);
+    const float3x3 w2v_r = float3x3(W2V[0].xyz, W2V[1].xyz, W2V[2].xyz);
+    view_dir_w = nrd_safe_normalize(transpose(w2v_r) * (-ray_v));
+    if (dot(view_dir_w, view_dir_w) < 1e-6f) {
+      view_dir_w = float3(0.0f, 0.0f, 1.0f);
+    }
+  }
   const float3 diff_factor = pt_safe_linear_rgb(aux.diff_factor.rgb);
   const float3 spec_factor = pt_safe_linear_rgb(aux.spec_factor.rgb);
   const float3 direct_emission = pt_safe_linear_rgb(aux.emission.rgb);
   const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
-  const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
-  const bool center_raw = force_raw || abs(viewz) >= srt.denoising_range;
   if (srt.debug_view > 0.5f) {
     float3 debug_color = float3(0.0f);
     const float mode = srt.debug_view;
@@ -417,29 +570,44 @@ bool pt_volume_same_layer(CompositeResources &srt,
       frag_out.color = float4(debug_color, 0.0f);
       return;
     }
-    if (mode < 1.5f) {
-      debug_color = pt_safe_linear_rgb(denoised.rgb) * diff_factor;
-    }
-    else if (mode < 2.5f) {
-      debug_color = pt_safe_linear_rgb(denoised_spec.rgb) * spec_factor;
+    const bool denoised_sum = mode >= 6.5f && mode < 7.5f;
+    if (mode < 2.5f || denoised_sum) {
+      const bool show_diff = mode < 1.5f || denoised_sum;
+      const bool show_spec = mode >= 1.5f;
+      if (nrd_sh && !center_raw) {
+        const float4 nr_c = nrd_decode_normal_roughness_101010(
+            texelFetch(srt.nrd_normal_roughness_tx, trace_nrd_texel, 0).xyz);
+        if (show_diff) {
+          const NrdSG dsg = nrd_unpack_sh(
+              denoised, imageLoad(srt.in_denoised_diff_sh1_img, trace_nrd_texel).rgb);
+          debug_color = nrd_sg_resolve_diffuse(dsg, nr_c.xyz) * diff_factor;
+        }
+        if (show_spec) {
+          const NrdSG ssg = nrd_unpack_sh(
+              denoised_spec, imageLoad(srt.in_denoised_spec_sh1_img, trace_nrd_texel).rgb);
+          debug_color += nrd_sg_resolve_specular(ssg, nr_c.xyz, view_dir_w, nr_c.w) * spec_factor;
+        }
+      }
+      else {
+        if (show_diff) {
+          debug_color = ycocg_to_linear(denoised.rgb) * diff_factor;
+        }
+        if (show_spec) {
+          debug_color += ycocg_to_linear(denoised_spec.rgb) * spec_factor;
+        }
+      }
     }
     else if (mode < 3.5f) {
-      debug_color = pt_safe_linear_rgb(raw.rgb) * diff_factor;
+      debug_color = ycocg_to_linear(raw.rgb) * diff_factor;
     }
     else if (mode < 4.5f) {
-      debug_color = pt_safe_linear_rgb(raw_spec.rgb) * spec_factor;
+      debug_color = ycocg_to_linear(raw_spec.rgb) * spec_factor;
     }
     else if (mode < 5.5f) {
-      const float hd = max(raw.a, 0.0f);
-      debug_color = float3(hd / (hd + 1.0f));
+      debug_color = float3(raw.a);
     }
     else if (mode < 6.5f) {
-      const float hd = max(raw_spec.a, 0.0f);
-      debug_color = float3(hd / (hd + 1.0f));
-    }
-    else if (mode < 7.5f) {
-      debug_color = pt_safe_linear_rgb(denoised.rgb) * diff_factor +
-                    pt_safe_linear_rgb(denoised_spec.rgb) * spec_factor;
+      debug_color = float3(raw_spec.a);
     }
     else if (mode < 8.5f) {
       debug_color = direct.rgb + direct_emission;
@@ -459,6 +627,7 @@ bool pt_volume_same_layer(CompositeResources &srt,
 
   const bool effective_sky = !surface && !volume && !alpha_composed;
   const bool split_world_sun = srt.pathtracing_data.world_env_params.w > 0.0f;
+  const bool sigma_sun = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_SIGMA_SUN) != 0u;
   bool use_center = !scaled;
   if (scaled) {
     const float2 fpos = uv_norm * float2(trace_extent) - 0.5f;
@@ -473,6 +642,33 @@ bool pt_volume_same_layer(CompositeResources &srt,
                                            self_d, srt.pathtracing_data.curr_view_to_clip),
                                        65504.0f);
     const bool transmission = header.has_transmission();
+    float3 ref_n = ref_sky ?
+                       float3(0.0f, 0.0f, 1.0f) :
+                       nrd_decode_normal_roughness_101010(
+                           texelFetch(srt.nrd_normal_roughness_tx, trace_nrd_texel, 0).xyz)
+                           .xyz;
+
+    /* The nearest trace texel may be on the far side of a stripe or silhouette.
+     * Filter the demodulated signal against the actual raster closure. */
+    float3 ref_factor = diff_factor;
+    bool raster_diffuse = false;
+    if (glass_filter.opaque && !is_sc && !alpha_composed && !shared_lighting && !force_raw &&
+        !volume && !is_dlss_rr && (srt.pathtracing_data.pad0 & PT_DATA_FLAG_NPR_COMPONENTS) == 0u)
+    {
+      const gbuffer::Layers gbuf = reader.read_layers(texel);
+      float3 albedo = float3(0.0f);
+      for (int i = 0; i < int(header.closure_len()); i++) {
+        const ClosureUndetermined cl = gbuf.layer[i];
+        if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
+          albedo += cl.color;
+          ref_n = cl.N;
+          raster_diffuse = true;
+        }
+      }
+      if (raster_diffuse) {
+        ref_factor = mix(float3(0.02f), float3(1.0f), saturate(albedo));
+      }
+    }
 
     float w_sum = 0.0f;
     float3 acc_diff = float3(0.0f);
@@ -489,29 +685,39 @@ bool pt_volume_same_layer(CompositeResources &srt,
           continue;
         }
         const float vz_rel = abs(st_direct.a - vz_ref) / max(vz_ref, 0.1f);
-        if (vz_rel > 0.015f) {
+        if (vz_rel > 0.015f || !pt_same_refraction(srt, st, glass_filter)) {
+          continue;
+        }
+        const float3 st_n = ref_sky ?
+                                ref_n :
+                                nrd_decode_normal_roughness_101010(
+                                    texelFetch(srt.nrd_normal_roughness_tx, st_nrd, 0).xyz)
+                                    .xyz;
+        const float ndot = ref_sky ? 1.0f : saturate(dot(ref_n, st_n));
+        if (!ref_sky && ndot < 0.7f) {
           continue;
         }
         const uint st_aux_idx = uint(st.y) * uint(trace_extent.x) + uint(st.x);
         const PathTracingAux st_aux = srt.in_aux_buf[st_aux_idx];
-        const float alb_dist = dot(abs(st_aux.diff_factor.rgb - diff_factor), float3(1.0f));
+        const float alb_dist = dot(abs(st_aux.diff_factor.rgb - ref_factor), float3(1.0f));
         const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
                             ((dy == 0) ? (1.0f - fr.y) : fr.y);
-        const float w = bil_w * exp(-vz_rel * 80.0f - (transmission ? 0.0f : alb_dist * 4.0f));
+        const float w = bil_w * exp(-vz_rel * 80.0f - (transmission ? 0.0f : alb_dist * 4.0f) -
+                                    18.0f * (1.0f - ndot));
         if (w <= 1e-6f) {
           continue;
         }
 
         /* NRD skips distant virtual hits, including reflections on nearby surfaces. */
-        const bool st_raw = force_raw ||
-                            abs(imageLoad(srt.in_viewz_img, st_nrd).r) >= srt.denoising_range;
-        const float3 st_diff_src = st_raw ?
-                                       imageLoad(srt.in_radiance_img, st_nrd).rgb :
-                                       texelFetch(srt.denoised_tx, st_nrd, 0).rgb;
-        const float3 st_spec_src = st_raw ?
-                                       imageLoad(srt.in_radiance_spec_img, st_nrd).rgb :
-                                       imageLoad(srt.in_denoised_spec_img, st_nrd).rgb;
-        const float st_sh_p = st_raw ? 1.0f : imageLoad(srt.in_shadow_img, st_nrd).r;
+        const float st_vz = imageLoad(srt.in_viewz_img, st_nrd).r;
+        const bool st_raw = force_raw || abs(st_vz) >= srt.denoising_range;
+        const float4 st_diff_src = st_raw ?
+                                       imageLoad(srt.in_radiance_img, st_nrd) :
+                                       texelFetch(srt.denoised_tx, st_nrd, 0);
+        const float4 st_spec_src = st_raw ?
+                                       imageLoad(srt.in_radiance_spec_img, st_nrd) :
+                                       imageLoad(srt.in_denoised_spec_img, st_nrd);
+        const float st_sh_p = (st_raw || !sigma_sun) ? 1.0f : imageLoad(srt.in_shadow_img, st_nrd).r;
         const float st_shadow = (isnan(st_sh_p) || isinf(st_sh_p)) ?
                                     1.0f :
                                     clamp(st_sh_p * st_sh_p, 0.0f, 1.0f);
@@ -521,11 +727,49 @@ bool pt_volume_same_layer(CompositeResources &srt,
         const float3 st_diff_fac = pt_safe_linear_rgb(st_aux.diff_factor.rgb);
         const float3 st_spec_fac = pt_safe_linear_rgb(st_aux.spec_factor.rgb);
 
-        acc_diff += pt_safe_linear_rgb(pt_safe_linear_rgb(st_diff_src) * st_diff_fac) * w;
+        float3 st_diff_lin;
+        float3 st_spec_lin;
+        if (nrd_sh && !st_raw) {
+          const float4 nr_c = nrd_decode_normal_roughness_101010(
+              texelFetch(srt.nrd_normal_roughness_tx, st_nrd, 0).xyz);
+          const NrdSG dsg = nrd_unpack_sh(
+              st_diff_src, imageLoad(srt.in_denoised_diff_sh1_img, st_nrd).rgb);
+          const NrdSG ssg = nrd_unpack_sh(
+              st_spec_src, imageLoad(srt.in_denoised_spec_sh1_img, st_nrd).rgb);
+          const int2 max_nrd = trace_extent - 1;
+          const int2 pe = clamp(st_nrd + int2(1, 0), int2(0), max_nrd);
+          const int2 pw = clamp(st_nrd + int2(-1, 0), int2(0), max_nrd);
+          const int2 pn = clamp(st_nrd + int2(0, 1), int2(0), max_nrd);
+          const int2 ps = clamp(st_nrd + int2(0, -1), int2(0), max_nrd);
+          const float2 rej = nrd_sg_rejitter(
+              dsg,
+              ssg,
+              view_dir_w,
+              nr_c.w,
+              st_vz,
+              imageLoad(srt.in_viewz_img, pe).r,
+              imageLoad(srt.in_viewz_img, pw).r,
+              imageLoad(srt.in_viewz_img, pn).r,
+              imageLoad(srt.in_viewz_img, ps).r,
+              nr_c.xyz,
+              nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pe, 0).xyz).xyz,
+              nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pw, 0).xyz).xyz,
+              nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pn, 0).xyz).xyz,
+              nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, ps, 0).xyz).xyz);
+          st_diff_lin = nrd_sg_resolve_diffuse(dsg, nr_c.xyz) * rej.x;
+          st_spec_lin = nrd_sg_resolve_specular(ssg, nr_c.xyz, view_dir_w, nr_c.w) * rej.y;
+        }
+        else {
+          st_diff_lin = ycocg_to_linear(st_diff_src.rgb);
+          st_spec_lin = ycocg_to_linear(st_spec_src.rgb);
+        }
+
+        const float3 modulation = raster_diffuse ? ref_factor : st_diff_fac;
+        acc_diff += pt_safe_linear_rgb(st_diff_lin * modulation) * w;
         if (split_world_sun) {
           acc_diff += rgb9e5_decode(floatBitsToUint(st_aux.diff_factor.w)) * w;
         }
-        acc_spec += pt_safe_linear_rgb(pt_safe_linear_rgb(st_spec_src) * st_spec_fac) * w;
+        acc_spec += pt_safe_linear_rgb(st_spec_lin * st_spec_fac) * w;
         acc_dir += pt_safe_linear_rgb(st_dir_lit) * w;
         acc_emis += pt_safe_linear_rgb(st_aux.emission.rgb) * w;
         w_sum += w;
@@ -551,15 +795,52 @@ bool pt_volume_same_layer(CompositeResources &srt,
     }
   }
   if (use_center) {
-    composed_diff = pt_safe_linear_rgb(
-        pt_safe_linear_rgb(center_raw ? raw.rgb : denoised.rgb) * diff_factor);
+    float3 c_diff_lin;
+    float3 c_spec_lin;
+    if (nrd_sh && !center_raw) {
+      const float4 nr_c = nrd_decode_normal_roughness_101010(
+          texelFetch(srt.nrd_normal_roughness_tx, trace_nrd_texel, 0).xyz);
+      const NrdSG dsg = nrd_unpack_sh(
+          denoised, imageLoad(srt.in_denoised_diff_sh1_img, trace_nrd_texel).rgb);
+      const NrdSG ssg = nrd_unpack_sh(
+          denoised_spec, imageLoad(srt.in_denoised_spec_sh1_img, trace_nrd_texel).rgb);
+      const int2 max_nrd = trace_extent - 1;
+      const int2 pe = clamp(trace_nrd_texel + int2(1, 0), int2(0), max_nrd);
+      const int2 pw = clamp(trace_nrd_texel + int2(-1, 0), int2(0), max_nrd);
+      const int2 pn = clamp(trace_nrd_texel + int2(0, 1), int2(0), max_nrd);
+      const int2 ps = clamp(trace_nrd_texel + int2(0, -1), int2(0), max_nrd);
+      const float2 rej = nrd_sg_rejitter(
+          dsg,
+          ssg,
+          view_dir_w,
+          nr_c.w,
+          viewz,
+          imageLoad(srt.in_viewz_img, pe).r,
+          imageLoad(srt.in_viewz_img, pw).r,
+          imageLoad(srt.in_viewz_img, pn).r,
+          imageLoad(srt.in_viewz_img, ps).r,
+          nr_c.xyz,
+          nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pe, 0).xyz).xyz,
+          nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pw, 0).xyz).xyz,
+          nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, pn, 0).xyz).xyz,
+          nrd_decode_normal_roughness_101010(texelFetch(srt.nrd_normal_roughness_tx, ps, 0).xyz).xyz);
+      c_diff_lin = nrd_sg_resolve_diffuse(dsg, nr_c.xyz) * rej.x;
+      c_spec_lin = nrd_sg_resolve_specular(ssg, nr_c.xyz, view_dir_w, nr_c.w) * rej.y;
+    }
+    else {
+      const float3 c_diff_src = denoised.rgb;
+      const float3 c_spec_src = denoised_spec.rgb;
+      c_diff_lin = ycocg_to_linear(c_diff_src);
+      c_spec_lin = ycocg_to_linear(c_spec_src);
+    }
+    composed_diff = pt_safe_linear_rgb(c_diff_lin * diff_factor);
     if (split_world_sun) {
       composed_diff += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
     }
-    composed_spec = pt_safe_linear_rgb(
-        pt_safe_linear_rgb(center_raw ? raw_spec.rgb : denoised_spec.rgb) *
-        spec_factor);
-    const float shadow_packed = imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
+    composed_spec = pt_safe_linear_rgb(c_spec_lin * spec_factor);
+    const float shadow_packed = (center_raw || !sigma_sun) ?
+                                    1.0f :
+                                    imageLoad(srt.in_shadow_img, trace_nrd_texel).r;
     const float sh_c = (center_raw || isnan(shadow_packed) || isinf(shadow_packed)) ?
                            1.0f :
                            clamp(shadow_packed * shadow_packed, 0.0f, 1.0f);
@@ -592,7 +873,7 @@ bool pt_volume_same_layer(CompositeResources &srt,
       radiance = float3(0.0f);
     }
     else {
-      const float3 raw_bg = pt_safe_linear_rgb(raw.rgb);
+      const float3 raw_bg = ycocg_to_linear(raw.rgb);
       if (max(max(raw_bg.r, raw_bg.g), raw_bg.b) <= 1e-6f &&
           max(max(aux.emission.r, aux.emission.g), aux.emission.b) <= 1e-6f)
       {

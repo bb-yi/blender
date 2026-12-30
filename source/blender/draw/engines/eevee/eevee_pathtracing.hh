@@ -219,6 +219,9 @@ struct PathTracingHistory {
   bool prev_split_local_diffuse = false;
   bool has_denoiser_prev = false;
   int prev_dlss_preset = 0;
+  PathTracingEEVEE_DenoiserBackend prev_user_denoiser_pref = PATHTRACING_EEVEE_DENOISER_AUTO;
+  uint sharc_train_index = 0;
+  double prev_wall_time = 0.0;
 };
 
 class PathTracingModule {
@@ -254,6 +257,8 @@ class PathTracingModule {
     Vector<PrimitiveRecord> local_primitives;
     Vector<TriAuxRecord> local_tri_aux;
     Vector<CurveSegRecord> local_curve_segs;
+    /* Emitted ribbon lengths determine the index buffer for dynamic curves. */
+    Vector<int, 0> curve_point_counts;
     Vector<uint> material_triangles;
     /* Local area distributions shared by all instances, independent of object material overrides. */
     struct LightTriangle {
@@ -438,8 +443,10 @@ class PathTracingModule {
   bool sharc_decay_pending_ = false;
   bool sequence_cut_detected_ = false;
   draw::PassSimple sharc_resolve_pass_{"PathTracing.SharcResolve"};
-  DeviceStorageBuffer<SharcScratchNode> sharc_scratch_buf_{"PathTracingSharcScratchBuf"};
-  size_t sharc_scratch_gpu_size_ = 0;
+
+  /* Direction proposals only. The phase advances per successful main trace, not per frame. */
+  DeviceStorageBuffer<uint> sky_guide_buf_{"PathTracingSkyGuide"};
+  uint sky_guide_phase_ = 0;
 
   /* ReGIR 1.3 Onion 360° 洋葱直接光网格 */
   draw::StorageArrayBuffer<NEEATTileSlot, 1> neeat_tile_buf_{"PathTracingNEEATTileBuf"};
@@ -539,6 +546,7 @@ class PathTracingModule {
   Vector<LightBVHNode> light_bvh_nodes_;
   Vector<uint> light_bvh_indices_;
   Vector<uint> sun_light_indices_;
+  bool light_upload_pending_ = false;
   struct LocalLightBounds {
     float3 bmin;
     float3 bmax;
@@ -723,6 +731,8 @@ class PathTracingModule {
 
   /* Copy of combined_tx (G-Buffer emission) for sampling without a depth read/write hazard. */
   draw::Texture primary_emission_tx_ = {"PathTracingPrimaryEmission"};
+  gpu::Texture *refraction_background_tx_ = nullptr;
+  bool32_t refraction_background_resolved_ = false;
 
   /* HDRI world environment used for indirect bounces. Parsed from the World node tree and
    * uploaded to a small GPU texture; cached by image pointer + change-set id. */
@@ -861,6 +871,7 @@ class PathTracingModule {
   bool sequence_unbiased_final() const;
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
+  bool validation_overlay_active() const;
   struct PTShadowForwardBindings {
     gpu::TopLevelAS *tlas = nullptr;
     gpu::StorageBuf *instances = nullptr;
@@ -922,6 +933,8 @@ class PathTracingModule {
     return enabled_ && (resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR ||
                         resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_OIDN3);
   }
+  bool denoise_enabled() const;
+  bool use_direct_reconstruction() const;
   std::string compile_status_message() const;
   bool wait_render_pipelines(RenderEngine *engine);
   bool ensure_shadow_pipeline(bool wait_ready);
@@ -936,7 +949,6 @@ class PathTracingModule {
  private:
   void invalidate_all_temporal_history();
   void invalidate_lighting_history();
-  bool denoise_enabled() const;
   void retire_gpu_resources_tick();
   void reject_geometry(ObjectGeometry &geometry);
   void fail_upload(const char *reason);
@@ -962,7 +974,8 @@ class PathTracingModule {
   SerShader trace_ser_shader();
   bool request_viewport_pipelines();
   bool poll_pipelines_ready(int *r_done = nullptr, int *r_total = nullptr, bool wait_aux = true);
-  gpu::RTPipeline *trace_pipeline_get();
+  /** Pass r_pending to poll without waiting. A null result with pending false is a failure. */
+  gpu::RTPipeline *trace_pipeline_get(bool *r_pending = nullptr);
   bool use_camera_alpha_peel() const;
   void unpack_gbuffer(draw::View &view, int2 trace_extent);
   gpu::RTDispatchBindings trace_bindings(bool reconstruct);

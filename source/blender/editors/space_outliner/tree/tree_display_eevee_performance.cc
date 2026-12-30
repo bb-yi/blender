@@ -122,11 +122,15 @@ struct PerformanceTreeBuilder {
     dynamic_keys.erase(std::unique(dynamic_keys.begin(), dynamic_keys.end()), dynamic_keys.end());
     for (const std::string &key : dynamic_keys) {
       short index = short(20000 + (BLI_hash_string(key.c_str()) % 10000u));
-      while (used_indices.find(index) != used_indices.end()) {
+      uint32_t attempts = 0;
+      while (attempts < 10001u && used_indices.find(index) != used_indices.end()) {
         index = (index >= 30000) ? 20000 : short(index + 1);
+        ++attempts;
       }
-      used_indices.insert(index);
-      key_indices.emplace(key, index);
+      if (attempts < 10001u) {
+        used_indices.insert(index);
+        key_indices.emplace(key, index);
+      }
     }
   }
 

@@ -9,6 +9,8 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -56,6 +58,8 @@ struct NrdState {
   nrd::Identifier shadow_denoiser_id;
   nrd::SigmaSettings sigma_settings;
   bool initialized = false;
+  bool use_sh = false;
+  bool has_shadow = false;
   int width = 0;
   int height = 0;
   uint32_t frame_index = 0;
@@ -64,8 +68,7 @@ struct NrdState {
   float prev_world_to_view[16] = {};
   bool has_prev = false;
   bool force_reset = false;
-  bool is_animation = false;
-  bool is_navigating = false;
+  bool is_still_render = false;
 };
 
 /* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
@@ -87,57 +90,48 @@ static nrd::Resource nrd_resource(Texture *texture, bool read_only)
   return resource;
 }
 
-static nrd::RelaxSettings make_relax_settings(
-    bool is_animation, bool is_navigating, int width, int height)
+static nrd::ReblurSettings make_reblur_settings(bool use_sh, int width, int height)
 {
-  nrd::RelaxSettings settings = {};
-  const bool nav_viewport = !is_animation && is_navigating;
-  settings.diffuseMaxAccumulatedFrameNum = is_animation ? 64 : (nav_viewport ? 12 : 30);
-  settings.specularMaxAccumulatedFrameNum = is_animation ? 64 : (nav_viewport ? 12 : 30);
-  settings.diffuseMaxFastAccumulatedFrameNum = is_animation ? 8 : (nav_viewport ? 3 : 6);
-  settings.specularMaxFastAccumulatedFrameNum = is_animation ? 8 : (nav_viewport ? 3 : 6);
-  /* In offline multi-sample renders, do not bake wide HistoryFix frames into Film.
-   * During interactive navigation, keep HistoryFix below maxFastAccumulatedFrameNum (3). */
-  settings.historyFixFrameNum = is_animation ? 0 : (nav_viewport ? 2 : 3);
-  const float radius_scale = std::clamp(
-      float(std::min(width, height)) / 1080.0f, 0.25f, 1.0f);
+  nrd::ReblurSettings settings = {};
+  /* Keep constant angular blur footprint from small test targets (128..256 px) up to
+   * full 720p/1080p+ trace resolutions where stock NRD 4.18 pixel radii apply verbatim. */
+  const float radius_scale = std::clamp(float(std::max(width, height)) / 1280.0f, 0.15f, 1.0f);
+  settings.maxAccumulatedFrameNum = 30;
+  settings.maxFastAccumulatedFrameNum = 6;
+  settings.maxStabilizedFrameNum = nrd::REBLUR_MAX_HISTORY_FRAME_NUM;
+  settings.historyFixFrameNum = 3;
   settings.historyFixBasePixelStride = 2u * std::max(1u, uint32_t(7.0f * radius_scale + 0.5f));
   settings.historyFixAlternatePixelStride = settings.historyFixBasePixelStride;
-  /* Both diffuse and specular lobes are traced every frame without checkerboarding.
-   * Keep offline multi-sample RELAX crisp (0 diffuse pre-pass, tight specular edge stopping) while
-   * using wider pre-pass and curved-surface specular slack in 1-spp interactive viewports. */
-  settings.diffusePrepassBlurRadius = is_animation ? 0.0f : (12.0f * radius_scale);
-  settings.specularPrepassBlurRadius = (is_animation ? 16.0f : 35.0f) * radius_scale;
+  settings.fastHistoryClampingSigmaScale = 2.0f;
+  settings.diffusePrepassBlurRadius = 30.0f * radius_scale;
+  settings.specularPrepassBlurRadius = 50.0f * radius_scale;
   settings.minHitDistanceWeight = 0.05f;
-  settings.spatialVarianceEstimationHistoryThreshold = nav_viewport ? 2 : 3;
-  settings.diffusePhiLuminance = is_animation ? 2.0f : 2.5f;
-  settings.specularPhiLuminance = is_animation ? 2.0f : 3.0f;
-  settings.specularMinLuminanceWeight = is_animation ? 0.04f : 0.08f;
-  settings.lobeAngleFraction = is_animation ? 0.35f : 0.5f;
-  settings.specularLobeAngleSlack = is_animation ? 0.15f : 1.5f;
-  settings.specularVarianceBoost = is_animation ? 0.0f : 0.5f;
-  settings.roughnessFraction = 0.15f;
-  settings.atrousIterationNum = 5;
-  settings.depthThreshold = 0.003f;
+  settings.minBlurRadius = 0.5f * radius_scale;
+  settings.maxBlurRadius = 30.0f * radius_scale;
+  /* Stock NRD 4.18 lobe angle; SH mode uses official NRD-Sample 1.333 factor. */
+  settings.lobeAngleFraction = use_sh ? (0.15f * 1.333f) : 0.15f;
+  settings.planeDistanceSensitivity = 0.02f;
+  settings.fireflySuppressorMinRelativeScale = 2.5f;
+  /* Preserve packed surface, specular-only, and strand material IDs across spatial taps. */
   settings.minMaterialForDiffuse = 0.0f;
   settings.minMaterialForSpecular = 0.0f;
-  /* RELAX's RCRS anti-firefly clamps sparse valid GI hits in indoor/small-light scenes,
-   * dropping 20-30% of energy (ventana, corridor, gallery, luces). Match NRD's default (false). */
-  settings.enableAntiFirefly = false;
-  settings.enableRoughnessEdgeStopping = true;
-  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : (nav_viewport ? 1.35f : 2.5f);
-  settings.antilagSettings.accelerationAmount = is_animation ? 0.2f : (nav_viewport ? 0.75f : 0.3f);
-  settings.antilagSettings.resetAmount = is_animation ? 0.3f : (nav_viewport ? 0.85f : 0.5f);
-  /* Tighten anti-lag thresholds during camera navigation to kill thin-volume/shadow ghosting,
-   * while keeping relaxed static/offline thresholds so sparse indoor GI accumulates cleanly. */
-  settings.antilagSettings.spatialSigmaScale = nav_viewport ? 3.0f : 4.5f;
-  settings.antilagSettings.temporalSigmaScale = nav_viewport ? 0.45f : 0.75f;
+  settings.enableAntiFirefly = true;
+  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
+  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
+  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
   return settings;
 }
 
-static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int height)
+static bool nrd_init_state(NrdState &state,
+                           VKDevice &device,
+                           int width,
+                           int height,
+                           bool use_sh,
+                           bool has_shadow)
 {
-  if (state.initialized && state.width == width && state.height == height) {
+  if (state.initialized && state.width == width && state.height == height &&
+      state.use_sh == use_sh && state.has_shadow == has_shadow)
+  {
     return true;
   }
 
@@ -148,18 +142,24 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     state.initialized = false;
   }
 
-  state.denoiser_id = nrd::Identifier(nrd::Denoiser::RELAX_DIFFUSE_SPECULAR);
-  state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
-
   nrd::DenoiserDesc denoiser_descs[2] = {};
-  denoiser_descs[0].identifier = state.denoiser_id;
-  denoiser_descs[0].denoiser = nrd::Denoiser::RELAX_DIFFUSE_SPECULAR;
-  denoiser_descs[1].identifier = state.shadow_denoiser_id;
-  denoiser_descs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
+  uint32_t denoiser_count = 0u;
+  const nrd::Denoiser primary_denoiser = use_sh ? nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR_SH :
+                                                  nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
+  state.denoiser_id = nrd::Identifier(primary_denoiser);
+  denoiser_descs[denoiser_count].identifier = state.denoiser_id;
+  denoiser_descs[denoiser_count].denoiser = primary_denoiser;
+  denoiser_count++;
+  state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
+  if (has_shadow) {
+    denoiser_descs[denoiser_count].identifier = state.shadow_denoiser_id;
+    denoiser_descs[denoiser_count].denoiser = nrd::Denoiser::SIGMA_SHADOW;
+    denoiser_count++;
+  }
 
   nrd::InstanceCreationDesc instance_desc = {};
   instance_desc.denoisers = denoiser_descs;
-  instance_desc.denoisersNum = 2;
+  instance_desc.denoisersNum = denoiser_count;
 
   nrd::IntegrationCreationDesc integration_desc = {};
   std::strncpy(integration_desc.name, "EEVEE", sizeof(integration_desc.name) - 1);
@@ -191,17 +191,20 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
     return false;
   }
 
-  nrd::RelaxSettings settings = make_relax_settings(
-      state.is_animation, state.is_navigating, width, height);
-  state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
+  const nrd::ReblurSettings reblur_init = make_reblur_settings(use_sh, width, height);
+  state.integration.SetDenoiserSettings(state.denoiser_id, &reblur_init);
 
-  state.sigma_settings = nrd::SigmaSettings{};
-  state.sigma_settings.planeDistanceSensitivity = 0.02f;
-  state.sigma_settings.maxStabilizedFrameNum = 5;
-  state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &state.sigma_settings);
+  if (has_shadow) {
+    state.sigma_settings = nrd::SigmaSettings{};
+    state.sigma_settings.planeDistanceSensitivity = 0.02f;
+    state.sigma_settings.maxStabilizedFrameNum = 5;
+    state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &state.sigma_settings);
+  }
 
   state.width = width;
   state.height = height;
+  state.use_sh = use_sh;
+  state.has_shadow = has_shadow;
   state.frame_index = 0;
   state.has_prev = false;
   state.force_reset = true;
@@ -209,7 +212,12 @@ static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int hei
   return true;
 }
 
-static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width, int height)
+static NrdState *nrd_acquire_state(VKDevice &device,
+                                   const void *key,
+                                   int width,
+                                   int height,
+                                   bool use_sh,
+                                   bool has_shadow)
 {
   auto &states = *g_nrd_states_heap;
   NrdState *found = nullptr;
@@ -218,12 +226,14 @@ static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width,
       found = s;
       break;
     }
+    if (s->key == nullptr) {
+      found = s;
+    }
   }
 
   if (found == nullptr) {
     if (states.size() < kMaxNrdViewports) {
       found = new NrdState();
-      found->key = key;
       states.push_back(found);
     }
     else {
@@ -237,13 +247,13 @@ static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width,
         found->integration.Destroy();
         found->initialized = false;
       }
-      found->key = key;
       found->has_prev = false;
     }
   }
 
+  found->key = key;
   found->last_used_seq = ++g_nrd_use_seq;
-  if (!nrd_init_state(*found, device, width, height)) {
+  if (!nrd_init_state(*found, device, width, height, use_sh, has_shadow)) {
     return nullptr;
   }
   return found;
@@ -257,8 +267,7 @@ struct NrdFramePayload {
   NrdState *state = nullptr;
   nrd::CommonSettings common_settings = {};
   nrd::SigmaSettings sigma_settings = {};
-  bool update_relax_settings = false;
-  nrd::RelaxSettings relax_settings = {};
+  bool use_sh = false;
   bool shadow_enabled = false;
   bool has_validation = false;
   nrd::Resource motion = {};
@@ -268,6 +277,10 @@ struct NrdFramePayload {
   nrd::Resource diff_out = {};
   nrd::Resource spec_in = {};
   nrd::Resource spec_out = {};
+  nrd::Resource diff_sh1_in = {};
+  nrd::Resource diff_sh1_out = {};
+  nrd::Resource spec_sh1_in = {};
+  nrd::Resource spec_sh1_out = {};
   nrd::Resource shadow_in = {};
   nrd::Resource shadow_out = {};
   nrd::Resource validation = {};
@@ -279,9 +292,6 @@ static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   NrdState &state = *payload->state;
 
   state.integration.NewFrame();
-  if (payload->update_relax_settings) {
-    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->relax_settings);
-  }
   if (payload->shadow_enabled) {
     state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
   }
@@ -292,10 +302,22 @@ static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   snapshot.SetResource(nrd::ResourceType::IN_MV, payload->motion);
   snapshot.SetResource(nrd::ResourceType::IN_NORMAL_ROUGHNESS, payload->normal_roughness);
   snapshot.SetResource(nrd::ResourceType::IN_VIEWZ, payload->viewz);
-  snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, payload->diff_in);
-  snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, payload->diff_out);
-  snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, payload->spec_in);
-  snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, payload->spec_out);
+  if (payload->use_sh) {
+    snapshot.SetResource(nrd::ResourceType::IN_DIFF_SH0, payload->diff_in);
+    snapshot.SetResource(nrd::ResourceType::IN_DIFF_SH1, payload->diff_sh1_in);
+    snapshot.SetResource(nrd::ResourceType::OUT_DIFF_SH0, payload->diff_out);
+    snapshot.SetResource(nrd::ResourceType::OUT_DIFF_SH1, payload->diff_sh1_out);
+    snapshot.SetResource(nrd::ResourceType::IN_SPEC_SH0, payload->spec_in);
+    snapshot.SetResource(nrd::ResourceType::IN_SPEC_SH1, payload->spec_sh1_in);
+    snapshot.SetResource(nrd::ResourceType::OUT_SPEC_SH0, payload->spec_out);
+    snapshot.SetResource(nrd::ResourceType::OUT_SPEC_SH1, payload->spec_sh1_out);
+  }
+  else {
+    snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, payload->diff_in);
+    snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, payload->diff_out);
+    snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, payload->spec_in);
+    snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, payload->spec_out);
+  }
   if (payload->shadow_enabled) {
     snapshot.SetResource(nrd::ResourceType::IN_PENUMBRA, payload->shadow_in);
     snapshot.SetResource(nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY, payload->shadow_out);
@@ -308,13 +330,13 @@ static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   command_buffer_desc.vkCommandBuffer = (VKHandle)(uintptr_t)vk_cmd;
   command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
 
+  nrd::Identifier denoisers[2] = {};
+  uint32_t denoiser_count = 0u;
+  denoisers[denoiser_count++] = state.denoiser_id;
   if (payload->shadow_enabled) {
-    const nrd::Identifier denoisers[2] = {state.denoiser_id, state.shadow_denoiser_id};
-    state.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
+    denoisers[denoiser_count++] = state.shadow_denoiser_id;
   }
-  else {
-    state.integration.DenoiseVK(&state.denoiser_id, 1, command_buffer_desc, snapshot);
-  }
+  state.integration.DenoiseVK(denoisers, denoiser_count, command_buffer_desc, snapshot);
 }
 
 static void nrd_free_payload(void *user_data)
@@ -347,26 +369,32 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   }
   VKDevice &device = vk_backend->device;
 
+  const bool use_sh = input.use_sh && input.color_sh1 && input.specular_sh1 &&
+                      input.output_sh1 && input.output_specular_sh1;
+  const bool has_shadow = input.has_sun && input.shadow != nullptr &&
+                          input.shadow_output != nullptr;
+
   /* 优先使用稳定的视口标识；仅当调用方未提供时才退回到 output 指针。 */
   const void *state_key = input.viewport_id ? input.viewport_id :
                           static_cast<const void *>(input.output);
-  NrdState *state = nrd_acquire_state(device, state_key, input.width, input.height);
+  NrdState *state = nrd_acquire_state(
+      device, state_key, input.width, input.height, use_sh, has_shadow);
   if (state == nullptr) {
     printf("[NRD] Init failed!\n");
     return false;
   }
 
+  state->is_still_render = input.is_still_render;
+  const bool reset_history = input.reset_history || state->force_reset;
+  if (reset_history) {
+    /* Reset rotation phase with history so repeated restarted sequences match bit-for-bit. */
+    state->frame_index = 0;
+  }
+
   NrdFramePayload *payload = new NrdFramePayload();
   payload->state = state;
-  if (state->is_animation != input.is_animation || state->is_navigating != input.is_navigating) {
-    state->is_animation = input.is_animation;
-    state->is_navigating = input.is_navigating;
-    payload->update_relax_settings = true;
-    payload->relax_settings = make_relax_settings(
-        input.is_animation, input.is_navigating, input.width, input.height);
-  }
-  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
-                            input.shadow_output != nullptr;
+  payload->use_sh = use_sh;
+  payload->shadow_enabled = has_shadow;
   payload->has_validation = input.validation != nullptr;
 
   if (payload->shadow_enabled) {
@@ -399,7 +427,6 @@ bool nrd_denoise(const NrdDenoiseInput &input)
     state->has_prev = true;
   }
 
-  const bool reset_history = input.reset_history || state->force_reset;
   if (reset_history && std::getenv("EEVEE_PT_DEBUG_RESET")) {
     printf("[NRD] reset_history=1 (input=%d, force=%d, key=%p, size=%dx%d)\n",
            int(input.reset_history),
@@ -442,10 +469,13 @@ bool nrd_denoise(const NrdDenoiseInput &input)
 
   auto is_read_only_input = [&](const Texture *tex) {
     return tex != input.output && tex != input.output_specular &&
+           (!use_sh || (tex != input.output_sh1 && tex != input.output_specular_sh1)) &&
            (!payload->shadow_enabled || tex != input.shadow_output) &&
            (!payload->has_validation || tex != input.validation);
   };
-  const bool motion_ro = is_read_only_input(input.motion);
+  /* REBLUR binds IN_MV as storage for stabilization and can clear it on restart.
+   * The graph and the NRD resource snapshot must agree about that write. */
+  const bool motion_ro = false;
   const bool normal_roughness_ro = is_read_only_input(input.normal_roughness);
   const bool viewz_ro = is_read_only_input(input.viewz);
   const bool color_ro = is_read_only_input(input.color);
@@ -477,6 +507,18 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   add_image(input.output, false);
   add_image(input.specular, specular_ro);
   add_image(input.output_specular, false);
+  if (use_sh) {
+    const bool diff_sh1_ro = is_read_only_input(input.color_sh1);
+    const bool spec_sh1_ro = is_read_only_input(input.specular_sh1);
+    payload->diff_sh1_in = nrd_resource(input.color_sh1, diff_sh1_ro);
+    payload->diff_sh1_out = nrd_resource(input.output_sh1, false);
+    payload->spec_sh1_in = nrd_resource(input.specular_sh1, spec_sh1_ro);
+    payload->spec_sh1_out = nrd_resource(input.output_specular_sh1, false);
+    add_image(input.color_sh1, diff_sh1_ro);
+    add_image(input.output_sh1, false);
+    add_image(input.specular_sh1, spec_sh1_ro);
+    add_image(input.output_specular_sh1, false);
+  }
 
   if (payload->shadow_enabled) {
     const bool shadow_ro = is_read_only_input(input.shadow);
@@ -511,6 +553,22 @@ void nrd_destroy_viewport(const void *viewport_id)
       if (state->initialized) {
         /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
         GPU_finish();
+        /* Keep at most one idle integration within the existing LRU. Do not pin large
+         * offline renders, or retain any views of the caller's transient images. */
+        constexpr double max_idle_memory_mb = 512.0;
+        if (state->is_still_render &&
+            state->integration.GetTotalMemoryUsageInMb() <= max_idle_memory_mb &&
+            std::none_of(states.begin(), states.end(), [](const NrdState *s) {
+              return s->key == nullptr;
+            }))
+        {
+          state->integration.DestroyCachedDescriptors();
+          state->key = nullptr;
+          state->has_prev = false;
+          state->force_reset = true;
+          state->frame_index = 0;
+          return;
+        }
         state->integration.Destroy();
       }
       states.erase(it);

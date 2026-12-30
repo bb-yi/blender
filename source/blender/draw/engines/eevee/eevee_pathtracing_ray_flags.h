@@ -6,6 +6,10 @@
 
 /* Shared by host scene preparation and Slang transport queries. */
 #define PT_ENV_ALIAS_SUBDIV 4u
+#define PT_SKY_GUIDE_TILE 8u
+#define PT_SKY_GUIDE_PHASE_SHIFT 20u
+/* The nonzero values select one of three disjoint banks. Zero disables guiding. */
+#define PT_SKY_GUIDE_PHASE_MASK (3u << PT_SKY_GUIDE_PHASE_SHIFT)
 /* Two-bit material field in the NRD normal/roughness texture. */
 #define PT_NRD_MATERIAL_STRAND 2
 #define PT_DATA_FLAG2_FILTER_SCATTER_SUN (1u << 13u)

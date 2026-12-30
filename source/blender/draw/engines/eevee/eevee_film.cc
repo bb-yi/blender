@@ -936,7 +936,8 @@ void Film::update_accumulation_policy()
   }
 
   const bool is_pt = inst_.path_tracing.enabled();
-  const bool pt_debug = inst_.path_tracing.debug_view_active();
+  const bool pt_debug = inst_.path_tracing.debug_view_active() ||
+                        inst_.path_tracing.validation_overlay_active();
   if (pt_debug) {
     accumulation_mode_ = FILM_ACCUM_CURRENT_SAMPLE;
   }
@@ -1175,18 +1176,7 @@ static bool use_trace_jitter(const Instance &inst)
  * transparent film and NPR/split passes. */
 static bool use_direct_pt_reconstruction(const Instance &inst)
 {
-  const PathTracingModule &pt = inst.path_tracing;
-  const SceneEEVEE &eevee = inst.scene->eevee;
-  const bool is_oidn3 = eevee.pathtracing_feature_initialized != 0 &&
-                        eevee.pathtracing_denoiser_backend == PATHTRACING_EEVEE_DENOISER_OIDN3;
-  if (!pt.use_reconstruction() || !is_oidn3 || pt.debug_view_active()) {
-    return false;
-  }
-  if (inst.scene->r.alphamode == R_ALPHAPREMUL || inst.pipelines.needs_pt_components) {
-    return false;
-  }
-  return !inst.camera.is_panoramic() && inst.film.scaling_factor_get() == 1 &&
-         !inst.dlss_sr.active();
+  return inst.path_tracing.use_direct_reconstruction();
 }
 
 float2 Film::freeze_sample_jitter()
@@ -1208,9 +1198,7 @@ float2 Film::pixel_jitter_get() const
     return frozen_sample_jitter_;
   }
   if (use_trace_jitter(inst_)) {
-    const int2 extent = math::max(render_extent_get(), int2(1));
-    const int2 trace = math::max(inst_.path_tracing.trace_extent_get(extent), int2(1));
-    return inst_.path_tracing.trace_jitter_get() * (float2(extent) / float2(trace));
+    return inst_.path_tracing.trace_jitter_get();
   }
   if (data_.sr_active) {
     return inst_.sampling.rng_2d_get(SAMPLING_FILTER_U) - 0.5f;
@@ -1498,7 +1486,8 @@ void Film::accumulate(View &view,
   /* Explicit FilmSamplePlan: decouple consuming previous history from publishing the current
    * accepted sample. Camera moves invalidate static accumulation without dropping sample 0,
    * and never disable valid viewport temporal reprojection. */
-  const bool is_debug = inst_.path_tracing.debug_view_active();
+  const bool is_debug = inst_.path_tracing.debug_view_active() ||
+                        inst_.path_tracing.validation_overlay_active();
   const bool is_first_kept = inst_.path_tracing.is_first_kept_sequence_sample();
   const FilmAccumulationMode mode = is_debug ? FILM_ACCUM_CURRENT_SAMPLE : accumulation_mode_;
   const bool is_current_only = (mode == FILM_ACCUM_CURRENT_SAMPLE);

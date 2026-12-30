@@ -1,8 +1,13 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "BLI_time.hh"
@@ -45,6 +50,7 @@ struct DlssState {
   std::atomic<bool> failed = false;
 };
 
+static std::mutex g_dlss_states_mutex;
 static std::vector<DlssState *> *g_dlss_states = new std::vector<DlssState *>();
 
 static void ngx_init(void *data)
@@ -60,14 +66,31 @@ static void ngx_init(void *data)
       kNgxBlenderAppId, app_data,
       device.instance_get(), device.physical_device_get(), device.vk_handle(),
       vkGetInstanceProcAddr, vkGetDeviceProcAddr, &info);
+  bool ssd_available = false;
+  if (NVSDK_NGX_SUCCEED(res)) {
+    NVSDK_NGX_Parameter *cap = nullptr;
+    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&cap)) && cap != nullptr) {
+      int available = 0;
+      ssd_available = NVSDK_NGX_SUCCEED(
+                          cap->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available,
+                                   &available)) &&
+                      available != 0;
+      NVSDK_NGX_VULKAN_DestroyParameters(cap);
+    }
+    /* Only a ready device is retained by dlss_rr_shutdown(). */
+    if (!ssd_available) {
+      NVSDK_NGX_VULKAN_Shutdown1(device.vk_handle());
+    }
+  }
   if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
-    printf("PTDBG NGX DLSS-RR init_ms=%.2f result=0x%08x\n",
+    printf("PTDBG NGX DLSS-RR init_ms=%.2f result=0x%08x ssd_available=%d\n",
            (BLI_time_now_seconds() - start) * 1000.0,
-           unsigned(res));
+           unsigned(res),
+           int(ssd_available));
     fflush(stdout);
   }
-  backend.dlss_rr_init.status = NVSDK_NGX_SUCCEED(res) ? DlssRrStatus::Ready :
-                                                        DlssRrStatus::Unavailable;
+  backend.dlss_rr_init.status = ssd_available ? DlssRrStatus::Ready :
+                                                DlssRrStatus::Unavailable;
 }
 
 static NVSDK_NGX_Resource_VK wrap_vk_tex(Texture *tex, bool rw)
@@ -97,6 +120,7 @@ struct DlssPayload {
   float frame_time_delta_ms = 16.67f;
   bool reset;
   bool auto_exp = true;
+  float pre_exposure = 1.0f;
   bool has_spec_hitt;
   bool has_matrices = false;
   float world_to_view[16] = {};
@@ -226,8 +250,7 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
   }
   if (st->handle != nullptr) {
     params->Set(NVSDK_NGX_Parameter_Reset, (p->reset || need_create) ? 1 : 0);
-    // 固定 1.0 预曝光，保证输入输出 HDR 亮度比例严格 1:1
-    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
+    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, p->pre_exposure);
     params->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, p->frame_time_delta_ms);
     params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, p->jitter[0]);
     params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, p->jitter[1]);
@@ -362,16 +385,19 @@ bool dlss_rr_denoise(const DlssRrInput &input)
     return false;
   }
   DlssState *st = nullptr;
-  for (DlssState *s : *g_dlss_states) {
-    if (s->key == input.viewport_id) {
-      st = s;
-      break;
+  {
+    std::scoped_lock lock(g_dlss_states_mutex);
+    for (DlssState *s : *g_dlss_states) {
+      if (s->key == input.viewport_id) {
+        st = s;
+        break;
+      }
     }
-  }
-  if (!st) {
-    st = new DlssState();
-    st->key = input.viewport_id;
-    g_dlss_states->push_back(st);
+    if (!st) {
+      st = new DlssState();
+      st->key = input.viewport_id;
+      g_dlss_states->push_back(st);
+    }
   }
   if (!input.color || !input.output || input.color == input.output || input.trace_width <= 0 ||
       input.trace_height <= 0 || input.out_width <= 0 || input.out_height <= 0)
@@ -388,7 +414,8 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   const bool reconfigure = (st->trace_w != input.trace_width ||
                             st->trace_h != input.trace_height || st->out_w != input.out_width ||
                             st->out_h != input.out_height || st->preset != input.preset ||
-                            st->auto_exp != input.auto_exposure);
+                            st->auto_exp != input.auto_exposure ||
+                            (st->failed.load() && input.reset_history));
   if (reconfigure) {
     VkFormatProperties props = {};
     vkGetPhysicalDeviceFormatProperties(vk_backend->device.physical_device_get(), color_fmt, &props);
@@ -433,6 +460,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
                                                                 16.67f;
   p->reset = input.reset_history || reconfigure;
   p->auto_exp = input.auto_exposure;
+  p->pre_exposure = (input.pre_exposure > 1e-4f) ? input.pre_exposure : 1.0f;
   p->has_matrices = (input.world_to_view != nullptr && input.view_to_clip != nullptr);
   if (p->has_matrices) {
     std::memcpy(p->world_to_view, input.world_to_view, sizeof(p->world_to_view));
@@ -481,6 +509,7 @@ bool dlss_rr_denoise(const DlssRrInput &input)
 
 void dlss_rr_destroy_viewport(const void *viewport_id)
 {
+  std::scoped_lock lock(g_dlss_states_mutex);
   for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
     if ((*it)->key == viewport_id) {
       if ((*it)->trace_w != 0 && GPU_context_active_get() == nullptr) {
@@ -491,7 +520,7 @@ void dlss_rr_destroy_viewport(const void *viewport_id)
       if ((*it)->trace_w != 0) {
         GPU_finish();
       }
-      if ((*it)->handle) {
+      if (!VKBackend::get().device.submission_failed() && (*it)->handle) {
         NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
       }
       delete *it;
@@ -503,17 +532,21 @@ void dlss_rr_destroy_viewport(const void *viewport_id)
 
 void dlss_rr_shutdown()
 {
-  if (g_dlss_states && !g_dlss_states->empty()) {
-    for (DlssState *st : *g_dlss_states) {
-      if (st->handle) {
-        NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
-      }
-      delete st;
-    }
-    g_dlss_states->clear();
-  }
   VKBackend &backend = VKBackend::get();
-  if (backend.dlss_rr_init.status == DlssRrStatus::Ready) {
+  const bool sub_failed = backend.device.submission_failed();
+  {
+    std::scoped_lock lock(g_dlss_states_mutex);
+    if (g_dlss_states && !g_dlss_states->empty()) {
+      for (DlssState *st : *g_dlss_states) {
+        if (!sub_failed && st->handle) {
+          NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
+        }
+        delete st;
+      }
+      g_dlss_states->clear();
+    }
+  }
+  if (!sub_failed && backend.dlss_rr_init.status == DlssRrStatus::Ready) {
     NVSDK_NGX_VULKAN_Shutdown1(backend.device.vk_handle());
   }
   backend.dlss_rr_init.status = DlssRrStatus::Pending;

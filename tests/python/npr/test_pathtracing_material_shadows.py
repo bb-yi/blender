@@ -127,6 +127,10 @@ def check_direct(directory, kind):
     eevee = scene.eevee
     eevee.use_raytracing = True
     eevee.ray_tracing_method = 'PATH_TRACING'
+    eevee.pathtracing_preset = 'CUSTOM'
+    eevee.pathtracing_use_custom_samples = True
+    eevee.pathtracing_render_samples = 1
+    eevee.pathtracing_samples_per_pixel = 1
     eevee.pathtracing_res_scale_mode = '100'
     eevee.pathtracing_use_denoise = False
     eevee.pathtracing_use_diffuse = False
@@ -149,6 +153,7 @@ def check_direct(directory, kind):
         print('PT_DIRECT', kind, label, lit, shadow, flush=True)
         assert lit.min() > 0.05, lit
         np.testing.assert_allclose(shadow / lit, expected, atol=atol)
+        return lit
 
     blockers = bpy.data.collections.new('PT shadow linking')
     blockers.objects.link(blocker)
@@ -158,7 +163,16 @@ def check_direct(directory, kind):
     blockers.objects.unlink(blocker)
     check('excluded', 1)
     light.light_linking.blocker_collection = None
-    check('unlinked', 0)
+    unlinked = check('unlinked', 0)
+    if kind == 'POINT':
+        # A delta light has no stochastic light sample. The direct-only pass must
+        # retain both lit and shadowed regions even at one sample with NRD enabled.
+        eevee.pathtracing_denoiser_backend = 'NRD_SH'
+        eevee.pathtracing_use_denoise = True
+        nrd = check('NRD delta light', 0)
+        assert eevee.pathtracing_active_denoiser_backend == 'NRD', eevee.pathtracing_active_denoiser_backend
+        np.testing.assert_allclose(nrd, unlinked, atol=.002, rtol=.01)
+        eevee.pathtracing_use_denoise = False
     eevee.use_shadows = False
     check('scene shadows disabled', 1)
     eevee.use_shadows = True

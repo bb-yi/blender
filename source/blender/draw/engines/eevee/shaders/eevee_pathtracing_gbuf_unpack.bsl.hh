@@ -90,10 +90,80 @@ struct UnpackResources {
   const int2 full_res = int2(
       (srt.pathtracing_data.pt_pad1 > 0u) ? srt.pathtracing_data.pt_pad1 : uint(res.x),
       (srt.pathtracing_data.pt_pad2 > 0u) ? srt.pathtracing_data.pt_pad2 : uint(res.y));
-  const float2 uv_trace = (float2(px) + 0.5f) / float2(res);
+  float2 uv_trace = (float2(px) + 0.5f) / float2(res);
   const bool is_scaled = (res.x != full_res.x || res.y != full_res.y);
   const bool is_refraction_layer = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
   const ViewMatrices view = views.get(0);
+  int2 src_px = clamp(int2(floor(uv_trace * float2(full_res))), int2(0), full_res - 1);
+  float raw_d = texelFetch(srt.in_depth_tx, src_px, 0).r;
+  /* Sample the raster closure and the camera ray at the same point. At half resolution
+   * an unshifted ray goes exactly between adjacent pixels and can miss a one-pixel pane
+   * on every row. Alternate the horizontal stratum by row and the vertical one by column.
+   * Keep each sample inside its own footprint, including at fractional scales. */
+  bool sampled_glass = false;
+  if (is_scaled) {
+    const gbuffer::Header center = gbuf_reader.read_header(src_px);
+    if (!center.is_empty() && !center.has_npr_payload()) {
+      const int2 quadrant = int2(px.y & 1, px.x & 1);
+      int2 cand = ((px * 4 + quadrant * 2 + 1) * full_res) / (res * 4);
+      const int2 owner = ((cand * 2 + 1) * res) / (full_res * 2);
+      cand.x = owner.x == px.x ? cand.x : src_px.x;
+      cand.y = owner.y == px.y ? cand.y : src_px.y;
+      const gbuffer::Header other = gbuf_reader.read_header(cand);
+      /* Sample either side of an opaque/glass boundary. Dithered alpha and holes
+       * in a secondary layer keep their own coverage rules. */
+      const bool pair = center.has_transmission() && other.has_transmission();
+      const bool boundary = !is_refraction_layer && !other.is_empty() &&
+                            (center.has_transmission() != other.has_transmission()) &&
+                            (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) == 0u;
+      if ((pair || boundary) && !other.has_npr_payload()) {
+        src_px = cand;
+        raw_d = texelFetch(srt.in_depth_tx, src_px, 0).r;
+        uv_trace = (float2(src_px) + 0.5f) / float2(full_res);
+        sampled_glass = true;
+      }
+    }
+  }
+  if (is_scaled && is_refraction_layer && !sampled_glass) {
+    /* Depth also contains previous layers. Only the current G-buffer identifies refractors.
+     * At a silhouette, keep the frontmost owned sample and align the snap ray to its center. */
+    const int2 base = int2(floor(uv_trace * float2(full_res) - 0.5f));
+    const int2 center = src_px;
+    raw_d = 0.0f;
+    float far_d = 1.0f;
+    bool edge = false;
+    for (int dy = 0; dy <= 1; dy++) {
+      for (int dx = 0; dx <= 1; dx++) {
+        const int2 cand = clamp(base + int2(dx, dy), int2(0), full_res - 1);
+        const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
+        if (any(notEqual(int2(cuv * float2(res)), px))) {
+          continue;
+        }
+        if (gbuf_reader.read_header(cand).is_empty()) {
+          edge = true;
+          continue;
+        }
+        const float depth = texelFetch(srt.in_depth_tx, cand, 0).r;
+        far_d = min(far_d, depth);
+        if (depth > raw_d || (depth == raw_d && all(equal(cand, center)))) {
+          raw_d = depth;
+          src_px = cand;
+        }
+      }
+    }
+    if (raw_d > 0.0f && far_d < raw_d) {
+      const float near_z = abs(primary_view_position(view, uv_trace, raw_d).z);
+      const float far_z = abs(primary_view_position(view, uv_trace, far_d).z);
+      edge = edge || abs(far_z - near_z) > 0.015f * max(near_z, 0.1f);
+      if (!edge) {
+        src_px = center;
+        raw_d = texelFetch(srt.in_depth_tx, center, 0).r;
+      }
+    }
+    if (edge || any(notEqual(src_px, center))) {
+      uv_trace = (float2(src_px) + 0.5f) / float2(full_res);
+    }
+  }
   const float3 ro = view.point_screen_to_world(float3(uv_trace, 0.0f));
   /* Avoid subtracting two nearly identical world positions at small near clips. */
   const float3 ray_view = view.point_homogeneous_to_view(
@@ -105,8 +175,6 @@ struct UnpackResources {
                                    normalize(ray_dir_trace_raw) :
                                    float3(0.0f, 0.0f, -1.0f);
 
-  int2 src_px = clamp(int2(floor(uv_trace * float2(full_res))), int2(0), full_res - 1);
-  float raw_d = texelFetch(srt.in_depth_tx, src_px, 0).r;
   bool has_pre_hit = false;
   float3 pre_wp = float3(0.0f);
   float pre_hit_t = 0.0f;
@@ -117,8 +185,9 @@ struct UnpackResources {
                               (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u;
   const bool peel_alpha = deferred_alpha && srt.use_alpha_peel;
 
-  if (is_scaled) {
+  if (is_scaled && !is_refraction_layer && !sampled_glass) {
     /* Bound the primary query with the full-resolution footprint. */
+    const int2 center_px = src_px;
     const float2 trace_center = uv_trace * float2(full_res) - 0.5f;
     const int2 b_px = clamp(int2(floor(trace_center)), int2(0), full_res - 1);
     const uint excluded = PT_DATA_FLAG_HAS_VOLUMES | PT_DATA_FLAG_REFRACTION_LAYER |
@@ -243,7 +312,10 @@ struct UnpackResources {
                 if (cd > 0.0f) {
                   const float2 cuv = (float2(cand) + 0.5f) / float2(full_res);
                   const float err = abs(primary_view_position(view, cuv, cd).z - pre_vz);
-                  if (err < best_err) {
+                  if (err < best_err ||
+                      (err == best_err && all(equal(cand, center_px)) &&
+                       gbuf_reader.read_header(src_px).has_transmission()))
+                  {
                     best_err = err;
                     src_px = cand;
                     raw_d = cd;
@@ -709,7 +781,7 @@ struct UnpackResources {
     }
   }
   hit_ps.npr_direct_inst = float4(radiance, valid_ids ? float(snapped_inst_id) : -1.0f);
-  hit_ps.src_px_prim_pad = int4(src_px, valid_ids ? int(snapped_prim_idx) : -1, 1);
+  hit_ps.src_px_prim_pad = int4(src_px, valid_ids ? int(snapped_prim_idx) : -1, has_refraction ? 2 : 1);
   srt.out_primary_surface_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_ps;
 }
 

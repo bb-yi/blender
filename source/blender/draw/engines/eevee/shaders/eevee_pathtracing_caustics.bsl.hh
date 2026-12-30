@@ -28,6 +28,35 @@ struct CausticResources {
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
 };
 
+/* Curve offsets index segments, and shadow shells have no mesh records. Validate
+ * each offset before adding the local index, including for secondary visibility rays. */
+bool c_mesh_hit(CausticResources &srt,
+                uint iid,
+                uint pid,
+                InstanceRecord &inst,
+                PrimitiveRecord &prim,
+                MaterialRecord &mat)
+{
+  if (iid >= srt.pathtracing_data.instance_count) {
+    return false;
+  }
+  inst = srt.instance_buf[iid];
+  if ((inst.visibility_mask & (PT_INST_FLAG_CURVES | PT_INST_FLAG_SHADOW_SHELL)) != 0u ||
+      pid >= inst.primitive_count || inst.primitive_offset >= srt.pathtracing_data.primitive_count ||
+      pid >= srt.pathtracing_data.primitive_count - inst.primitive_offset)
+  {
+    return false;
+  }
+  prim = srt.primitive_buf[inst.primitive_offset + pid];
+  if (inst.material_offset >= srt.pathtracing_data.material_count ||
+      prim.material_id >= srt.pathtracing_data.material_count - inst.material_offset)
+  {
+    return false;
+  }
+  mat = srt.material_buf[inst.material_offset + prim.material_id];
+  return true;
+}
+
 float3 c_safe_norm(float3 v, float3 fb)
 {
   float l = dot(v, v);
@@ -411,9 +440,11 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     const float ht0 = rayQueryGetIntersectionT(q0, true);
     const uint i0 = rayQueryGetIntersectionInstanceCustomIndex(q0, true);
     const uint p0 = rayQueryGetIntersectionPrimitiveIndex(q0, true);
-    const InstanceRecord inst0 = srt.instance_buf[i0];
-    const PrimitiveRecord prim0 = srt.primitive_buf[inst0.primitive_offset + p0];
-    mat0 = srt.material_buf[inst0.material_offset + prim0.material_id];
+    InstanceRecord inst0 = {};
+    PrimitiveRecord prim0 = {};
+    if (!c_mesh_hit(srt, i0, p0, inst0, prim0, mat0)) {
+      return;
+    }
     if ((mat0.flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
         (mat0.flags & PT_MAT_FLAG_THIN_WALLED) == 0u && mat0.params.w > 1.001f)
     {
@@ -448,9 +479,12 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     if (rayQueryGetIntersectionType(oq, true) != gpu_RayQueryCommittedIntersectionNone) {
       const uint oi = rayQueryGetIntersectionInstanceCustomIndex(oq, true);
       const uint op = rayQueryGetIntersectionPrimitiveIndex(oq, true);
-      const InstanceRecord oinst = srt.instance_buf[oi];
-      const PrimitiveRecord oprim = srt.primitive_buf[oinst.primitive_offset + op];
-      const MaterialRecord omat = srt.material_buf[oinst.material_offset + oprim.material_id];
+      InstanceRecord oinst = {};
+      PrimitiveRecord oprim = {};
+      MaterialRecord omat = {};
+      if (!c_mesh_hit(srt, oi, op, oinst, oprim, omat)) {
+        return;
+      }
       if ((omat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_THIN_WALLED |
                          PT_MAT_FLAG_TRANSPARENT_SHADOW)) == 0u)
       {
@@ -498,9 +532,12 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     const float ht = rayQueryGetIntersectionT(q, true);
     const uint iid = rayQueryGetIntersectionInstanceCustomIndex(q, true);
     const uint pid = rayQueryGetIntersectionPrimitiveIndex(q, true);
-    const InstanceRecord inst = srt.instance_buf[iid];
-    const PrimitiveRecord prim = srt.primitive_buf[inst.primitive_offset + pid];
-    const MaterialRecord mat = srt.material_buf[inst.material_offset + prim.material_id];
+    InstanceRecord inst = {};
+    PrimitiveRecord prim = {};
+    MaterialRecord mat = {};
+    if (!c_mesh_hit(srt, iid, pid, inst, prim, mat)) {
+      break;
+    }
     const float3x3 om = float3x3(
         inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
     const float3x3 nm = transpose(inverse(om));
@@ -584,11 +621,17 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
   if (rayQueryGetIntersectionType(vq, true) != gpu_RayQueryCommittedIntersectionNone) {
     const uint vi = rayQueryGetIntersectionInstanceCustomIndex(vq, true);
     const uint vp_i = rayQueryGetIntersectionPrimitiveIndex(vq, true);
-    const InstanceRecord vinst = srt.instance_buf[vi];
-    const PrimitiveRecord vprim = srt.primitive_buf[vinst.primitive_offset + vp_i];
-    const MaterialRecord vmat = srt.material_buf[vinst.material_offset + vprim.material_id];
-    if ((vmat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_THIN_WALLED |
-                       PT_MAT_FLAG_TRANSPARENT_SHADOW)) == 0u)
+    InstanceRecord vinst = {};
+    PrimitiveRecord vprim = {};
+    MaterialRecord vmat = {};
+    if (!c_mesh_hit(srt, vi, vp_i, vinst, vprim, vmat)) {
+      /* Shadow-only shells do not occlude camera visibility. */
+      if ((vinst.visibility_mask & PT_INST_FLAG_SHADOW_SHELL) == 0u) {
+        return;
+      }
+    }
+    else if ((vmat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_THIN_WALLED |
+                            PT_MAT_FLAG_TRANSPARENT_SHADOW)) == 0u)
     {
       return;
     }

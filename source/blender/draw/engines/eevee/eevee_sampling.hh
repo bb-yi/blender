@@ -52,6 +52,8 @@ class Sampling {
   uint64_t motion_blur_steps_ = 1;
   /** Automatic offline PT sub-samples per denoised Film frame (1 when unused). */
   int auto_pt_spp_ = 1;
+  /** Original sample count saved before auto_pt_spp_ halving (restored if AUTO falls back to NRD). */
+  uint64_t pre_auto_spp_sample_count_ = 0;
   /** Increases if the view and the scene is static. Does increase sequentially. */
   int64_t viewport_sample_ = 0;
   /** Tag to reset sampling for the next sample. */

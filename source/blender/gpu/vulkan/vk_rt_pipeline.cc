@@ -77,10 +77,9 @@ static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 
   /* RenderGraph (`VKRTDispatchNode` + `VKResourceAccessInfo`) emits exact per-resource barriers
    * for all bound UBOs, SSBOs (including RW SSBOs via `rw_mask`), samplers, and storage images
-   * both before and after this node. However, `VK_ACCESS_WRITE_MASK` does not include
-   * `VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR` and refitted BLAS buffers are not directly
-   * linked to this node, so keep a narrow AS-build -> trace barrier here without stalling
-   * unrelated graphics/compute/transfer work. */
+   * both before and after this node. However, refitted BLAS buffers are not directly linked to
+   * this node, so keep a narrow AS-build -> trace barrier here without stalling unrelated
+   * graphics/compute/transfer work. */
   VkMemoryBarrier pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   pre_barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
   pre_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
@@ -361,6 +360,8 @@ bool VKRTProgram::init_layout(VkShaderStageFlags stage_flags)
   for (uint32_t b = 44; b <= 47; b++) {
     add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   }
+  add_b(57, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  add_b(58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
   add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
   add_b(48, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
   for (uint32_t b = 38; b <= 43; b++) {
@@ -709,24 +710,37 @@ VKRTPipeline::VKRTPipeline(const char *name,
   const uint32_t sbt_size = hit_off + stride;
 
   Vector<uint8_t> handles(3 * handle_size);
-  pfn_get_group_handles_(vk_dev, program_->vk_pipeline, 0, 3, handles.size(), handles.data());
+  const VkResult handle_res = pfn_get_group_handles_(
+      vk_dev, program_->vk_pipeline, 0, 3, handles.size(), handles.data());
+  if (handle_res != VK_SUCCESS) {
+    return;
+  }
 
   Vector<uint8_t> sbt_cpu(sbt_size, 0);
   std::memcpy(sbt_cpu.data() + 0, handles.data() + 0 * handle_size, handle_size);
   std::memcpy(sbt_cpu.data() + miss_off, handles.data() + 1 * handle_size, handle_size);
   std::memcpy(sbt_cpu.data() + hit_off, handles.data() + 2 * handle_size, handle_size);
 
-  sbt_buffer_.create(sbt_size,
-                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
-                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                     VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                     1.0f,
-                     false,
-                     name);
-  sbt_buffer_.update_immediately(sbt_cpu.data());
-
+  if (!sbt_buffer_.create(sbt_size,
+                          VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                          1.0f,
+                          false,
+                          name,
+                          base_align))
+  {
+    return;
+  }
   const VkDeviceAddress sbt_addr = sbt_buffer_.device_address_get();
+  if (sbt_addr == 0 || (base_align > 0 && (sbt_addr % base_align) != 0)) {
+    sbt_buffer_.free();
+    return;
+  }
+  sbt_buffer_.update_immediately(sbt_cpu.data());
+  sbt_buffer_.flush();
+
   raygen_region_ = {sbt_addr + 0, stride, stride};
   miss_region_ = {sbt_addr + miss_off, stride, stride};
   hit_region_ = {sbt_addr + hit_off, stride, stride};
@@ -749,7 +763,7 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
   }
   if (!valid_ || !b.tlas || !b.pathtracing_data ||
       b.ssbos.size() > std::ssize(RTDispatchBindings::ssbo_bindings) || b.samplers.size() > 9 ||
-      b.storage_images.size() > 11)
+      b.storage_images.size() > 13)
   {
     return false;
   }
@@ -919,8 +933,11 @@ bool VKRTPipeline::dispatch(const RTDispatchBindings &b)
     img_infos[i] = {VK_NULL_HANDLE, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = dst_set;
-    /* Bindings 31 and 32 are reserved by the bindless material array and ReSTIR buffer. */
-    w.dstBinding = (i < 7) ? uint32_t(24 + i) : uint32_t(44 + (i - 7));
+    /* Bindings 31 and 32 are reserved by the bindless material array and ReSTIR buffer;
+     * 49..53,55 are used by kDefaultTraceRwMask SSBOs. SH1 images use free slots 57,58. */
+    w.dstBinding = (i < 7) ? uint32_t(24 + i) :
+                   (i < 11) ? uint32_t(44 + (i - 7)) :
+                              uint32_t(57 + (i - 11));
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     w.pImageInfo = &img_infos[i];

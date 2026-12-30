@@ -40,6 +40,173 @@ float3 ycocg_to_linear(float3 color)
   return pt_safe_linear_rgb(rgb);
 }
 
+/* ---- Official NVIDIA NRD 4.18 SH (SG) Resolve & ReJitter (translated from NRD.hlsli) ---- */
+struct NrdSG {
+  float c0;
+  float2 chroma;
+  float3 c1;
+  float sharpness;
+};
+
+float3 nrd_safe_normalize(float3 v)
+{
+  const float l = dot(v, v);
+  return (l > 1e-12f) ? (v * inversesqrt(l)) : float3(0.0f);
+}
+
+float4 nrd_decode_normal_roughness_101010(float3 p)
+{
+  const float t = p.z * 2.0f - 1.0f;
+  float4 r;
+  r.x = p.x - p.y;
+  r.y = p.x + p.y - 1.0f;
+  r.z = (t < 0.0f ? -1.0f : 1.0f) * (1.0f - abs(r.x) - abs(r.y));
+  r.xyz = nrd_safe_normalize(r.xyz);
+  if (dot(r.xyz, r.xyz) < 1e-6f) {
+    r.xyz = float3(0.0f, 0.0f, 1.0f);
+  }
+  r.w = abs(t);
+  return r;
+}
+
+NrdSG nrd_unpack_sh(float4 sh0, float3 sh1)
+{
+  NrdSG sg;
+  sg.c0 = sh0.x;
+  sg.chroma = sh0.yz;
+  sg.c1 = sh1;
+  sg.sharpness = 0.0f;
+  return sg;
+}
+
+float3 nrd_sg_extract_direction(NrdSG sg)
+{
+  return nrd_safe_normalize(sg.c1);
+}
+
+float3 nrd_ycocg_to_linear_corrected(float y, float y0, float2 cocg)
+{
+  const float y_clamped = max(y, 0.0f);
+  const float2 c_corr = cocg * ((y_clamped + 1e-6f) / (max(y0, 0.0f) + 1e-6f));
+  return ycocg_to_linear(float3(y_clamped, c_corr));
+}
+
+float nrd_pow5(float x)
+{
+  const float t = clamp(1.0f - x, 0.0f, 1.0f);
+  const float t2 = t * t;
+  return t2 * t2 * t;
+}
+
+float nrd_distribution_term(float roughness, float noh)
+{
+  const float m = roughness * roughness;
+  const float m2 = m * m;
+  const float t = (noh * m2 - noh) * noh + 1.0f;
+  const float a = m / max(t, 1e-6f);
+  return (a * a) * (1.0f / 3.14159265359f);
+}
+
+float nrd_geometry_term(float roughness, float nol, float nov)
+{
+  const float m = roughness * roughness;
+  const float m2 = m * m;
+  const float a = nov * sqrt((nol - m2 * nol) * nol + m2);
+  const float b = nol * sqrt((nov - m2 * nov) * nov + m2);
+  return 0.5f / max(a + b, 1e-6f);
+}
+
+float nrd_diffuse_term(float roughness, float nol, float nov, float voh)
+{
+  const float f = 2.0f * voh * voh * roughness - 0.5f;
+  const float fdv = f * nrd_pow5(nov) + 1.0f;
+  const float fdl = f * nrd_pow5(nol) + 1.0f;
+  return (fdv * fdl) * (1.0f / 3.14159265359f);
+}
+
+float2 nrd_compute_brdfs(float3 ld, float3 ls, float3 n, float3 v, float roughness)
+{
+  const float nov = abs(dot(n, v));
+  const float3 hd = nrd_safe_normalize(ld + v);
+  const float nol_d = clamp(dot(n, ld), 0.0f, 1.0f);
+  const float voh_d = abs(dot(v, hd));
+  const float diff = nrd_diffuse_term(roughness, nol_d, nov, voh_d) * nol_d;
+
+  const float3 hs = nrd_safe_normalize(ls + v);
+  const float nol_s = clamp(dot(n, ls), 0.0f, 1.0f);
+  const float noh_s = clamp(dot(n, hs), 0.0f, 1.0f);
+  const float spec = nrd_distribution_term(roughness, noh_s) *
+                     nrd_geometry_term(roughness, nol_s, nov) * nol_s;
+  return float2(diff, spec);
+}
+
+float nrd_sg_inner_product(float c0_a, float s_a, float3 d_a, float c0_b, float s_b, float3 d_b)
+{
+  const float um_len = length(s_a * d_a + s_b * d_b);
+  const float exp_term = exp(um_len - s_a - s_b);
+  const float other = 1.0f - exp(-2.0f * um_len);
+  return (2.0f * 3.14159265359f * c0_a * c0_b * exp_term * other) / max(um_len, 1e-6f);
+}
+
+float3 nrd_sg_resolve_diffuse(NrdSG sg, float3 n)
+{
+  const float3 l = nrd_sg_extract_direction(sg);
+  const float ndf_s = 1.0f;
+  const float light_s = 2.0f;
+  const float s_sum = light_s + ndf_s;
+  const float light_c0 = sg.c0 * s_sum / (2.0f * (1.0f - exp(-2.0f * s_sum)));
+  float y = nrd_sg_inner_product(1.0f, ndf_s, n, light_c0, light_s, l) * (1.0f / 3.14159265359f);
+  y = max(y, sg.c0 * (1.0f / 3.14159265359f));
+  return nrd_ycocg_to_linear_corrected(y, sg.c0, sg.chroma);
+}
+
+float3 nrd_sg_resolve_specular(NrdSG sg, float3 n, float3 v, float roughness)
+{
+  const float m = roughness * roughness;
+  const float m2 = m * m;
+  const float3 l = nrd_sg_extract_direction(sg);
+  const float nol = clamp(dot(n, l), 0.0f, 1.0f);
+  const float nov = abs(dot(n, v));
+  const float proj_nov = sqrt(mix(nov * nov, 1.0f, m2));
+  const float gmod = nrd_geometry_term(roughness, nol, nov);
+  float y = sg.c0 * 2.0f * (nov + proj_nov) * gmod * nol;
+  y = max(y, sg.c0 * (1.0f / 3.14159265359f));
+  return nrd_ycocg_to_linear_corrected(y, sg.c0, sg.chroma);
+}
+
+float2 nrd_sg_rejitter(NrdSG diff_sg,
+                       NrdSG spec_sg,
+                       float3 v,
+                       float roughness,
+                       float z,
+                       float ze,
+                       float zw,
+                       float zn,
+                       float zs,
+                       float3 n,
+                       float3 ne,
+                       float3 nw,
+                       float3 nn,
+                       float3 ns)
+{
+  const float r = max(roughness, 0.05f);
+  const float3 ld = nrd_sg_extract_direction(diff_sg);
+  float3 ls = nrd_sg_extract_direction(spec_sg);
+  const float smc = (1.0f - exp2(-200.0f * r * r)) * sqrt(clamp(r, 0.0f, 1.0f));
+  ls = nrd_safe_normalize(mix(v, ls, smc));
+
+  const float2 brdf_c = nrd_compute_brdfs(ld, ls, n, v, r);
+  const float3 navg = nrd_safe_normalize(ne + nw + nn + ns);
+  const float2 brdf_a = nrd_compute_brdfs(ld, ls, navg, v, r);
+
+  const float2 j = clamp((brdf_c + 1e-6f) / (brdf_a + 1e-6f), float2(0.5f), float2(2.0f));
+  const float nov = abs(dot(n, v));
+  const float z_thresh = 0.01f * abs(z) / (nov * 0.95f + 0.05f);
+  float4 w = step(abs(float4(ze, zw, zn, zs) - float4(z)), float4(z_thresh));
+  w *= step(float4(0.01f), float4(dot(ne, n), dot(nw, n), dot(nn, n), dot(ns, n)));
+  return (dot(w, float4(1.0f)) > 3.5f) ? j : float2(1.0f);
+}
+
 float3 pt_safe_norm(float3 v, float3 fb)
 {
   const float l = dot(v, v);

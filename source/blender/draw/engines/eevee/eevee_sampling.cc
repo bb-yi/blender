@@ -91,6 +91,7 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
                            1;
   discard_count_ = 0;
   auto_pt_spp_ = 1;
+  pre_auto_spp_sample_count_ = 0;
   const bool sequence = inst_.path_tracing.sequence_render_active();
   if (sequence) {
     sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
@@ -132,8 +133,14 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
   /* Cap auto_pt_spp_ <= 2 at >= 32 spp (with motion_blur_steps_ == 1) so NRD/DLSS-RR/OIDN3/SHaRC
    * retain >= 16 temporal frames and >= 4 auto-split shutter intervals on moving stills while
    * giving static indoor scenes with R_MBLUR enabled 2x Frame-0 samples and faster offline NRD. */
+  const bool pt_may_auto_spp = ELEM(pt_denoiser_pref,
+                                    PATHTRACING_EEVEE_DENOISER_AUTO,
+                                    PATHTRACING_EEVEE_DENOISER_DLSS_RR,
+                                    PATHTRACING_EEVEE_DENOISER_OIDN3,
+                                    PATHTRACING_EEVEE_DENOISER_NRD_SH);
   if (pt_enabled && !inst_.is_viewport() && !sequence && motion_blur_steps_ == 1 &&
-      scene_ref != nullptr && pt_denoise_on &&
+      scene_ref != nullptr && pt_denoise_on && pt_may_auto_spp &&
+      !explicit_dof_jitter && !auto_pt_dof_jitter &&
       scene_ref->eevee.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
       scene_ref->eevee.pathtracing_debug_view == 0 && !inst_.path_tracing.realtime_1spp() &&
       !user_explicit_pt_spp)
@@ -142,6 +149,7 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
       auto_pt_spp_ = 2;
     }
     if (auto_pt_spp_ > 1) {
+      pre_auto_spp_sample_count_ = sample_count_;
       sample_count_ = divide_ceil_u(sample_count_, uint64_t(auto_pt_spp_));
     }
   }
@@ -233,12 +241,22 @@ void Sampling::init(const Object &probe_object)
   sample_count_ = max_ii(1, lightprobe.grid_bake_samples);
   discard_count_ = 0;
   auto_pt_spp_ = 1;
+  pre_auto_spp_sample_count_ = 0;
   sample_ = 0;
   start_render_time_ = BLI_time_now_seconds();
 }
 
 void Sampling::end_sync()
 {
+  if (auto_pt_spp_ > 1 && pre_auto_spp_sample_count_ > 0 && inst_.path_tracing.enabled() &&
+      (!inst_.path_tracing.denoise_enabled() || dof_ring_count_ > 0) &&
+      motion_blur_steps_ == 1)
+  {
+    sample_count_ = pre_auto_spp_sample_count_;
+    auto_pt_spp_ = 1;
+    pre_auto_spp_sample_count_ = 0;
+  }
+
   if (reset_) {
     viewport_sample_ = 0;
     start_render_time_ = BLI_time_now_seconds();

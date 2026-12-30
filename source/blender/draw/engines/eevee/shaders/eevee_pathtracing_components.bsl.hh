@@ -28,6 +28,9 @@ struct ComponentResources {
   [[sampler(9)]] const sampler2D transmission_tx;
   [[sampler(10)]] const usampler2DArray history_tx;
   [[sampler(11)]] const sampler2D shadow_tx;
+  [[sampler(12)]] const sampler2D diffuse_indirect_sh1_tx;
+  [[sampler(13)]] const sampler2D specular_indirect_sh1_tx;
+  [[sampler(14)]] const sampler2D nrd_normal_roughness_tx;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[storage(1, read)]] const PrimarySurfaceRecord (&in_primary_surface_buf)[];
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
@@ -37,6 +40,7 @@ struct ComponentResources {
   [[push_constant]] const bool global_lighting;
   [[push_constant]] const bool denoise;
   [[push_constant]] const bool shared_lighting;
+  [[push_constant]] const bool use_sh;
   [[push_constant]] const bool filter_direct;
   [[push_constant]] const bool sigma_sun;
   [[push_constant]] const bool split_world_sun;
@@ -323,15 +327,29 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       float3 si;
       if (srt.shared_lighting) {
         const PathTracingAux aux = srt.in_aux_buf[uint(p.y * trace_size.x + p.x)];
-        di = pt_safe_linear_rgb(
-            pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb) *
-            pt_safe_linear_rgb(aux.diff_factor.rgb));
+        float3 di_raw;
+        float3 si_raw;
+        if (srt.use_sh) {
+          const float4 nr_c = nrd_decode_normal_roughness_101010(
+              texelFetch(srt.nrd_normal_roughness_tx, nrd_px, 0).xyz);
+          const float3 v_dir = nrd_safe_normalize(
+              view.is_perspective() ? (view.viewinv[3].xyz - position) : view.viewinv[2].xyz);
+          const NrdSG dsg = nrd_unpack_sh(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0),
+                                          texelFetch(srt.diffuse_indirect_sh1_tx, nrd_px, 0).rgb);
+          const NrdSG ssg = nrd_unpack_sh(texelFetch(srt.specular_indirect_tx, nrd_px, 0),
+                                          texelFetch(srt.specular_indirect_sh1_tx, nrd_px, 0).rgb);
+          di_raw = nrd_sg_resolve_diffuse(dsg, nr_c.xyz);
+          si_raw = nrd_sg_resolve_specular(ssg, nr_c.xyz, v_dir, nr_c.w);
+        }
+        else {
+          di_raw = ycocg_to_linear(texelFetch(srt.diffuse_indirect_tx, nrd_px, 0).rgb);
+          si_raw = ycocg_to_linear(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb);
+        }
+        di = pt_safe_linear_rgb(di_raw * pt_safe_linear_rgb(aux.diff_factor.rgb));
         if (srt.split_world_sun) {
           di += rgb9e5_decode(floatBitsToUint(aux.diff_factor.w));
         }
-        si = pt_safe_linear_rgb(
-            pt_safe_linear_rgb(texelFetch(srt.specular_indirect_tx, nrd_px, 0).rgb) *
-            pt_safe_linear_rgb(aux.spec_factor.rgb));
+        si = pt_safe_linear_rgb(si_raw * pt_safe_linear_rgb(aux.spec_factor.rgb));
       }
       else {
         di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);

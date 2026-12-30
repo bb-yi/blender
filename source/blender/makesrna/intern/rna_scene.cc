@@ -10660,8 +10660,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        "AUTO",
        0,
        "Auto",
-       "Use Compute RayQuery for interactive views without volumes. Otherwise prefer RayGen + "
-       "SER when supported"},
+       "Prefer Compute RayQuery for simple views and opaque NRD surfaces. Use RayGen + SER "
+       "for more complex shading when supported"},
       {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "RayGen + SER", "RT pipeline with Shader Execution Reordering"},
       {PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY, "COMPUTE_RAYQUERY", 0, "Compute RayQuery", "Inline hardware ray tracing"},
       {0, nullptr, 0, nullptr, nullptr},

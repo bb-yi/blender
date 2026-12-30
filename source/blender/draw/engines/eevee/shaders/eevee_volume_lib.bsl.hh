@@ -286,6 +286,14 @@ SphericalHarmonicL1<float4> volume_phase_function_as_sh_L1(float3 V, float g)
 struct VolumeResolveSample {
   float3 transmittance;
   float3 scattering;
+
+  float3 remove_scattering(float3 color) const
+  {
+    const float3 epsilon = float3(1.0e-4f);
+    return mix(float3(0.0f),
+               (color - scattering) / max(transmittance, epsilon),
+               greaterThan(transmittance, epsilon));
+  }
 };
 
 struct UnifiedVolumeData {

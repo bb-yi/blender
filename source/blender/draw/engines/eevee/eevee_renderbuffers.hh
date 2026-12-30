@@ -49,6 +49,11 @@ class RenderBuffers {
   TextureFromPool nrd_motion_tx;
   TextureFromPool nrd_output_tx;
   TextureFromPool nrd_output_specular_tx;
+  bool nrd_use_sh = false;
+  TextureFromPool nrd_diffuse_sh1_tx;
+  TextureFromPool nrd_specular_sh1_tx;
+  TextureFromPool nrd_output_diffuse_sh1_tx;
+  TextureFromPool nrd_output_specular_sh1_tx;
   TextureFromPool nrd_validation_tx;
   TextureFromPool nrd_direct_tx;
   /* PT direct-light split for the camera-hit NPR Tree contract. */

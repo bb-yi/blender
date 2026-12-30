@@ -144,6 +144,13 @@
 #define PT_DATA_FLAG2_HAS_DEFERRED_ALPHA (1u << 12u)
 /* Bits 13..14 live in eevee_pathtracing_ray_flags.h. */
 #define PT_DATA_FLAG2_DIRECT_RECONSTRUCT (1u << 15u)
+#define PT_DATA_FLAG2_NRD_SH (1u << 16u)
+#define PT_DATA_FLAG2_OIDN3_MODE (1u << 18u)
+
+/* Shared REBLUR hit-distance normalization constants (keep synced with vk_nrd.cc). */
+#define PT_NRD_HITDIST_A 3.0f
+#define PT_NRD_HITDIST_B 0.1f
+#define PT_NRD_HITDIST_C 20.0f
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)
 #define PT_VDB_FLAG_EMIT_CAMERA_ONLY (1u << 1u)
@@ -238,6 +245,7 @@ struct [[host_shared]] PathTracingData {
   float4x4 froxel_winmat_finite;
   float4 froxel_depth_params; /* x=depth_near, y=depth_far, z=depth_distribution, w=is_persp(1/0) */
   float4 froxel_info;         /* x=anisotropy_g, y=emission_z_scale, z=max_dist, w=froxel_slices */
+  uint4 reuse_params;         /* x = successful SHaRC train dispatches. */
 };
 
 struct [[host_shared]] PTShadowPassHeader {
@@ -349,14 +357,6 @@ struct [[host_shared]] SharcSlot {
   float4 guiding_vmf; /* xyz = 亮度加权方向矩 S_ema, w = 亮度总权重 W_ema */
 };
 
-struct [[host_shared]] SharcScratchNode {
-  float4 pos_pad;
-  float4 local_pad;
-  float4 emis_pad;
-  float4 step_w_pad;
-  uint4 packed_meta; /* x = norm_pk, y = demod_pk, z = valid, w = 0 */
-};
-
 struct [[host_shared]] PathTracingAux {
   /* NRD factor and SIGMA weight or RGB9E5 world diffuse. RR uses transmittance and volume emission. */
   float4 diff_factor;
@@ -439,7 +439,7 @@ struct [[host_shared]] PrimarySurfaceRecord {
   float4 disocc_age_flags_pad; /* x=prev_disoccluded, y=hist_age, z=npr_pixel_flags, w=0 */
   float4 sss_params;           /* SSS radius and weight, or strand tangent and -roughness. */
   float4 npr_direct_inst;      /* rgb=NPR direct or camera background, a=snapped_inst_id (or -1) */
-  int4 src_px_prim_pad;        /* xy=actual gbuf_unpack src_px, z=snapped_prim_idx (or -1), w=valid_surface (1/0) */
+  int4 src_px_prim_pad;        /* xy=raster texel, z=snapped primitive or -1, w=sky 0, surface 1, glass 2 */
 };
 
 /* ReSTIR PT Enhanced (48B AOS Reservoir, Novum 44B 布局 + 16B 对齐尾槽) */

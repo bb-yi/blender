@@ -9,6 +9,7 @@
 #include "BKE_appdir.hh"
 
 #include "BLI_fileops.hh"
+#include "BLI_mutex.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_simd.hh"
 #include "GPU_capabilities.hh"
@@ -25,6 +26,7 @@
 #include "vk_shader_compiler.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -220,16 +222,9 @@ static uint32_t spirv_target_version_get()
   return device.extensions_get().spirv_1_4 ? shaderc_spirv_version_1_4 : shaderc_spirv_version_1_3;
 }
 
-static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_extra)
+static bool read_spirv_from_disk(VKShaderModule &shader_module)
 {
-  if (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) {
-    /* Debug information is not part of the cached SPIR-V, so don't use the cache in this case. */
-    return false;
-  }
-  if (!cache_dir_get().has_value()) {
-    return false;
-  }
-  shader_module.build_sources_hash(hash_extra);
+  BLI_assert(!shader_module.sources_hash.empty());
   std::string spirv_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash + ".spv";
   std::string sidecar_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash +
                              ".sidecar.bin";
@@ -675,10 +670,9 @@ class ScopedLargeOptimizeGuard {
 
 }  // namespace
 
-static bool compile_ex(shaderc::Compiler &compiler,
-                       VKShader &shader,
-                       shaderc_shader_kind stage,
-                       VKShaderModule &shader_module)
+bool VKShaderCompiler::compile_module(VKShader &shader,
+                                      shaderc_shader_kind stage,
+                                      VKShaderModule &shader_module)
 {
   std::string full_name = shader.name_get() + "_" + to_stage_name(stage);
 
@@ -743,23 +737,35 @@ static bool compile_ex(shaderc::Compiler &compiler,
   const std::string unoptimized_hash_extra = optimized_hash_extra + ":unoptimized-v1";
   const std::string fallback_hash_extra = optimized_hash_extra + ":unoptimized-fallback-v1";
   std::string fallback_sources_hash;
-  if (do_optimize) {
-    if (read_spirv_from_disk(shader_module, optimized_hash_extra)) {
+  std::unique_lock<Mutex> compile_lock;
+  if (!debug_info && cache_dir_get()) {
+    shader_module.build_sources_hash(do_optimize ? optimized_hash_extra : unoptimized_hash_extra);
+    if (read_spirv_from_disk(shader_module)) {
       return true;
     }
-    std::string optimized_sources_hash = std::move(shader_module.sources_hash);
-    if (read_spirv_from_disk(shader_module, fallback_hash_extra)) {
+
+    /* Different material passes often share a stage. Serialize cold misses until both
+     * cache files are published, then validate the result just like any other hit.
+     * Striped locks bound storage. Collisions only delay work, never select a binary. */
+    static std::array<Mutex, 4096> compile_locks;
+    const size_t index = std::hash<std::string>{}(shader_module.sources_hash) % compile_locks.size();
+    compile_lock = std::unique_lock(compile_locks[index]);
+    if (read_spirv_from_disk(shader_module)) {
       return true;
     }
-    fallback_sources_hash = std::move(shader_module.sources_hash);
-    shader_module.sources_hash = std::move(optimized_sources_hash);
-  }
-  else {
-    if (read_spirv_from_disk(shader_module, unoptimized_hash_extra)) {
-      return true;
+    if (do_optimize) {
+      std::string optimized_sources_hash = std::move(shader_module.sources_hash);
+      shader_module.build_sources_hash(fallback_hash_extra);
+      if (read_spirv_from_disk(shader_module)) {
+        return true;
+      }
+      fallback_sources_hash = std::move(shader_module.sources_hash);
+      shader_module.sources_hash = std::move(optimized_sources_hash);
     }
   }
 
+  ScopedShadercCompiler scoped_compiler;
+  shaderc::Compiler &compiler = scoped_compiler.get();
   const bool spirv_1_4 = VKBackend::get().device.extensions_get().spirv_1_4;
   shaderc::CompileOptions options = shaderc_compiler_pool().clone_options(
       spirv_1_4, do_optimize, debug_info);
@@ -895,14 +901,6 @@ static bool compile_ex(shaderc::Compiler &compiler,
     return true;
   }
   return false;
-}
-
-bool VKShaderCompiler::compile_module(VKShader &shader,
-                                      shaderc_shader_kind stage,
-                                      VKShaderModule &shader_module)
-{
-  ScopedShadercCompiler scoped_compiler;
-  return compile_ex(scoped_compiler.get(), shader, stage, shader_module);
 }
 
 /** \} */

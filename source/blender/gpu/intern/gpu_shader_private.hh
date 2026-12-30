@@ -249,6 +249,7 @@ class ShaderCompiler {
 
   bool is_compiling();
   void wait_for_all();
+  void wait_for_shaders();
   void pause_all();
   void continue_all();
 };

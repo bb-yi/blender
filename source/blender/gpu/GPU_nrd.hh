@@ -18,10 +18,6 @@ struct NrdDenoiseInput {
   /* 稳定的视口/实例标识（例如 PathTracingModule*），禁止使用池化纹理指针，
    * 因为 RenderBuffers 的 TextureFromPool 指针可能跨帧轮换。 */
   const void *viewport_id = nullptr;
-  /* 离线/动画渲染模式：启用更稳健的 NRD 时域积累参数，抑制连播沸腾噪点。 */
-  bool is_animation = false;
-  /* 视口相机交互导航中：收紧 NRD 时域历史与 anti-lag，抑制移动拖影。 */
-  bool is_navigating = false;
   Texture *color = nullptr;
   Texture *specular = nullptr;
   Texture *normal_roughness = nullptr;
@@ -29,6 +25,12 @@ struct NrdDenoiseInput {
   Texture *motion = nullptr;
   Texture *output = nullptr;
   Texture *output_specular = nullptr;
+  /* Optional SH1 directional buffers (RGBA16F) for REBLUR_SH denoisers. */
+  Texture *color_sh1 = nullptr;
+  Texture *specular_sh1 = nullptr;
+  Texture *output_sh1 = nullptr;
+  Texture *output_specular_sh1 = nullptr;
+  bool use_sh = false;
   /* SIGMA shadow: packed sun penumbra in, denoised shadow in [0,1] out. */
   Texture *shadow = nullptr;
   Texture *shadow_output = nullptr;
@@ -48,6 +50,8 @@ struct NrdDenoiseInput {
   float camera_jitter_prev[2] = {0.0f, 0.0f};
   /* Frame delta in milliseconds (<= 0 falls back to 16.67 ms / 60 Hz reference step). */
   float frame_time_delta_ms = 0.0f;
+  /* One-shot image renders can recycle the integration, never the history. */
+  bool is_still_render = false;
   bool reset_history = false;
   const float *view_to_clip = nullptr;
   const float *world_to_view = nullptr;

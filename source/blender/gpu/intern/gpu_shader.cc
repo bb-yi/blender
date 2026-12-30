@@ -1325,6 +1325,22 @@ void ShaderCompiler::wait_for_all()
   compilation_finished_notification_.wait(lock, [&]() { return !is_compiling_impl(); });
 }
 
+void ShaderCompiler::wait_for_shaders()
+{
+  /* Passes only depend on shader compilation. Backend pipelines share this worker
+   * queue but have their own readiness and cancellation checks in the renderer. */
+  std::unique_lock lock(mutex_);
+  BLI_assert(!is_paused_);
+  compilation_finished_notification_.wait(lock, [&]() {
+    for (const AsyncCompilation *compilation : async_compilations_.values()) {
+      if (!compilation->pipeline_compile && !compilation->is_ready) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 void ShaderCompiler::pause_all()
 {
   std::unique_lock lock(mutex_);

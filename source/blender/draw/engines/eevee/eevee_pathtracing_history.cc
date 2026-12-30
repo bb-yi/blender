@@ -90,19 +90,36 @@ bool PathTracingModule::is_first_kept_sequence_sample() const
   return inst_.sampling.sample_index() == inst_.sampling.discard_count() + 1;
 }
 
+bool PathTracingModule::validation_overlay_active() const
+{
+  if (!enabled_ || use_reconstruction() || !denoise_enabled()) {
+    return false;
+  }
+  const int channels = (inst_.scene != nullptr &&
+                        inst_.scene->eevee.pathtracing_channels_initialized != 0) ?
+                           inst_.scene->eevee.pathtracing_channels :
+                           15;
+  return (channels & PATHTRACING_EEVEE_CHANNEL_VALIDATION) != 0 ||
+         std::getenv("EEVEE_PT_NRD_VALIDATE") != nullptr;
+}
+
 float2 PathTracingModule::trace_jitter_get() const
 {
-  /* REBLUR reconstructs illumination, not coverage. Film resolves each frame independently,
-   * so repeat a centered subpixel pattern for its kept samples. Lighting still uses the
-   * continuous frame counter. Keep progressive jitter for one sample and temporal upscaling. */
-  if (sequence_render_active() && denoise_enabled() && !use_reconstruction()) {
+  /* Film resolves raster coverage within each exposure, including transparent layers
+   * composited after ray reconstruction. */
+  if (sequence_render_active() && denoise_enabled()) {
     const int count = int(inst_.sampling.kept_sample_count());
     const int index = int(inst_.sampling.sample_index()) - int(inst_.sampling.discard_count()) - 1;
-    if (count > 1 && index >= 0 && index < count) {
+    const int per_step = int(inst_.sampling.samples_per_shutter_step());
+    const int group_size = per_step == 1 ? count : per_step;
+    /* Balance a two-sample exposure so both offsets cannot miss the same thin edge.
+     * A longer exposure may also have two samples per shutter step. Repeating its
+     * full pattern every frame would starve RR of new subpixel positions. */
+    const bool balance_rr_pair = animation_slot_ != nullptr && count == 2 &&
+                                 resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR;
+    if ((!use_reconstruction() || balance_rr_pair) && count > 1 && index >= 0 && index < count) {
       /* Pair opposite strata within each shutter interval. With only one sample at each
        * time, balance the entire exposure instead. Odd groups share the central stratum. */
-      const int per_step = int(inst_.sampling.samples_per_shutter_step());
-      const int group_size = per_step == 1 ? count : per_step;
       const int local = index % group_size;
       if ((group_size & 1) && local == group_size - 1) {
         return float2(0.0f);
@@ -116,10 +133,13 @@ float2 PathTracingModule::trace_jitter_get() const
       return float2(x / float(lattice), math::fract(x * step + 0.5f) - 0.5f);
     }
   }
+  /* Progressive jitter spans a trace pixel. Convert it to the raster units used by Film. */
   const uint2 primes(2, 3);
   double2 offset(0.0), sample;
   BLI_halton_2d(primes, offset, (history_.frame_counter % 64u) + 1u, sample);
-  return float2(sample) - 0.5f;
+  const int2 extent = math::max(inst_.film.render_extent_get(), int2(1));
+  const int2 trace = math::max(trace_extent_get(extent), int2(1));
+  return (float2(sample) - 0.5f) * (float2(extent) / float2(trace));
 }
 
 bool PathTracingModule::needs_vector_pass() const

@@ -242,7 +242,7 @@ float3 pt_rpte_lobe(PtHitSurface s, float3 wo, float3 wi, bool spec,
                      out float joint, out float marginal)
 {
   joint = marginal = 0.0f;
-  if (dot(s.n, wi) <= 0.0f || dot(s.off_n, wi) <= 0.0f || (spec && s.rough < 0.02f)) {
+  if (!pt_valid_reflection(wi, s.n, s.off_n) || (spec && s.rough < 0.02f)) {
     return float3(0.0f);
   }
   float nv = max(dot(s.n, wo), 1e-4f);

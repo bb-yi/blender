@@ -23,14 +23,30 @@
 
 namespace eevee {
 
-void forward_lighting_eval(KernelGlobals &kg,
-                           const ShadingData &sd,
-                           const ViewMatrices view,
-                           uint resource_id,
-                           Thickness thickness,
-                           float2 frag_co,
-                           float3 &radiance,
-                           float3 &transmittance)
+/* Use the same resolved bins as the final combine. Even a fully transparent surface can
+ * add a lit shader, and the reservoir's final weight also scales NPR additive color. */
+bool forward_has_light_closure(const ShadingData &sd,
+                               const PipelineConstants &pipe,
+                               const LightEvalData &light_eval)
+{
+  bool has_closure = false;
+  for (uint i = 0u; i < 3; i++) [[unroll]] {
+    if (light_eval.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+      ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
+      has_closure = has_closure || cl.weight() > CLOSURE_WEIGHT_CUTOFF;
+    }
+  }
+  return has_closure;
+}
+
+void forward_closure_lighting(KernelGlobals &kg,
+                              const ShadingData &sd,
+                              const ViewMatrices view,
+                              uint resource_id,
+                              Thickness thickness,
+                              float2 frag_co,
+                              float3 &radiance_direct,
+                              float3 &radiance_indirect)
 {
   const eevee::PipelineConstants &pipe = kg.pipe;
   if (!pipe.is_occupancy_pipe && pipe.use_forward_lighting) [[static_branch]] {
@@ -145,9 +161,6 @@ void forward_lighting_eval(KernelGlobals &kg,
     }
 
     /* Combine all radiance. */
-    float3 radiance_direct = float3(0.0f);
-    float3 radiance_indirect = float3(0.0f);
-
     for (uint i = 0u; i < 3; i++) [[unroll]] {
       if (srt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
         ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
@@ -179,6 +192,27 @@ void forward_lighting_eval(KernelGlobals &kg,
           radiance_indirect += indirect_light * cl.color * cl.npr.indirect_weight;
         }
       }
+    }
+  }
+}
+
+void forward_lighting_eval(KernelGlobals &kg,
+                           const ShadingData &sd,
+                           const ViewMatrices view,
+                           uint resource_id,
+                           Thickness thickness,
+                           float2 frag_co,
+                           float3 &radiance,
+                           float3 &transmittance)
+{
+  const eevee::PipelineConstants &pipe = kg.pipe;
+  if (!pipe.is_occupancy_pipe && pipe.use_forward_lighting) [[static_branch]] {
+    const Uniform &uni = kg.uniforms;
+    float3 radiance_direct = float3(0.0f);
+    float3 radiance_indirect = float3(0.0f);
+    if (forward_has_light_closure(sd, pipe, kg.light_eval.inner)) {
+      forward_closure_lighting(
+          kg, sd, view, resource_id, thickness, frag_co, radiance_direct, radiance_indirect);
     }
     radiance_direct += sd.npr_rim;
 

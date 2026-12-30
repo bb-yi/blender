@@ -6,6 +6,88 @@
 
 #include "eevee_pathtracing_light_lib.bsl.hh"
 
+/* Screen-space proposal for environment NEE. Only directions survive between traces.
+ * Previous, current and next banks are read, atomically populated and cleared respectively.
+ * A separate dispatch per sub-sample provides the required storage dependency. */
+static const float PT_SKY_GUIDE_MIX = 0.5f;
+
+uint pt_sky_guide_slot(uint2 tile, uint offset)
+{
+  const uint stride = (pt.resolution.x + PT_SKY_GUIDE_TILE - 1u) / PT_SKY_GUIDE_TILE;
+  const uint base = (pt.vol_pad2 & PT_SKY_GUIDE_PHASE_MASK) >> PT_SKY_GUIDE_PHASE_SHIFT;
+  const uint phase = (base - 1u + uint(pt.sub_sample_params.y) + offset) % 3u;
+  return (tile.x + stride * tile.y) * 3u + phase;
+}
+
+void pt_sky_guide_begin(uint2 px)
+{
+  if (any(px % PT_SKY_GUIDE_TILE != 0u)) {
+    return;
+  }
+  uint2 tile = px / PT_SKY_GUIDE_TILE;
+  sky_guide_buf[pt_sky_guide_slot(tile, 1u)] = 0u;
+  uint prev = sky_guide_buf[pt_sky_guide_slot(tile, 2u)];
+  uint age = (prev >> 16u) & 15u;
+  if (age > 1u) {
+    /* Carried proposals lose to every fresh observation, irrespective of invocation order. */
+    uint carried = ((age - 1u) << 16u) | (prev & 0xFFFFu);
+    InterlockedMax(sky_guide_buf[pt_sky_guide_slot(tile, 0u)], carried);
+  }
+}
+
+void pt_sky_guide_record(uint2 px, float3 wi)
+{
+  /* Random priority, remaining lifetime, octahedral direction (12:4:8:8). Selection never
+   * depends on contribution magnitude. Only train from the unconditional proposal. */
+  uint priority = pt_hash_u32((px.y * pt.resolution.x + px.x) ^ (pt.sample_index * 0x7543fb27u));
+  uint packed = pt_pack_oct(wi);
+  uint code = (priority & 0xFFF00000u) | (15u << 16u) |
+              ((packed >> 16u) & 0xFF00u) | ((packed >> 8u) & 0xFFu);
+  InterlockedMax(sky_guide_buf[pt_sky_guide_slot(px / PT_SKY_GUIDE_TILE, 0u)], code);
+}
+
+float4 pt_sky_guide_fit(uint2 px, float3 n, inout PtRng rng)
+{
+  const uint2 dims = (pt.resolution + PT_SKY_GUIDE_TILE - 1u) / PT_SKY_GUIDE_TILE;
+  float3 sum = float3(0.0f);
+  float count = 0.0f;
+  /* Jitter the footprint to avoid tile seams. Do not duplicate samples at image borders. */
+  float2 jitter = float2(rng.next(), rng.next());
+  int2 base = int2(floor((float2(px) + 0.5f) / float(PT_SKY_GUIDE_TILE) - jitter));
+  [unroll] for (int i = 0; i < 4; i++) {
+    int2 q = base + int2(i % 2, i / 2);
+    if (any(q < 0) || any(q >= int2(dims))) {
+      continue;
+    }
+    uint key = sky_guide_buf[pt_sky_guide_slot(uint2(q), 2u)];
+    if (((key >> 16u) & 15u) == 0u) {
+      continue;
+    }
+    float3 wi = pt_unpack_oct(((key & 0xFF00u) << 16u) | ((key & 255u) << 8u) | 0x00800080u);
+    if (dot(n, wi) > 0.0f) {
+      sum += wi;
+      count += 1.0f;
+    }
+  }
+  if (count == 0.0f) {
+    return float4(0.0f);
+  }
+  /* The mean pairwise dot product estimates squared resultant length without self pairs.
+   * Use a broad lobe for a single observation, bound the concentration of nearly coincident
+   * directions and leave diffuse, uncorrelated skies to the environment sampler. */
+  float kappa = 32.0f;
+  if (count > 1.0f) {
+    float r2 = saturate((dot(sum, sum) - count) / (count * (count - 1.0f)));
+    kappa = min(sqrt(r2) * (3.0f - r2) / max(1.0f - r2, 1e-5f), 128.0f);
+  }
+  return kappa > 2.0f ? float4(pt_safe_normalize(sum, n), kappa) : float4(0.0f);
+}
+
+float pt_sky_guide_pdf(float env_pdf, float3 wi, float4 guide)
+{
+  return lerp(env_pdf, pt_pdf_vmf(wi, guide.xyz, guide.w), PT_SKY_GUIDE_MIX);
+}
+
 void pt_unwrap_light_cluster(inout uint lid, inout float pdf, inout PtRng rng)
 {
   if (lid < pt.light_count) {

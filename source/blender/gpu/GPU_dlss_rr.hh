@@ -22,6 +22,7 @@ struct DlssRrInput {
   float frame_time_delta_ms = 0.0f;
   bool reset_history = false;
   bool auto_exposure = true;
+  float pre_exposure = 1.0f;
   int preset = 0;
   int spec_reproj_mode = 0;
   float mv_scale[2] = {1.0f, 1.0f};
