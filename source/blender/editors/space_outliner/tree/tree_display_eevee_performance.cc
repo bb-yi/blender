@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -218,6 +219,7 @@ enum FixedVpOffset : short {
   VP_S4_PT_RPTE = 52,
   VP_S4_PT_DENOISE_DLSS = 53,
   VP_S4_PT_DENOISE_NRD = 54,
+  VP_S4_PT_DENOISE_OIDN3 = 74,
   VP_S4_PT_RESOLVE_COMP = 55,
   VP_S4_PT_COMPOSITE = 56,
   VP_S4_PT_REFRACT_LAYER = 57,
@@ -256,6 +258,13 @@ enum FixedVpOffset : short {
 constexpr short vp_fixed_id(const int slot_index, const FixedVpOffset offset)
 {
   return short(100 + slot_index * 1000 + int(offset));
+}
+
+constexpr short fr_fixed_id(const int layer_index, const FixedVpOffset offset)
+{
+  return (layer_index >= 0 && layer_index < 50) ?
+             short(12000 + layer_index * 150 + int(offset)) :
+             short(0);
 }
 
 constexpr short kFinalRenderRootId = 9000;
@@ -313,7 +322,9 @@ std::string format_sample_progress(const bke::SceneEeveePerformanceSnapshot &sna
 std::string fmt_gpu_row_label(const char *display_label,
                               const bke::SceneEeveePerformanceNode *node,
                               const double total_gpu_ms,
-                              const bool has_gpu_data)
+                              const bool has_gpu_data,
+                              const double sample_divisor = 1.0,
+                              const bool use_average = true)
 {
   std::ostringstream lbl;
   lbl << std::left << std::setw(26) << display_label << "  GPU ";
@@ -321,8 +332,11 @@ std::string fmt_gpu_row_label(const char *display_label,
     lbl << "    --";
     return lbl.str();
   }
-  const double raw_val = (node->average_gpu_ms > 0.0) ? node->average_gpu_ms : node->gpu_ms;
-  lbl << std::right << std::setw(6) << fmt_ms(raw_val) << " ms";
+  const double raw_val = (use_average && node->average_gpu_ms > 0.0) ? node->average_gpu_ms :
+                                                                       node->gpu_ms;
+  const double val = raw_val / sample_divisor;
+  const char *unit = (sample_divisor > 1.0) ? "ms/s" : "ms";
+  lbl << std::right << std::setw(6) << fmt_ms(val) << " " << unit;
   if (total_gpu_ms > 0.001) {
     lbl << "  (" << fmt_pct(raw_val, total_gpu_ms) << ")";
   }
@@ -331,7 +345,9 @@ std::string fmt_gpu_row_label(const char *display_label,
 
 std::string fmt_cpu_row_label(const char *display_label,
                               const bke::SceneEeveePerformanceNode *node,
-                              const bool has_data)
+                              const bool has_data,
+                              const double sample_divisor = 1.0,
+                              const bool use_average = true)
 {
   std::ostringstream lbl;
   lbl << std::left << std::setw(26) << display_label << "  CPU ";
@@ -339,9 +355,25 @@ std::string fmt_cpu_row_label(const char *display_label,
     lbl << "    --";
     return lbl.str();
   }
-  const double val = (node->average_ms > 0.0) ? node->average_ms : node->current_ms;
-  lbl << std::right << std::setw(6) << fmt_ms(val) << " ms";
+  const double raw_val = (use_average && node->average_ms > 0.0) ? node->average_ms :
+                                                                   node->current_ms;
+  const double val = raw_val / sample_divisor;
+  const char *unit = (sample_divisor > 1.0) ? "ms/s" : "ms";
+  lbl << std::right << std::setw(6) << fmt_ms(val) << " " << unit;
   return lbl.str();
+}
+
+bool node_has_gpu_descendant(const bke::SceneEeveePerformanceNode &node)
+{
+  if (node.gpu_calls > 0) {
+    return true;
+  }
+  for (const auto &c : node.children) {
+    if (node_has_gpu_descendant(c)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void sort_children_with_placeholders(std::vector<std::unique_ptr<PerfTreeItem>> &children,
@@ -366,7 +398,9 @@ void sort_children_with_placeholders(std::vector<std::unique_ptr<PerfTreeItem>> 
   children = std::move(sorted);
 }
 
-/* Strictly single-domain node formatter: GPU rows show ONLY GPU ms (+ %), NEVER CPU ms. */
+/* Strictly single-domain node formatter: GPU rows show ONLY GPU ms (+ %), NEVER CPU ms.
+ * Transparently descends through CPU-only wrapper nodes (e.g. SampleWork) so nested GPU scopes
+ * are never pruned. */
 void append_eevee_gpu_children(PerfTreeItem &parent,
                                const bke::SceneEeveePerformanceNode &node,
                                const std::string &key_prefix,
@@ -377,11 +411,18 @@ void append_eevee_gpu_children(PerfTreeItem &parent,
 {
   std::vector<const bke::SceneEeveePerformanceNode *> children;
   children.reserve(node.children.size());
-  for (const auto &c : node.children) {
-    if (c.gpu_calls > 0) {
-      children.push_back(&c);
-    }
-  }
+  std::function<void(const bke::SceneEeveePerformanceNode &)> collect =
+      [&](const bke::SceneEeveePerformanceNode &cur) {
+        for (const auto &c : cur.children) {
+          if (c.gpu_calls > 0) {
+            children.push_back(&c);
+          }
+          else if (node_has_gpu_descendant(c)) {
+            collect(c);
+          }
+        }
+      };
+  collect(node);
   auto pick_gpu = [use_average](const bke::SceneEeveePerformanceNode &n) {
     return (use_average && n.average_gpu_ms > 0.0) ? n.average_gpu_ms : n.gpu_ms;
   };
@@ -407,6 +448,252 @@ void append_eevee_gpu_children(PerfTreeItem &parent,
     PerfTreeItem &item = parent.add(child_key, lbl.str(), false);
     append_eevee_gpu_children(
         item, *child, key_prefix, total_gpu_ms, sort_by_time, sample_divisor, use_average);
+  }
+}
+
+void build_eevee_main_view_gpu_subtree(PerfTreeItem &eevee_item,
+                                       const bke::SceneEeveePerformanceNode *mv,
+                                       const std::string &key_prefix,
+                                       const double total_gpu,
+                                       const bool has_gpu,
+                                       const bool sort_by_time,
+                                       const double sample_divisor,
+                                       const bool use_average,
+                                       const std::function<short(FixedVpOffset)> &id_fn)
+{
+  auto gpu_sort_val = [&](const bke::SceneEeveePerformanceNode *n) -> double {
+    if (!has_gpu || n == nullptr || n->gpu_calls <= 0) {
+      return -1.0;
+    }
+    return (use_average && n->average_gpu_ms > 0.0) ? n->average_gpu_ms : n->gpu_ms;
+  };
+
+  auto append_extra_gpu_children = [&](PerfTreeItem &parent_item,
+                                       const bke::SceneEeveePerformanceNode *parent_node,
+                                       const std::unordered_set<std::string> &known_labels,
+                                       const std::string &extra_prefix,
+                                       std::vector<double> &sort_keys) {
+    if (!has_gpu || parent_node == nullptr) {
+      return;
+    }
+    for (const auto &c : parent_node->children) {
+      if (c.gpu_calls > 0 && known_labels.find(c.label) == known_labels.end()) {
+        const double raw_val = (use_average && c.average_gpu_ms > 0.0) ? c.average_gpu_ms :
+                                                                         c.gpu_ms;
+        parent_item.add(extra_prefix + "/" + c.label,
+                        fmt_gpu_row_label(
+                            c.label.c_str(), &c, total_gpu, true, sample_divisor, use_average),
+                        false,
+                        0);
+        sort_keys.push_back(raw_val);
+      }
+    }
+  };
+
+  auto build_pt_children = [&](PerfTreeItem &pt_item,
+                               const bke::SceneEeveePerformanceNode *pt_node) {
+    static constexpr std::array<StageSpec, 16> kPtChildren = {{
+        {"PT.SurfaceEval", nullptr, VP_S4_PT_SURFACE_EVAL},
+        {"PT.LightShaders", nullptr, VP_S4_PT_LIGHT_SHADERS},
+        {"PT.Caustics", nullptr, VP_S4_PT_CAUSTICS},
+        {"PT.GBufferUnpack", nullptr, VP_S4_PT_GBUF_UNPACK},
+        {"PT.ReGIR", nullptr, VP_S4_PT_REGIR},
+        {"PT.NEEAT", nullptr, VP_S4_PT_NEEAT},
+        {"PT.SHaRC.Train", nullptr, VP_S4_PT_SHARC_TRAIN},
+        {"PT.SHaRC.Resolve", nullptr, VP_S4_PT_SHARC_RESOLVE},
+        {"PT.Trace", nullptr, VP_S4_PT_TRACE},
+        {"PT.RPTE", nullptr, VP_S4_PT_RPTE},
+        {"PT.Denoise.DLSS_RR", nullptr, VP_S4_PT_DENOISE_DLSS},
+        {"PT.Denoise.NRD", nullptr, VP_S4_PT_DENOISE_NRD},
+        {"PT.Denoise.OIDN3", nullptr, VP_S4_PT_DENOISE_OIDN3},
+        {"PT.ResolveComponents", nullptr, VP_S4_PT_RESOLVE_COMP},
+        {"PT.Composite", nullptr, VP_S4_PT_COMPOSITE},
+        {"PT.RefractionLayer", nullptr, VP_S4_PT_REFRACT_LAYER},
+    }};
+    std::unordered_set<std::string> known_pt;
+    std::vector<double> sort_keys;
+    for (const StageSpec &spec : kPtChildren) {
+      known_pt.insert(spec.label);
+      const auto *n = find_child_matching(pt_node, spec.label, spec.alt_label);
+      pt_item.add(
+          key_prefix + "/s4-pt/" + spec.label,
+          fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu, sample_divisor, use_average),
+          false,
+          id_fn(spec.offset));
+      sort_keys.push_back(gpu_sort_val(n));
+    }
+    append_extra_gpu_children(pt_item, pt_node, known_pt, key_prefix + "/s4-pt/dyn", sort_keys);
+    sort_children_with_placeholders(pt_item.children, sort_keys, sort_by_time);
+  };
+
+  const bke::SceneEeveePerformanceNode *def_node = find_child_matching(mv, "Deferred");
+  const bke::SceneEeveePerformanceNode *opq_node =
+      find_child_matching(def_node, "Deferred.Opaque");
+  const bke::SceneEeveePerformanceNode *ref_node =
+      find_child_matching(def_node, "Deferred.Refract");
+
+  std::unordered_set<std::string> known_mv = {
+      "Background",
+      "Volume.Prepass",
+      "Deferred",
+      "Volume.Compute",
+      "Volume.Resolve",
+      "AmbientOcclusion",
+      "Forward",
+      "DepthOfField",
+      "MotionBlur",
+      "Film.Accumulate",
+      "Post.DLSS_SR",
+      "Post.DLSS5",
+  };
+  std::vector<double> mv_sort_keys;
+  auto add_mv_leaf = [&](const char *label, const FixedVpOffset off) {
+    const auto *n = find_child_matching(mv, label);
+    eevee_item.add(key_prefix + "/s4-mv/" + label,
+                   fmt_gpu_row_label(label, n, total_gpu, has_gpu, sample_divisor, use_average),
+                   false,
+                   id_fn(off));
+    mv_sort_keys.push_back(gpu_sort_val(n));
+  };
+
+  add_mv_leaf("Background", VP_S4_BG);
+  add_mv_leaf("Volume.Prepass", VP_S4_VOL_PREPASS);
+
+  PerfTreeItem &def_item = eevee_item.add(
+      key_prefix + "/s4-mv/Deferred",
+      fmt_gpu_row_label("Deferred", def_node, total_gpu, has_gpu, sample_divisor, use_average),
+      false,
+      id_fn(VP_S4_DEFERRED));
+  mv_sort_keys.push_back(gpu_sort_val(def_node));
+  {
+    std::vector<double> def_sort_keys;
+    PerfTreeItem &opq_item = def_item.add(
+        key_prefix + "/s4-def/Deferred.Opaque",
+        fmt_gpu_row_label(
+            "Deferred.Opaque", opq_node, total_gpu, has_gpu, sample_divisor, use_average),
+        false,
+        id_fn(VP_S4_DEF_OPAQUE));
+    def_sort_keys.push_back(gpu_sort_val(opq_node));
+    {
+      static constexpr std::array<StageSpec, 6> kOpqBefore = {{
+          {"Deferred.Prepass", nullptr, VP_S4_DEF_PREPASS},
+          {"Deferred.HiZUpdate", nullptr, VP_S4_DEF_HIZ},
+          {"Deferred.ProbeSetup", nullptr, VP_S4_DEF_PROBE},
+          {"Deferred.ShadowSetup", nullptr, VP_S4_DEF_SHADOW},
+          {"Deferred.GBufferPass", nullptr, VP_S4_DEF_GBUF},
+          {"Deferred.HardwareShadows", nullptr, VP_S4_DEF_HWSHADOW},
+      }};
+      static constexpr std::array<StageSpec, 6> kOpqAfter = {{
+          {"Deferred.Raytrace", nullptr, VP_S4_DEF_RAYTRACE},
+          {"Deferred.EvalLight", nullptr, VP_S4_DEF_EVAL_LIGHT},
+          {"Deferred.Subsurface", nullptr, VP_S4_DEF_SSS},
+          {"Deferred.Combine", nullptr, VP_S4_DEF_COMBINE},
+          {"Deferred.ShadowFilter", nullptr, VP_S4_DEF_SHADOW_FILTER},
+          {"Deferred.NPR", nullptr, VP_S4_DEF_NPR},
+      }};
+      std::unordered_set<std::string> known_opq = {
+          "Deferred.PathTracing",
+          "Deferred.PathTracing: Opaque",
+      };
+      std::vector<double> opq_sort_keys;
+      for (const StageSpec &spec : kOpqBefore) {
+        known_opq.insert(spec.label);
+        const auto *n = find_child_matching(opq_node, spec.label, spec.alt_label);
+        opq_item.add(
+            key_prefix + "/s4-opq/" + spec.label,
+            fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu, sample_divisor, use_average),
+            false,
+            id_fn(spec.offset));
+        opq_sort_keys.push_back(gpu_sort_val(n));
+      }
+      const auto *pt_node = find_child_matching(
+          opq_node, "Deferred.PathTracing", "Deferred.PathTracing: Opaque");
+      PerfTreeItem &pt_item = opq_item.add(
+          key_prefix + "/s4-opq/Deferred.PathTracing",
+          fmt_gpu_row_label(
+              "Deferred.PathTracing", pt_node, total_gpu, has_gpu, sample_divisor, use_average),
+          false,
+          id_fn(VP_S4_DEF_PT));
+      opq_sort_keys.push_back(gpu_sort_val(pt_node));
+      build_pt_children(pt_item, pt_node);
+
+      for (const StageSpec &spec : kOpqAfter) {
+        known_opq.insert(spec.label);
+        const auto *n = find_child_matching(opq_node, spec.label, spec.alt_label);
+        opq_item.add(
+            key_prefix + "/s4-opq/" + spec.label,
+            fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu, sample_divisor, use_average),
+            false,
+            id_fn(spec.offset));
+        opq_sort_keys.push_back(gpu_sort_val(n));
+      }
+      append_extra_gpu_children(
+          opq_item, opq_node, known_opq, key_prefix + "/s4-opq/dyn", opq_sort_keys);
+      sort_children_with_placeholders(opq_item.children, opq_sort_keys, sort_by_time);
+    }
+
+    PerfTreeItem &ref_item = def_item.add(
+        key_prefix + "/s4-def/Deferred.Refract",
+        fmt_gpu_row_label(
+            "Deferred.Refract", ref_node, total_gpu, has_gpu, sample_divisor, use_average),
+        false,
+        id_fn(VP_S4_DEF_REFRACT));
+    def_sort_keys.push_back(gpu_sort_val(ref_node));
+    if (ref_node != nullptr) {
+      std::vector<double> ref_sort_keys;
+      append_extra_gpu_children(
+          ref_item, ref_node, {}, key_prefix + "/s4-ref/dyn", ref_sort_keys);
+      sort_children_with_placeholders(ref_item.children, ref_sort_keys, sort_by_time);
+    }
+
+    std::unordered_set<std::string> known_def = {"Deferred.Opaque", "Deferred.Refract"};
+    append_extra_gpu_children(
+        def_item, def_node, known_def, key_prefix + "/s4-def/dyn", def_sort_keys);
+    sort_children_with_placeholders(def_item.children, def_sort_keys, sort_by_time);
+  }
+
+  add_mv_leaf("Volume.Compute", VP_S4_VOL_COMPUTE);
+  add_mv_leaf("Volume.Resolve", VP_S4_VOL_RESOLVE);
+  add_mv_leaf("AmbientOcclusion", VP_S4_AO);
+  add_mv_leaf("Forward", VP_S4_FORWARD);
+  add_mv_leaf("DepthOfField", VP_S4_DOF);
+  add_mv_leaf("MotionBlur", VP_S4_MOTION_BLUR);
+  add_mv_leaf("Film.Accumulate", VP_S4_FILM_ACCUM);
+  add_mv_leaf("Post.DLSS_SR", VP_S4_POST_DLSS_SR);
+  add_mv_leaf("Post.DLSS5", VP_S4_POST_DLSS5);
+  append_extra_gpu_children(eevee_item, mv, known_mv, key_prefix + "/s4-mv/dyn", mv_sort_keys);
+  sort_children_with_placeholders(eevee_item.children, mv_sort_keys, sort_by_time);
+}
+
+void add_compile_hint_row(PerfTreeItem &root,
+                          const std::string &key_prefix,
+                          const short fixed_id)
+{
+  const gpu::compile_telemetry::EngineCompileSnapshot comp =
+      gpu::compile_telemetry::snapshot_engine();
+  if (comp.active_pending_count > 0) {
+    root.add(key_prefix + "/compile-hint",
+             std::string(IFACE_("Compiling")) + ": " +
+                 std::to_string(comp.active_pending_count) + " " + IFACE_("queued") + " (" +
+                 fmt_ms(comp.active_wave_wall_ms, 0) + " ms)  [" + IFACE_("See Compile tab") +
+                 "]",
+             false,
+             fixed_id);
+  }
+  else if (!comp.waves.empty()) {
+    const auto &w = comp.waves.front();
+    root.add(key_prefix + "/compile-hint",
+             std::string(IFACE_("Last Compile")) + ": " + w.primary_label + "  " +
+                 fmt_ms(w.wall_ms, 0) + " ms (" + std::to_string(w.event_count) + " " +
+                 IFACE_("items") + ")  [" + IFACE_("See Compile tab") + "]",
+             false,
+             fixed_id);
+  }
+  else {
+    root.add(key_prefix + "/compile-hint",
+             std::string(IFACE_("Last Compile")) + ": --  [" + IFACE_("See Compile tab") + "]",
+             false,
+             fixed_id);
   }
 }
 
@@ -612,204 +899,16 @@ std::unique_ptr<PerfTreeItem> build_viewport_runtime_item(
 
   const bke::SceneEeveePerformanceNode *mv =
       has_snap ? find_node_by_label(snap->root, "MainView") : nullptr;
-
-  auto append_extra_gpu_children = [&](PerfTreeItem &parent_item,
-                                       const bke::SceneEeveePerformanceNode *parent_node,
-                                       const std::unordered_set<std::string> &known_labels,
-                                       const std::string &extra_prefix,
-                                       std::vector<double> &sort_keys) {
-    if (!has_gpu || parent_node == nullptr) {
-      return;
-    }
-    for (const auto &c : parent_node->children) {
-      if (c.gpu_calls > 0 && known_labels.find(c.label) == known_labels.end()) {
-        const double raw_val = (c.average_gpu_ms > 0.0) ? c.average_gpu_ms : c.gpu_ms;
-        parent_item.add(extra_prefix + "/" + c.label,
-                        fmt_gpu_row_label(c.label.c_str(), &c, total_gpu, true),
-                        false,
-                        0);
-        sort_keys.push_back(raw_val);
-      }
-    }
-  };
-
-  auto gpu_sort_val = [&](const bke::SceneEeveePerformanceNode *n) -> double {
-    if (!has_gpu || n == nullptr || n->gpu_calls <= 0) {
-      return -1.0;
-    }
-    return (n->average_gpu_ms > 0.0) ? n->average_gpu_ms : n->gpu_ms;
-  };
-
-  auto build_pt_children = [&](PerfTreeItem &pt_item,
-                               const bke::SceneEeveePerformanceNode *pt_node) {
-    static constexpr std::array<StageSpec, 15> kPtChildren = {{
-        {"PT.SurfaceEval", nullptr, VP_S4_PT_SURFACE_EVAL},
-        {"PT.LightShaders", nullptr, VP_S4_PT_LIGHT_SHADERS},
-        {"PT.Caustics", nullptr, VP_S4_PT_CAUSTICS},
-        {"PT.GBufferUnpack", nullptr, VP_S4_PT_GBUF_UNPACK},
-        {"PT.ReGIR", nullptr, VP_S4_PT_REGIR},
-        {"PT.NEEAT", nullptr, VP_S4_PT_NEEAT},
-        {"PT.SHaRC.Train", nullptr, VP_S4_PT_SHARC_TRAIN},
-        {"PT.SHaRC.Resolve", nullptr, VP_S4_PT_SHARC_RESOLVE},
-        {"PT.Trace", nullptr, VP_S4_PT_TRACE},
-        {"PT.RPTE", nullptr, VP_S4_PT_RPTE},
-        {"PT.Denoise.DLSS_RR", nullptr, VP_S4_PT_DENOISE_DLSS},
-        {"PT.Denoise.NRD", nullptr, VP_S4_PT_DENOISE_NRD},
-        {"PT.ResolveComponents", nullptr, VP_S4_PT_RESOLVE_COMP},
-        {"PT.Composite", nullptr, VP_S4_PT_COMPOSITE},
-        {"PT.RefractionLayer", nullptr, VP_S4_PT_REFRACT_LAYER},
-    }};
-    std::unordered_set<std::string> known_pt;
-    std::vector<double> sort_keys;
-    for (const StageSpec &spec : kPtChildren) {
-      known_pt.insert(spec.label);
-      const auto *n = find_child_matching(pt_node, spec.label, spec.alt_label);
-      pt_item.add(key_prefix + "/s4-pt/" + spec.label,
-                  fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu),
-                  false,
-                  vp_fixed_id(slot_index, spec.offset));
-      sort_keys.push_back(gpu_sort_val(n));
-    }
-    append_extra_gpu_children(pt_item, pt_node, known_pt, key_prefix + "/s4-pt/dyn", sort_keys);
-    sort_children_with_placeholders(pt_item.children, sort_keys, sort_by_time);
-  };
-
-  /* Fixed MainView EEVEE GPU children */
-  {
-    const bke::SceneEeveePerformanceNode *def_node = find_child_matching(mv, "Deferred");
-    const bke::SceneEeveePerformanceNode *opq_node =
-        find_child_matching(def_node, "Deferred.Opaque");
-    const bke::SceneEeveePerformanceNode *ref_node =
-        find_child_matching(def_node, "Deferred.Refract");
-
-    std::unordered_set<std::string> known_mv = {
-        "Background",
-        "Volume.Prepass",
-        "Deferred",
-        "Volume.Compute",
-        "Volume.Resolve",
-        "AmbientOcclusion",
-        "Forward",
-        "DepthOfField",
-        "MotionBlur",
-        "Film.Accumulate",
-        "Post.DLSS_SR",
-        "Post.DLSS5",
-    };
-    std::vector<double> mv_sort_keys;
-    auto add_mv_leaf = [&](const char *label, const FixedVpOffset off) {
-      const auto *n = find_child_matching(mv, label);
-      eevee_item.add(key_prefix + "/s4-mv/" + label,
-                     fmt_gpu_row_label(label, n, total_gpu, has_gpu),
-                     false,
-                     vp_fixed_id(slot_index, off));
-      mv_sort_keys.push_back(gpu_sort_val(n));
-    };
-
-    add_mv_leaf("Background", VP_S4_BG);
-    add_mv_leaf("Volume.Prepass", VP_S4_VOL_PREPASS);
-
-    /* Deferred subtree (always present, default_open=false). */
-    PerfTreeItem &def_item = eevee_item.add(key_prefix + "/s4-mv/Deferred",
-                                            fmt_gpu_row_label("Deferred", def_node, total_gpu, has_gpu),
-                                            false,
-                                            vp_fixed_id(slot_index, VP_S4_DEFERRED));
-    mv_sort_keys.push_back(gpu_sort_val(def_node));
-    {
-      std::vector<double> def_sort_keys;
-      PerfTreeItem &opq_item = def_item.add(
-          key_prefix + "/s4-def/Deferred.Opaque",
-          fmt_gpu_row_label("Deferred.Opaque", opq_node, total_gpu, has_gpu),
-          false,
-          vp_fixed_id(slot_index, VP_S4_DEF_OPAQUE));
-      def_sort_keys.push_back(gpu_sort_val(opq_node));
-      {
-        static constexpr std::array<StageSpec, 6> kOpqBefore = {{
-            {"Deferred.Prepass", nullptr, VP_S4_DEF_PREPASS},
-            {"Deferred.HiZUpdate", nullptr, VP_S4_DEF_HIZ},
-            {"Deferred.ProbeSetup", nullptr, VP_S4_DEF_PROBE},
-            {"Deferred.ShadowSetup", nullptr, VP_S4_DEF_SHADOW},
-            {"Deferred.GBufferPass", nullptr, VP_S4_DEF_GBUF},
-            {"Deferred.HardwareShadows", nullptr, VP_S4_DEF_HWSHADOW},
-        }};
-        static constexpr std::array<StageSpec, 6> kOpqAfter = {{
-            {"Deferred.Raytrace", nullptr, VP_S4_DEF_RAYTRACE},
-            {"Deferred.EvalLight", nullptr, VP_S4_DEF_EVAL_LIGHT},
-            {"Deferred.Subsurface", nullptr, VP_S4_DEF_SSS},
-            {"Deferred.Combine", nullptr, VP_S4_DEF_COMBINE},
-            {"Deferred.ShadowFilter", nullptr, VP_S4_DEF_SHADOW_FILTER},
-            {"Deferred.NPR", nullptr, VP_S4_DEF_NPR},
-        }};
-        std::unordered_set<std::string> known_opq = {
-            "Deferred.PathTracing",
-            "Deferred.PathTracing: Opaque",
-        };
-        std::vector<double> opq_sort_keys;
-        for (const StageSpec &spec : kOpqBefore) {
-          known_opq.insert(spec.label);
-          const auto *n = find_child_matching(opq_node, spec.label, spec.alt_label);
-          opq_item.add(key_prefix + "/s4-opq/" + spec.label,
-                       fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu),
-                       false,
-                       vp_fixed_id(slot_index, spec.offset));
-          opq_sort_keys.push_back(gpu_sort_val(n));
-        }
-        const auto *pt_node = find_child_matching(
-            opq_node, "Deferred.PathTracing", "Deferred.PathTracing: Opaque");
-        PerfTreeItem &pt_item = opq_item.add(
-            key_prefix + "/s4-opq/Deferred.PathTracing",
-            fmt_gpu_row_label("Deferred.PathTracing", pt_node, total_gpu, has_gpu),
-            false,
-            vp_fixed_id(slot_index, VP_S4_DEF_PT));
-        opq_sort_keys.push_back(gpu_sort_val(pt_node));
-        build_pt_children(pt_item, pt_node);
-
-        for (const StageSpec &spec : kOpqAfter) {
-          known_opq.insert(spec.label);
-          const auto *n = find_child_matching(opq_node, spec.label, spec.alt_label);
-          opq_item.add(key_prefix + "/s4-opq/" + spec.label,
-                       fmt_gpu_row_label(spec.label, n, total_gpu, has_gpu),
-                       false,
-                       vp_fixed_id(slot_index, spec.offset));
-          opq_sort_keys.push_back(gpu_sort_val(n));
-        }
-        append_extra_gpu_children(
-            opq_item, opq_node, known_opq, key_prefix + "/s4-opq/dyn", opq_sort_keys);
-        sort_children_with_placeholders(opq_item.children, opq_sort_keys, sort_by_time);
-      }
-
-      PerfTreeItem &ref_item = def_item.add(
-          key_prefix + "/s4-def/Deferred.Refract",
-          fmt_gpu_row_label("Deferred.Refract", ref_node, total_gpu, has_gpu),
-          false,
-          vp_fixed_id(slot_index, VP_S4_DEF_REFRACT));
-      def_sort_keys.push_back(gpu_sort_val(ref_node));
-      if (ref_node != nullptr) {
-        std::vector<double> ref_sort_keys;
-        append_extra_gpu_children(
-            ref_item, ref_node, {}, key_prefix + "/s4-ref/dyn", ref_sort_keys);
-        sort_children_with_placeholders(ref_item.children, ref_sort_keys, sort_by_time);
-      }
-
-      std::unordered_set<std::string> known_def = {"Deferred.Opaque", "Deferred.Refract"};
-      append_extra_gpu_children(
-          def_item, def_node, known_def, key_prefix + "/s4-def/dyn", def_sort_keys);
-      sort_children_with_placeholders(def_item.children, def_sort_keys, sort_by_time);
-    }
-
-    add_mv_leaf("Volume.Compute", VP_S4_VOL_COMPUTE);
-    add_mv_leaf("Volume.Resolve", VP_S4_VOL_RESOLVE);
-    add_mv_leaf("AmbientOcclusion", VP_S4_AO);
-    add_mv_leaf("Forward", VP_S4_FORWARD);
-    add_mv_leaf("DepthOfField", VP_S4_DOF);
-    add_mv_leaf("MotionBlur", VP_S4_MOTION_BLUR);
-    add_mv_leaf("Film.Accumulate", VP_S4_FILM_ACCUM);
-    add_mv_leaf("Post.DLSS_SR", VP_S4_POST_DLSS_SR);
-    add_mv_leaf("Post.DLSS5", VP_S4_POST_DLSS5);
-    append_extra_gpu_children(
-        eevee_item, mv, known_mv, key_prefix + "/s4-mv/dyn", mv_sort_keys);
-    sort_children_with_placeholders(eevee_item.children, mv_sort_keys, sort_by_time);
-  }
+  build_eevee_main_view_gpu_subtree(
+      eevee_item,
+      mv,
+      key_prefix,
+      total_gpu,
+      has_gpu,
+      sort_by_time,
+      1.0,
+      true,
+      [slot_index](const FixedVpOffset off) { return vp_fixed_id(slot_index, off); });
 
   /* Fixed cross-engine GPU rows (always visible with -- when absent). */
   auto add_cross_gpu_row = [&](const char *label,
@@ -875,32 +974,7 @@ std::unique_ptr<PerfTreeItem> build_viewport_runtime_item(
          vp_fixed_id(slot_index, VP_S6_HAND));
 
   /* Compact last compile wave summary (always present on fixed ID). */
-  const gpu::compile_telemetry::EngineCompileSnapshot comp =
-      gpu::compile_telemetry::snapshot_engine();
-  if (comp.active_pending_count > 0) {
-    root->add(key_prefix + "/compile-hint",
-              std::string(IFACE_("Compiling")) + ": " +
-                  std::to_string(comp.active_pending_count) + " " + IFACE_("queued") + " (" +
-                  fmt_ms(comp.active_wave_wall_ms, 0) + " ms)  [" + IFACE_("See Compile tab") +
-                  "]",
-              false,
-              vp_fixed_id(slot_index, VP_COMPILE_HINT));
-  }
-  else if (!comp.waves.empty()) {
-    const auto &w = comp.waves.front();
-    root->add(key_prefix + "/compile-hint",
-              std::string(IFACE_("Last Compile")) + ": " + w.primary_label + "  " +
-                  fmt_ms(w.wall_ms, 0) + " ms (" + std::to_string(w.event_count) + " " +
-                  IFACE_("items") + ")  [" + IFACE_("See Compile tab") + "]",
-              false,
-              vp_fixed_id(slot_index, VP_COMPILE_HINT));
-  }
-  else {
-    root->add(key_prefix + "/compile-hint",
-              std::string(IFACE_("Last Compile")) + ": --  [" + IFACE_("See Compile tab") + "]",
-              false,
-              vp_fixed_id(slot_index, VP_COMPILE_HINT));
-  }
+  add_compile_hint_row(*root, key_prefix, vp_fixed_id(slot_index, VP_COMPILE_HINT));
 
   /* Collapsed fixed Diagnostics */
   PerfTreeItem &diag = root->add(
@@ -963,33 +1037,219 @@ std::unique_ptr<PerfTreeItem> build_final_render_item(
              std::to_string(snapshots->final_frame_number) + "  |  " + IFACE_("RenderTime") + " " +
              render_time;
   }
-  auto root = std::make_unique<PerfTreeItem>("final", title, false, kFinalRenderRootId);
+  auto root = std::make_unique<PerfTreeItem>("final", title, true, kFinalRenderRootId);
 
+  int layer_index = 0;
   for (const auto &snap : snapshots->final_renders) {
     const std::string key = "final/" + snap->view_layer_name + "/" +
                             (snap->render_view_name.empty() ? "default" : snap->render_view_name);
     const double div = (per_sample && snap->sample_index > 1) ? double(snap->sample_index) : 1.0;
     const char *unit = (per_sample && snap->sample_index > 1) ? "ms/s" : "ms";
+    auto id_fn = [layer_index](const FixedVpOffset off) { return fr_fixed_id(layer_index, off); };
 
     std::ostringstream lbl;
     lbl << (snap->view_layer_name.empty() ? "ViewLayer" : snap->view_layer_name);
     if (!snap->render_view_name.empty()) {
       lbl << " / " << snap->render_view_name;
     }
+    lbl << " " << snap->resolution_x << "x" << snap->resolution_y << "  |  " << IFACE_("Samples")
+        << " " << format_sample_progress(*snap);
     if (snap->has_gpu_timings) {
       lbl << "  |  GPU " << fmt_ms(snap->total_gpu_ms / div) << " " << unit;
     }
     else {
       lbl << "  |  CPU " << fmt_ms(snap->total_cpu_ms / div) << " " << unit;
     }
-    lbl << "  (" << format_sample_progress(*snap) << ")";
-    PerfTreeItem &layer = root->add(key, lbl.str(), snapshots->final_renders.size() == 1);
-    if (snap->has_gpu_timings) {
-      append_eevee_gpu_children(layer, snap->root, key, snap->total_gpu_ms, sort_by_time, div, false);
+    PerfTreeItem &layer = root->add(
+        key, lbl.str(), snapshots->final_renders.size() == 1, id_fn(VP_ROOT));
+
+    /* 1. Render Pipeline & Prep (CPU) */
+    const double prep_ms = (t.preparation_ms >= 0.0) ? t.preparation_ms : 0.0;
+    const double eng_deps = t.engine_stages[int(bke::EeveeEngineStage::Depsgraph)];
+    const double eng_setup = t.engine_stages[int(bke::EeveeEngineStage::ResultSetup)];
+    const double eng_draw = t.engine_stages[int(bke::EeveeEngineStage::DrawSetup)];
+    const double s1_total = prep_ms + eng_deps + eng_setup + eng_draw + snap->instance_init_ms;
+    PerfTreeItem &s1 = layer.add(
+        key + "/s1-prep",
+        std::string(IFACE_("1. Render Pipeline & Prep")) + "  |  CPU " + fmt_ms(s1_total) +
+            " ms",
+        false,
+        id_fn(VP_S1_INPUT));
+    auto add_cpu_leaf = [&](PerfTreeItem &parent,
+                            const std::string &ckey,
+                            const char *label,
+                            const double ms,
+                            const bool valid,
+                            const FixedVpOffset off) {
+      parent.add(ckey,
+                 std::string(IFACE_(label)) + "  |  CPU " +
+                     (valid ? (fmt_ms(ms) + " ms") : "--"),
+                 false,
+                 id_fn(off));
+    };
+    add_cpu_leaf(s1, key + "/s1-prep-time", "Preparation", t.preparation_ms, t.preparation_ms >= 0.0, VP_S2_EVAL);
+    add_cpu_leaf(s1, key + "/s1-depsgraph", "Engine.Depsgraph", eng_deps, eng_deps > 0.0, VP_S2_ADDONS);
+    add_cpu_leaf(s1, key + "/s1-result-setup", "Engine.ResultSetup", eng_setup, eng_setup > 0.0, VP_S3_ENGINE_SETUP);
+    add_cpu_leaf(s1, key + "/s1-draw-setup", "Engine.DrawSetup", eng_draw, eng_draw > 0.0, VP_S3_ENGINE_BEGIN);
+    add_cpu_leaf(s1, key + "/s1-inst-init", "Instance Init", snap->instance_init_ms, snap->instance_init_ms > 0.0, VP_S3_ENGINE_INIT);
+
+    /* 2. Scene Sync (CPU) */
+    const bke::SceneEeveePerformanceNode *sync_begin = find_node_by_label(snap->root, "Sync.Begin");
+    const bke::SceneEeveePerformanceNode *sync_objs = find_node_by_label(snap->root, "Sync.Objects");
+    const bke::SceneEeveePerformanceNode *sync_end = find_node_by_label(snap->root, "Sync.End");
+    const double sync_total = (sync_begin ? sync_begin->current_ms : 0.0) +
+                              (sync_objs ? sync_objs->current_ms : 0.0) +
+                              (sync_end ? sync_end->current_ms : 0.0);
+    PerfTreeItem &s2 = layer.add(
+        key + "/s2-sync",
+        std::string(IFACE_("2. Scene Sync")) + "  |  CPU " + fmt_ms(sync_total / div) + " " +
+            unit,
+        false,
+        id_fn(VP_S3_SYNC));
+    auto add_sync_group = [&](const char *label,
+                              const bke::SceneEeveePerformanceNode *node,
+                              const FixedVpOffset off) {
+      PerfTreeItem &item = s2.add(key + "/s2/" + label,
+                                  fmt_cpu_row_label(label, node, node != nullptr, div, false),
+                                  false,
+                                  id_fn(off));
+      if (node != nullptr) {
+        append_cpu_children(item, *node, key + "/s2/" + label, sort_by_time, div, false);
+      }
+    };
+    add_sync_group("Sync.Begin", sync_begin, VP_S3_MANAGER_BEGIN);
+    add_sync_group("Sync.Objects", sync_objs, VP_S3_OBJECT_ITER);
+    add_sync_group("Sync.End", sync_end, VP_S3_ENGINE_END);
+
+    /* 3. Render GPU (canonical MainView -> Deferred -> Deferred.PathTracing -> PT.* subtree) */
+    const bool has_gpu = snap->has_gpu_timings;
+    std::ostringstream s3_lbl;
+    s3_lbl << IFACE_("3. Render GPU") << "  |  ";
+    if (has_gpu) {
+      s3_lbl << "GPU " << fmt_ms(snap->total_gpu_ms / div) << " " << unit << "  (100%)";
     }
     else {
-      append_cpu_children(layer, snap->root, key, sort_by_time, div, false);
+      s3_lbl << "CPU " << fmt_ms(snap->total_cpu_ms / div) << " " << unit;
     }
+    PerfTreeItem &s3 = layer.add(key + "/s3-gpu", s3_lbl.str(), true, id_fn(VP_S4_GPU));
+    std::ostringstream eevee_lbl;
+    eevee_lbl << "EEVEE  |  ";
+    if (has_gpu) {
+      eevee_lbl << "GPU " << fmt_ms(snap->total_gpu_ms / div) << " " << unit;
+      if (snap->total_gpu_ms > 0.001) {
+        eevee_lbl << "  (100.0%)";
+      }
+    }
+    else {
+      eevee_lbl << "CPU " << fmt_ms(snap->total_cpu_ms / div) << " " << unit;
+    }
+    PerfTreeItem &eevee_item = s3.add(key + "/s3-eevee", eevee_lbl.str(), true, id_fn(VP_S4_EEVEE));
+    if (has_gpu) {
+      const bke::SceneEeveePerformanceNode *mv = find_node_by_label(snap->root, "MainView");
+      build_eevee_main_view_gpu_subtree(eevee_item,
+                                        mv,
+                                        key,
+                                        snap->total_gpu_ms,
+                                        true,
+                                        sort_by_time,
+                                        div,
+                                        false,
+                                        id_fn);
+    }
+    else {
+      append_cpu_children(eevee_item, snap->root, key + "/cpu", sort_by_time, div, false);
+    }
+
+    /* 4. Readback & Merge (CPU) */
+    const bke::SceneEeveePerformanceNode *read_node = find_node_by_label(snap->root, "ReadResult");
+    const double readback_ms = read_node ? read_node->current_ms : 0.0;
+    const double eng_merge = t.engine_stages[int(bke::EeveeEngineStage::ResultMerge)];
+    const double eng_cleanup = t.engine_stages[int(bke::EeveeEngineStage::Cleanup)];
+    const double s4_total = readback_ms + eng_merge + eng_cleanup;
+    PerfTreeItem &s4 = layer.add(
+        key + "/s4-readback",
+        std::string(IFACE_("4. Readback & Merge")) + "  |  CPU " + fmt_ms(s4_total) + " ms",
+        false,
+        id_fn(VP_S5_UI));
+    {
+      std::ostringstream rb_lbl;
+      rb_lbl << IFACE_("Pass Readback") << "  |  CPU ";
+      if (read_node != nullptr) {
+        rb_lbl << fmt_ms(readback_ms) << " ms";
+      }
+      else {
+        rb_lbl << "--";
+      }
+      if (snap->readback_count > 0) {
+        const double mb = double(snap->readback_bytes) / (1024.0 * 1024.0);
+        rb_lbl << "  (" << snap->readback_count << " " << IFACE_("passes") << ", "
+               << fmt_ms(mb, 1) << " MB)";
+      }
+      PerfTreeItem &rb_item = s4.add(
+          key + "/s4-read-passes", rb_lbl.str(), false, id_fn(VP_S6_FENCE));
+      if (read_node != nullptr) {
+        append_cpu_children(rb_item, *read_node, key + "/s4-read", sort_by_time, 1.0, false);
+      }
+    }
+    add_cpu_leaf(s4, key + "/s4-merge", "Engine.ResultMerge", eng_merge, eng_merge > 0.0, VP_S6_ACQUIRE);
+    add_cpu_leaf(s4, key + "/s4-cleanup", "Engine.Cleanup", eng_cleanup, eng_cleanup > 0.0, VP_S6_PRESENT);
+
+    /* 5. Compositor & Output (CPU) */
+    const double save_ms = (t.save_ms >= 0.0) ? t.save_ms : 0.0;
+    const double s5_total = t.compositor_ms + t.output_nodes_ms + save_ms;
+    PerfTreeItem &s5 = layer.add(
+        key + "/s5-output",
+        std::string(IFACE_("5. Compositor & Output")) + "  |  CPU " + fmt_ms(s5_total) + " ms",
+        false,
+        id_fn(VP_S6_QUEUE));
+    add_cpu_leaf(s5, key + "/s5-comp", "Compositor", t.compositor_ms, t.compositor_ms > 0.0, VP_S4_COMPOSITOR);
+    add_cpu_leaf(s5, key + "/s5-out-nodes", "File Output Nodes", t.output_nodes_ms, t.output_nodes_ms > 0.0, VP_S4_OVERLAY);
+    add_cpu_leaf(s5, key + "/s5-save", "Image Save", t.save_ms, t.save_ms >= 0.0, VP_S6_HAND);
+
+    /* Last Compile summary */
+    add_compile_hint_row(layer, key, id_fn(VP_COMPILE_HINT));
+
+    /* Diagnostics */
+    PerfTreeItem &diag = layer.add(
+        key + "/diag", IFACE_("Diagnostics"), false, id_fn(VP_DIAG));
+    diag.add(key + "/diag-samples",
+             std::string(IFACE_("Samples")) + ": " + format_sample_progress(*snap) + " (" +
+                 snap->status + ")  " + IFACE_("Frame") + " " + std::to_string(snap->frame),
+             false,
+             id_fn(VP_DIAG_SAMPLES));
+    {
+      std::string pt = std::string(IFACE_("Path Tracing")) + ": --";
+      if (!snap->pt_backend.empty()) {
+        pt = std::string(IFACE_("Path Tracing")) + ": " + snap->pt_backend;
+        if (!snap->pt_denoiser.empty()) {
+          pt += " | " + snap->pt_denoiser;
+        }
+        if (!snap->pt_res_scale.empty()) {
+          pt += " | " + std::string(IFACE_("Scale")) + " " + snap->pt_res_scale;
+        }
+        if (snap->pt_spp > 1) {
+          pt += " | " + std::to_string(snap->pt_spp) + " SPP";
+        }
+      }
+      diag.add(key + "/diag-pt", pt, false, id_fn(VP_DIAG_PT));
+    }
+    diag.add(key + "/diag-gpu-mode",
+             snap->has_gpu_timings ?
+                 (std::string(IFACE_("GPU Timing Mode")) + ": " +
+                  (snap->gpu_timings_strict ? IFACE_("Strict Barriers") :
+                                              IFACE_("Async Non-Blocking"))) :
+                 (std::string(IFACE_("GPU Timing Mode")) + ": --"),
+             false,
+             id_fn(VP_DIAG_GPU_MODE));
+    if (snap->readback_count > 0) {
+      const double mb = double(snap->readback_bytes) / (1024.0 * 1024.0);
+      std::ostringstream rd;
+      rd << IFACE_("Readback") << ": " << snap->readback_count << " " << IFACE_("passes")
+         << " (" << fmt_ms(mb, 1) << " MB)";
+      diag.add(key + "/diag-readback", rd.str(), false, 0);
+    }
+
+    layer_index++;
   }
   return root;
 }

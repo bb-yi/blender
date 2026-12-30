@@ -268,6 +268,34 @@ void PathTracingModule::begin_render_frame(const char *view_name)
     history_.persisted_rpte.reset();
   }
 
+  /* Restore persisted camera-space component history across animation frames. */
+  if (history_.persisted_components.valid && history_.persisted_components.prev_components_tx) {
+    const bool keep_comp = !sequence_cut_detected_ && !sequence_unbiased_final() &&
+                           history_.persisted_components.extent.x > 0 &&
+                           history_.persisted_components.extent.y > 0 &&
+                           history_.persisted_components.prev_components_tx->is_valid();
+    if (keep_comp) {
+      draw::Texture::swap(prev_components_tx_, *history_.persisted_components.prev_components_tx);
+      components_history_valid_ = true;
+      components_history_restored_ = true;
+    }
+    history_.persisted_components.reset();
+  }
+
+  /* Defer restoring 3D volume history until VolumeModule::end_sync() ensures its 3D textures. */
+  pending_volume_history_.reset();
+  if (history_.persisted_volume.valid && history_.persisted_volume.scatter_tx &&
+      history_.persisted_volume.extinction_tx)
+  {
+    const bool keep_vol = seq_active && !sequence_cut_detected_ && !sequence_unbiased_final() &&
+                          history_.persisted_volume.scatter_tx->is_valid() &&
+                          history_.persisted_volume.extinction_tx->is_valid();
+    if (keep_vol) {
+      pending_volume_history_ = std::move(history_.persisted_volume);
+    }
+    history_.persisted_volume.reset();
+  }
+
   if (seq_active && !sequence_unbiased_final()) {
     const SceneEEVEE &eevee = inst_.scene->eevee;
     const bool need_warmup = !history_.nrd_session_started || sequence_cut_detected_;
@@ -277,8 +305,32 @@ void PathTracingModule::begin_render_frame(const char *view_name)
   }
 }
 
+void PathTracingModule::consume_pending_volume_history(VolumeModule &volume)
+{
+  if (!pending_volume_history_.valid) {
+    return;
+  }
+  VolumePersistentHistory vh = std::move(pending_volume_history_);
+  pending_volume_history_.reset();
+  if (vh.scatter_tx && vh.extinction_tx && vh.scatter_tx->is_valid() &&
+      vh.extinction_tx->is_valid())
+  {
+    volume.restore_sequence_history(*vh.scatter_tx,
+                                    *vh.extinction_tx,
+                                    vh.tex_size,
+                                    vh.history_viewmat,
+                                    vh.history_winmat_stable,
+                                    vh.history_depth_near,
+                                    vh.history_depth_far,
+                                    vh.history_depth_distribution,
+                                    vh.history_frame_count,
+                                    vh.history_camera_is_perspective);
+  }
+}
+
 void PathTracingModule::complete_render_frame()
 {
+  pending_volume_history_.reset();
   if (animation_slot_) {
     const float4x4 &viewinv = inst_.camera.data_get().viewinv;
     history_.prev_cam_pos = viewinv.location();
@@ -304,6 +356,43 @@ void PathTracingModule::complete_render_frame()
       history_.persisted_rpte.px_size = rpte_px_size_;
       history_.persisted_rpte.valid = true;
       rpte_px_size_ = 0;
+    }
+    /* Save the latest freshly written components texture (pt_components_tx), NOT prev_components_tx_. */
+    if (!sequence_unbiased_final() && components_history_valid_ &&
+        inst_.render_buffers.pt_components_tx.is_valid())
+    {
+      auto saved = std::make_unique<draw::Texture>("PathTracingPersistedComponents");
+      draw::Texture::swap(inst_.render_buffers.pt_components_tx, *saved);
+      history_.persisted_components.prev_components_tx = std::move(saved);
+      history_.persisted_components.extent = inst_.render_buffers.extent_get();
+      history_.persisted_components.valid = true;
+    }
+    else {
+      history_.persisted_components.reset();
+    }
+    /* Save 3D volume history across consecutive frames in sequence render mode. */
+    if (sequence_render_active() && !sequence_unbiased_final()) {
+      VolumePersistentHistory vh;
+      if (inst_.volume.export_sequence_history(vh.scatter_tx,
+                                               vh.extinction_tx,
+                                               vh.tex_size,
+                                               vh.history_viewmat,
+                                               vh.history_winmat_stable,
+                                               vh.history_depth_near,
+                                               vh.history_depth_far,
+                                               vh.history_depth_distribution,
+                                               vh.history_frame_count,
+                                               vh.history_camera_is_perspective))
+      {
+        vh.valid = true;
+        history_.persisted_volume = std::move(vh);
+      }
+      else {
+        history_.persisted_volume.reset();
+      }
+    }
+    else {
+      history_.persisted_volume.reset();
     }
     history_.last_render_frame = inst_.render->re->r.cfra;
     *animation_slot_ = std::move(history_);

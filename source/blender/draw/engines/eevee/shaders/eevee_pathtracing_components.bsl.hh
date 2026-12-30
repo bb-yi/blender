@@ -239,22 +239,27 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   const int2 base = gather ? int2(floor(coord + 0.5f)) : int2(floor(coord));
   const uint object_id = gbuf.header.use_object_id() ? reader.read_object_id(px) : 0u;
   spec_roughness /= max(reduce_add(specular), 1e-8f);
-  const float sharp = 1.0f - smoothstep(0.04f, 0.65f, spec_roughness);
+  const float sharp = 1.0f - smoothstep(0.04f, 0.45f, spec_roughness);
   float visibility = 0.0f;
   float3 motion = float3(0.0f);
   float best_weight = 0.0f;
   float4 weights = float4(0.0f);
   float2 direct_moment = float2(0.0f);
+  float3 dd_peak0 = float3(0.0f), dd_peak1 = float3(0.0f);
+  float dd_peak0_w = 0.0f, dd_peak1_w = 0.0f;
+  float dd_peak0_l = -1.0f, dd_peak1_l = -1.0f;
+  float3 sd_peak0 = float3(0.0f), sd_peak1 = float3(0.0f);
+  float sd_peak0_w = 0.0f, sd_peak1_w = 0.0f;
+  float sd_peak0_l = -1.0f, sd_peak1_l = -1.0f;
   float3 d_peak0 = float3(0.0f), d_peak1 = float3(0.0f);
   float d_peak0_w = 0.0f, d_peak1_w = 0.0f;
   float d_peak0_l = -1.0f, d_peak1_l = -1.0f;
   float3 s_peak0 = float3(0.0f), s_peak1 = float3(0.0f);
   float s_peak0_w = 0.0f, s_peak1_w = 0.0f;
   float s_peak0_l = -1.0f, s_peak1_l = -1.0f;
-  /* Reconstruct noisy local lights over a small footprint. REBLUR and deterministic light
+  /* Reconstruct noisy local lights over a 5x5 footprint. REBLUR and deterministic light
    * only need the bilinear footprint. Test the actual raster texel used by gbuf_unpack. */
-  /* RR has no per-lobe output. Keep the larger footprint for its raw indirect samples. */
-  const int width = filter_indirect ? 5 : 3;
+  const int width = 5;
   const int count = reduce_max(diffuse + specular) > 0.0f ?
                         (gather ? width * width : (scaled ? 4 : 1)) : 0;
   for (int i = 0; i < count; i++) {
@@ -288,7 +293,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       /* A sampled texel already belongs to the current surface, even if its coat and
        * base normals differ. Never reject it on the basis of the aggregate normal. */
       const bool own = all(equal(source, px)) && (!scaled || dz <= 0.025f);
-      if (!own && (dz > 0.025f || ndot < 0.7f)) {
+      if (!own && (dz > 0.025f || ndot < 0.65f)) {
         continue;
       }
       const float3 trans = texelFetch(srt.transmission_tx, p, 0).rgb;
@@ -303,9 +308,9 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       edge = own ? 1.0f : exp(-80.0f * dz - 6.0f * delta - 18.0f * (1.0f - ndot));
       if (gather) {
         const float d2 = dot(step_px, step_px);
-        kernel = exp((filter_indirect ? -0.30f : -0.40f) * d2);
-        glossy = exp(-sharp * (3.0f * d2 + 96.0f * (1.0f - ndot)) -
-                     8.0f * abs(nr.w - spec_roughness));
+        kernel = exp((filter_indirect ? -0.30f : -0.32f) * d2);
+        glossy = exp(-sharp * (2.5f * d2 + 24.0f * (1.0f - ndot)) -
+                     6.0f * abs(nr.w - spec_roughness));
       }
     }
     const float dw = edge * (srt.filter_direct ? kernel : bil);
@@ -326,6 +331,40 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     const float3 sd = pt_safe_linear_rgb(highlight.rgb) * spec_scale * shadow;
     light.diffuse_direct += dd * dw;
     light.specular_direct += sd * sw;
+    if (srt.filter_direct) {
+      if (dw > 0.0f) {
+        const float ddl = dot(dd, float3(0.2126f, 0.7152f, 0.0722f));
+        if (ddl > dd_peak0_l) {
+          dd_peak1 = dd_peak0;
+          dd_peak1_w = dd_peak0_w;
+          dd_peak1_l = dd_peak0_l;
+          dd_peak0 = dd;
+          dd_peak0_w = dw;
+          dd_peak0_l = ddl;
+        }
+        else if (ddl > dd_peak1_l) {
+          dd_peak1 = dd;
+          dd_peak1_w = dw;
+          dd_peak1_l = ddl;
+        }
+      }
+      if (sw > 0.0f) {
+        const float sdl = dot(sd, float3(0.2126f, 0.7152f, 0.0722f));
+        if (sdl > sd_peak0_l) {
+          sd_peak1 = sd_peak0;
+          sd_peak1_w = sd_peak0_w;
+          sd_peak1_l = sd_peak0_l;
+          sd_peak0 = sd;
+          sd_peak0_w = sw;
+          sd_peak0_l = sdl;
+        }
+        else if (sdl > sd_peak1_l) {
+          sd_peak1 = sd;
+          sd_peak1_w = sw;
+          sd_peak1_l = sdl;
+        }
+      }
+    }
     const float2 energy = float2(reduce_add(dd), reduce_add(sd));
     direct_moment += energy * energy * float2(dw, sw);
     if (iw > 0.0f) {
@@ -403,6 +442,34 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       best_weight = dw;
     }
   }
+  if (srt.filter_direct) {
+    const float dd_rest_w = weights.x - dd_peak0_w - dd_peak1_w;
+    if (dd_rest_w > 0.25f * weights.x && dd_peak0_w > 0.0f) {
+      const float3 dd_rest = max(
+          light.diffuse_direct - dd_peak0 * dd_peak0_w - dd_peak1 * dd_peak1_w, float3(0.0f));
+      const float dd_rest_l = dot(dd_rest / dd_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
+      const float dd_cap = max(dd_rest_l * 4.0f, 1e-4f);
+      if (dd_peak0_l > dd_cap) {
+        light.diffuse_direct -= dd_peak0 * (1.0f - dd_cap / dd_peak0_l) * dd_peak0_w;
+      }
+      if (dd_peak1_w > 0.0f && dd_peak1_l > dd_cap) {
+        light.diffuse_direct -= dd_peak1 * (1.0f - dd_cap / dd_peak1_l) * dd_peak1_w;
+      }
+    }
+    const float sd_rest_w = weights.z - sd_peak0_w - sd_peak1_w;
+    if (sd_rest_w > 0.25f * weights.z && sd_peak0_w > 0.0f) {
+      const float3 sd_rest = max(
+          light.specular_direct - sd_peak0 * sd_peak0_w - sd_peak1 * sd_peak1_w, float3(0.0f));
+      const float sd_rest_l = dot(sd_rest / sd_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
+      const float sd_cap = max(sd_rest_l * 4.0f, 1e-4f);
+      if (sd_peak0_l > sd_cap) {
+        light.specular_direct -= sd_peak0 * (1.0f - sd_cap / sd_peak0_l) * sd_peak0_w;
+      }
+      if (sd_peak1_w > 0.0f && sd_peak1_l > sd_cap) {
+        light.specular_direct -= sd_peak1 * (1.0f - sd_cap / sd_peak1_l) * sd_peak1_w;
+      }
+    }
+  }
   if (filter_indirect) {
     const float d_rest_w = weights.y - d_peak0_w - d_peak1_w;
     if (d_rest_w > 0.25f * weights.y && d_peak0_w > 0.0f) {
@@ -473,26 +540,32 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       const uint4 guide = texelFetch(srt.history_tx, int3(q, 1), 0);
       const float4 n_age = unpackUnorm4x8(guide.y);
       const float2 old_response = unpackHalf2x16(guide.w);
+      const float ndot_hist = dot(n_age.xyz * 2.0f - 1.0f, normal);
       if (guide.z != object_id || n_age.w <= 0.0f ||
-          abs(uintBitsToFloat(guide.x) - expected_z) >= 0.01f * max(expected_z, 0.1f) ||
-          dot(n_age.xyz * 2.0f - 1.0f, normal) < 0.96f ||
-          any(greaterThan(abs(old_response - response), max(response * 0.05f, float2(1e-7f)))))
+          abs(uintBitsToFloat(guide.x) - expected_z) >= 0.02f * max(expected_z, 0.1f) ||
+          ndot_hist < 0.85f ||
+          any(greaterThan(abs(old_response - response), max(response * 0.25f, float2(1e-7f)))))
       {
         continue;
       }
       const float2 f = 1.0f - abs(float2(q) - prev);
-      const float w = f.x * f.y;
+      const float n_w = pow(saturate(ndot_hist), 8.0f);
+      const float w = f.x * f.y * n_w;
       const uint4 old = texelFetch(srt.history_tx, int3(q, 0), 0);
+      const float2 resp_ratio = clamp(
+          response / max(old_response, float2(1e-7f)), float2(0.5f), float2(2.0f));
+      const float dd_scale = (response.x > 1e-6f && old_response.x > 1e-6f) ? resp_ratio.x : 1.0f;
+      const float sd_scale = (response.y > 1e-6f && old_response.y > 1e-6f) ? resp_ratio.y : 1.0f;
       hist_weight += w;
       hist_age += w * n_age.w * 255.0f;
-      old_dd += rgb9e5_decode(old.x) * w;
-      old_sd += rgb9e5_decode(old.z) * w;
+      old_dd += rgb9e5_decode(old.x) * dd_scale * w;
+      old_sd += rgb9e5_decode(old.z) * sd_scale * w;
       if (filter_indirect) {
-        old_di += rgb9e5_decode(old.y) * w;
-        old_si += rgb9e5_decode(old.w) * w;
+        old_di += rgb9e5_decode(old.y) * dd_scale * w;
+        old_si += rgb9e5_decode(old.w) * sd_scale * w;
       }
     }
-    if (hist_weight > 0.25f) {
+    if (hist_weight > 0.10f) {
       age = min(hist_age / hist_weight + 1.0f, 24.0f);
       const float spec_rate = 1.0f / min(age, 3.0f + 15.0f * spec_roughness);
       if (srt.filter_direct) {

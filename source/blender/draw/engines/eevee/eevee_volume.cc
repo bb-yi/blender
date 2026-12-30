@@ -395,6 +395,7 @@ void VolumeModule::end_sync()
   if (created) {
     valid_history_ = false;
   }
+  inst_.path_tracing.consume_pending_volume_history(*this);
 
   integrated_scatter_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
   integrated_transmit_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
@@ -562,6 +563,66 @@ void VolumeModule::set_view(View &main_view, int2 render_extent)
   this->set_view(main_view, render_extent, true);
 }
 
+void VolumeModule::restore_sequence_history(draw::Texture &scatter_tx,
+                                            draw::Texture &extinction_tx,
+                                            const int3 &tex_size,
+                                            const float4x4 &viewmat,
+                                            const float4x4 &winmat_stable,
+                                            const float depth_near,
+                                            const float depth_far,
+                                            const float depth_dist,
+                                            const int frame_count,
+                                            const bool is_persp)
+{
+  if (!enabled_ || use_detail_ || tex_size != data_.lighting_size ||
+      !scatter_tx.is_valid() || !extinction_tx.is_valid())
+  {
+    return;
+  }
+  draw::Texture::swap(scatter_tx_.current(), scatter_tx);
+  draw::Texture::swap(extinction_tx_.current(), extinction_tx);
+  history_viewmat_ = viewmat;
+  data_.history_winmat_stable = winmat_stable;
+  data_.history_depth_near = depth_near;
+  data_.history_depth_far = depth_far;
+  data_.history_depth_distribution = depth_dist;
+  history_frame_count_ = frame_count;
+  history_camera_is_perspective_ = is_persp;
+  valid_history_ = true;
+}
+
+bool VolumeModule::export_sequence_history(std::unique_ptr<draw::Texture> &r_scatter_tx,
+                                           std::unique_ptr<draw::Texture> &r_extinction_tx,
+                                           int3 &r_tex_size,
+                                           float4x4 &r_viewmat,
+                                           float4x4 &r_winmat_stable,
+                                           float &r_depth_near,
+                                           float &r_depth_far,
+                                           float &r_depth_dist,
+                                           int &r_frame_count,
+                                           bool &r_is_persp)
+{
+  if (!enabled_ || !valid_history_ || use_detail_ || !scatter_tx_.current().is_valid() ||
+      !extinction_tx_.current().is_valid())
+  {
+    return false;
+  }
+  r_scatter_tx = std::make_unique<draw::Texture>("VolumePersistedScatter");
+  r_extinction_tx = std::make_unique<draw::Texture>("VolumePersistedExtinction");
+  draw::Texture::swap(scatter_tx_.current(), *r_scatter_tx);
+  draw::Texture::swap(extinction_tx_.current(), *r_extinction_tx);
+  r_tex_size = data_.lighting_size;
+  r_viewmat = history_viewmat_;
+  r_winmat_stable = data_.history_winmat_stable;
+  r_depth_near = data_.history_depth_near;
+  r_depth_far = data_.history_depth_far;
+  r_depth_dist = data_.history_depth_distribution;
+  r_frame_count = history_frame_count_;
+  r_is_persp = history_camera_is_perspective_;
+  valid_history_ = false;
+  return true;
+}
+
 void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_history)
 {
   compute_resources_select(use_history);
@@ -624,11 +685,30 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
     data_.depth_distribution = 0.0f;
   }
 
+  if (!inst_.is_image_render) {
+    data_.hwrt_shadow_samples = 1;
+  }
+  else if (inst_.path_tracing.sequence_render_active() &&
+           inst_.sampling.kept_sample_count() <= 4)
+  {
+    data_.hwrt_shadow_samples = 4;
+  }
+  else {
+    data_.hwrt_shadow_samples = 2;
+  }
+
   if (use_history) {
     /* Number of frame to consider for blending with exponential (infinite) average. */
     int exponential_frame_count = 16;
-    if (inst_.is_image_render ||
-        (use_detail_ && !inst_.sampling.interactive_mode() && !inst_.is_navigating))
+    const bool seq_volume_history = inst_.is_image_render &&
+                                    inst_.path_tracing.sequence_render_active() &&
+                                    !inst_.path_tracing.sequence_unbiased_final() &&
+                                    !use_detail_ && !inst_.camera.is_panoramic();
+    if (seq_volume_history) {
+      exponential_frame_count = 8;
+    }
+    else if (inst_.is_image_render ||
+             (use_detail_ && !inst_.sampling.interactive_mode() && !inst_.is_navigating))
     {
       exponential_frame_count = 0;
     }

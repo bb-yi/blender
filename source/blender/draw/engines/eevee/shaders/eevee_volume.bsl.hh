@@ -142,6 +142,7 @@ struct LightEvalCtx {
   float3 shadow_offset;
   float3 V;
   int3 froxel;
+  int rng_z_offset;
   float anisotropy;
   float secondary;
   float blend;
@@ -221,11 +222,15 @@ struct LightEvalCtx {
       casts_shadow = light.hwrt_shadow_layer >= 0;
       if (casts_shadow && srt.shadow_scene.forward_shadow_options.x > 0.0f) {
         /* A froxel has no receiver surface to offset. Decorrelate depth slices and let
-         * volume integration and reprojection accumulate one emitter sample per light. */
+         * volume integration and reprojection accumulate stratified emitter samples per light. */
         uint2 texel = uint2(froxel.xy);
-        texel.y += uint(froxel.z * uni.uniform_buf.volumes.tex_size.y);
+        texel.y += uint((froxel.z + rng_z_offset) * uni.uniform_buf.volumes.tex_size.y);
+        int shadow_samples = max(uni.uniform_buf.volumes.hwrt_shadow_samples, 1);
+        if (shadow_samples > 1) {
+          shadow_samples = max(shadow_samples / 2, 1);
+        }
         transmission = srt.shadow_scene.visibility(
-            light, lv, is_directional, P, forward_shadow_origin(P, lv.L), 0xFFFFFFFFu, texel, 1).rgb;
+            light, lv, is_directional, P, forward_shadow_origin(P, lv.L), 0xFFFFFFFFu, texel, shadow_samples).rgb;
         if (hwrt_shadow_extinguished(transmission)) {
           return float3(0);
         }
@@ -435,26 +440,80 @@ void scatter_main([[resource_table]] Scatter &srt,
 
   if (srt.constants.use_volume_light) [[static_branch]] {
     if (!reuse_lighting && reduce_max(s_scattering) > 0.0f) {
-      volume::LightEvalCtx ctx = {
-          .radiance = float3(0.0f),
-          .P = P,
-          .view_position = vP,
-          .shadow_offset = hybrid ? volume_shadow_offset(uni, view, uvw, jitter, vP) : float3(0.0f),
-          .V = V,
-          .froxel = froxel,
-          .anisotropy = s_anisotropy,
-          .secondary = secondary,
-          .blend = blend,
-          .multiple = detail ? float3(uni.uniform_buf.volumes.multiple_scattering) : multiple,
-          .extra_radiance = float3(0.0f),
-      };
-
       float2 extent = uni.uniform_buf.volumes.main_view_extent;
       float2 pixel = min(uvw.xy / uni.uniform_buf.volumes.coord_scale * extent, extent - 0.5f);
+      bool evaluated_dual = false;
+      if (srt.constants.use_volume_hwrt) [[static_branch]] {
+        if (uni.uniform_buf.volumes.hwrt_shadow_samples > 1) {
+          /* Evaluate two stratified Z sub-slices per froxel (each taking half the shadow samples)
+           * to reduce both soft-light shadow noise and sharp sun Z-slice aliasing in final renders. */
+          float j0 = (jitter + 0.5f) * 0.5f - 0.5f;
+          float j1 = j0 + 0.5f;
+          float3 uvw0 = volume_sample_coord(uni, froxel, j0);
+          float3 vP0 = volume_jitter_to_view(uni, view, uvw0);
+          float3 P0 = view.point_view_to_world(vP0);
+          float3 V0 = view.normal_view_to_world(view.view_incident_vector(vP0));
+          volume::LightEvalCtx ctx0 = {
+              .radiance = float3(0.0f),
+              .P = P0,
+              .view_position = vP0,
+              .shadow_offset = hybrid ? volume_shadow_offset(uni, view, uvw0, j0, vP0) : float3(0.0f),
+              .V = V0,
+              .froxel = froxel,
+              .rng_z_offset = 0,
+              .anisotropy = s_anisotropy,
+              .secondary = secondary,
+              .blend = blend,
+              .multiple = detail ? float3(uni.uniform_buf.volumes.multiple_scattering) : multiple,
+              .extra_radiance = float3(0.0f),
+          };
+          light::foreach_visible(srt.light_data, pixel, vP0.z, ctx0, srt);
 
-      light::foreach_visible(srt.light_data, pixel, vP.z, ctx, srt);
-      direct_radiance = ctx.radiance;
-      extra_radiance = ctx.extra_radiance;
+          float3 uvw1 = volume_sample_coord(uni, froxel, j1);
+          float3 vP1 = volume_jitter_to_view(uni, view, uvw1);
+          float3 P1 = view.point_view_to_world(vP1);
+          float3 V1 = view.normal_view_to_world(view.view_incident_vector(vP1));
+          volume::LightEvalCtx ctx1 = {
+              .radiance = float3(0.0f),
+              .P = P1,
+              .view_position = vP1,
+              .shadow_offset = hybrid ? volume_shadow_offset(uni, view, uvw1, j1, vP1) : float3(0.0f),
+              .V = V1,
+              .froxel = froxel,
+              .rng_z_offset = uni.uniform_buf.volumes.tex_size.z,
+              .anisotropy = s_anisotropy,
+              .secondary = secondary,
+              .blend = blend,
+              .multiple = detail ? float3(uni.uniform_buf.volumes.multiple_scattering) : multiple,
+              .extra_radiance = float3(0.0f),
+          };
+          light::foreach_visible(srt.light_data, pixel, vP1.z, ctx1, srt);
+
+          direct_radiance = 0.5f * (ctx0.radiance + ctx1.radiance);
+          extra_radiance = 0.5f * (ctx0.extra_radiance + ctx1.extra_radiance);
+          evaluated_dual = true;
+        }
+      }
+      if (!evaluated_dual) {
+        volume::LightEvalCtx ctx = {
+            .radiance = float3(0.0f),
+            .P = P,
+            .view_position = vP,
+            .shadow_offset = hybrid ? volume_shadow_offset(uni, view, uvw, jitter, vP) : float3(0.0f),
+            .V = V,
+            .froxel = froxel,
+            .rng_z_offset = 0,
+            .anisotropy = s_anisotropy,
+            .secondary = secondary,
+            .blend = blend,
+            .multiple = detail ? float3(uni.uniform_buf.volumes.multiple_scattering) : multiple,
+            .extra_radiance = float3(0.0f),
+        };
+
+        light::foreach_visible(srt.light_data, pixel, vP.z, ctx, srt);
+        direct_radiance = ctx.radiance;
+        extra_radiance = ctx.extra_radiance;
+      }
     }
   }
 

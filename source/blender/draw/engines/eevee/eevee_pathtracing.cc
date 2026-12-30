@@ -9113,12 +9113,16 @@ void PathTracingModule::resolve_components(draw::View &view,
   const bool refractor = (data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
   const bool shared = (data_buf_.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
   const bool filtered = shared && (data_buf_.pad0 & PT_DATA_FLAG_RAW_ONLY) == 0u;
+  const bool skip_swap = !refractor && components_history_restored_;
+  if (!refractor) {
+    components_history_restored_ = false;
+  }
   const bool resized = !refractor && prev_components_tx_.ensure_2d_array(
       gpu::TextureFormat::UINT_32_32_32_32,
       temporal ? extent : int2(1),
       2,
       GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-  if (temporal) {
+  if (temporal && !refractor && !skip_swap) {
     draw::Texture::swap(rb.pt_components_tx, prev_components_tx_);
   }
 
@@ -9167,7 +9171,8 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.push_constant("split_world_sun", data_buf_.world_env_params.w > 0.0f);
   pass.push_constant("jitter_delta", float2(data_buf_.prev_jitter - data_buf_.curr_jitter));
   pass.push_constant("refraction_layer", refractor);
-  pass.push_constant("use_history", temporal && components_history_valid_ && !resized);
+  pass.push_constant("use_history",
+                     temporal && !refractor && components_history_valid_ && !resized);
   pass.push_constant("weight_albedo",
                      (inst_.view_layer->eevee.denoising_pass_flags &
                       EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
@@ -9895,7 +9900,11 @@ void PathTracingModule::render(draw::View &view,
                               !(sequence_cut_detected_ && eevee_sample_index == 1) &&
                               (!seq_active || (!seq_unbiased &&
                                                inst_.scene->eevee.pathtracing_seq_use_deform_mv)));
-  components_history_valid_ &= prev_mv_ready && !reset_camera_history && !sharc_decay_pending_ &&
+  /* components_comp reprojects with current-frame gbuf_motion_tx_ (only needs history_.has_prev),
+   * and animated object motion (sharc_decay_pending_) must not wipe camera-space history. */
+  const bool components_prev_ready =
+      prev_mv_ready || (history_.has_prev && !new_session && !sequence_cut_detected_);
+  components_history_valid_ &= components_prev_ready && !reset_camera_history && !lighting_reset &&
                                !sharc_reset_pending_ && !denoiser_switched;
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
   const bool use_froxel = needs_gpu_froxel_volume();
@@ -10590,8 +10599,15 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
       return;
     }
   }
-  /* Emission-only materials still need zero light channels and their own pass values. */
-  resolve_components(view, false, layer);
+  /* Emission-only materials still need zero light channels and their own pass values.
+   * Allow spatial-only filtering for noisy refractors when denoising is enabled. */
+  const bool refr_spatial = trace_lighting && denoise_enabled() && !sequence_unbiased_final() &&
+                            inst_.pipelines.needs_pt_components;
+  if (refr_spatial) {
+    data_buf_.pad0 |= PT_DATA_FLAG_FILTER_DIRECT;
+    data_buf_.push_update();
+  }
+  resolve_components(view, refr_spatial, layer);
   if (trace_lighting) {
     combined_fb.bind();
     refraction_background_tx_ = inst_.pipelines.forward.background_color();

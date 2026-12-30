@@ -116,8 +116,9 @@ def test_curves_hair_and_uv(directory):
     assert center.max() > 0.01, f'Hair rendered completely black: {center}'
     assert np.allclose(arr1, arr2, atol=0.05), 'Second render diverged (BLAS cache issue)'
 
-    # With only the sun, the split pass exposes the original direct signal. Filtering
-    # combined hair lighting must reduce frame-to-frame variation without adding energy.
+    # With only the sun, compare both combined NRD and split components temporal history
+    # against an unfiltered raw baseline. Both must reduce frame-to-frame variation without
+    # adding or losing energy.
     scene.world = None
     sun.angle = 0.45
     scene.frame_start, scene.frame_end = 1, 7
@@ -129,12 +130,14 @@ def test_curves_hair_and_uv(directory):
     eevee.pathtracing_seq_samples = 4
     eevee.pathtracing_max_bounces = 1
 
-    def sunlight(label, split=False, direct=True):
+    def sunlight(label, split=False, direct=True, denoise=True):
         scene.view_layers[0].use_pass_diffuse_direct = split
         eevee.pathtracing_use_direct = direct
+        eevee.pathtracing_use_denoise = denoise
         scene.render.filepath = str(directory / f'{label}_####')
         assert bpy.ops.render.render(animation=True) == {'FINISHED'}
-        assert eevee.pathtracing_active_denoiser_backend.startswith('NRD')
+        if denoise:
+            assert eevee.pathtracing_active_denoiser_backend.startswith('NRD')
         frames = np.stack([load_exr_rgba(directory / f'{label}_{i:04d}.exr')
                            for i in range(scene.frame_start + 1, scene.frame_end + 1)])
         signal = frames[:, 8:-8, 8:-8, :3]
@@ -145,10 +148,13 @@ def test_curves_hair_and_uv(directory):
 
     combined, filtered_delta = sunlight('combined')
     split, split_delta = sunlight('split', split=True)
+    raw, raw_delta = sunlight('raw', denoise=False)
     indirect, _ = sunlight('no_direct', direct=False)
     assert split.mean() > 0 and indirect.mean() < split.mean() * 0.05
     np.testing.assert_allclose(combined, split, rtol=0.15)
-    assert filtered_delta / combined.mean() < 0.9 * split_delta / split.mean()
+    np.testing.assert_allclose(combined, raw, rtol=0.15)
+    assert filtered_delta / combined.mean() < 0.9 * raw_delta / raw.mean()
+    assert split_delta / split.mean() < 0.9 * raw_delta / raw.mean()
 
 
 def test_strand_anisotropy(directory):

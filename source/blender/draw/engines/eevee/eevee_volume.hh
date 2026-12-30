@@ -231,6 +231,27 @@ class VolumeModule {
 
   void end_sync();
 
+  void restore_sequence_history(draw::Texture &scatter_tx,
+                                draw::Texture &extinction_tx,
+                                const int3 &tex_size,
+                                const float4x4 &viewmat,
+                                const float4x4 &winmat_stable,
+                                float depth_near,
+                                float depth_far,
+                                float depth_dist,
+                                int frame_count,
+                                bool is_persp);
+  bool export_sequence_history(std::unique_ptr<draw::Texture> &r_scatter_tx,
+                               std::unique_ptr<draw::Texture> &r_extinction_tx,
+                               int3 &r_tex_size,
+                               float4x4 &r_viewmat,
+                               float4x4 &r_winmat_stable,
+                               float &r_depth_near,
+                               float &r_depth_far,
+                               float &r_depth_dist,
+                               int &r_frame_count,
+                               bool &r_is_persp);
+
   void set_view(View &main_view, int2 render_extent);
   /* Configure an auxiliary view with its own extent and without temporal history. */
   void set_view(View &main_view, int2 extent, bool use_history);

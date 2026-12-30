@@ -45,6 +45,7 @@ namespace blender::eevee {
 
 class Instance;
 class DeferredLayer;
+class VolumeModule;
 struct ObjectHandle;
 struct HairParticleInfo;
 
@@ -179,6 +180,42 @@ struct RptePersistentHistory {
   }
 };
 
+struct ComponentsPersistentHistory {
+  std::unique_ptr<draw::Texture> prev_components_tx;
+  int2 extent = int2(0);
+  bool valid = false;
+
+  void reset()
+  {
+    prev_components_tx.reset();
+    extent = int2(0);
+    valid = false;
+  }
+};
+
+struct VolumePersistentHistory {
+  std::unique_ptr<draw::Texture> scatter_tx;
+  std::unique_ptr<draw::Texture> extinction_tx;
+  int3 tex_size = int3(0);
+  float4x4 history_viewmat = float4x4::zero();
+  float4x4 history_winmat_stable = float4x4::identity();
+  float history_depth_near = 0.0f;
+  float history_depth_far = 0.0f;
+  float history_depth_distribution = 0.0f;
+  int history_frame_count = 0;
+  bool history_camera_is_perspective = false;
+  bool valid = false;
+
+  void reset()
+  {
+    scatter_tx.reset();
+    extinction_tx.reset();
+    tex_size = int3(0);
+    history_frame_count = 0;
+    valid = false;
+  }
+};
+
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
  * Scene geometry, sampling buffers and film accumulation belong to the current instance. */
 struct PathTracingHistory {
@@ -192,6 +229,8 @@ struct PathTracingHistory {
   bool has_cam_pose = false;
   std::unique_ptr<PTDeviceStorageBuffer<SharcSlot>> persisted_sharc_buf;
   RptePersistentHistory persisted_rpte;
+  ComponentsPersistentHistory persisted_components;
+  VolumePersistentHistory persisted_volume;
   Map<draw::ObjectKey, float4x4> prev_object_to_world;
   /* Independent of EEVEE's looping viewport sample index. */
   uint frame_counter = 0;
@@ -538,6 +577,8 @@ class PathTracingModule {
   draw::PassSimple components_pass_{"PathTracing.Components"};
   draw::Texture prev_components_tx_{"PathTracing.PrevComponents"};
   bool components_history_valid_ = false;
+  bool components_history_restored_ = false;
+  VolumePersistentHistory pending_volume_history_;
   int prev_volume_mode_ = -1;
 
   draw::StorageArrayBuffer<LightBVHNode, 1> light_bvh_buf_{"PathTracingLightBVHBuf"};
@@ -872,6 +913,7 @@ class PathTracingModule {
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
   bool validation_overlay_active() const;
+  void consume_pending_volume_history(VolumeModule &volume);
   struct PTShadowForwardBindings {
     gpu::TopLevelAS *tlas = nullptr;
     gpu::StorageBuf *instances = nullptr;
