@@ -157,11 +157,18 @@ void RayTraceModule::resolve_hardware_material_demand()
     }
   }
   std::ranges::sort(hardware_raycast_attribute_names_, {}, &UString::ref);
-  /* Resolve demand before constructing any additional shadow material proxies. */
+  /* Resolve demand before constructing any additional shadow material proxies.
+   * Keep hardware shadows enabled when PT still runs the raster froxel volume
+   * scatter pass (e.g. scenes with NPR or forward surfaces), because raster
+   * shadow maps are disabled under PT and VOLUME_SCATTER_WITH_HWRT is the only
+   * shadow path for those froxels. */
+  const bool needs_raster_volume_shadows =
+      inst_.volume.will_enable() && inst_.volume.use_raster_volume() &&
+      (inst_.world.has_volume_scatter() || inst_.pipelines.volume.has_scatter());
   if (inst_.path_tracing.enabled() && !has_forward_hardware_shadows_ &&
       material_shadow_shaders_.is_empty() &&
       !inst_.pipelines.deferred.uses_hardware_shadow_prepass() &&
-      !inst_.pipelines.native_shadow_requirement)
+      !inst_.pipelines.native_shadow_requirement && !needs_raster_volume_shadows)
   {
     hardware_shadows_requested_ = false;
   }

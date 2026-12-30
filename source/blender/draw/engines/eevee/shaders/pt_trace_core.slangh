@@ -2696,20 +2696,18 @@ float pt_eval_primary_bsdf_pdf(float3 n,
                                bool shared_transmission = false)
 {
   float ndotl = max(dot(n, wi), 0.0f);
-  if (ndotl <= 0.0f) {
-    out_pdf_d = 0.0f;
-    out_pdf_s = 0.0f;
-    return 0.0f;
-  }
-  float ndotv = max(dot(n, wo), 1e-4f);
   out_pdf_d = max(dot(diffuse_n, wi), 0.0f) * PT_INV_PI;
-  float3 hv = pt_safe_normalize(wi + wo, n);
-  float ndoth = saturate(dot(n, hv));
-  /* The glass pair shares one full VNDF microfacet. Its reflection density
-   * lacks the cap normalization of a reflection-only sample. */
-  out_pdf_s = shared_transmission ?
-                  pt_ggx_dist(ndoth, alpha2) * pt_smith_g1(ndotv, alpha2) / (4.0f * ndotv) :
-                  pt_bounded_vndf_pdf(ndotv, ndoth, alpha2);
+  out_pdf_s = 0.0f;
+  if (ndotl > 0.0f) {
+    float ndotv = max(dot(n, wo), 1e-4f);
+    float3 hv = pt_safe_normalize(wi + wo, n);
+    float ndoth = saturate(dot(n, hv));
+    /* The glass pair shares one full VNDF microfacet. Its reflection density
+     * lacks the cap normalization of a reflection-only sample. */
+    out_pdf_s = shared_transmission ?
+                    pt_ggx_dist(ndoth, alpha2) * pt_smith_g1(ndotv, alpha2) / (4.0f * ndotv) :
+                    pt_bounded_vndf_pdf(ndotv, ndoth, alpha2);
+  }
   if (primary_p_spec >= 0.0f) {
     return (1.0f - primary_p_spec) * out_pdf_d + primary_p_spec * out_pdf_s;
   }
@@ -3195,7 +3193,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         swi = pt_safe_normalize(-sl.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
       }
       float ndotl = max(dot(n, swi), 0.0f);
-      if (ndotl <= 0.0f || dot(horizon, swi) <= 0.0f) {
+      const float cos_d = max(dot(diffuse_n, swi), 0.0f);
+      if ((ndotl <= 0.0f && cos_d <= 0.0f) || dot(horizon, swi) <= 0.0f) {
         continue;
       }
       float3 str = (eval_sun_shadow && cast_shadow) ?
@@ -3204,14 +3203,16 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       if (pt_max3(str) <= 0.0f && (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) == 0u && !eval_matte) {
         continue;
       }
-      float3 hv = pt_safe_normalize(swi + wo, n);
-      float ndoth = saturate(dot(n, hv));
-      float vdoth = saturate(dot(wo, hv));
-      float D = pt_ggx_dist(ndoth, a2);
-      float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
-      float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
-      float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
-      const float cos_d = max(dot(diffuse_n, swi), 0.0f);
+      float3 spec_brdf = float3(0.0f);
+      if (ndotl > 0.0f) {
+        float3 hv = pt_safe_normalize(swi + wo, n);
+        float ndoth = saturate(dot(n, hv));
+        float vdoth = saturate(dot(wo, hv));
+        float D = pt_ggx_dist(ndoth, a2);
+        float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
+        float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
+        spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
+      }
       const float3 diffuse_bsdf = pt_analytic_diffuse(swi, wo, diff_col, strand, strand_r_tt, hair_chiang, cos_d);
       const float3 u_diff = sirrad * cos_d * (diffuse_bsdf * sl.influence_shadow.x);
       const float3 u_spec = sirrad * ndotl * (spec_brdf * sl.influence_shadow.y);
@@ -3347,7 +3348,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       }
 
       float ndotl = max(dot(n, wi), 0.0f);
-      if (ndotl <= 0.0f || dot(horizon, wi) <= 0.0f || sdist <= eps) {
+      const float cos_d = max(dot(diffuse_n, wi), 0.0f);
+      if ((ndotl <= 0.0f && cos_d <= 0.0f) || dot(horizon, wi) <= 0.0f || sdist <= eps) {
         continue;
       }
 
@@ -3367,23 +3369,25 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
         }
       }
 
-      float3 hv = pt_safe_normalize(wi + wo, n);
-      float ndoth = saturate(dot(n, hv));
-      float vdoth = saturate(dot(wo, hv));
-      float D = pt_ggx_dist(ndoth, a2);
-      float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
-      float mis_w = 1.0f;
-      if (is_area && (pt.pad0 & 4u) == 0u && spec_w_sum > 1e-6f &&
-          !(dlss_rr_mode && roughness >= 0.25f) && roughness < 0.35f)
-      {
-        float pdf_bsdf_w = D * pt_smith_g1(ndotv, a2) / max(4.0f * ndotv, 1e-6f);
-        float wl = pdf_light_w * pdf_light_w;
-        float wb = pdf_bsdf_w * pdf_bsdf_w;
-        mis_w = wl / max(wl + wb, 1e-12f);
+      float3 spec_brdf = float3(0.0f);
+      if (ndotl > 0.0f) {
+        float3 hv = pt_safe_normalize(wi + wo, n);
+        float ndoth = saturate(dot(n, hv));
+        float vdoth = saturate(dot(wo, hv));
+        float D = pt_ggx_dist(ndoth, a2);
+        float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
+        float mis_w = 1.0f;
+        if (is_area && (pt.pad0 & 4u) == 0u && spec_w_sum > 1e-6f &&
+            !(dlss_rr_mode && roughness >= 0.25f) && roughness < 0.35f)
+        {
+          float pdf_bsdf_w = D * pt_smith_g1(ndotv, a2) / max(4.0f * ndotv, 1e-6f);
+          float wl = pdf_light_w * pdf_light_w;
+          float wb = pdf_bsdf_w * pdf_bsdf_w;
+          mis_w = wl / max(wl + wb, 1e-12f);
+        }
+        float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
+        spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f)) * mis_w;
       }
-      float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
-      float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f)) * mis_w;
-      const float cos_d = max(dot(diffuse_n, wi), 0.0f);
       const float3 diffuse_bsdf = pt_analytic_diffuse(wi, wo, diff_col, strand, strand_r_tt, hair_chiang, cos_d);
       const float3 u_diff = irrad * cos_d * (diffuse_bsdf * diff_fac);
       const float3 u_spec = irrad * ndotl * (spec_brdf * spec_fac);
@@ -3552,13 +3556,16 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
       }
       if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
         float ndotl = max(dot(n, win_wi), 0.0f);
-        float3 hv = pt_safe_normalize(win_wi + wo, n);
-        float ndoth = saturate(dot(n, hv));
-        float D = pt_ggx_dist(ndoth, a2);
-        float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
-        float vdoth_n = saturate(dot(wo, hv));
-        float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth_n, spec_flags);
-        float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
+        float3 spec_brdf = float3(0.0f);
+        if (ndotl > 0.0f) {
+          float3 hv = pt_safe_normalize(win_wi + wo, n);
+          float ndoth = saturate(dot(n, hv));
+          float D = pt_ggx_dist(ndoth, a2);
+          float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
+          float vdoth_n = saturate(dot(wo, hv));
+          float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth_n, spec_flags);
+          spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
+        }
         /* A direct-only render has no competing continuation from the camera hit.
          * When diffuse and specular lobes are traced deterministically (primary_p_spec < 0),
          * each lobe must weight against its own single-lobe PDF rather than a mixture. */
@@ -3673,7 +3680,7 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           PtRng proposal_rng;
           proposal_rng.state = pt_hash_u32((px.x + px.y * pt.resolution.x) ^
                                            (pt.sample_index * 0xa73cd1b5u) ^ 0x2b87aa81u);
-          const float4 guide = pt_sky_guide_fit(px, n, proposal_rng);
+          const float4 guide = pt_sky_guide_fit(px, diffuse_n, proposal_rng);
           /* Store before visibility and validity tests: a rejected light sample still has
            * a proposal density at the direction sampled by the BSDF. */
           res.sky_guide = guide;
@@ -3701,8 +3708,9 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           continue;
         }
       }
-      float ndotl = dot(n, env_wi);
-      if (ndotl > 0.0f && dot(horizon, env_wi) > 0.0f) {
+      float ndotl = max(dot(n, env_wi), 0.0f);
+      const float cos_d = max(dot(diffuse_n, env_wi), 0.0f);
+      if ((ndotl > 0.0f || cos_d > 0.0f) && dot(horizon, env_wi) > 0.0f) {
         float env_blocker_t;
         float3 str = pt_trace_shadow_trans_impl(
             hit_p + horizon * eps, env_wi, 1.0e20f, eps, true, uint2(0u), source_segment,
@@ -3711,13 +3719,16 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           res.blocker_min_dist = min(res.blocker_min_dist, env_blocker_t);
         }
         if (pt_max3(str) > 0.0f || eval_matte || (pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u) {
-          float3 hv = pt_safe_normalize(env_wi + wo, n);
-          float ndoth = saturate(dot(n, hv));
-          float vdoth = saturate(dot(wo, hv));
-          float D = pt_ggx_dist(ndoth, a2);
-          float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
-          float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
-          float3 spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
+          float3 spec_brdf = float3(0.0f);
+          if (ndotl > 0.0f) {
+            float3 hv = pt_safe_normalize(env_wi + wo, n);
+            float ndoth = saturate(dot(n, hv));
+            float vdoth = saturate(dot(wo, hv));
+            float D = pt_ggx_dist(ndoth, a2);
+            float G = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, ndotl, a2);
+            float3 spec_f = pt_eval_primary_spec_factor(spec_col, spec_is_albedo, a, ndotv, vdoth, spec_flags);
+            spec_brdf = spec_f * (D * G / max(4.0f * ndotl * ndotv, 1e-4f));
+          }
           float mis_ed = 1.0f;
           float mis_es = 1.0f;
           float hair_pdf_e = 0.0f;
@@ -3746,9 +3757,8 @@ PtDirectResult pt_eval_primary_direct(float3 hit_p,
           float3 env_diff_bsdf = (hair_chiang.active > 0.5f) ?
               (hair_f_e / max(ndotl, 1e-4f)) :
               (diff_col * PT_INV_PI);
-          const float cos_d = max(dot(diffuse_n, env_wi), 0.0f);
           float3 u_diff = env_rad * (cos_d * mis_ed / env_pdf) * env_diff_bsdf;
-          float3 u_spec = sun ? float3(0.0f) : env_rad * (ndotl * mis_es / env_pdf) * spec_brdf;
+          float3 u_spec = (sun || ndotl <= 0.0f) ? float3(0.0f) : env_rad * (ndotl * mis_es / env_pdf) * spec_brdf;
           if (eval_matte) {
             float3 u_sum = pt_clamp_luma(u_diff + u_spec, pt.clamp_direct);
             if (pt_valid_radiance(u_sum)) {
@@ -5826,20 +5836,24 @@ void pt_sample_surface_bsdf(PtHitSurface s,
           1.0f;
   const float base_layer_w = base_coat_trans * base_sheen_trans;
 
+  const bool is_curve = (s.inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u;
+  const float3 spec_n = is_curve ? s.n : pt_mirror_normal(wo, s.n, s.off_n);
+  const float spec_ndotv = max(dot(spec_n, wo), 1e-4f);
+
   if (coat_prob > 0.0f && rng.next() < coat_prob) {
     float coat_w_scale = 1.0f;
     float3 hv = (coat_r < 0.02f) ?
-                    pt_mirror_normal(wo, s.n, s.off_n) :
+                    spec_n :
                     pt_sample_ggx_bounded_vndf(
-                        rng.next(), rng.next(), wo, s.n, coat_a, coat_w_scale);
+                        rng.next(), rng.next(), wo, spec_n, coat_a, coat_w_scale);
     bs.next_dir = reflect(dir, hv);
-    if (dot(wo, hv) <= 0.0f || !pt_valid_reflection(bs.next_dir, s.n, s.off_n)) {
+    if (dot(wo, hv) <= 0.0f || !pt_valid_reflection(bs.next_dir, spec_n, s.off_n)) {
       bs = (PtBsdfSample)0;
       return;
     }
-    float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
+    float ndotl = max(dot(spec_n, bs.next_dir), 1e-4f);
     float fc = pt_fresnel_dielectric(1.0f / max(coat_ior, 1.001f), saturate(dot(wo, hv)));
-    float g_c = (coat_r < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, coat_a2);
+    float g_c = (coat_r < 0.02f) ? 1.0f : pt_smith_g2_over_g1(spec_ndotv, ndotl, coat_a2);
     bs.step_w = coat_tint * (fc * g_c * coat_w_scale * coat_w / coat_prob);
     bs.step_is_delta = (coat_r < 0.02f);
     bs.lobe_alpha2 = bs.step_is_delta ? 0.0f : coat_a2;
@@ -5883,7 +5897,7 @@ void pt_sample_surface_bsdf(PtHitSurface s,
   }
 
   const bool glass_lobe = rng.next() < trans_prob;
-  const float3 sample_n = glass_lobe ? pt_mirror_normal(wo, s.n, s.off_n) : s.n;
+  const float3 sample_n = spec_n;
   float aniso;
   float3 tan_w;
   float3 bitan_w;
@@ -5991,43 +6005,43 @@ void pt_sample_surface_bsdf(PtHitSurface s,
   if (rng.next() >= diff_p) {
     float spec_w_scale = 1.0f;
     float3 hv = (s.rough < 0.02f) ?
-                    pt_mirror_normal(wo, s.n, s.off_n) :
+                    spec_n :
                     ((aniso > 1e-4f) ?
                          pt_sample_ggx_bounded_vndf_aniso(
-                             rng.next(), rng.next(), wo, tan_w, bitan_w, s.n, ax, ay, spec_w_scale) :
+                             rng.next(), rng.next(), wo, tan_w, bitan_w, spec_n, ax, ay, spec_w_scale) :
                          pt_sample_ggx_bounded_vndf(
-                             rng.next(), rng.next(), wo, s.n, alpha, spec_w_scale));
+                             rng.next(), rng.next(), wo, spec_n, alpha, spec_w_scale));
     bs.next_dir = reflect(dir, hv);
-    if (dot(wo, hv) <= 0.0f || !pt_valid_reflection(bs.next_dir, s.n, s.off_n)) {
+    if (dot(wo, hv) <= 0.0f || !pt_valid_reflection(bs.next_dir, spec_n, s.off_n)) {
       bs = (PtBsdfSample)0;
       return;
     }
-    float ndotl = max(dot(s.n, bs.next_dir), 1e-4f);
+    float ndotl = max(dot(spec_n, bs.next_dir), 1e-4f);
     float vdoth = saturate(dot(wo, hv));
     float g2 = (s.rough < 0.02f) ? 1.0f :
                (aniso > 1e-4f) ?
-                   pt_smith_aniso_g2_over_g1(wo, bs.next_dir, tan_w, bitan_w, s.n, ax, ay) :
-                   pt_smith_g2_over_g1(ndotv, ndotl, alpha2);
-    float3 ms = pt_multi_scatter_specular(alpha, ndotv, s.f0, s.mat.flags);
+                   pt_smith_aniso_g2_over_g1(wo, bs.next_dir, tan_w, bitan_w, spec_n, ax, ay) :
+                   pt_smith_g2_over_g1(spec_ndotv, ndotl, alpha2);
+    float3 ms = pt_multi_scatter_specular(alpha, spec_ndotv, s.f0, s.mat.flags);
     bs.step_w = ms * pt_surface_fresnel(s.f0, vdoth, s.mat.flags) * g2 * spec_w_scale *
                 layer_survive_inv / max(1.0f - diff_p, 1e-3f);
     bs.step_is_delta = (s.rough < 0.02f);
     bs.lobe_alpha2 = bs.step_is_delta ? 0.0f : alpha2;
-    float ndoth_s = saturate(dot(s.n, hv));
+    float ndoth_s = saturate(dot(spec_n, hv));
     if (bs.step_is_delta) {
       bs.scatter_pdf = 0.0f;
       bs.lobe_pdf = 0.0f;
     }
     else if (aniso > 1e-4f) {
       bs.scatter_pdf = pt_eval_bsdf_aniso_pdf(
-          s.n, wo, bs.next_dir, tan_w, bitan_w, s.diff_col, s.f0, alpha2, ax, ay, true, s.mat.flags);
+          spec_n, wo, bs.next_dir, tan_w, bitan_w, s.diff_col, s.f0, alpha2, ax, ay, true, s.mat.flags);
       bs.lobe_pdf = max(
-          (1.0f - diff_p) * pt_bounded_vndf_aniso_pdf(wo, hv, tan_w, bitan_w, s.n, ax, ay), 1e-6f);
+          (1.0f - diff_p) * pt_bounded_vndf_aniso_pdf(wo, hv, tan_w, bitan_w, spec_n, ax, ay), 1e-6f);
     }
     else {
       bs.scatter_pdf = pt_eval_bsdf_pdf(
-          s.n, wo, bs.next_dir, s.diff_col, s.f0, alpha2, true, s.mat.flags);
-      bs.lobe_pdf = max((1.0f - diff_p) * pt_bounded_vndf_pdf(ndotv, ndoth_s, alpha2), 1e-6f);
+          spec_n, wo, bs.next_dir, s.diff_col, s.f0, alpha2, true, s.mat.flags);
+      bs.lobe_pdf = max((1.0f - diff_p) * pt_bounded_vndf_pdf(spec_ndotv, ndoth_s, alpha2), 1e-6f);
     }
   }
   else {
@@ -7635,6 +7649,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
    * Diffuse and subsurface closures keep the material normal. */
   const float3 glass_n = (trans_w > 0.01f && !diffuse_transmission) ?
                              pt_mirror_normal(wo, n, prim_off_n) : n;
+  /* Match Cycles maybe_ensure_valid_specular_reflection across all roughnesses
+   * so strong bump/normal maps never drop abruptly to black at roughness == 0.02. */
+  const float3 spec_n = (raster_hair == 0u) ? pt_mirror_normal(wo, n, prim_off_n) : n;
   /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
   bool eval_sun_shadow = diffuse_transmission || !sigma_sun;
   /* Mixed signals cannot be scaled independently after reconstruction. */
@@ -7643,6 +7660,8 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                    ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
   float3 psr_hit_p = hit_p;
   float3 psr_n = n;
+  float3 psr_spec_n = spec_n;
+  float3 psr_off_n = prim_off_n;
   float3 psr_wo = wo;
   float3 psr_diff = diff_col;
   float3 psr_spec = spec_col;
@@ -7841,6 +7860,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
       psr_hit_p = ps.hp;
       psr_n = ps.n;
       psr_wo = -psr_d;
+      psr_spec_n = ((ps.inst.visibility_mask & PT_INST_FLAG_CURVES) != 0u) ?
+                       ps.n :
+                       pt_mirror_normal(psr_wo, ps.n, ps.off_n);
+      psr_off_n = ps.off_n;
       psr_diff = ps.diff_col;
       psr_spec = ps.f0;
       psr_rough = ps.rough;
@@ -7881,13 +7904,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
         float pa2 = pa * pa;
         float psr_w_scale = 1.0f;
         float3 phv = (ps.rough < 0.02f) ?
-                         pt_mirror_normal(psr_wo, ps.n, ps.off_n) :
+                         psr_spec_n :
                          pt_sample_ggx_bounded_vndf(
-                             rng.next(), rng.next(), psr_wo, ps.n, pa, psr_w_scale);
+                             rng.next(), rng.next(), psr_wo, psr_spec_n, pa, psr_w_scale);
         float3 pwi_s = reflect(psr_d, phv);
-        float pndotl = dot(ps.n, pwi_s);
-        if (pt_valid_reflection(pwi_s, ps.n, ps.off_n)) {
-          float pndotv = max(dot(ps.n, psr_wo), 1e-4f);
+        float pndotl = dot(psr_spec_n, pwi_s);
+        if (pt_valid_reflection(pwi_s, psr_spec_n, ps.off_n)) {
+          float pndotv = max(dot(psr_spec_n, psr_wo), 1e-4f);
           float pg2 = (ps.rough < 0.02f) ? 1.0f : pt_smith_g2_over_g1(pndotv, pndotl, pa2);
           PtRayCone psc = psr_c;
           psc.expand_from_pdf(ps.rough < 0.04f ? 0.0f : (1.0f / max(pa, 1e-3f)));
@@ -7902,7 +7925,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           else {
             float unused_pdf_d_p = 0.0f;
             float pdf_s_p = 0.0f;
-            pt_eval_primary_bsdf_pdf(ps.n, ps.n, psr_wo, pwi_s, pa2, -1.0f, unused_pdf_d_p, pdf_s_p);
+            pt_eval_primary_bsdf_pdf(psr_spec_n, ps.n, psr_wo, pwi_s, pa2, -1.0f, unused_pdf_d_p, pdf_s_p);
             spec_pdf[0] = pdf_s_p;
           }
           spec_mask[0] = PT_RAY_GLOSSY;
@@ -7963,7 +7986,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       !prim_global_components && !scatter && (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
       prim_want_diff && prim_want_spec && roughness >= 0.15f)
   {
-    const float ndotv_l = saturate(dot(n, wo));
+    const float ndotv_l = saturate(dot(spec_n, wo));
     const float3 spec_est = prim_spec_is_albedo ?
                                 spec_col :
                                 pt_surface_fresnel(spec_col, ndotv_l, prim_spec_flags);
@@ -8039,12 +8062,19 @@ void pt_trace_pixel(uint2 px, uint2 res)
       const float3 hair_base_n = (hair_direct && prim_hc.active > 0.5f) ? prim_hc.axis_z : psr_n;
       const float3 light_n = exit_lobe ? (backlight ? -hair_base_n : diffuse_event.normal) : hair_base_n;
       const bool glass_light = primary_glass && !exit_lobe;
+      const bool use_spec_frame = !exit_lobe && !hair_direct;
+      const float3 direct_spec_n = glass_light ? glass_n : (use_spec_frame ? psr_spec_n : light_n);
+      const bool spec_adjusted = use_spec_frame && dot(direct_spec_n, light_n) < 0.999999f;
+      const float3 direct_horizon = (glass_light || spec_adjusted) ?
+                                        psr_off_n :
+                                        (diffuse_transmission ?
+                                             (exit_lobe ? -prim_off_n : prim_off_n) :
+                                             light_n);
       PtDirectResult light = pt_eval_primary_direct(
           exit_lobe ? diffuse_event.position : psr_hit_p,
-          glass_light ? glass_n : light_n,
+          direct_spec_n,
           light_n,
-          glass_light ? prim_off_n :
-          diffuse_transmission ? (exit_lobe ? -prim_off_n : prim_off_n) : light_n,
+          direct_horizon,
           exit_lobe ? (backlight ? -psr_wo : diffuse_event.normal) : psr_wo,
           exit_lobe ? back_color :
                       (hair_direct ? hair_front : (scatter ? float3(0.0f) : psr_diff)),
@@ -8520,12 +8550,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
       float2 u_spec = pt_stbn_2d(px, pt.sample_index, 1u);
       float prim_w_scale = 1.0f;
       float3 hv = (roughness < 0.02f) ?
-                      pt_mirror_normal(wo, n, prim_off_n) :
-                      pt_sample_ggx_bounded_vndf(u_spec.x, u_spec.y, wo, n, a, prim_w_scale);
+                      spec_n :
+                      pt_sample_ggx_bounded_vndf(u_spec.x, u_spec.y, wo, spec_n, a, prim_w_scale);
       float3 wi_s = reflect(ray_in, hv);
-      float ndotl = dot(n, wi_s);
-      float ndotv = max(dot(n, wo), 1e-4f);
-      if (pt_valid_reflection(wi_s, n, prim_off_n)) {
+      float ndotl = dot(spec_n, wi_s);
+      float ndotv = max(dot(spec_n, wo), 1e-4f);
+      if (pt_valid_reflection(wi_s, spec_n, prim_off_n)) {
         float vdoth_s = saturate(dot(wo, hv));
         spec_w_s = pt_eval_primary_spec_sample_weight(spec_col,
                                                       prim_spec_is_albedo,
@@ -8557,7 +8587,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           float unused_pdf_d_s = 0.0f;
           float pdf_s_s = 0.0f;
           float pdf_mix_s = pt_eval_primary_bsdf_pdf(
-              n, n, wo, wi_s, a2, prim_p_spec, unused_pdf_d_s, pdf_s_s);
+              spec_n, n, wo, wi_s, a2, prim_p_spec, unused_pdf_d_s, pdf_s_s);
           spec_pdf_cand = (prim_p_spec >= 0.0f) ? pdf_mix_s : pdf_s_s;
         }
         has_spec_sample = true;
@@ -8682,7 +8712,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       if (prim_p_spec >= 0.0f) {
         float pdf_d, pdf_s;
         diff_pdf = pt_eval_primary_bsdf_pdf(
-            n, dn, wo, diff_dir, pow(max(roughness, 0.02f), 4.0f), prim_p_spec, pdf_d, pdf_s);
+            spec_n, dn, wo, diff_dir, pow(max(roughness, 0.02f), 4.0f), prim_p_spec, pdf_d, pdf_s);
       }
     }
     has_diff_job = pt_valid_reflection(diff_dir, diffuse_event.normal, diffuse_event.geometric);
@@ -8792,7 +8822,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
        * use the same BSDF proxy as the sky and mesh samples in pt_eval_primary_direct. */
       float pdf_d, pdf_s;
       cur_pdf = pt_eval_primary_bsdf_pdf(
-          n, n, wo, cur_dir, pow(max(roughness, 0.02f), 4.0f), prim_p_spec, pdf_d, pdf_s);
+          spec_n, n, wo, cur_dir, pow(max(roughness, 0.02f), 4.0f), prim_p_spec, pdf_d, pdf_s);
     }
     const bool job_record_rpte = use_restir_gi && is_diff_job && (job == 0);
     PtRng rpte_rng;
