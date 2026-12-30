@@ -465,8 +465,6 @@ namespace blender
       std::string source_prefix;
       std::string wrapper_filename;
       std::string wrapper_name;
-      std::string library_source;
-      std::string wrapper_source;
     };
 
     struct GLSLSample2DUsage
@@ -10665,18 +10663,6 @@ vec3 glsl_ambient_lighting()
         result.wrapper_name += define_hash_hex;
       }
       result.wrapper_filename = result.wrapper_name + ".glsl";
-      const std::string define_block = build_glsl_define_block(node, result.analysis->defines);
-      result.library_source = build_namespaced_glsl_source(
-        result.source_prefix,
-        result.analysis->function_names,
-        result.analysis->global_names,
-        result.analysis->defines,
-        define_block,
-        result.analysis->source,
-        Span<GLSLClosureSampleHelper>(),
-        Span<GLSLClosureCallbackHelper>());
-      result.wrapper_source = build_wrapper_glsl_source(
-        node, result, Map<std::string, GLSLSamplerSourceKind>());
       return result;
     }
 
@@ -10693,7 +10679,8 @@ vec3 glsl_ambient_lighting()
       return parse_glsl_source_for_node(node, source, node_storage(node).function_name);
     }
 
-    static bool validate_glsl_candidate_with_gpu(const GLSLParseResult& parse_result,
+    static bool validate_glsl_candidate_with_gpu(const bNode& node,
+                                                 const GLSLParseResult& parse_result,
                                                  std::string& r_error)
     {
       if (GPU_context_active_get() == nullptr)
@@ -10775,8 +10762,20 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
       create_info.fragment_out(0, gpu::shader::Type::float4_t, "frag_out");
       create_info.vertex_source_generated = "void main() { gl_Position = vec4(0.0); }";
       create_info.fragment_source_generated = validation_preamble;
-      create_info.fragment_source_generated += parse_result.library_source;
-      create_info.fragment_source_generated += parse_result.wrapper_source;
+      /* Only standalone validation needs the unspecialized source. Material compilation
+       * generates its own source with the actual sampler and closure bindings. */
+      const std::string define_block = build_glsl_define_block(node, parse_result.analysis->defines);
+      create_info.fragment_source_generated += build_namespaced_glsl_source(
+        parse_result.source_prefix,
+        parse_result.analysis->function_names,
+        parse_result.analysis->global_names,
+        parse_result.analysis->defines,
+        define_block,
+        parse_result.analysis->source,
+        Span<GLSLClosureSampleHelper>(),
+        Span<GLSLClosureCallbackHelper>());
+      create_info.fragment_source_generated += build_wrapper_glsl_source(
+        node, parse_result, Map<std::string, GLSLSamplerSourceKind>());
       create_info.fragment_source_generated += "\nvoid main() { frag_out = vec4(0.0); }\n";
 
       gpu::Shader* shader = GPU_shader_create_from_info_python(
@@ -12377,8 +12376,8 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         return glsl_zero_outputs(mat, out);
       }
 
-      std::string library_source = parse_result.library_source;
-      std::string wrapper_source = parse_result.wrapper_source;
+      std::string library_source;
+      std::string wrapper_source;
       std::string specialized_error;
       bool uses_handles = false;
       if (!build_specialized_glsl_sources(
@@ -13282,7 +13281,7 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
         *user.node, source, user_storage.function_name);
       file_ns::cache_parse_status(*user.node, parse_result);
       std::string error = parse_result.error;
-      if (parse_result.ok && !file_ns::validate_glsl_candidate_with_gpu(parse_result, error))
+      if (parse_result.ok && !file_ns::validate_glsl_candidate_with_gpu(*user.node, parse_result, error))
       {
         user_storage.parse_status = SHD_GLSL_FUNCTION_PARSE_ERROR;
         user_storage.signature_hash = 0;

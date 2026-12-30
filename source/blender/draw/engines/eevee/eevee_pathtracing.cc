@@ -8010,21 +8010,38 @@ void PathTracingModule::end_sync()
       const size_t pixels = size_t(buffer->x) * size_t(buffer->y);
       alpha_data.append(uint32_t(buffer->x));
       alpha_data.append(uint32_t(buffer->y));
-      alpha_data.resize(alpha_data.size() + (pixels + 1) / 2, 0u);
       const int channels = buffer->channels ? buffer->channels : 4;
-      for (size_t p = 0; p < pixels; p++) {
-        float a = 1.0f;
-        if (image->alpha_mode != IMA_ALPHA_IGNORE) {
-          if (buffer->float_buffer.data && channels == 4) {
-            a = buffer->float_buffer.data[p * 4 + 3];
-          }
-          else if (!buffer->float_buffer.data && buffer->byte_buffer.data) {
-            a = float(buffer->byte_buffer.data[p * 4 + 3]) / 255.0f;
-          }
+      const size_t words = (pixels + 1) / 2;
+      alpha_data.resize(alpha_data.size() + words);
+      uint32_t *packed = alpha_data.data() + size_t(offset) + 2;
+      auto pack_alpha = [&](auto alpha16) {
+        for (size_t i = 0; i < pixels / 2; i++) {
+          packed[i] = alpha16(2 * i) | (alpha16(2 * i + 1) << 16);
         }
-        const float clamped = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
-        alpha_data[size_t(offset) + 2 + p / 2] |= uint32_t(clamped * 65535.0f + 0.5f) <<
-                                                  ((p % 2) * 16);
+        if (pixels % 2) {
+          packed[words - 1] = alpha16(pixels - 1);
+        }
+      };
+      if (image->alpha_mode == IMA_ALPHA_IGNORE ||
+          (buffer->float_buffer.data && channels != 4) ||
+          (!buffer->float_buffer.data && !buffer->byte_buffer.data))
+      {
+        std::fill_n(packed, words, 0xFFFFFFFFu);
+        if (pixels % 2) {
+          packed[words - 1] = 0xFFFFu;
+        }
+      }
+      else if (const float *rgba = buffer->float_buffer.data) {
+        pack_alpha([rgba](size_t p) {
+          const float a = rgba[p * 4 + 3];
+          const float clamped = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
+          return uint32_t(clamped * 65535.0f + 0.5f);
+        });
+      }
+      else {
+        /* UNORM8 to UNORM16 is exact byte replication (65535 / 255 = 257). */
+        const uchar *bytes = buffer->byte_buffer.data;
+        pack_alpha([bytes](size_t p) { return uint32_t(bytes[p * 4 + 3]) * 257u; });
       }
       BKE_image_release_ibuf(image, buffer, lock);
       img_offsets.add_overwrite(image, offset);
@@ -9151,29 +9168,34 @@ void PathTracingModule::ensure_active_mat_textures()
   /* Reuse the raster image cache and its color management, partial updates and mip chain.
    * Resolve after draw-manager uploads, outside sync (creating mips can bind a shader).
    * The RT descriptor supplies its own sampler, leaving the shared texture unmodified. */
-  Vector<ImageAvgKey> current_keys;
-  current_keys.reserve(mat_tex_list_.size());
-  for (const MatTexSlotEntry &entry : mat_tex_list_) {
-    current_keys.append(ImageAvgKey{entry.image, entry.framenr});
-  }
-  if (mat_textures_dirty_ || active_mat_textures_.is_empty() ||
-      active_mat_tex_keys_ != current_keys)
+  const auto matches = [](const MatTexSlotEntry &entry, const ImageAvgKey &key) {
+    return ImageAvgKey{entry.image, entry.framenr} == key;
+  };
+  if (!mat_textures_dirty_ && !active_mat_textures_.is_empty() &&
+      std::equal(mat_tex_list_.begin(),
+                 mat_tex_list_.end(),
+                 active_mat_tex_keys_.begin(),
+                 active_mat_tex_keys_.end(),
+                 matches))
   {
-    for (gpu::Texture *texture : active_mat_textures_) {
-      if (texture != nullptr) {
-        retired_textures_.append({texture, 4});
-      }
-    }
-    active_mat_textures_.clear();
-    active_mat_textures_.reserve(mat_tex_list_.size());
-    for (MatTexSlotEntry &entry : mat_tex_list_) {
-      active_mat_textures_.append(
-          BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(entry.image),
-                                        entry.has_iuser ? &entry.iuser : nullptr));
-    }
-    active_mat_tex_keys_ = std::move(current_keys);
-    mat_textures_dirty_ = false;
+    return;
   }
+  for (gpu::Texture *texture : active_mat_textures_) {
+    if (texture != nullptr) {
+      retired_textures_.append({texture, 4});
+    }
+  }
+  active_mat_textures_.clear();
+  active_mat_textures_.reserve(mat_tex_list_.size());
+  active_mat_tex_keys_.clear();
+  active_mat_tex_keys_.reserve(mat_tex_list_.size());
+  for (MatTexSlotEntry &entry : mat_tex_list_) {
+    active_mat_tex_keys_.append(ImageAvgKey{entry.image, entry.framenr});
+    active_mat_textures_.append(
+        BKE_image_acquire_gpu_texture(const_cast<blender::Image *>(entry.image),
+                                      entry.has_iuser ? &entry.iuser : nullptr));
+  }
+  mat_textures_dirty_ = false;
 }
 
 void PathTracingModule::invalidate_all_temporal_history()
@@ -9542,7 +9564,9 @@ void PathTracingModule::render(draw::View &view,
   prev_use_restir_gi_ = use_restir_gi;
   restir_reset_pending_ = false;
 
-  if (!rpte_pairing_uploaded_) {
+  /* Only the active ReSTIR spatial passes read the pairing table. A new image render
+   * creates a new instance, so avoid uploading it for ordinary PT. */
+  if (use_restir_gi && !rpte_pairing_uploaded_) {
     /* The random permutations are scene independent. Build them once per process. */
     static const auto packed_tables = []() {
       constexpr int kPairDims[3] = {254, 230, 210};
