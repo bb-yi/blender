@@ -2876,6 +2876,7 @@ void PipelineModule::register_pt_npr_inputs(const GPUMaterial *material)
     const bool split_light = bool(features & GPU_MAT_NPR_SPLIT_LIGHT);
     needs_pt_components |= split_light;
     needs_pt_global_components |= split_light;
+    needs_npr_emission |= split_light;
   }
 }
 
@@ -3991,6 +3992,7 @@ void DeferredPipeline::render(View &main_view,
     if (rt_buffer_opaque_layer.prev_depth_tx.is_valid()) {
       GPU_texture_copy(rt_buffer_opaque_layer.prev_depth_tx, src_depth);
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+      inst_.sequence.mark_depth_captured();
     }
   }
 

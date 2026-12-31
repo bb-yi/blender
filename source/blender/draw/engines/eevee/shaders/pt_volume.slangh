@@ -645,7 +645,7 @@ void pt_integrate_vdb_single_span(uint gi,
         float track_maj = max(sig_maj, (em_maj > 1e-4f) ? max(sig_maj, 2.0f) : 0.0f);
         if (ind.w > 0.5f && track_maj > 1e-5f) {
           float t_dt = t_cur;
-          for (int dt_it = 0; dt_it < 256; dt_it++) {
+          for (int dt_it = 0; dt_it < 1024; dt_it++) {
             t_dt += -log(max(1.0f - rng.next(), 1e-6f)) / track_maj;
             if (t_dt >= t_brick_exit) break;
 
@@ -657,7 +657,7 @@ void pt_integrate_vdb_single_span(uint gi,
 
             float3 thp_before = thp;
             if (pt_max3(em) > 1e-5f) {
-              out_inscatter += thp_before * (em / track_maj);
+              out_inscatter += pt_safe_rgb(thp_before * (em / track_maj));
             }
 
             if (eval_lighting) {
@@ -671,12 +671,24 @@ void pt_integrate_vdb_single_span(uint gi,
                   float3 direct_s = pt_eval_vdb_direct_nee(
                       wp, rd, g1, g2, g_blend, vg.link_pad.x, vg.link_pad.y != 0u, rng);
                   float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
-                  out_inscatter += col_w * (direct_s + ms_rad);
+                  out_inscatter += pt_safe_rgb(col_w * (direct_s + ms_rad));
                 }
               }
             }
             thp = thp_before * max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
-            if (pt_max3(thp) <= 1e-4f) break;
+            float thp_m = pt_max3(thp);
+            if (thp_m <= 1e-6f) {
+              thp = float3(0.0f, 0.0f, 0.0f);
+              break;
+            }
+            if (dt_it >= 64 && thp_m < 0.05f) {
+              float surv = clamp(thp_m * 4.0f, 0.05f, 1.0f);
+              if (rng.next() >= surv) {
+                thp = float3(0.0f, 0.0f, 0.0f);
+                break;
+              }
+              thp /= surv;
+            }
           }
         }
       }
@@ -865,14 +877,17 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
       float track_maj = max(sig_maj_sum, (em_maj_sum > 1e-4f) ? max(sig_maj_sum, 2.0f) : 0.0f);
       if (track_maj > 1e-5f) {
         float t_dt = t_cur;
-        for (int dt_it = 0; dt_it < 256; dt_it++) {
+        for (int dt_it = 0; dt_it < 1024; dt_it++) {
           t_dt += -log(max(1.0f - rng.next(), 1e-6f)) / track_maj;
           if (t_dt >= t_step_exit) break;
 
+          float3 thp_before = thp;
           float3 ss = float3(0.0f), sa = float3(0.0f), em = float3(0.0f);
-          float dom_ss = 0.0f;
-          float3 dom_phase = float3(0.0f);
-          uint dom_gi = act_gis[0];
+          float sum_w = 0.0f;
+          float chosen_w = 0.0f;
+          float3 chosen_eff_ss = float3(0.0f);
+          float3 chosen_phase = float3(0.0f);
+          uint chosen_gi = act_gis[0];
           for (uint ai = 0u; ai < act_cnt; ai++) {
             if ((active_mask & (1u << ai)) == 0u) continue;
             uint gi_k = act_gis[ai];
@@ -885,40 +900,54 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
             ss += ssk;
             sa += sak;
             em += emk;
-            float ssk_m = pt_max3(ssk);
-            if (ssk_m > dom_ss) {
-              dom_ss = ssk_m;
-              dom_phase = float3(vg.scatter_g1.w, vg.absorb_g2.w, vg.phase_soot.x);
-              dom_gi = gi_k;
+            /* Unbiased reservoir selection proportional to effective scattering magnitude. */
+            float3 eff_ssk = thp_before * ssk;
+            float w_k = pt_max3(eff_ssk);
+            if (w_k > 1e-7f) {
+              sum_w += w_k;
+              if (rng.next() * sum_w <= w_k) {
+                chosen_w = w_k;
+                chosen_eff_ss = eff_ssk;
+                chosen_phase = float3(vg.scatter_g1.w, vg.absorb_g2.w, vg.phase_soot.x);
+                chosen_gi = gi_k;
+              }
             }
           }
 
           float3 st = ss + sa;
-          float3 thp_before = thp;
           if (pt_max3(em) > 1e-5f) {
-            out_inscatter += thp_before * (em / track_maj);
+            out_inscatter += pt_safe_rgb(thp_before * (em / track_maj));
           }
 
-          if (eval_lighting) {
-            float3 eff_ss = thp_before * ss;
-            float eff_ss_max = pt_max3(eff_ss);
-            if (eff_ss_max > 1e-6f) {
-              float p_scat = saturate(eff_ss_max / track_maj);
-              if (rng.next() < p_scat) {
-                float3 wp = ro + rd * t_dt;
-                float3 col_w = eff_ss / max(p_scat * track_maj, 1e-6f);
-                float g_avg = lerp(dom_phase.x, dom_phase.y, dom_phase.z);
-                VolumeGridRecord dvg_s = volume_grid_buf[dom_gi];
-                float3 direct_s = pt_eval_vdb_direct_nee(
-                    wp, rd, dom_phase.x, dom_phase.y, dom_phase.z,
-                    dvg_s.link_pad.x, dvg_s.link_pad.y != 0u, rng);
-                float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
-                out_inscatter += col_w * (direct_s + ms_rad);
-              }
+          if (eval_lighting && sum_w > 1e-6f && chosen_w > 1e-7f) {
+            float p_scat = saturate(sum_w / track_maj);
+            if (rng.next() < p_scat) {
+              float3 wp = ro + rd * t_dt;
+              float3 col_w = (chosen_eff_ss / max(chosen_w, 1e-7f)) *
+                             (sum_w / max(p_scat * track_maj, 1e-6f));
+              float g_avg = lerp(chosen_phase.x, chosen_phase.y, chosen_phase.z);
+              VolumeGridRecord dvg_s = volume_grid_buf[chosen_gi];
+              float3 direct_s = pt_eval_vdb_direct_nee(
+                  wp, rd, chosen_phase.x, chosen_phase.y, chosen_phase.z,
+                  dvg_s.link_pad.x, dvg_s.link_pad.y != 0u, rng);
+              float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
+              out_inscatter += pt_safe_rgb(col_w * (direct_s + ms_rad));
             }
           }
           thp = thp_before * max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
-          if (pt_max3(thp) <= 1e-4f) break;
+          float thp_m = pt_max3(thp);
+          if (thp_m <= 1e-6f) {
+            thp = float3(0.0f, 0.0f, 0.0f);
+            break;
+          }
+          if (dt_it >= 64 && thp_m < 0.05f) {
+            float surv = clamp(thp_m * 4.0f, 0.05f, 1.0f);
+            if (rng.next() >= surv) {
+              thp = float3(0.0f, 0.0f, 0.0f);
+              break;
+            }
+            thp /= surv;
+          }
         }
       }
     }

@@ -285,11 +285,22 @@ void VelocityModule::step_camera_sync()
   inst_.camera.sync();
   *camera_steps[step_] = inst_.camera.data_get();
   step_time[step_] = inst_.scene->r.cfra + inst_.scene->r.subframe;
-  /* Fix undefined camera steps when rendering is starting. */
+  /* Fix undefined camera steps when rendering is starting (H-12: prefer real previous sequence
+   * frame camera when deform MV is disabled instead of copying current camera). */
   if ((step_ == STEP_CURRENT) && (camera_steps[STEP_PREVIOUS]->initialized == false)) {
-    *camera_steps[STEP_PREVIOUS] = *static_cast<CameraData *>(camera_steps[step_]);
-    camera_steps[STEP_PREVIOUS]->initialized = true;
-    step_time[STEP_PREVIOUS] = step_time[step_];
+    CameraData prev_cam{};
+    float prev_time = step_time[step_];
+    if (inst_.sequence.try_restore_prev_camera_for_sequence(prev_cam, prev_time, step_time[step_]))
+    {
+      *camera_steps[STEP_PREVIOUS] = prev_cam;
+      camera_steps[STEP_PREVIOUS]->initialized = true;
+      step_time[STEP_PREVIOUS] = prev_time;
+    }
+    else {
+      *camera_steps[STEP_PREVIOUS] = *static_cast<CameraData *>(camera_steps[step_]);
+      camera_steps[STEP_PREVIOUS]->initialized = true;
+      step_time[STEP_PREVIOUS] = step_time[step_];
+    }
   }
 }
 

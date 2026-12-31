@@ -290,6 +290,7 @@ class VKDevice : public NonCopyable {
   /* Workarounds */
   VKWorkarounds workarounds_;
   VKExtensions extensions_;
+  uint32_t negotiated_api_version_ = VK_API_VERSION_1_2;
 
   std::string glsl_vert_patch_;
   std::string glsl_geom_patch_;
@@ -327,6 +328,11 @@ class VKDevice : public NonCopyable {
   const VkPhysicalDeviceProperties &physical_device_properties_get() const
   {
     return vk_physical_device_properties_;
+  }
+
+  uint32_t negotiated_api_version_get() const
+  {
+    return negotiated_api_version_;
   }
 
   inline const VkPhysicalDeviceMaintenance4Properties &

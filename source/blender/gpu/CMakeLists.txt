@@ -603,6 +603,7 @@ if(WITH_VULKAN_BACKEND)
       "${EEVEE_PT_NRD_ROOT}/External/NRD/Integration"
     )
     add_definitions(-DWITH_EEVEE_PT_NRD)
+    set(EEVEE_PT_NRD_DELAYLOAD ON)
     list(APPEND LIB PRIVATE "${_nrd_bin}/NRD.lib" "${_nrd_bin}/NRI.lib")
     install(FILES "${_nrd_bin}/NRD.dll" "${_nrd_bin}/NRI.dll" DESTINATION ".")
   endif()
@@ -1060,6 +1061,13 @@ blender_add_lib(bf_gpu "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::gpu ALIAS bf_gpu)
 if(WITH_OIDN3_VULKAN)
   target_compile_definitions(bf_gpu PRIVATE WITH_OIDN3_VULKAN)
+endif()
+if(EEVEE_PT_NRD_DELAYLOAD AND MSVC)
+  target_link_libraries(bf_gpu PUBLIC delayimp.lib)
+  target_link_options(bf_gpu INTERFACE
+    "/DELAYLOAD:NRD.dll"
+    "/DELAYLOAD:NRI.dll"
+  )
 endif()
 target_link_libraries(bf_gpu PUBLIC
   bf_compositor_shaders

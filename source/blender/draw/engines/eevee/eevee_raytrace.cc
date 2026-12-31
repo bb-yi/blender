@@ -914,6 +914,7 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
             rt_buffer.fast_gi_history_persmat = render_view.persmat();
             rt_buffer.fast_gi_history_viewinv = render_view.viewinv();
             rt_buffer.fast_gi_history_valid = true;
+            inst_.sequence.mark_fast_gi_captured();
           }
           else {
             rt_buffer.fast_gi_history_valid = false;
@@ -1166,6 +1167,11 @@ RayTraceResultTexture RayTraceModule::trace(int closure_index,
 
   /* Only use history buffer for the next frame if temporal denoise was used by the current one. */
   denoise_buf->valid_history = use_temporal_denoise;
+  if (&rt_buffer == &inst_.main_view.opaque_rt_buffer() &&
+      !inst_.sequence.should_discard_film_sample())
+  {
+    inst_.sequence.mark_screen_closures_captured();
+  }
 
   hit_variance_tx_.release();
   hit_depth_tx_.release();

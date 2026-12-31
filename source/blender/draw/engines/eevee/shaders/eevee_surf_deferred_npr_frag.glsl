@@ -123,6 +123,22 @@ float4 npr_emission_sample(int2 texel, int layer)
   return float4(imageLoad(rp_color_img, int3(texel, layer)).rgb, 0.0f);
 }
 
+float4 npr_combined_color_eval(int2 texel, DeferredCombine dc)
+{
+  float4 combined = texelFetch(radiance_tx, texel, 0);
+#ifdef MAT_NPR_SPLIT_LIGHT
+  /* Under PT reconstruction denoisers (DLSS-RR / OIDN3), radiance_tx carries the neural
+   * beauty plate while split NPR sockets read pt_npr_components_tx. Reconstruct Combined
+   * Color from the same split lighting + surface emission so Combined == Emission + Diffuse
+   * + Specular holds per pixel without disabling DLSS-RR on non-NPR surfaces. */
+  if (use_pt_npr_channels && uniform_buf.render_pass.emission_id >= 0) {
+    const float3 emission = npr_emission_sample(texel, uniform_buf.render_pass.emission_id).rgb;
+    return float4(emission + dc.out_direct + dc.out_indirect, combined.a);
+  }
+#endif
+  return combined;
+}
+
 #define TEXTURE_HANDLE_EVAL_DEFINED
 
 bool TextureHandle_is_scene_depth(TextureHandle tex)
@@ -459,7 +475,7 @@ float4 TextureHandle_eval_impl(KernelGlobals &kg, ShadingData &sd, TextureHandle
       deferred_combine_clamp(dc);
       switch (tex.type) {
         case TEX_HANDLE_COMBINED_COLOR:
-          return texelFetch(radiance_tx, texel, 0);
+          return npr_combined_color_eval(texel, dc);
         default:
           return float4(deferred_component(dc, tex.type), 0.0f);
       }
@@ -542,7 +558,7 @@ float4 TextureHandle_eval_uv_impl(KernelGlobals &kg, ShadingData &sd, TextureHan
   deferred_combine_clamp(dc);
   switch (tex.type) {
     case TEX_HANDLE_COMBINED_COLOR:
-      return texelFetch(radiance_tx, texel, 0);
+      return npr_combined_color_eval(texel, dc);
     default:
       return float4(deferred_component(dc, tex.type), 0.0f);
   }
@@ -617,7 +633,7 @@ void npr_evaluate(KernelGlobals kg, ShadingData &sd, out float out_depth)
   deferred_combine_clamp(dc);
 
   /* Preserve the exact pre-NPR combined input so emissive surfaces do not disappear. */
-  g_combined_color = float4(texelFetch(radiance_tx, texel, 0).rgb, 1.0f);
+  g_combined_color = float4(npr_combined_color_eval(texel, dc).rgb, 1.0f);
   g_diffuse_color = float4(dc.diffuse_color, 1.0f);
   g_diffuse_direct = float4(dc.diffuse_direct, 1.0f);
   g_diffuse_indirect = float4(dc.diffuse_indirect, 1.0f);

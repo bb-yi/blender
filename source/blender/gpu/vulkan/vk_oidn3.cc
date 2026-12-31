@@ -108,10 +108,10 @@ struct State {
 /* Viewport keys belong to the render thread. Only the submission thread changes a live filter.
  * Resize and destruction drain outstanding users before releasing it. */
 std::mutex g_oidn3_states_mutex;
-std::list<State> states;
+std::list<std::shared_ptr<State>> states;
 
 struct Frame {
-  State *state;
+  std::shared_ptr<State> state;
   View views[slot_count];
   float jitter[2];
   bool reset;
@@ -408,10 +408,11 @@ bool oidn3_denoise(const DlssRrInput &input)
   bool need_destroy = false;
   {
     std::scoped_lock lock(g_oidn3_states_mutex);
-    auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
-      return s.key == input.viewport_id;
+    auto it = std::find_if(states.begin(), states.end(), [&](const std::shared_ptr<State> &s) {
+      return s->key == input.viewport_id;
     });
-    if (it != states.end() && (it->size != size || (it->failed.load() && input.reset_history))) {
+    if (it != states.end() && ((*it)->size != size || ((*it)->failed.load() && input.reset_history)))
+    {
       need_destroy = true;
     }
   }
@@ -424,16 +425,16 @@ bool oidn3_denoise(const DlssRrInput &input)
   }
   {
     std::scoped_lock lock(g_oidn3_states_mutex);
-    auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
-      return s.key == input.viewport_id;
+    auto it = std::find_if(states.begin(), states.end(), [&](const std::shared_ptr<State> &s) {
+      return s->key == input.viewport_id;
     });
     if (it == states.end()) {
-      it = states.emplace(it, input.viewport_id, size);
+      it = states.emplace(it, std::make_shared<State>(input.viewport_id, size));
     }
-    if (it->failed.load()) {
+    if ((*it)->failed.load()) {
       return false;
     }
-    frame->state = &*it;
+    frame->state = *it;
   }
   frame->jitter[0] = input.camera_jitter[0];
   frame->jitter[1] = input.camera_jitter[1];
@@ -452,9 +453,9 @@ bool oidn3_denoise(const DlssRrInput &input)
 bool oidn3_failed(const void *id)
 {
   std::scoped_lock lock(g_oidn3_states_mutex);
-  for (const State &st : states) {
-    if (st.key == id) {
-      return st.failed.load();
+  for (const std::shared_ptr<State> &st : states) {
+    if (st->key == id) {
+      return st->failed.load();
     }
   }
   return false;
@@ -465,10 +466,10 @@ void oidn3_destroy_viewport(const void *id)
   bool found = false;
   {
     std::scoped_lock lock(g_oidn3_states_mutex);
-    for (State &st : states) {
-      if (st.key == id) {
+    for (std::shared_ptr<State> &st : states) {
+      if (st->key == id) {
         if (!GPU_context_active_get()) {
-          st.key = nullptr;
+          st->key = nullptr;
           return;
         }
         found = true;
@@ -481,17 +482,24 @@ void oidn3_destroy_viewport(const void *id)
   }
   GPU_finish();
   auto &device = VKBackend::get().device;
-  std::scoped_lock lock_states(g_oidn3_states_mutex);
-  for (auto it = states.begin(); it != states.end(); ++it) {
-    if (it->key == id) {
-      if (device.submission_failed()) {
-        it->key = nullptr;
-        return;
+  std::shared_ptr<State> to_release;
+  {
+    std::scoped_lock lock_states(g_oidn3_states_mutex);
+    for (auto it = states.begin(); it != states.end(); ++it) {
+      if ((*it)->key == id) {
+        if (device.submission_failed()) {
+          (*it)->key = nullptr;
+          return;
+        }
+        to_release = std::move(*it);
+        states.erase(it);
+        break;
       }
-      std::scoped_lock lock(device.queue_mutex_get());
-      states.erase(it);
-      return;
     }
+  }
+  if (to_release) {
+    std::scoped_lock lock(device.queue_mutex_get());
+    to_release.reset();
   }
 }
 

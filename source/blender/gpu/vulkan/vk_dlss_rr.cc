@@ -602,25 +602,38 @@ bool dlss_rr_failed(const void *viewport_id)
 
 void dlss_rr_destroy_viewport(const void *viewport_id)
 {
-  std::scoped_lock lock(g_dlss_states_mutex);
-  for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
-    if ((*it)->key == viewport_id) {
-      if ((*it)->trace_w != 0 && GPU_context_active_get() == nullptr) {
-        /* The queued callback still owns this state. Drain at shutdown. */
-        (*it)->key = nullptr;
-        return;
-      }
-      if ((*it)->trace_w != 0) {
-        GPU_finish();
-      }
-      if (!VKBackend::get().device.submission_failed() && (*it)->handle) {
-        NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
-      }
-      delete *it;
-      g_dlss_states->erase(it);
+  DlssState *to_destroy = nullptr;
+  bool need_finish = false;
+  {
+    std::scoped_lock lock(g_dlss_states_mutex);
+    if (!g_dlss_states) {
       return;
     }
+    for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
+      if ((*it)->key == viewport_id) {
+        if ((*it)->trace_w != 0 && GPU_context_active_get() == nullptr) {
+          /* The queued callback still owns this state. Drain at shutdown. */
+          (*it)->key = nullptr;
+          return;
+        }
+        to_destroy = *it;
+        need_finish = (to_destroy->trace_w != 0);
+        g_dlss_states->erase(it);
+        break;
+      }
+    }
   }
+  if (to_destroy == nullptr) {
+    return;
+  }
+  if (need_finish) {
+    /* Wait outside g_dlss_states_mutex to avoid holding container lock across GPU drain. */
+    GPU_finish();
+  }
+  if (!VKBackend::get().device.submission_failed() && to_destroy->handle) {
+    NVSDK_NGX_VULKAN_ReleaseFeature(to_destroy->handle);
+  }
+  delete to_destroy;
 }
 
 void dlss_rr_shutdown()

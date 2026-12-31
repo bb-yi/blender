@@ -11,6 +11,7 @@ bypass the SPIR-V disk cache and force compilation; ordinary repeated runs cover
 
 import os
 import re
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -87,7 +88,9 @@ def render_probe(kind, directory):
     bpy.ops.object.lightprobe_add(type="VOLUME")
     volume = material_requests()
     assert capture > empty == volume, (kind, capture, empty, volume)
-    print("PROBE_ANIMATION_PASS", kind, flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print(f"\nPROBE_ANIMATION_PASS {kind}", flush=True)
 
 
 if __name__ == "__main__":

@@ -803,6 +803,10 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
         }
         const uint st_aux_idx = uint(st.y) * uint(trace_extent.x) + uint(st.x);
         const PathTracingAux st_aux = srt.in_aux_buf[st_aux_idx];
+        const bool st_is_sc = (st_aux.emission.w == 2.0f);
+        if (st_is_sc != is_sc) {
+          continue;
+        }
         const float alb_dist = dot(abs(st_aux.diff_factor.rgb - ref_factor), float3(1.0f));
         const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
                             ((dy == 0) ? (1.0f - fr.y) : fr.y);

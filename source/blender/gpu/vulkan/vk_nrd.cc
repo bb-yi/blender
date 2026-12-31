@@ -13,8 +13,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #include "BLI_assert.hh"
 
@@ -73,10 +84,31 @@ struct NrdState {
   bool needs_reinit = false;
 };
 
+static bool nrd_runtime_dlls_available()
+{
+#ifdef _WIN32
+  static const bool available = []() {
+    auto load_ok = [](const wchar_t *name) {
+      if (GetModuleHandleW(name) != nullptr) {
+        return true;
+      }
+      return LoadLibraryExW(
+                 name, nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) !=
+             nullptr;
+    };
+    return load_ok(L"NRD.dll") && load_ok(L"NRI.dll");
+  }();
+  return available;
+#else
+  return true;
+#endif
+}
+
 /* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
  * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
 static std::mutex g_nrd_states_mutex;
-static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
+static std::vector<std::shared_ptr<NrdState>> *g_nrd_states_heap =
+    new std::vector<std::shared_ptr<NrdState>>();
 static uint64_t g_nrd_use_seq = 0;
 static constexpr size_t kMaxNrdViewports = 8;
 
@@ -186,9 +218,7 @@ static bool nrd_init_state(NrdState &state,
   device_desc.vkPhysicalDevice = (VKHandle)device.physical_device_get();
   device_desc.vkDevice = (VKHandle)device.vk_handle();
   device_desc.minorVersion = uint8_t(
-      std::clamp(int(VK_API_VERSION_MINOR(device.physical_device_properties_get().apiVersion)),
-                 1,
-                 3));
+      std::clamp(int(VK_API_VERSION_MINOR(device.negotiated_api_version_get())), 1, 3));
   device_desc.queueFamilies = &queue_family;
   device_desc.queueFamilyNum = 1;
   device_desc.enableNRIValidation = false;
@@ -220,42 +250,54 @@ static bool nrd_init_state(NrdState &state,
   return true;
 }
 
-static NrdState *nrd_acquire_state(VKDevice &device,
-                                   const void *key,
-                                   int width,
-                                   int height,
-                                   bool use_sh,
-                                   bool has_shadow)
+static std::shared_ptr<NrdState> nrd_acquire_state(VKDevice &device,
+                                                   const void *key,
+                                                   int width,
+                                                   int height,
+                                                   bool use_sh,
+                                                   bool has_shadow)
 {
-  NrdState *found = nullptr;
+  std::shared_ptr<NrdState> found;
   bool evict_initialized = false;
   {
     std::scoped_lock lock(g_nrd_states_mutex);
     auto &states = *g_nrd_states_heap;
-    for (NrdState *s : states) {
+    for (const std::shared_ptr<NrdState> &s : states) {
       if (s->key == key) {
         found = s;
         break;
       }
-      if (s->key == nullptr) {
+      if (s->key == nullptr && s.use_count() == 1) {
         found = s;
       }
     }
 
-    if (found == nullptr) {
+    if (!found) {
       if (states.size() < kMaxNrdViewports) {
-        found = new NrdState();
+        found = std::make_shared<NrdState>();
         states.push_back(found);
       }
       else {
-        /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
-        auto lru_it = std::min_element(
-            states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
-              return a->last_used_seq < b->last_used_seq;
-            });
-        found = *lru_it;
-        evict_initialized = found->initialized;
-        found->has_prev = false;
+        /* Prefer evicting an idle slot with no in-flight RenderGraph payload. */
+        auto lru_it = states.end();
+        for (auto it = states.begin(); it != states.end(); ++it) {
+          if (it->use_count() > 1) {
+            continue;
+          }
+          if (lru_it == states.end() || (*it)->last_used_seq < (*lru_it)->last_used_seq) {
+            lru_it = it;
+          }
+        }
+        if (lru_it == states.end()) {
+          /* All slots currently in-flight: allocate a fresh slot rather than overwriting live state. */
+          found = std::make_shared<NrdState>();
+          states.push_back(found);
+        }
+        else {
+          found = *lru_it;
+          evict_initialized = found->initialized;
+          found->has_prev = false;
+        }
       }
     }
     found->key = key;
@@ -283,7 +325,7 @@ static NrdState *nrd_acquire_state(VKDevice &device,
 namespace {
 
 struct NrdFramePayload {
-  NrdState *state = nullptr;
+  std::shared_ptr<NrdState> state;
   nrd::CommonSettings common_settings = {};
   nrd::SigmaSettings sigma_settings = {};
   bool use_sh = false;
@@ -367,6 +409,9 @@ static void nrd_free_payload(void *user_data)
 
 bool nrd_denoise(const NrdDenoiseInput &input)
 {
+  if (!nrd_runtime_dlls_available()) {
+    return false;
+  }
   if (!input.color || !input.specular || !input.normal_roughness || !input.viewz ||
       !input.motion || !input.output || !input.output_specular || input.width <= 0 ||
       input.height <= 0)
@@ -396,9 +441,9 @@ bool nrd_denoise(const NrdDenoiseInput &input)
   /* 优先使用稳定的视口标识；仅当调用方未提供时才退回到 output 指针。 */
   const void *state_key = input.viewport_id ? input.viewport_id :
                           static_cast<const void *>(input.output);
-  NrdState *state = nrd_acquire_state(
+  std::shared_ptr<NrdState> state = nrd_acquire_state(
       device, state_key, input.width, input.height, use_sh, has_shadow);
-  if (state == nullptr) {
+  if (!state) {
     printf("[NRD] Init failed!\n");
     return false;
   }
@@ -562,14 +607,14 @@ bool nrd_denoise(const NrdDenoiseInput &input)
 
 void nrd_destroy_viewport(const void *viewport_id)
 {
-  if (viewport_id == nullptr) {
+  if (viewport_id == nullptr || !nrd_runtime_dlls_available()) {
     return;
   }
   bool need_finish = false;
   {
     std::scoped_lock lock(g_nrd_states_mutex);
     auto &states = *g_nrd_states_heap;
-    for (NrdState *s : states) {
+    for (const std::shared_ptr<NrdState> &s : states) {
       if (s->key == viewport_id) {
         if (s->initialized) {
           if (GPU_context_active_get() == nullptr || VKBackend::get().device.submission_failed()) {
@@ -590,20 +635,20 @@ void nrd_destroy_viewport(const void *viewport_id)
     /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令（不持有容器锁）。 */
     GPU_finish();
   }
-  NrdState *to_delete = nullptr;
+  std::shared_ptr<NrdState> to_delete;
   {
     std::scoped_lock lock(g_nrd_states_mutex);
     auto &states = *g_nrd_states_heap;
     for (auto it = states.begin(); it != states.end(); ++it) {
       if ((*it)->key == viewport_id) {
-        NrdState *state = *it;
-        if (state->initialized) {
+        std::shared_ptr<NrdState> state = *it;
+        if (state->initialized && state.use_count() == 2) {
           /* Keep at most one idle integration within the existing LRU. Do not pin large
            * offline renders, or retain any views of the caller's transient images. */
           constexpr double max_idle_memory_mb = 512.0;
           if (state->is_still_render &&
               state->integration.GetTotalMemoryUsageInMb() <= max_idle_memory_mb &&
-              std::none_of(states.begin(), states.end(), [](const NrdState *s) {
+              std::none_of(states.begin(), states.end(), [](const std::shared_ptr<NrdState> &s) {
                 return s->key == nullptr;
               }))
           {
@@ -615,19 +660,32 @@ void nrd_destroy_viewport(const void *viewport_id)
             return;
           }
           state->integration.Destroy();
+          state->initialized = false;
+        }
+        else if (state->initialized) {
+          /* In-flight payload still owns a shared_ptr; detach slot and reinit safely later. */
+          state->key = nullptr;
+          state->has_prev = false;
+          state->force_reset = true;
+          state->frame_index = 0;
+          state->needs_reinit = true;
+          states.erase(it);
+          return;
         }
         states.erase(it);
-        to_delete = state;
+        to_delete = std::move(state);
         break;
       }
     }
   }
-  delete to_delete;
 }
 
 void nrd_shutdown()
 {
-  std::vector<NrdState *> to_delete;
+  if (!nrd_runtime_dlls_available()) {
+    return;
+  }
+  std::vector<std::shared_ptr<NrdState>> to_delete;
   {
     std::scoped_lock lock(g_nrd_states_mutex);
     if (g_nrd_states_heap == nullptr || g_nrd_states_heap->empty()) {
@@ -635,11 +693,11 @@ void nrd_shutdown()
     }
     to_delete.swap(*g_nrd_states_heap);
   }
-  for (NrdState *state : to_delete) {
-    if (state->initialized) {
+  for (std::shared_ptr<NrdState> &state : to_delete) {
+    if (state->initialized && state.use_count() == 1) {
       state->integration.Destroy();
+      state->initialized = false;
     }
-    delete state;
   }
 }
 

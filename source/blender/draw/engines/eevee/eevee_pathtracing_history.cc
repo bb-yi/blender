@@ -94,7 +94,10 @@ float2 PathTracingModule::trace_jitter_get() const
         resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR &&
         (count == 2 || (native_scale && (count == 4 || count == 8 || count == 16)) ||
          (animation_slot_ != nullptr && count >= 4 && native_scale));
-    if ((!use_reconstruction() || balance_rr_strata) && count > 1 && index >= 0 && index < count) {
+    if ((!use_reconstruction() || balance_rr_strata) &&
+        !inst_.sampling.is_decoupled_coverage_active() && count > 1 && index >= 0 &&
+        index < count)
+    {
       return SequenceRenderModule::balanced_jitter_get(
           index, count, per_step, native_scale, true);
     }
@@ -178,8 +181,9 @@ void PathTracingModule::begin_render_frame(const char * /*view_name*/)
     history_.film_offset = offset;
   }
 
-  /* Mirror shared camera hard-cut detection result for PT history/denoiser resets. */
-  if (seq_active && inst_.sequence.cut_detected()) {
+  /* Mirror shared camera hard-cut detection result for PT history/denoiser resets
+   * (applies to both sequence renders and ordinary F12 animations, M04). */
+  if (inst_.sequence.cut_detected()) {
     sequence_cut_detected_ = true;
     invalidate_all_temporal_history();
   }

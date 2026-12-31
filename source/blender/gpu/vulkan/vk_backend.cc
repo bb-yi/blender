@@ -1017,14 +1017,15 @@ void VKBackend::capabilities_init(VKDevice &device)
     GCaps.ray_query_support = false;
   }
   /* PT ray-tracing and compute ray-query pipelines bind 271 combined image samplers per stage
-   * (see vk_rt_pipeline.cc). Gate rt_pipeline_support on those hardware limits. */
+   * (see vk_rt_pipeline.cc) and emit SPIR-V 1.5 (requires Vulkan 1.2+). */
   const bool has_rt_descriptor_budget = limits.maxPerStageDescriptorSampledImages >= 271 &&
                                         limits.maxPerStageDescriptorSamplers >= 271 &&
                                         limits.maxDescriptorSetSampledImages >= 271 &&
                                         limits.maxDescriptorSetSamplers >= 271 &&
                                         limits.maxPerStageDescriptorStorageImages >= 13 &&
                                         limits.maxPerStageDescriptorStorageBuffers >= 28;
-  GCaps.pt_ray_query_support = GCaps.ray_query_support && has_rt_descriptor_budget;
+  GCaps.pt_ray_query_support = GCaps.ray_query_support && has_rt_descriptor_budget &&
+                               (device.negotiated_api_version_get() >= VK_API_VERSION_1_2);
   GCaps.rt_pipeline_support =
       GCaps.pt_ray_query_support &&
       device.supports_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);

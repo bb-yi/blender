@@ -10749,7 +10749,6 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                              "rna_SceneEEVEE_pathtracing_viewport_samples_get",
                              "rna_SceneEEVEE_pathtracing_viewport_samples_set",
                              nullptr);
-  RNA_def_property_int_default(prop, 16);
   RNA_def_property_range(prop, 0, 1024);
   RNA_def_property_ui_range(prop, 0, 256, 1, 1);
   RNA_def_property_ui_text(
@@ -10764,7 +10763,6 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                              "rna_SceneEEVEE_pathtracing_render_samples_get",
                              "rna_SceneEEVEE_pathtracing_render_samples_set",
                              nullptr);
-  RNA_def_property_int_default(prop, 16);
   RNA_def_property_range(prop, 1, 4096);
   RNA_def_property_ui_range(prop, 1, 256, 1, 1);
   RNA_def_property_ui_text(
@@ -10777,7 +10775,6 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                              "rna_SceneEEVEE_pathtracing_samples_per_pixel_get",
                              "rna_SceneEEVEE_pathtracing_samples_per_pixel_set",
                              nullptr);
-  RNA_def_property_int_default(prop, 1);
   RNA_def_property_range(prop, 1, 16);
   RNA_def_property_ui_range(prop, 1, 8, 1, 1);
   RNA_def_property_ui_text(

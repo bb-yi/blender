@@ -1002,6 +1002,7 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
         !inst_.sequence.should_discard_film_sample())
     {
       frame_compute_valid_ = true;
+      inst_.sequence.mark_volume_captured();
     }
   }
 }

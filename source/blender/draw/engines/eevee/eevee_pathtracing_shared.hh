@@ -342,6 +342,7 @@ struct [[host_shared]] MaterialRecord {
   float sss_anisotropy;
   uint4 surface_grid; /* Offset, samples per edge, evaluated channels, proposal luminance bits. */
   float4 ray_length_fade; /* x=from_min, y=from_max, z=to_min, w=to_max; inactive when y <= x || y <= 0. */
+  float4 translucent_color; /* rgb = pure translucent branch color for Mix(Diffuse, Translucent). */
 };
 
 struct [[host_shared]] SharcSlot {

@@ -182,6 +182,13 @@ void VKDevice::init(GHOST_IContext *ghost_context)
 
   init_physical_device_extensions();
   init_physical_device_properties();
+  {
+    uint32_t loader_version = VK_API_VERSION_1_2;
+    if (volk::vkEnumerateInstanceVersion != nullptr) {
+      volk::vkEnumerateInstanceVersion(&loader_version);
+    }
+    negotiated_api_version_ = std::min(loader_version, vk_physical_device_properties_.apiVersion);
+  }
   init_physical_device_memory_properties();
   init_physical_device_features();
   VKBackend::platform_init(*this);

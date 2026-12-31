@@ -238,6 +238,10 @@ void SequenceRenderModule::begin_frame(const char *view_name)
   history_continuous_ = false;
   cut_detected_ = false;
   screen_cross_frame_imported_ = false;
+  depth_captured_this_frame_ = false;
+  fast_gi_captured_this_frame_ = false;
+  screen_closures_captured_this_frame_ = false;
+  volume_captured_this_frame_ = false;
   sequence_sample_offset_ = 0;
   taa_history_valid_ = false;
   taa_outline_history_valid_ = false;
@@ -301,6 +305,7 @@ void SequenceRenderModule::begin_frame(const char *view_name)
       view_name ? std::string(view_name) : std::string(),
   };
 
+  std::map<SequenceViewKey, SequenceViewHistory> retired_views;
   {
     std::lock_guard lock(g_session_mutex);
     auto [it, inserted] = g_sessions.try_emplace(context);
@@ -309,7 +314,17 @@ void SequenceRenderModule::begin_frame(const char *view_name)
     }
     SequenceContextSession &session = it->second;
     if (session.sequence_id != render.animation_sequence_id) {
-      session.clear();
+      /* Move only non-borrowed slots out so destructors never run under g_session_mutex
+       * and re-entrant borrows are never invalidated. */
+      for (auto vit = session.views.begin(); vit != session.views.end();) {
+        if (!vit->second.in_use) {
+          auto nh = session.views.extract(vit++);
+          retired_views.insert(std::move(nh));
+        }
+        else {
+          ++vit;
+        }
+      }
       session.sequence_id = render.animation_sequence_id;
     }
     session.evict_if_needed(key);
@@ -322,6 +337,7 @@ void SequenceRenderModule::begin_frame(const char *view_name)
     entry.in_use = true;
     slot_ = &entry;
   }
+  retired_views.clear();
 
   SequenceViewHistory &prev = *slot_;
   const bool backend_changed = prev.last_frame.backend != backend_;
@@ -344,6 +360,7 @@ void SequenceRenderModule::begin_frame(const char *view_name)
 
   if (!continuous) {
     prev.has_cam_pose = false;
+    prev.has_last_camera_data = false;
     prev.sequence_sample_counter = 0;
     prev.volume.reset();
     prev.screen.reset();
@@ -354,8 +371,8 @@ void SequenceRenderModule::begin_frame(const char *view_name)
     history_continuous_ = true;
   }
 
-  /* Camera hard-cut detection across consecutive animation frames. */
-  if (history_continuous_ && any_sequence_active() && prev.has_cam_pose) {
+  /* Camera hard-cut detection across consecutive animation frames (including non-sequence F12, M04). */
+  if (history_continuous_ && prev.has_cam_pose) {
     const SceneEEVEE &eevee = inst_.scene->eevee;
     const float4x4 curr_o2w = current_cam_o2w();
     const float3 cam_pos = curr_o2w.location();
@@ -366,13 +383,22 @@ void SequenceRenderModule::begin_frame(const char *view_name)
     const float cos_ang = std::clamp(0.5f * (trace_r - 1.0f), -1.0f, 1.0f);
     const float ang_deg = acosf(cos_ang) * (180.0f / float(M_PI));
     const float dist = math::distance(cam_pos, prev.prev_cam_pos);
-    const float cut_dist = pt_seq_active_ ? eevee.pathtracing_seq_cut_distance :
-                                            eevee.raytracing_seq_cut_distance;
-    const float cut_ang = pt_seq_active_ ? eevee.pathtracing_seq_cut_angle :
-                                           eevee.raytracing_seq_cut_angle;
+    const float cut_dist = any_sequence_active() ?
+                               (pt_seq_active_ ? eevee.pathtracing_seq_cut_distance :
+                                                 eevee.raytracing_seq_cut_distance) :
+                               (eevee.pathtracing_seq_cut_distance > 0.0f ?
+                                    eevee.pathtracing_seq_cut_distance :
+                                    10.0f);
+    const float cut_ang = any_sequence_active() ?
+                              (pt_seq_active_ ? eevee.pathtracing_seq_cut_angle :
+                                                eevee.raytracing_seq_cut_angle) :
+                              (eevee.pathtracing_seq_cut_angle > 0.0f ?
+                                   eevee.pathtracing_seq_cut_angle :
+                                   90.0f);
     if ((cut_dist > 0.0f && dist > cut_dist) || (cut_ang > 0.0f && ang_deg > cut_ang)) {
       cut_detected_ = true;
       history_continuous_ = false;
+      prev.has_last_camera_data = false;
       prev.sequence_sample_counter = 0;
       prev.volume.reset();
       prev.screen.reset();
@@ -536,6 +562,14 @@ void SequenceRenderModule::commit_frame()
                                 math::normalize(fwd_raw) :
                                 float3(0.0f, 0.0f, -1.0f);
   slot_->has_cam_pose = true;
+  if (!inst_.camera.is_panoramic() && !current_frame_.motion_blur && inst_.scene != nullptr) {
+    slot_->last_camera_data = inst_.camera.data_get();
+    slot_->last_camera_time = inst_.scene->r.cfra + inst_.scene->r.subframe;
+    slot_->has_last_camera_data = slot_->last_camera_data.initialized;
+  }
+  else {
+    slot_->has_last_camera_data = false;
+  }
   if (screen_seq_active_) {
     slot_->sequence_sample_counter = sequence_sample_offset_ + inst_.sampling.sample_index();
   }
@@ -549,8 +583,8 @@ void SequenceRenderModule::commit_frame()
   }
   inst_.dlss_sr.complete_offline_frame();
 
-  /* Export 3D froxel volume history for both PT and Screen/Probe sequences. */
-  if (volume_history_enabled()) {
+  /* Export 3D froxel volume history for both PT and Screen/Probe sequences (H-11: only if updated). */
+  if (volume_history_enabled() && volume_captured_this_frame_) {
     auto vh = std::make_unique<VolumePersistentHistory>();
     if (inst_.volume.export_sequence_history(vh->scatter_tx,
                                              vh->extinction_tx,
@@ -587,7 +621,7 @@ void SequenceRenderModule::commit_frame()
                                      GPU_TEXTURE_USAGE_SHADER_WRITE;
 
     bool any_exported = false;
-    if (rt_buf.radiance_feedback_tx.is_valid() &&
+    if (screen_closures_captured_this_frame_ && rt_buf.radiance_feedback_tx.is_valid() &&
         rt_buf.radiance_feedback_tx.size().xy() == extent)
     {
       sh->radiance_feedback_tx = std::make_unique<draw::Texture>("SeqScreenFeedback");
@@ -595,13 +629,15 @@ void SequenceRenderModule::commit_frame()
       any_exported = true;
     }
 
-    if (rt_buf.prev_depth_tx.is_valid() && rt_buf.prev_depth_tx.size().xy() == extent) {
+    if (depth_captured_this_frame_ && rt_buf.prev_depth_tx.is_valid() &&
+        rt_buf.prev_depth_tx.size().xy() == extent)
+    {
       sh->prev_depth_tx = std::make_unique<draw::Texture>("SeqScreenPrevDepth");
       draw::Texture::swap(rt_buf.prev_depth_tx, *sh->prev_depth_tx);
     }
 
-    if (rt_buf.fast_gi_history_valid && rt_buf.fast_gi_history_extent.x > 0 &&
-        rt_buf.fast_gi_history_extent.y > 0)
+    if (fast_gi_captured_this_frame_ && rt_buf.fast_gi_history_valid &&
+        rt_buf.fast_gi_history_extent.x > 0 && rt_buf.fast_gi_history_extent.y > 0)
     {
       bool all_fg_valid = true;
       for (int i = 0; i < 4; i++) {
@@ -624,6 +660,9 @@ void SequenceRenderModule::commit_frame()
     }
 
     for (int i = 0; i < 3; i++) {
+      if (!screen_closures_captured_this_frame_) {
+        continue;
+      }
       RayTraceBuffer::DenoiseBuffer &src = rt_buf.closures[i];
       ScreenDenoiseHistory &dst = sh->closures[i];
       dst.history_persmat = src.history_persmat;
@@ -732,6 +771,10 @@ void SequenceRenderModule::abort_frame()
   pending_volume_history_.reset();
   pending_screen_history_.reset();
   screen_cross_frame_imported_ = false;
+  depth_captured_this_frame_ = false;
+  fast_gi_captured_this_frame_ = false;
+  screen_closures_captured_this_frame_ = false;
+  volume_captured_this_frame_ = false;
   if (!frame_active_ || frame_committed_) {
     return;
   }
@@ -750,6 +793,7 @@ void SequenceRenderModule::abort_frame()
     slot_->screen.reset();
     slot_->taa.reset();
     slot_->velocity.reset();
+    slot_->has_last_camera_data = false;
     slot_->committed = false;
     {
       std::lock_guard lock(g_session_mutex);
@@ -781,7 +825,24 @@ bool SequenceRenderModule::should_capture_final_history() const
     return true;
   }
   const uint64_t total = inst_.sampling.kept_sample_count() + inst_.sampling.discard_count();
-  return inst_.sampling.sample_index() >= total;
+  return inst_.sampling.sample_index() >= total || inst_.sampling.finished();
+}
+
+bool SequenceRenderModule::try_restore_prev_camera_for_sequence(CameraData &r_prev_cam,
+                                                                float &r_prev_time,
+                                                                float initial_time) const
+{
+  if (!has_anim_sequence_ || !history_continuous_ || cut_detected_ || slot_ == nullptr ||
+      !slot_->has_last_camera_data || !slot_->last_camera_data.initialized)
+  {
+    return false;
+  }
+  if (fabsf(initial_time - (slot_->last_camera_time + 1.0f)) >= 1e-4f) {
+    return false;
+  }
+  r_prev_cam = slot_->last_camera_data;
+  r_prev_time = slot_->last_camera_time;
+  return true;
 }
 
 bool SequenceRenderModule::volume_reuse_active() const

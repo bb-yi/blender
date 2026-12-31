@@ -164,8 +164,8 @@ const bNode *unwrap_reroute(const bNode *node, const bNodeSocket **r_output = nu
   int max_hops = 16;
   while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
     const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
-    node = (in_sock && in_sock->link && !in_sock->link->is_muted()) ? in_sock->link->fromnode :
-                                                                      nullptr;
+    node = (in_sock && in_sock->link && in_sock->link->is_used()) ? in_sock->link->fromnode :
+                                                                    nullptr;
     if (node && r_output) {
       *r_output = in_sock->link->fromsock;
     }
@@ -180,7 +180,7 @@ static const bNodeSocket *ray_surface_socket(const bNodeTree &ntree)
     return nullptr;
   }
   const bNodeSocket *socket = bke::node_find_socket(*ray_out, SOCK_IN, UString("Surface"));
-  return socket && socket->link && !socket->link->is_muted() ? socket : nullptr;
+  return socket && socket->link && socket->link->is_used() ? socket : nullptr;
 }
 
 static bool output_node_socket_connected(const bNode *node, const char *socket_name)
@@ -189,7 +189,7 @@ static bool output_node_socket_connected(const bNode *node, const char *socket_n
     return false;
   }
   const bNodeSocket *socket = bke::node_find_socket(*node, SOCK_IN, UString(socket_name));
-  return socket && socket->link && !socket->link->is_muted();
+  return socket && socket->link && socket->link->is_used();
 }
 
 static const bNode *resolve_shader_output_node(bNodeTree &ntree,
@@ -234,7 +234,7 @@ const bNode *output_socket_node(bNodeTree &ntree,
     return nullptr;
   }
   const bNodeSocket *socket = bke::node_find_socket(*output, SOCK_IN, UString(socket_name));
-  return socket && socket->link && !socket->link->is_muted() ?
+  return socket && socket->link && socket->link->is_used() ?
              unwrap_reroute(socket->link->fromnode) : nullptr;
 }
 
@@ -259,8 +259,8 @@ const bNode *surface_shader_node(bNodeTree &ntree,
       socket = bke::node_find_socket(*output, SOCK_IN, UString("Surface"));
     }
   }
-  const bNodeLink *link = socket && socket->link && !socket->link->is_muted() ? socket->link :
-                                                                                nullptr;
+  const bNodeLink *link = socket && socket->link && socket->link->is_used() ? socket->link :
+                                                                              nullptr;
   if (r_output_socket) {
     *r_output_socket = link ? link->fromsock : nullptr;
   }
@@ -1147,6 +1147,7 @@ struct ExtractedMaterial {
   bool thin_walled = false;
   bool is_fallback = true;
   bool is_translucent = false;
+  float3 translucent_color = float3(0.8f, 0.8f, 0.8f);
   bool uses_principled_npr = false;
   bool preshaded = false;
   bool dynamic_emission = false;
@@ -1337,7 +1338,7 @@ static bool node_tree_socket_is_camera_view_dependent(const bNodeTree &ntree,
       continue;
     }
     for (const bNodeLink *link : input->directly_linked_links()) {
-      if (link == nullptr || link->is_muted() || link->fromnode == nullptr ||
+      if (link == nullptr || !link->is_used() || link->fromnode == nullptr ||
           link->fromsock == nullptr)
       {
         continue;
@@ -1462,7 +1463,7 @@ static bool node_tree_is_camera_view_dependent(const bNodeTree *ntree,
       if (const bNodeSocket *surf_sock = bke::node_find_socket(
               *output, SOCK_IN, UString("Surface")))
       {
-        if (surf_sock->link && !surf_sock->link->is_muted()) {
+        if (surf_sock->link && surf_sock->link->is_used()) {
           root_sockets.append(surf_sock);
         }
       }
@@ -2391,6 +2392,7 @@ void extract_surface_node(const bNode *node,
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfTranslucent")) {
     out.base_color = color("Color", float4(0.8f, 0.8f, 0.8f, 1.0f), &out.base_color_resolved);
+    out.translucent_color = out.base_color.xyz();
     out.base_color_tex = image_slot("Color", SOCK_RGBA);
     out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.is_translucent = true;
@@ -2717,6 +2719,24 @@ void extract_surface_node(const bNode *node,
                           m2.transmission > 0.01f;
     out.is_translucent = ((m1_active && m1.is_translucent) || (m2_active && m2.is_translucent)) &&
                          !(m1_glass || m2_glass);
+    if (out.is_translucent) {
+      const float w1 = m1_active ? (is_add ? 1.0f : (1.0f - fac)) : 0.0f;
+      const float w2 = m2_active ? (is_add ? 1.0f : fac) : 0.0f;
+      const float t_w1 = (m1_active && m1.is_translucent) ? w1 : 0.0f;
+      const float t_w2 = (m2_active && m2.is_translucent) ? w2 : 0.0f;
+      const float t_sum = t_w1 + t_w2;
+      if (t_sum > 1e-6f) {
+        out.translucent_color = (m1.translucent_color * t_w1 + m2.translucent_color * t_w2) /
+                                t_sum;
+      }
+      const float d_w1 = (m1_active && !m1.is_translucent && !m1.transparent_closure) ? w1 : 0.0f;
+      const float d_w2 = (m2_active && !m2.is_translucent && !m2.transparent_closure) ? w2 : 0.0f;
+      const float d_sum = d_w1 + d_w2;
+      if (d_sum > 1e-6f) {
+        const float4 d_col = (m1.base_color * d_w1 + m2.base_color * d_w2) / d_sum;
+        out.base_color = float4(d_col.xyz(), out.base_color.w);
+      }
+    }
     out.diffuse_only = m1.diffuse_only && m2.diffuse_only;
     if (out.diffuse_only) {
       out.specular_ior_level = 0.0f;
@@ -5702,7 +5722,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
               (eevee_out && eevee_out->type_legacy == SH_NODE_OUTPUT_MATERIAL) ?
                   bke::node_find_socket(*eevee_out, SOCK_IN, UString("Surface")) :
                   nullptr;
-          if (cam_sock && cam_sock->link && !cam_sock->link->is_muted() &&
+          if (cam_sock && cam_sock->link && cam_sock->link->is_used() &&
               cam_sock->link->fromnode)
           {
             ExtractedMaterial cam_em;
@@ -5895,6 +5915,8 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       material_record.flags = mat_flags;
       material_record.dispersion_inv_abbe = em.dispersion_inv_abbe;
       material_record.sss_anisotropy = em.subsurface_anisotropy;
+      material_record.translucent_color = float4(
+          em.is_translucent ? em.translucent_color : em.base_color.xyz(), 1.0f);
 
       const MatTexSlotEntry tex_base = make_tex_entry(em.base_color_tex);
       const MatTexSlotEntry tex_rough = make_tex_entry(em.roughness_tex);
@@ -9031,12 +9053,11 @@ bool PathTracingModule::denoise_enabled() const
   return denoiser_pref != PATHTRACING_EEVEE_DENOISER_NONE;
 }
 
-void PathTracingModule::resolve_denoiser(bool preview)
+void PathTracingModule::resolve_denoiser(bool /*preview*/)
 {
   resolved_denoiser_ = PATHTRACING_EEVEE_DENOISER_NONE;
   reconstruction_pending_ = false;
 #ifdef WITH_VULKAN_BACKEND
-  const bool recheck_inputs = preview && denoiser_inputs_pending_;
   denoiser_inputs_pending_ = false;
   if (!denoise_enabled()) {
     return;
@@ -9052,15 +9073,9 @@ void PathTracingModule::resolve_denoiser(bool preview)
     return;
   }
   if (backend == PATHTRACING_EEVEE_DENOISER_AUTO) {
-    if (inst_.pipelines.needs_pt_components) {
-      return;
-    }
-    /* A queued surface may still reveal an NPR pass that needs split lighting. Once the
-     * preview finishes compiling, only a fresh PT sync can establish the actual inputs. */
-    denoiser_inputs_pending_ = inst_.materials.queued_shaders_count > 0;
-    if (denoiser_inputs_pending_ || recheck_inputs) {
-      return;
-    }
+    /* Option A: Prefer DLSS-RR whenever available, including scenes with NPR components
+     * (resolve_components handles split lighting reconstruction cleanly). Fall back to
+     * NRD_SH only when DLSS-RR is unavailable or fails at runtime. */
   }
   else if (!oidn3 && backend != PATHTRACING_EEVEE_DENOISER_DLSS_RR) {
     return;

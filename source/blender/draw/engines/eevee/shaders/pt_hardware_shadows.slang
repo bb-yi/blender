@@ -98,6 +98,7 @@ struct MaterialRecord {
   float sss_anisotropy;
   uint4 surface_grid;
   float4 ray_length_fade;
+  float4 translucent_color;
 };
 
 struct PTShadowPassHeader {

@@ -943,7 +943,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       const float3 d_rest = max(
           light.diffuse_indirect - d_peak0 * d_peak0_w - d_peak1 * d_peak1_w, float3(0.0f));
       const float d_rest_l = dot(d_rest / d_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
-      const float d_cap = max(d_rest_l * 2.5f, 1e-4f);
+      const float d_cap = max(d_rest_l * 10.0f, 1e-4f);
       if (d_peak0_l > d_cap) {
         light.diffuse_indirect -= d_peak0 * (1.0f - d_cap / d_peak0_l) * d_peak0_w;
       }
@@ -956,7 +956,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       const float3 s_rest = max(
           light.specular_indirect - s_peak0 * s_peak0_w - s_peak1 * s_peak1_w, float3(0.0f));
       const float s_rest_l = dot(s_rest / s_rest_w, float3(0.2126f, 0.7152f, 0.0722f));
-      const float s_cap = max(s_rest_l * 2.5f, 1e-4f);
+      const float s_cap = max(s_rest_l * 10.0f, 1e-4f);
       if (s_peak0_l > s_cap) {
         light.specular_indirect -= s_peak0 * (1.0f - s_cap / s_peak0_l) * s_peak0_w;
       }

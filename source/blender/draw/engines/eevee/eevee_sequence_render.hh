@@ -175,6 +175,9 @@ struct SequenceViewHistory {
   float3 prev_cam_pos = float3(0.0f);
   float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);
   bool has_cam_pose = false;
+  CameraData last_camera_data{};
+  float last_camera_time = 0.0f;
+  bool has_last_camera_data = false;
   uint64_t sequence_sample_counter = 0;
   std::unique_ptr<PathTracingHistory> path_tracing;
   std::unique_ptr<ScreenTracingHistory> screen;
@@ -200,6 +203,10 @@ class SequenceRenderModule {
   bool frame_active_ = false;
   bool frame_committed_ = false;
   bool screen_cross_frame_imported_ = false;
+  bool depth_captured_this_frame_ = false;
+  bool fast_gi_captured_this_frame_ = false;
+  bool screen_closures_captured_this_frame_ = false;
+  bool volume_captured_this_frame_ = false;
   uint64_t sequence_sample_offset_ = 0;
 
   SequenceViewHistory *slot_ = nullptr;
@@ -285,6 +292,22 @@ class SequenceRenderModule {
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
   bool should_capture_final_history() const;
+  void mark_depth_captured()
+  {
+    depth_captured_this_frame_ = true;
+  }
+  void mark_fast_gi_captured()
+  {
+    fast_gi_captured_this_frame_ = true;
+  }
+  void mark_screen_closures_captured()
+  {
+    screen_closures_captured_this_frame_ = true;
+  }
+  void mark_volume_captured()
+  {
+    volume_captured_this_frame_ = true;
+  }
 
   /** Volume sequence integration hooks shared by PT and Screen/Probe. */
   bool volume_history_enabled() const;
@@ -294,6 +317,10 @@ class SequenceRenderModule {
 
   /** Velocity cross-frame STEP_PREVIOUS reuse (Screen sequences only). */
   bool try_restore_velocity_step(VelocityModule &velocity, float initial_time);
+  /** Restore real previous-frame CameraData when deform MV is disabled (H-12). */
+  bool try_restore_prev_camera_for_sequence(CameraData &r_prev_cam,
+                                            float &r_prev_time,
+                                            float initial_time) const;
 
   /** True when 1 SPP Screen/Probe SequenceTAA is active (requires stable-grid recenter). */
   bool screen_sequence_taa_active() const;
