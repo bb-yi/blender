@@ -153,7 +153,7 @@
 
 /* Shared REBLUR hit-distance normalization constants (keep synced with vk_nrd.cc). */
 #define PT_NRD_HITDIST_A 3.0f
-#define PT_NRD_HITDIST_B 0.1f
+#define PT_NRD_HITDIST_B 0.05f
 #define PT_NRD_HITDIST_C 20.0f
 
 #define PT_VDB_FLAG_EMIT_USE_FLAME (1u << 0u)

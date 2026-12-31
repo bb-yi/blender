@@ -233,6 +233,7 @@ struct PtRptePrefix {
   float epsilon;
   float joint_pdf;
   float marginal_pdf;
+  uint receiver_light_set;
   PtRayCone cone;
 };
 

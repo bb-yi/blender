@@ -5000,6 +5000,13 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       }
     }
     if (has_mat && vbounds.has_value()) {
+      if (!std::isfinite(vbounds->min.x) || !std::isfinite(vbounds->min.y) ||
+          !std::isfinite(vbounds->min.z) || !std::isfinite(vbounds->max.x) ||
+          !std::isfinite(vbounds->max.y) || !std::isfinite(vbounds->max.z) ||
+          math::reduce_max(vbounds->max - vbounds->min) <= 1e-6f)
+      {
+        return;
+      }
       const LightLinking *ll = ob_ref.light_linking();
       const uint world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ?
                                  1u :
@@ -5009,8 +5016,13 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         has_light_linking_ = true;
       }
       for (int i = 0; i < ob_ref.instances_count(); i++) {
+        bool invertible = false;
+        const float4x4 inv_o2w = math::invert(ob_ref.object_to_world(i), invertible);
+        if (!invertible) {
+          continue;
+        }
         VolumeRecord vr = {};
-        vr.world_to_local = math::invert(ob_ref.object_to_world(i));
+        vr.world_to_local = inv_o2w;
         vr.local_min = float4(vbounds->min, ev.anisotropy);
         vr.local_max = float4(vbounds->max, 1.0f);
         vr.sigma_s = float4(ev.sigma_s, 0.0f);
@@ -10381,6 +10393,9 @@ void PathTracingModule::render(draw::View &view,
       ((channels & PATHTRACING_EEVEE_CHANNEL_SPECULAR) == 0 ? PT_DATA_FLAG2_DISABLE_SPECULAR : 0u) |
       (use_rigid_mv ? PT_DATA_FLAG2_RIGID_MV : 0u) |
       (nrd_use_sh ? PT_DATA_FLAG2_NRD_SH : 0u);
+  if ((channels & PATHTRACING_EEVEE_CHANNEL_DIRECT) == 0) {
+    data_buf_.direct_scale = 0.0f;
+  }
   if (use_froxel) {
     const VolumesInfoData &vdata = inst_.volume.data_get();
     const float ortho_z_off = main_view.is_persp() ? 0.0f : main_view.near_clip();

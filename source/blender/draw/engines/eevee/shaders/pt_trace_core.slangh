@@ -5648,6 +5648,16 @@ bool pt_decode_hit_surface(PtHit h,
   s.thin_walled = (s.mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
   s.nested_prio = (s.mat.flags >> PT_MAT_NESTED_SHIFT) & 0xFu;
   if (geometry_only) {
+    if (abs(s.mat.specular_tint.w) > 1e-4f) {
+      float3 tangent = pt_unpack_oct_normal_snorm16x2(prim.tangent_packed);
+      s.w_tan_raw = s.inst.o2w_c0.xyz * tangent.x + s.inst.o2w_c1.xyz * tangent.y +
+                    s.inst.o2w_c2.xyz * tangent.z;
+      s.tan_w = pt_safe_normalize(s.w_tan_raw - s.off_n * dot(s.off_n, s.w_tan_raw),
+                                  abs(s.off_n.z) < 0.999f ? float3(1.0f, 0.0f, 0.0f) :
+                                                            float3(0.0f, 1.0f, 0.0f));
+      bool mirrored = (prim.material_triangle_and_sign & PT_TANGENT_NEGATIVE) != 0u;
+      s.bitan_w = cross(s.off_n, s.tan_w) * (mirrored ? -1.0f : 1.0f);
+    }
     return true;
   }
   float3 b3 = float3(1.0f - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
@@ -6307,15 +6317,15 @@ float pt_indirect_path_cap(bool reference, bool boost_disocc)
 
 /* PSR changes the guides and the surface used for shading. Its mirror segments still
  * travel through the same medium as the ordinary continuation rays. */
-void pt_integrate_bounce_volume(float3 orig,
-                                float3 dir,
-                                float distance,
-                                uint bounce,
-                                uint2 px,
-                                float path_cap,
-                                inout PtRng rng,
-                                inout float3 throughput,
-                                inout float3 radiance)
+float3 pt_integrate_bounce_volume(float3 orig,
+                                  float3 dir,
+                                  float distance,
+                                  uint bounce,
+                                  uint2 px,
+                                  float path_cap,
+                                  inout PtRng rng,
+                                  inout float3 throughput,
+                                  inout float3 radiance)
 {
   float3 inscatter = float3(0.0f);
   float3 tr = float3(1.0f);
@@ -6323,7 +6333,7 @@ void pt_integrate_bounce_volume(float3 orig,
 #ifdef PT_SURFACE_ONLY
   const uint mask = PT_DATA_FLAG_HAS_VOLUMES | PT_DATA_FLAG_RASTER_VOLUME;
   if ((pt.pad0 & mask) != mask) {
-    return;
+    return float3(1.0f);
   }
   pt_integrate_analytic_volume_attenuation(orig, dir, distance, inscatter, tr);
   if (bounce <= 2u) {
@@ -6331,7 +6341,7 @@ void pt_integrate_bounce_volume(float3 orig,
   }
 #else
   if (PT_SCENE_VOLUME_FLAG == 0u) {
-    return;
+    return float3(1.0f);
   }
   const float jitter = pt_stbn_2d(px, pt.sample_index, 20u + bounce).x;
   const bool scatter = bounce == 1u && ((pt.vol_pad2 & PT_DATA_FLAG2_REFERENCE_PRESET) != 0u ||
@@ -6350,6 +6360,7 @@ void pt_integrate_bounce_volume(float3 orig,
   }
 #endif
   throughput *= tr;
+  return tr;
 }
 
 /* The transmission guide must be able to reach the receiver after the same
@@ -6473,8 +6484,9 @@ float3 pt_trace_path(float3 orig,
     if (interior_list.is_empty()) {
       const float distance = h.hit ? h.t : pt.world_vol_emission.w;
       float3 segment = float3(0.0f);
-      pt_integrate_bounce_volume(
+      float3 bounce_tr = pt_integrate_bounce_volume(
           orig, dir, distance, b + psr_bounces, px, path_b_cap, rng, throughput, segment);
+      rpte_suffix_thp *= bounce_tr;
       accum += segment * inv_survival;
       canonical_only += segment * inv_survival;
     }
@@ -6649,7 +6661,7 @@ float3 pt_trace_path(float3 orig,
     if (can_connect) {
       rpte_rc_idx = vertex;
       rpte_rc_geo = uint4(h.inst_id, h.prim_idx, pt_pack_unorm16x2(h.bary), 0u);
-      rpte_x1_pos_n = uint4(asuint(s.hp), pt_pack_oct(s.gn));
+      rpte_x1_pos_n = uint4(asuint(s.geo_hp), pt_pack_oct(s.gn));
       prefix_flag = previous_spec ? RPTE_PREV_SPEC : 0u;
       rpte_rc_jac = previous_joint * abs(dot(dir, s.gn)) / edge2;
       rpte_suffix_thp = float3(1.0f);
@@ -6676,6 +6688,7 @@ float3 pt_trace_path(float3 orig,
       prefix.offset_normal = s.off_n;
       prefix.epsilon = s.eps;
       prefix.marginal_pdf = pdf;
+      prefix.receiver_light_set = pt_inst_receiver_light_set(s.inst);
       prefix.cone = cone;
       prefix.cone.expand_from_pdf(spec ? pdf : dot(s.n, to_k) * PT_INV_PI);
       return throughput * weight;
@@ -6761,7 +6774,7 @@ float3 pt_trace_path(float3 orig,
                                (hit_recv_ls != 0u || hit_world_off);
     /* At or before the reconnection vertex, SHaRC has no sampled outgoing direction. */
     bool is_final_render = (pt.vol_pad2 & PT_DATA_FLAG2_FINAL_RENDER) != 0u;
-    bool sharc_path_ok = !scatter && !path_is_delta &&
+    bool sharc_path_ok = !scatter && !path_is_delta && !last_segment && allow_diffuse &&
                          !linked_sharc_bypass && (!is_final_render || b >= 2u) &&
                          (!record_rpte ||
                           (rpte_rc_idx != RPTE_RC_IDX_UNFOUND && rpte_rc_idx < vertex));
@@ -6777,8 +6790,7 @@ float3 pt_trace_path(float3 orig,
       bool footprint_ok = (cone_footprint >= 2.0f * q_vsz) && (h.t >= 1.5f * q_vsz);
       float footprint_prob = saturate(cone_footprint / max(3.0f * q_vsz, 1e-4f));
       bool disocc_fast_cache = boost_disocc && !is_final_render && (b == 1u) && (h.t > q_vsz * 2.0f);
-      bool allow_sharc = (footprint_ok && (rng.next() < footprint_prob)) ||
-                         ((last_segment || !allow_diffuse) && h.t >= q_vsz) || disocc_fast_cache;
+      bool allow_sharc = (footprint_ok && (rng.next() < footprint_prob)) || disocc_fast_cache;
 
       if (allow_sharc) {
         /* Tangent-plane jitter breaks voxel grid seams without leaking across surfaces. */
@@ -8020,6 +8032,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       roughness < 0.02f)
   {
     float3 psr_o = hit_p + prim_off_n * eps;
+    const PtRng psr_rng_backup = rng;
     const float3 mirror_n = pt_mirror_normal(wo, n, prim_off_n);
     float3 psr_d = reflect(ray_in, mirror_n);
     float3 psr_thp = spec_col;
@@ -8058,6 +8071,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
         ps.mat_emis = float3(0.0f);
       }
       const bool skip_glossy = pt_ray_skips_material(PT_RAY_GLOSSY, ps.mat.flags);
+      if (!skip_glossy && !ps.unlit &&
+          (ps.trans > 0.01f || (ps.mat.flags & PT_MAT_FLAG_TRANSLUCENT) != 0u)) {
+        break;
+      }
       if (skip_glossy || ps.unlit || (ps.alpha_op < 1.0f && rng.next() >= ps.alpha_op)) {
         float3 psr_thp_prev = psr_thp;
         if (!skip_glossy && ps.unlit) {
@@ -8196,6 +8213,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
     if (psr_replaced) {
       emission += psr_radiance;
+    }
+    else {
+      rng = psr_rng_backup;
     }
   }
 
@@ -9154,18 +9174,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
       continue;
     }
     if (!back_job && is_diff_job && (has_diff_guiding || extra_diff_spp > 0u)) {
-      /* Preserve the actual vMF+cosine mixture PDF when SHaRC guiding is active. */
+      /* The throughput already compensates for the guided proposal. Keep the same
+       * proxy BSDF PDF as environment NEE so both MIS weights partition unity. */
       float pdf_d, pdf_s;
-      float pdf_base = pt_eval_primary_bsdf_pdf(
+      cur_pdf = pt_eval_primary_bsdf_pdf(
           spec_n, n, wo, cur_dir, pow(max(roughness, 0.02f), 4.0f), prim_p_spec, pdf_d, pdf_s);
-      if (has_diff_guiding && guided_pdf_mix > 0.0f) {
-        cur_pdf = (prim_p_spec >= 0.0f) ?
-                      ((1.0f - prim_p_spec) * guided_pdf_mix + prim_p_spec * pdf_s) :
-                      guided_pdf_mix;
-      }
-      else {
-        cur_pdf = pdf_base;
-      }
     }
     const bool job_record_rpte = use_restir_gi && is_diff_job && (job == 0);
     PtRng rpte_rng;
@@ -9608,8 +9621,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
       d_res.env_diff = float3(0.0f);
     }
   }
-  const float3 rr_direct = (psr_replaced ? float3(0.0f) :
-                                          direct_lit * prim_vol_tr * pt.direct_scale) + rr_emission;
+  const float3 rr_direct = (pt.direct_scale <= 0.0f) ?
+                               float3(0.0f) :
+                               ((psr_replaced ? float3(0.0f) :
+                                                direct_lit * prim_vol_tr * pt.direct_scale) +
+                                rr_emission);
   PathTracingAux aux;
   aux.diff_factor = float4(
       dlss_rr_mode ? camera_emission_tr : diff_factor,
@@ -9684,9 +9700,13 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
     const float3 cur_vol_tr = shared_lighting ? float3(1.0f) : clamp(prim_vol_tr, 0.0f, 1.0f);
     if (dlss_rr_mode) {
-      const float3 base_hdr_r = rr_direct +
-                                (indir_spec + (d_res.env_diff + caustic_diff) * prim_vol_tr) *
-                                    pt.indirect_scale + prim_vol_insc;
+      const float d_ind_m_r = ((pt.vol_pad2 & PT_DATA_FLAG2_DISABLE_DIFFUSE) != 0u) ? 0.0f : 1.0f;
+      const float s_ind_m_r = ((pt.vol_pad2 & PT_DATA_FLAG2_DISABLE_SPECULAR) != 0u) ? 0.0f : 1.0f;
+      const float3 base_hdr_r =
+          rr_direct +
+          (indir_spec * s_ind_m_r + (d_res.env_diff + caustic_diff) * prim_vol_tr * d_ind_m_r) *
+              pt.indirect_scale +
+          prim_vol_insc;
       aux.spec_factor = float4(diff_col, asfloat(pt_pack_unorm10x3(cur_vol_tr)));
       if (use_restir_gi) {
         aux.emission.rgb = d_res.env_diff;

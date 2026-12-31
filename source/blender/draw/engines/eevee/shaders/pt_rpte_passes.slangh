@@ -106,6 +106,7 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   prefix.epsilon = camera.epsilon;
   prefix.cone = camera.cone;
   prefix.joint_pdf = prefix.marginal_pdf = 0.0f;
+  prefix.receiver_light_set = receiver;
   float3 prefix_thp = float3(1.0f, 1.0f, 1.0f);
   if (rc_idx > 2u) {
     PtRng path_rng;
@@ -200,6 +201,9 @@ PtRpteShiftOut pt_rpte_eval_shift(PtRestirReservoir src,
   float jac_num = joint0 * abs(dot(s1.gn, wo1)) / dist2;
   float3 value;
   if (k_is_d) {
+    if (!pt_light_affects_receiver(inst.emissive_excluded_light_sets, prefix.receiver_light_set)) {
+      return res_out;
+    }
     float mis = pt_emission_mis(pdf0_new, s1.mat, inst, prim_idx, dist, dot(s1.gn, wo1), cached_nee);
     value = s1.mat_emis * mis;
   }
@@ -793,8 +797,9 @@ void pt_rpte_resolve_main(uint2 px)
   if (dlss_rr_mode) {
     float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
     float3 base_hdr = pt_safe_rgb(aux.psr_throughput.rgb);
+    const float d_ind_m = ((pt.vol_pad2 & PT_DATA_FLAG2_DISABLE_DIFFUSE) != 0u) ? 0.0f : 1.0f;
     float3 final_hdr = pt_safe_rgb(
-        base_hdr + new_indir_diff * pt.indirect_scale + direct * pt.direct_scale);
+        base_hdr + new_indir_diff * (pt.indirect_scale * d_ind_m) + direct * pt.direct_scale);
     out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(final_hdr * dlss_exp), 1.0f);
   }
   else {
