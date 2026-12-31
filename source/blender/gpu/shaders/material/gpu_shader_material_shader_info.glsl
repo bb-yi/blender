@@ -190,10 +190,15 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                             float use_hardware_shadow,
                             float smooth_self_shadow,
                             float3 &diffuse_shading_sum,
+                            float3 &diffuse_visible_sum,
                             float &visibility_sum,
                             float &self_shadow_sum,
                             float &cast_shadow_sum,
                             float &shadow_weight_sum,
+                            float &fallback_visibility_sum,
+                            float &fallback_self_shadow_sum,
+                            float &fallback_cast_shadow_sum,
+                            float &fallback_weight_sum,
                             float &half_lambert_sum,
                             float &blinn_phong_sum)
 {
@@ -236,7 +241,7 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
   float ndotl = dot(shading_normal, lv.L);
   float half_lambert = saturate(ndotl * 0.5f + 0.5f);
 
-  float diffuse_weight = diffuse_power * shader_info_max_component(light.color);
+  float3 diffuse_contrib = float3(0.0f);
   if (diffuse_power >= LIGHT_ATTENUATION_THRESHOLD) {
     float4 ltc_mat = float4(1.0f, 0.0f, 0.0f, 1.0f);
     /* Shader Info diffuse should stay on the same light-range envelope as Eevee's light culling
@@ -252,7 +257,8 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
                              surface_attenuation;
 
     /* Keep Shader Info diffuse unshadowed and undisplay-remapped. */
-    diffuse_shading_sum += light.color * diffuse_power * diffuse_radiance;
+    diffuse_contrib = max(light.color * diffuse_power * diffuse_radiance, float3(0.0f));
+    diffuse_shading_sum += diffuse_contrib;
     half_lambert_sum += half_lambert * surface_attenuation;
   }
 
@@ -266,8 +272,21 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
   if (diffuse_power >= LIGHT_ATTENUATION_THRESHOLD &&
       surface_attenuation > LIGHT_ATTENUATION_THRESHOLD)
   {
-    /* Add the shading-normal horizon to the existing self-occlusion for this light. */
+    const float diffuse_weight = shader_info_luminance(diffuse_contrib);
+    const float fallback_power = light_shader_no_distance_falloff ?
+                                     diffuse_power :
+                                     shader_info_light_friendly_power_get(light, LIGHT_DIFFUSE);
+    const float fallback_attenuation = light_shader_no_distance_falloff ?
+                                           surface_attenuation :
+                                           light_point_light(light, is_directional, lv) *
+                                               surface_attenuation;
+    const float fallback_weight = max(fallback_power * fallback_attenuation, 0.0f) *
+                                  shader_info_luminance(light.color);
+    /* Add the shading-normal horizon to the existing self-occlusion for hardware shadows only. */
     const float horizon_shadow = float(smooth_self_shadow > 0.5f && ndotl <= 0.0f);
+    float3 visibility_rgb = float3(-1.0f);
+    float self_occ = 0.0f;
+    float cast_occ = 0.0f;
 #if defined(MAT_MATERIAL_HW_SHADOW) && defined(GPU_FRAGMENT_SHADER)
     /* Under hardware shadows and path tracing, all Shader Info shadow modes unify onto the
      * shared hardware shadow main pass. Only genuine receiver-geometry overrides (linked
@@ -283,137 +302,160 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
 #  else
       const bool classify = false;
 #  endif
+      const float self_horizon = light.hwrt_shadow_layer >= 0 ? horizon_shadow : 0.0f;
       /* Below the shading horizon the smooth self-shadow term forces visibility to zero.
        * Cast classification still needs the actual blockers, even on the unlit side. */
-      if (!classify && horizon_shadow > 0.0f && light.hwrt_shadow_layer >= 0) {
-        shadow_weight_sum += diffuse_weight;
-        self_shadow_sum += surface_attenuation * diffuse_weight;
-        return;
+      if (!classify && self_horizon > 0.0f) {
+        visibility_rgb = float3(0.0f);
+        self_occ = 1.0f;
+        cast_occ = 0.0f;
       }
-      float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
-          eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
-              shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
-              0, 0.0f, 0.0f, 0, sd.frag_co.xy);
-      const float self_horizon = light.hwrt_shadow_layer >= 0 ? horizon_shadow : 0.0f;
-      visibility_sum += classified.x * (1.0f - self_horizon) * diffuse_weight;
-      shadow_weight_sum += diffuse_weight;
-      self_shadow_sum += max(classified.y, self_horizon) * surface_attenuation * diffuse_weight;
-      cast_shadow_sum += classified.z * surface_attenuation * diffuse_weight;
-      return;
+      else {
+        float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
+            eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
+                shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
+                0, 0.0f, 0.0f, 0, sd.frag_co.xy);
+        visibility_rgb = float3(classified.x * (1.0f - self_horizon));
+        self_occ = max(classified.y, self_horizon);
+        cast_occ = classified.z;
+      }
     }
 #endif
+    if (visibility_rgb.x < 0.0f && use_hardware_shadow > 0.5f) {
 #if defined(MAT_SHADER_INFO_FORWARD_HARDWARE_SHADOW) && defined(GPU_FRAGMENT_SHADER)
-    float3 hardware_shadow = float3(-1.0f);
-    if (use_hardware_shadow > 0.5f && light.hwrt_shadow_layer >= 0) {
-      [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
+      float4 raw_hw = float4(-1.0f);
+      float cast_overlap = 0.0f;
+      if (light.hwrt_shadow_layer >= 0) {
+        [[resource_table]] const eevee::LightEvalData &light_eval = resource_table_get(eevee::LightEvalData);
 #  if defined(SHADOW_CASTER_CLASSIFY)
-      const uint receiver_id = kg.resource_id_get(sd);
+        const uint receiver_id = kg.resource_id_get(sd);
 #  else
-      const uint receiver_id = SHADER_INFO_SHADOW_UNKNOWN_CASTER_ID;
+        const uint receiver_id = SHADER_INFO_SHADOW_UNKNOWN_CASTER_ID;
 #  endif
-      /* A blended fragment owns its position, including when another depth is stored at
-       * the same screen pixel. Sample its shadow directly rather than using the prepass. */
-      float4 result = eevee::forward_shadow_classified(
-          light_eval, light, lv, is_directional, position, geometry_normal, receiver_id, sd.frag_co.xy);
-      if (result.x >= 0.0f) {
+        /* A blended fragment owns its position, including when another depth is stored at
+         * the same screen pixel. Sample its shadow directly rather than using the prepass. */
+        float4 result = eevee::forward_shadow_classified(
+            light_eval, light, lv, is_directional, position, geometry_normal, receiver_id, sd.frag_co.xy);
+        if (result.x >= 0.0f) {
 #  if defined(MAT_FORWARD_HWRT_SHADOW_REUSE)
-        const float3 origin = eevee::forward_shadow_origin(position, geometry_normal);
-        const float3 lighting_origin = eevee::forward_shadow_origin(sd.forward_lighting_P, sd.Ng);
-        if (all(equal(origin, lighting_origin))) {
-          eevee::forward_shadow_cache_store(light.hwrt_shadow_layer, result.rgb);
-        }
+          const float3 origin = eevee::forward_shadow_origin(position, geometry_normal);
+          const float3 lighting_origin = eevee::forward_shadow_origin(sd.forward_lighting_P, sd.Ng);
+          if (all(equal(origin, lighting_origin))) {
+            eevee::forward_shadow_cache_store(light.hwrt_shadow_layer, result.rgb);
+          }
 #  endif
-        hardware_shadow = shader_info_decode_hardware_shadow(result);
+          raw_hw = result;
 #  if defined(SHADOW_CASTER_CLASSIFY)
-        hardware_shadow.z = saturate(hardware_shadow.z + light_eval.forward_shadow.cast_overlap(light.hwrt_shadow_layer));
+          cast_overlap = light_eval.forward_shadow.cast_overlap(light.hwrt_shadow_layer);
 #  endif
+        }
       }
-    }
 #else
-    float3 hardware_shadow = use_hardware_shadow > 0.5f ?
-                                 shader_info_hardware_shadow_sample(light, sd.frag_co.xy) :
-                                 float3(-1.0f);
-#endif
-    if (hardware_shadow.x >= 0.0f) {
-      visibility_sum += hardware_shadow.x * (1.0f - horizon_shadow) * diffuse_weight;
-      shadow_weight_sum += diffuse_weight;
-#if defined(SHADOW_CASTER_CLASSIFY)
-      self_shadow_sum += max(hardware_shadow.y, horizon_shadow) * surface_attenuation * diffuse_weight;
-#  if defined(MAT_SHADER_INFO_HARDWARE_CAST_OVERLAP) && defined(GPU_FRAGMENT_SHADER)
-      int3 overlap_coord = int3(int2(sd.frag_co.xy), light.hwrt_shadow_layer);
-      if (all(lessThan(overlap_coord, textureSize(shader_info_hardware_overlap_tx, 0)))) {
-        float encoded_coverage = texelFetch(shader_info_hardware_overlap_tx, overlap_coord, 0).r;
-        float overlap = eevee::hardware_shadow_cast_overlap(encoded_coverage);
-        overlap = unpackHalf2x16(packHalf2x16(float2(overlap, 0.0f))).x;
-        hardware_shadow.z = saturate(hardware_shadow.z + overlap);
+      float4 raw_hw = shader_info_hardware_shadow_raw(light, sd.frag_co.xy);
+      float cast_overlap = 0.0f;
+#  if defined(SHADOW_CASTER_CLASSIFY) && defined(MAT_SHADER_INFO_HARDWARE_CAST_OVERLAP) && \
+      defined(GPU_FRAGMENT_SHADER)
+      if (raw_hw.x >= 0.0f) {
+        int3 overlap_coord = int3(int2(sd.frag_co.xy), light.hwrt_shadow_layer);
+        if (all(lessThan(overlap_coord, textureSize(shader_info_hardware_overlap_tx, 0)))) {
+          float encoded_coverage = texelFetch(shader_info_hardware_overlap_tx, overlap_coord, 0).r;
+          float overlap = eevee::hardware_shadow_cast_overlap(encoded_coverage);
+          cast_overlap = unpackHalf2x16(packHalf2x16(float2(overlap, 0.0f))).x;
+        }
       }
 #  endif
-      cast_shadow_sum += hardware_shadow.z * surface_attenuation * diffuse_weight;
 #endif
-      return;
-    }
-    float4 shadow_sample = shader_info_cached_shadow(l_idx, cache_eligible, int(stable_shadow_samples));
+      if (raw_hw.x >= 0.0f) {
+        float3 raw_vis_rgb = saturate(raw_hw.rgb);
+        float raw_vis_luma = saturate(shader_info_luminance(raw_vis_rgb));
+        float raw_self = clamp(raw_hw.a, 0.0f, 1.0f - raw_vis_luma);
+        float raw_cast = 1.0f - raw_vis_luma - raw_self;
 #if defined(SHADOW_CASTER_CLASSIFY)
-    const bool classify = true;
+        raw_cast = saturate(raw_cast + cast_overlap);
+#endif
+        visibility_rgb = raw_vis_rgb * (1.0f - horizon_shadow);
+        self_occ = max(raw_self, horizon_shadow);
+        cast_occ = raw_cast;
+      }
+    }
+    if (visibility_rgb.x < 0.0f) {
+      float4 shadow_sample = shader_info_cached_shadow(l_idx, cache_eligible, int(stable_shadow_samples));
+#if defined(SHADOW_CASTER_CLASSIFY)
+      const bool classify = true;
 #else
-    const bool classify = false;
+      const bool classify = false;
 #endif
 #if defined(MAT_NODE_SHADOW_FILTER_METHODS)
-    if (int(shadow_mode) >= 3) {
-      shadow_sample = eevee_shadow_filter_material(light, is_directional, sd.frag_co.xy, position,
-                                                  geometry_normal, shading_normal, normal_offset,
-                                                  geometry_offset, int(shadow_mode), pcf_radius, max_penumbra,
-                                                  int(stable_shadow_samples), classify,
-                                                  kg.resource_id_get(sd));
-    }
+      if (int(shadow_mode) >= 3) {
+        shadow_sample = eevee_shadow_filter_material(light, is_directional, sd.frag_co.xy, position,
+                                                    geometry_normal, shading_normal, normal_offset,
+                                                    geometry_offset, int(shadow_mode), pcf_radius, max_penumbra,
+                                                    int(stable_shadow_samples), classify,
+                                                    kg.resource_id_get(sd));
+      }
 #endif
-    if (shader_info_shadow_is_builtin(shadow_mode) && pcf_radius >= 0.0f) {
-      shadow_sample = eevee_shadow_node_raytrace(light, is_directional, sd.frag_co.xy,
-                                                 position, geometry_normal, shading_normal,
-                                                 normal_offset, geometry_offset,
-                                                 eevee_uniform_data_get().shadow.ray_count,
-                                                 classify, kg.resource_id_get(sd),
-                                                 min(pcf_radius, 64.0f));
-    }
-    const float self_horizon = light.tilemap_index != LIGHT_NO_SHADOW ? horizon_shadow : 0.0f;
+      if (shader_info_shadow_is_builtin(shadow_mode) && pcf_radius >= 0.0f) {
+        shadow_sample = eevee_shadow_node_raytrace(light, is_directional, sd.frag_co.xy,
+                                                   position, geometry_normal, shading_normal,
+                                                   normal_offset, geometry_offset,
+                                                   eevee_uniform_data_get().shadow.ray_count,
+                                                   classify, kg.resource_id_get(sd),
+                                                   min(pcf_radius, 64.0f));
+      }
 #if defined(SHADOW_CASTER_CLASSIFY)
-    ShaderInfoShadowClassification classification;
-    if (shadow_sample.x >= 0.0f) {
-      classification.visibility = shadow_sample.x;
-      classification.self_shadow = shadow_sample.y;
-      classification.cast_shadow = shadow_sample.z;
-    }
-    else {
-      classification = shader_info_shadow_classified_visibility(kg, sd, light,
-                                                                is_directional,
-                                                                lv.L,
-                                                                position,
-                                                                geometry_normal,
-                                                                shading_normal,
-                                                                normal_offset,
-                                                                geometry_offset,
-                                                                shadow_mode,
-                                                                stable_shadow_samples);
-    }
-    float visibility = classification.visibility;
-    self_shadow_sum += max(classification.self_shadow, self_horizon) * surface_attenuation *
-                       diffuse_weight;
-    cast_shadow_sum += classification.cast_shadow * surface_attenuation * diffuse_weight;
+      ShaderInfoShadowClassification classification;
+      if (shadow_sample.x >= 0.0f) {
+        classification.visibility = shadow_sample.x;
+        classification.self_shadow = shadow_sample.y;
+        classification.cast_shadow = shadow_sample.z;
+      }
+      else {
+        classification = shader_info_shadow_classified_visibility(kg, sd, light,
+                                                                  is_directional,
+                                                                  lv.L,
+                                                                  position,
+                                                                  geometry_normal,
+                                                                  shading_normal,
+                                                                  normal_offset,
+                                                                  geometry_offset,
+                                                                  shadow_mode,
+                                                                  stable_shadow_samples);
+      }
+      visibility_rgb = float3(classification.visibility);
+      self_occ = classification.self_shadow;
+      cast_occ = classification.cast_shadow;
 #else
-    float visibility = shadow_sample.x >= 0.0f ? shadow_sample.x :
-                                          shader_info_shadow_visibility(kg, sd, light,
-                                                                        is_directional,
-                                                                        lv.L,
-                                                                        position,
-                                                                        geometry_normal,
-                                                                        shading_normal,
-                                                                        normal_offset,
-                                                                        geometry_offset,
-                                                                        shadow_mode,
-                                                                        stable_shadow_samples);
+      float visibility = shadow_sample.x >= 0.0f ? shadow_sample.x :
+                                            shader_info_shadow_visibility(kg, sd, light,
+                                                                          is_directional,
+                                                                          lv.L,
+                                                                          position,
+                                                                          geometry_normal,
+                                                                          shading_normal,
+                                                                          normal_offset,
+                                                                          geometry_offset,
+                                                                          shadow_mode,
+                                                                          stable_shadow_samples);
+      visibility_rgb = float3(visibility);
 #endif
-    visibility_sum += visibility * (1.0f - self_horizon) * diffuse_weight;
+    }
+
+    const float3 visible_diffuse = diffuse_contrib * visibility_rgb;
+    const float vis_luma = saturate(shader_info_luminance(visibility_rgb));
+    diffuse_visible_sum += visible_diffuse;
+    visibility_sum += shader_info_luminance(visible_diffuse);
     shadow_weight_sum += diffuse_weight;
+#if defined(SHADOW_CASTER_CLASSIFY)
+    self_shadow_sum += self_occ * diffuse_weight;
+    cast_shadow_sum += cast_occ * diffuse_weight;
+#endif
+
+    fallback_visibility_sum += vis_luma * fallback_weight;
+    fallback_weight_sum += fallback_weight;
+#if defined(SHADOW_CASTER_CLASSIFY)
+    fallback_self_shadow_sum += self_occ * fallback_weight;
+    fallback_cast_shadow_sum += cast_occ * fallback_weight;
+#endif
   }
 }
 
@@ -471,7 +513,7 @@ void node_shader_info(float3 position,
                       float smooth_self_shadow,
                       [[resource_table]] KernelGlobals &kg, ShadingData &sd,
                       out float4 diffuse_shading,
-                      out float shadow,
+                      out float4 shadow,
                       out float4 ambient_lighting,
                       out float half_lambert_factor,
                       out float blinn_phong_factor,
@@ -484,7 +526,8 @@ void node_shader_info(float3 position,
 #  if defined(MAT_DEPTH)
   if (use_hardware_shadow < 0.5f) {
     diffuse_shading = ambient_lighting = float4(0.0f);
-    shadow = self_shadow = cast_shadow = 1.0f;
+    shadow = float4(1.0f);
+    self_shadow = cast_shadow = 1.0f;
     half_lambert_factor = blinn_phong_factor = 0.0f;
     return;
   }
@@ -512,10 +555,15 @@ void node_shader_info(float3 position,
                        0.0f;
 
   float3 diffuse_shading_sum = float3(0.0f);
+  float3 diffuse_visible_sum = float3(0.0f);
   float visibility_sum = 0.0f;
   float self_shadow_sum = 0.0f;
   float cast_shadow_sum = 0.0f;
   float shadow_weight_sum = 0.0f;
+  float fallback_visibility_sum = 0.0f;
+  float fallback_self_shadow_sum = 0.0f;
+  float fallback_cast_shadow_sum = 0.0f;
+  float fallback_weight_sum = 0.0f;
   float half_lambert_sum = 0.0f;
   float blinn_phong_sum = 0.0f;
 
@@ -544,22 +592,44 @@ void node_shader_info(float3 position,
                            use_hardware_shadow,
                            smooth_self_shadow,
                            diffuse_shading_sum,
+                           diffuse_visible_sum,
                            visibility_sum,
                            self_shadow_sum,
                            cast_shadow_sum,
                            shadow_weight_sum,
+                           fallback_visibility_sum,
+                           fallback_self_shadow_sum,
+                           fallback_cast_shadow_sum,
+                           fallback_weight_sum,
                            half_lambert_sum,
                            blinn_phong_sum);
   }
 
   diffuse_shading = float4(diffuse_shading_sum, 1.0f);
-  shadow = (shadow_weight_sum > 1e-8f) ? saturate(visibility_sum / shadow_weight_sum) : 1.0f;
-  self_shadow = (shadow_weight_sum > 1e-8f) ?
-                    1.0f - saturate(self_shadow_sum / shadow_weight_sum) :
-                    1.0f;
-  cast_shadow = (shadow_weight_sum > 1e-8f) ?
-                    1.0f - saturate(cast_shadow_sum / shadow_weight_sum) :
-                    1.0f;
+  float shadow_scalar;
+  if (shadow_weight_sum > 1e-8f) {
+    shadow_scalar = saturate(visibility_sum / shadow_weight_sum);
+    self_shadow = 1.0f - saturate(self_shadow_sum / shadow_weight_sum);
+    cast_shadow = 1.0f - saturate(cast_shadow_sum / shadow_weight_sum);
+  }
+  else if (fallback_weight_sum > 1e-8f) {
+    shadow_scalar = saturate(fallback_visibility_sum / fallback_weight_sum);
+    self_shadow = 1.0f - saturate(fallback_self_shadow_sum / fallback_weight_sum);
+    cast_shadow = 1.0f - saturate(fallback_cast_shadow_sum / fallback_weight_sum);
+  }
+  else {
+    shadow_scalar = 1.0f;
+    self_shadow = 1.0f;
+    cast_shadow = 1.0f;
+  }
+  shadow = float4(
+      (diffuse_shading_sum.r > 1e-8f) ? saturate(diffuse_visible_sum.r / diffuse_shading_sum.r) :
+                                        shadow_scalar,
+      (diffuse_shading_sum.g > 1e-8f) ? saturate(diffuse_visible_sum.g / diffuse_shading_sum.g) :
+                                        shadow_scalar,
+      (diffuse_shading_sum.b > 1e-8f) ? saturate(diffuse_visible_sum.b / diffuse_shading_sum.b) :
+                                        shadow_scalar,
+      1.0f);
 
 #  if defined(CREATE_INFO_eevee_LightprobeRenderData)
   ambient_lighting = shader_info_ambient_lighting(kg, sd,
@@ -572,7 +642,7 @@ void node_shader_info(float3 position,
   blinn_phong_factor = saturate(blinn_phong_sum);
 #else
   diffuse_shading = float4(0.0f);
-  shadow = 1.0f;
+  shadow = float4(1.0f);
   ambient_lighting = float4(0.0f);
   half_lambert_factor = 0.0f;
   blinn_phong_factor = 0.0f;
@@ -595,6 +665,7 @@ void node_shader_info(float3 position,
                       out float self_shadow,
                       out float cast_shadow)
 {
+  float4 shadow_rgba;
   node_shader_info(position,
                    normal_in,
                    exponent,
@@ -609,12 +680,13 @@ void node_shader_info(float3 position,
                    kg,
                    sd,
                    diffuse_shading,
-                   shadow,
+                   shadow_rgba,
                    ambient_lighting,
                    half_lambert_factor,
                    blinn_phong_factor,
                    self_shadow,
                    cast_shadow);
+  shadow = shader_info_luminance(shadow_rgba.rgb);
 }
 
 void node_shader_info(float3 position,

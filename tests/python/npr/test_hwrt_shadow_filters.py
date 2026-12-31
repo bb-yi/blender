@@ -97,34 +97,53 @@ def test_smooth_self_shadow(output, hardware):
     tree.links.new(normal.outputs[0], info.inputs["Normal"])
 
     label = "hwrt" if hardware else "map"
-    assert info.use_smooth_self_shadow
-    on, _ = render_mask(scene, output / f"smooth-self-{label}-on.exr")
-    info.use_smooth_self_shadow = False
+    assert info.use_smooth_self_shadow is False
+
+    # Scenario 1: one front light and one back light. The back light has zero diffuse
+    # contribution, so it must not drag down the lit side regardless of the switch or backend.
     off, _ = render_mask(scene, output / f"smooth-self-{label}-off.exr")
+    info.use_smooth_self_shadow = True
+    on, _ = render_mask(scene, output / f"smooth-self-{label}-on.exr")
     np.testing.assert_array_equal(on[:, :, 2], off[:, :, 2])
     np.testing.assert_allclose(off[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
-    np.testing.assert_allclose(on[32, 32, :3], [0.5, 0.5, 1.0], atol=0.004)
+    np.testing.assert_allclose(on[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
 
+    # Scenario 2: both lights behind the shading normal. Smooth self-shadow shapes Shadow
+    # and Self Shadow only under hardware shadows, leaving shadow-map mode untouched.
+    first.rotation_euler.y = -0.5
+    second.rotation_euler.y = -0.5
+    info.use_smooth_self_shadow = False
+    back_off, _ = render_mask(scene, output / f"smooth-self-back-{label}-off.exr")
     info.use_smooth_self_shadow = True
-    second.data.use_shadow = False
-    unshadowed_light, _ = render_mask(scene, output / f"smooth-self-{label}-no-shadow-light.exr")
-    np.testing.assert_allclose(unshadowed_light[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
-
+    back_on, _ = render_mask(scene, output / f"smooth-self-back-{label}-on.exr")
+    np.testing.assert_array_equal(back_on[:, :, 2], back_off[:, :, 2])
+    np.testing.assert_allclose(back_off[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
     if hardware:
-        # A forward receiver using only Shadow must keep both lights in the denominator,
-        # even if one light's visibility is already fixed by the shading horizon.
+        np.testing.assert_allclose(back_on[32, 32, :3], [0.0, 0.0, 1.0], atol=0.004)
+        first.data.use_shadow = False
+        second.data.use_shadow = False
+        unshadowed_light, _ = render_mask(scene, output / f"smooth-self-{label}-no-shadow-light.exr")
+        np.testing.assert_allclose(unshadowed_light[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
+
+        # A forward receiver using only Shadow must still apply the toggle only under HWRT.
+        first.data.use_shadow = True
+        second.data.use_shadow = True
         receiver.active_material.surface_render_method = "BLENDED"
         info.shadow_mode = "SOFT_FILTERED"
         for name in ("Self Shadow", "Cast Shadow"):
             tree.links.remove(info.outputs[name].links[0])
-        for enabled, expected in ((True, 0.5), (False, 1.0)):
+        for enabled, expected in ((True, 0.0), (False, 1.0)):
             second.data.use_shadow = enabled
+            first.data.use_shadow = enabled
             mask, _ = render_mask(scene, output / f"forward-horizon-{enabled}.exr")
             np.testing.assert_allclose(mask[32, 32, 0], expected, atol=0.004)
+        first.data.use_shadow = True
         second.data.use_shadow = True
         info.use_smooth_self_shadow = False
         mask, _ = render_mask(scene, output / "forward-ignore-horizon.exr")
         np.testing.assert_allclose(mask[32, 32, 0], 1.0, atol=0.004)
+    else:
+        np.testing.assert_allclose(back_on[32, 32, :3], [1.0, 1.0, 1.0], atol=0.004)
 
 
 def test_hardware_soft_terminator(output):

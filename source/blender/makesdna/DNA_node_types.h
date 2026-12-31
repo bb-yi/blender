@@ -906,7 +906,8 @@ enum NodeShaderInfoShadowMode {
 };
 
 enum NodeShaderInfoFlag {
-  SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW = 1 << 0,
+  SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW = 1 << 0, /* Legacy unused bit. */
+  SHD_SHADER_INFO_USE_SMOOTH_SELF_SHADOW = 1 << 1,
 };
 
 enum NodePrincipledNPRDiffuseMapping {

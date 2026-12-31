@@ -45,7 +45,7 @@ static void node_declare(NodeDeclarationBuilder &b)
       .description("Maximum contact-hardening filter radius in world units");
 
   b.add_output<decl::Color>("Diffuse Shading"_ustr);
-  b.add_output<decl::Float>("Shadow"_ustr);
+  b.add_output<decl::Color>("Shadow"_ustr);
   b.add_output<decl::Color>("Ambient Lighting"_ustr);
   b.add_output<decl::Float>("Half-Lambert Factor"_ustr);
   b.add_output<decl::Float>("Blinn-Phong Factor"_ustr);
@@ -97,7 +97,9 @@ static void node_shader_buts(ui::Layout &layout, bContext *context, PointerRNA *
   mode_row.label(RNA_property_ui_name(mode_prop, ptr), ICON_NONE);
   mode_row.context_ptr_set("shader_info_shadow_node", ptr);
   mode_row.menu_fn(mode_label ? mode_label : "", ICON_DOWNARROW_HLT, draw_shadow_mode_menu, nullptr);
-  layout.prop(ptr, "use_smooth_self_shadow", ui::ITEM_R_ICON_NEVER, std::nullopt, ICON_NONE);
+  ui::Layout &smooth_row = layout.row(false);
+  smooth_row.enabled_set(unified_hardware_shadow);
+  smooth_row.prop(ptr, "use_smooth_self_shadow", ui::ITEM_R_ICON_NEVER, std::nullopt, ICON_NONE);
 
   if (shadow_mode == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED ||
       shadow_mode >= SHD_SHADER_INFO_SHADOW_PCF)
@@ -166,7 +168,7 @@ static int node_shader_gpu_shader_info(GPUMaterial *mat,
   const float lightgroup_id_value = float(storage != nullptr ? max_ii(storage->lightgroup_id, 0) : 0);
   const float smooth_self_shadow = float(
       (out[1].hasoutput || out[5].hasoutput) &&
-      (storage == nullptr || !(storage->flag & SHD_SHADER_INFO_DISABLE_SMOOTH_SELF_SHADOW)));
+      (storage != nullptr && (storage->flag & SHD_SHADER_INFO_USE_SMOOTH_SELF_SHADOW)));
   const bool cache_eligible = default_surface && shadow_outputs &&
                               node->custom1 == SHD_SHADER_INFO_SHADOW_SOFT_FILTERED;
   const float cache_eligible_value = cache_eligible ? 1.0f : 0.0f;

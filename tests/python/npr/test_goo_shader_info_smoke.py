@@ -13,6 +13,7 @@ assert node.bl_label == "Shader Info"
 assert [socket.name for socket in node.inputs] == ["World Position", "Normal", "Exponent", "PCF Radius", "Max Penumbra"]
 assert node.shadow_mode == "TEMPORAL"
 assert node.stable_shadow_samples == 8
+assert node.use_smooth_self_shadow is False
 mode_items = node.bl_rna.properties["shadow_mode"].enum_items_static
 assert [(item.identifier, item.value) for item in mode_items if item.identifier] == [
     ("TEMPORAL", 1),
@@ -61,6 +62,7 @@ assert [socket.name for socket in node.outputs] == [
     "Self Shadow",
     "Cast Shadow",
 ]
+assert node.outputs["Shadow"].type == "RGBA"
 
 
 seen_menu_nodes = []

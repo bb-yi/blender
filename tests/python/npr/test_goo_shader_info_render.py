@@ -690,6 +690,168 @@ def assert_blinn_phong_point_gradient_on_plane():
     )
 
 
+def make_shader_info_multiply_material(name, shadow_socket):
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    emission = nodes.new("ShaderNodeEmission")
+    emission.inputs["Strength"].default_value = 1.0
+    shader_info = nodes.new("ShaderNodeShaderInfo")
+    multiply = nodes.new("ShaderNodeMix")
+    multiply.data_type = "RGBA"
+    multiply.blend_type = "MULTIPLY"
+    multiply.clamp_result = False
+    multiply.clamp_factor = True
+    multiply.inputs["Factor"].default_value = 1.0
+
+    links.new(shader_info.outputs["Diffuse Shading"], multiply.inputs["A"])
+    links.new(shader_info.outputs[shadow_socket], multiply.inputs["B"])
+    links.new(multiply.outputs["Result"], emission.inputs["Color"])
+    links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return material
+
+
+def make_white_diffuse_material(name):
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    diffuse.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    links.new(diffuse.outputs["BSDF"], output.inputs["Surface"])
+    return material
+
+
+def assert_multilight_diffuse_energy_shadow_weighting():
+    """Verify multi-light Shadow weights follow actual diffuse irradiance, not shape radiance."""
+    clear_scene()
+    configure_scene()
+    make_camera()
+
+    # Large-radius bright POINT light vs smaller weaker further AREA light.
+    # Old shape_power weighting inverted their weights (~24% vs ~76%).
+    point_data = bpy.data.lights.new("EnergyPoint", type="POINT")
+    point_data.energy = 150.0
+    point_data.shadow_soft_size = 1.0
+    point_data.use_shadow = True
+    point = bpy.data.objects.new("EnergyPoint", point_data)
+    point.location = (-1.5, 0.0, 1.8)
+    bpy.context.scene.collection.objects.link(point)
+
+    area_data = bpy.data.lights.new("EnergyArea", type="AREA")
+    area_data.energy = 35.0
+    area_data.size = 1.0
+    area_data.use_shadow = True
+    area = bpy.data.objects.new("EnergyArea", area_data)
+    area.location = (2.6, 0.0, 1.8)
+    area.rotation_euler = (0.0, -0.78539816339, 0.0)
+    bpy.context.scene.collection.objects.link(area)
+
+    # Block the point light at (0.0, 0.0, 0.0) while leaving the area light unblocked.
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.75, 0.0, 0.9))
+    blocker = bpy.context.active_object
+    blocker.scale = (0.25, 1.5, 0.35)
+
+    si_mat = make_shader_info_multiply_material("MultiLightSI", "Shadow")
+    bsdf_mat = make_white_diffuse_material("MultiLightBSDF")
+    plane = make_plane(si_mat)
+
+    si_pixels, w, h = render_image()
+    si_blocked = sample_world_point(si_pixels, w, h, 0.0, 0.0)
+    si_lit = sample_world_point(si_pixels, w, h, -1.8, 0.0)
+
+    plane.data.materials[0] = bsdf_mat
+    bsdf_pixels, w, h = render_image()
+    bsdf_blocked = sample_world_point(bsdf_pixels, w, h, 0.0, 0.0)
+    bsdf_lit = sample_world_point(bsdf_pixels, w, h, -1.8, 0.0)
+
+    assert bsdf_blocked[0] < bsdf_lit[0] * 0.5, (
+        f"Expected point light to dominate irradiance, got bsdf_blocked={bsdf_blocked} bsdf_lit={bsdf_lit}"
+    )
+    assert max(abs(a - b) for a, b in zip(si_blocked[:3], bsdf_blocked[:3])) < 0.02, (
+        f"Shader Info (Diffuse * Shadow) should match Diffuse BSDF in blocked region, "
+        f"got si={si_blocked} bsdf={bsdf_blocked}"
+    )
+    assert max(abs(a - b) for a, b in zip(si_lit[:3], bsdf_lit[:3])) < 0.02, (
+        f"Shader Info (Diffuse * Shadow) should match Diffuse BSDF in lit region, "
+        f"got si={si_lit} bsdf={bsdf_lit}"
+    )
+
+
+def assert_colored_lights_shadow_color_matches_diffuse_bsdf():
+    """Verify Diffuse Shading * Shadow Color reconstructs colored shadows and avoids green umbra."""
+    clear_scene()
+    configure_scene()
+    make_camera()
+
+    red_data = bpy.data.lights.new("RedPoint", type="POINT")
+    red_data.color = (1.0, 0.1, 0.05)
+    red_data.energy = 80.0
+    red_data.shadow_soft_size = 0.05
+    red_data.use_shadow = True
+    red = bpy.data.objects.new("RedPoint", red_data)
+    red.location = (-2.2, 0.0, 2.2)
+    bpy.context.scene.collection.objects.link(red)
+
+    blue_data = bpy.data.lights.new("BluePoint", type="POINT")
+    blue_data.color = (0.05, 0.3, 1.0)
+    blue_data.energy = 80.0
+    blue_data.shadow_soft_size = 0.05
+    blue_data.use_shadow = True
+    blue = bpy.data.objects.new("BluePoint", blue_data)
+    blue.location = (2.2, 0.0, 2.2)
+    bpy.context.scene.collection.objects.link(blue)
+
+    # Small cube casts red-blocked (blue shadow) at +x and blue-blocked (red shadow) at -x.
+    # Tall/wide blocker around origin yields a dark umbra where both lights are occluded.
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.55))
+    blocker = bpy.context.active_object
+    blocker.scale = (0.8, 1.5, 0.55)
+
+    # Hide blocker from camera rays so (0, 0) reads the ground plane umbra under the cube.
+    blocker.visible_camera = False
+    si_mat = make_shader_info_multiply_material("ColoredSI", "Shadow")
+    sc_mat = make_shader_info_material("ColoredShadowColor", "Shadow")
+    bsdf_mat = make_white_diffuse_material("ColoredBSDF")
+    plane = make_plane(si_mat)
+
+    si_pixels, w, h = render_image()
+    plane.data.materials[0] = bsdf_mat
+    bsdf_pixels, w, h = render_image()
+    plane.data.materials[0] = sc_mat
+    sc_pixels, w, h = render_image()
+
+    # Sample: red-blocked (+1.1, 0), blue-blocked (-1.1, 0), lit (0, 2.4), umbra (0, 0)
+    samples = {
+        "blue_shadow": (1.1, 0.0),
+        "red_shadow": (-1.1, 0.0),
+        "lit": (0.0, 2.4),
+        "umbra": (0.0, 0.0),
+    }
+    for label, (wx, wy) in samples.items():
+        si = sample_world_point(si_pixels, w, h, wx, wy)
+        bsdf = sample_world_point(bsdf_pixels, w, h, wx, wy)
+        assert max(abs(a - b) for a, b in zip(si[:3], bsdf[:3])) < 0.02, (
+            f"Colored shadow mismatch at {label}: si={si} bsdf={bsdf}"
+        )
+
+    blue_shadow = sample_world_point(si_pixels, w, h, 1.1, 0.0)
+    red_shadow = sample_world_point(si_pixels, w, h, -1.1, 0.0)
+    assert blue_shadow[2] > blue_shadow[0] * 3.0, f"Expected blue shadow, got {blue_shadow}"
+    assert red_shadow[0] > red_shadow[2] * 3.0, f"Expected red shadow, got {red_shadow}"
+
+    # Verify umbra Shadow Color falls back to scalar shadow (~0) instead of green (0, 1, 0).
+    sc_umbra = sample_world_point(sc_pixels, w, h, 0.0, 0.0)
+    assert max(sc_umbra[:3]) < 0.05, f"Expected dark neutral Shadow Color in umbra, got {sc_umbra}"
+
+
 assert hasattr(bpy.types, "ShaderNodeShaderInfo"), "ShaderNodeShaderInfo is not registered"
 
 assert_ambient_only_matches_combined_outputs()
@@ -711,6 +873,8 @@ assert_blinn_phong_point_gradient_on_plane()
 assert_shadow_response("Shadow")
 assert_shadow_ignores_light_falloff()
 assert_self_and_cast_shadow_classification()
+assert_multilight_diffuse_energy_shadow_weighting()
+assert_colored_lights_shadow_color_matches_diffuse_bsdf()
 assert_no_light_value("Blinn-Phong Factor")
 assert_no_light_value("Shadow", expected=1.0)
 assert_no_light_value("Half-Lambert Factor")

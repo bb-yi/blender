@@ -4,6 +4,11 @@
 
 #pragma once
 
+float shader_info_luminance(float3 value)
+{
+  return max(dot(value, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+}
+
 #ifndef MAT_PT_SURFACE
 float3 shader_info_decode_hardware_shadow(float4 result)
 {
@@ -12,17 +17,22 @@ float3 shader_info_decode_hardware_shadow(float4 result)
   return float3(visibility, self_shadow, 1.0f - visibility - self_shadow);
 }
 
-float3 shader_info_hardware_shadow_sample(LightData light, float2 frag_co)
+float4 shader_info_hardware_shadow_raw(LightData light, float2 frag_co)
 {
 #if defined(MAT_SHADER_INFO_HARDWARE_SHADOW) && defined(GPU_FRAGMENT_SHADER)
   if (light.hwrt_shadow_layer >= 0 && light.hwrt_shadow_layer < shader_info_hardware_shadow_layers) {
-    float4 result = texelFetch(shader_info_hardware_visibility_tx,
-                               int3(int2(frag_co), light.hwrt_shadow_layer),
-                               0);
-    return shader_info_decode_hardware_shadow(result);
+    return texelFetch(shader_info_hardware_visibility_tx,
+                      int3(int2(frag_co), light.hwrt_shadow_layer),
+                      0);
   }
 #endif
-  return float3(-1.0f);
+  return float4(-1.0f);
+}
+
+float3 shader_info_hardware_shadow_sample(LightData light, float2 frag_co)
+{
+  float4 result = shader_info_hardware_shadow_raw(light, frag_co);
+  return result.x >= 0.0f ? shader_info_decode_hardware_shadow(result) : float3(-1.0f);
 }
 
 float shader_info_hardware_visibility(LightData light, float2 frag_co)
