@@ -5481,6 +5481,7 @@ struct PtHitSurface {
   float3 off_n;
   float3 n;
   float3 hp;
+  float3 geo_hp;
   float eps;
   float3 tan_w;
   float3 bitan_w;
@@ -5571,7 +5572,8 @@ bool pt_decode_hit_surface(PtHit h,
     s.front_face = true;
     s.tan_w = s.w_tan_raw;
     s.bitan_w = cross(s.n, s.tan_w);
-    s.hp = ray_orig + ray_dir * h.t;
+    s.geo_hp = ray_orig + ray_dir * h.t;
+    s.hp = s.geo_hp;
     const float curve_r_local = f16tof32(cs.flags_radius & 0xFFFFu);
     const float inst_scale = max(length(s.inst.o2w_c0.xyz),
                                  max(length(s.inst.o2w_c1.xyz), length(s.inst.o2w_c2.xyz)));
@@ -5654,7 +5656,8 @@ bool pt_decode_hit_surface(PtHit h,
     sn = -sn;
   }
   s.n = s.front_face ? sn : -sn;
-  s.hp = ray_orig + ray_dir * h.t;
+  s.geo_hp = ray_orig + ray_dir * h.t;
+  s.hp = s.geo_hp;
   s.eps = max(1e-4f, h.t * 1e-5f);
 
   int ch_pack = s.mat.tex_indices1.w;
@@ -6545,7 +6548,7 @@ float3 pt_trace_path(float3 orig,
     }
     if (pt_ray_skips_material(ray_mask, s.mat.flags)) {
       if (++alpha_skips < 32u) {
-        orig = s.hp + dir * s.eps;
+        orig = s.geo_hp + dir * s.eps;
         continue;
       }
       break;
@@ -6583,15 +6586,15 @@ float3 pt_trace_path(float3 orig,
       if (++alpha_skips >= 32u) {
         break;
       }
-      orig = s.hp - s.off_n * s.eps;
+      orig = s.geo_hp - s.off_n * s.eps;
       continue;
     }
     if (s.alpha_op < 1.0f && rng.next() >= s.alpha_op) {
-      orig = s.hp + dir * s.eps;
+      orig = s.geo_hp + dir * s.eps;
       continue;
     }
     if (pt_skip_nested_interface(s, interior_list, rejected_hits)) {
-      orig = s.hp - s.off_n * s.eps;
+      orig = s.geo_hp - s.off_n * s.eps;
       continue;
     }
 
@@ -7700,7 +7703,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
       /* Forward draws these layers after PT. Other slots on the mesh may still need peeling. */
       if ((s.mat.flags & PT_MAT_FLAG_FORWARD) != 0u) {
-        a_orig = s.hp + ray_in * s.eps;
+        a_orig = s.geo_hp + ray_in * s.eps;
         continue;
       }
       const bool matches_gbuf = !fg_alpha_override &&
@@ -7718,11 +7721,11 @@ void pt_trace_pixel(uint2 px, uint2 res)
           fg_alpha_hit_sky = true;
           break;
         }
-        a_orig = s.hp + ray_in * s.eps;
+        a_orig = s.geo_hp + ray_in * s.eps;
         continue;
       }
       if (s.alpha_op <= 0.02f) {
-        a_orig = s.hp + ray_in * s.eps;
+        a_orig = s.geo_hp + ray_in * s.eps;
         continue;
       }
       /* Visible primary surface found. Only replace the intact raster G-Buffer
@@ -8048,7 +8051,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           guide_spec_alb = dlss_rr_mode ? float3(0.0f) : psr_thp_prev;
           break;
         }
-        psr_o = ps.hp + ((ps.unlit && !skip_glossy) ? -ps.off_n : psr_d) * ps.eps;
+        psr_o = ps.geo_hp + ((ps.unlit && !skip_glossy) ? -ps.off_n : psr_d) * ps.eps;
         pb--;
         continue;
       }
@@ -8536,7 +8539,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
         }
         const bool skip_material = pt_ray_skips_material(probe_mask, ts.mat.flags);
         if (skip_material || (ts.unlit ? pt_max3(ts.transmittance) > 0.5f : ts.alpha_op < 0.5f)) {
-          probe_o = ts.hp + (ts.unlit && !skip_material ? -ts.off_n : probe_d) * ts.eps;
+          probe_o = ts.geo_hp + (ts.unlit && !skip_material ? -ts.off_n : probe_d) * ts.eps;
           skipped++;
           continue;
         }
@@ -8554,7 +8557,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
           break;
         }
         if (pt_skip_nested_interface(ts, probe_il, probe_rejected)) {
-          probe_o = ts.hp - ts.off_n * ts.eps;
+          probe_o = ts.geo_hp - ts.off_n * ts.eps;
           continue;
         }
         if (ts.trans > 0.25f && ts.rough < 0.12f) {
@@ -10173,11 +10176,11 @@ void pt_sharc_train_pixel(uint2 block_id, uint2 res)
         camera_layer_weight *= s.transmittance;
       }
       if (pt_max3(s.transmittance) < 1.0e-5f || ++alpha_skips >= 32u) break;
-      orig = s.hp - s.off_n * s.eps;
+      orig = s.geo_hp - s.off_n * s.eps;
       continue;
     }
     if (s.alpha_op < 1.0f && rng.next() >= s.alpha_op) {
-      orig = s.hp + dir * s.eps;
+      orig = s.geo_hp + dir * s.eps;
       continue;
     }
     scatter_dist = 0.0f;
