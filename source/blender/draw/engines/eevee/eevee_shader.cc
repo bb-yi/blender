@@ -2671,7 +2671,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
        * therefore agree for this shader, while its ordinary sorted draw stays in place. */
       GPU_material_flag_set(gpumat, GPU_MATFLAG_FORWARD_SHADOW_INDEPENDENT);
     }
-    else {
+    else if (allow_hardware_shadows && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+             GPU_viewport_hardware_raytracing_support())
+    {
       info.compilation_constant(gpu::shader::Type::bool_t, "use_hardware_forward_shadow", true);
       info.define("MAT_FORWARD_RECEIVER_REPLAY");
       /* AOV and procedural queries may have side effects. Never repeat them during collection. */
@@ -4754,8 +4756,13 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
   const bool uses_hardware_shadow_query =
       node_tree_info ? node_tree_info->uses_hardware_shadow_query :
                        material_node_trees_use_hardware_shadow_query(nodetree, npr_tree);
+  const bool forward_shadow_independent =
+      node_tree_info ? node_tree_info->forward_shadow_independent :
+                       material_node_tree_is_forward_shadow_independent(
+                           nodetree, npr_tree, material_output_has_depth_offset(nodetree));
   const bool needs_forward_hardware_shadows =
-      pipeline_type == MAT_PIPE_FORWARD && probe_capture == MAT_PROBE_NONE;
+      pipeline_type == MAT_PIPE_FORWARD && probe_capture == MAT_PROBE_NONE &&
+      !forward_shadow_independent;
   const bool needs_thickness_hardware_shadows =
       blender_mat != nullptr && (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW) != 0 &&
       ELEM(pipeline_type, MAT_PIPE_DEFERRED, MAT_PIPE_FORWARD);

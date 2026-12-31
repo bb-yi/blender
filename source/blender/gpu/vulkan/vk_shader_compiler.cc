@@ -612,16 +612,21 @@ class LargeShaderOptimizeGate {
   std::condition_variable cv_;
   int active_weight_ = 0;
 
+  static int budget_get()
+  {
+    /* Allow 128-384 KB material shaders (weight=2) to scale up to clamp(threads, 4, 24)
+     * workers, and huge >384 KB shaders (weight=3) up to 16 concurrent workers on 24+ thread
+     * CPUs while still bounding spirv-opt memory pressure. */
+    return std::clamp(BLI_system_thread_count(), 4, 24) * 2;
+  }
+
  public:
   void acquire(const int weight)
   {
     if (weight <= 0) {
       return;
     }
-    /* Allow 128-384 KB material shaders (weight=2) to utilize up to clamp(threads, 4, 16)
-     * workers, while huge >384 KB shaders (weight=4) remain capped at half-threads to limit
-     * spirv-opt memory pressure. */
-    const int budget = std::clamp(BLI_system_thread_count(), 4, 16) * 2;
+    const int budget = budget_get();
     const int clamped_weight = std::min(weight, budget);
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&]() { return active_weight_ + clamped_weight <= budget; });
@@ -633,7 +638,7 @@ class LargeShaderOptimizeGate {
     if (weight <= 0) {
       return;
     }
-    const int budget = std::clamp(BLI_system_thread_count(), 4, 16) * 2;
+    const int budget = budget_get();
     const int clamped_weight = std::min(weight, budget);
     {
       std::lock_guard lock(mutex_);
@@ -740,7 +745,7 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
   const bool inject_op_string = !debug_info && ((G.debug & G_DEBUG_GPU_RENDERDOC) != 0);
   const std::string optimized_hash_extra =
       inject_op_string ? (std::string("op_string:") + full_name) :
-                         (std::string("spirv-v2:") + std::string(to_stage_name(stage)));
+                         (std::string("spirv-v3:") + std::string(to_stage_name(stage)));
   const std::string unoptimized_hash_extra = optimized_hash_extra + ":unoptimized-v1";
   const std::string fallback_hash_extra = optimized_hash_extra + ":unoptimized-fallback-v1";
   std::string fallback_sources_hash;
@@ -788,7 +793,7 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
    * transform. */
   const int large_optimize_weight =
       !do_optimize ? 0 :
-                     (shader_module.combined_sources.size() > 384000 ? 4 :
+                     (shader_module.combined_sources.size() > 384000 ? 3 :
                       shader_module.combined_sources.size() > 128000 ? 2 :
                                                                        0);
   const auto compile_glsl = [&](const shaderc::CompileOptions &compile_options,

@@ -13084,6 +13084,15 @@ vec3 glsl_ambient_lighting() { return vec3(0.0); }
     return nodes::node_shader_glsl_function_cc::load_glsl_source(node, r_source, r_error);
   }
 
+  bool node_shader_glsl_function_is_shadow_independent(const bNode& node)
+  {
+    if (!node.is_type("ShaderNodeGLSLFunction"_ustr)) {
+      return true;
+    }
+    const auto parsed = nodes::node_shader_glsl_function_cc::parse_glsl_for_node(node);
+    return parsed.ok && parsed.analysis != nullptr && parsed.analysis->shadow_independent;
+  }
+
   bool node_shader_glsl_function_code_source_ensure(Main& bmain,
                                                     bNode& node,
                                                     bool& r_changed,

@@ -1155,6 +1155,9 @@ struct ExtractedMaterial {
   bool is_unlit = false;
   bool camera_ray_transparent = false;
   bool shadow_ray_transparent = false;
+  bool pure_white_transparent = false;
+  bool pure_emission_only = false;
+  bool shadow_white_transparent_add = false;
   bool diffuse_ray_transparent = false;
   bool glossy_ray_transparent = false;
   bool transmission_ray_transparent = false;
@@ -2326,6 +2329,7 @@ void extract_surface_node(const bNode *node,
     out.emission_tex = image_slot("Color", SOCK_RGBA);
     out.dynamic_emission = (out.surface_channels & PT_SURFACE_EMISSION) != 0;
     out.specular_ior_level = 0.0f;
+    out.pure_emission_only = true;
     out.is_fallback = false;
   }
   else if (node->type_legacy == SH_NODE_BSDF_METALLIC) {
@@ -2377,6 +2381,12 @@ void extract_surface_node(const bNode *node,
     out.alpha = 0.0f;
     out.transmission = 1.0f;
     out.ior = 1.0f;
+    out.pure_white_transparent = out.base_color_resolved &&
+                                 out.base_color_tex.image == nullptr &&
+                                 (out.surface_channels & PT_SURFACE_COLOR) == 0u &&
+                                 out.base_color.x >= 1.0f - 1.0e-4f &&
+                                 out.base_color.y >= 1.0f - 1.0e-4f &&
+                                 out.base_color.z >= 1.0f - 1.0e-4f;
     out.is_fallback = false;
   }
   else if (STREQ(node->idname, "ShaderNodeBsdfTranslucent")) {
@@ -2620,6 +2630,14 @@ void extract_surface_node(const bNode *node,
       }
     }
     if (is_add) {
+      const bool m1_passive = (n1 == nullptr) || m1.pure_emission_only || m1.pure_white_transparent;
+      const bool m2_passive = (n2 == nullptr) || m2.pure_emission_only || m2.pure_white_transparent;
+      if ((n1 != nullptr && m1.pure_white_transparent && m2_passive) ||
+          (n2 != nullptr && m2.pure_white_transparent && m1_passive))
+      {
+        out.pure_white_transparent = true;
+        out.shadow_white_transparent_add = true;
+      }
       out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
       out.emission = m1.emission + m2.emission;
       out.transmission = std::max(m1.transmission, m2.transmission);
@@ -5762,7 +5780,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;
       }
-      if (em.shadow_ray_transparent) {
+      if (em.shadow_ray_transparent ||
+          (em.shadow_white_transparent_add &&
+           (material->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0))
+      {
         mat_flags |= PT_MAT_FLAG_SHADOW_TRANSPARENT_SKIP | PT_MAT_FLAG_TRANSPARENT_SHADOW;
         has_transmissive_or_alpha = true;
         has_transparent_shadows_ = true;

@@ -244,13 +244,18 @@ static bool node_tree_uses_hardware_shadow_query(const bNodeTree &ntree,
     if (node->is_muted()) {
       continue;
     }
+    if (node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+      if (!node_shader_glsl_function_is_shadow_independent(*node)) {
+        return true;
+      }
+      continue;
+    }
     if (ELEM(node->type_legacy,
              SH_NODE_SHADER_INFO,
              SH_NODE_SHADERTORGB,
              SH_NODE_LIGHT_ACCUMULATION,
              SH_NODE_FOREACH_LIGHT_INPUT,
              SH_NODE_FOREACH_LIGHT_OUTPUT,
-             SH_NODE_GLSL_FUNCTION,
              SH_NODE_PRINCIPLED_NPR,
              SH_NODE_CUSTOM_NPR_SURFACE,
              SH_NODE_NPR_SURFACE_DIFFUSION,
@@ -291,6 +296,87 @@ bool material_node_trees_use_hardware_shadow_query(const bNodeTree *nodetree,
     return true;
   }
   return false;
+}
+
+static bool node_tree_is_forward_shadow_independent(const bNodeTree &ntree,
+                                                    Set<const bNodeTree *> &visited,
+                                                    bool &r_has_unlit_closure)
+{
+  if (!visited.add(&ntree)) {
+    return true;
+  }
+  for (const bNode *node = static_cast<const bNode *>(ntree.nodes.first()); node != nullptr;
+       node = node->next)
+  {
+    if (node->is_muted()) {
+      continue;
+    }
+    if (ELEM(node->type_legacy,
+             SH_NODE_SHADER_INFO,
+             SH_NODE_SHADERTORGB,
+             SH_NODE_LIGHT_ACCUMULATION,
+             SH_NODE_FOREACH_LIGHT_INPUT,
+             SH_NODE_FOREACH_LIGHT_OUTPUT,
+             SH_NODE_PRINCIPLED_NPR,
+             SH_NODE_CUSTOM_NPR_SURFACE,
+             SH_NODE_NPR_SURFACE_DIFFUSION,
+             SH_NODE_SHADOW_RAYCAST,
+             SH_NODE_AMBIENT_OCCLUSION,
+             SH_NODE_EEVEE_SPECULAR,
+             SH_NODE_RAYCAST))
+    {
+      return false;
+    }
+    if (node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+      if (!node_shader_glsl_function_is_shadow_independent(*node)) {
+        return false;
+      }
+      continue;
+    }
+    if (ELEM(node->type_legacy, SH_NODE_EMISSION, SH_NODE_BSDF_TRANSPARENT, SH_NODE_HOLDOUT)) {
+      r_has_unlit_closure = true;
+      continue;
+    }
+    if (node->type_legacy == NODE_GROUP) {
+      if (node->id == nullptr ||
+          !node_tree_is_forward_shadow_independent(
+              *reinterpret_cast<const bNodeTree *>(node->id), visited, r_has_unlit_closure))
+      {
+        return false;
+      }
+      continue;
+    }
+    if (!ELEM(node->type_legacy,
+              SH_NODE_ADD_SHADER,
+              SH_NODE_MIX_SHADER,
+              SH_NODE_OUTPUT_MATERIAL,
+              SH_NODE_IMAGE_TO_CLOSURE,
+              NODE_GROUP_INPUT,
+              NODE_GROUP_OUTPUT,
+              NODE_REROUTE,
+              NODE_FRAME))
+    {
+      for (const bNodeSocket &sock : node->outputs) {
+        if (ELEM(sock.type, SOCK_SHADER, SOCK_CLOSURE)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool material_node_tree_is_forward_shadow_independent(const bNodeTree *nodetree,
+                                                      const bNodeTree *npr_tree,
+                                                      const bool has_depth_offset)
+{
+  if (nodetree == nullptr || npr_tree != nullptr || has_depth_offset) {
+    return false;
+  }
+  Set<const bNodeTree *> visited;
+  bool has_unlit_closure = false;
+  return node_tree_is_forward_shadow_independent(*nodetree, visited, has_unlit_closure) &&
+         has_unlit_closure;
 }
 
 /* -------------------------------------------------------------------- */
@@ -632,6 +718,8 @@ const MaterialNodeTreeInfo &MaterialModule::node_tree_info_get(const blender::Ma
                                                                         info.npr_tree);
     info.uses_hardware_shadow_query = material_node_trees_use_hardware_shadow_query(
         material->nodetree, info.npr_tree);
+    info.forward_shadow_independent = material_node_tree_is_forward_shadow_independent(
+        material->nodetree, info.npr_tree, info.has_depth_offset);
     return info;
   });
 }

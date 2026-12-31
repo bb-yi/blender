@@ -112,6 +112,7 @@ void ntreeGPUMaterialNodes(struct bNodeTree *localtree,
 bool node_shader_glsl_function_source_get(const bNode &node,
                                           std::string &r_source,
                                           std::string &r_error);
+bool node_shader_glsl_function_is_shadow_independent(const bNode &node);
 bool node_shader_glsl_function_code_source_ensure(Main &bmain,
                                                   bNode &node,
                                                   bool &r_changed,

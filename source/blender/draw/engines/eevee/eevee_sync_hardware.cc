@@ -528,6 +528,40 @@ static bool shadow_ray_is_known_opaque_node(const bNode &node,
   return false;
 }
 
+static bool shadow_ray_is_white_transparent_no_shadow(const bNodeLink *link,
+                                                      nodes::SocketValueInferencer &inferencer,
+                                                      const int depth = 0)
+{
+  if (link == nullptr || depth > 8 || (link->fromnode->flag & NODE_MUTED) != 0) {
+    return false;
+  }
+  const bNode &node = *link->fromnode;
+  if (node.type_legacy == SH_NODE_BSDF_TRANSPARENT) {
+    const std::optional<float3> color = static_socket_color_value(
+        node.input_by_identifier("Color"_ustr), inferencer);
+    return color.has_value() && color->x >= 1.0f - 1.0e-4f && color->y >= 1.0f - 1.0e-4f &&
+           color->z >= 1.0f - 1.0e-4f;
+  }
+  if (node.type_legacy == SH_NODE_ADD_SHADER) {
+    const auto inputs = node.input_sockets();
+    if (inputs.size() < 2) {
+      return false;
+    }
+    const bNodeLink *l0 = shadow_alpha_input_link(inputs[0]);
+    const bNodeLink *l1 = shadow_alpha_input_link(inputs[1]);
+    auto is_passive = [&](const bNodeLink *l) {
+      return l == nullptr || (l->fromnode->flag & NODE_MUTED) != 0 ||
+             l->fromnode->type_legacy == SH_NODE_EMISSION ||
+             shadow_ray_is_white_transparent_no_shadow(l, inferencer, depth + 1);
+    };
+    return (shadow_ray_is_white_transparent_no_shadow(l0, inferencer, depth + 1) &&
+            is_passive(l1)) ||
+           (shadow_ray_is_white_transparent_no_shadow(l1, inferencer, depth + 1) &&
+            is_passive(l0));
+  }
+  return false;
+}
+
 static HardwareMaterialProxy material_hardware_proxy(const blender::Material *blender_mat,
                                                      const bool allow_linear_shadow_alpha = false)
 {
@@ -573,16 +607,10 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
   }
   if (branch && !(branch->fromnode->flag & NODE_MUTED)) {
     const bNode &node = *branch->fromnode;
-    if (node.type_legacy == SH_NODE_BSDF_TRANSPARENT && alpha_enabled) {
-      const std::optional<float3> color = static_socket_color_value(
-          node.input_by_identifier("Color"_ustr), inferencer);
-      if (color.has_value() && color->x >= 1.0f - 1.0e-4f && color->y >= 1.0f - 1.0e-4f &&
-          color->z >= 1.0f - 1.0e-4f)
-      {
-        proxy.flags |= GPU_HARDWARE_RAYTRACE_NO_SHADOW;
-        proxy.alpha = 0.0f;
-        return proxy;
-      }
+    if (alpha_enabled && shadow_ray_is_white_transparent_no_shadow(branch, inferencer)) {
+      proxy.flags |= GPU_HARDWARE_RAYTRACE_NO_SHADOW;
+      proxy.alpha = 0.0f;
+      return proxy;
     }
     if (branch != surface && shadow_ray_is_known_opaque_node(node, inferencer)) {
       return proxy;

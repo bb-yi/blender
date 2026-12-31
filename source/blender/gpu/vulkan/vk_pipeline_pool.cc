@@ -771,7 +771,7 @@ struct VKPipelineCachePrefixHeader {
 
 /* Dynamic material graphs can accumulate indefinitely across projects. Let Vulkan serialize a
  * valid subset when the cache grows beyond the disk budget. */
-static constexpr size_t pipeline_cache_limit = 256 * 1024 * 1024;
+static constexpr size_t pipeline_cache_limit = 512 * 1024 * 1024;
 
 static std::string pipeline_cache_filepath_get(const char *filename)
 {

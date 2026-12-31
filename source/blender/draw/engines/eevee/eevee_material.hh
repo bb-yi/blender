@@ -63,6 +63,9 @@ bool material_depth_offset_uses_lights(GPUMaterial *gpumat);
 bool material_node_trees_use_outline_control(const bNodeTree *nodetree, const bNodeTree *npr_tree);
 bool material_node_trees_use_hardware_shadow_query(const bNodeTree *nodetree,
                                                    const bNodeTree *npr_tree);
+bool material_node_tree_is_forward_shadow_independent(const bNodeTree *nodetree,
+                                                      const bNodeTree *npr_tree,
+                                                      bool has_depth_offset);
 
 /** Evaluated node-tree properties. Owned by one MaterialModule sync, never shared across frames.
  */
@@ -77,6 +80,7 @@ struct MaterialNodeTreeInfo {
   bool has_tessellation = false;
   bool uses_outline_control = false;
   bool uses_hardware_shadow_query = false;
+  bool forward_shadow_independent = false;
   bool has_depth_offset = false;
   bool has_outline_shell = false;
   bool uses_forward_mesh_surface = false;
