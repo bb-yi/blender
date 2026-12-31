@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "BLI_assert.hh"
@@ -73,6 +74,7 @@ struct NrdState {
 
 /* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
  * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
+static std::mutex g_nrd_states_mutex;
 static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
 static uint64_t g_nrd_use_seq = 0;
 static constexpr size_t kMaxNrdViewports = 8;
@@ -137,7 +139,9 @@ static bool nrd_init_state(NrdState &state,
 
   if (state.initialized) {
     /* 确保 submission_thread_ 和 GPU 上的在途 NRD 节点全部完成后再销毁资源。 */
-    GPU_finish();
+    if (GPU_context_active_get() != nullptr && !device.submission_failed()) {
+      GPU_finish();
+    }
     state.integration.Destroy();
     state.initialized = false;
   }
@@ -180,7 +184,10 @@ static bool nrd_init_state(NrdState &state,
   device_desc.vkInstance = (VKHandle)device.instance_get();
   device_desc.vkPhysicalDevice = (VKHandle)device.physical_device_get();
   device_desc.vkDevice = (VKHandle)device.vk_handle();
-  device_desc.minorVersion = 3;
+  device_desc.minorVersion = uint8_t(
+      std::clamp(int(VK_API_VERSION_MINOR(device.physical_device_properties_get().apiVersion)),
+                 1,
+                 3));
   device_desc.queueFamilies = &queue_family;
   device_desc.queueFamilyNum = 1;
   device_desc.enableNRIValidation = false;
@@ -219,40 +226,47 @@ static NrdState *nrd_acquire_state(VKDevice &device,
                                    bool use_sh,
                                    bool has_shadow)
 {
-  auto &states = *g_nrd_states_heap;
   NrdState *found = nullptr;
-  for (NrdState *s : states) {
-    if (s->key == key) {
-      found = s;
-      break;
-    }
-    if (s->key == nullptr) {
-      found = s;
-    }
-  }
-
-  if (found == nullptr) {
-    if (states.size() < kMaxNrdViewports) {
-      found = new NrdState();
-      states.push_back(found);
-    }
-    else {
-      /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
-      auto lru_it = std::min_element(states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
-        return a->last_used_seq < b->last_used_seq;
-      });
-      found = *lru_it;
-      if (found->initialized) {
-        GPU_finish();
-        found->integration.Destroy();
-        found->initialized = false;
+  bool evict_initialized = false;
+  {
+    std::scoped_lock lock(g_nrd_states_mutex);
+    auto &states = *g_nrd_states_heap;
+    for (NrdState *s : states) {
+      if (s->key == key) {
+        found = s;
+        break;
       }
-      found->has_prev = false;
+      if (s->key == nullptr) {
+        found = s;
+      }
     }
-  }
 
-  found->key = key;
-  found->last_used_seq = ++g_nrd_use_seq;
+    if (found == nullptr) {
+      if (states.size() < kMaxNrdViewports) {
+        found = new NrdState();
+        states.push_back(found);
+      }
+      else {
+        /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
+        auto lru_it = std::min_element(
+            states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
+              return a->last_used_seq < b->last_used_seq;
+            });
+        found = *lru_it;
+        evict_initialized = found->initialized;
+        found->has_prev = false;
+      }
+    }
+    found->key = key;
+    found->last_used_seq = ++g_nrd_use_seq;
+  }
+  if (evict_initialized) {
+    if (GPU_context_active_get() != nullptr && !device.submission_failed()) {
+      GPU_finish();
+    }
+    found->integration.Destroy();
+    found->initialized = false;
+  }
   if (!nrd_init_state(*found, device, width, height, use_sh, has_shadow)) {
     return nullptr;
   }
@@ -546,50 +560,78 @@ void nrd_destroy_viewport(const void *viewport_id)
   if (viewport_id == nullptr) {
     return;
   }
-  auto &states = *g_nrd_states_heap;
-  for (auto it = states.begin(); it != states.end(); ++it) {
-    if ((*it)->key == viewport_id) {
-      NrdState *state = *it;
-      if (state->initialized) {
-        /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
-        GPU_finish();
-        /* Keep at most one idle integration within the existing LRU. Do not pin large
-         * offline renders, or retain any views of the caller's transient images. */
-        constexpr double max_idle_memory_mb = 512.0;
-        if (state->is_still_render &&
-            state->integration.GetTotalMemoryUsageInMb() <= max_idle_memory_mb &&
-            std::none_of(states.begin(), states.end(), [](const NrdState *s) {
-              return s->key == nullptr;
-            }))
-        {
-          state->integration.DestroyCachedDescriptors();
-          state->key = nullptr;
-          state->has_prev = false;
-          state->force_reset = true;
-          state->frame_index = 0;
-          return;
+  bool need_finish = false;
+  {
+    std::scoped_lock lock(g_nrd_states_mutex);
+    auto &states = *g_nrd_states_heap;
+    for (NrdState *s : states) {
+      if (s->key == viewport_id) {
+        if (s->initialized) {
+          if (GPU_context_active_get() == nullptr || VKBackend::get().device.submission_failed()) {
+            s->key = nullptr;
+            return;
+          }
+          need_finish = true;
         }
-        state->integration.Destroy();
+        break;
       }
-      states.erase(it);
-      delete state;
-      return;
     }
   }
+  if (need_finish) {
+    /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令（不持有容器锁）。 */
+    GPU_finish();
+  }
+  NrdState *to_delete = nullptr;
+  {
+    std::scoped_lock lock(g_nrd_states_mutex);
+    auto &states = *g_nrd_states_heap;
+    for (auto it = states.begin(); it != states.end(); ++it) {
+      if ((*it)->key == viewport_id) {
+        NrdState *state = *it;
+        if (state->initialized) {
+          /* Keep at most one idle integration within the existing LRU. Do not pin large
+           * offline renders, or retain any views of the caller's transient images. */
+          constexpr double max_idle_memory_mb = 512.0;
+          if (state->is_still_render &&
+              state->integration.GetTotalMemoryUsageInMb() <= max_idle_memory_mb &&
+              std::none_of(states.begin(), states.end(), [](const NrdState *s) {
+                return s->key == nullptr;
+              }))
+          {
+            state->integration.DestroyCachedDescriptors();
+            state->key = nullptr;
+            state->has_prev = false;
+            state->force_reset = true;
+            state->frame_index = 0;
+            return;
+          }
+          state->integration.Destroy();
+        }
+        states.erase(it);
+        to_delete = state;
+        break;
+      }
+    }
+  }
+  delete to_delete;
 }
 
 void nrd_shutdown()
 {
-  if (g_nrd_states_heap == nullptr || g_nrd_states_heap->empty()) {
-    return;
+  std::vector<NrdState *> to_delete;
+  {
+    std::scoped_lock lock(g_nrd_states_mutex);
+    if (g_nrd_states_heap == nullptr || g_nrd_states_heap->empty()) {
+      return;
+    }
+    to_delete.swap(*g_nrd_states_heap);
   }
-  for (NrdState *state : *g_nrd_states_heap) {
+  for (NrdState *state : to_delete) {
     if (state->initialized) {
       state->integration.Destroy();
     }
     delete state;
   }
-  g_nrd_states_heap->clear();
 }
 
 }  // namespace blender::gpu

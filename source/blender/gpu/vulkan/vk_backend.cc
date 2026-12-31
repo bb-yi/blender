@@ -1005,8 +1005,12 @@ void VKBackend::capabilities_init(VKDevice &device)
   if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
     GCaps.ray_query_support = false;
   }
+  /* PT ray-tracing and compute ray-query pipelines bind 271 combined image samplers per stage
+   * (see vk_rt_pipeline.cc). Gate rt_pipeline_support on those hardware limits. */
+  const bool has_rt_descriptor_budget = limits.maxPerStageDescriptorSampledImages >= 271 &&
+                                        limits.maxPerStageDescriptorSamplers >= 271;
   GCaps.rt_pipeline_support =
-      GCaps.ray_query_support &&
+      GCaps.ray_query_support && has_rt_descriptor_budget &&
       device.supports_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
   GCaps.ser_nv_support =
       GCaps.rt_pipeline_support &&

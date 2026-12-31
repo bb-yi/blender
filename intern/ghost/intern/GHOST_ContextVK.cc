@@ -1487,9 +1487,16 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
   swap_chain_data.present_semaphore = swapchain_image.present_semaphore;
   swap_chain_data.sdr_scale = (hdr_info_) ? hdr_info_->sdr_white_level : 1.0f;
 
+  bool submitted_ok = true;
+  swap_chain_data.submission_succeeded = &submitted_ok;
   device_vk.functions.vkResetFences(vk_device, 1, &submission_frame_data.submission_fence);
   if (swap_buffer_draw_callback_) {
     swap_buffer_draw_callback_(&swap_chain_data, true);
+  }
+  if (!submitted_ok) {
+    acquired_swapchain_image_index_.reset();
+    pending_input_age_ms_ = -1.0;
+    return GHOST_kFailure;
   }
 
   submission_frame_data.submit_time = std::chrono::steady_clock::now();

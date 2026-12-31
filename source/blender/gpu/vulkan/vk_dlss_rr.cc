@@ -133,6 +133,36 @@ struct DlssPayload {
       resp_mask, output;
 };
 
+static void dlss_memory_barrier(const VolkDeviceTable &fn,
+                                VkCommandBuffer cmd,
+                                const VkPipelineStageFlags2 src_s2,
+                                const VkAccessFlags2 src_a2,
+                                const VkPipelineStageFlags2 dst_s2,
+                                const VkAccessFlags2 dst_a2,
+                                const VkPipelineStageFlags src_s1,
+                                const VkAccessFlags src_a1,
+                                const VkPipelineStageFlags dst_s1,
+                                const VkAccessFlags dst_a1)
+{
+  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+    VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = src_s2;
+    barrier.srcAccessMask = src_a2;
+    barrier.dstStageMask = dst_s2;
+    barrier.dstAccessMask = dst_a2;
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    fn.vkCmdPipelineBarrier2(cmd, &dep);
+  }
+  else {
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = src_a1;
+    barrier.dstAccessMask = dst_a1;
+    fn.vkCmdPipelineBarrier(cmd, src_s1, dst_s1, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+  }
+}
+
 /* NGX runs when the graph is recorded, after the caller has queued the composite.
  * Never let a failed invocation present an uninitialized or a previous frame's image.
  * Both resources are RGBA16F in GENERAL layout; the source is already pre-exposed. */
@@ -142,15 +172,16 @@ static void dlss_raw_fallback(VkCommandBuffer cmd, const DlssPayload &p, const c
     fprintf(stderr, "[PT_DENOISE] DLSS_RR failed at %s; presenting current raw image\n", reason);
   }
   const auto &fn = VKBackend::get().device.functions;
-  VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-  barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep.memoryBarrierCount = 1;
-  dep.pMemoryBarriers = &barrier;
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  dlss_memory_barrier(fn,
+                      cmd,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                      VK_ACCESS_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
   VkImageBlit region = {};
   region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.srcOffsets[1] = {p.trace_w, p.trace_h, 1};
@@ -163,11 +194,16 @@ static void dlss_raw_fallback(VkCommandBuffer cmd, const DlssPayload &p, const c
                     1,
                     &region,
                     VK_FILTER_NEAREST);
-  barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-  barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  dlss_memory_barrier(fn,
+                      cmd,
+                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
 static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
@@ -330,17 +366,18 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     params->Set(NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 0);
 
     const VolkDeviceTable &funcs = VKBackend::get().device.functions;
-    VkMemoryBarrier2 pre_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    pre_b.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    pre_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-    pre_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    pre_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
-    VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep_pre.memoryBarrierCount = 1;
-    dep_pre.pMemoryBarriers = &pre_b;
-    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
+    dlss_memory_barrier(funcs,
+                        vk_cmd,
+                        VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
     const NVSDK_NGX_Result evaluation = NVSDK_NGX_VULKAN_EvaluateFeature(
         vk_cmd, st->handle, params, nullptr);
@@ -353,17 +390,19 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
              p->trace_w, p->trace_h, p->out_w, p->out_h);
     }
 
-    VkMemoryBarrier2 post_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    post_b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    post_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-    post_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    post_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-    VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep_post.memoryBarrierCount = 1;
-    dep_post.pMemoryBarriers = &post_b;
-    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
+    dlss_memory_barrier(funcs,
+                        vk_cmd,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT);
   }
   NVSDK_NGX_VULKAN_DestroyParameters(params);
 }

@@ -937,6 +937,8 @@ struct GHOST_VulkanSwapChainData {
   VkFence submission_fence;
   /* Factor to scale SDR content to HDR. */
   float sdr_scale;
+  /** Optional output flag cleared when Vulkan queue submission fails before present. */
+  bool *submission_succeeded = nullptr;
 };
 
 enum GHOST_TVulkanXRModes {

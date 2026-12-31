@@ -107,6 +107,7 @@ struct State {
 
 /* Viewport keys belong to the render thread. Only the submission thread changes a live filter.
  * Resize and destruction drain outstanding users before releasing it. */
+std::mutex g_oidn3_states_mutex;
 std::list<State> states;
 
 struct Frame {
@@ -278,7 +279,32 @@ static void record(VkCommandBuffer cmd, void *data)
   dep.memoryBarrierCount = dep.imageMemoryBarrierCount = 1;
   dep.pMemoryBarriers = &barrier;
   dep.pImageMemoryBarriers = &change;
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+    fn.vkCmdPipelineBarrier2(cmd, &dep);
+  }
+  else {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ib.oldLayout = change.oldLayout;
+    ib.newLayout = change.newLayout;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = change.image;
+    ib.subresourceRange = change.subresourceRange;
+    fn.vkCmdPipelineBarrier(cmd,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0,
+                            1,
+                            &mb,
+                            0,
+                            nullptr,
+                            1,
+                            &ib);
+  }
   VkImageBlit region = {};
   region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   const auto &size = f.state->size;
@@ -292,7 +318,32 @@ static void record(VkCommandBuffer cmd, void *data)
   std::swap(barrier.srcStageMask, barrier.dstStageMask);
   std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
   barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
-  fn.vkCmdPipelineBarrier2(cmd, &dep);
+  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+    fn.vkCmdPipelineBarrier2(cmd, &dep);
+  }
+  else {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.oldLayout = change.oldLayout;
+    ib.newLayout = change.newLayout;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = change.image;
+    ib.subresourceRange = change.subresourceRange;
+    fn.vkCmdPipelineBarrier(cmd,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            0,
+                            1,
+                            &mb,
+                            0,
+                            nullptr,
+                            1,
+                            &ib);
+  }
 }
 }  // namespace
 
@@ -352,20 +403,32 @@ bool oidn3_denoise(const DlssRrInput &input)
                                                     VK_ACCESS_SHADER_READ_BIT),
                              VK_IMAGE_ASPECT_COLOR_BIT, {}});
   }
-  auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
-    return s.key == input.viewport_id;
-  });
-  if (it != states.end() && (it->size != size || (it->failed.load() && input.reset_history))) {
+  bool need_destroy = false;
+  {
+    std::scoped_lock lock(g_oidn3_states_mutex);
+    auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
+      return s.key == input.viewport_id;
+    });
+    if (it != states.end() && (it->size != size || (it->failed.load() && input.reset_history))) {
+      need_destroy = true;
+    }
+  }
+  if (need_destroy) {
     oidn3_destroy_viewport(input.viewport_id);
-    it = states.end();
   }
-  if (it == states.end()) {
-    it = states.emplace(it, input.viewport_id, size);
+  {
+    std::scoped_lock lock(g_oidn3_states_mutex);
+    auto it = std::find_if(states.begin(), states.end(), [&](const State &s) {
+      return s.key == input.viewport_id;
+    });
+    if (it == states.end()) {
+      it = states.emplace(it, input.viewport_id, size);
+    }
+    if (it->failed.load()) {
+      return false;
+    }
+    frame->state = &*it;
   }
-  if (it->failed.load()) {
-    return false;
-  }
-  frame->state = &*it;
   frame->jitter[0] = input.camera_jitter[0];
   frame->jitter[1] = input.camera_jitter[1];
   frame->reset = input.reset_history;
@@ -382,6 +445,7 @@ bool oidn3_denoise(const DlssRrInput &input)
 
 bool oidn3_failed(const void *id)
 {
+  std::scoped_lock lock(g_oidn3_states_mutex);
   for (const State &st : states) {
     if (st.key == id) {
       return st.failed.load();
@@ -392,14 +456,28 @@ bool oidn3_failed(const void *id)
 
 void oidn3_destroy_viewport(const void *id)
 {
+  bool found = false;
+  {
+    std::scoped_lock lock(g_oidn3_states_mutex);
+    for (State &st : states) {
+      if (st.key == id) {
+        if (!GPU_context_active_get()) {
+          st.key = nullptr;
+          return;
+        }
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    return;
+  }
+  GPU_finish();
+  auto &device = VKBackend::get().device;
+  std::scoped_lock lock_states(g_oidn3_states_mutex);
   for (auto it = states.begin(); it != states.end(); ++it) {
     if (it->key == id) {
-      if (!GPU_context_active_get()) {
-        it->key = nullptr;
-        return;
-      }
-      GPU_finish();
-      auto &device = VKBackend::get().device;
       if (device.submission_failed()) {
         it->key = nullptr;
         return;
@@ -413,6 +491,7 @@ void oidn3_destroy_viewport(const void *id)
 
 void oidn3_shutdown()
 {
+  std::scoped_lock lock(g_oidn3_states_mutex);
   states.clear();
   if (g_oidn_device) {
     oidn3_api()->oidnReleaseDevice(g_oidn_device);

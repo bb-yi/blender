@@ -3478,7 +3478,7 @@ bool PathTracingModule::init()
                                     RAYTRACE_EEVEE_METHOD_PATH_TRACING;
 #ifdef WITH_EEVEE_PT_SER
   const bool ray_query_supported = GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-                                   GPU_ray_query_support();
+                                   GPU_ray_query_support() && GPU_max_textures() >= 271;
 #else
   const bool ray_query_supported = false;
 #endif
@@ -10343,7 +10343,8 @@ void PathTracingModule::render(draw::View &view,
       inst_.scene->eevee.pathtracing_feature_initialized ?
           PathTracingEEVEE_DenoiserBackend(inst_.scene->eevee.pathtracing_denoiser_backend) :
           PATHTRACING_EEVEE_DENOISER_AUTO;
-  if (new_session || user_denoiser_pref != history_.prev_user_denoiser_pref) {
+  const bool denoiser_retry = new_session || user_denoiser_pref != history_.prev_user_denoiser_pref;
+  if (denoiser_retry) {
     oidn3_runtime_failed_ = false;
     dlss_rr_runtime_failed_ = false;
     history_.prev_user_denoiser_pref = user_denoiser_pref;
@@ -10840,7 +10841,7 @@ void PathTracingModule::render(draw::View &view,
       dlss_in.out_width = extent.x;
       dlss_in.out_height = extent.y;
       dlss_in.frame_time_delta_ms = frame_dt_ms;
-      dlss_in.reset_history = nrd_input.reset_history;
+      dlss_in.reset_history = nrd_input.reset_history || denoiser_retry;
       if (use_oidn3) {
         const bool oidn_flip = std::getenv("EEVEE_PT_OIDN3_FLIP_JITTER") != nullptr &&
                                std::atoi(std::getenv("EEVEE_PT_OIDN3_FLIP_JITTER")) != 0;
@@ -10849,7 +10850,7 @@ void PathTracingModule::render(draw::View &view,
         dlss_in.camera_jitter[1] = oidn_sign * (-camera_jitter.y * trace_jitter_scale.y);
         dlss_in.auto_exposure = !(seq_active && inst_.scene->eevee.pathtracing_seq_lock_exposure);
         ScopedTelemetrySample oidn_sample(inst_.telemetry, TelemetryStageId::PTDenoiseOIDN3);
-        if (gpu::oidn3_failed(dlss_in.viewport_id)) {
+        if (!dlss_in.reset_history && gpu::oidn3_failed(dlss_in.viewport_id)) {
           oidn3_runtime_failed_ = true;
           invalidate_all_temporal_history();
         }
@@ -10894,7 +10895,7 @@ void PathTracingModule::render(draw::View &view,
         dlss_in.reset_history |= dlss_in.preset != history_.prev_dlss_preset;
         history_.prev_dlss_preset = dlss_in.preset;
         ScopedTelemetrySample dlss_sample(inst_.telemetry, TelemetryStageId::PTDenoiseDLSSRR);
-        if (gpu::dlss_rr_failed(dlss_in.viewport_id)) {
+        if (!dlss_in.reset_history && gpu::dlss_rr_failed(dlss_in.viewport_id)) {
           dlss_rr_runtime_failed_ = true;
           invalidate_all_temporal_history();
         }
