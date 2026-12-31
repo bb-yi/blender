@@ -2395,7 +2395,8 @@ void extract_surface_node(const bNode *node,
     out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.is_translucent = true;
     out.roughness = 1.0f;
-    out.transmission = 0.5f;
+    out.transmission = 1.0f;
+    out.specular_ior_level = 0.0f;
     out.ior = 1.0f;
     out.is_fallback = false;
   }
@@ -5728,7 +5729,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
       if (appearance_only(*material, em, has_ray_surface)) {
         mat_flags |= PT_MAT_FLAG_APPEARANCE_ONLY;
       }
-      if (em.transmission > 0.05f) {
+      if (em.transmission > 0.05f && !em.is_translucent) {
         mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
       }
       const bool alpha_shadow_enabled = (material->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 ||
@@ -9077,7 +9078,7 @@ bool PathTracingModule::can_decouple_coverage() const
   if (has_volumes_ && !inst_.volume.use_raster_volume()) {
     return false;
   }
-  if (!(use_shared_lighting() || use_reconstruction())) {
+  if (!use_shared_lighting()) {
     return false;
   }
   const int2 full_extent = inst_.film.render_extent_get();
@@ -9663,7 +9664,7 @@ void PathTracingModule::render(draw::View &view,
   BLI_assert(!light_upload_pending_);
   ensure_active_mat_textures();
 
-  if (inst_.sampling.is_coverage_reuse_sample() && frame_cache_.valid &&
+  if (can_decouple_coverage() && inst_.sampling.is_coverage_reuse_sample() && frame_cache_.valid &&
       frame_cache_.extent == inst_.render_buffers.extent_get())
   {
     render_coverage_reuse(view, combined_fb, camera_jitter, layer);
@@ -10970,7 +10971,8 @@ void PathTracingModule::render(draw::View &view,
     /* REBLUR and ReSTIR must finish before any reader consumes the camera lighting. */
     const bool component_history = filter_direct ||
                                    (reconstruct && inst_.pipelines.needs_pt_components);
-    const bool capture_frame_cache = inst_.sampling.is_decoupled_coverage_active() &&
+    const bool capture_frame_cache = can_decouple_coverage() &&
+                                     inst_.sampling.is_decoupled_coverage_active() &&
                                      inst_.sampling.is_lighting_sample() &&
                                      !should_discard_film_sample() && denoised && !is_pano &&
                                      (trace_extent == extent);

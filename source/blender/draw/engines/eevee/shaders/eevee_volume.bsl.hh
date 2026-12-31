@@ -879,8 +879,9 @@ void integration_main([[resource_table]] Integrate &srt,
      * `froxel_transmittance` evaluates to 1.0 leading to `froxel_opacity = 0.0 and 0.4 depth.`.
      * (See #65771) To avoid fiddling with numerical values, take the limit of
      * `froxel_step_opacity` as `extinction` approaches zero which is simply `step_len`. */
-    bool3 is_invalid_extinction = equal(extinction, float3(0.0f));
-    froxel_step_opacity = mix(froxel_step_opacity, float3(step_len), is_invalid_extinction);
+    float3 tau = extinction * step_len;
+    bool3 is_small_tau = lessThan(tau, float3(1.0e-4f));
+    froxel_step_opacity = mix(froxel_step_opacity, step_len * (1.0f - 0.5f * tau), is_small_tau);
 
     /* Integrate along the current step segment. */
     froxel_scattering = froxel_scattering * froxel_step_opacity;

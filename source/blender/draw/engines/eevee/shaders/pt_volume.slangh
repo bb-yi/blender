@@ -655,31 +655,28 @@ void pt_integrate_vdb_single_span(uint gi,
             pt_eval_vdb_props(vg, vox, is_primary_ray, ss, sa, em);
             float3 st = ss + sa;
 
+            float3 thp_before = thp;
             if (pt_max3(em) > 1e-5f) {
-              out_inscatter += thp * (em / track_maj);
+              out_inscatter += thp_before * (em / track_maj);
             }
 
-            float st_scalar = pt_max3(st);
-            float p_real = saturate(st_scalar / track_maj);
-            if (!eval_lighting) {
-              /* Pure transmittance mode: unbiased ratio tracking (matches pt_volume_shadow_transmittance_vdb). */
-              thp *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
-            }
-            else if (st_scalar > 1e-6f && rng.next() < p_real) {
-              float3 wp = ro + rd * t_dt;
-              float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
-              if (pt_max3(ss) > 1e-6f) {
-                float3 direct_s = pt_eval_vdb_direct_nee(
-                    wp, rd, g1, g2, g_blend, vg.link_pad.x, vg.link_pad.y != 0u, rng);
-                float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
-                out_inscatter += col_w * (direct_s + ms_rad);
+            if (eval_lighting) {
+              float3 eff_ss = thp_before * ss;
+              float eff_ss_max = pt_max3(eff_ss);
+              if (eff_ss_max > 1e-6f) {
+                float p_scat = saturate(eff_ss_max / track_maj);
+                if (rng.next() < p_scat) {
+                  float3 wp = ro + rd * t_dt;
+                  float3 col_w = eff_ss / max(p_scat * track_maj, 1e-6f);
+                  float3 direct_s = pt_eval_vdb_direct_nee(
+                      wp, rd, g1, g2, g_blend, vg.link_pad.x, vg.link_pad.y != 0u, rng);
+                  float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
+                  out_inscatter += col_w * (direct_s + ms_rad);
+                }
               }
-              thp = float3(0.0f, 0.0f, 0.0f);
-              break;
             }
-            else if (p_real > 0.0f && p_real < 0.999f) {
-              thp *= max(float3(0.0f, 0.0f, 0.0f), (track_maj - st) / max(track_maj - st_scalar, 1e-5f));
-            }
+            thp = thp_before * max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
+            if (pt_max3(thp) <= 1e-4f) break;
           }
         }
       }
@@ -897,34 +894,31 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
           }
 
           float3 st = ss + sa;
+          float3 thp_before = thp;
           if (pt_max3(em) > 1e-5f) {
-            out_inscatter += thp * (em / track_maj);
+            out_inscatter += thp_before * (em / track_maj);
           }
 
-          float st_scalar = pt_max3(st);
-          float p_real = saturate(st_scalar / track_maj);
-          if (!eval_lighting) {
-            /* Pure transmittance mode: unbiased ratio tracking (matches pt_volume_shadow_transmittance_vdb). */
-            thp *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
-          }
-          else if (st_scalar > 1e-6f && rng.next() < p_real) {
-            float3 wp = ro + rd * t_dt;
-            float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
-            if (pt_max3(ss) > 1e-6f) {
-              float g_avg = lerp(dom_phase.x, dom_phase.y, dom_phase.z);
-              VolumeGridRecord dvg_s = volume_grid_buf[dom_gi];
-              float3 direct_s = pt_eval_vdb_direct_nee(
-                  wp, rd, dom_phase.x, dom_phase.y, dom_phase.z,
-                  dvg_s.link_pad.x, dvg_s.link_pad.y != 0u, rng);
-              float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
-              out_inscatter += col_w * (direct_s + ms_rad);
+          if (eval_lighting) {
+            float3 eff_ss = thp_before * ss;
+            float eff_ss_max = pt_max3(eff_ss);
+            if (eff_ss_max > 1e-6f) {
+              float p_scat = saturate(eff_ss_max / track_maj);
+              if (rng.next() < p_scat) {
+                float3 wp = ro + rd * t_dt;
+                float3 col_w = eff_ss / max(p_scat * track_maj, 1e-6f);
+                float g_avg = lerp(dom_phase.x, dom_phase.y, dom_phase.z);
+                VolumeGridRecord dvg_s = volume_grid_buf[dom_gi];
+                float3 direct_s = pt_eval_vdb_direct_nee(
+                    wp, rd, dom_phase.x, dom_phase.y, dom_phase.z,
+                    dvg_s.link_pad.x, dvg_s.link_pad.y != 0u, rng);
+                float3 ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
+                out_inscatter += col_w * (direct_s + ms_rad);
+              }
             }
-            thp = float3(0.0f, 0.0f, 0.0f);
-            break;
           }
-          else if (p_real > 0.0f && p_real < 0.999f) {
-            thp *= max(float3(0.0f, 0.0f, 0.0f), (track_maj - st) / max(track_maj - st_scalar, 1e-5f));
-          }
+          thp = thp_before * max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - st / track_maj);
+          if (pt_max3(thp) <= 1e-4f) break;
         }
       }
     }

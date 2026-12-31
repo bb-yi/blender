@@ -109,7 +109,7 @@ float2 PathTracingModule::trace_jitter_get() const
   double2 offset(0.0), sample;
   uint halton_index = (history_.frame_counter % 64u) + 1u;
   if (!inst_.is_viewport() && inst_.is_image_render &&
-      inst_.sampling.kept_sample_count() >= 8 &&
+      (inst_.sampling.kept_sample_count() >= 8 || inst_.sampling.is_decoupled_coverage_active()) &&
       inst_.sampling.sample_index() > inst_.sampling.discard_count())
   {
     const uint local_sample = uint(inst_.sampling.sample_index() - inst_.sampling.discard_count() - 1);
