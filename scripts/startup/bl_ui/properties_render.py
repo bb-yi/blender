@@ -642,9 +642,12 @@ class RENDER_PT_eevee_pathtracing_sequence(RenderButtonsPanel, Panel):
         layout.active = props.pathtracing_seq_enable
 
         is_unbiased = (props.pathtracing_seq_mode == 'UNBIASED_FINAL')
+        is_fast_1spp = (props.pathtracing_seq_mode == 'FAST_1SPP')
         col = layout.column()
         col.prop(props, "pathtracing_seq_mode")
-        col.prop(props, "pathtracing_seq_samples")
+        row_spp = col.row()
+        row_spp.active = not is_fast_1spp
+        row_spp.prop(props, "pathtracing_seq_samples")
 
         sub = col.column(align=True)
         sub.active = not is_unbiased

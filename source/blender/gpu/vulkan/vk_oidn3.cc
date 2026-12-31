@@ -29,6 +29,7 @@ namespace blender::gpu {
 #ifndef WITH_OIDN3_VULKAN
 DlssRrStatus oidn3_request(bool) { return DlssRrStatus::Unavailable; }
 bool oidn3_denoise(const DlssRrInput &) { return false; }
+bool oidn3_failed(const void *) { return false; }
 void oidn3_destroy_viewport(const void *) {}
 void oidn3_shutdown() {}
 #else
@@ -284,7 +285,7 @@ static void record(VkCommandBuffer cmd, void *data)
   region.srcOffsets[1] = {size[0], size[1], 1};
   region.dstOffsets[1] = {size[2], size[3], 1};
   fn.vkCmdBlitImage(cmd, f.views[0].image, change.newLayout, f.views[7].image,
-                    VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
+                    VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
   std::swap(change.oldLayout, change.newLayout);
   std::swap(change.srcStageMask, change.dstStageMask);
   std::swap(change.srcAccessMask, change.dstAccessMask);
@@ -377,6 +378,16 @@ bool oidn3_denoise(const DlssRrInput &input)
   ci.rt_node.user_data = frame.release();
   context->render_graph().add_node(ci);
   return true;
+}
+
+bool oidn3_failed(const void *id)
+{
+  for (const State &st : states) {
+    if (st.key == id) {
+      return st.failed.load();
+    }
+  }
+  return false;
 }
 
 void oidn3_destroy_viewport(const void *id)

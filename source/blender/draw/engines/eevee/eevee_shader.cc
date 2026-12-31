@@ -960,7 +960,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {
-        PATHTRACING_COMPOSITE, PATHTRACING_GBUF_UNPACK, PATHTRACING_SHARC_RESOLVE};
+        PATHTRACING_COMPOSITE, PATHTRACING_GBUF_UNPACK, PATHTRACING_SHARC_RESOLVE, PATHTRACING_TAA};
     request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -997,6 +997,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        VOLUME_OCCUPANCY_CONVERT,
                                        VOLUME_RESOLVE,
                                        VOLUME_SCATTER,
+                                       VOLUME_SCATTER_FILTER,
                                        VOLUME_SCATTER_WITH_LIGHTS};
     request(VOLUME_EVAL_SHADERS, AS_SPAN(shader_list));
   }
@@ -1440,6 +1441,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_pathtracing_sharc_resolve";
     case PATHTRACING_LIGHT_SHADERS:
       return "eevee_pathtracing_light_shaders";
+    case PATHTRACING_TAA:
+      return "eevee_pathtracing_taa";
     case PATHTRACING_VALIDATION:
       return "eevee_pathtracing_validation";
     case PATHTRACING_WORLD:
@@ -1494,6 +1497,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_npr_local_image";
     case VOLUME_SCATTER:
       return "eevee_volume_scatter";
+    case VOLUME_SCATTER_FILTER:
+      return "eevee_volume_scatter_filter";
     case VOLUME_SCATTER_WITH_LIGHTS:
       return "eevee_volume_scatter_with_lights";
     case VOLUME_SCATTER_WITH_HWRT:

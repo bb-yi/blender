@@ -106,6 +106,9 @@ void VolumeModule::compute_resources_select(const bool use_history)
     integrated_scatter_result_tx_ = capture_integrated_scatter_tx_;
     integrated_transmit_result_tx_ = capture_integrated_transmit_tx_;
   }
+  scatter_integration_tx_ = (use_lights_ && !use_detail_ && scatter_filtered_tx_.is_valid()) ?
+                                scatter_filtered_tx_.gpu_texture() :
+                                scatter_result_tx_;
 
   result.scattering_tx_ = integrated_scatter_result_tx_;
   result.transmittance_tx_ = integrated_transmit_result_tx_;
@@ -172,12 +175,19 @@ bool VolumeModule::use_raster_volume() const
          inst_.pipelines.deferred.has_refraction_layers() ||
          inst_.pipelines.deferred.has_npr_payload() ||
          inst_.pipelines.deferred.has_npr_pass() ||
+         inst_.film.get_data().volume_light_id != -1 ||
          (inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
 }
 
 bool VolumeModule::use_hardware_shadows() const
 {
   return enabled_ && use_lights_ && inst_.raytracing.use_hardware_shadows() && use_raster_volume();
+}
+
+bool VolumeModule::can_reuse_frame_compute() const
+{
+  return enabled_ && frame_compute_valid_ && !use_detail_ && !inst_.camera.is_panoramic() &&
+         inst_.sampling.is_coverage_reuse_sample();
 }
 
 bool VolumeModule::will_enable() const
@@ -195,6 +205,7 @@ bool VolumeModule::will_enable() const
 void VolumeModule::end_sync()
 {
   enabled_ = will_enable();
+  frame_compute_valid_ = false;
   /* Save reset state. */
   viewport_sampling_is_reset_ = inst_.is_viewport() && inst_.sampling.is_reset();
 
@@ -280,6 +291,7 @@ void VolumeModule::end_sync()
     prop_phase_weight_tx_.free();
     scatter_tx_.current().free();
     scatter_tx_.previous().free();
+    scatter_filtered_tx_.free();
     extinction_tx_.current().free();
     extinction_tx_.previous().free();
     integrated_scatter_tx_.free();
@@ -391,6 +403,7 @@ void VolumeModule::end_sync()
       gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
   created |= extinction_tx_.previous().ensure_3d(
       gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
+  scatter_filtered_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, data_.lighting_size, usage);
 
   if (created) {
     valid_history_ = false;
@@ -527,11 +540,19 @@ void VolumeModule::end_sync()
     sync_scatter(detail_scatter_ps_, true);
   }
 
+  scatter_filter_ps_.init();
+  scatter_filter_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_SCATTER_FILTER));
+  scatter_filter_ps_.bind_texture("in_scattering_tx", &scatter_result_tx_);
+  scatter_filter_ps_.bind_texture("in_extinction_tx", &extinction_result_tx_);
+  scatter_filter_ps_.bind_image("out_scattering_img", &scatter_filtered_tx_);
+  scatter_filter_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  scatter_filter_ps_.dispatch(math::divide_ceil(light_size, int3(VOLUME_GROUP_SIZE)));
+
   integration_ps_.init();
   integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
   integration_ps_.bind_resources(inst_.uniform_data);
   integration_ps_.bind_resources(inst_.sampling);
-  integration_ps_.bind_texture("in_scattering_tx", &scatter_result_tx_, history_sampler);
+  integration_ps_.bind_texture("in_scattering_tx", &scatter_integration_tx_, history_sampler);
   integration_ps_.bind_texture("in_extinction_tx", &extinction_result_tx_, history_sampler);
   integration_ps_.bind_texture("medium_scattering_tx", &prop_scattering_tx_, history_sampler);
   integration_ps_.bind_texture("medium_extinction_tx", &prop_extinction_tx_, history_sampler);
@@ -575,7 +596,8 @@ void VolumeModule::restore_sequence_history(draw::Texture &scatter_tx,
                                             const bool is_persp)
 {
   if (!enabled_ || use_detail_ || tex_size != data_.lighting_size ||
-      !scatter_tx.is_valid() || !extinction_tx.is_valid())
+      is_persp != inst_.camera.is_perspective() || !scatter_tx.is_valid() ||
+      !extinction_tx.is_valid())
   {
     return;
   }
@@ -625,6 +647,9 @@ bool VolumeModule::export_sequence_history(std::unique_ptr<draw::Texture> &r_sca
 
 void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_history)
 {
+  if (!use_history) {
+    frame_compute_valid_ = false;
+  }
   compute_resources_select(use_history);
   data_.tex_size = data_.lighting_size;
   data_.inv_tex_size = 1.0f / float3(data_.tex_size);
@@ -687,6 +712,9 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
 
   if (!inst_.is_image_render) {
     data_.hwrt_shadow_samples = 1;
+  }
+  else if (inst_.sampling.is_decoupled_coverage_active()) {
+    data_.hwrt_shadow_samples = 4;
   }
   else if (inst_.path_tracing.sequence_render_active() &&
            inst_.sampling.kept_sample_count() <= 4)
@@ -758,6 +786,12 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
     /* In interactive mode, use exponential average (fixed ratio).
      * For static / render mode use simple average (moving ratio). */
     float history_opacity = history_frame_count_ / (history_frame_count_ + 1.0f);
+    if (seq_volume_history && inst_.sampling.kept_sample_count() > 1 &&
+        !inst_.sampling.is_decoupled_coverage_active())
+    {
+      const float kept = float(std::max<uint64_t>(1, inst_.sampling.kept_sample_count()));
+      history_opacity = powf(history_opacity, 1.0f / kept);
+    }
 
     /* Setting opacity to 0.0 will bypass any sampling of history buffer.
      * Allowing us to skip the 3D texture clear. */
@@ -936,6 +970,9 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
     if (data_.use_diffusion) {
       inst_.manager->submit(diffusion_ps_, main_view);
     }
+    if (use_lights_ && !use_detail_) {
+      inst_.manager->submit(scatter_filter_ps_, main_view);
+    }
   }
   {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumeIntegration);
@@ -955,7 +992,19 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
     data_.history_depth_distribution = data_.depth_distribution;
     data_.history_winmat_stable = data_.winmat_stable;
     valid_history_ = true;
-    history_frame_count_ += 1;
+    const bool seq_vol_first_sample =
+        !(inst_.is_image_render && inst_.path_tracing.sequence_render_active() &&
+          !inst_.path_tracing.sequence_unbiased_final() && !use_detail_ &&
+          !inst_.camera.is_panoramic()) ||
+        (inst_.sampling.sample_index() <= inst_.sampling.discard_count() + 1);
+    if (seq_vol_first_sample) {
+      history_frame_count_ += 1;
+    }
+    if (!use_detail_ && inst_.sampling.is_lighting_sample() &&
+        !inst_.path_tracing.should_discard_film_sample())
+    {
+      frame_compute_valid_ = true;
+    }
   }
 }
 

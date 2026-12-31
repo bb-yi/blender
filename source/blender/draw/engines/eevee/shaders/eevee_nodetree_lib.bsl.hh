@@ -194,25 +194,55 @@ struct ShadingData {
 
   bool closure_reflection_bin;
 
+  /* Pending exact-aggregation slots so order-dependent reservoir competition never splits
+   * identical additive closures (e.g. Glass 2.3 RGB-split Principled BSDFs). */
+  ClosureUndetermined pending_refr;
+  float pending_refr_weight;
+  bool pending_refr_valid;
+
+  ClosureUndetermined pending_refl;
+  float pending_refl_weight;
+  bool pending_refl_valid;
+
   Reservoir<ClosureUndetermined> closure_get(const eevee::PipelineConstants &pipe, uchar i) const
   {
+    Reservoir<ClosureUndetermined> r = closure_bins[0];
     switch (i) {
       case 0:
-        return closure_bins[0];
+        r = closure_bins[0];
+        break;
       case 1:
         if (pipe.closure_bin_count > 1) [[static_branch]] {
-          return closure_bins[1];
+          r = closure_bins[1];
+        }
+        else {
+          assert(false);
         }
         break;
       case 2:
         if (pipe.closure_bin_count > 2) [[static_branch]] {
-          return closure_bins[2];
+          r = closure_bins[2];
+        }
+        else {
+          assert(false);
         }
         break;
+      default:
+        assert(false);
+        break;
     }
-    /* Unreachable. */
-    assert(false);
-    return closure_bins[0];
+    if (pipe.use_refraction) [[static_branch]] {
+      if (i == 0 && pending_refr_valid) {
+        r.add(pending_refr, pending_refr_weight);
+      }
+    }
+    if (pipe.use_reflection && !pipe.use_clearcoat) [[static_branch]] {
+      const uchar refl_bin = uchar(pipe.closure_bin_count - 1);
+      if (i == refl_bin && pending_refl_valid) {
+        r.add(pending_refl, pending_refl_weight);
+      }
+    }
+    return r;
   }
 
   ClosureUndetermined closure_get_resolved(const eevee::PipelineConstants &pipe,
@@ -393,6 +423,12 @@ void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_ran
   sd.volume_absorption = float3(0.0f);
   sd.holdout = 0.0f;
   sd.closure_reflection_bin = true;
+  sd.pending_refr = ClosureUndetermined{};
+  sd.pending_refr_weight = 0.0f;
+  sd.pending_refr_valid = false;
+  sd.pending_refl = ClosureUndetermined{};
+  sd.pending_refl_weight = 0.0f;
+  sd.pending_refl_valid = false;
 
   if (kg.pipe.use_lighting_nodes) [[static_branch]] {
     sd.light_accum = LightAccumulation{};
@@ -450,16 +486,16 @@ float3 bake_color_resolve(const ShadingData &sd)
 #endif
 
 
-void closure_select(ShadingData &sd,
-                    Reservoir<ClosureUndetermined> &reservoir,
-                    ClosureUndetermined candidate)
+bool closure_prepare_candidate(ShadingData &sd,
+                               ClosureUndetermined &candidate,
+                               float &sampling_weight)
 {
   if (sd.npr_diffusion_weight <= 0.0f) {
-    return;
+    return false;
   }
   candidate.color *= sd.npr_diffusion_weight;
   candidate.npr.additive *= sd.npr_diffusion_weight;
-  float sampling_weight = candidate.weight();
+  sampling_weight = candidate.weight();
 #if defined(MAT_NPR_SURFACE_DIFFUSION) && !defined(MAT_CAPTURE) && !defined(MAT_BAKE_COLOR)
   candidate.npr.diffusion = sd.npr_diffusion;
   if (candidate.npr.diffusion.w > 0.0f && reduce_max(candidate.npr.diffusion.xyz) > 0.0f) {
@@ -467,6 +503,95 @@ void closure_select(ShadingData &sd,
     sampling_weight = max(sampling_weight, sd.npr_diffusion_weight);
   }
 #endif
+  return sampling_weight >= 1e-6f;
+}
+
+bool closure_can_aggregate(ClosureUndetermined cl)
+{
+  if (cl.npr.enabled || closure_npr_policy_enabled(cl.npr.light_policy) ||
+      abs(cl.npr.indirect_weight - 1.0f) > 1e-4f)
+  {
+    return false;
+  }
+#if defined(MAT_NPR_SURFACE_DIFFUSION) && !defined(MAT_CAPTURE) && !defined(MAT_BAKE_COLOR)
+  if (cl.npr.diffusion.w > 0.0f) {
+    return false;
+  }
+#endif
+  if (reduce_min(cl.color) < -1e-6f) {
+    return false;
+  }
+  return abs(cl.data.z) <= 1e-4f && abs(cl.data.w) <= 1e-4f;
+}
+
+bool closure_is_equivalent(ClosureUndetermined a, ClosureUndetermined b)
+{
+  if (a.type != b.type || dot(a.N, b.N) <= 0.9999f || abs(a.data.x - b.data.x) > 1e-4f) {
+    return false;
+  }
+  if (a.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID && abs(a.data.y - b.data.y) > 1e-4f) {
+    return false;
+  }
+  return true;
+}
+
+bool closure_has_higher_agg_priority(ClosureUndetermined cand, ClosureUndetermined cur)
+{
+  if (cand.data.x + 1e-4f < cur.data.x) {
+    return true;
+  }
+  if (abs(cand.data.x - cur.data.x) <= 1e-4f &&
+      cand.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID &&
+      cur.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID && cand.data.y + 1e-4f < cur.data.y)
+  {
+    return true;
+  }
+  return false;
+}
+
+void closure_select(ShadingData &sd,
+                    Reservoir<ClosureUndetermined> &reservoir,
+                    ClosureUndetermined candidate)
+{
+  float sampling_weight = 0.0f;
+  if (!closure_prepare_candidate(sd, candidate, sampling_weight)) {
+    return;
+  }
+  reservoir.add(candidate, sampling_weight);
+}
+
+void closure_select_aggregated(ShadingData &sd,
+                               Reservoir<ClosureUndetermined> &reservoir,
+                               ClosureUndetermined &pending,
+                               float &pending_weight,
+                               bool &pending_valid,
+                               ClosureUndetermined candidate)
+{
+  float sampling_weight = 0.0f;
+  if (!closure_prepare_candidate(sd, candidate, sampling_weight)) {
+    return;
+  }
+  if (!closure_can_aggregate(candidate)) {
+    reservoir.add(candidate, sampling_weight);
+    return;
+  }
+  if (!pending_valid) {
+    pending = candidate;
+    pending_weight = sampling_weight;
+    pending_valid = true;
+    return;
+  }
+  if (closure_is_equivalent(pending, candidate)) {
+    pending.color += candidate.color;
+    pending_weight += sampling_weight;
+    return;
+  }
+  if (closure_has_higher_agg_priority(candidate, pending)) {
+    reservoir.add(pending, pending_weight);
+    pending = candidate;
+    pending_weight = sampling_weight;
+    return;
+  }
   reservoir.add(candidate, sampling_weight);
 }
 
@@ -524,15 +649,18 @@ void closure_select_reflection(KernelGlobals &kg, ShadingData &sd, ClosureUndete
     else {
       if (kg.pipe.closure_bin_count == 1) [[static_branch]] {
         /* Only one reflection closure is present in the whole tree. */
-        closure_select(sd, sd.closure_bins[0], cl);
+        closure_select_aggregated(
+            sd, sd.closure_bins[0], sd.pending_refl, sd.pending_refl_weight, sd.pending_refl_valid, cl);
       }
       else if (kg.pipe.closure_bin_count == 2) [[static_branch]] {
         /* Only one reflection and one other closure. */
-        closure_select(sd, sd.closure_bins[1], cl);
+        closure_select_aggregated(
+            sd, sd.closure_bins[1], sd.pending_refl, sd.pending_refl_weight, sd.pending_refl_valid, cl);
       }
       else if (kg.pipe.closure_bin_count == 3) [[static_branch]] {
         /* Only one reflection and two other closures. */
-        closure_select(sd, sd.closure_bins[2], cl);
+        closure_select_aggregated(
+            sd, sd.closure_bins[2], sd.pending_refl, sd.pending_refl_weight, sd.pending_refl_valid, cl);
       }
     }
   }
@@ -913,7 +1041,8 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refra
     cl.data.r = refraction.roughness;
     cl.data.g = refraction.ior;
     /* Transmission Closures are always in first bin. */
-    closure_select(sd, sd.closure_bins[0], cl);
+    closure_select_aggregated(
+        sd, sd.closure_bins[0], sd.pending_refr, sd.pending_refr_weight, sd.pending_refr_valid, cl);
   }
   return Closure(0);
 }
@@ -925,7 +1054,8 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction r
     closure_base_copy(cl, refraction);
     cl.data.r = refraction.roughness;
     /* Transmission Closures are always in first bin. */
-    closure_select(sd, sd.closure_bins[0], cl);
+    closure_select_aggregated(
+        sd, sd.closure_bins[0], sd.pending_refr, sd.pending_refr_weight, sd.pending_refr_valid, cl);
   }
   return Closure(0);
 }

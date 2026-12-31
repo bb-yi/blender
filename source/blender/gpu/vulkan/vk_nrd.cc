@@ -75,7 +75,7 @@ struct NrdState {
  * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
 static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
 static uint64_t g_nrd_use_seq = 0;
-static constexpr size_t kMaxNrdViewports = 4;
+static constexpr size_t kMaxNrdViewports = 8;
 
 static nrd::Resource nrd_resource(Texture *texture, bool read_only)
 {

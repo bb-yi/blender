@@ -61,6 +61,8 @@ void DepthOfField::init()
   /* Reminder: These are parameters not interpolated by motion blur. */
   int sce_flag = sce_eevee.flag;
   const bool pt_physical_dof = !inst_.is_viewport() && inst_.path_tracing.enabled() &&
+                               sce_eevee.pathtracing_preset ==
+                                   PATHTRACING_EEVEE_PRESET_REFERENCE &&
                                sce_eevee.pathtracing_cycles_alignment != 0 &&
                                inst_.sampling.dof_ring_count_get() > 0 &&
                                inst_.sampling.kept_sample_count() >= 4;
@@ -131,6 +133,8 @@ void DepthOfField::sync()
   const bool has_world_gbuffer = inst_.pipelines.deferred.has_world_surface() ||
                                  inst_.pipelines.background.has_surface_sky();
   const bool pt_physical_dof = !inst_.is_viewport() && inst_.path_tracing.enabled() &&
+                               inst_.scene->eevee.pathtracing_preset ==
+                                   PATHTRACING_EEVEE_PRESET_REFERENCE &&
                                inst_.scene->eevee.pathtracing_cycles_alignment != 0 &&
                                !camera.is_panoramic() && !has_world_gbuffer &&
                                inst_.sampling.dof_ring_count_get() > 0 &&

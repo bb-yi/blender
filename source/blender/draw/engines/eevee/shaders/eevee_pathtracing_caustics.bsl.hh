@@ -14,6 +14,7 @@
 #include "eevee_bxdf_types.bsl.hh"
 #include "eevee_pathtracing_light_lib.bsl.hh"
 #include "eevee_pathtracing_shared.hh"
+#include "eevee_reverse_z_lib.bsl.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 
 namespace eevee::pathtracing {
@@ -25,6 +26,7 @@ struct CausticResources {
   [[storage(2, read)]] const MaterialRecord (&material_buf)[];
   [[storage(3, read)]] const LightRecord (&light_buf)[];
   [[storage(4, read_write)]] uint4 (&out_caustic_buf)[];
+  [[sampler(0)]] const sampler2D in_depth_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
 };
 
@@ -647,9 +649,10 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     return;
   }
 
-  const float z_v = abs(cp.w);
-  const float pw = (2.0f * z_v) / max(res.x * srt.pathtracing_data.curr_view_to_clip[0][0], 1e-5f);
-  const float ph = (2.0f * z_v) / max(res.y * srt.pathtracing_data.curr_view_to_clip[1][1], 1e-5f);
+  const float z_proj = abs(cp.w);
+  const float z_view = abs(vp.z);
+  const float pw = (2.0f * z_proj) / max(res.x * srt.pathtracing_data.curr_view_to_clip[0][0], 1e-5f);
+  const float ph = (2.0f * z_proj) / max(res.y * srt.pathtracing_data.curr_view_to_clip[1][1], 1e-5f);
   const float surf_area = (pw * ph) / max(abs(dot(n_caustic, to_cam)), 0.25f);
   float3 irrad = throughput / max(surf_area, 1e-6f);
   const float ilum = c_luma(irrad);
@@ -657,13 +660,28 @@ float c_eval_light_weight(const LightRecord l, float3 bcenter, float bradius, fl
     irrad *= (photon_clamp / ilum);
   }
 
-  const float2 fpix = uv * res;
+  const int2 depth_res = textureSize(srt.in_depth_tx, 0);
+  const float2 trace_jitter =
+      srt.pathtracing_data.curr_jitter * (res / max(float2(depth_res), float2(1.0f)));
+  const float2 fpix = uv * res + trace_jitter;
   const int2 center_p = int2(floor(fpix));
   const float k_w[5] = {0.1f, 0.2f, 0.4f, 0.2f, 0.1f};
   for (int dy = -2; dy <= 2; dy++) {
     for (int dx = -2; dx <= 2; dx++) {
       const int2 tp = center_p + int2(dx, dy);
       if (tp.x < 0 || tp.y < 0 || tp.x >= int(res.x) || tp.y >= int(res.y)) {
+        continue;
+      }
+      const int2 dpx = clamp(
+          int2((float2(tp) + 0.5f) / res * float2(depth_res)), int2(0), depth_res - 1);
+      const float raw_d = reverse_z::read(texelFetch(srt.in_depth_tx, dpx, 0).r);
+      if (raw_d >= 1.0f) {
+        continue;
+      }
+      const float2 duv = (float2(dpx) + 0.5f) / float2(depth_res);
+      const float3 d_wp = view.point_screen_to_world(float3(duv, raw_d));
+      const float recv_z = abs((srt.pathtracing_data.curr_world_to_view * float4(d_wp, 1.0f)).z);
+      if (abs(recv_z - z_view) > 0.08f * max(z_view, 0.1f)) {
         continue;
       }
       const float w = k_w[dx + 2] * k_w[dy + 2];

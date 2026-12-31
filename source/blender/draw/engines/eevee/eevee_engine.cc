@@ -157,8 +157,7 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
         std::vector<PersistentRenderInstance> &slots = it->second;
         for (auto slot_it = slots.begin(); slot_it != slots.end();) {
           const bool session_matches = slot_it->sequence_id == render->animation_sequence_id &&
-                                       slot_it->scene_uid == scene_uid &&
-                                       slot_it->view_layer_name == vl_name;
+                                       slot_it->scene_uid == scene_uid;
           if (!session_matches) {
             if (slot_it->instance) {
               stale_instances.push_back(std::move(slot_it->instance));
@@ -166,7 +165,7 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
             slot_it = slots.erase(slot_it);
             continue;
           }
-          if (slot_it->view_name == v_name) {
+          if (slot_it->view_layer_name == vl_name && slot_it->view_name == v_name) {
             if (slot_it->instance != nullptr && slot_it->size == out_size &&
                 rect_equal(slot_it->rect, rect))
             {

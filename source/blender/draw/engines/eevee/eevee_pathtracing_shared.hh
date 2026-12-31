@@ -145,7 +145,11 @@
 /* Bits 13..14 live in eevee_pathtracing_ray_flags.h. */
 #define PT_DATA_FLAG2_DIRECT_RECONSTRUCT (1u << 15u)
 #define PT_DATA_FLAG2_NRD_SH (1u << 16u)
+#define PT_DATA_FLAG2_DISABLE_DIFFUSE (1u << 17u)
 #define PT_DATA_FLAG2_OIDN3_MODE (1u << 18u)
+#define PT_DATA_FLAG2_DISABLE_SPECULAR (1u << 19u)
+#define PT_DATA_FLAG2_RIGID_MV (1u << 22u)
+#define PT_DATA_FLAG2_COVERAGE_REUSE (1u << 23u)
 
 /* Shared REBLUR hit-distance normalization constants (keep synced with vk_nrd.cc). */
 #define PT_NRD_HITDIST_A 3.0f

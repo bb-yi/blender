@@ -1408,6 +1408,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   double start_time = BLI_time_now_seconds();
   while (!sampling.finished()) {
     if (RE_engine_test_break(engine)) {
+      motion_blur.restore_time();
       telemetry.reset();
       return false;
     }
@@ -1421,12 +1422,14 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
     if (RE_engine_test_break(engine)) {
       samples_in_flight->end_work();
+      motion_blur.restore_time();
       telemetry.reset();
       return false;
     }
 
     if (!raytracing.hardware_shadow_error().empty()) {
       samples_in_flight->end_work();
+      motion_blur.restore_time();
       const char *error = raytracing.hardware_shadow_error().c_str();
       RE_engine_report(engine, RPT_ERROR, error);
       RE_engine_set_error_message(engine, error);
@@ -1436,6 +1439,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
     if (sampling.sample_index() == sample_before) {
       samples_in_flight->end_work();
+      motion_blur.restore_time();
       telemetry.reset();
       if (!info_.empty()) {
         RE_engine_set_error_message(engine, info_.c_str());
@@ -1511,6 +1515,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 #endif
   }
 
+  motion_blur.restore_time();
   this->film.cryptomatte_sort();
 
   if (!RE_engine_test_break(engine)) {

@@ -1322,7 +1322,10 @@ void Film::update_sample_table()
     data_.samples_weight_total = 1.0f;
     data_.samples_len = 1;
   }
-  else if (use_trace_jitter(inst_)) {
+  else if (use_trace_jitter(inst_) &&
+           (inst_.is_viewport() || inst_.sampling.kept_sample_count() < 4 ||
+            inst_.path_tracing.realtime_1spp() || data_.filter_radius < 0.01f))
+  {
     const float2 offset = data_.subpixel_offset;
     const int2 base = int2(math::floor(offset));
     const float2 f = offset - float2(base);
@@ -1376,6 +1379,22 @@ void Film::update_sample_table()
     if (closest_index != 0) {
       std::swap(data_.samples[closest_index], data_.samples[0]);
     }
+    /* Guard against tiny filter_radius (e.g. 0.1 with RGSS4 offsets at 0.395 px) leaving zero
+     * taps inside the disk, which would zero out Combined and divide by zero in other passes. */
+    if (data_.samples_len == 0 || data_.samples_weight_total <= 1e-8f) {
+      const float2 offset = data_.subpixel_offset;
+      const int2 base = int2(math::floor(offset));
+      const float2 f = offset - float2(base);
+      for (int i = 0; i < 4; i++) {
+        FilmSample &sample = data_.samples[i];
+        sample.texel = base + int2(i & 1, i >> 1);
+        sample.weight = ((i & 1) ? f.x : 1.0f - f.x) * ((i & 2) ? f.y : 1.0f - f.y);
+      }
+      const int nearest = int(f.x > 0.5f) + 2 * int(f.y > 0.5f);
+      std::swap(data_.samples[0], data_.samples[nearest]);
+      data_.samples_weight_total = 1.0f;
+      data_.samples_len = 4;
+    }
     /* Avoid querying a different shader specialization for this case.
      * This can happen with the default settings. */
     if (data_.samples_len <= 9) {
@@ -1406,6 +1425,12 @@ void Film::update_sample_table()
       sample.weight = film_filter_weight(data_.filter_radius, distance_sqr);
       data_.samples_weight_total += sample.weight;
       i++;
+    }
+    if (data_.samples_weight_total <= 1e-8f) {
+      data_.samples[0].texel = int2(math::round(data_.subpixel_offset));
+      data_.samples[0].weight = 1.0f;
+      data_.samples_weight_total = 1.0f;
+      data_.samples_len = 1;
     }
   }
 
@@ -1481,7 +1506,9 @@ void Film::accumulate(View &view,
    * and never disable valid viewport temporal reprojection. */
   const bool is_debug = inst_.path_tracing.debug_view_active() ||
                         inst_.path_tracing.validation_overlay_active();
-  const bool is_first_kept = inst_.path_tracing.is_first_kept_sequence_sample();
+  const bool is_first_kept = inst_.path_tracing.is_first_kept_sequence_sample() &&
+                             (!inst_.camera.is_panoramic() ||
+                              inst_.path_tracing.is_first_panoramic_face());
   const FilmAccumulationMode mode = is_debug ? FILM_ACCUM_CURRENT_SAMPLE : accumulation_mode_;
   const bool is_current_only = (mode == FILM_ACCUM_CURRENT_SAMPLE);
   const bool reset_static_on_cam_move =

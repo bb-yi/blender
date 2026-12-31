@@ -55,10 +55,10 @@ struct SharcResolveResources {
   const uint accum_samples = srt.sharc_buf[idx].accum_samples;
   const uint accum_dir_w = srt.sharc_buf[idx].accum_dir_w;
   const bool has_new_data = (accum_samples > 0u) || (accum_dir_w > 0u);
-  /* 1-based monotonic frame stamp (0 reserved for uninitialized/newly-claimed slots). */
-  const uint frame_stamp = (srt.pathtracing_data.sample_index == 0xFFFFFFFFu) ?
+  /* 1-based monotonic train-iteration stamp (0 reserved for uninitialized/newly-claimed slots). */
+  const uint frame_stamp = (srt.pathtracing_data.reuse_params.x == 0xFFFFFFFFu) ?
                                1u :
-                               (srt.pathtracing_data.sample_index + 1u);
+                               (srt.pathtracing_data.reuse_params.x + 1u);
 
   /* Lazy expiry for untouched occupied slots: zero writes while still within the 90-frame TTL.
    * guiding_vmf direction/concentration (s/len(s) and len(s)/w) are invariant to scalar decay,

@@ -174,7 +174,8 @@ class PTVolumeSubsystem {
                                     const float4x4 &prev_object_to_world,
                                     const VolumeShaderMeta &shader_meta,
                                     RawVoxelGridCPU &out_cpu,
-                                    VolumeGridRecord &out_rec);
+                                    VolumeGridRecord &out_rec,
+                                    float scene_fps = 24.0f);
 
   /* 将 OB_MESH 上带有程序化节点 (TexNoise / ColorRamp / MapRange / Math) 的体积材质体素化 */
   static bool extract_procedural_volume_grid(const bNode *volume_node,

@@ -37,12 +37,14 @@ enum class DlssRrStatus { Pending, Ready, Unavailable };
 /** Start or poll device initialization. Only final renders may wait for completion. */
 DlssRrStatus dlss_rr_request(bool wait);
 bool dlss_rr_denoise(const DlssRrInput &input);
+bool dlss_rr_failed(const void *viewport_id);
 void dlss_rr_destroy_viewport(const void *viewport_id);
 void dlss_rr_shutdown();
 
 /** Experimental temporal reconstruction with the same guide layout as RR. */
 DlssRrStatus oidn3_request(bool wait);
 bool oidn3_denoise(const DlssRrInput &input);
+bool oidn3_failed(const void *viewport_id);
 void oidn3_destroy_viewport(const void *viewport_id);
 void oidn3_shutdown();
 

@@ -22,6 +22,17 @@ class Instance;
 
 using SamplingDataBuf = draw::StorageBuffer<SamplingData>;
 
+struct RenderSamplingPlan {
+  int shutter_steps = 1;
+  int coverage_samples = 1;
+  int lighting_evaluations = 1;
+  int paths_per_evaluation = 1;
+  int warmup_iterations = 0;
+  int discarded_iterations = 0;
+  bool decoupled_coverage = false;
+  bool physical_lens = false;
+};
+
 class Sampling {
  private:
   Instance &inst_;
@@ -50,6 +61,7 @@ class Sampling {
   uint64_t dof_sample_count_ = 1;
   /** Motion blur steps. */
   uint64_t motion_blur_steps_ = 1;
+  RenderSamplingPlan plan_;
   /** Automatic offline PT sub-samples per denoised Film frame (1 when unused). */
   int auto_pt_spp_ = 1;
   /** Original sample count saved before auto_pt_spp_ halving (restored if AUTO falls back to NRD). */
@@ -119,6 +131,7 @@ class Sampling {
     for (int steps = sequence ? 2 : 8; steps > 1; steps--) {
       if (sample_count_ >= steps * samples_per_step && sample_count_ % (steps * lens_period) == 0) {
         motion_blur_steps_ = steps;
+        plan_.shutter_steps = steps;
         if (sequence && dof_ring_count_ > 0) {
           dof_sample_count_ = samples_per_shutter_step();
           dof_ring_count_ = sampling_web_ring_count_get(dof_web_density_, dof_sample_count_);
@@ -139,6 +152,11 @@ class Sampling {
     return motion_blur_steps_ > 1;
   }
 
+  int motion_blur_steps_get() const
+  {
+    return int(motion_blur_steps_);
+  }
+
   int auto_pt_spp() const
   {
     return auto_pt_spp_;
@@ -157,6 +175,38 @@ class Sampling {
   uint64_t kept_sample_count() const
   {
     return sample_count_;
+  }
+
+  const RenderSamplingPlan &plan() const
+  {
+    return plan_;
+  }
+
+  bool is_decoupled_coverage_active() const
+  {
+    return plan_.decoupled_coverage;
+  }
+
+  bool is_lighting_sample() const
+  {
+    if (!plan_.decoupled_coverage || sample_ == 0 || sample_ <= discard_count_) {
+      return true;
+    }
+    const uint64_t kept_idx = sample_ - discard_count_ - 1;
+    return (kept_idx % samples_per_shutter_step()) == 0;
+  }
+
+  bool is_coverage_reuse_sample() const
+  {
+    return plan_.decoupled_coverage && !is_lighting_sample();
+  }
+
+  uint64_t current_coverage_index() const
+  {
+    if (sample_ <= discard_count_) {
+      return 0;
+    }
+    return (sample_ - discard_count_ - 1) % samples_per_shutter_step();
   }
 
   /* Viewport Only: true if an update happened in the scene and accumulation needs reset. */

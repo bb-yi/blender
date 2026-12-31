@@ -429,10 +429,12 @@ bool pt_neeat_sample_global_glossy(float3 p,
 }
 
 void pt_eval_ris_candidate_brdf(float3 n,
+                                float3 diffuse_n,
                                 float3 wo,
                                 float ndotv,
                                 float3 direction,
-                                float ndotl_t,
+                                float ndotl_s,
+                                float ndotl_d,
                                 float3 diff_col,
                                 float3 spec_col,
                                 bool has_spec,
@@ -440,20 +442,23 @@ void pt_eval_ris_candidate_brdf(float3 n,
                                 float a2,
                                 LightRecord light,
                                 out float3 out_diff_brdf,
-                                out float3 out_spec_brdf)
+                                out float3 out_spec_brdf,
+                                bool spec_is_albedo = false,
+                                uint spec_flags = 0u)
 {
-  out_diff_brdf = diff_col * (PT_INV_PI * light.influence_shadow.x);
+  out_diff_brdf = (ndotl_d > 0.0f) ? (diff_col * (PT_INV_PI * light.influence_shadow.x)) :
+                                     float3(0.0f, 0.0f, 0.0f);
   out_spec_brdf = float3(0.0f, 0.0f, 0.0f);
-  if (has_spec && light.influence_shadow.y > 0.0f) {
+  if (has_spec && ndotl_s > 0.0f && light.influence_shadow.y > 0.0f) {
     float3 hv_t = pt_safe_normalize(direction + wo, n);
     float ndoth_t = saturate(dot(n, hv_t));
     float vdoth_t = saturate(dot(wo, hv_t));
     float d_t = pt_ggx_dist(ndoth_t, a2);
-    float g_t = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, max(ndotl_t, 1e-4f), a2);
-    float3 spec_f_t = pt_multi_scatter_specular(a, ndotv, spec_col) *
-                      pt_ris_fresnel_schlick(spec_col, vdoth_t);
+    float g_t = pt_smith_g1(ndotv, a2) * pt_smith_g2_over_g1(ndotv, max(ndotl_s, 1e-4f), a2);
+    float3 spec_f_t = pt_eval_primary_spec_factor(
+        spec_col, spec_is_albedo, a, ndotv, vdoth_t, spec_flags);
     out_spec_brdf = spec_f_t *
-                    (d_t * g_t / max(4.0f * max(ndotl_t, 1e-4f) * ndotv, 1e-4f)) *
+                    (d_t * g_t / max(4.0f * max(ndotl_s, 1e-4f) * ndotv, 1e-4f)) *
                     light.influence_shadow.y;
   }
 }
@@ -470,11 +475,11 @@ void pt_ris_plan_counts(float3 diff_col,
                         out bool out_glossy_bvh)
 {
   const uint base_count = clamp(pt.pt_tuning.y, 2u, 8u);
-  const bool is_glossy = has_spec && (a < 0.1225f); /* r < 0.35 */
   const bool is_primary = (light_texel.x >= 0);
   const bool is_navigating = (pt.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) != 0u;
   const bool is_offline =
       (pt.vol_pad2 & (PT_DATA_FLAG2_FINAL_RENDER | PT_DATA_FLAG2_REFERENCE_PRESET)) != 0u;
+  const bool is_glossy = has_spec && (a < ((is_primary && is_offline) ? 0.2025f : 0.1225f));
 
   uint count = base_count;
   if (is_glossy && is_primary) {
@@ -716,7 +721,7 @@ bool pt_resample_lights_rgb(float3 p,
     float ndotl_t = saturate(dot(n, direction));
     float3 diff_brdf_t, spec_brdf_t;
     pt_eval_ris_candidate_brdf(
-        n, wo, ndotv, direction, ndotl_t, diff_col, spec_col, has_spec, a, a2, light, diff_brdf_t, spec_brdf_t);
+        n, n, wo, ndotv, direction, ndotl_t, ndotl_t, diff_col, spec_col, has_spec, a, a2, light, diff_brdf_t, spec_brdf_t);
     float3 c_diff = radiance * diff_brdf_t * ndotl_t;
     float3 c_spec = radiance * spec_brdf_t * ndotl_t;
     float3 target_rgb = c_diff + c_spec;
@@ -778,8 +783,12 @@ bool pt_resample_lights(float3 p,
                         out float3 wi,
                         out float3 irrad,
                         out float distance,
-                        inout PtLightEndpoint endpoint)
+                        inout PtLightEndpoint endpoint,
+                        bool spec_is_albedo = false,
+                        uint spec_flags = 0u,
+                        float3 diffuse_n = float3(0.0f, 0.0f, 0.0f))
 {
+  const float3 eff_diff_n = (dot(diffuse_n, diffuse_n) > 1e-6f) ? diffuse_n : n;
   lid = 0xFFFFFFFFu;
   wi = irrad = float3(0.0f);
   distance = 0.0f;
@@ -859,11 +868,27 @@ bool pt_resample_lights(float3 p,
       continue;
     }
     LightRecord light = light_buf[id];
-    float ndotl_t = saturate(dot(n, direction));
+    float ndotl_s = saturate(dot(n, direction));
+    float ndotl_d = saturate(dot(eff_diff_n, direction));
     float3 diff_brdf_t, spec_brdf_t;
-    pt_eval_ris_candidate_brdf(
-        n, wo, ndotv, direction, ndotl_t, diff_col, spec_col, has_spec, a, a2, light, diff_brdf_t, spec_brdf_t);
-    float3 contrib_rgb = radiance * (diff_brdf_t + spec_brdf_t) * ndotl_t;
+    pt_eval_ris_candidate_brdf(n,
+                               eff_diff_n,
+                               wo,
+                               ndotv,
+                               direction,
+                               ndotl_s,
+                               ndotl_d,
+                               diff_col,
+                               spec_col,
+                               has_spec,
+                               a,
+                               a2,
+                               light,
+                               diff_brdf_t,
+                               spec_brdf_t,
+                               spec_is_albedo,
+                               spec_flags);
+    float3 contrib_rgb = radiance * (diff_brdf_t * ndotl_d + spec_brdf_t * ndotl_s);
     if (!pt_valid_radiance(contrib_rgb)) {
       continue;
     }

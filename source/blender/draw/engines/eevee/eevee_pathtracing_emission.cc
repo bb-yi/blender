@@ -33,7 +33,7 @@ void PathTracingModule::sync_mesh_lights()
   const bool volume_nee = inst_.scene->eevee.pathtracing_cycles_alignment &&
                           inst_.volume.enabled() &&
                           (has_gpu_froxel_volumes_ || !volumes_.is_empty() ||
-                           !cpu_vdb_grids_.is_empty() ||
+                           !cpu_vdb_grids_.is_empty() || !deferred_proc_volumes_.is_empty() ||
                            math::length(data_buf_.world_vol_scatter_g.xyz()) > 1e-6f);
   for (MeshLightInstance &light : mesh_light_instances_) {
     const uint visibility = instances_[light.instance_id].visibility_mask;

@@ -34,6 +34,7 @@ void MotionBlurModule::init()
 {
   const Scene *scene = inst_.scene;
   enabled_ = is_requested();
+  time_restored_ = false;
 
   if (!enabled_) {
     motion_blur_fx_enabled_ = false;
@@ -67,15 +68,17 @@ void MotionBlurModule::init()
       time = this->shutter_time_to_scene_time(time);
     }
   };
-  set_time_steps(max_ii(1, scene->eevee.motion_blur_steps));
+  const int effective_steps = max_ii(1, inst_.sampling.motion_blur_steps_get());
+  set_time_steps(effective_steps);
 
   /* Screen-space blur only knows the receiver's velocity. Sample moving shadows and
    * reflections at their own shutter times in aligned PT renders. Keep the scene's
    * explicit multi-step and time-limited schedules intact. */
   const bool sample_shutter = inst_.is_image_render && inst_.path_tracing.enabled() &&
                               scene->eevee.pathtracing_cycles_alignment &&
-                              scene->eevee.motion_blur_steps == 1 && shutter_time_ > 0.0f &&
-                              scene->eevee.time_limit <= 0.0f && inst_.sampling.kept_sample_count() >= 4;
+                              effective_steps == 1 && !inst_.path_tracing.sequence_fast_1spp() &&
+                              shutter_time_ > 0.0f && scene->eevee.time_limit <= 0.0f &&
+                              inst_.sampling.kept_sample_count() >= 4;
 
   step_id_ = 1;
 
@@ -100,8 +103,9 @@ void MotionBlurModule::init()
 
 void MotionBlurModule::restore_time()
 {
-  if (enabled_) {
+  if (enabled_ && !time_restored_) {
     RE_engine_frame_set(inst_.render, initial_frame_, initial_subframe_);
+    time_restored_ = true;
   }
 }
 

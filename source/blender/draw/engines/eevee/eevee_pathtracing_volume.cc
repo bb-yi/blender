@@ -304,10 +304,11 @@ bool PTVolumeSubsystem::extract_blender_volume_grids(Object *ob,
                                                      const float4x4 &prev_object_to_world,
                                                      const VolumeShaderMeta &shader_meta,
                                                      RawVoxelGridCPU &out_cpu,
-                                                     VolumeGridRecord &out_rec)
+                                                     VolumeGridRecord &out_rec,
+                                                     float scene_fps)
 {
 #ifndef WITH_OPENVDB
-  UNUSED_VARS(ob, depsgraph, object_to_world, prev_object_to_world, shader_meta, out_cpu, out_rec);
+  UNUSED_VARS(ob, depsgraph, object_to_world, prev_object_to_world, shader_meta, out_cpu, out_rec, scene_fps);
   return false;
 #else
   if (ob == nullptr || ob->type != OB_VOLUME || ob->data == nullptr || depsgraph == nullptr) {
@@ -1043,9 +1044,10 @@ bool PTVolumeSubsystem::extract_blender_volume_grids(Object *ob,
                                                       2800.0f);
   out_rec.bb_tint_temp = float4(vol_safe_finite3_nonneg(shader_meta.blackbody_tint, float3(1.0f)),
                                 temp_scale);
+  const float safe_fps = std::max(vol_safe_finite(scene_fps, 24.0f), 1.0f);
   const float vel_scale = (cached_entry->has_velocity && cached_entry->max_vel > 1e-6f) ?
                               vol_safe_finite_nonneg(
-                                  cached_entry->max_vel / (24.0f * cached_entry->voxel_size)) :
+                                  cached_entry->max_vel / (safe_fps * cached_entry->voxel_size)) :
                               0.0f;
   out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, vel_scale);
   return true;
@@ -2968,7 +2970,14 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
   while (total_bricks_est > size_t(kMaxAtlasBricks)) {
     int best_gi = -1;
     size_t best_bricks = 0;
-    for (int gi = 0; gi < cpu_grids.size(); gi++) {
+    if (cpu_grids.size() > 16) {
+    std::fprintf(stderr,
+                 "EEVEE PT Volume: %lld VDB grids exceed GPU cap of 16; extra grids ignored.\n",
+                 static_cast<long long>(cpu_grids.size()));
+    cpu_grids.resize(16);
+    meta_records.resize(16);
+  }
+  for (int gi = 0; gi < cpu_grids.size(); gi++) {
       const RawVoxelGridCPU &g = cpu_grids[gi];
       if (g.dims.x <= 8 && g.dims.y <= 8 && g.dims.z <= 8) {
         continue;
@@ -3015,6 +3024,13 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
                            new_bricks;
   }
 
+  if (cpu_grids.size() > 16) {
+    std::fprintf(stderr,
+                 "EEVEE PT Volume: %lld VDB grids exceed GPU cap of 16; extra grids ignored.\n",
+                 static_cast<long long>(cpu_grids.size()));
+    cpu_grids.resize(16);
+    meta_records.resize(16);
+  }
   for (int gi = 0; gi < cpu_grids.size(); gi++) {
     const RawVoxelGridCPU &g = cpu_grids[gi];
     VolumeGridRecord rec = meta_records[gi];
@@ -3081,7 +3097,14 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
       float sum_flame;
     };
     Vector<BrickCopy> all_bricks;
-    for (int gi = 0; gi < cpu_grids.size(); gi++) {
+    if (cpu_grids.size() > 16) {
+    std::fprintf(stderr,
+                 "EEVEE PT Volume: %lld VDB grids exceed GPU cap of 16; extra grids ignored.\n",
+                 static_cast<long long>(cpu_grids.size()));
+    cpu_grids.resize(16);
+    meta_records.resize(16);
+  }
+  for (int gi = 0; gi < cpu_grids.size(); gi++) {
       const RawVoxelGridCPU &g = cpu_grids[gi];
       if (g.is_sparse_packed && g.cached_src) {
         const CachedVdbSource &src = *g.cached_src;

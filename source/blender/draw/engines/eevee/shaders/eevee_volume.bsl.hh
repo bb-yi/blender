@@ -695,6 +695,52 @@ void diffusion_filter_main([[resource_table]] DiffusionFilter &srt,
   imageStoreFast(srt.diffusion_out_img, cell, float4(energy / total, center.a));
 }
 
+struct ScatterFilter {
+  [[sampler(0)]] sampler3D in_scattering_tx;
+  [[sampler(1)]] sampler3D in_extinction_tx;
+  [[image(0, write, UFLOAT_11_11_10)]] image3D out_scattering_img;
+};
+
+/* Edge-stopping 3x3 XY bilateral filter on froxel scattering. Writes to a separate
+ * texture so temporal reprojection history stays unblurred across frames. */
+[[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
+void scatter_filter_main([[resource_table]] ScatterFilter &srt,
+                         [[global_invocation_id]] const uint3 global_id)
+{
+  int3 froxel = int3(global_id);
+  int3 size = imageSize(srt.out_scattering_img);
+  if (any(greaterThanEqual(froxel, size))) {
+    return;
+  }
+  float3 c_scat = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
+  float3 c_ext = texelFetch(srt.in_extinction_tx, froxel, 0).rgb;
+  if (is_zero(c_ext) || is_zero(c_scat)) {
+    imageStoreFast(srt.out_scattering_img, froxel, float4(volume_finite_light(c_scat), 1.0f));
+    return;
+  }
+  const float c_ext_avg = average(c_ext);
+  const float c_lum = dot(c_scat, float3(0.2126f, 0.7152f, 0.0722f));
+  float3 sum = float3(0.0f);
+  float w_sum = 0.0f;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      int3 q = int3(clamp(froxel.xy + int2(dx, dy), int2(0), size.xy - 1), froxel.z);
+      float3 n_scat = texelFetch(srt.in_scattering_tx, q, 0).rgb;
+      float3 n_ext = texelFetch(srt.in_extinction_tx, q, 0).rgb;
+      float w_s = (dx == 0 && dy == 0) ? 1.0f : ((dx == 0 || dy == 0) ? 0.5f : 0.25f);
+      float ext_d = abs(average(n_ext) - c_ext_avg) / max(c_ext_avg, 0.01f);
+      float n_lum = dot(n_scat, float3(0.2126f, 0.7152f, 0.0722f));
+      float lum_d = abs(n_lum - c_lum) / max(c_lum, 0.02f);
+      float w = w_s * exp(-ext_d * 4.0f - lum_d * 3.0f);
+      sum += n_scat * w;
+      w_sum += w;
+    }
+  }
+  imageStoreFast(srt.out_scattering_img,
+                 froxel,
+                 float4(volume_finite_light(sum / max(w_sum, 1e-6f)), 1.0f));
+}
+
 struct Integrate {
   [[sampler(0)]] sampler3D in_scattering_tx;
   [[sampler(1)]] sampler3D in_extinction_tx;
@@ -944,6 +990,9 @@ PipelineCompute diffusion_seed(diffusion_seed_main,
 PipelineCompute diffusion_filter(diffusion_filter_main,
                                  LightEvalConstants{.light_closure_count_reflect = 1,
                                                     .light_closure_count_transmit = 1});
+PipelineCompute scatter_filter(scatter_filter_main,
+                               LightEvalConstants{.light_closure_count_reflect = 1,
+                                                  .light_closure_count_transmit = 1});
 PipelineCompute integration(integration_main,
                             LightEvalConstants{.light_closure_count_reflect = 1,
                                                .light_closure_count_transmit = 1});

@@ -3087,6 +3087,11 @@ PathTracingModule::~PathTracingModule()
     gpu::dlss_rr_destroy_viewport(this);
     gpu::oidn3_destroy_viewport(this);
     gpu::nrd_destroy_viewport(this);
+    for (int f = 0; f < 6; f++) {
+      gpu::dlss_rr_destroy_viewport(&pano_face_tokens_[f]);
+      gpu::oidn3_destroy_viewport(&pano_face_tokens_[f]);
+      gpu::nrd_destroy_viewport(&pano_face_tokens_[f]);
+    }
   }
 #endif
 #ifdef WITH_VULKAN_BACKEND
@@ -3555,6 +3560,9 @@ bool PathTracingModule::init()
     components_history_valid_ = false;
     prev_components_tx_.free();
     history_.has_prev = false;
+  for (PanoFaceHistory &pf : pano_face_history_) {
+    pf.has_prev = false;
+  }
     prev_motion_valid_ = false;
     hist_age_ping_ = 0;
     taa_history_valid_ = false;
@@ -3968,7 +3976,7 @@ void PathTracingModule::begin_sync()
   /* In Cycles-aligned offline renders, the DNA default diffuse_bounces=4 truncates bounces
    * 5..8 in enclosed multi-bounce rooms before cold-start SHaRC converges. Match max_bounces
    * (up to 8) while preserving any explicit non-default pathtracing_diffuse_bounces limit. */
-  if (!inst_.is_viewport() && inst_.scene->eevee.pathtracing_cycles_alignment != 0 &&
+  if (!feat_init && !inst_.is_viewport() && inst_.scene->eevee.pathtracing_cycles_alignment != 0 &&
       diff_bounces == 4 && data_buf_.max_bounces > 4u)
   {
     diff_bounces = std::min<int>(int(data_buf_.max_bounces), 8);
@@ -4339,9 +4347,11 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
   has_gpu_froxel_volumes_ = false;
   rejected_volume_objects_.clear();
   gpu_froxel_emit_cam_only_ = false;
+  gpu_froxel_emit_cam_only_count_ = 0;
   has_real_vdb_volumes_ = false;
   gpu_froxel_anisotropy_sum_ = 0.0f;
   gpu_froxel_anisotropy_count_ = 0;
+  deferred_proc_volumes_.clear();
   max_shadow_terminator_cutoff_ = 0.0f;
   has_caustic_glass_ = false;
   caustic_bounds_min_ = float3(1e30f);
@@ -4942,8 +4952,10 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
         current_object_to_world_.add_overwrite(hkey, o2w);
         RawVoxelGridCPU cpu_g;
         VolumeGridRecord grecord;
+        const float scene_fps_vol = float(inst_.scene->r.frs_sec) /
+                                    std::max(1.0f, float(inst_.scene->r.frs_sec_base));
         if (pt_volume_.extract_blender_volume_grids(
-                ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord))
+                ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord, scene_fps_vol))
         {
           const LightLinking *ll = ob_ref.light_linking();
           const uint world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ?
@@ -5054,12 +5066,37 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                 inst_.use_volumes &&
                 ((path_tracing_features(inst_.scene->eevee) & PATHTRACING_EEVEE_FEATURE_VOLUME) !=
                  0);
-            const bool use_gpu_froxel =
-                pt_vol_enabled &&
-                PTVolumeSubsystem::has_procedural_field(vn) &&
-                !has_real_vdb_volumes_ &&
-                (std::getenv("EEVEE_PT_FORCE_CPU_PROC_VOLUME") == nullptr);
-            if (use_gpu_froxel) {
+            if (pt_vol_enabled && PTVolumeSubsystem::has_procedural_field(vn) &&
+                (std::getenv("EEVEE_PT_FORCE_CPU_PROC_VOLUME") == nullptr))
+            {
+              /* Defer procedural mesh volume classification until end_sync() so object sync
+               * order relative to real VDB volumes can never drop procedural fog. */
+              DeferredProcVolume entry;
+              entry.ob = ob;
+              entry.mesh = mesh;
+              entry.vn = vn;
+              entry.lmin = lmin;
+              entry.lmax = lmax;
+              entry.anisotropy = ev.anisotropy;
+              entry.sigma_s = ev.sigma_s;
+              entry.sigma_a = ev.sigma_a;
+              entry.emission = ev.emission;
+              entry.blackbody_intensity = ev.blackbody_intensity;
+              entry.blackbody_tint = ev.blackbody_tint;
+              entry.temperature_kelvin = ev.temperature_kelvin;
+              entry.hide_camera = ev.hide_camera ||
+                                  (ob->visibility_flag & OB_HIDE_CAMERA) ||
+                                  (ob->base_flag & BASE_INDIRECT_ONLY);
+              entry.emit_cam_only = PTVolumeSubsystem::uses_camera_ray_emission(vn);
+              entry.mesh_geo_dirty = (inst_.get_recalc_flags(ob_ref) & ID_RECALC_GEOMETRY) != 0;
+              const LightLinking *ll = ob_ref.light_linking();
+              entry.world_off = (ll != nullptr && ll->runtime.world_environment_disabled != 0) ?
+                                    1u :
+                                    0u;
+              entry.recv_ls = uint(ob_ref.get_receiver_light_set()) & 0xFFu;
+              if (entry.recv_ls != 0u || entry.world_off != 0u) {
+                has_light_linking_ = true;
+              }
               for (int i = 0; i < ob_ref.instances_count(); i++) {
                 const float4x4 o2w = ob_ref.object_to_world(i);
                 const draw::ObjectKey hkey(ob_ref, i);
@@ -5068,12 +5105,9 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                   has_moving_instance_ = true;
                 }
                 current_object_to_world_.add_overwrite(hkey, o2w);
+                entry.instances.append({hkey, o2w});
               }
-              has_gpu_froxel_volumes_ = true;
-              gpu_froxel_emit_cam_only_ |= PTVolumeSubsystem::uses_camera_ray_emission(vn);
-              has_volumes_ = true;
-              gpu_froxel_anisotropy_sum_ += ev.anisotropy;
-              gpu_froxel_anisotropy_count_++;
+              deferred_proc_volumes_.append(std::move(entry));
               return;
             }
             const bool use_sparse_vdb =
@@ -8477,6 +8511,149 @@ void PathTracingModule::end_sync()
       light_buf_[0] = {};
     }
     {
+      /* Resolve deferred procedural mesh volumes now that has_real_vdb_volumes_ reflects the
+       * entire scene (fixes object-sync-order disappearance when mixed with real VDBs). */
+      if (!deferred_proc_volumes_.is_empty()) {
+        if (!has_real_vdb_volumes_) {
+          for (const DeferredProcVolume &entry : deferred_proc_volumes_) {
+            has_gpu_froxel_volumes_ = true;
+            has_volumes_ = true;
+            if (entry.emit_cam_only) {
+              gpu_froxel_emit_cam_only_count_++;
+            }
+            gpu_froxel_anisotropy_sum_ += entry.anisotropy;
+            gpu_froxel_anisotropy_count_++;
+          }
+          gpu_froxel_emit_cam_only_ = (gpu_froxel_anisotropy_count_ > 0 &&
+                                       gpu_froxel_emit_cam_only_count_ ==
+                                           gpu_froxel_anisotropy_count_);
+        }
+        else {
+          const bool use_sparse_vdb =
+              (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
+          for (const DeferredProcVolume &entry : deferred_proc_volumes_) {
+            bool proc_ok = false;
+            if (use_sparse_vdb && entry.ob != nullptr && entry.mesh != nullptr &&
+                entry.vn != nullptr)
+            {
+              VolumeShaderMeta smeta;
+              const bool is_principled = STREQ(entry.vn->idname, "ShaderNodeVolumePrincipled");
+              const bNodeSocket *ds = find_input_socket_typed(*entry.vn, "Density", SOCK_FLOAT);
+              const bool dens_linked = (ds && ds->link != nullptr);
+              const bNodeSocket *es = is_principled ?
+                                          find_input_socket_typed(
+                                              *entry.vn, "Emission Strength", SOCK_FLOAT) :
+                                          nullptr;
+              const bool em_linked = (es && es->link != nullptr);
+              if (dens_linked && is_principled) {
+                const float4 col = eval_color_socket(
+                    *entry.vn, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), image_avg_cache_);
+                const float3 c3 = math::clamp(
+                    float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
+                const float4 abs_col = eval_color_socket(
+                    *entry.vn, "Absorption Color", float4(0.0f, 0.0f, 0.0f, 1.0f), image_avg_cache_);
+                const float3 abs_sqrt = float3(sqrtf(std::clamp(abs_col.x, 0.0f, 1.0f)),
+                                               sqrtf(std::clamp(abs_col.y, 0.0f, 1.0f)),
+                                               sqrtf(std::clamp(abs_col.z, 0.0f, 1.0f)));
+                smeta.scatter_rgb = c3;
+                smeta.absorb_rgb = (float3(1.0f) - c3) * (float3(1.0f) - abs_sqrt);
+              }
+              else if (dens_linked && STREQ(entry.vn->idname, "ShaderNodeVolumeScatter")) {
+                const float4 col = eval_color_socket(
+                    *entry.vn, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), image_avg_cache_);
+                smeta.scatter_rgb = math::max(float3(col.x, col.y, col.z), float3(0.0f));
+                smeta.absorb_rgb = float3(0.0f);
+              }
+              else if (dens_linked && STREQ(entry.vn->idname, "ShaderNodeVolumeAbsorption")) {
+                const float4 col = eval_color_socket(
+                    *entry.vn, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), image_avg_cache_);
+                smeta.scatter_rgb = float3(0.0f);
+                smeta.absorb_rgb = math::max(
+                    float3(1.0f) - float3(col.x, col.y, col.z), float3(0.0f));
+              }
+              else {
+                smeta.scatter_rgb = entry.sigma_s;
+                smeta.absorb_rgb = entry.sigma_a;
+              }
+              if (em_linked && is_principled) {
+                const float4 em_col = eval_color_socket(
+                    *entry.vn, "Emission Color", float4(1.0f), image_avg_cache_);
+                smeta.emission_rgb = math::max(
+                    float3(em_col.x, em_col.y, em_col.z), float3(0.0f));
+              }
+              else {
+                smeta.emission_rgb = entry.emission;
+              }
+              smeta.blackbody_intensity = entry.blackbody_intensity;
+              smeta.blackbody_tint = entry.blackbody_tint;
+              smeta.temperature_kelvin = entry.temperature_kelvin;
+              smeta.anisotropy = entry.anisotropy;
+              const Span<float3> pos = entry.mesh->vert_positions();
+              for (int i = 0; i < entry.instances.size(); i++) {
+                const float4x4 o2w = entry.instances[i].second;
+                const float4x4 *prev_tf = history_.prev_object_to_world.lookup_ptr(
+                    entry.instances[i].first);
+                const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
+                RawVoxelGridCPU cpu_g;
+                VolumeGridRecord grecord;
+                bool inst_ok = pt_volume_.extract_mesh_volume_grid(entry.ob,
+                                                                   entry.mesh_geo_dirty && (i == 0),
+                                                                   pos,
+                                                                   entry.mesh->corner_verts(),
+                                                                   entry.mesh->corner_tris(),
+                                                                   entry.vn,
+                                                                   entry.lmin,
+                                                                   entry.lmax,
+                                                                   o2w,
+                                                                   prev_o2w,
+                                                                   smeta,
+                                                                   cpu_g,
+                                                                   grecord);
+                if (inst_ok) {
+                  grecord.link_pad.x = entry.recv_ls;
+                  grecord.link_pad.y = entry.world_off;
+                  if (entry.hide_camera) {
+                    grecord.link_pad.z |= PT_VDB_FLAG_HIDE_CAMERA;
+                  }
+                  cpu_vdb_grids_.append(std::move(cpu_g));
+                  vdb_meta_records_.append(grecord);
+                  proc_ok = true;
+                }
+                else {
+                  VolumeRecord vr = {};
+                  vr.world_to_local = math::invert(o2w);
+                  vr.local_min = float4(entry.lmin, entry.anisotropy);
+                  vr.local_max = float4(entry.lmax, 1.0f);
+                  vr.sigma_s = float4(entry.sigma_s, 0.0f);
+                  vr.sigma_a = float4(entry.sigma_a, 0.0f);
+                  vr.emission = float4(entry.emission, 0.0f);
+                  vr.link_pad = uint4(entry.recv_ls,
+                                      entry.world_off,
+                                      entry.hide_camera ? PT_VOL_FLAG_HIDE_CAMERA : 0u,
+                                      0u);
+                  volumes_.append(vr);
+                }
+              }
+              proc_ok = true;
+            }
+            if (!proc_ok) {
+              for (const auto &inst_pair : entry.instances) {
+                VolumeRecord vr = {};
+                vr.world_to_local = math::invert(inst_pair.second);
+                vr.local_min = float4(entry.lmin, entry.anisotropy);
+                vr.local_max = float4(entry.lmax, 1.0f);
+                vr.sigma_s = float4(entry.sigma_s, 0.0f);
+                vr.sigma_a = float4(entry.sigma_a, 0.0f);
+                vr.emission = float4(entry.emission, 0.0f);
+                vr.link_pad = uint4(
+                    entry.recv_ls, entry.world_off, entry.hide_camera ? PT_VOL_FLAG_HIDE_CAMERA : 0u, 0u);
+                volumes_.append(vr);
+              }
+            }
+          }
+        }
+        deferred_proc_volumes_.clear();
+      }
       ScopedTelemetrySample vol_sync_sample(inst_.telemetry, TelemetryStageId::PTSyncVolumes);
       pt_volume_.build_and_upload(
           cpu_vdb_grids_, vdb_meta_records_, vvl_lights_, false, data_buf_);
@@ -8488,6 +8665,11 @@ void PathTracingModule::end_sync()
 
     {
       ScopedTelemetrySample vol_buf_sample(inst_.telemetry, TelemetryStageId::PTSyncVolumes);
+      if (volumes_.size() > 64) {
+        std::fprintf(stderr,
+                     "EEVEE PT Volume: %lld analytic volumes exceed GPU cap of 64; extra volumes ignored.\n",
+                     static_cast<long long>(volumes_.size()));
+      }
       data_buf_.volume_count = uint(volumes_.size());
       volume_buf_.resize(std::max<size_t>(1, volumes_.size()));
       for (int i = 0; i < volumes_.size(); i++) {
@@ -8680,6 +8862,25 @@ void PathTracingModule::end_sync()
 
   denoising_range_ = std::max(10.0f, inst_.camera.data_get().clip_far * 2.0f);
 
+  composite_denoised_tx_ = inst_.render_buffers.nrd_output_tx;
+  composite_fallback_mask_tx_ = reuse_dummy_uint_tx_;
+  if (reuse_dummy_uint_tx_.ensure_2d(
+          gpu::TextureFormat::UINT_32,
+          int2(1),
+          GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE))
+  {
+    reuse_dummy_uint_tx_.clear(uint4(0u));
+  }
+  if (reuse_dummy_uarray_tx_.ensure_2d_array(
+          gpu::TextureFormat::UINT_32_32_32_32,
+          int2(1),
+          2,
+          GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE))
+  {
+    reuse_dummy_uarray_tx_.clear(uint4(0u));
+  }
+  composite_fallback_mask_tx_ = reuse_dummy_uint_tx_;
+
   composite_pass_.init();
   composite_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
   composite_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_COMPOSITE));
@@ -8692,13 +8893,14 @@ void PathTracingModule::end_sync()
   composite_pass_.bind_resources(inst_.volume.result);
   composite_pass_.bind_texture("refraction_background_tx", &refraction_background_tx_);
   composite_pass_.bind_texture("transmission_tx", &gbuf_trans_tx_);
+  composite_pass_.bind_texture("fallback_mask_tx", &composite_fallback_mask_tx_);
   composite_pass_.push_constant("background_resolved", &refraction_background_resolved_);
   composite_pass_.bind_texture("components_tx", &inst_.render_buffers.pt_components_tx);
   composite_pass_.bind_texture("hiz_tx", &inst_.hiz_buffer.front.ref_tx_);
   composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
   composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
   const GPUSamplerState linear = {GPU_SAMPLER_FILTERING_LINEAR};
-  composite_pass_.bind_texture("denoised_tx", &inst_.render_buffers.nrd_output_tx, linear);
+  composite_pass_.bind_texture("denoised_tx", &composite_denoised_tx_, linear);
   composite_pass_.bind_image("in_denoised_spec_img", &inst_.render_buffers.nrd_output_specular_tx);
   composite_pass_.bind_image("in_denoised_diff_sh1_img",
                              &inst_.render_buffers.nrd_output_diffuse_sh1_tx);
@@ -8830,14 +9032,32 @@ bool PathTracingModule::use_direct_reconstruction() const
 {
   const bool film_transparent = (inst_.scene != nullptr && inst_.scene->r.alphamode == R_ALPHAPREMUL);
   return use_reconstruction() && resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_OIDN3 &&
-         !debug_view_active() && !film_transparent && !inst_.pipelines.needs_pt_components &&
-         !inst_.camera.is_panoramic() && inst_.film.scaling_factor_get() == 1 &&
-         !inst_.dlss_sr.active();
+         !oidn3_runtime_failed_ && !debug_view_active() && !film_transparent &&
+         !inst_.pipelines.needs_pt_components && !inst_.camera.is_panoramic() &&
+         inst_.film.scaling_factor_get() == 1 && !inst_.dlss_sr.active();
 }
 
 bool PathTracingModule::use_shared_lighting() const
 {
-  return inst_.pipelines.needs_pt_components && denoise_enabled() && !use_reconstruction();
+  return inst_.pipelines.needs_pt_global_components && denoise_enabled() && !use_reconstruction();
+}
+
+bool PathTracingModule::can_decouple_coverage() const
+{
+  if (!enabled_ || std::getenv("EEVEE_PT_NO_DECOUPLED_COVERAGE") != nullptr) {
+    return false;
+  }
+  if (has_shadow_catcher_ || use_camera_alpha_peel()) {
+    return false;
+  }
+  if (has_volumes_ && !inst_.volume.use_raster_volume()) {
+    return false;
+  }
+  if (!(use_shared_lighting() || use_reconstruction())) {
+    return false;
+  }
+  const int2 full_extent = inst_.film.render_extent_get();
+  return full_extent.x > 0 && full_extent.y > 0 && trace_extent_get(full_extent) == full_extent;
 }
 
 int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
@@ -8864,6 +9084,14 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
       break;
     case PATHTRACING_EEVEE_SCALE_AUTO:
     default: {
+      if (!inst_.is_viewport()) {
+        /* Offline final / animation renders default to native 100% resolution to eliminate
+         * 67%-grid spatial aliasing on thin rims and metallic strips. */
+        scale = (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_ULTRA_PERF) ?
+                    (2.0f / 3.0f) :
+                    1.0f;
+        break;
+      }
       switch (inst_.scene->eevee.pathtracing_preset) {
         case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
           scale = 0.5f;
@@ -8972,7 +9200,9 @@ void PathTracingModule::capture_camera_background()
                      GPU_BARRIER_FRAMEBUFFER);
 }
 
-void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent)
+void PathTracingModule::unpack_gbuffer(draw::View &view,
+                                       const int2 trace_extent,
+                                       gpu::Texture *fallback_mask_tx)
 {
   const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
       GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
@@ -9005,15 +9235,23 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   }
   unpack_pass_.push_constant("shutter_motion", shutter_motion);
   unpack_pass_.push_constant("velocity_scale", velocity_scale);
+  if ((data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) == 0u) {
+    taa_velocity_scale_ = velocity_scale;
+    taa_use_deform_mv_ = (data_buf_.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
+  }
   unpack_pass_.bind_resources(inst_.gbuffer);
   unpack_pass_.bind_ubo("pathtracing_data", &data_buf_);
   unpack_pass_.bind_ssbo("instance_buf", &instance_buf_);
   unpack_pass_.bind_tlas("scene_as", tlas_.get());
   unpack_pass_.push_constant("use_alpha_peel", use_camera_alpha_peel());
+  unpack_pass_.push_constant("use_fallback_mask", fallback_mask_tx != nullptr);
   unpack_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
   unpack_pass_.bind_texture("in_vector_tx", &inst_.render_buffers.vector_tx);
   unpack_pass_.bind_texture("in_emission_tx", &inst_.render_buffers.combined_tx);
   unpack_pass_.bind_texture("in_camera_background_tx", &primary_emission_tx_);
+  gpu::Texture *mask_bind = fallback_mask_tx ? fallback_mask_tx :
+                                               reuse_dummy_uint_tx_.gpu_texture();
+  unpack_pass_.bind_texture("in_fallback_mask_tx", mask_bind);
   unpack_pass_.bind_texture("in_prev_motion_tx", &prev_motion_tx_);
   unpack_pass_.bind_texture("in_prev_hist_age_tx", &hist_age_tx_[prev_age_slot]);
   unpack_pass_.bind_image("out_pos_t_img", &gbuf_pos_t_tx_);
@@ -9031,8 +9269,8 @@ void PathTracingModule::unpack_gbuffer(draw::View &view, const int2 trace_extent
   inst_.manager->submit(unpack_pass_, view);
   /* Restore the full-resolution emission and transmittance for composite and NPR. */
   GPU_texture_copy(primary_emission_tx_, inst_.render_buffers.combined_tx);
-  /* Auxiliary layers may reuse the other age slot, never publish it for the next frame. */
-  if (!(data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER)) {
+  /* Auxiliary layers and sparse coverage-reuse fallback never publish motion/age slots. */
+  if (fallback_mask_tx == nullptr && !(data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER)) {
     hist_age_ping_ = curr_age_slot;
     prev_motion_valid_ = true;
     prev_motion_extent_ = trace_extent;
@@ -9097,12 +9335,15 @@ gpu::RTDispatchBindings PathTracingModule::trace_bindings(const bool reconstruct
 
 void PathTracingModule::resolve_components(draw::View &view,
                                            const bool temporal,
-                                           DeferredLayer &layer)
+                                           DeferredLayer &layer,
+                                           const int reuse_mode,
+                                           const bool write_cache,
+                                           const float2 &reuse_jitter)
 {
   RenderBuffers &rb = inst_.render_buffers;
   const RenderBuffersInfoData &passes = rb.data;
-  const bool lighting = inst_.pipelines.needs_pt_components;
-  if (!lighting && passes.normal_id < 0 && passes.position_id < 0 &&
+  const bool lighting = inst_.pipelines.needs_pt_components || (reuse_mode != 0);
+  if (!lighting && !write_cache && passes.normal_id < 0 && passes.position_id < 0 &&
       passes.denoising_normal_id < 0 && passes.denoising_diffuse_albedo_id < 0 &&
       passes.denoising_specular_albedo_id < 0 && passes.denoising_roughness_id < 0)
   {
@@ -9111,18 +9352,27 @@ void PathTracingModule::resolve_components(draw::View &view,
 
   const int2 extent = rb.extent_get();
   const bool refractor = (data_buf_.pad0 & PT_DATA_FLAG_REFRACTION_LAYER) != 0u;
-  const bool shared = (data_buf_.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u;
-  const bool filtered = shared && (data_buf_.pad0 & PT_DATA_FLAG_RAW_ONLY) == 0u;
-  const bool skip_swap = !refractor && components_history_restored_;
-  if (!refractor) {
+  const bool is_reuse = (reuse_mode != 0);
+  const bool shared = (reuse_mode == 1) ? frame_cache_.shared_lighting :
+                      (reuse_mode == 2) ? false :
+                                          ((data_buf_.pad0 & PT_DATA_FLAG_SHARED_LIGHTING) != 0u);
+  const bool filtered = (reuse_mode == 0) && shared &&
+                        ((data_buf_.pad0 & PT_DATA_FLAG_RAW_ONLY) == 0u);
+  const bool skip_swap = is_reuse || (!refractor && components_history_restored_);
+  if (!is_reuse && !refractor) {
     components_history_restored_ = false;
   }
-  const bool resized = !refractor && prev_components_tx_.ensure_2d_array(
-      gpu::TextureFormat::UINT_32_32_32_32,
-      temporal ? extent : int2(1),
-      2,
-      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-  if (temporal && !refractor && !skip_swap) {
+  const bool resized = !is_reuse && !refractor &&
+                       prev_components_tx_.ensure_2d_array(
+                           gpu::TextureFormat::UINT_32_32_32_32,
+                           temporal ? extent : int2(1),
+                           2,
+                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  if (!is_reuse && !refractor && has_saved_main_components_ && refr_components_tx_.is_valid()) {
+    draw::Texture::swap(rb.pt_components_tx, refr_components_tx_);
+    has_saved_main_components_ = false;
+  }
+  if (!is_reuse && temporal && !refractor && !skip_swap) {
     draw::Texture::swap(rb.pt_components_tx, prev_components_tx_);
   }
 
@@ -9135,6 +9385,10 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.bind_image(RBUFS_VALUE_SLOT, &rb.rp_value_tx);
   pass.bind_image("components_img", &rb.pt_components_tx);
   pass.bind_image("diffusion_header_img", &inst_.gbuffer.header_tx);
+  pass.bind_image("cache_guide_img",
+                  write_cache ? &frame_cache_.guide_tx : &reuse_dummy_uarray_tx_);
+  pass.bind_image("fallback_mask_img",
+                  is_reuse ? &frame_cache_.fallback_mask_tx : &reuse_dummy_uint_tx_);
   bool32_t diffusion_pass = false;
   pass.push_constant("diffusion_pass", &diffusion_pass);
   pass.bind_texture("depth_tx", &rb.depth_tx);
@@ -9160,26 +9414,40 @@ void PathTracingModule::resolve_components(draw::View &view,
   pass.bind_texture("diffuse_tx", &gbuf_diff_tx_);
   pass.bind_texture("specular_tx", &gbuf_spec_tx_);
   pass.bind_texture("transmission_tx", &gbuf_trans_tx_);
-  pass.bind_texture("history_tx", &prev_components_tx_);
+  pass.bind_texture("history_tx",
+                    is_reuse ? &frame_cache_.comp_tx : &prev_components_tx_);
+  pass.bind_texture("cache_guide_tx",
+                    is_reuse ? &frame_cache_.guide_tx : &reuse_dummy_uarray_tx_);
   pass.push_constant("use_lighting", lighting);
-  pass.push_constant("global_lighting", inst_.pipelines.needs_pt_global_components || shared);
-  pass.push_constant("denoise", temporal);
+  pass.push_constant("global_lighting",
+                     (reuse_mode == 1) ?
+                         (inst_.pipelines.needs_pt_global_components ||
+                          frame_cache_.shared_lighting) :
+                         (inst_.pipelines.needs_pt_global_components || shared));
+  pass.push_constant("denoise", !is_reuse && temporal);
   pass.push_constant("shared_lighting", shared);
   pass.push_constant("use_sh", comp_use_sh);
-  pass.push_constant("filter_direct", temporal && (data_buf_.pad0 & PT_DATA_FLAG_FILTER_DIRECT));
-  pass.push_constant("sigma_sun", filtered && (data_buf_.pad0 & PT_DATA_FLAG_SIGMA_SUN));
-  pass.push_constant("split_world_sun", data_buf_.world_env_params.w > 0.0f);
-  pass.push_constant("jitter_delta", float2(data_buf_.prev_jitter - data_buf_.curr_jitter));
+  pass.push_constant("filter_direct",
+                     !is_reuse && temporal && (data_buf_.pad0 & PT_DATA_FLAG_FILTER_DIRECT));
+  pass.push_constant("sigma_sun",
+                     !is_reuse && filtered && (data_buf_.pad0 & PT_DATA_FLAG_SIGMA_SUN));
+  pass.push_constant("split_world_sun", !is_reuse && data_buf_.world_env_params.w > 0.0f);
+  pass.push_constant("jitter_delta",
+                     (reuse_mode == 1) ? float2(frame_cache_.lighting_jitter - reuse_jitter) :
+                                         float2(data_buf_.prev_jitter - data_buf_.curr_jitter));
   pass.push_constant("refraction_layer", refractor);
   pass.push_constant("use_history",
-                     temporal && !refractor && components_history_valid_ && !resized);
+                     !is_reuse && temporal && !refractor && components_history_valid_ && !resized);
   pass.push_constant("weight_albedo",
                      (inst_.view_layer->eevee.denoising_pass_flags &
                       EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
+  pass.push_constant("use_restir", (data_buf_.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u);
+  pass.push_constant("reuse_mode", reuse_mode);
+  pass.push_constant("write_cache", write_cache);
   pass.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
   pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
   inst_.manager->submit(pass, view);
-  if (layer.render_surface_diffusion(view) &&
+  if (reuse_mode != 1 && layer.render_surface_diffusion(view) &&
       (passes.diffuse_color_id >= 0 || passes.specular_color_id >= 0 ||
        passes.diffuse_light_id >= 0 || passes.specular_light_id >= 0 ||
        passes.filter_light != int4(-1)))
@@ -9189,7 +9457,7 @@ void PathTracingModule::resolve_components(draw::View &view,
     diffusion_pass = true;
     inst_.manager->submit(pass, view);
   }
-  if (!refractor) {
+  if (!is_reuse && !refractor) {
     components_history_valid_ = temporal;
   }
 }
@@ -9231,15 +9499,27 @@ void PathTracingModule::ensure_active_mat_textures()
 
 void PathTracingModule::invalidate_all_temporal_history()
 {
+  if (has_saved_main_components_ && refr_components_tx_.is_valid() &&
+      inst_.render_buffers.pt_components_tx.is_valid())
+  {
+    draw::Texture::swap(inst_.render_buffers.pt_components_tx, refr_components_tx_);
+  }
+  has_saved_main_components_ = false;
   history_reset_pending_ = true;
   lighting_reset_pending_ = true;
   sharc_reset_pending_ = true;
   restir_reset_pending_ = true;
   history_.has_prev = false;
+  for (PanoFaceHistory &pf : pano_face_history_) {
+    pf.has_prev = false;
+  }
   prev_motion_valid_ = false;
   prev_composed_valid_ = false;
   taa_history_valid_ = false;
+  taa_frame_valid_ = false;
+  taa_outline_frame_valid_ = false;
   components_history_valid_ = false;
+  frame_cache_.valid = false;
 }
 
 void PathTracingModule::invalidate_lighting_history()
@@ -9249,6 +9529,102 @@ void PathTracingModule::invalidate_lighting_history()
   restir_reset_pending_ = true;
   prev_composed_valid_ = false;
   components_history_valid_ = false;
+  frame_cache_.valid = false;
+}
+
+void PathTracingModule::render_coverage_reuse(draw::View &view,
+                                              draw::Framebuffer &combined_fb,
+                                              const float2 &camera_jitter,
+                                              DeferredLayer &layer)
+{
+  RenderBuffers &rb = inst_.render_buffers;
+  const int2 extent = rb.extent_get();
+  if (!frame_cache_.valid || frame_cache_.extent != extent) {
+    return;
+  }
+  const PathTracingData saved_data = static_cast<const PathTracingData &>(data_buf_);
+  struct RestoreDataGuard {
+    draw::UniformBuffer<PathTracingData> &buf;
+    const PathTracingData &saved;
+    ~RestoreDataGuard()
+    {
+      static_cast<PathTracingData &>(buf) = saved;
+      buf.push_update();
+    }
+  } restore_data_guard{data_buf_, saved_data};
+
+  /* Snapshot this coverage sample's fresh raster emission + transmittance before compositing. */
+  primary_emission_tx_.ensure_2d(
+      RenderBuffers::color_format, extent, GPU_TEXTURE_USAGE_GENERAL);
+  GPU_texture_copy(primary_emission_tx_, rb.combined_tx);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_FRAMEBUFFER);
+
+  /* 1. Surface-matched 3x3 lighting reuse from FrameLightingCache; unmatched pixels mark fallback. */
+  {
+    ScopedTelemetrySample res_sample(inst_.telemetry, TelemetryStageId::PTResolveComponents);
+    resolve_components(view, false, layer, /*reuse_mode=*/1, /*write_cache=*/false, camera_jitter);
+  }
+
+  /* 2. Sparse zero-history PT fallback for unmatched pixels (dust, thin silhouettes, sharp specular). */
+  const uint cov_idx = uint(inst_.sampling.current_coverage_index());
+  data_buf_.curr_jitter = camera_jitter;
+  data_buf_.sample_index = frame_cache_.lighting_seed + cov_idx * 97u;
+  data_buf_.light_domain_counts.w = data_buf_.sample_index;
+  data_buf_.pad0 &= ~(PT_DATA_FLAG_PREV_MOTION_VALID | PT_DATA_FLAG_PREV_COMPOSED_VALID |
+                      PT_DATA_FLAG_USE_RESTIR_GI | PT_DATA_FLAG_RESET_RESTIR_GI |
+                      PT_DATA_FLAG_RESET_SHARC | PT_DATA_FLAG_DECAY_SHARC |
+                      PT_DATA_FLAG_RESET_NEEAT | PT_DATA_FLAG_DLSS_RR_MODE |
+                      PT_DATA_FLAG_SHARED_LIGHTING | PT_DATA_FLAG_SIGMA_SUN |
+                      PT_DATA_FLAG_FILTER_DIRECT | PT_DATA_FLAG_USE_DEFORM_MV);
+  data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
+                    PT_DATA_FLAG_NPR_COMPONENTS;
+  data_buf_.vol_pad2 &= ~(PT_DATA_FLAG2_NRD_SH | PT_SKY_GUIDE_PHASE_MASK |
+                          PT_DATA_FLAG2_RIGID_MV | PT_DATA_FLAG2_DIRECT_RECONSTRUCT);
+  data_buf_.vol_pad2 |= PT_DATA_FLAG2_COVERAGE_REUSE | PT_DATA_FLAG2_GLOBAL_COMPONENTS;
+  data_buf_.world_env_params.z = data_buf_.world_env_params.w = 0.0f;
+  data_buf_.sub_sample_params = float4(1.0f, 0.0f, 1.0f, 1.0f);
+  data_buf_.push_update();
+
+  if (gpu::RTPipeline *active_rt = trace_pipeline_get()) {
+    {
+      ScopedTelemetrySample gbuf_sample(inst_.telemetry, TelemetryStageId::PTGBufferUnpack);
+      unpack_gbuffer(view, extent, frame_cache_.fallback_mask_tx.gpu_texture());
+    }
+    {
+      ScopedTelemetrySample trace_sample(inst_.telemetry, TelemetryStageId::PTTrace);
+      gpu::RTDispatchBindings b = trace_bindings(false);
+      b.width = uint32_t(extent.x);
+      b.height = uint32_t(extent.y);
+      b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
+      if (!active_rt->dispatch(b)) {
+        inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT sparse fallback pass");
+        return;
+      }
+    }
+    {
+      ScopedTelemetrySample res_sample(inst_.telemetry, TelemetryStageId::PTResolveComponents);
+      resolve_components(view, false, layer, /*reuse_mode=*/2, /*write_cache=*/false, camera_jitter);
+    }
+  }
+
+  /* 3. Composite reused lighting (and sparse fallback pixels) onto this coverage sample. */
+  data_buf_.pad0 = frame_cache_.lighting_pad0;
+  data_buf_.vol_pad2 = frame_cache_.lighting_vol_pad2 | PT_DATA_FLAG2_COVERAGE_REUSE;
+  data_buf_.curr_jitter = camera_jitter;
+  data_buf_.push_update();
+  combined_fb.bind();
+  {
+    ScopedTelemetrySample comp_sample(inst_.telemetry, TelemetryStageId::PTComposite);
+    composite_denoised_tx_ = frame_cache_.reconstruct ? frame_cache_.rr_beauty_tx.gpu_texture() :
+                                                        rb.nrd_output_tx.gpu_texture();
+    composite_fallback_mask_tx_ = frame_cache_.fallback_mask_tx.gpu_texture();
+    refraction_background_tx_ = primary_emission_tx_;
+    refraction_background_resolved_ = false;
+    inst_.manager->submit(composite_pass_, view);
+    composite_denoised_tx_ = rb.nrd_output_tx.gpu_texture();
+    composite_fallback_mask_tx_ = reuse_dummy_uint_tx_.gpu_texture();
+  }
 }
 
 void PathTracingModule::render(draw::View &view,
@@ -9263,6 +9639,14 @@ void PathTracingModule::render(draw::View &view,
 
   BLI_assert(!light_upload_pending_);
   ensure_active_mat_textures();
+
+  if (inst_.sampling.is_coverage_reuse_sample() && frame_cache_.valid &&
+      frame_cache_.extent == inst_.render_buffers.extent_get())
+  {
+    render_coverage_reuse(view, combined_fb, camera_jitter, layer);
+    return;
+  }
+  frame_cache_.valid = false;
 
   {
     ScopedTelemetrySample surf_sample(inst_.telemetry, TelemetryStageId::PTSurfaceEval);
@@ -9286,18 +9670,25 @@ void PathTracingModule::render(draw::View &view,
   for (int col = 0; col < 4; col++) {
     nrd_view_to_clip[col][2] = 0.5f * nrd_view_to_clip[col][2] + 0.5f * nrd_view_to_clip[col][3];
   }
-  if (!history_.has_prev) {
+  const bool is_pano = inst_.camera.is_panoramic();
+  const int pano_idx = std::clamp(active_face_, 0, 5);
+  float4x4 &hist_w2v = is_pano ? pano_face_history_[pano_idx].prev_world_to_view :
+                                 history_.prev_world_to_view;
+  float4x4 &hist_v2c = is_pano ? pano_face_history_[pano_idx].prev_view_to_clip :
+                                 history_.prev_view_to_clip;
+  float2 &hist_jitter = is_pano ? pano_face_history_[pano_idx].prev_jitter : history_.prev_jitter;
+  bool &hist_has_prev = is_pano ? pano_face_history_[pano_idx].has_prev : history_.has_prev;
+  if (!hist_has_prev) {
     /* Motion vectors are reprojections; store the un-jittered matrices so the shader can
      * project the primary hit consistently between frames without a jitter delta. */
-    history_.prev_world_to_view = nrd_world_to_view;
-    history_.prev_view_to_clip = nrd_view_to_clip;
-    history_.prev_jitter = camera_jitter;
-    history_.has_prev = true;
+    hist_w2v = nrd_world_to_view;
+    hist_v2c = nrd_view_to_clip;
+    hist_jitter = camera_jitter;
+    hist_has_prev = true;
     camera_moved_ = false;
   }
   else {
-    camera_moved_ = (history_.prev_world_to_view != nrd_world_to_view) ||
-                    (history_.prev_view_to_clip != nrd_view_to_clip);
+    camera_moved_ = (hist_w2v != nrd_world_to_view) || (hist_v2c != nrd_view_to_clip);
   }
 
   const int2 extent = inst_.render_buffers.extent_get();
@@ -9368,7 +9759,8 @@ void PathTracingModule::render(draw::View &view,
   /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
    * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
    * accumulation. Use our own monotonically increasing counter for the RNG seed instead. */
-  data_buf_.sample_index = history_.frame_counter++;
+  data_buf_.sample_index = is_pano ? pano_face_history_[pano_idx].frame_counter++ :
+                                     history_.frame_counter++;
   const uint debug_flags = uint(std::getenv("EEVEE_PT_DEBUG_FLAGS") ?
                                     std::atoi(std::getenv("EEVEE_PT_DEBUG_FLAGS")) :
                                     0);
@@ -9400,7 +9792,7 @@ void PathTracingModule::render(draw::View &view,
   history_reset_pending_ = false;
   lighting_reset_pending_ = false;
   /* Changing projection type also changes the depth convention and ray footprint. */
-  const bool projection_changed = history_.prev_view_to_clip[3][3] != nrd_view_to_clip[3][3];
+  const bool projection_changed = hist_v2c[3][3] != nrd_view_to_clip[3][3];
   const bool new_session = !history_.nrd_session_started || resolution_changed || projection_changed;
   /* Switching between raster coverage and layered camera hits changes the primary surface
    * even when visibility masks and light counts are unchanged. World-space caches can stay. */
@@ -9427,11 +9819,15 @@ void PathTracingModule::render(draw::View &view,
                                   !reconstruct && !shared_lighting && !debug_view_active() &&
                                   (channels & combined_channels) == combined_channels &&
                                   data_buf_.direct_scale == data_buf_.indirect_scale;
-  const int user_pt_spp = (realtime_1spp() || inst_.scene->eevee.pathtracing_debug_view != 0 ||
+  const int user_pt_spp = (realtime_1spp() || sequence_fast_1spp() ||
+                           inst_.scene->eevee.pathtracing_debug_view != 0 ||
                            inst_.scene->eevee.pathtracing_samples_initialized == 0) ?
                               1 :
                               std::clamp(inst_.scene->eevee.pathtracing_samples_per_pixel, 1, 16);
-  const int pt_spp = (user_pt_spp > 1) ? user_pt_spp : std::max(1, inst_.sampling.auto_pt_spp());
+  const int pt_spp = inst_.sampling.is_decoupled_coverage_active() ?
+                         inst_.sampling.plan().paths_per_evaluation :
+                         ((user_pt_spp > 1) ? user_pt_spp :
+                                              std::max(1, inst_.sampling.auto_pt_spp()));
   /* NRD SIGMA 5x5 penumbra estimation dilates fine wire-mesh shadows in viewport and
    * adds 5 GPU dispatches/frame. Route sun direct light through primary direct sampling
    * in both viewport and F12 for 1:1 sharpness and parity. */
@@ -9534,7 +9930,12 @@ void PathTracingModule::render(draw::View &view,
     const int2 tiles = math::divide_ceil(trace_extent, int2(PT_SKY_GUIDE_TILE));
     sky_guide_buf_.resize((int64_t(tiles.x) * tiles.y * 3 + 3) & ~int64_t(3));
     sky_phase = sky_guide_phase_;
-    if (!sky_phase || reset_camera_history || denoiser_switched || sampling_reset) {
+    const bool keep_seq_1spp_guide = seq_active && inst_.sampling.kept_sample_count() == 1 &&
+                                     history_.nrd_session_started && !sequence_cut_detected_ &&
+                                     !reset_camera_history && !denoiser_switched;
+    if (!sky_phase || reset_camera_history || denoiser_switched ||
+        (sampling_reset && !keep_seq_1spp_guide))
+    {
       sky_guide_buf_.clear_to_zero();
       sky_phase = 1u;
     }
@@ -9861,7 +10262,8 @@ void PathTracingModule::render(draw::View &view,
                                  std::bit_cast<uint>(clamp_vol_ind));
   data_buf_.sharc_capacity = target_sharc_cap;
   data_buf_.mat_tex_count = uint(active_mat_textures_.size());
-  const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
+  const bool use_psr = !is_ref_preset && !seq_unbiased &&
+                       ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
   const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
   pt_volume_.ensure_dummy_3d();
 
@@ -9890,20 +10292,21 @@ void PathTracingModule::render(draw::View &view,
   {
     sharc_decay_pending_ = true;
   }
+  const bool cut_first_sample = sequence_cut_detected_ && (eevee_sample_index == 1);
   const bool prev_mv_ready = prev_motion_valid_ && (prev_motion_extent_ == trace_extent) &&
-                             !new_session && !sequence_cut_detected_;
+                             !new_session && !cut_first_sample;
   const float sample_time = inst_.scene->r.cfra + inst_.scene->r.subframe;
   const bool shutter_step = inst_.motion_blur.is_requested() &&
                             sample_time != history_.prev_sample_time;
-  const bool use_deform_mv = inst_.is_viewport() ||
-                             (!new_session && (eevee_sample_index == 1 || shutter_step) &&
-                              !(sequence_cut_detected_ && eevee_sample_index == 1) &&
-                              (!seq_active || (!seq_unbiased &&
-                                               inst_.scene->eevee.pathtracing_seq_use_deform_mv)));
-  /* components_comp reprojects with current-frame gbuf_motion_tx_ (only needs history_.has_prev),
+  const bool use_rigid_mv = inst_.is_viewport() ||
+                            (!new_session && (eevee_sample_index == 1 || shutter_step) &&
+                             !cut_first_sample && (!seq_active || !seq_unbiased));
+  const bool use_deform_mv =
+      use_rigid_mv && (!seq_active || inst_.scene->eevee.pathtracing_seq_use_deform_mv);
+  /* components_comp reprojects with current-frame gbuf_motion_tx_ (only needs hist_has_prev),
    * and animated object motion (sharc_decay_pending_) must not wipe camera-space history. */
   const bool components_prev_ready =
-      prev_mv_ready || (history_.has_prev && !new_session && !sequence_cut_detected_);
+      prev_mv_ready || (hist_has_prev && !new_session && !cut_first_sample);
   components_history_valid_ &= components_prev_ready && !reset_camera_history && !lighting_reset &&
                                !sharc_reset_pending_ && !denoiser_switched;
   const bool film_transparent = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
@@ -9949,6 +10352,9 @@ void PathTracingModule::render(draw::View &view,
       (full_spec_depth ? PT_DATA_FLAG2_FULL_SPEC_DEPTH : 0u) |
       (direct_reconstruct ? PT_DATA_FLAG2_DIRECT_RECONSTRUCT : 0u) |
       (use_oidn3 ? PT_DATA_FLAG2_OIDN3_MODE : 0u) |
+      ((channels & PATHTRACING_EEVEE_CHANNEL_DIFFUSE) == 0 ? PT_DATA_FLAG2_DISABLE_DIFFUSE : 0u) |
+      ((channels & PATHTRACING_EEVEE_CHANNEL_SPECULAR) == 0 ? PT_DATA_FLAG2_DISABLE_SPECULAR : 0u) |
+      (use_rigid_mv ? PT_DATA_FLAG2_RIGID_MV : 0u) |
       (nrd_use_sh ? PT_DATA_FLAG2_NRD_SH : 0u);
   if (use_froxel) {
     const VolumesInfoData &vdata = inst_.volume.data_get();
@@ -10064,14 +10470,18 @@ void PathTracingModule::render(draw::View &view,
     data_buf_.light_domain_counts.w = ((data_buf_.sample_index - index) / kept) * kept + index;
   }
   data_buf_.taa_history_valid = taa_history_valid_ ? 1u : 0u;
-  data_buf_.prev_world_to_view = history_.prev_world_to_view;
-  data_buf_.prev_view_to_clip = history_.prev_view_to_clip;
+  data_buf_.prev_world_to_view = hist_w2v;
+  data_buf_.prev_view_to_clip = hist_v2c;
   data_buf_.curr_world_to_view = nrd_world_to_view;
   data_buf_.curr_view_to_clip = nrd_view_to_clip;
   data_buf_.curr_jitter = camera_jitter;
-  data_buf_.prev_jitter = history_.prev_jitter;
+  data_buf_.prev_jitter = hist_jitter;
   data_buf_.sub_sample_params = float4(1.0f, 0.0f, float(pt_spp), 1.0f);
   data_buf_.reuse_params = uint4(history_.sharc_train_index, 0u, 0u, 0u);
+  const float vdb_dt_frames = (!new_session && sample_time > history_.prev_sample_time) ?
+                                  (sample_time - history_.prev_sample_time) :
+                                  0.0f;
+  data_buf_.vol_lpv_params.z = std::bit_cast<uint>(vdb_dt_frames);
   data_buf_.push_update();
 
   /* Resolve point-independent nodes once for every consumer, including secondary hits,
@@ -10089,8 +10499,22 @@ void PathTracingModule::render(draw::View &view,
   }
   if (caustic_active) {
     ScopedTelemetrySample caust_sample(inst_.telemetry, TelemetryStageId::PTCaustics);
+    caustic_pass_.init();
+    caustic_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_CAUSTICS));
+    caustic_pass_.bind_ubo("pathtracing_data", &data_buf_);
+    caustic_pass_.bind_ssbo("instance_buf", &instance_buf_);
+    caustic_pass_.bind_ssbo("primitive_buf", &primitive_buf_);
+    caustic_pass_.bind_ssbo("material_buf", &material_buf_);
+    caustic_pass_.bind_ssbo("light_buf", &light_buf_);
+    caustic_pass_.bind_ssbo("out_caustic_buf", &caustic_buf_);
+    caustic_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
+    caustic_pass_.bind_tlas("scene_as", tlas_.get());
+    const int c_grid = std::clamp(int(data_buf_.pt_tuning.z), 64, 512);
+    caustic_pass_.dispatch(int3(c_grid / 8, c_grid / 8, 1));
+    caustic_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
     inst_.manager->submit(caustic_pass_, view);
   }
+  last_pt_spp_ = pt_spp;
 
   gpu::RTPipeline *active_rt = trace_pipeline_get();
 
@@ -10305,10 +10729,11 @@ void PathTracingModule::render(draw::View &view,
     if (!new_session && dt_frames > 1e-4f && scene_fps > 1e-3f) {
       frame_dt_ms = std::clamp((dt_frames / scene_fps) * 1000.0f, 1.0f, 250.0f);
     }
-    else if (reconstruct && !new_session && scene_fps > 1e-3f) {
-      /* Static offline DLSS-RR/OIDN3 stills share dt_frames == 0; scale to a sub-frame slice. */
-      const float samples_per_frame = std::max(1.0f, float(inst_.sampling.kept_sample_count()));
-      frame_dt_ms = std::clamp((1000.0f / scene_fps) / samples_per_frame, 1.0f, 16.67f);
+    else if (!new_session && scene_fps > 1e-3f) {
+      /* Intra-frame repeated samples share the same scene instant (dt_frames <= 1e-4f);
+       * pass a minimal sub-millisecond delta so 4 samples in a 30fps frame do not report
+       * 83ms / 58ms to NRD / DLSS-RR and over-decay static accumulation. */
+      frame_dt_ms = 0.1f;
     }
   }
   else if (!new_session && history_.prev_wall_time > 0.0) {
@@ -10317,14 +10742,17 @@ void PathTracingModule::render(draw::View &view,
   history_.prev_wall_time = now_wall;
   /* Match the time and matrices of the last sample consumed by the denoiser. */
   history_.prev_sample_time = sample_time;
-  history_.prev_world_to_view = nrd_world_to_view;
-  history_.prev_view_to_clip = nrd_view_to_clip;
+  hist_w2v = nrd_world_to_view;
+  hist_v2c = nrd_view_to_clip;
 
 #ifdef WITH_VULKAN_BACKEND
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
 
     gpu::NrdDenoiseInput nrd_input;
-    nrd_input.viewport_id = animation_slot_ ? static_cast<const void *>(animation_slot_) : this;
+    nrd_input.viewport_id = is_pano ?
+                                static_cast<const void *>(&pano_face_tokens_[pano_idx]) :
+                                (animation_slot_ ? static_cast<const void *>(animation_slot_) :
+                                                   this);
     nrd_input.is_still_render = !inst_.is_viewport() && !animation_slot_ && !seq_active;
     nrd_input.frame_time_delta_ms = frame_dt_ms;
     nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
@@ -10365,8 +10793,8 @@ void PathTracingModule::render(draw::View &view,
                                           float2(std::max(extent.x, 1), std::max(extent.y, 1));
     nrd_input.camera_jitter[0] = -camera_jitter.x * trace_jitter_scale.x;
     nrd_input.camera_jitter[1] = camera_jitter.y * trace_jitter_scale.y;
-    nrd_input.camera_jitter_prev[0] = -history_.prev_jitter.x * trace_jitter_scale.x;
-    nrd_input.camera_jitter_prev[1] = history_.prev_jitter.y * trace_jitter_scale.y;
+    nrd_input.camera_jitter_prev[0] = -hist_jitter.x * trace_jitter_scale.x;
+    nrd_input.camera_jitter_prev[1] = hist_jitter.y * trace_jitter_scale.y;
     nrd_input.reset_history = reset_camera_history || denoiser_switched || debug_view_changed ||
                               (sequence_cut_detected_ && eevee_sample_index == 1) ||
                               std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
@@ -10398,6 +10826,10 @@ void PathTracingModule::render(draw::View &view,
         dlss_in.camera_jitter[1] = oidn_sign * (-camera_jitter.y * trace_jitter_scale.y);
         dlss_in.auto_exposure = !(seq_active && inst_.scene->eevee.pathtracing_seq_lock_exposure);
         ScopedTelemetrySample oidn_sample(inst_.telemetry, TelemetryStageId::PTDenoiseOIDN3);
+        if (gpu::oidn3_failed(dlss_in.viewport_id)) {
+          oidn3_runtime_failed_ = true;
+          invalidate_all_temporal_history();
+        }
         denoised = !oidn3_runtime_failed_ && gpu::oidn3_denoise(dlss_in);
         oidn3_runtime_failed_ = !denoised;
       }
@@ -10439,6 +10871,10 @@ void PathTracingModule::render(draw::View &view,
         dlss_in.reset_history |= dlss_in.preset != history_.prev_dlss_preset;
         history_.prev_dlss_preset = dlss_in.preset;
         ScopedTelemetrySample dlss_sample(inst_.telemetry, TelemetryStageId::PTDenoiseDLSSRR);
+        if (gpu::dlss_rr_failed(dlss_in.viewport_id)) {
+          dlss_rr_runtime_failed_ = true;
+          invalidate_all_temporal_history();
+        }
         denoised = !dlss_rr_runtime_failed_ && gpu::dlss_rr_denoise(dlss_in);
         dlss_rr_runtime_failed_ = !denoised;
       }
@@ -10504,22 +10940,64 @@ void PathTracingModule::render(draw::View &view,
     }
     if (force_raw_fallback) {
       data_buf_.pad0 |= PT_DATA_FLAG_RAW_ONLY;
+      data_buf_.vol_pad2 &= ~PT_DATA_FLAG2_DIRECT_RECONSTRUCT;
       data_buf_.push_update();
     }
     /* REBLUR and ReSTIR must finish before any reader consumes the camera lighting. */
     const bool component_history = filter_direct ||
                                    (reconstruct && inst_.pipelines.needs_pt_components);
+    const bool capture_frame_cache = inst_.sampling.is_decoupled_coverage_active() &&
+                                     inst_.sampling.is_lighting_sample() &&
+                                     !should_discard_film_sample() && denoised && !is_pano &&
+                                     (trace_extent == extent);
+    if (capture_frame_cache) {
+      const eGPUTextureUsage cache_usage = eGPUTextureUsage(
+          GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+      frame_cache_.comp_tx.ensure_2d_array(
+          gpu::TextureFormat::UINT_32_32_32_32, extent, 2, cache_usage);
+      frame_cache_.guide_tx.ensure_2d_array(
+          gpu::TextureFormat::UINT_32_32_32_32, extent, 2, cache_usage);
+      frame_cache_.fallback_mask_tx.ensure_2d(
+          gpu::TextureFormat::UINT_32, extent, cache_usage);
+    }
     {
       ScopedTelemetrySample res_sample(inst_.telemetry, TelemetryStageId::PTResolveComponents);
-      resolve_components(view, denoised && component_history, layer);
+      resolve_components(view,
+                         denoised && component_history,
+                         layer,
+                         /*reuse_mode=*/0,
+                         capture_frame_cache);
+    }
+    if (capture_frame_cache && inst_.render_buffers.pt_components_tx.is_valid()) {
+      GPU_texture_copy(frame_cache_.comp_tx, inst_.render_buffers.pt_components_tx);
     }
     combined_fb.bind();
     {
       ScopedTelemetrySample comp_sample(inst_.telemetry, TelemetryStageId::PTComposite);
       /* The opaque pass has no previous layer. Keep the unused sampler valid. */
+      composite_denoised_tx_ = inst_.render_buffers.nrd_output_tx.gpu_texture();
+      composite_fallback_mask_tx_ = reuse_dummy_uint_tx_.gpu_texture();
       refraction_background_tx_ = primary_emission_tx_;
       refraction_background_resolved_ = false;
       inst_.manager->submit(composite_pass_, view);
+    }
+    if (capture_frame_cache) {
+      if (reconstruct && inst_.render_buffers.nrd_output_tx.is_valid()) {
+        frame_cache_.rr_beauty_tx.ensure_2d(
+            RenderBuffers::color_format,
+            extent,
+            GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+        GPU_texture_copy(frame_cache_.rr_beauty_tx, inst_.render_buffers.nrd_output_tx);
+      }
+      frame_cache_.extent = extent;
+      frame_cache_.lighting_jitter = camera_jitter;
+      frame_cache_.lighting_seed = data_buf_.sample_index;
+      frame_cache_.lighting_pad0 = data_buf_.pad0;
+      frame_cache_.lighting_vol_pad2 = data_buf_.vol_pad2;
+      frame_cache_.shared_lighting = shared_lighting;
+      frame_cache_.reconstruct = reconstruct;
+      frame_cache_.denoised = denoised;
+      frame_cache_.valid = true;
     }
     prev_composed_valid_ = true;
     /* Publish motion only after all camera consumers. Refraction writes to the other slot. */
@@ -10541,7 +11019,7 @@ void PathTracingModule::render(draw::View &view,
     }
 
     taa_history_valid_ = true;
-    history_.prev_jitter = camera_jitter;
+    hist_jitter = camera_jitter;
   }
 #endif
 
@@ -10561,6 +11039,114 @@ void PathTracingModule::render(draw::View &view,
   }
 }
 
+void PathTracingModule::render_sequence_taa(draw::View &view, gpu::Texture *outline_tx)
+{
+  if (!sequence_render_active() || sequence_unbiased_final() || !denoise_enabled() ||
+      inst_.sampling.kept_sample_count() > 1 || debug_view_active() ||
+      inst_.camera.is_panoramic() || std::getenv("EEVEE_PT_NO_TAA") != nullptr)
+  {
+    taa_frame_valid_ = false;
+    taa_outline_frame_valid_ = false;
+    return;
+  }
+  RenderBuffers &rb = inst_.render_buffers;
+  const int2 extent = rb.extent_get();
+  if (extent.x <= 0 || extent.y <= 0 || !rb.combined_tx.is_valid()) {
+    return;
+  }
+  const GPUSamplerState linear_filter = {GPU_SAMPLER_FILTERING_LINEAR};
+  const bool resized_hist = taa_history_tx_.ensure_2d(
+      gpu::TextureFormat::SFLOAT_16_16_16_16,
+      extent,
+      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  taa_scratch_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16,
+                            extent,
+                            GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  const bool cut_first_taa = sequence_cut_detected_ && (inst_.sampling.sample_index() <= 1);
+  const bool valid_history = !resized_hist && (taa_frame_valid_ || taa_history_restored_) &&
+                             !cut_first_taa && history_.has_prev;
+  const float2 curr_jitter = data_buf_.curr_jitter;
+  const float2 jitter_delta = valid_history ? (taa_prev_jitter_ - curr_jitter) : float2(0.0f);
+  const float min_blend = 0.10f;
+
+  taa_pass_.init();
+  taa_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_TAA));
+  taa_pass_.bind_ubo("pathtracing_data", &data_buf_);
+  taa_pass_.bind_texture("in_color_tx", &rb.combined_tx);
+  taa_pass_.bind_texture("in_history_tx", &taa_history_tx_, linear_filter);
+  taa_pass_.bind_texture("in_depth_tx", &rb.depth_tx);
+  taa_pass_.bind_texture("in_vector_tx", &rb.vector_tx);
+  taa_pass_.bind_image("out_color_img", &taa_scratch_tx_);
+  taa_pass_.push_constant("history_valid", valid_history);
+  taa_pass_.push_constant("jitter_delta", jitter_delta);
+  taa_pass_.push_constant("min_blend", min_blend);
+  taa_pass_.push_constant("velocity_scale", taa_velocity_scale_);
+  taa_pass_.push_constant("use_deform_mv", taa_use_deform_mv_);
+  taa_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
+                    GPU_BARRIER_FRAMEBUFFER);
+  taa_pass_.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
+  taa_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
+                    GPU_BARRIER_TEXTURE_UPDATE);
+  inst_.manager->submit(taa_pass_, view);
+
+  GPU_texture_copy(rb.combined_tx, taa_scratch_tx_);
+  draw::Texture::swap(taa_history_tx_, taa_scratch_tx_);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_FRAMEBUFFER);
+
+  if (outline_tx != nullptr && GPU_texture_width(outline_tx) == extent.x &&
+      GPU_texture_height(outline_tx) == extent.y &&
+      GPU_texture_format(outline_tx) == gpu::TextureFormat::SFLOAT_16_16_16_16)
+  {
+    const bool resized_outline = taa_outline_history_tx_.ensure_2d(
+        gpu::TextureFormat::SFLOAT_16_16_16_16,
+        extent,
+        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+    const bool valid_outline_history =
+        !resized_outline && (taa_outline_frame_valid_ || taa_outline_history_restored_) &&
+        !cut_first_taa && history_.has_prev;
+    const float2 outline_jitter_delta = valid_outline_history ? (taa_prev_jitter_ - curr_jitter) :
+                                                                float2(0.0f);
+
+    taa_outline_pass_.init();
+    taa_outline_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_TAA));
+    taa_outline_pass_.bind_ubo("pathtracing_data", &data_buf_);
+    taa_outline_pass_.bind_texture("in_color_tx", outline_tx);
+    taa_outline_pass_.bind_texture("in_history_tx", &taa_outline_history_tx_, linear_filter);
+    taa_outline_pass_.bind_texture("in_depth_tx", &rb.depth_tx);
+    taa_outline_pass_.bind_texture("in_vector_tx", &rb.vector_tx);
+    taa_outline_pass_.bind_image("out_color_img", &taa_scratch_tx_);
+    taa_outline_pass_.push_constant("history_valid", valid_outline_history);
+    taa_outline_pass_.push_constant("jitter_delta", outline_jitter_delta);
+    taa_outline_pass_.push_constant("min_blend", min_blend);
+    taa_outline_pass_.push_constant("velocity_scale", taa_velocity_scale_);
+    taa_outline_pass_.push_constant("use_deform_mv", taa_use_deform_mv_);
+    taa_outline_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
+                              GPU_BARRIER_FRAMEBUFFER);
+    taa_outline_pass_.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
+    taa_outline_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
+                              GPU_BARRIER_TEXTURE_UPDATE);
+    inst_.manager->submit(taa_outline_pass_, view);
+
+    GPU_texture_copy(outline_tx, taa_scratch_tx_);
+    draw::Texture::swap(taa_outline_history_tx_, taa_scratch_tx_);
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
+                       GPU_BARRIER_FRAMEBUFFER);
+    taa_outline_history_restored_ = false;
+    taa_outline_frame_valid_ = true;
+  }
+  else {
+    taa_outline_history_restored_ = false;
+    taa_outline_frame_valid_ = false;
+  }
+
+  taa_prev_jitter_ = curr_jitter;
+  taa_prev_world_to_view_ = data_buf_.curr_world_to_view;
+  taa_prev_view_to_clip_ = data_buf_.curr_view_to_clip;
+  taa_history_restored_ = false;
+  taa_frame_valid_ = true;
+}
+
 void PathTracingModule::render_refraction_layer(draw::View &view,
                                                 draw::Framebuffer &combined_fb,
                                                 const bool trace_lighting,
@@ -10570,6 +11156,16 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
     return;
   }
   ScopedTelemetrySample refr_sample(inst_.telemetry, TelemetryStageId::PTRefractionLayer);
+  const PathTracingData saved_data = static_cast<const PathTracingData &>(data_buf_);
+  struct RestoreDataGuard {
+    draw::UniformBuffer<PathTracingData> &buf;
+    const PathTracingData &saved;
+    ~RestoreDataGuard()
+    {
+      static_cast<PathTracingData &>(buf) = saved;
+      buf.push_update();
+    }
+  } restore_data_guard{data_buf_, saved_data};
   /* Keep camera jitter and sample index. Never train caches, advance the denoiser or
    * reproject an opaque surface onto the refractor in front of it. */
   data_buf_.pad0 &= ~(PT_DATA_FLAG_PREV_MOTION_VALID | PT_DATA_FLAG_PREV_COMPOSED_VALID |
@@ -10580,7 +11176,7 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
                       PT_DATA_FLAG_FILTER_DIRECT | PT_DATA_FLAG_USE_DEFORM_MV);
   data_buf_.pad0 |= PT_DATA_FLAG_DENOISE_OFF | PT_DATA_FLAG_RAW_ONLY |
                     PT_DATA_FLAG_REFRACTION_LAYER;
-  data_buf_.vol_pad2 &= ~(PT_DATA_FLAG2_NRD_SH | PT_SKY_GUIDE_PHASE_MASK);
+  data_buf_.vol_pad2 &= ~(PT_DATA_FLAG2_NRD_SH | PT_SKY_GUIDE_PHASE_MASK | PT_DATA_FLAG2_RIGID_MV);
   data_buf_.world_env_params.z = data_buf_.world_env_params.w = 0.0f;
   data_buf_.caustic_bounds_min.w = 0.0f;
   if (trace_lighting) {
@@ -10588,15 +11184,49 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
     if (pipeline == nullptr) {
       return;
     }
+    const bool is_cov_reuse = inst_.sampling.is_coverage_reuse_sample();
+    const int refr_spp = is_cov_reuse ? 1 : last_pt_spp_;
+    if (is_cov_reuse) {
+      const uint cov_idx = uint(inst_.sampling.current_coverage_index());
+      data_buf_.sample_index += cov_idx * 131u;
+      data_buf_.light_domain_counts.w = data_buf_.sample_index;
+    }
     data_buf_.push_update();
     const int2 extent = trace_extent_get(inst_.render_buffers.extent_get());
     unpack_gbuffer(view, extent);
     gpu::RTDispatchBindings bindings = trace_bindings(false);
     bindings.width = uint32_t(extent.x);
     bindings.height = uint32_t(extent.y);
-    if (!pipeline->dispatch(bindings)) {
-      inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT refraction trace pass");
-      return;
+    if (refr_spp <= 1) {
+      if (!pipeline->dispatch(bindings)) {
+        inst_.raytracing.report_hardware_shadow_error("failed to dispatch PT refraction trace pass");
+        return;
+      }
+    }
+    else {
+      const uint base_sample_idx = data_buf_.sample_index;
+      for (int sub = 0; sub < refr_spp; sub++) {
+        if (sub_data_bufs_[sub] == nullptr) {
+          sub_data_bufs_[sub] = std::make_unique<draw::UniformBuffer<PathTracingData>>();
+        }
+        PathTracingData &sd = static_cast<PathTracingData &>(*sub_data_bufs_[sub]);
+        sd = static_cast<const PathTracingData &>(data_buf_);
+        sd.sample_index = base_sample_idx * uint(refr_spp) + uint(sub);
+        sd.light_domain_counts.w = data_buf_.light_domain_counts.w * uint(refr_spp) +
+                                   uint(sub);
+        sd.sub_sample_params = float4(1.0f / float(sub + 1),
+                                      float(sub),
+                                      float(refr_spp),
+                                      (sub + 1 == refr_spp) ? 1.0f : 0.0f);
+        sub_data_bufs_[sub]->push_update();
+        bindings.pathtracing_data = static_cast<gpu::UniformBuf *>(*sub_data_bufs_[sub]);
+        if (!pipeline->dispatch(bindings)) {
+          inst_.raytracing.report_hardware_shadow_error(
+              "failed to dispatch PT refraction trace pass");
+          return;
+        }
+      }
+      bindings.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
     }
   }
   /* Emission-only materials still need zero light channels and their own pass values.
@@ -10607,9 +11237,24 @@ void PathTracingModule::render_refraction_layer(draw::View &view,
     data_buf_.pad0 |= PT_DATA_FLAG_FILTER_DIRECT;
     data_buf_.push_update();
   }
+  /* Swap main-layer pt_components_tx into dedicated scratch before refraction writes (O(1)). */
+  if (inst_.pipelines.needs_pt_components && !has_saved_main_components_ &&
+      inst_.render_buffers.pt_components_tx.is_valid())
+  {
+    const int2 comp_extent = inst_.render_buffers.extent_get();
+    refr_components_tx_.ensure_2d_array(
+        gpu::TextureFormat::UINT_32_32_32_32,
+        comp_extent,
+        2,
+        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+    draw::Texture::swap(inst_.render_buffers.pt_components_tx, refr_components_tx_);
+    has_saved_main_components_ = true;
+  }
   resolve_components(view, refr_spatial, layer);
   if (trace_lighting) {
     combined_fb.bind();
+    composite_denoised_tx_ = inst_.render_buffers.nrd_output_tx.gpu_texture();
+    composite_fallback_mask_tx_ = reuse_dummy_uint_tx_.gpu_texture();
     refraction_background_tx_ = inst_.pipelines.forward.background_color();
     refraction_background_resolved_ = inst_.pipelines.forward.background_resolved() &&
                                       inst_.volume.enabled();

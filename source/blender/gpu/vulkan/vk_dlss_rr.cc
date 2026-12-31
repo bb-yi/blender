@@ -33,6 +33,7 @@ namespace blender::gpu {
 #ifndef WITH_EEVEE_PT_DLSS
 DlssRrStatus dlss_rr_request(bool /*wait*/) { return DlssRrStatus::Unavailable; }
 bool dlss_rr_denoise(const DlssRrInput &) { return false; }
+bool dlss_rr_failed(const void *) { return false; }
 void dlss_rr_destroy_viewport(const void *) {}
 void dlss_rr_shutdown() {}
 #else
@@ -542,6 +543,20 @@ bool dlss_rr_denoise(const DlssRrInput &input)
   ci.dlss_node.user_data = p;
   context->render_graph().add_node(ci);
   return true;
+}
+
+bool dlss_rr_failed(const void *viewport_id)
+{
+  std::scoped_lock lock(g_dlss_states_mutex);
+  if (!g_dlss_states) {
+    return false;
+  }
+  for (DlssState *st : *g_dlss_states) {
+    if (st->key == viewport_id) {
+      return st->failed.load();
+    }
+  }
+  return false;
 }
 
 void dlss_rr_destroy_viewport(const void *viewport_id)

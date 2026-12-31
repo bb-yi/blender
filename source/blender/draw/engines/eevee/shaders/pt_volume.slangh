@@ -496,12 +496,14 @@ struct PtVdbWrsState {
   float3 wp0;
   float3 col_w0;
   float3 g0_params; /* x=g1, y=g2, z=g_blend */
+  uint   gi0;
   bool   has0;
 
   float  sum1;
   float3 wp1;
   float3 col_w1;
   float3 g1_params;
+  uint   gi1;
   bool   has1;
 
   float  sum_t_w;
@@ -601,6 +603,7 @@ void pt_integrate_vdb_single_span(uint gi,
                     wrs.wp0 = ro + rd * t_s;
                     wrs.col_w0 = w_rgb / w_s;
                     wrs.g0_params = float3(g1, g2, g_blend);
+                    wrs.gi0 = gi;
                     wrs.has0 = true;
                   }
                 }
@@ -610,6 +613,7 @@ void pt_integrate_vdb_single_span(uint gi,
                     wrs.wp1 = ro + rd * t_s;
                     wrs.col_w1 = w_rgb / w_s;
                     wrs.g1_params = float3(g1, g2, g_blend);
+                    wrs.gi1 = gi;
                     wrs.has1 = true;
                   }
                 }
@@ -820,6 +824,7 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
                 wrs.wp0 = ro + rd * t_s;
                 wrs.col_w0 = w_rgb / w_s;
                 wrs.g0_params = dom_phase;
+                wrs.gi0 = dom_gi;
                 wrs.has0 = true;
               }
             }
@@ -829,6 +834,7 @@ void pt_integrate_vdb_overlap_span(uint act_gis[16],
                 wrs.wp1 = ro + rd * t_s;
                 wrs.col_w1 = w_rgb / w_s;
                 wrs.g1_params = dom_phase;
+                wrs.gi1 = dom_gi;
                 wrs.has1 = true;
               }
             }
@@ -1078,8 +1084,8 @@ PtVolumeOut pt_integrate_vdb_segment(float3 ro,
   if (is_primary_ray && eval_lighting) {
     if (wrs.has0 && wrs.sum0 > 1e-7f) {
       float g_avg0 = lerp(wrs.g0_params.x, wrs.g0_params.y, wrs.g0_params.z);
-      uint rls0 = (wrs.best_gi < gcnt) ? volume_grid_buf[wrs.best_gi].link_pad.x : 0u;
-      bool woff0 = (wrs.best_gi < gcnt) && (volume_grid_buf[wrs.best_gi].link_pad.y != 0u);
+      uint rls0 = (wrs.gi0 < gcnt) ? volume_grid_buf[wrs.gi0].link_pad.x : 0u;
+      bool woff0 = (wrs.gi0 < gcnt) && (volume_grid_buf[wrs.gi0].link_pad.y != 0u);
       float3 d0 = pt_eval_vdb_direct_nee(
           wrs.wp0, rd, wrs.g0_params.x, wrs.g0_params.y, wrs.g0_params.z, rls0, woff0, rng);
       float3 m0 = pt_sample_volume_lpv(wrs.wp0, rd, g_avg0);
@@ -1087,8 +1093,8 @@ PtVolumeOut pt_integrate_vdb_segment(float3 ro,
     }
     if (wrs.has1 && wrs.sum1 > 1e-7f) {
       float g_avg1 = lerp(wrs.g1_params.x, wrs.g1_params.y, wrs.g1_params.z);
-      uint rls1 = (wrs.best_gi < gcnt) ? volume_grid_buf[wrs.best_gi].link_pad.x : 0u;
-      bool woff1 = (wrs.best_gi < gcnt) && (volume_grid_buf[wrs.best_gi].link_pad.y != 0u);
+      uint rls1 = (wrs.gi1 < gcnt) ? volume_grid_buf[wrs.gi1].link_pad.x : 0u;
+      bool woff1 = (wrs.gi1 < gcnt) && (volume_grid_buf[wrs.gi1].link_pad.y != 0u);
       float3 d1 = pt_eval_vdb_direct_nee(
           wrs.wp1, rd, wrs.g1_params.x, wrs.g1_params.y, wrs.g1_params.z, rls1, woff1, rng);
       float3 m1 = pt_sample_volume_lpv(wrs.wp1, rd, g_avg1);
@@ -1110,11 +1116,17 @@ PtVolumeOut pt_integrate_vdb_segment(float3 ro,
       out_v.guide_normal = pt_safe_normalize(
           pt_safe_vec3(pt_eval_vdb_grad_normal(dvg, wrs.best_gi_pg, -rd), -rd), -rd);
       float3 vel_l = pt_safe_vec3(pt_sample_vdb_vel(dvg, wrs.best_gi_pg));
-      float3 pg_prev = wrs.best_gi_pg - vel_l * dvg.phase_soot.w;
+      float vel_dt = pt_safe_float(asfloat(pt.vol_lpv_params.z), 0.0f);
+      float3 pg_prev = wrs.best_gi_pg - vel_l * (dvg.phase_soot.w * vel_dt);
       out_v.prev_world_pt = pt_safe_vec3(
           pt_mul_mat4(dvg.g2pw_c0, dvg.g2pw_c1, dvg.g2pw_c2, dvg.g2pw_c3, float4(pg_prev, 1.0f))
               .xyz,
           ro + rd * out_v.expected_t);
+      float3 curr_w_pt = pt_mul_mat4(
+          dvg.g2pw_c0, dvg.g2pw_c1, dvg.g2pw_c2, dvg.g2pw_c3, float4(wrs.best_gi_pg, 1.0f)).xyz;
+      if (dot(curr_w_pt - ro, rd) > 0.0f) {
+        out_v.expected_t = length(curr_w_pt - ro);
+      }
     }
   }
   return out_v;

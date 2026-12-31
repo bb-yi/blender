@@ -94,7 +94,13 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
   pre_auto_spp_sample_count_ = 0;
   const bool sequence = inst_.path_tracing.sequence_render_active();
   if (sequence) {
-    sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
+    if (inst_.path_tracing.sequence_fast_1spp()) {
+      motion_blur_steps_ = 1;
+      sample_count_ = 1;
+    }
+    else {
+      sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
+    }
   }
   sample_count_ = divide_ceil_u(sample_count_, motion_blur_steps_);
 
@@ -111,10 +117,14 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
   const bool explicit_dof_jitter = scene_ref != nullptr &&
                                    ((scene_ref->eevee.flag & SCE_EEVEE_DOF_JITTER) != 0);
   const bool motion_blur_requested = !inst_.is_viewport() && inst_.motion_blur.is_requested();
-  const bool auto_pt_dof_jitter = !explicit_dof_jitter && pt_enabled && !inst_.is_viewport() &&
-                                  !inst_.is_dlss_guide_render && scene_ref != nullptr &&
-                                  scene_ref->eevee.pathtracing_cycles_alignment != 0 &&
-                                  has_cam_dof && sample_count_ >= 4;
+  const bool preserve_pt_camera_samples = !explicit_dof_jitter && pt_enabled &&
+                                          !inst_.is_viewport() && !inst_.is_dlss_guide_render &&
+                                          scene_ref != nullptr &&
+                                          scene_ref->eevee.pathtracing_cycles_alignment != 0 &&
+                                          has_cam_dof && sample_count_ >= 4;
+  const bool auto_pt_dof_jitter = preserve_pt_camera_samples &&
+                                  scene_ref->eevee.pathtracing_preset ==
+                                      PATHTRACING_EEVEE_PRESET_REFERENCE;
   const bool user_explicit_pt_spp = scene_ref != nullptr &&
                                     scene_ref->eevee.pathtracing_samples_initialized != 0 &&
                                     scene_ref->eevee.pathtracing_samples_per_pixel > 1;
@@ -140,7 +150,7 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
                                     PATHTRACING_EEVEE_DENOISER_NRD_SH);
   if (pt_enabled && !inst_.is_viewport() && !sequence && motion_blur_steps_ == 1 &&
       scene_ref != nullptr && pt_denoise_on && pt_may_auto_spp &&
-      !explicit_dof_jitter && !auto_pt_dof_jitter &&
+      !explicit_dof_jitter && !preserve_pt_camera_samples &&
       scene_ref->eevee.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
       scene_ref->eevee.pathtracing_debug_view == 0 && !inst_.path_tracing.realtime_1spp() &&
       !user_explicit_pt_spp)
@@ -190,6 +200,13 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
 
   /* Each shutter time receives the same number of kept samples. */
   sample_count_ *= motion_blur_steps_;
+
+  plan_ = {};
+  plan_.shutter_steps = int(motion_blur_steps_);
+  plan_.coverage_samples = int(sample_count_);
+  plan_.lighting_evaluations = int(samples_per_shutter_step());
+  plan_.physical_lens = dof_ring_count_ > 0;
+  plan_.discarded_iterations = int(discard_count_);
 
   auto clamp_value_load = [](float value) { return (value > 0.0) ? value : unclamped_max; };
 
@@ -249,12 +266,49 @@ void Sampling::init(const Object &probe_object)
 void Sampling::end_sync()
 {
   if (auto_pt_spp_ > 1 && pre_auto_spp_sample_count_ > 0 && inst_.path_tracing.enabled() &&
-      (!inst_.path_tracing.denoise_enabled() || dof_ring_count_ > 0) &&
+      (!inst_.path_tracing.denoise_enabled() || dof_ring_count_ > 0 ||
+       inst_.pipelines.needs_pt_global_components) &&
       motion_blur_steps_ == 1)
   {
     sample_count_ = pre_auto_spp_sample_count_;
     auto_pt_spp_ = 1;
     pre_auto_spp_sample_count_ = 0;
+  }
+
+  const Scene *scene_ref = inst_.scene;
+  const uint64_t per_step = samples_per_shutter_step();
+  const bool decouple = !inst_.is_viewport() && inst_.is_image_render &&
+                        inst_.path_tracing.enabled() &&
+                        inst_.path_tracing.sequence_render_active() &&
+                        !inst_.path_tracing.sequence_unbiased_final() &&
+                        !inst_.path_tracing.sequence_fast_1spp() &&
+                        inst_.path_tracing.denoise_enabled() &&
+                        !inst_.path_tracing.debug_view_active() && scene_ref != nullptr &&
+                        scene_ref->eevee.pathtracing_preset != PATHTRACING_EEVEE_PRESET_REFERENCE &&
+                        !inst_.camera.is_panoramic() && dof_ring_count_ == 0 && per_step > 1 &&
+                        inst_.path_tracing.can_decouple_coverage();
+  plan_.shutter_steps = int(motion_blur_steps_);
+  plan_.coverage_samples = int(sample_count_);
+  plan_.physical_lens = dof_ring_count_ > 0;
+  plan_.discarded_iterations = int(discard_count_);
+  plan_.decoupled_coverage = decouple;
+  plan_.lighting_evaluations = decouple ? 1 : int(per_step);
+  if (decouple) {
+    if (const char *env_paths = std::getenv("EEVEE_PT_DECOUPLED_PATHS")) {
+      plan_.paths_per_evaluation = std::clamp(std::atoi(env_paths), 1, 16);
+    }
+    else if (scene_ref->eevee.pathtracing_samples_initialized != 0 &&
+             scene_ref->eevee.pathtracing_samples_per_pixel > 1)
+    {
+      plan_.paths_per_evaluation = std::clamp(
+          scene_ref->eevee.pathtracing_samples_per_pixel, 1, 16);
+    }
+    else {
+      plan_.paths_per_evaluation = (per_step >= 4) ? 2 : 1;
+    }
+  }
+  else {
+    plan_.paths_per_evaluation = 1;
   }
 
   if (reset_) {
@@ -295,7 +349,9 @@ void Sampling::update_time()
 
 bool Sampling::check_time_limit_reached() const
 {
-  if (time_limit_ > 0.0f && sample_ > 0 && viewport_sample_ > 0) {
+  const bool has_kept_sample = inst_.is_viewport() ? (sample_ > 0 && viewport_sample_ > 0) :
+                                                     (sample_ > discard_count_);
+  if (time_limit_ > 0.0f && has_kept_sample) {
     if (current_time_ - start_render_time_ >= time_limit_) {
       return true;
     }

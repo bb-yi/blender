@@ -10871,7 +10871,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_volume_mode_items[] = {
-      {PATHTRACING_EEVEE_VOLUME_SPARSE_LPV, "SPARSE_LPV", 0, "Sparse VDB", "Sparse brick atlas and light propagation"},
+      {PATHTRACING_EEVEE_VOLUME_SPARSE_LPV, "SPARSE_LPV", 0, "Sparse VDB", "Sparse OpenVDB brick atlas with direct volumetric scattering"},
       {PATHTRACING_EEVEE_VOLUME_LEGACY_BOX, "LEGACY_BOX", 0, "Homogeneous Box", "Uniform density inside volume bounds"},
       {0, nullptr, 0, nullptr, nullptr},
   };
@@ -10978,13 +10978,18 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {PATHTRACING_EEVEE_SEQ_FAST_AI,
        "FAST_AI",
        0,
-       "Fast AI Sequence (Post-Denoise)",
-       "Denoise each sample with DLSS-RR / NRD before accumulating into Film"},
+       "AI Sequence (Default + TAA)",
+       "Multi-sample AI sequence rendering (default 4 spp) with balanced Film Blackman-Harris AA for production stability"},
       {PATHTRACING_EEVEE_SEQ_UNBIASED_FINAL,
        "UNBIASED_FINAL",
        0,
        "Unbiased Final (Pre-Denoise)",
        "Force 100% native resolution, disable SHaRC and AI temporal reprojection for pure Monte Carlo averaging"},
+      {PATHTRACING_EEVEE_SEQ_FAST_1SPP,
+       "FAST_1SPP",
+       0,
+       "Fast 1 SPP (Draft + TAA)",
+       "Force 1 sample/frame with AI denoiser and post-composite TAA for fastest sequence previews"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem pathtracing_seq_sharc_policy_items[] = {

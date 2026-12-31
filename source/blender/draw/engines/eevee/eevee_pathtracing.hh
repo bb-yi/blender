@@ -216,6 +216,23 @@ struct VolumePersistentHistory {
   }
 };
 
+struct TaaPersistentHistory {
+  std::unique_ptr<draw::Texture> history_tx;
+  std::unique_ptr<draw::Texture> outline_history_tx;
+  int2 extent = int2(0);
+  float2 prev_jitter = float2(0.0f);
+  bool valid = false;
+
+  void reset()
+  {
+    history_tx.reset();
+    outline_history_tx.reset();
+    extent = int2(0);
+    prev_jitter = float2(0.0f);
+    valid = false;
+  }
+};
+
 /* Only the denoiser and motion state survive between consecutive frames of an animation.
  * Scene geometry, sampling buffers and film accumulation belong to the current instance. */
 struct PathTracingHistory {
@@ -226,11 +243,13 @@ struct PathTracingHistory {
   bool has_prev = false;
   float3 prev_cam_pos = float3(0.0f);
   float3 prev_cam_forward = float3(0.0f, 0.0f, -1.0f);
+  float4x4 prev_cam_viewinv = float4x4::identity();
   bool has_cam_pose = false;
   std::unique_ptr<PTDeviceStorageBuffer<SharcSlot>> persisted_sharc_buf;
   RptePersistentHistory persisted_rpte;
   ComponentsPersistentHistory persisted_components;
   VolumePersistentHistory persisted_volume;
+  TaaPersistentHistory persisted_taa;
   Map<draw::ObjectKey, float4x4> prev_object_to_world;
   /* Independent of EEVEE's looping viewport sample index. */
   uint frame_counter = 0;
@@ -531,9 +550,42 @@ class PathTracingModule {
    * prepass can still run for other objects that share the same froxel textures. */
   Set<const Object *> rejected_volume_objects_;
   bool gpu_froxel_emit_cam_only_ = false;
+  int gpu_froxel_emit_cam_only_count_ = 0;
   bool has_real_vdb_volumes_ = false;
   float gpu_froxel_anisotropy_sum_ = 0.0f;
   int gpu_froxel_anisotropy_count_ = 0;
+  struct DeferredProcVolume {
+    Object *ob = nullptr;
+    const Mesh *mesh = nullptr;
+    const bNode *vn = nullptr;
+    float3 lmin = float3(0.0f);
+    float3 lmax = float3(0.0f);
+    float anisotropy = 0.0f;
+    float3 sigma_s = float3(0.0f);
+    float3 sigma_a = float3(0.0f);
+    float3 emission = float3(0.0f);
+    float blackbody_intensity = 0.0f;
+    float3 blackbody_tint = float3(1.0f);
+    float temperature_kelvin = 1000.0f;
+    bool hide_camera = false;
+    bool emit_cam_only = false;
+    bool mesh_geo_dirty = false;
+    uint recv_ls = 0u;
+    uint world_off = 0u;
+    Vector<std::pair<draw::ObjectKey, float4x4>> instances;
+  };
+  Vector<DeferredProcVolume> deferred_proc_volumes_;
+  struct PanoFaceHistory {
+    float4x4 prev_world_to_view = float4x4::identity();
+    float4x4 prev_view_to_clip = float4x4::identity();
+    float2 prev_jitter = float2(0.0f);
+    uint frame_counter = 0u;
+    bool has_prev = false;
+  };
+  std::array<PanoFaceHistory, 6> pano_face_history_;
+  std::array<char, 6> pano_face_tokens_{};
+  int active_face_ = 4; /* PANORAMIC_FACE_NEG_Z */
+  bool is_first_pano_face_ = true;
   gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
   gpu::RTPipeline *rpte_dupmap_pipe_ = nullptr;
   gpu::RTPipeline *rpte_temporal_pipe_ = nullptr;
@@ -579,6 +631,20 @@ class PathTracingModule {
   bool components_history_valid_ = false;
   bool components_history_restored_ = false;
   VolumePersistentHistory pending_volume_history_;
+  draw::PassSimple taa_pass_{"PathTracing.TAA"};
+  draw::PassSimple taa_outline_pass_{"PathTracing.TaaOutline"};
+  draw::Texture taa_history_tx_{"PathTracing.TaaHistory"};
+  draw::Texture taa_outline_history_tx_{"PathTracing.TaaOutlineHistory"};
+  draw::Texture taa_scratch_tx_{"PathTracing.TaaScratch"};
+  bool taa_history_restored_ = false;
+  bool taa_outline_history_restored_ = false;
+  bool taa_frame_valid_ = false;
+  bool taa_outline_frame_valid_ = false;
+  float2 taa_prev_jitter_ = float2(0.0f);
+  float2 taa_velocity_scale_ = float2(1.0f, 0.0f);
+  bool taa_use_deform_mv_ = false;
+  float4x4 taa_prev_world_to_view_ = float4x4::identity();
+  float4x4 taa_prev_view_to_clip_ = float4x4::identity();
   int prev_volume_mode_ = -1;
 
   draw::StorageArrayBuffer<LightBVHNode, 1> light_bvh_buf_{"PathTracingLightBVHBuf"};
@@ -865,6 +931,28 @@ class PathTracingModule {
   float debug_view_ = 0.0f;
   bool debug_view_was_active_ = false;
   bool camera_moved_ = false;
+  int last_pt_spp_ = 1;
+  draw::Texture refr_components_tx_ = {"PT.RefractionComponents"};
+  bool has_saved_main_components_ = false;
+  struct FrameLightingCache {
+    draw::Texture comp_tx = {"PTFrameCacheComp"};
+    draw::Texture guide_tx = {"PTFrameCacheGuide"};
+    draw::Texture rr_beauty_tx = {"PTFrameCacheRRBeauty"};
+    draw::Texture fallback_mask_tx = {"PTFrameCacheFallbackMask"};
+    int2 extent = int2(0);
+    float2 lighting_jitter = float2(0.0f);
+    uint lighting_seed = 0u;
+    uint lighting_pad0 = 0u;
+    uint lighting_vol_pad2 = 0u;
+    bool valid = false;
+    bool shared_lighting = false;
+    bool reconstruct = false;
+    bool denoised = false;
+  } frame_cache_;
+  draw::Texture reuse_dummy_uint_tx_ = {"PTReuseDummyUint"};
+  draw::Texture reuse_dummy_uarray_tx_ = {"PTReuseDummyUArray"};
+  gpu::Texture *composite_denoised_tx_ = nullptr;
+  gpu::Texture *composite_fallback_mask_tx_ = nullptr;
 
   draw::PassSimple composite_pass_{"PathTracing.Composite"};
 
@@ -893,6 +981,16 @@ class PathTracingModule {
                                draw::Framebuffer &combined_fb,
                                bool trace_lighting,
                                DeferredLayer &layer);
+  void render_sequence_taa(draw::View &view, gpu::Texture *outline_tx = nullptr);
+  void set_active_face(int face_id, bool is_first)
+  {
+    active_face_ = std::clamp(face_id, 0, 5);
+    is_first_pano_face_ = is_first;
+  }
+  bool is_first_panoramic_face() const
+  {
+    return is_first_pano_face_;
+  }
 
   bool enabled() const
   {
@@ -910,6 +1008,7 @@ class PathTracingModule {
   void capture_world(gpu::Texture *cubemap);
   bool sequence_render_active() const;
   bool sequence_unbiased_final() const;
+  bool sequence_fast_1spp() const;
   bool should_discard_film_sample() const;
   bool is_first_kept_sequence_sample() const;
   bool validation_overlay_active() const;
@@ -981,6 +1080,7 @@ class PathTracingModule {
   bool wait_render_pipelines(RenderEngine *engine);
   bool ensure_shadow_pipeline(bool wait_ready);
   bool use_shared_lighting() const;
+  bool can_decouple_coverage() const;
   bool needs_gpu_froxel_volume() const;
   bool volume_object_rejected(const Object *ob) const
   {
@@ -1019,9 +1119,18 @@ class PathTracingModule {
   /** Pass r_pending to poll without waiting. A null result with pending false is a failure. */
   gpu::RTPipeline *trace_pipeline_get(bool *r_pending = nullptr);
   bool use_camera_alpha_peel() const;
-  void unpack_gbuffer(draw::View &view, int2 trace_extent);
+  void unpack_gbuffer(draw::View &view, int2 trace_extent, gpu::Texture *fallback_mask_tx = nullptr);
   gpu::RTDispatchBindings trace_bindings(bool reconstruct);
-  void resolve_components(draw::View &view, bool temporal, DeferredLayer &layer);
+  void resolve_components(draw::View &view,
+                          bool temporal,
+                          DeferredLayer &layer,
+                          int reuse_mode = 0,
+                          bool write_cache = false,
+                          const float2 &reuse_jitter = float2(0.0f));
+  void render_coverage_reuse(draw::View &view,
+                             draw::Framebuffer &combined_fb,
+                             const float2 &camera_jitter,
+                             DeferredLayer &layer);
   void allocate_surfaces();
   void evaluate_surfaces(draw::View &view);
   void light_sync(draw::ObjectRef &ob_ref, int instance_index = 0);

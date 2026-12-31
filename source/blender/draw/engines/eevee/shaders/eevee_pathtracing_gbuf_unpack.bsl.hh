@@ -63,7 +63,9 @@ struct UnpackResources {
   [[sampler(3)]] const sampler2D in_prev_motion_tx;
   [[sampler(4)]] const sampler2D in_prev_hist_age_tx;
   [[sampler(5)]] const sampler2D in_camera_background_tx;
+  [[sampler(6)]] const usampler2D in_fallback_mask_tx;
   [[push_constant]] const bool use_alpha_peel;
+  [[push_constant]] const bool use_fallback_mask;
   [[image(0, write, SFLOAT_32_32_32_32)]] image2D out_pos_t_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_norm_rough_img;
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_diff_img;
@@ -163,6 +165,16 @@ struct UnpackResources {
     if (edge || any(notEqual(src_px, center))) {
       uv_trace = (float2(src_px) + 0.5f) / float2(full_res);
     }
+  }
+  if (srt.use_fallback_mask && texelFetch(srt.in_fallback_mask_tx, src_px, 0).r == 0u) {
+    imageStore(srt.out_pos_t_img, px, float4(0.0f));
+    imageStore(srt.out_norm_rough_img, px, float4(0.0f));
+    imageStore(srt.out_diff_img, px, float4(0.0f));
+    imageStore(srt.out_spec_img, px, float4(0.0f));
+    imageStore(srt.out_emis_trans_img, px, float4(0.0f));
+    imageStore(srt.out_motion_img, px, float4(0.0f));
+    imageStore(srt.out_trans_img, px, float4(0.0f));
+    return;
   }
   const float3 ro = view.point_screen_to_world(float3(uv_trace, 0.0f));
   /* Avoid subtracting two nearly identical world positions at small near clips. */
@@ -421,7 +433,9 @@ struct UnpackResources {
     }
   }
 
-  const bool allow_obj_mv = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
+  const bool allow_rigid_mv = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_RIGID_MV) != 0u ||
+                              (srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
+  const bool allow_deform_mv = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u;
   const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
   const bool need_snap = true;
@@ -600,15 +614,18 @@ struct UnpackResources {
       }
     }
   }
-  /* A coarse ray proxy can place a mesh behind the strand within the snap tolerance.
-   * Never inherit its motion, normals or material flags on a rasterized hair pixel. */
-  if (hair_params != 0u && snapped_inst_id < srt.pathtracing_data.instance_count &&
-      (srt.instance_buf[snapped_inst_id].visibility_mask & PT_INST_FLAG_CURVES) == 0u)
-  {
-    wp = wp_approx;
-    hit_t = t_approx;
-    snapped_inst_id = 0xFFFFFFFFu;
-    snapped_prim_idx = 0xFFFFFFFFu;
+  /* Reject mismatched snap proxies so a raster surface never inherits another object's
+   * geometry, material flags, or motion (shadow shells and mesh<->hair cross-snaps). */
+  if (snapped_inst_id < srt.pathtracing_data.instance_count) {
+    const uint snap_mask = srt.instance_buf[snapped_inst_id].visibility_mask;
+    const bool is_shell = (snap_mask & PT_INST_FLAG_SHADOW_SHELL) != 0u;
+    const bool is_curve = (snap_mask & PT_INST_FLAG_CURVES) != 0u;
+    if (is_shell || (hair_params != 0u && !is_curve) || (hair_params == 0u && is_curve)) {
+      wp = wp_approx;
+      hit_t = t_approx;
+      snapped_inst_id = 0xFFFFFFFFu;
+      snapped_prim_idx = 0xFFFFFFFFu;
+    }
   }
   const float vz = (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f)).z;
   const bool npr_skip_direct =
@@ -650,7 +667,7 @@ struct UnpackResources {
   float3 prev_wp = wp;
   bool use_raster = !srt.shutter_motion || hair_params != 0u ||
                     snapped_inst_id >= srt.pathtracing_data.instance_count;
-  if (allow_obj_mv && snapped_inst_id < srt.pathtracing_data.instance_count) {
+  if (allow_rigid_mv && snapped_inst_id < srt.pathtracing_data.instance_count) {
     const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
     use_raster = use_raster || (inst.visibility_mask & PT_INST_FLAG_DEFORMING) != 0u;
     /* Static instances have identical current/previous transforms: skip per-pixel inverse(mat4). */
@@ -671,13 +688,15 @@ struct UnpackResources {
                           !any(isnan(vp.xy)) && !any(isinf(vp.xy));
   const bool next_valid = srt.velocity_scale.y != 0.0f && vp.z != VELOCITY_INVALID &&
                           !any(isnan(vp.zw)) && !any(isinf(vp.zw));
-  if (allow_obj_mv && !recovered_trans && use_raster && (prev_valid || next_valid)) {
+  bool used_raster_deform_mv = false;
+  if (allow_deform_mv && !recovered_trans && use_raster && (prev_valid || next_valid)) {
     const float2 velocity = prev_valid ? vp.xy * srt.velocity_scale.x :
                                         vp.zw * srt.velocity_scale.y;
     mv_px = velocity * 100.0f * float2(float(res.x), -float(res.y));
     if (srt.shutter_motion) {
       mv_px = clamp(mv_px, -float2(res), float2(res));
     }
+    used_raster_deform_mv = true;
   }
   else {
     const float4 prev_c = srt.pathtracing_data.prev_view_to_clip *
@@ -695,8 +714,23 @@ struct UnpackResources {
       mv_px = float2(-float(res.x), 0.0f);
     }
   }
+  const float2 trace_jitter_delta =
+      (srt.pathtracing_data.prev_jitter - srt.pathtracing_data.curr_jitter) *
+      (float2(res) / float2(full_res));
   const float prev_vz = (srt.pathtracing_data.prev_world_to_view * float4(prev_wp, 1.0f)).z;
-  const float mv_z = abs(prev_vz) - abs(vz);
+  float mv_z = abs(prev_vz) - abs(vz);
+  if (used_raster_deform_mv && (srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_MOTION_VALID) != 0u) {
+    const float2 prev_px_deform = float2(px) + trace_jitter_delta + float2(mv_px.x, -mv_px.y);
+    if (prev_px_deform.x >= 0.0f && prev_px_deform.y >= 0.0f &&
+        prev_px_deform.x < float(res.x) && prev_px_deform.y < float(res.y))
+    {
+      const int2 deform_np = clamp(int2(round(prev_px_deform)), int2(0), res - 1);
+      const float4 prev_m = texelFetch(srt.in_prev_motion_tx, deform_np, 0);
+      if (abs(prev_m.w) < 1.0e9f && abs(abs(prev_m.w) - abs(vz)) < 0.25f * max(abs(vz), 1.0f)) {
+        mv_z = abs(prev_m.w) - abs(vz);
+      }
+    }
+  }
 
   imageStore(srt.out_pos_t_img, px, float4(wp, hit_t));
   imageStore(srt.out_norm_rough_img, px, float4(n_out, r_out));
@@ -715,9 +749,6 @@ struct UnpackResources {
   float prev_disoccluded = 0.0f;
   float hist_age = 0.0f;
   if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_MOTION_VALID) != 0u) {
-    const float2 trace_jitter_delta =
-        (srt.pathtracing_data.prev_jitter - srt.pathtracing_data.curr_jitter) *
-        (float2(res) / float2(full_res));
     const float2 prev_px_f = float2(px) + trace_jitter_delta + float2(mv_px.x, -mv_px.y);
     if (prev_px_f.x < 0.0f || prev_px_f.y < 0.0f ||
         prev_px_f.x >= float(res.x) || prev_px_f.y >= float(res.y))

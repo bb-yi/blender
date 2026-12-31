@@ -253,18 +253,21 @@ int RenderBuffers::acquire(int2 extent)
   nrd_direct_tx.acquire_2d(nrd_extent, color_format, usage_attachment_read_write);
   /* Keep the descriptor layout fixed. The PT shader skips every component store on ordinary
    * materials, so only valid placeholder descriptors are needed there. */
-  const int2 component_extent = inst_.pipelines.needs_pt_components ? nrd_extent : int2(1);
+  const bool alloc_pt_comp = inst_.pipelines.needs_pt_components ||
+                             inst_.sampling.is_decoupled_coverage_active();
+  const int2 component_extent = alloc_pt_comp ? nrd_extent : int2(1);
   nrd_direct_diffuse_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
   nrd_direct_specular_tx.acquire_2d(component_extent, color_format, usage_attachment_read_write);
-  /* Shared REBLUR already owns both indirect signals. Raw refractors and explicit RR still
-   * require linear, camera-space samples in the auxiliary descriptors. */
-  const int2 indirect_extent = inst_.path_tracing.use_shared_lighting() && !has_refractors ?
+  /* Shared REBLUR already owns both indirect signals. Raw refractors, explicit RR, and
+   * decoupled-coverage sparse fallback still require linear, camera-space samples. */
+  const int2 indirect_extent = (inst_.path_tracing.use_shared_lighting() && !has_refractors &&
+                                !inst_.sampling.is_decoupled_coverage_active()) ?
                                    int2(1) :
                                    component_extent;
   nrd_indirect_diffuse_tx.acquire_2d(indirect_extent, color_format, usage_attachment_read_write);
   nrd_indirect_specular_tx.acquire_2d(indirect_extent, color_format, usage_attachment_read_write);
   pt_components_tx.ensure_2d_array(gpu::TextureFormat::UINT_32_32_32_32,
-                                   inst_.pipelines.needs_pt_components ? extent : int2(1),
+                                   alloc_pt_comp ? extent : int2(1),
                                    2,
                                    GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   nrd_shadow_tx.acquire_2d(nrd_extent, float_format, usage_attachment_read_write);

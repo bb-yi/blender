@@ -119,7 +119,10 @@ def test_1_sequence_render_system(out_dir):
     # 1a. Verify all 10 RNA properties and default values.
     assert eevee.pathtracing_seq_enable is False
     assert eevee.pathtracing_seq_mode == 'FAST_AI'
-    assert eevee.pathtracing_seq_samples == 1
+    assert eevee.pathtracing_seq_samples == 4
+    eevee.pathtracing_seq_mode = 'FAST_1SPP'
+    assert eevee.pathtracing_seq_mode == 'FAST_1SPP'
+    eevee.pathtracing_seq_mode = 'FAST_AI'
     assert eevee.pathtracing_seq_discard_first == 0
     assert eevee.pathtracing_seq_warmup == 5
     assert abs(eevee.pathtracing_seq_cut_distance - 2.5) < 1e-4

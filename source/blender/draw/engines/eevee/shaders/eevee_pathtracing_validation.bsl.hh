@@ -37,14 +37,16 @@ struct ValidationFragOut {
                                   [[out]] ValidationFragOut &frag_out)
 {
   const int2 texel = int2(frag_co.xy);
-  /* NRD writes OUT_VALIDATION top-down (tile 0..3 at pixelPos.y == 0), so flip Y when
-   * overlaying it onto the raster-space base image. This also makes the 4x4 tile labels
-   * and color bars appear upright. */
-  const int2 extent = imageSize(srt.in_validation_img).xy;
-  const int2 nrd_texel = int2(texel.x, extent.y - 1 - texel.y);
+  /* NRD writes OUT_VALIDATION top-down (tile 0..3 at pixelPos.y == 0), so map full-res
+   * coordinates into validation texture extent before flipping Y. Preserve base alpha. */
+  const int2 base_extent = max(imageSize(srt.in_base_img).xy, int2(1));
+  const int2 val_extent = max(imageSize(srt.in_validation_img).xy, int2(1));
+  const float2 uv = (float2(texel) + 0.5f) / float2(base_extent);
+  const int2 val_px = clamp(int2(uv * float2(val_extent)), int2(0), val_extent - 1);
+  const int2 nrd_texel = int2(val_px.x, val_extent.y - 1 - val_px.y);
   const float4 validation = imageLoad(srt.in_validation_img, nrd_texel);
-  const float3 base = imageLoad(srt.in_base_img, texel).rgb;
-  frag_out.color = float4(mix(base, validation.rgb, validation.a), 0.0f);
+  const float4 base = imageLoad(srt.in_base_img, texel);
+  frag_out.color = float4(mix(base.rgb, validation.rgb, validation.a), base.a);
 }
 
 PipelineGraphic validation(validation_vert, validation_frag);

@@ -110,6 +110,8 @@ class VolumeModule {
 
   /* Light Scattering. */
   PassSimple scatter_ps_ = {"Volumes.Scatter"};
+  PassSimple scatter_filter_ps_ = {"Volumes.ScatterFilter"};
+  Texture scatter_filtered_tx_ = {"volume_scatter_filtered_tx"};
   PassSimple diffusion_ps_ = {"Volumes.Diffusion"};
   Texture diffusion_tx_[2] = {{"volume_diffusion_seed"}, {"volume_diffusion_filtered"}};
   PassSimple detail_scatter_ps_ = {"Volumes.RefinePhase"};
@@ -133,6 +135,7 @@ class VolumeModule {
   gpu::Texture *scatter_history_tx_ = nullptr;
   gpu::Texture *extinction_history_tx_ = nullptr;
   gpu::Texture *scatter_result_tx_ = nullptr;
+  gpu::Texture *scatter_integration_tx_ = nullptr;
   gpu::Texture *extinction_result_tx_ = nullptr;
   gpu::Texture *integrated_scatter_result_tx_ = nullptr;
   gpu::Texture *integrated_transmit_result_tx_ = nullptr;
@@ -154,6 +157,8 @@ class VolumeModule {
   bool history_camera_is_perspective_ = false;
   /* Must be set to false on every event that makes the history invalid to sample. */
   bool valid_history_ = false;
+  /* True after draw_compute() ran for the current frame's lighting evaluation. */
+  bool frame_compute_valid_ = false;
 
   gpu::Batch *cube_batch_ = GPU_batch_unit_cube();
 
@@ -182,6 +187,7 @@ class VolumeModule {
   /** Forward and NPR refraction sample the camera segment at multiple depths. */
   bool use_raster_volume() const;
   bool use_hardware_shadows() const;
+  bool can_reuse_frame_compute() const;
 
   /* Returns the state of the module. */
   bool enabled() const

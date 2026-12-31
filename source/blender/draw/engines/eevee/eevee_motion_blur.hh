@@ -78,6 +78,7 @@ class MotionBlurModule {
   /** Copy of input frame and sub-frame to restore after render. */
   int initial_frame_;
   float initial_subframe_;
+  bool time_restored_ = false;
   /** Time of the frame we are rendering. */
   float frame_time_;
   /** Enum controlling when the shutter opens. See RenderData.motion_blur_position. */

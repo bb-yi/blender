@@ -181,10 +181,24 @@ void ShadingView::render()
   }
 
   const bool pt_enabled = inst_.path_tracing.enabled();
+  const uint pano_mask = inst_.camera.data_get().panoramic_view_mask;
+  bool is_first_face = true;
+  if (inst_.camera.is_panoramic()) {
+    for (int f = 0; f < int(face_id_); f++) {
+      if ((pano_mask & (1u << uint(f))) != 0u) {
+        is_first_face = false;
+        break;
+      }
+    }
+  }
+  inst_.path_tracing.set_active_face(int(face_id_), is_first_face);
   inst_.shadows.set_view(render_view_, extent_);
   inst_.volume.set_view(main_view_, extent_);
   inst_.uniform_data.data.push_update();
-  bool volume_compute_done = false;
+  const bool reuse_volume =
+      inst_.volume.can_reuse_frame_compute() &&
+      !(inst_.pipelines.data.draw_context & DRAW_CONTEXT_RENDER_TEXTURE_CAPTURE);
+  bool volume_compute_done = reuse_volume;
   /* Need to be set early for planar probe rendering (if using ray-cast node) and ray-cast nodes
    * in deferred / forward pipelines. */
   inst_.raytracing.thickness_parameters_setup(render_view_.winmat(), extent_);
@@ -278,7 +292,9 @@ void ShadingView::render()
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(render_view_, extent_, TelemetryShadowContext::MainView);
 
-  if (inst_.volume.use_raster_volume() || inst_.path_tracing.needs_gpu_froxel_volume()) {
+  if (!reuse_volume &&
+      (inst_.volume.use_raster_volume() || inst_.path_tracing.needs_gpu_froxel_volume()))
+  {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainVolumePrepass);
     inst_.volume.draw_prepass(main_view_);
   }
@@ -369,6 +385,10 @@ void ShadingView::render()
   if (defer_gbuffer_release) {
     inst_.gbuffer.release();
   }
+
+  /* Post-composite full-res TAA for PT sequence rendering (covers NPR outlines, particles &
+   * thin metallic edges before Pre-FX capture and 2D Post-DoF). */
+  inst_.path_tracing.render_sequence_taa(render_view_, inst_.outline.resolved_texture());
 
   gpu::Texture *outline_raw_tx = inst_.outline.resolved_texture();
   inst_.filter_materials.outline_input = outline_raw_tx;

@@ -184,7 +184,13 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     return result;
   }
   const InstanceRecord inst = instance_buf[instance_id];
-  const float3 albedo = saturate(color);
+  /* Preserve physical absorption and Russian roulette when reservoir sampling amplifies
+   * a low-weight subsurface closure above 1.0: normalize into a physical albedo for the
+   * walk and restore the reservoir scale only at exit. */
+  const float color_max = pt_max3(color);
+  const float color_scale = (color_max > 1.0f) ? (color_max / 0.85f) : 1.0f;
+  const float3 norm_color = max(color / color_scale, float3(0.0f));
+  const float3 albedo = saturate(norm_color);
   float g = (isnan(anisotropy) || isinf(anisotropy)) ? 0.0f : clamp(anisotropy, -0.99f, 0.99f);
   float3 alpha;
   float3 sigma = 1.0f / max(safe_radius, walk_eps);
@@ -199,7 +205,7 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
     alpha = (1.0f - s * s) / (1.0f - g * s * s);
   }
   alpha = clamp(alpha, 0.0f, 0.999999f);
-  float3 weight = color / max(albedo, 1e-5f);
+  float3 weight = norm_color / max(albedo, 1e-5f);
   weight *= min(alpha / 0.2f, 1.0f);
   alpha = max(alpha, 0.2f);
 
@@ -375,7 +381,7 @@ PtDiffuseEvent pt_subsurface_walk(uint instance_id,
       result.position = origin;
       result.geometric = dot(gn, dir) < 0.0f ? -gn : gn;
       result.normal = dot(result.geometric, sn) < 0.0f ? -sn : sn;
-      result.color = pt_safe_rgb(weight);
+      result.color = pt_safe_rgb(weight * color_scale);
       return result;
     }
 

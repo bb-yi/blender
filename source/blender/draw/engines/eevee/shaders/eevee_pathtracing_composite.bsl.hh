@@ -30,6 +30,7 @@ struct CompositeResources {
   [[sampler(4)]] const sampler2D hiz_tx;
   [[sampler(5)]] const sampler2D nrd_normal_roughness_tx;
   [[sampler(6)]] const sampler2D transmission_tx;
+  [[sampler(7)]] const usampler2D fallback_mask_tx;
   [[uniform(4)]] const PathTracingData &pathtracing_data;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[storage(1, read)]] const PrimarySurfaceRecord (&in_primary_surface_buf)[];
@@ -100,7 +101,9 @@ bool pt_dlss_same_surface(CompositeResources &srt,
                           int2 n_texel,
                           bool self_surface,
                           bool self_npr,
-                          float self_vz)
+                          float self_vz,
+                          bool check_trans = false,
+                          bool self_trans = false)
 {
   const gbuffer::Header n_header = gbuffer::read_header(n_texel);
   if ((!n_header.is_empty()) != self_surface || n_header.has_npr_payload() != self_npr) {
@@ -108,6 +111,9 @@ bool pt_dlss_same_surface(CompositeResources &srt,
   }
   if (!self_surface) {
     return true;
+  }
+  if (check_trans && n_header.has_transmission() != self_trans) {
+    return false;
   }
   const float nd = texelFetch(srt.hiz_tx, n_texel, 0).r;
   if (nd >= 1.0f - 1e-6f) {
@@ -125,32 +131,54 @@ struct RefractionFilter {
   float3 glass;
 };
 
-bool pt_same_refraction(CompositeResources &srt, int2 q, const RefractionFilter &glass_filter)
+bool pt_same_refraction(CompositeResources &srt,
+                        const gbuffer::Reader &reader,
+                        int2 q,
+                        const RefractionFilter &glass_filter,
+                        bool check_tint,
+                        uint self_object_id)
 {
   if (!glass_filter.enabled && !glass_filter.opaque) {
     return true;
   }
   const uint index = uint(q.y) * uint(imageSize(srt.in_radiance_img).x) + uint(q.x);
-  const bool glass = srt.in_primary_surface_buf[index].src_px_prim_pad.w == 2;
+  const int4 prim_info = srt.in_primary_surface_buf[index].src_px_prim_pad;
+  const bool glass = prim_info.w == 2;
   if (!glass || glass_filter.opaque) {
     return !glass && glass_filter.opaque;
+  }
+  const float4 b = texelFetch(srt.transmission_tx, q, 0);
+  if (b.a < 0.0f) {
+    return false;
+  }
+  if (!check_tint) {
+    if (self_object_id != 0u) {
+      const int2 raster = prim_info.xy;
+      const gbuffer::Header n_header = reader.read_header(raster);
+      if (n_header.use_object_id() && reader.read_object_id(raster) != self_object_id) {
+        return false;
+      }
+    }
+    return true;
   }
   /* Compare the camera closure, not the virtual receiver used for denoising.
    * The normalized inner product also rejects large changes in transmission strength.
    * It reduces to the normal filter's cosine test for equal magnitudes. */
   const float3 a = glass_filter.tint;
-  const float4 b = texelFetch(srt.transmission_tx, q, 0);
-  return b.a >= 0.0f && 2.0f * dot(a, b.rgb) >= 0.7f * (dot(a, a) + dot(b.rgb, b.rgb));
+  return 2.0f * dot(a, b.rgb) >= 0.7f * (dot(a, a) + dot(b.rgb, b.rgb));
 }
 
 bool pt_volume_same_layer(CompositeResources &srt,
+                          const gbuffer::Reader &reader,
                           int2 q,
                           int2 trace_extent,
                           bool is_dlss_rr,
                           bool surface,
                           bool npr,
                           float vz,
-                          const RefractionFilter &glass_filter)
+                          const RefractionFilter &glass_filter,
+                          bool check_tint = true,
+                          uint self_object_id = 0u)
 {
   if (is_dlss_rr) {
     /* RR stores albedo in the direct image. Use the raster coordinate chosen by unpack,
@@ -158,11 +186,11 @@ bool pt_volume_same_layer(CompositeResources &srt,
     const uint index = uint(q.y) * uint(trace_extent.x) + uint(q.x);
     const int2 raster = srt.in_primary_surface_buf[index].src_px_prim_pad.xy;
     return pt_dlss_same_surface(srt, raster, surface, npr, vz) &&
-           pt_same_refraction(srt, q, glass_filter);
+           pt_same_refraction(srt, reader, q, glass_filter, check_tint, self_object_id);
   }
   const float depth = imageLoad(srt.in_direct_img, q).a;
   return (depth > 0.0f) == surface && abs(depth - vz) <= 0.015f * max(vz, 0.1f) &&
-         pt_same_refraction(srt, q, glass_filter);
+         pt_same_refraction(srt, reader, q, glass_filter, check_tint, self_object_id);
 }
 
 RefractionFilter pt_refraction_filter(CompositeResources &srt,
@@ -244,9 +272,14 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
   const int2 trace_extent = imageSize(srt.in_radiance_img).xy;
   const float2 uv_norm = (float2(texel) + 0.5f) / float2(extent);
   const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
-  const bool volume = (srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
-                                                   PT_DATA_FLAG_RASTER_VOLUME)) ==
-                      PT_DATA_FLAG_HAS_VOLUMES;
+  const bool coverage_reuse =
+      (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_COVERAGE_REUSE) != 0u;
+  const bool is_fallback_reuse = coverage_reuse &&
+                                 (texelFetch(srt.fallback_mask_tx, texel, 0).r != 0u);
+  const bool volume = !coverage_reuse &&
+                      ((srt.pathtracing_data.pad0 & (PT_DATA_FLAG_HAS_VOLUMES |
+                                                     PT_DATA_FLAG_RASTER_VOLUME)) ==
+                       PT_DATA_FLAG_HAS_VOLUMES);
   int2 trace_texel = clamp(
       int2(uv_norm * float2(trace_extent)), int2(0), trace_extent - 1);
   /* The full-resolution coverage sample and the nearest trace sample can hit
@@ -265,7 +298,7 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
   glass_filter.opaque = scaled && surface && !refractor && !header.has_npr_payload() &&
                         !header.has_transmission();
   bool rr_glass_edge = false;
-  if (srt.debug_view < 0.5f &&
+  if (!coverage_reuse && srt.debug_view < 0.5f &&
       ((scaled && (refractor || alpha_volume || glass_filter.opaque || check_transmission)) ||
        (is_dlss_rr && check_transmission)))
   {
@@ -275,13 +308,36 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
                              65504.0f) :
                          0.0f;
     const bool npr = header.has_npr_payload();
+    const uint self_object_id = header.use_object_id() ? reader.read_object_id(texel) : 0u;
     if (check_transmission) {
       glass_filter = pt_refraction_filter(srt, reader, texel);
     }
     const int2 center = trace_texel;
     bool matched = true;
-    if (!pt_volume_same_layer(
-            srt, center, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter))
+    const bool center_geom_match = !scaled && is_dlss_rr && check_transmission &&
+                                   pt_volume_same_layer(srt,
+                                                        reader,
+                                                        center,
+                                                        trace_extent,
+                                                        is_dlss_rr,
+                                                        surface,
+                                                        npr,
+                                                        vz,
+                                                        glass_filter,
+                                                        false,
+                                                        self_object_id);
+    if (!center_geom_match &&
+        !pt_volume_same_layer(srt,
+                              reader,
+                              center,
+                              trace_extent,
+                              is_dlss_rr,
+                              surface,
+                              npr,
+                              vz,
+                              glass_filter,
+                              true,
+                              self_object_id))
     {
       const float2 pos = uv_norm * float2(trace_extent) - 0.5f;
       float best = 1e10f;
@@ -293,8 +349,17 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
           const float2 offset = float2(q) - pos;
           const float dist = dot(offset, offset);
           if (dist < best && any(notEqual(q, center)) &&
-              pt_volume_same_layer(
-                  srt, q, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter))
+              pt_volume_same_layer(srt,
+                                   reader,
+                                   q,
+                                   trace_extent,
+                                   is_dlss_rr,
+                                   surface,
+                                   npr,
+                                   vz,
+                                   glass_filter,
+                                   true,
+                                   self_object_id))
           {
             best = dist;
             trace_texel = q;
@@ -310,17 +375,37 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
     }
     /* A thin pane has no same-layer support along at least one axis. Keep its
      * matched camera ray. At an ordinary silhouette the interior neighbour still
-     * supports reconstruction, so exposing the noisy ray would cause shimmer. */
+     * supports reconstruction, so exposing the noisy ray would cause shimmer.
+     * Check geometric continuity (object ID + depth + glass flag) without comparing
+     * stochastic RGB closure tint so continuous glass stays denoised by DLSS-RR. */
     if (is_dlss_rr && matched && glass_filter.enabled && glass_filter.smooth_glass) {
       rr_glass_edge = any(notEqual(trace_texel, center));
       for (int axis = 0; axis < 2 && !rr_glass_edge; axis++) {
         const int2 offset = axis == 0 ? int2(1, 0) : int2(0, 1);
         const int2 a = clamp(center + offset, int2(0), trace_extent - 1);
         const int2 b = clamp(center + offset * -1, int2(0), trace_extent - 1);
-        rr_glass_edge = !pt_volume_same_layer(
-                            srt, a, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter) &&
-                        !pt_volume_same_layer(
-                            srt, b, trace_extent, is_dlss_rr, surface, npr, vz, glass_filter);
+        rr_glass_edge = !pt_volume_same_layer(srt,
+                                              reader,
+                                              a,
+                                              trace_extent,
+                                              is_dlss_rr,
+                                              surface,
+                                              npr,
+                                              vz,
+                                              glass_filter,
+                                              false,
+                                              self_object_id) &&
+                        !pt_volume_same_layer(srt,
+                                              reader,
+                                              b,
+                                              trace_extent,
+                                              is_dlss_rr,
+                                              surface,
+                                              npr,
+                                              vz,
+                                              glass_filter,
+                                              false,
+                                              self_object_id);
       }
     }
   }
@@ -332,9 +417,24 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
   const float2 raster_uv = uv_norm - srt.pathtracing_data.curr_jitter * inv_extent;
   const float2 rr_uv = float2(raster_uv.x, 1.0f - raster_uv.y);
   const uint aux_index = uint(trace_texel.y) * uint(trace_extent.x) + uint(trace_texel.x);
-  const PathTracingAux aux = srt.in_aux_buf[aux_index];
-  const bool is_sc = (aux.emission.w > 1.5f);
-  const bool alpha_composed = (aux.emission.w < -0.5f);
+  PathTracingAux aux;
+  if (!coverage_reuse) {
+    aux = srt.in_aux_buf[aux_index];
+  }
+  else {
+    const bool rr_has_deferred_alpha =
+        (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_HAS_DEFERRED_ALPHA) != 0u &&
+        srt.debug_view < 0.5f;
+    const bool rr_film_transp =
+        (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
+    const float rr_em_tr = (is_dlss_rr && rr_has_deferred_alpha && rr_film_transp) ? 1.0f : 0.0f;
+    aux.diff_factor = float4(rr_em_tr, rr_em_tr, rr_em_tr, 0.0f);
+    aux.spec_factor = float4(1.0f, 1.0f, 1.0f, 0.0f);
+    aux.emission = float4(0.0f);
+    aux.psr_throughput = float4(0.0f);
+  }
+  const bool is_sc = !coverage_reuse && (aux.emission.w > 1.5f);
+  const bool alpha_composed = !coverage_reuse && (aux.emission.w < -0.5f);
   const bool film_transp = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_FILM_TRANSPARENT) != 0u;
   /* Coverage and pre-shaded strokes belong to the raster sample. RR cannot reconstruct
    * their color from a coarser stochastic coverage mask or a neighboring lit surface. */
@@ -359,9 +459,9 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
    * stochastic coverage; non-alpha sky/unlit stays on the reconstructed plate for
    * silhouette alignment with direct 1:1 Film accumulation. */
   if (srt.debug_view < 0.5f && !is_sc && !alpha_composed && (surface || !volume) &&
-      (shared_lighting || header.has_npr_payload() ||
+      (is_fallback_reuse || shared_lighting || header.has_npr_payload() ||
        (!volume && (unlit || !surface) &&
-        !(pt_direct_reconstruct && full_beauty_channels && !has_deferred_alpha))))
+        !(pt_direct_reconstruct && full_beauty_channels && !has_deferred_alpha && !surface))))
   {
     const float4 primary = texelFetch(srt.primary_tx, texel, 0);
     float3 radiance = surface ? primary.rgb * srt.use_direct : primary.rgb;
@@ -425,6 +525,7 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
                                 pt_hiz_linear_view_z(self_d, srt.pathtracing_data.curr_view_to_clip) :
                                 0.0f;
       const bool self_npr = header.has_npr_payload();
+      const bool self_trans = header.has_transmission();
       const float2 rr_px_f = rr_uv * float2(extent) - 0.5f;
       const int2 b0 = int2(floor(rr_px_f));
       const float2 fr = clamp(rr_px_f - float2(b0), float2(0.0f), float2(1.0f));
@@ -437,7 +538,7 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
               int2(round(float2(q.x, extent.y - 1 - q.y) + srt.pathtracing_data.curr_jitter)),
               int2(0),
               extent - 1);
-          if (pt_dlss_same_surface(srt, q_raster, surface, self_npr, self_vz)) {
+          if (pt_dlss_same_surface(srt, q_raster, surface, self_npr, self_vz, true, self_trans)) {
             const float bil_w = ((dx == 0) ? (1.0f - fr.x) : fr.x) *
                                 ((dy == 0) ? (1.0f - fr.y) : fr.y);
             acc += texelFetch(srt.denoised_tx, q, 0).rgb * bil_w;
@@ -455,19 +556,19 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
         const float2 dx = float2(inv_extent.x, 0.0f);
         const float2 dy = float2(0.0f, inv_extent.y);
         const float3 rc_b = pt_dlss_same_surface(
-                                srt, clamp(texel + int2(0, 1), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                srt, clamp(texel + int2(0, 1), int2(0), extent - 1), surface, self_npr, self_vz, true, self_trans) ?
                                 textureLod(srt.denoised_tx, rr_uv - dy, 0.0f).rgb :
                                 center_rgb;
         const float3 rc_d = pt_dlss_same_surface(
-                                srt, clamp(texel + int2(-1, 0), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                srt, clamp(texel + int2(-1, 0), int2(0), extent - 1), surface, self_npr, self_vz, true, self_trans) ?
                                 textureLod(srt.denoised_tx, rr_uv - dx, 0.0f).rgb :
                                 center_rgb;
         const float3 rc_f = pt_dlss_same_surface(
-                                srt, clamp(texel + int2(1, 0), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                srt, clamp(texel + int2(1, 0), int2(0), extent - 1), surface, self_npr, self_vz, true, self_trans) ?
                                 textureLod(srt.denoised_tx, rr_uv + dx, 0.0f).rgb :
                                 center_rgb;
         const float3 rc_h = pt_dlss_same_surface(
-                                srt, clamp(texel + int2(0, -1), int2(0), extent - 1), surface, self_npr, self_vz) ?
+                                srt, clamp(texel + int2(0, -1), int2(0), extent - 1), surface, self_npr, self_vz, true, self_trans) ?
                                 textureLod(srt.denoised_tx, rr_uv + dy, 0.0f).rgb :
                                 center_rgb;
         dlss_rgb = pt_apply_rcas_5tap(center_rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
@@ -544,19 +645,22 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
     float3 debug_color = float3(0.0f);
     const float mode = srt.debug_view;
     if (is_dlss_rr) {
-      // DLSS-RR 下模式 6 (SpecHitDist) 与模式 8+ (Direct/Guide) 均已在 Slang 写入 raw 通道，
-      // 避免去读取绑定给 NRD SIGMA 的 UNORM_8 阴影贴图
+      /* DLSS-RR / OIDN3 outputs a joint reconstructed Beauty buffer rather than separate
+       * diffuse/specular denoised passes. Avoid misreporting guide albedos (in_specular_img /
+       * in_direct_img) as lighting channels. Mode 6 (SpecHitDist) and 8+ write raw guides. */
       if (mode < 1.5f) {
         debug_color = denoised.rgb * dlss_inv_exp;
       }
       else if (mode < 2.5f) {
-        debug_color = imageLoad(srt.in_direct_img, trace_nrd_texel).rgb;
+        /* Joint reconstruction has no standalone denoised specular pass. */
+        debug_color = denoised.rgb * dlss_inv_exp;
       }
       else if (mode < 3.5f) {
         debug_color = raw.rgb * dlss_inv_exp;
       }
       else if (mode < 4.5f) {
-        debug_color = raw_spec.rgb;
+        /* Joint reconstruction has no standalone raw specular lighting pass. */
+        debug_color = float3(0.0f);
       }
       else if (mode >= 5.5f && mode < 6.5f) {
         debug_color = raw.rgb;
@@ -685,7 +789,7 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
           continue;
         }
         const float vz_rel = abs(st_direct.a - vz_ref) / max(vz_ref, 0.1f);
-        if (vz_rel > 0.015f || !pt_same_refraction(srt, st, glass_filter)) {
+        if (vz_rel > 0.015f || !pt_same_refraction(srt, reader, st, glass_filter, true, 0u)) {
           continue;
         }
         const float3 st_n = ref_sky ?

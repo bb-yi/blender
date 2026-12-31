@@ -2672,6 +2672,7 @@ enum PathTracingEEVEE_VolumeMode : char {
 enum PathTracingEEVEE_SeqMode : char {
   PATHTRACING_EEVEE_SEQ_FAST_AI = 0,
   PATHTRACING_EEVEE_SEQ_UNBIASED_FINAL = 1,
+  PATHTRACING_EEVEE_SEQ_FAST_1SPP = 2,
 };
 
 enum PathTracingEEVEE_SeqSharcPolicy : char {
@@ -3020,7 +3021,7 @@ struct SceneEEVEE {
   char pathtracing_seq_use_deform_mv = 1;
   char pathtracing_seq_initialized = 1;
   char _pad_pathtracing_seq[2] = {};
-  int pathtracing_seq_samples = 1;
+  int pathtracing_seq_samples = 4;
   int pathtracing_seq_discard_first = 0;
   int pathtracing_seq_warmup = 5;
   float pathtracing_seq_cut_distance = 2.5f;
