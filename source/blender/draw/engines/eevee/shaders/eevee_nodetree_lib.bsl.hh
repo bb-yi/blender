@@ -1791,8 +1791,20 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
         coords.screen.xy = eevee::camera::uv_from_world(cam, P) * cam.uv_scale + cam.uv_bias;
       }
       else {
-        /* Orthographic world rays share a direction; retain their varying view position. */
-        coords.screen.xy = view.point_view_to_screen(sd.world_view_position).xy;
+        if (kg.pipe.is_volume_pipe) [[static_branch]] {
+          /* World volume: P is the froxel position and N is zero. */
+          coords.screen.xy = view.point_world_to_screen(P).xy;
+        }
+        else if (dot(sd.world_view_position, sd.world_view_position) > 0.0f) {
+          /* World background: retain view-space position directly (handles orthographic rays
+           * that share a direction while avoiding world-origin precision loss). */
+          coords.screen.xy = view.point_view_to_screen(sd.world_view_position).xy;
+        }
+        else {
+          /* World direction fallback when view position is unset (e.g. probe/cubemap capture):
+           * transform P as a direction for precision when the camera is far from the origin. */
+          coords.screen.xy = view.point_view_to_screen(view.normal_world_to_view(P)).xy;
+        }
         coords.screen.xy = coords.screen.xy * cam.uv_scale + cam.uv_bias;
       }
     }

@@ -7,7 +7,7 @@ This folder contains blendfiles that are known to be invalid (either from unknow
 This file gathers as much information as possible about each of them.
 
 `invalid_ca_la_id_code.blend`
-=============================
+======================
 
 This file was generated from a default startup scene, by altering the written IDcode of `Camera` and `Lamp` data-blocks, with the following patch:
 
@@ -33,7 +33,7 @@ This file was generated from a default startup scene, by altering the written ID
 ```
 
 Corrupt SDNA
-============
+=====
 
 Factory-startup saves with a few bytes altered to corrupt the file header (`DNA1`) or a file-block header.
 Each crashed the reader before its fix; the expected rejection is checked in `tests/python/bl_blendfile_versioning.py`.
@@ -67,7 +67,7 @@ As above, on a window's `WorkSpaceInstanceHook` sub-block.
 The partially-read window was dereferenced while freeing the invalidated file (crash).
 
 Corrupt Point Caches
-====================
+=============
 
 Files named `invalid_pointcache_*.blend` with a point cache baked for frames 1 to 3 to the
 `blendcache_invalid_pointcache_*` directory. The frame 2 `.bphys` file is corrupt, and the
@@ -115,7 +115,7 @@ Extra data with more items than present in the file (buffer overflow).
 A dynamic paint cache without version and surface type after the header (buffer overflow).
 
 Corrupt File-Blocks
-===================
+============
 
 Saves of a simple scene, or of a file linking a collection from a library, with file-blocks altered.
 
@@ -225,6 +225,11 @@ larger struct (crash).
 
 An area with 3D viewport space data, but its space type changed to Info.
 
+`invalid_bone_collection_root_count.blend`
+------------------------------------------
+
+An armature with a negative bone collection root count (buffer overflow).
+
 `invalid_screen_edge_vertex.blend`
 ----------------------------------
 
@@ -255,3 +260,23 @@ An image's preview pointer set to all ones, the hash map's empty key (crash).
 ---------------------------------
 
 An image's empty packed files list with an arbitrary last pointer (crash).
+
+`invalid_struct_size_view_layer.blend`
+--------------------------------------
+
+A view layer retyped to `ListBase` and truncated (buffer overflow) - tests also handling of GLOB data.
+
+`invalid_scene_tool_settings_missing.blend`
+-------------------------------------------
+
+A scene with an unresolvable tool settings pointer (crash).
+
+`invalid_id_property_array_type.blend`
+--------------------------------------
+
+A scene custom property array with an unknown subtype, keeping its unresolved data pointer (crash).
+
+`invalid_custom_data_active_layer.blend`
+----------------------------------------
+
+A mesh vertex group layer with an out of range active layer offset (buffer overflow).
