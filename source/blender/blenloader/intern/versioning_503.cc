@@ -1101,8 +1101,9 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
           bNode *ray_out = bke::node_add_static_node(nullptr, *ntree, SH_NODE_OUTPUT_RAY_SURFACE);
           ray_out->location[0] = node.location[0];
           ray_out->location[1] = node.location[1] - 240.0f;
-          if (!has_ray_output &&
-              (!active_out_has_ray_link || &node == active_eevee_out) && !ray_link->is_muted())
+          if (!has_ray_output && !ray_link->is_muted() &&
+              (active_eevee_out != nullptr ? (&node == active_eevee_out) :
+                                             (node.custom1 != SHD_OUTPUT_CYCLES)))
           {
             ray_out->flag |= NODE_DO_OUTPUT;
             has_ray_output = true;

@@ -2394,6 +2394,7 @@ void extract_surface_node(const bNode *node,
     out.base_color_tex = image_slot("Color", SOCK_RGBA);
     out.normal_tex = image_slot("Normal", SOCK_VECTOR);
     out.is_translucent = true;
+    out.metallic = 0.0f;
     out.roughness = 1.0f;
     out.transmission = 1.0f;
     out.specular_ior_level = 0.0f;
@@ -2706,9 +2707,16 @@ void extract_surface_node(const bNode *node,
                                (m2.transmission_tex.image ? m2.transmission_tex :
                                                             m1.transmission_tex);
     out.thin_walled = m1.thin_walled || m2.thin_walled;
-    out.is_translucent = m1.is_translucent || m2.is_translucent;
     const bool has_linked_fac = !is_add && factor != nullptr && factor->link != nullptr &&
                                 factor->link->is_used();
+    const bool m1_active = is_add || has_linked_fac || fac < 1.0f - 1e-5f;
+    const bool m2_active = is_add || has_linked_fac || fac > 1e-5f;
+    const bool m1_glass = m1_active && !m1.is_translucent && !m1.transparent_closure &&
+                          m1.transmission > 0.01f;
+    const bool m2_glass = m2_active && !m2.is_translucent && !m2.transparent_closure &&
+                          m2.transmission > 0.01f;
+    out.is_translucent = ((m1_active && m1.is_translucent) || (m2_active && m2.is_translucent)) &&
+                         !(m1_glass || m2_glass);
     out.diffuse_only = m1.diffuse_only && m2.diffuse_only;
     if (out.diffuse_only) {
       out.specular_ior_level = 0.0f;
@@ -3479,7 +3487,7 @@ bool PathTracingModule::init()
                                     RAYTRACE_EEVEE_METHOD_PATH_TRACING;
 #ifdef WITH_EEVEE_PT_SER
   const bool ray_query_supported = GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-                                   GPU_ray_query_support() && GPU_max_textures() >= 271;
+                                   GPU_pt_ray_query_support();
 #else
   const bool ray_query_supported = false;
 #endif
@@ -9038,7 +9046,9 @@ void PathTracingModule::resolve_denoiser(bool preview)
                           inst_.scene->eevee.pathtracing_denoiser_backend :
                           PATHTRACING_EEVEE_DENOISER_AUTO;
   const bool oidn3 = backend == PATHTRACING_EEVEE_DENOISER_OIDN3;
-  if (oidn3 ? oidn3_runtime_failed_ : dlss_rr_runtime_failed_) {
+  const bool retry_pref = PathTracingEEVEE_DenoiserBackend(backend) !=
+                          history_.prev_user_denoiser_pref;
+  if (!retry_pref && (oidn3 ? oidn3_runtime_failed_ : dlss_rr_runtime_failed_)) {
     return;
   }
   if (backend == PATHTRACING_EEVEE_DENOISER_AUTO) {

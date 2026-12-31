@@ -1835,15 +1835,16 @@ bool Dlss5D3D12Session::begin_offline_frame(const Dlss5OfflineFrame &frame)
       cache.animation.clear();
       cache.sequence = frame.sequence;
     }
-    if (cache.animation.size() >= 32) {
+    auto key = std::make_tuple(
+        impl_->super_resolution, frame.scene, frame.layer, frame.view, frame.pre_fx);
+    auto found = cache.animation.find(key);
+    if (found == cache.animation.end() && cache.animation.size() >= 32) {
       auto it = cache.animation.begin();
       if (it != cache.animation.end()) {
         expired.push_back(it->second);
         cache.animation.erase(it);
       }
     }
-    auto key = std::make_tuple(
-        impl_->super_resolution, frame.scene, frame.layer, frame.view, frame.pre_fx);
     std::swap(cached, cache.animation[key]);
     if (!cached && cache_enabled && cache.idle[impl_->super_resolution]) {
       std::swap(cached, cache.idle[impl_->super_resolution]);

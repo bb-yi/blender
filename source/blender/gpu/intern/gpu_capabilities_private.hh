@@ -50,6 +50,7 @@ struct GPUCapabilities {
   bool fragment_shader_interlock_support = false;
   bool hardware_raytracing_support = false;
   bool ray_query_support = false;
+  bool pt_ray_query_support = false;
   bool ray_tracing_position_fetch_support = false;
   bool rt_pipeline_support = false;
   bool ser_nv_support = false;

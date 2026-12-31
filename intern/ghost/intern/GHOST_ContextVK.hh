@@ -300,6 +300,7 @@ class GHOST_ContextVK : public GHOST_Context {
   bool use_hdr_swapchain_;
 
   std::optional<uint32_t> acquired_swapchain_image_index_;
+  bool swapchain_submission_failed_ = false;
 
   std::function<void(const GHOST_VulkanSwapChainData *, bool)> swap_buffer_draw_callback_;
   std::function<void(void)> swap_buffer_acquired_callback_;

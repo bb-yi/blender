@@ -144,7 +144,9 @@ static void dlss_memory_barrier(const VolkDeviceTable &fn,
                                 const VkPipelineStageFlags dst_s1,
                                 const VkAccessFlags dst_a1)
 {
-  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+  if (fn.vkCmdPipelineBarrier2 != nullptr &&
+      VKBackend::get().device.extensions_get().synchronization2)
+  {
     VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     barrier.srcStageMask = src_s2;
     barrier.srcAccessMask = src_a2;

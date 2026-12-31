@@ -9499,15 +9499,36 @@ void pt_trace_pixel(uint2 px, uint2 res)
 
   float3 sc_bounce_add = float3(0.0f, 0.0f, 0.0f);
   float sc_shadow_tr = 1.0f;
+  float sc_surface_tr = 1.0f;
   if (is_shadow_catcher) {
     float3 matte_world_diff = float3(0.0f, 0.0f, 0.0f);
     float3 matte_world_spec = float3(0.0f, 0.0f, 0.0f);
-    if (sobol_active) {
+    if (sobol_active && max_b > 1u) {
       if (has_diff_job) {
-        matte_world_diff = pt_eval_world(diff_dir) * diff_thp;
+        float3 wd = pt_eval_world(diff_dir) * diff_thp;
+        if (pt.sharc_auto_params.y > 0.5f && diff_pdf > 0.0f) {
+          float ep = pt_eval_world_env_pdf(diff_dir);
+          if (ep > 0.0f) {
+            if (d_res.sky_guide.w > 0.0f) {
+              ep = pt_sky_guide_pdf(ep, diff_dir, d_res.sky_guide);
+            }
+            wd *= pt_power_heuristic(diff_pdf, ep);
+          }
+        }
+        matte_world_diff = wd;
       }
       if (spec_job_count > 0) {
-        matte_world_spec = pt_eval_world(spec_dir[0]) * spec_thp[0];
+        float3 ws = pt_eval_world(spec_dir[0]) * spec_thp[0];
+        if (!spec_delta[0] && pt.sharc_auto_params.y > 0.5f && spec_pdf[0] > 0.0f) {
+          float ep = pt_eval_world_env_pdf(spec_dir[0]);
+          if (ep > 0.0f) {
+            if (d_res.sky_guide.w > 0.0f) {
+              ep = pt_sky_guide_pdf(ep, spec_dir[0], d_res.sky_guide);
+            }
+            ws *= pt_power_heuristic(spec_pdf[0], ep);
+          }
+        }
+        matte_world_spec = ws;
       }
       if (sub_inv_rate > 1.001f) {
         matte_world_diff *= sub_inv_rate;
@@ -9518,6 +9539,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
     const float3 l_matte = max(d_res.unshadowed + matte_world_diff + matte_world_spec, float3(0.0f));
     const float matte_l = pt_luma(l_matte);
     sc_shadow_tr = (matte_l > 1e-4f) ? saturate(pt_luma(l_full) / matte_l) : 1.0f;
+    sc_surface_tr = sc_shadow_tr;
     sc_bounce_add = max(l_full - l_matte * sc_shadow_tr, float3(0.0f));
     const float sc_vol_tr_luma = clamp(
         dot(prim_vol_tr, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
@@ -9818,10 +9840,15 @@ void pt_trace_pixel(uint2 px, uint2 res)
                              pt_safe_rgb((d_res.local_spec + d_res.sun_spec) * fg_alpha_tr);
     float visibility = 1.0f;
     if ((pt.pad0 & PT_DATA_FLAG_SHADOW_PASS) != 0u && !psr_replaced) {
-      float3 active = step(float3(1e-12f), d_res.unshadowed);
-      float3 ratio = saturate(d_res.shadowed / max(d_res.unshadowed, float3(1e-12f)));
-      float channels = active.x + active.y + active.z;
-      visibility = channels > 0.0f ? dot(ratio, active) / channels : 1.0f;
+      if (is_shadow_catcher) {
+        visibility = sc_surface_tr;
+      }
+      else {
+        float3 active = step(float3(1e-12f), d_res.unshadowed);
+        float3 ratio = saturate(d_res.shadowed / max(d_res.unshadowed, float3(1e-12f)));
+        float channels = active.x + active.y + active.z;
+        visibility = channels > 0.0f ? dot(ratio, active) / channels : 1.0f;
+      }
     }
     const bool sun_receiver = sigma_receiver && d_res.has_sun;
     if (sun_receiver) {
@@ -9962,7 +9989,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
       }
       float3 cur_dir = pt_clamp_fp16_preserving_hue(
           has_dbg_guide ? dbg_col :
-                          (shared_lighting && dbg_m < 0.5f ?
+                          (shared_lighting && !is_shadow_catcher && dbg_m < 0.5f ?
                                prim_vol_tr :
                                (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr))));
       out_direct_img[px] = float4(lerp(out_direct_img[px].rgb, cur_dir, sub_w),
@@ -10040,7 +10067,7 @@ void pt_trace_pixel(uint2 px, uint2 res)
      * move the temporal guide to a different surface. Zero denotes a miss. */
     out_direct_img[px] = float4(
         has_dbg_guide ? pt_clamp_fp16_preserving_hue(dbg_col) :
-                        (shared_lighting && dbg_m < 0.5f ?
+                        (shared_lighting && !is_shadow_catcher && dbg_m < 0.5f ?
                              saturate(prim_vol_tr) :
                              (psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
                                              pt_clamp_fp16_preserving_hue(direct_lit * prim_vol_tr))),

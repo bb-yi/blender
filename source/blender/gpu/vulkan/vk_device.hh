@@ -130,6 +130,7 @@ struct VKExtensions {
   bool oidn3_integer_dot_product = false;
   bool oidn3_shader_float16 = false;
   bool oidn3_storage_image_write_without_format = false;
+  bool synchronization2 = false;
 
   /** Log enabled features and extensions. */
   void log() const;

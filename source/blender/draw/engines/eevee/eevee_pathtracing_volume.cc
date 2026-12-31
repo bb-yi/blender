@@ -55,8 +55,8 @@ static inline uint16_t vdb_float_to_half(float val)
     return (abs_f > 0x7F800000u) ? 0u : uint16_t(sign | 0x7BFFu);
   }
   if (abs_f < 0x38800000u) {
-    const uint32_t shift = 113u - (abs_f >> 23);
-    if (shift >= 24u) {
+    const uint32_t shift = 126u - (abs_f >> 23);
+    if (shift > 24u) {
       return uint16_t(sign);
     }
     const uint32_t mant = (abs_f & 0x007FFFFFu) | 0x00800000u;
@@ -3155,7 +3155,7 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
         const float max_ext = math::max(
             math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
             rec.scatter_g1.z + rec.absorb_g2.z);
-        const float sig_maj = bc.max_d * max_ext + bc.max_f * rec.phase_soot.y;
+        const float sig_maj = (bc.max_d * max_ext + bc.max_f * rec.phase_soot.y) * 1.002f;
         const float max_em_rgb = math::max(
             rec.emission_bb.x, math::max(rec.emission_bb.y, rec.emission_bb.z));
         const float em_mask_max = ((rec.link_pad.z & PT_VDB_FLAG_EMIT_USE_FLAME) != 0u) ?
@@ -3228,7 +3228,7 @@ void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
         const float max_ext = math::max(
             math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
             rec.scatter_g1.z + rec.absorb_g2.z);
-        const float sig_maj = bc.max_d * max_ext + bc.max_f * rec.phase_soot.y;
+        const float sig_maj = (bc.max_d * max_ext + bc.max_f * rec.phase_soot.y) * 1.002f;
         const float max_em_rgb = math::max(
             rec.emission_bb.x, math::max(rec.emission_bb.y, rec.emission_bb.z));
         const float em_mask_max = ((rec.link_pad.z & PT_VDB_FLAG_EMIT_USE_FLAME) != 0u) ?

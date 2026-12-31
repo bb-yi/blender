@@ -689,6 +689,17 @@ void VKBackend::detect_workarounds(VKDevice &device)
 
   extensions.shader_clip_distance = device.physical_device_features_get().shaderClipDistance ==
                                     VK_TRUE;
+  const bool has_sync2_api =
+      (device.physical_device_properties_get().apiVersion >= VK_API_VERSION_1_3) ||
+      device.supports_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+  if (has_sync2_api) {
+    VkPhysicalDeviceSynchronization2Features sync2_features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceFeatures2 sync2_query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    sync2_query.pNext = &sync2_features;
+    volk::vkGetPhysicalDeviceFeatures2(device.physical_device_get(), &sync2_query);
+    extensions.synchronization2 = (sync2_features.synchronization2 == VK_TRUE);
+  }
 
   /* During testing graphics pipeline library feature it was detected that it would crash on
    * official AMD drivers.
@@ -1008,9 +1019,14 @@ void VKBackend::capabilities_init(VKDevice &device)
   /* PT ray-tracing and compute ray-query pipelines bind 271 combined image samplers per stage
    * (see vk_rt_pipeline.cc). Gate rt_pipeline_support on those hardware limits. */
   const bool has_rt_descriptor_budget = limits.maxPerStageDescriptorSampledImages >= 271 &&
-                                        limits.maxPerStageDescriptorSamplers >= 271;
+                                        limits.maxPerStageDescriptorSamplers >= 271 &&
+                                        limits.maxDescriptorSetSampledImages >= 271 &&
+                                        limits.maxDescriptorSetSamplers >= 271 &&
+                                        limits.maxPerStageDescriptorStorageImages >= 13 &&
+                                        limits.maxPerStageDescriptorStorageBuffers >= 28;
+  GCaps.pt_ray_query_support = GCaps.ray_query_support && has_rt_descriptor_budget;
   GCaps.rt_pipeline_support =
-      GCaps.ray_query_support && has_rt_descriptor_budget &&
+      GCaps.pt_ray_query_support &&
       device.supports_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
   GCaps.ser_nv_support =
       GCaps.rt_pipeline_support &&

@@ -279,7 +279,9 @@ static void record(VkCommandBuffer cmd, void *data)
   dep.memoryBarrierCount = dep.imageMemoryBarrierCount = 1;
   dep.pMemoryBarriers = &barrier;
   dep.pImageMemoryBarriers = &change;
-  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+  const bool use_sync2 = fn.vkCmdPipelineBarrier2 != nullptr &&
+                         VKBackend::get().device.extensions_get().synchronization2;
+  if (use_sync2) {
     fn.vkCmdPipelineBarrier2(cmd, &dep);
   }
   else {
@@ -318,7 +320,7 @@ static void record(VkCommandBuffer cmd, void *data)
   std::swap(barrier.srcStageMask, barrier.dstStageMask);
   std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
   barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
-  if (fn.vkCmdPipelineBarrier2 != nullptr) {
+  if (use_sync2) {
     fn.vkCmdPipelineBarrier2(cmd, &dep);
   }
   else {
@@ -415,6 +417,10 @@ bool oidn3_denoise(const DlssRrInput &input)
   }
   if (need_destroy) {
     oidn3_destroy_viewport(input.viewport_id);
+  }
+  if (input.reset_history && !g_oidn_device && g_oidn_device_failed) {
+    std::scoped_lock lock(g_oidn3_states_mutex);
+    g_oidn_device_failed = false;
   }
   {
     std::scoped_lock lock(g_oidn3_states_mutex);

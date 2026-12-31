@@ -1271,6 +1271,9 @@ bool GHOST_ContextVK::getSwapchainPerfStats(GHOST_SwapchainPerfStats &r_stats)
 
 GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
 {
+  if (swapchain_submission_failed_) {
+    return GHOST_kFailure;
+  }
   if (acquired_swapchain_image_index_.has_value()) {
     assert(false);
     return GHOST_kFailure;
@@ -1494,6 +1497,7 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
     swap_buffer_draw_callback_(&swap_chain_data, true);
   }
   if (!submitted_ok) {
+    swapchain_submission_failed_ = true;
     acquired_swapchain_image_index_.reset();
     pending_input_age_ms_ = -1.0;
     return GHOST_kFailure;

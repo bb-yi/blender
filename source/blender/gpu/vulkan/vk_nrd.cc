@@ -70,6 +70,7 @@ struct NrdState {
   bool has_prev = false;
   bool force_reset = false;
   bool is_still_render = false;
+  bool needs_reinit = false;
 };
 
 /* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
@@ -131,7 +132,7 @@ static bool nrd_init_state(NrdState &state,
                            bool use_sh,
                            bool has_shadow)
 {
-  if (state.initialized && state.width == width && state.height == height &&
+  if (!state.needs_reinit && state.initialized && state.width == width && state.height == height &&
       state.use_sh == use_sh && state.has_shadow == has_shadow)
   {
     return true;
@@ -259,13 +260,17 @@ static NrdState *nrd_acquire_state(VKDevice &device,
     }
     found->key = key;
     found->last_used_seq = ++g_nrd_use_seq;
+    evict_initialized = evict_initialized || found->needs_reinit;
   }
   if (evict_initialized) {
     if (GPU_context_active_get() != nullptr && !device.submission_failed()) {
       GPU_finish();
     }
-    found->integration.Destroy();
-    found->initialized = false;
+    if (found->initialized) {
+      found->integration.Destroy();
+      found->initialized = false;
+    }
+    found->needs_reinit = false;
   }
   if (!nrd_init_state(*found, device, width, height, use_sh, has_shadow)) {
     return nullptr;
@@ -569,6 +574,10 @@ void nrd_destroy_viewport(const void *viewport_id)
         if (s->initialized) {
           if (GPU_context_active_get() == nullptr || VKBackend::get().device.submission_failed()) {
             s->key = nullptr;
+            s->has_prev = false;
+            s->force_reset = true;
+            s->frame_index = 0;
+            s->needs_reinit = true;
             return;
           }
           need_finish = true;
