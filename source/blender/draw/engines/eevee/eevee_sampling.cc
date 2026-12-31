@@ -90,6 +90,7 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
                            scene_ref->eevee.motion_blur_steps :
                            1;
   discard_count_ = 0;
+  sequence_sample_offset_ = 0;
   auto_pt_spp_ = 1;
   pre_auto_spp_sample_count_ = 0;
   const bool sequence = inst_.path_tracing.sequence_render_active();
@@ -101,6 +102,10 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
     else {
       sample_count_ = std::clamp(scene_ref->eevee.pathtracing_seq_samples, 1, 4096);
     }
+  }
+  else if (inst_.sequence.screen_sequence_active() && scene_ref->eevee.raytracing_seq_samples > 0)
+  {
+    sample_count_ = std::clamp(scene_ref->eevee.raytracing_seq_samples, 1, 4096);
   }
   sample_count_ = divide_ceil_u(sample_count_, motion_blur_steps_);
 
@@ -173,7 +178,9 @@ void Sampling::init(const Scene *scene, const int viewport_pixel_size)
     else {
       dof_ring_count_ = sampling_web_ring_count_get(dof_web_density_, sample_count_);
     }
-    if (sequence) {
+    if (sequence ||
+        (inst_.sequence.screen_sequence_active() && scene_ref->eevee.raytracing_seq_samples > 0))
+    {
       dof_sample_count_ = sample_count_;
     }
     else {
@@ -363,7 +370,10 @@ void Sampling::step()
 {
   {
     /* Repeat the sequence for all pixels that are being up-scaled. */
-    uint64_t sample_filter = sample_ / square_i(inst_.film.scaling_factor_get());
+    uint64_t sample_filter = ((inst_.sequence.screen_sequence_active() && inst_.dlss_sr.active()) ?
+                                  rng_sample_index() :
+                                  sample_) /
+                             square_i(inst_.film.scaling_factor_get());
     if (interactive_mode()) {
       sample_filter = sample_filter % interactive_sample_aa_;
     }
@@ -391,26 +401,33 @@ void Sampling::step()
     data_.dimensions[SAMPLING_CLOSURE] = r[1];
     data_.dimensions[SAMPLING_RAYTRACE_X] = r[0];
   }
+  const uint64_t rng_idx = rng_sample_index();
   {
     double3 r, offset = {0, 0, 0};
     uint3 primes = {5, 7, 3};
     BLI_halton_3d(primes, offset, sample_ + 1, r);
     data_.dimensions[SAMPLING_LENS_U] = r[0];
     data_.dimensions[SAMPLING_LENS_V] = r[1];
+    /* Cross-frame decorrelated dimensions for Screen Tracing sequences. */
+    double3 r_seq = r;
+    if (rng_idx != sample_) {
+      double3 seq_offset = {0, 0, 0};
+      BLI_halton_3d(primes, seq_offset, rng_idx + 1, r_seq);
+    }
     /* TODO de-correlate. */
-    data_.dimensions[SAMPLING_LIGHTPROBE] = r[0];
-    data_.dimensions[SAMPLING_TRANSPARENCY] = r[1];
+    data_.dimensions[SAMPLING_LIGHTPROBE] = r_seq[0];
+    data_.dimensions[SAMPLING_TRANSPARENCY] = r_seq[1];
     /* TODO de-correlate. */
-    data_.dimensions[SAMPLING_AO_U] = r[0];
-    data_.dimensions[SAMPLING_AO_V] = r[1];
-    data_.dimensions[SAMPLING_AO_W] = r[2];
+    data_.dimensions[SAMPLING_AO_U] = r_seq[0];
+    data_.dimensions[SAMPLING_AO_V] = r_seq[1];
+    data_.dimensions[SAMPLING_AO_W] = r_seq[2];
     /* TODO de-correlate. */
-    data_.dimensions[SAMPLING_CURVES_U] = r[0];
+    data_.dimensions[SAMPLING_CURVES_U] = r_seq[0];
   }
   {
-    uint64_t sample_raytrace = sample_;
+    uint64_t sample_raytrace = rng_idx;
     if (interactive_mode()) {
-      sample_raytrace = sample_raytrace % interactive_sample_raytrace_;
+      sample_raytrace = sample_ % interactive_sample_raytrace_;
     }
     /* Using leaped Halton sequence so we can reused the same primes as lens. */
     double3 r, offset = {0, 0, 0};
@@ -428,7 +445,7 @@ void Sampling::step()
   {
     double3 r, offset = {0, 0, 0};
     uint3 primes = {2, 3, 5};
-    BLI_halton_3d(primes, offset, sample_ + 1, r);
+    BLI_halton_3d(primes, offset, rng_idx + 1, r);
     /* WORKAROUND: We offset the distribution to make the first sample (0,0,0). */
     /* TODO de-correlate. */
     data_.dimensions[SAMPLING_SHADOW_I] = fractf(r[0] + (1.0 / 2.0));
@@ -436,9 +453,9 @@ void Sampling::step()
     data_.dimensions[SAMPLING_SHADOW_K] = fractf(r[2] + (4.0 / 5.0));
   }
   {
-    uint64_t sample_volume = sample_;
+    uint64_t sample_volume = rng_idx;
     if (interactive_mode()) {
-      sample_volume = sample_volume % interactive_sample_volume_;
+      sample_volume = sample_ % interactive_sample_volume_;
     }
     double3 r, offset = {0, 0, 0};
     uint3 primes = {2, 3, 5};
@@ -453,7 +470,7 @@ void Sampling::step()
     double2 r, offset = {0, 0};
     uint64_t leap = 5;
     uint2 primes = {2, 3};
-    BLI_halton_2d(primes, offset, sample_ * leap + 1, r);
+    BLI_halton_2d(primes, offset, rng_idx * leap + 1, r);
     data_.dimensions[SAMPLING_SHADOW_X] = r[0];
     data_.dimensions[SAMPLING_SHADOW_Y] = r[1];
     /* TODO de-correlate. */
@@ -464,7 +481,7 @@ void Sampling::step()
     /* Separate sequence for G-buffer quantization dithering. */
     double3 r, offset = {0, 0, 0};
     uint3 primes = {11, 13, 17};
-    BLI_halton_3d(primes, offset, sample_ + 1, r);
+    BLI_halton_3d(primes, offset, rng_idx + 1, r);
     data_.dimensions[SAMPLING_GBUFFER_U] = r[0];
     data_.dimensions[SAMPLING_GBUFFER_V] = r[1];
     data_.dimensions[SAMPLING_GBUFFER_W] = r[2];
@@ -507,6 +524,11 @@ void Sampling::reset()
 {
   BLI_assert(inst_.is_viewport());
   reset_ = true;
+}
+
+uint64_t Sampling::rng_sample_index() const
+{
+  return inst_.is_viewport() ? sample_ : (sample_ + sequence_sample_offset_);
 }
 
 bool Sampling::is_reset() const

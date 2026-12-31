@@ -11086,6 +11086,81 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop, "Deformation MVs", "Use per-vertex deformation motion vectors during sequence rendering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  /* Screen / Probe Sequence Render System */
+  prop = RNA_def_property(srna, "raytracing_seq_enable", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "raytracing_seq_enable", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Sequence Render System",
+      "Reuse compatible screen-tracing, volume, and progressive sampling state across consecutive animation frames");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "raytracing_seq_samples");
+  RNA_def_property_range(prop, 0, 4096);
+  RNA_def_property_ui_range(prop, 0, 128, 1, -1);
+  RNA_def_property_ui_text(
+      prop,
+      "Samples / Frame",
+      "Override render samples per output frame in sequence mode (0 uses Sampling > Render Samples)");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_warmup", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "raytracing_seq_warmup");
+  RNA_def_property_range(prop, 0, 32);
+  RNA_def_property_ui_range(prop, 0, 16, 1, -1);
+  RNA_def_property_ui_text(
+      prop,
+      "Cut / Start Warm-up",
+      "Number of discarded warm-up samples rendered on sequence start or camera hard cuts");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_discard_first", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "raytracing_seq_discard_first");
+  RNA_def_property_range(prop, 0, 64);
+  RNA_def_property_ui_range(prop, 0, 16, 1, -1);
+  RNA_def_property_ui_text(
+      prop,
+      "Discard Cold Samples",
+      "Discard initial samples per frame before accumulating into Film");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_cut_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "raytracing_seq_cut_distance");
+  RNA_def_property_range(prop, 0.0f, 10000.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 50.0f, 10, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "Cut Distance",
+      "Camera translation threshold between frames that triggers a hard cut reset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_cut_angle", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "raytracing_seq_cut_angle");
+  RNA_def_property_range(prop, 0.0f, 180.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 180.0f, 10, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Cut Angle",
+      "Camera rotation threshold (degrees) between frames that triggers a hard cut reset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_use_deform_mv", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "raytracing_seq_use_deform_mv", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Deformation MVs",
+      "Use per-vertex deformation motion vectors for cross-frame screen-tracing reprojection");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "raytracing_seq_reuse_volume", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "raytracing_seq_reuse_volume", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Reuse Volume History",
+      "Preserve 3D froxel volume history across frames and reuse first-sample volume compute inside each frame");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   /* Clamping */
   prop = RNA_def_property(srna, "clamp_surface_direct", PROP_FLOAT, PROP_NONE);
   RNA_def_property_ui_text(prop,

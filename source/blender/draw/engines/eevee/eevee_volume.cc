@@ -187,7 +187,7 @@ bool VolumeModule::use_hardware_shadows() const
 bool VolumeModule::can_reuse_frame_compute() const
 {
   return enabled_ && frame_compute_valid_ && !use_detail_ && !inst_.camera.is_panoramic() &&
-         inst_.sampling.is_coverage_reuse_sample();
+         (inst_.sampling.is_coverage_reuse_sample() || inst_.sequence.can_reuse_volume_compute());
 }
 
 bool VolumeModule::will_enable() const
@@ -408,7 +408,8 @@ void VolumeModule::end_sync()
   if (created) {
     valid_history_ = false;
   }
-  inst_.path_tracing.consume_pending_volume_history(*this);
+  /* restore_sequence_history() validates enabled_, use_detail_, tex_size, and projection type. */
+  inst_.sequence.consume_pending_volume_history(*this);
 
   integrated_scatter_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
   integrated_transmit_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, detail_size_, usage);
@@ -728,10 +729,8 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
   if (use_history) {
     /* Number of frame to consider for blending with exponential (infinite) average. */
     int exponential_frame_count = 16;
-    const bool seq_volume_history = inst_.is_image_render &&
-                                    inst_.path_tracing.sequence_render_active() &&
-                                    !inst_.path_tracing.sequence_unbiased_final() &&
-                                    !use_detail_ && !inst_.camera.is_panoramic();
+    const bool seq_volume_history = inst_.sequence.volume_history_enabled() && !use_detail_ &&
+                                    !inst_.camera.is_panoramic();
     if (seq_volume_history) {
       exponential_frame_count = 8;
     }
@@ -787,7 +786,7 @@ void VolumeModule::set_view(View &main_view, const int2 extent, const bool use_h
      * For static / render mode use simple average (moving ratio). */
     float history_opacity = history_frame_count_ / (history_frame_count_ + 1.0f);
     if (seq_volume_history && inst_.sampling.kept_sample_count() > 1 &&
-        !inst_.sampling.is_decoupled_coverage_active())
+        !inst_.sampling.is_decoupled_coverage_active() && !inst_.sequence.volume_reuse_active())
     {
       const float kept = float(std::max<uint64_t>(1, inst_.sampling.kept_sample_count()));
       history_opacity = powf(history_opacity, 1.0f / kept);
@@ -993,15 +992,14 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
     data_.history_winmat_stable = data_.winmat_stable;
     valid_history_ = true;
     const bool seq_vol_first_sample =
-        !(inst_.is_image_render && inst_.path_tracing.sequence_render_active() &&
-          !inst_.path_tracing.sequence_unbiased_final() && !use_detail_ &&
+        !(inst_.sequence.volume_history_enabled() && !use_detail_ &&
           !inst_.camera.is_panoramic()) ||
-        (inst_.sampling.sample_index() <= inst_.sampling.discard_count() + 1);
-    if (seq_vol_first_sample) {
+        (inst_.sampling.sample_index() == inst_.sampling.discard_count() + 1);
+    if (seq_vol_first_sample && !inst_.sequence.should_discard_film_sample()) {
       history_frame_count_ += 1;
     }
     if (!use_detail_ && inst_.sampling.is_lighting_sample() &&
-        !inst_.path_tracing.should_discard_film_sample())
+        !inst_.sequence.should_discard_film_sample())
     {
       frame_compute_valid_ = true;
     }

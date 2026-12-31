@@ -3978,6 +3978,22 @@ void DeferredPipeline::render(View &main_view,
   }
   GPU_debug_group_end();
 
+  /* Capture opaque depth BEFORE refraction layers overwrite depth_tx, once per frame. */
+  if (!pt && !capture && inst_.sequence.screen_sequence_active() &&
+      !inst_.camera.is_panoramic() && !inst_.motion_blur.is_requested() &&
+      inst_.sequence.should_capture_final_history() && inst_.render_buffers.depth_tx.is_valid())
+  {
+    gpu::Texture *src_depth = inst_.render_buffers.depth_tx.gpu_texture();
+    rt_buffer_opaque_layer.prev_depth_tx.ensure_2d(
+        GPU_texture_format(src_depth),
+        int2(GPU_texture_width(src_depth), GPU_texture_height(src_depth)),
+        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT);
+    if (rt_buffer_opaque_layer.prev_depth_tx.is_valid()) {
+      GPU_texture_copy(rt_buffer_opaque_layer.prev_depth_tx, src_depth);
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+    }
+  }
+
   if (!pt && feedback_tx == nullptr && !refraction_layers_.empty()) {
     /* An empty opaque layer has no feedback output, but NPR Refraction still needs the actual
      * background that precedes the first refraction layer. Seed the existing opaque feedback only

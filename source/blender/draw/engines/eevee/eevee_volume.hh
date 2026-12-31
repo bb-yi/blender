@@ -35,6 +35,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "BLI_bounds.hh"
 #include "BLI_set.hh"
 
@@ -49,6 +51,29 @@ namespace blender::eevee {
 class Instance;
 class VolumePipeline;
 class WorldVolumePipeline;
+
+struct VolumePersistentHistory {
+  std::unique_ptr<draw::Texture> scatter_tx;
+  std::unique_ptr<draw::Texture> extinction_tx;
+  int3 tex_size = int3(0);
+  float4x4 history_viewmat = float4x4::zero();
+  float4x4 history_winmat_stable = float4x4::identity();
+  float history_depth_near = 0.0f;
+  float history_depth_far = 0.0f;
+  float history_depth_distribution = 0.0f;
+  int history_frame_count = 0;
+  bool history_camera_is_perspective = false;
+  bool valid = false;
+
+  void reset()
+  {
+    scatter_tx.reset();
+    extinction_tx.reset();
+    tex_size = int3(0);
+    history_frame_count = 0;
+    valid = false;
+  }
+};
 
 class VolumeModule {
   friend VolumePipeline;

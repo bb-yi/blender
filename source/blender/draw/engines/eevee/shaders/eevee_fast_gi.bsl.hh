@@ -27,6 +27,7 @@
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "eevee_utility_tx.bsl.hh"
+#include "eevee_velocity.bsl.hh"
 #include "gpu_shader_math_matrix_transform.bsl.hh"
 #include "gpu_shader_math_spherical_harmonics.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
@@ -840,17 +841,13 @@ void denoise([[work_group_id]] const uint3 group_id,
 
   bool is_valid;
   float center_depth = texelFetch(hiz.hiz_tx, texel_fullres, 0).r;
-  float2 center_uv = float2(texel) * texel_size;
+  float2 center_uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
   float3 center_P = views.get(0).point_screen_to_world(float3(center_uv, center_depth));
   float3 center_N = sh_in.sample_normal_get(views, texel, is_valid);
 
   if (!is_valid) {
-#if 0 /* This is not needed as the next stage doesn't do bilinear filtering. */
-    imageStore(sh_out.sh_0_img, texel, float4(0.0f));
-    imageStore(sh_out.sh_1_img, texel, float4(0.0f));
-    imageStore(sh_out.sh_2_img, texel, float4(0.0f));
-    imageStore(sh_out.sh_3_img, texel, float4(0.0f));
-#endif
+    /* Write explicit negative sentinel so temporal history never samples stale pool contents. */
+    imageStore(sh_out.sh_0_img, texel, float4(-1.0f));
     return;
   }
 
@@ -875,6 +872,166 @@ void denoise([[work_group_id]] const uint3 group_id,
   }
   accum_sh = spherical_harmonics::mul(accum_sh, safe_rcp(accum_weight));
   sh_out.write(texel, accum_sh);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Temporal Fusion
+ * \{ */
+
+struct Temporal {
+  [[sampler(0)]] const sampler2D history_sh_0_tx;
+  [[sampler(2)]] const sampler2D history_sh_1_tx;
+  [[sampler(3)]] const sampler2D history_sh_2_tx;
+  [[sampler(6)]] const sampler2D history_sh_3_tx;
+  [[sampler(7)]] const sampler2D vector_tx;
+  [[sampler(11)]] const sampler2DDepth history_depth_tx;
+
+  [[push_constant]] const float4 prev_to_curr_rot_x;
+  [[push_constant]] const float4 prev_to_curr_rot_y;
+  [[push_constant]] const float4 prev_to_curr_rot_z;
+  [[push_constant]] const float2 history_jitter_delta;
+  [[push_constant]] const int2 prev_gi_bias;
+  [[push_constant]] const float max_blend;
+  [[push_constant]] const int temporal_flags;
+};
+
+[[metal_max_total_threads_per_threadgroup(400)]] /* Tweak performance on metal. */
+[[compute]] [[local_size(RAYTRACE_GROUP_SIZE, RAYTRACE_GROUP_SIZE)]]
+void temporal([[work_group_id]] const uint3 group_id,
+              [[local_invocation_id]] const uint3 local_id,
+              [[resource_table]] SampleInput &sh_in,
+              [[resource_table]] SampleOutput &sh_out,
+              [[resource_table]] const Temporal &srt,
+              [[resource_table]] const Uniform &uni,
+              [[resource_table]] const CameraVelocity &velocity,
+              [[resource_table]] const draw::View &views,
+              [[resource_table]] const Tiles &tiles)
+{
+  constexpr uint tile_size = uint(RAYTRACE_GROUP_SIZE);
+  uint2 tile_coord = unpackUvec2x16(tiles.tiles_coord_buf[group_id.x]);
+  int2 texel = int2(local_id.xy + tile_coord * tile_size);
+
+  if (any(greaterThanEqual(texel, textureSize(sh_in.fast_gi_radiance_0_tx, 0).xy))) {
+    return;
+  }
+
+  bool is_valid;
+  sh_in.sample_normal_get(views, texel, is_valid);
+  int2 full_res = uni.raytrace_buf.full_resolution;
+  int2 texel_fullres = min(texel * uni.raytrace_buf.fast_gi_resolution_scale +
+                               uni.raytrace_buf.fast_gi_resolution_bias,
+                           full_res - 1);
+  float scene_depth = reverse_z::read(texelFetch(sh_in.depth_tx, texel_fullres, 0).r);
+  if (!is_valid || scene_depth >= 1.0f) {
+    imageStore(sh_out.sh_0_img, texel, float4(-1.0f));
+    return;
+  }
+
+  SphericalHarmonicL1<float4> curr_sh = sh_in.load_sh(texel);
+  if (curr_sh.L0.M0.a < 0.0f || curr_sh.L0.M0.r < 0.0f || any(isnan(curr_sh.L0.M0)) ||
+      any(isinf(curr_sh.L0.M0)))
+  {
+    imageStore(sh_out.sh_0_img, texel, float4(-1.0f));
+    return;
+  }
+
+  const ViewMatrices view = views.get(0);
+  float2 uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
+  const bool do_cross_frame = flag_test(uint(srt.temporal_flags),
+                                        uint(RAYTRACE_TEMPORAL_CROSS_FRAME));
+  const bool use_deform_mv = flag_test(uint(srt.temporal_flags),
+                                       uint(RAYTRACE_TEMPORAL_USE_DEFORM_MV));
+
+  float2 hist_uv = uv;
+  float motion_px = 0.0f;
+  if (do_cross_frame) {
+    if (use_deform_mv) {
+      float2 mv_uv = velocity.resolve_local(views, srt.vector_tx, texel_fullres, scene_depth).xy;
+      hist_uv = uv + mv_uv + srt.history_jitter_delta * uni.raytrace_buf.full_resolution_inv;
+      motion_px = length(mv_uv * float2(full_res));
+    }
+    else {
+      float3 P = view.point_screen_to_world(float3(uv, scene_depth));
+      hist_uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f + 0.5f;
+      motion_px = length((hist_uv - uv) * float2(full_res));
+    }
+
+    int2 h_size = textureSize(srt.history_depth_tx, 0).xy;
+    int2 h_texel = int2(floor(hist_uv * float2(h_size)));
+    if (!in_range_exclusive(hist_uv, float2(0.0f), float2(1.0f)) ||
+        !in_texture_range(h_texel, srt.history_depth_tx))
+    {
+      sh_out.write(texel, curr_sh);
+      return;
+    }
+    /* Compare expected vs measured depth inside the previous camera's view space. */
+    float3 P_curr = view.point_screen_to_world(float3(uv, scene_depth));
+    float expected_prev_z = abs((velocity.camera_prev.viewmat * float4(P_curr, 1.0f)).z);
+    float prev_depth = reverse_z::read(texelFetch(srt.history_depth_tx, h_texel, 0).r);
+    float4 prev_ndc = float4(hist_uv * 2.0f - 1.0f, prev_depth * 2.0f - 1.0f, 1.0f);
+    float4 prev_vs = velocity.camera_prev.wininv * prev_ndc;
+    float measured_prev_z = (abs(prev_vs.w) > 1e-6f) ? abs(prev_vs.z / prev_vs.w) : 1.0e9f;
+    if (prev_depth >= 1.0f ||
+        abs(expected_prev_z - measured_prev_z) > max(0.08f * expected_prev_z, 0.08f))
+    {
+      sh_out.write(texel, curr_sh);
+      return;
+    }
+  }
+
+  /* Manual 4-tap bilinear fetch in linear SH space, accounting for history GI phase bias. */
+  float2 gi_pos = (hist_uv * float2(full_res) - float2(srt.prev_gi_bias) - 0.5f) /
+                  float(uni.raytrace_buf.fast_gi_resolution_scale);
+  int2 b0 = int2(floor(gi_pos));
+  float2 f = saturate(gi_pos - float2(b0));
+  float4 tap_w = float4((1.0f - f.x) * (1.0f - f.y),
+                        f.x * (1.0f - f.y),
+                        (1.0f - f.x) * f.y,
+                        f.x * f.y);
+  SphericalHarmonicL1<float4> hist_sh = {};
+  float w_sum = 0.0f;
+  for (int dy = 0; dy <= 1; dy++) {
+    for (int dx = 0; dx <= 1; dx++) {
+      int2 tap = b0 + int2(dx, dy);
+      float w = tap_w[dx + dy * 2];
+      if (w <= 1e-5f || !in_texture_range(tap, srt.history_sh_0_tx)) {
+        continue;
+      }
+      float4 sh0 = texelFetch(srt.history_sh_0_tx, tap, 0);
+      if (sh0.a < 0.0f || sh0.r < 0.0f || any(isnan(sh0)) || any(isinf(sh0))) {
+        continue;
+      }
+      SphericalHarmonicL1<float4> tap_sh;
+      tap_sh.L0.M0 = sh0;
+      tap_sh.L1.Mn1 = texelFetch(srt.history_sh_1_tx, tap, 0);
+      tap_sh.L1.M0 = texelFetch(srt.history_sh_2_tx, tap, 0);
+      tap_sh.L1.Mp1 = texelFetch(srt.history_sh_3_tx, tap, 0);
+      tap_sh = spherical_harmonics::decompress(tap_sh);
+      if (any(isnan(tap_sh.L1.Mn1)) || any(isnan(tap_sh.L1.M0)) || any(isnan(tap_sh.L1.Mp1)) ||
+          any(isinf(tap_sh.L1.Mn1)) || any(isinf(tap_sh.L1.M0)) || any(isinf(tap_sh.L1.Mp1)))
+      {
+        continue;
+      }
+      hist_sh = spherical_harmonics::madd(tap_sh, w, hist_sh);
+      w_sum += w;
+    }
+  }
+  if (w_sum <= 1e-4f) {
+    sh_out.write(texel, curr_sh);
+    return;
+  }
+  hist_sh = spherical_harmonics::mul(hist_sh, 1.0f / w_sum);
+
+  float3x3 rot_prev_to_curr = float3x3(
+      srt.prev_to_curr_rot_x.xyz, srt.prev_to_curr_rot_y.xyz, srt.prev_to_curr_rot_z.xyz);
+  hist_sh = spherical_harmonics::rotate(rot_prev_to_curr, hist_sh);
+
+  float weight = srt.max_blend * exp(-motion_px * 0.08f) * saturate(w_sum);
+  SphericalHarmonicL1<float4> blended = spherical_harmonics::madd(
+      curr_sh, 1.0f - weight, spherical_harmonics::mul(hist_sh, weight));
+  sh_out.write(texel, blended);
 }
 
 /** \} */
@@ -1059,6 +1216,7 @@ void resolve([[work_group_id]] const uint3 group_id,
 PipelineCompute fast_gi_setup(fast_gi::setup);
 PipelineCompute fast_gi_scan(fast_gi::scan);
 PipelineCompute fast_gi_denoise(fast_gi::denoise);
+PipelineCompute fast_gi_temporal(fast_gi::temporal);
 PipelineCompute fast_gi_resolve(fast_gi::resolve);
 
 /** \} */

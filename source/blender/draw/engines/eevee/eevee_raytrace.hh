@@ -76,6 +76,22 @@ struct RayTraceBuffer {
    * Can be different from de-noise buffer's history matrix.
    */
   float4x4 history_persmat = float4x4::zero();
+  /** Snapshot of the previous output frame's opaque depth buffer for sequence disocclusion checks. */
+  Texture prev_depth_tx = {"rt_prev_depth_tx"};
+  /** Subpixel jitter of the previous output frame (in render pixels). */
+  float2 history_jitter = float2(0.0f);
+  /** True when cross-frame history has been staged into this buffer for the current frame. */
+  bool cross_frame_history_active = false;
+  /** Per-closure import flags consumed on the first sample after acquire_2d(). */
+  bool pending_closure_import[3] = {false, false, false};
+  /** Persistent Fast GI L1 SH history for Screen Tracing sequences. */
+  Texture fast_gi_history_tx[4] = {
+      {"fast_gi_hist_0"}, {"fast_gi_hist_1"}, {"fast_gi_hist_2"}, {"fast_gi_hist_3"}};
+  int2 fast_gi_history_extent = int2(0);
+  int2 fast_gi_history_bias = int2(0);
+  float4x4 fast_gi_history_persmat = float4x4::identity();
+  float4x4 fast_gi_history_viewinv = float4x4::identity();
+  bool fast_gi_history_valid = false;
 
   /** Invalidate temporal data when an auxiliary view changes identity or camera. */
   void invalidate_history()
@@ -85,6 +101,7 @@ struct RayTraceBuffer {
       buffer.history_persmat = float4x4::identity();
     }
     history_persmat = float4x4::zero();
+    fast_gi_history_valid = false;
     if (radiance_feedback_tx.is_valid()) {
       radiance_feedback_tx.clear(float4(0.0f));
     }
@@ -179,6 +196,7 @@ class RayTraceModule {
   draw::PassSimple fast_gi_setup_ps_ = {"FastGI.Setup"};
   draw::PassSimple fast_gi_scan_ps_ = {"FastGI.Trace"};
   draw::PassSimple fast_gi_denoise_ps_ = {"FastGI.Denoise"};
+  draw::PassSimple fast_gi_temporal_ps_ = {"FastGI.Temporal"};
   draw::PassSimple fast_gi_resolve_ps_ = {"FastGI.Resolve"};
 
   /** Dispatch with enough tiles for the whole screen. */
@@ -244,8 +262,19 @@ class RayTraceModule {
   gpu::Texture *signature_history_tx_ = nullptr;
   gpu::Texture *denoised_signature_tx_ = nullptr;
   bool use_npr_history_ = false;
+  bool use_sequence_reproj_ = false;
   uint64_t npr_history_reset_generation_ = 0;
   gpu::Texture *tilemask_history_tx_ = nullptr;
+  gpu::Texture *history_depth_tx_ = nullptr;
+  Texture history_depth_dummy_tx_ = {"history_depth_dummy_tx"};
+  gpu::Texture *fast_gi_history_bind_tx_[4] = {nullptr};
+  float4 fast_gi_rot_x_ = float4(1.0f, 0.0f, 0.0f, 0.0f);
+  float4 fast_gi_rot_y_ = float4(0.0f, 1.0f, 0.0f, 0.0f);
+  float4 fast_gi_rot_z_ = float4(0.0f, 0.0f, 1.0f, 0.0f);
+  float2 fast_gi_jitter_delta_ = float2(0.0f);
+  int2 fast_gi_prev_bias_ = int2(0);
+  float fast_gi_max_blend_ = 0.0f;
+  int fast_gi_temporal_flags_ = 0;
   /** Radiance input for screen space tracing. */
   gpu::Texture *screen_radiance_front_tx_ = nullptr;
   gpu::Texture *screen_radiance_back_tx_ = nullptr;

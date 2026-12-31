@@ -153,6 +153,7 @@ enum eShaderType {
   FAST_GI_RESOLVE,
   FAST_GI_SCAN,
   FAST_GI_SETUP,
+  FAST_GI_TEMPORAL,
 
   LIGHT_CULLING_DEBUG,
   LIGHT_CULLING_SELECT,
@@ -330,6 +331,7 @@ enum ShaderGroups : uint64_t {
   DLSS5_SHADERS = uint64_t(1) << 34,
   PATH_TRACING_EXTRA_SHADERS = uint64_t(1) << 35,
   SHADOW_FILTER_SHADERS = uint64_t(1) << 36,
+  SEQUENCE_TAA_SHADERS = uint64_t(1) << 37,
 };
 ENUM_OPERATORS(ShaderGroups)
 

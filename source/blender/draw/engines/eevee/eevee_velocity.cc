@@ -145,17 +145,23 @@ void VelocityModule::init()
        EEVEE_RENDER_PASS_VECTOR) != 0;
   backward_only_ = inst_.is_dlss_guide_render ||
                    (!inst_.is_viewport() && !inst_.is_baking() &&
-                    inst_.path_tracing.needs_vector_pass() && !user_needs_next_vector);
+                    inst_.sequence.motion_requirement() == MotionRequirement::Previous &&
+                    !user_needs_next_vector);
   if (!inst_.is_viewport() && !inst_.is_baking() &&
       (inst_.film.render_buffer_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
       !motion_blur)
   {
     const Scene *scene = inst_.scene;
     const float initial_time = scene->r.cfra + scene->r.subframe;
+    const bool restored_seq_step =
+        backward_only_ && inst_.sequence.try_restore_velocity_step(*this, initial_time);
     const bool can_reuse_prev_step =
-        backward_only_ && has_previous_render_step_ &&
-        (fabsf(initial_time - (last_render_step_time_ + 1.0f)) < 1e-4f);
-    if (can_reuse_prev_step) {
+        restored_seq_step || (backward_only_ && has_previous_render_step_ &&
+                              (fabsf(initial_time - (last_render_step_time_ + 1.0f)) < 1e-4f));
+    if (restored_seq_step) {
+      step_ = STEP_CURRENT;
+    }
+    else if (can_reuse_prev_step) {
       /* Previous animation frame already populated STEP_CURRENT; promote it to STEP_PREVIOUS
        * in O(1) without rewinding the depsgraph to cfra - 1 or re-copying static meshes. */
       swap_steps_pair(STEP_PREVIOUS, STEP_CURRENT);
@@ -1090,6 +1096,64 @@ bool VelocityModule::camera_changed_projection() const
 float VelocityModule::step_time_delta_get(eVelocityStep start, eVelocityStep end) const
 {
   return step_time[end] - step_time[start];
+}
+
+bool VelocityModule::export_current_step_for_sequence(VelocityPersistentStep &dst)
+{
+  dst.valid = false;
+  if (inst_.is_viewport() || inst_.is_baking() || !backward_only_ || !has_previous_render_step_) {
+    return false;
+  }
+  dst.camera = *camera_steps[STEP_CURRENT];
+  dst.step_time = step_time[STEP_CURRENT];
+  dst.object_usage = object_steps_usage[STEP_CURRENT];
+  dst.object_buf.reset(object_steps[STEP_CURRENT]);
+  object_steps[STEP_CURRENT] = new VelocityObjectBuf();
+  dst.geometry_buf.reset(geometry_steps[STEP_CURRENT]);
+  geometry_steps[STEP_CURRENT] = new VelocityGeometryBuf();
+  dst.velocity_map = std::move(velocity_map);
+  velocity_map.clear();
+  dst.valid = true;
+  return true;
+}
+
+bool VelocityModule::import_previous_step_from_sequence(VelocityPersistentStep &src)
+{
+  if (!src.valid || !src.object_buf || !src.geometry_buf) {
+    return false;
+  }
+  delete object_steps[STEP_PREVIOUS];
+  object_steps[STEP_PREVIOUS] = src.object_buf.release();
+  delete geometry_steps[STEP_PREVIOUS];
+  geometry_steps[STEP_PREVIOUS] = src.geometry_buf.release();
+  *camera_steps[STEP_PREVIOUS] = src.camera;
+  step_time[STEP_PREVIOUS] = src.step_time;
+  object_steps_usage[STEP_PREVIOUS] = src.object_usage;
+  object_steps_usage[STEP_CURRENT] = 0;
+  object_steps_usage[STEP_NEXT] = 0;
+
+  velocity_map.clear();
+  for (MapItem<ObjectKey, VelocityObjectData> item : src.velocity_map.items()) {
+    VelocityObjectData entry = item.value;
+    entry.obj.ofs[STEP_PREVIOUS] = item.value.obj.ofs[STEP_CURRENT];
+    entry.obj.ofs[STEP_CURRENT] = -1;
+    entry.obj.ofs[STEP_NEXT] = -1;
+    entry.obj.resource_index = uint(-1);
+    entry.geo.ofs[STEP_PREVIOUS] = item.value.geo.ofs[STEP_CURRENT];
+    entry.geo.len[STEP_PREVIOUS] = item.value.geo.len[STEP_CURRENT];
+    entry.geo.ofs[STEP_CURRENT] = -1;
+    entry.geo.len[STEP_CURRENT] = -1;
+    entry.geo.ofs[STEP_NEXT] = -1;
+    entry.geo.len[STEP_NEXT] = -1;
+    entry.geo.do_deform = false;
+    entry.id = 0;
+    velocity_map.add(item.key, entry);
+  }
+  src.velocity_map.clear();
+  src.valid = false;
+  has_previous_render_step_ = true;
+  last_render_step_time_ = step_time[STEP_PREVIOUS];
+  return true;
 }
 
 /** \} */

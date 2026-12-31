@@ -284,7 +284,7 @@ void RayTraceModule::prepare_hardware_material_scene()
                               (inst_.is_navigating || inst_.is_transforming);
     hardware_forward_shadow_samples_ =
         nav_throttle ? 1 : clamp_i(options.hardware_raytracing_shadow_samples, 1, 16);
-    hardware_forward_shadow_frame_ = uint(inst_.sampling.sample_index());
+    hardware_forward_shadow_frame_ = uint(inst_.sampling.rng_sample_index());
     return;
   }
 }

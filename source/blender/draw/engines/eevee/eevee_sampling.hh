@@ -55,6 +55,8 @@ class Sampling {
   /** Exposure budget, independent of the discarded prefix at the first shutter time. */
   uint64_t sample_count_ = 64;
   uint64_t discard_count_ = 0;
+  /** Cross-frame progressive RNG offset for continuous animation sequences. */
+  uint64_t sequence_sample_offset_ = 0;
   /** Number of ring in the web pattern of the jittered Depth of Field. */
   uint64_t dof_ring_count_ = 0;
   /** Number of samples in the web pattern of the jittered Depth of Field. */
@@ -171,6 +173,19 @@ class Sampling {
   {
     return discard_count_;
   }
+
+  void set_sequence_sample_offset(uint64_t offset)
+  {
+    sequence_sample_offset_ = offset;
+  }
+
+  uint64_t sequence_sample_offset() const
+  {
+    return sequence_sample_offset_;
+  }
+
+  /** Cross-frame RNG index for noise dimensions; equals sample_ outside sequences. */
+  uint64_t rng_sample_index() const;
 
   uint64_t kept_sample_count() const
   {

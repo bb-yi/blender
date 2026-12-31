@@ -100,12 +100,25 @@ struct [[host_shared]] RayTraceData {
   bool32_t use_backface_hit;
   /** Amount of frontface lighting to use for backface hits. */
   float backface_hit_scale;
-  uint _pad1;
-  uint _pad2;
+  /** Bitmask: 1=cross-frame sequence reprojection, 2=use deformation MV. */
+  uint temporal_flags;
+  /** Optional upper cap on temporal history weight (<= 0 uses default). */
+  float temporal_max_blend;
+  /** Previous-minus-current subpixel jitter in render pixels for cross-frame reprojection. */
+  float2 history_jitter_delta;
+  float2 _pad_seq_rt;
 
   struct ScreenThicknessParameters fast_gi_thickness;
   struct ScreenThicknessParameters ray_thickness;
 };
+
+#ifndef GPU_SHADER
+static constexpr uint32_t RAYTRACE_TEMPORAL_CROSS_FRAME = 1u << 0u;
+static constexpr uint32_t RAYTRACE_TEMPORAL_USE_DEFORM_MV = 1u << 1u;
+#else
+#  define RAYTRACE_TEMPORAL_CROSS_FRAME (1u << 0u)
+#  define RAYTRACE_TEMPORAL_USE_DEFORM_MV (1u << 1u)
+#endif
 
 struct [[host_shared]] AOData {
   float2 pixel_size;
@@ -123,10 +136,18 @@ struct [[host_shared]] AOData {
   float _pad2;
 };
 
+struct [[host_shared]] SequenceTaaData {
+  float4x4 prev_world_to_view;
+  float4x4 prev_view_to_clip;
+  float4x4 curr_world_to_view;
+  float4x4 curr_view_to_clip;
+};
+
 #ifndef GPU_SHADER
 static_assert(sizeof(ScreenThicknessParameters) == 16);
-static_assert(sizeof(RayTraceData) == 256);
+static_assert(sizeof(RayTraceData) == 272);
 static_assert(sizeof(AOData) == 48);
+static_assert(sizeof(SequenceTaaData) == 256);
 }  // namespace blender::eevee
 
 namespace blender {

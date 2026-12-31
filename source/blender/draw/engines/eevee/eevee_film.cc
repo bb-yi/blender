@@ -1193,6 +1193,21 @@ float2 Film::pixel_jitter_get() const
   if (use_trace_jitter(inst_)) {
     return inst_.path_tracing.trace_jitter_get();
   }
+  if (inst_.sequence.screen_sequence_active() && !inst_.camera.is_panoramic() &&
+      !data_.sr_active && data_.scaling_factor == 1 &&
+      !inst_.sampling.use_custom_pixel_jitter_sample())
+  {
+    const int count = int(inst_.sampling.kept_sample_count());
+    const int index = int(inst_.sampling.sample_index()) - int(inst_.sampling.discard_count()) - 1;
+    const int per_step = int(inst_.sampling.samples_per_shutter_step());
+    if (count > 1 && index >= 0 && index < count) {
+      return SequenceRenderModule::balanced_jitter_get(index, count, per_step, true, true);
+    }
+    if (count == 1) {
+      return SequenceRenderModule::balanced_jitter_get(
+          int(inst_.sampling.rng_sample_index() % 8), 8, 1, true, true);
+    }
+  }
   if (data_.sr_active) {
     return inst_.sampling.rng_2d_get(SAMPLING_FILTER_U) - 0.5f;
   }
@@ -1251,7 +1266,8 @@ float2 Film::pixel_jitter_get() const
 
 eViewLayerEEVEEPassType Film::enabled_passes_get() const
 {
-  if (inst_.is_dlss_guide_render || data_.sr_active || inst_.path_tracing.needs_vector_pass() ||
+  if (inst_.is_dlss_guide_render || data_.sr_active ||
+      inst_.sequence.motion_requirement() != MotionRequirement::None ||
       (inst_.is_viewport() && use_reprojection_))
   {
     /* Enable motion vector rendering but not the accumulation buffer. */
@@ -1322,9 +1338,10 @@ void Film::update_sample_table()
     data_.samples_weight_total = 1.0f;
     data_.samples_len = 1;
   }
-  else if (use_trace_jitter(inst_) &&
-           (inst_.is_viewport() || inst_.sampling.kept_sample_count() < 4 ||
-            inst_.path_tracing.realtime_1spp() || data_.filter_radius < 0.01f))
+  else if ((use_trace_jitter(inst_) &&
+            (inst_.is_viewport() || inst_.sampling.kept_sample_count() < 4 ||
+             inst_.path_tracing.realtime_1spp() || data_.filter_radius < 0.01f)) ||
+           inst_.sequence.screen_sequence_taa_active())
   {
     const float2 offset = data_.subpixel_offset;
     const int2 base = int2(math::floor(offset));
@@ -1506,7 +1523,7 @@ void Film::accumulate(View &view,
    * and never disable valid viewport temporal reprojection. */
   const bool is_debug = inst_.path_tracing.debug_view_active() ||
                         inst_.path_tracing.validation_overlay_active();
-  const bool is_first_kept = inst_.path_tracing.is_first_kept_sequence_sample() &&
+  const bool is_first_kept = inst_.sequence.is_first_kept_sequence_sample() &&
                              (!inst_.camera.is_panoramic() ||
                               inst_.path_tracing.is_first_panoramic_face());
   const FilmAccumulationMode mode = is_debug ? FILM_ACCUM_CURRENT_SAMPLE : accumulation_mode_;
@@ -1607,7 +1624,9 @@ gpu::Texture *Film::process_dlss(View &view, Instance &guides)
        guides.film.render_overscan_get(),
        guides.film.scaling_factor_get(),
        viewport ? pixel_jitter_get() : float2(0.0f),
-       viewport ? inst_.dlss5_reset() : inst_.is_viewport(),
+       viewport ? inst_.dlss5_reset() :
+                  (inst_.is_viewport() ||
+                   (inst_.sequence.any_sequence_active() && inst_.sequence.cut_detected())),
        viewport,
        true,
        true,
@@ -1685,12 +1704,12 @@ float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 
   float *result = static_cast<float *>(GPU_texture_read(pass_tx, GPU_DATA_FLOAT, 0));
 
-  if (inst_.is_image_render && pass_type == EEVEE_RENDER_PASS_COMBINED) {
+  if (result != nullptr && inst_.is_image_render && pass_type == EEVEE_RENDER_PASS_COMBINED) {
     inst_.dlss5.render_readback_complete();
     inst_.dlss_sr.readback_complete();
   }
 
-  if (pass_is_float3(pass_type)) {
+  if (result != nullptr && pass_is_float3(pass_type)) {
     /* Convert result in place as we cannot do this conversion on GPU. */
     for (const int px : IndexRange(GPU_texture_width(pass_tx) * GPU_texture_height(pass_tx))) {
       float3 tmp = *(reinterpret_cast<float3 *>(result + px * 4));

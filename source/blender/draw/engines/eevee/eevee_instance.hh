@@ -59,6 +59,7 @@
 #include "eevee_render_texture.hh"
 #include "eevee_renderbuffers.hh"
 #include "eevee_sampling.hh"
+#include "eevee_sequence_render.hh"
 #include "eevee_shader.hh"
 #include "eevee_shadow.hh"
 #include "eevee_subsurface.hh"
@@ -156,6 +157,7 @@ namespace blender::eevee
     AmbientOcclusion ambient_occlusion;
     RayTraceModule raytracing;
     PathTracingModule path_tracing;
+    SequenceRenderModule sequence;
     VelocityModule velocity;
     MotionBlurModule motion_blur;
     DepthOfField depth_of_field;
@@ -259,6 +261,7 @@ namespace blender::eevee
       ambient_occlusion(*this, uniform_data.data.ao),
       raytracing(*this, uniform_data.raytrace),
       path_tracing(*this),
+      sequence(*this),
       velocity(*this),
       motion_blur(*this),
       depth_of_field(*this),
@@ -522,7 +525,7 @@ namespace blender::eevee
      * Everything based on random sampling should be done here (i.e: DRWViews jitter)
      */
     void render_sample();
-    void render_read_result(RenderLayer* render_layer, const char* view_name);
+    bool render_read_result(RenderLayer* render_layer, const char* view_name);
 
     void mesh_sync(Object* ob, ObjectHandle& ob_handle);
 

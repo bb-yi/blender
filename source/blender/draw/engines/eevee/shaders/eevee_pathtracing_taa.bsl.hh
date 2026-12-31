@@ -13,15 +13,14 @@
 #pragma once
 
 #include "draw_view.bsl.hh"
-#include "eevee_pathtracing_common.bsl.hh"
-#include "eevee_pathtracing_shared.hh"
+#include "eevee_raytrace_shared.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_velocity_shared.hh"
 
 namespace eevee::pathtracing {
 
 struct TaaResources {
-  [[uniform(1)]] const PathTracingData &pathtracing_data;
+  [[uniform(1)]] const SequenceTaaData &taa_data;
   [[sampler(0)]] const sampler2D in_color_tx;
   [[sampler(1)]] const sampler2D in_history_tx;
   [[sampler(2)]] const sampler2D in_depth_tx;
@@ -33,6 +32,14 @@ struct TaaResources {
   [[push_constant]] const float2 velocity_scale;
   [[push_constant]] const bool use_deform_mv;
 };
+
+float3 taa_safe_linear_rgb(float3 c)
+{
+  if (any(isnan(c)) || any(isinf(c))) {
+    return float3(0.0f);
+  }
+  return clamp(c, float3(0.0f), float3(65504.0f));
+}
 
 float taa_luma(float3 c)
 {
@@ -139,7 +146,7 @@ float4 taa_sample_history_catmull_rom(sampler2D tex, float2 uv, int2 extent)
   }
 
   const float4 curr = texelFetch(srt.in_color_tx, px, 0);
-  const float3 curr_rgb = pt_safe_linear_rgb(curr.rgb);
+  const float3 curr_rgb = taa_safe_linear_rgb(curr.rgb);
   const float curr_a = saturate(isnan(curr.a) || isinf(curr.a) ? 0.0f : curr.a);
 
   if (!srt.history_valid) {
@@ -167,7 +174,7 @@ float4 taa_sample_history_catmull_rom(sampler2D tex, float2 uv, int2 extent)
         closest_px = q;
       }
       float4 s = texelFetch(srt.in_color_tx, q, 0);
-      float3 c = pt_safe_linear_rgb(s.rgb);
+      float3 c = taa_safe_linear_rgb(s.rgb);
       float sa = saturate(isnan(s.a) || isinf(s.a) ? 0.0f : s.a);
       float3 tm = taa_tonemap(c);
       float3 yc = taa_rgb_to_ycocg(tm);
@@ -216,10 +223,10 @@ float4 taa_sample_history_catmull_rom(sampler2D tex, float2 uv, int2 extent)
                                                                  float3(0.0f, 0.0f, -1.0f);
       wp = ro + sky_dir * 1.0e4f;
     }
-    const float4 prev_c = srt.pathtracing_data.prev_view_to_clip *
-                          (srt.pathtracing_data.prev_world_to_view * float4(wp, 1.0f));
-    const float4 curr_c = srt.pathtracing_data.curr_view_to_clip *
-                          (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f));
+    const float4 prev_c = srt.taa_data.prev_view_to_clip *
+                          (srt.taa_data.prev_world_to_view * float4(wp, 1.0f));
+    const float4 curr_c = srt.taa_data.curr_view_to_clip *
+                          (srt.taa_data.curr_world_to_view * float4(wp, 1.0f));
     if (prev_c.w > 1e-6f && curr_c.w > 1e-6f) {
       float2 puv = prev_c.xy / prev_c.w * 0.5f + 0.5f;
       float2 cuv = curr_c.xy / curr_c.w * 0.5f + 0.5f;
@@ -241,7 +248,7 @@ float4 taa_sample_history_catmull_rom(sampler2D tex, float2 uv, int2 extent)
 
   float2 prev_uv = prev_px * inv_extent;
   float4 hist_rgba = taa_sample_history_catmull_rom(srt.in_history_tx, prev_uv, extent);
-  float3 hist_rgb = pt_safe_linear_rgb(hist_rgba.rgb);
+  float3 hist_rgb = taa_safe_linear_rgb(hist_rgba.rgb);
   float hist_a = saturate(isnan(hist_rgba.a) || isinf(hist_rgba.a) ? curr_a : hist_rgba.a);
   float3 hist_tm = taa_tonemap(hist_rgb);
   float3 hist_yc = taa_rgb_to_ycocg(hist_tm);
@@ -258,7 +265,7 @@ float4 taa_sample_history_catmull_rom(sampler2D tex, float2 uv, int2 extent)
   float motion_boost = saturate(length(mv_px) * 0.015f) * 0.12f;
   float alpha = clamp(srt.min_blend + motion_boost + shadow_boost, srt.min_blend, 0.78f);
   float3 blended_tm = taa_ycocg_to_rgb(mix(clipped_yc, curr_yc, alpha));
-  float3 out_rgb = pt_safe_linear_rgb(taa_inv_tonemap(blended_tm));
+  float3 out_rgb = taa_safe_linear_rgb(taa_inv_tonemap(blended_tm));
   float out_a = saturate(mix(clipped_a, curr_a, alpha));
 
   imageStore(srt.out_color_img, px, float4(out_rgb, out_a));

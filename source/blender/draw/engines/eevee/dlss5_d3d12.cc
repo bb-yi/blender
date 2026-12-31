@@ -704,7 +704,7 @@ struct Dlss5D3D12Session::Impl {
   struct OfflineCache {
     Impl *idle[2] = {};
     uint64_t sequence = 0;
-    std::map<std::tuple<uint32_t, std::string, std::string, bool>, Impl *> animation;
+    std::map<std::tuple<bool, uint32_t, std::string, std::string, bool>, Impl *> animation;
   };
   static inline std::mutex offline_cache_mutex;
   static inline std::map<GPUContext *, OfflineCache> offline_caches;
@@ -1749,7 +1749,8 @@ Dlss5D3D12Session::~Dlss5D3D12Session()
     auto found = Impl::offline_caches.find(impl_->offline_context);
     if (found != Impl::offline_caches.end()) {
       Impl *&idle = impl_->offline_frame.sequence ?
-                        found->second.animation[std::make_tuple(impl_->offline_frame.scene,
+                        found->second.animation[std::make_tuple(impl_->super_resolution,
+                                                                impl_->offline_frame.scene,
                                                                 impl_->offline_frame.layer,
                                                                 impl_->offline_frame.view,
                                                                 impl_->offline_frame.pre_fx)] :
@@ -1812,6 +1813,7 @@ bool Dlss5D3D12Session::begin_offline_frame(const Dlss5OfflineFrame &frame)
   }
   Impl *cached = nullptr;
   std::vector<Impl *> expired;
+  const bool cache_enabled = _wgetenv(L"BLENDER_DLSS_DISABLE_SESSION_CACHE") == nullptr;
   {
     std::lock_guard lock(Impl::offline_cache_mutex);
     auto [entry, inserted] = Impl::offline_caches.try_emplace(context);
@@ -1820,14 +1822,32 @@ bool Dlss5D3D12Session::begin_offline_frame(const Dlss5OfflineFrame &frame)
     }
     auto &cache = entry->second;
     if (cache.sequence != frame.sequence) {
+      /* Preserve one idle session per feature across compatible sequences (S2);
+       * temporal history still resets below because previous.sequence != frame.sequence. */
       for (auto &item : cache.animation) {
-        expired.push_back(item.second);
+        if (cache_enabled && item.second && !cache.idle[item.second->super_resolution]) {
+          cache.idle[item.second->super_resolution] = item.second;
+        }
+        else {
+          expired.push_back(item.second);
+        }
       }
       cache.animation.clear();
       cache.sequence = frame.sequence;
     }
-    auto key = std::make_tuple(frame.scene, frame.layer, frame.view, frame.pre_fx);
+    if (cache.animation.size() >= 32) {
+      auto it = cache.animation.begin();
+      if (it != cache.animation.end()) {
+        expired.push_back(it->second);
+        cache.animation.erase(it);
+      }
+    }
+    auto key = std::make_tuple(
+        impl_->super_resolution, frame.scene, frame.layer, frame.view, frame.pre_fx);
     std::swap(cached, cache.animation[key]);
+    if (!cached && cache_enabled && cache.idle[impl_->super_resolution]) {
+      std::swap(cached, cache.idle[impl_->super_resolution]);
+    }
   }
   for (Impl *session : expired) {
     delete session;
@@ -1837,7 +1857,11 @@ bool Dlss5D3D12Session::begin_offline_frame(const Dlss5OfflineFrame &frame)
     impl_ = cached;
   }
   const auto &previous = impl_->offline_frame;
-  const bool continuous = cached && impl_->offline_frame_complete &&
+  const bool forced_reset = impl_->super_resolution ?
+                                (_wgetenv(L"BLENDER_DLSS_SR_FORCE_RESET") != nullptr) :
+                                (_wgetenv(L"BLENDER_DLSS_NR_FORCE_RESET") != nullptr);
+  const bool continuous = cached && impl_->offline_frame_complete && !forced_reset &&
+                          previous.sequence == frame.sequence &&
                           previous.frame + 1 == frame.frame && previous.camera == frame.camera &&
                           previous.camera_type == frame.camera_type &&
                           previous.signature == frame.signature &&
@@ -1847,15 +1871,19 @@ bool Dlss5D3D12Session::begin_offline_frame(const Dlss5OfflineFrame &frame)
   impl_->offline_frame = frame;
   impl_->offline_frame_complete = false;
   impl_->parameters_reported = false;
-  CLOG_INFO(&LOG, "DLSS_CACHE acquire feature=NR hit=%d", cached != nullptr);
   CLOG_INFO(&LOG,
-            "DLSS_HISTORY sequence=%llu frame=%d layer=%s view=%s pre_fx=%d reset=%d",
+            "DLSS_CACHE acquire feature=%s hit=%d",
+            impl_->super_resolution ? "SR" : "NR",
+            cached != nullptr);
+  CLOG_INFO(&LOG,
+            "DLSS_HISTORY feature=%s sequence=%llu frame=%d layer=%s view=%s pre_fx=%d reset=%d",
+            impl_->super_resolution ? "SR" : "NR",
             static_cast<unsigned long long>(frame.sequence),
             frame.frame,
             frame.layer.c_str(),
             frame.view.c_str(),
             frame.pre_fx,
-            !continuous || _wgetenv(L"BLENDER_DLSS_NR_FORCE_RESET") != nullptr);
+            !continuous);
   return continuous;
 }
 

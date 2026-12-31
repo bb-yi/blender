@@ -3101,10 +3101,12 @@ PathTracingModule::~PathTracingModule()
     GPU_TEXTURE_FREE_SAFE(texture);
   }
 #ifdef WITH_VULKAN_BACKEND
-  if (!animation_slot_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    gpu::dlss_rr_destroy_viewport(this);
-    gpu::oidn3_destroy_viewport(this);
-    gpu::nrd_destroy_viewport(this);
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    if (!animation_slot_) {
+      gpu::dlss_rr_destroy_viewport(this);
+      gpu::oidn3_destroy_viewport(this);
+      gpu::nrd_destroy_viewport(this);
+    }
     for (int f = 0; f < 6; f++) {
       gpu::dlss_rr_destroy_viewport(&pano_face_tokens_[f]);
       gpu::oidn3_destroy_viewport(&pano_face_tokens_[f]);
@@ -9537,8 +9539,7 @@ void PathTracingModule::invalidate_all_temporal_history()
   prev_motion_valid_ = false;
   prev_composed_valid_ = false;
   taa_history_valid_ = false;
-  taa_frame_valid_ = false;
-  taa_outline_frame_valid_ = false;
+  inst_.sequence.invalidate_taa_history();
   components_history_valid_ = false;
   frame_cache_.valid = false;
 }
@@ -11060,114 +11061,6 @@ void PathTracingModule::render(draw::View &view,
   }
 }
 
-void PathTracingModule::render_sequence_taa(draw::View &view, gpu::Texture *outline_tx)
-{
-  if (!sequence_render_active() || sequence_unbiased_final() || !denoise_enabled() ||
-      inst_.sampling.kept_sample_count() > 1 || debug_view_active() ||
-      inst_.camera.is_panoramic() || std::getenv("EEVEE_PT_NO_TAA") != nullptr)
-  {
-    taa_frame_valid_ = false;
-    taa_outline_frame_valid_ = false;
-    return;
-  }
-  RenderBuffers &rb = inst_.render_buffers;
-  const int2 extent = rb.extent_get();
-  if (extent.x <= 0 || extent.y <= 0 || !rb.combined_tx.is_valid()) {
-    return;
-  }
-  const GPUSamplerState linear_filter = {GPU_SAMPLER_FILTERING_LINEAR};
-  const bool resized_hist = taa_history_tx_.ensure_2d(
-      gpu::TextureFormat::SFLOAT_16_16_16_16,
-      extent,
-      GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-  taa_scratch_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16,
-                            extent,
-                            GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-  const bool cut_first_taa = sequence_cut_detected_ && (inst_.sampling.sample_index() <= 1);
-  const bool valid_history = !resized_hist && (taa_frame_valid_ || taa_history_restored_) &&
-                             !cut_first_taa && history_.has_prev;
-  const float2 curr_jitter = data_buf_.curr_jitter;
-  const float2 jitter_delta = valid_history ? (taa_prev_jitter_ - curr_jitter) : float2(0.0f);
-  const float min_blend = 0.10f;
-
-  taa_pass_.init();
-  taa_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_TAA));
-  taa_pass_.bind_ubo("pathtracing_data", &data_buf_);
-  taa_pass_.bind_texture("in_color_tx", &rb.combined_tx);
-  taa_pass_.bind_texture("in_history_tx", &taa_history_tx_, linear_filter);
-  taa_pass_.bind_texture("in_depth_tx", &rb.depth_tx);
-  taa_pass_.bind_texture("in_vector_tx", &rb.vector_tx);
-  taa_pass_.bind_image("out_color_img", &taa_scratch_tx_);
-  taa_pass_.push_constant("history_valid", valid_history);
-  taa_pass_.push_constant("jitter_delta", jitter_delta);
-  taa_pass_.push_constant("min_blend", min_blend);
-  taa_pass_.push_constant("velocity_scale", taa_velocity_scale_);
-  taa_pass_.push_constant("use_deform_mv", taa_use_deform_mv_);
-  taa_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
-                    GPU_BARRIER_FRAMEBUFFER);
-  taa_pass_.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
-  taa_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
-                    GPU_BARRIER_TEXTURE_UPDATE);
-  inst_.manager->submit(taa_pass_, view);
-
-  GPU_texture_copy(rb.combined_tx, taa_scratch_tx_);
-  draw::Texture::swap(taa_history_tx_, taa_scratch_tx_);
-  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
-                     GPU_BARRIER_FRAMEBUFFER);
-
-  if (outline_tx != nullptr && GPU_texture_width(outline_tx) == extent.x &&
-      GPU_texture_height(outline_tx) == extent.y &&
-      GPU_texture_format(outline_tx) == gpu::TextureFormat::SFLOAT_16_16_16_16)
-  {
-    const bool resized_outline = taa_outline_history_tx_.ensure_2d(
-        gpu::TextureFormat::SFLOAT_16_16_16_16,
-        extent,
-        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
-    const bool valid_outline_history =
-        !resized_outline && (taa_outline_frame_valid_ || taa_outline_history_restored_) &&
-        !cut_first_taa && history_.has_prev;
-    const float2 outline_jitter_delta = valid_outline_history ? (taa_prev_jitter_ - curr_jitter) :
-                                                                float2(0.0f);
-
-    taa_outline_pass_.init();
-    taa_outline_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_TAA));
-    taa_outline_pass_.bind_ubo("pathtracing_data", &data_buf_);
-    taa_outline_pass_.bind_texture("in_color_tx", outline_tx);
-    taa_outline_pass_.bind_texture("in_history_tx", &taa_outline_history_tx_, linear_filter);
-    taa_outline_pass_.bind_texture("in_depth_tx", &rb.depth_tx);
-    taa_outline_pass_.bind_texture("in_vector_tx", &rb.vector_tx);
-    taa_outline_pass_.bind_image("out_color_img", &taa_scratch_tx_);
-    taa_outline_pass_.push_constant("history_valid", valid_outline_history);
-    taa_outline_pass_.push_constant("jitter_delta", outline_jitter_delta);
-    taa_outline_pass_.push_constant("min_blend", min_blend);
-    taa_outline_pass_.push_constant("velocity_scale", taa_velocity_scale_);
-    taa_outline_pass_.push_constant("use_deform_mv", taa_use_deform_mv_);
-    taa_outline_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
-                              GPU_BARRIER_FRAMEBUFFER);
-    taa_outline_pass_.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));
-    taa_outline_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH |
-                              GPU_BARRIER_TEXTURE_UPDATE);
-    inst_.manager->submit(taa_outline_pass_, view);
-
-    GPU_texture_copy(outline_tx, taa_scratch_tx_);
-    draw::Texture::swap(taa_outline_history_tx_, taa_scratch_tx_);
-    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
-                       GPU_BARRIER_FRAMEBUFFER);
-    taa_outline_history_restored_ = false;
-    taa_outline_frame_valid_ = true;
-  }
-  else {
-    taa_outline_history_restored_ = false;
-    taa_outline_frame_valid_ = false;
-  }
-
-  taa_prev_jitter_ = curr_jitter;
-  taa_prev_world_to_view_ = data_buf_.curr_world_to_view;
-  taa_prev_view_to_clip_ = data_buf_.curr_view_to_clip;
-  taa_history_restored_ = false;
-  taa_frame_valid_ = true;
-}
-
 void PathTracingModule::render_refraction_layer(draw::View &view,
                                                 draw::Framebuffer &combined_fb,
                                                 const bool trace_lighting,
@@ -11791,7 +11684,7 @@ bool PathTracingModule::render_hardware_shadows(draw::View &view,
   hdr.resolution_receiver = int4(extent.x, extent.y, receiver_source, int(active_lights.size()));
   hdr.shadow_params = float4(
       float(sample_count), saturation, transparency, max_shadow_terminator_cutoff_);
-  hdr.options = uint4(uint(inst_.sampling.sample_index()),
+  hdr.options = uint4(uint(inst_.sampling.rng_sample_index()),
                       opt_flags,
                       data_buf_.instance_count,
                       data_buf_.primitive_count);

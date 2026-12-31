@@ -386,9 +386,14 @@ void ShadingView::render()
     inst_.gbuffer.release();
   }
 
-  /* Post-composite full-res TAA for PT sequence rendering (covers NPR outlines, particles &
-   * thin metallic edges before Pre-FX capture and 2D Post-DoF). */
-  inst_.path_tracing.render_sequence_taa(render_view_, inst_.outline.resolved_texture());
+  /* Post-composite full-res TAA for 1 SPP PT / Screen / Probe sequence rendering (covers NPR
+   * outlines with independent resolved depth/velocity before Pre-FX capture and 2D Post-DoF). */
+  inst_.sequence.render_sequence_taa(render_view_,
+                                     main_view_,
+                                     render_jitter_,
+                                     inst_.outline.resolved_texture(),
+                                     inst_.outline.resolved_depth_texture(),
+                                     inst_.outline.resolved_velocity_texture());
 
   gpu::Texture *outline_raw_tx = inst_.outline.resolved_texture();
   inst_.filter_materials.outline_input = outline_raw_tx;
@@ -449,7 +454,7 @@ void ShadingView::render()
     inst_.filter_materials.outline_input = outline_combined_tx ? outline_combined_tx : outline_raw_tx;
     combined_final_tx = render_postfx(rbufs.combined_tx, postfx_tx_, dof_buffer_, true);
   }
-  if (!inst_.path_tracing.should_discard_film_sample()) {
+  if (!inst_.sequence.should_discard_film_sample()) {
     ScopedTelemetrySample telemetry_sample(inst_.telemetry, TelemetryStageId::MainFilmAccumulate);
     /* Invoke DLSS5 after the current Film sample is accumulated, while keeping
      * the reconstructed display result out of Film's temporal history. */

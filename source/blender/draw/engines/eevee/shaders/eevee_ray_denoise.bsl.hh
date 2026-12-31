@@ -22,6 +22,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
+#include "eevee_velocity.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
 #include "gpu_shader_math_matrix_transform.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
@@ -424,6 +425,7 @@ struct LocalStatistics {
 struct DenoiseTemporal {
   [[specialization_constant(0)]] int closure_index;
   [[specialization_constant(false)]] bool use_npr_history;
+  [[specialization_constant(false)]] bool use_sequence_reproj;
 
   [[sampler(0)]] sampler2D radiance_history_tx;
   [[sampler(1)]] sampler2D variance_history_tx;
@@ -432,6 +434,8 @@ struct DenoiseTemporal {
 
   [[sampler(3)]] sampler2DDepth depth_tx;
   [[sampler(4)]] usampler2D signature_history_tx;
+  [[sampler(5)]] sampler2D vector_tx;
+  [[sampler(6)]] sampler2DDepth history_depth_tx;
 
   [[image(0, read, SFLOAT_32)]] image2D hit_depth_img;
 
@@ -526,14 +530,11 @@ struct DenoiseTemporal {
     return float4(history_radiance * bilinear_weight, bilinear_weight);
   }
 
-  float4 radiance_history_sample([[resource_table]] const Uniform &uni,
-                                 float3 P,
-                                 LocalStatistics local,
-                                 uint current_signature,
-                                 bool linear_history)
+  float4 radiance_history_sample_uv(float2 uv,
+                                    LocalStatistics local,
+                                    uint current_signature,
+                                    bool linear_history)
   {
-    float2 uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f + 0.5f;
-
     float2 tex_size = float2(textureSize(radiance_history_tx, 0).xy);
     float2 texel_co = uv * tex_size - 0.5f;
     float2 round_co = floor(texel_co);
@@ -574,12 +575,18 @@ struct DenoiseTemporal {
     return history_radiance_YCoCg * weight;
   }
 
-  float2 variance_history_sample([[resource_table]] const Uniform &uni,
+  float4 radiance_history_sample([[resource_table]] const Uniform &uni,
                                  float3 P,
-                                 uint current_signature)
+                                 LocalStatistics local,
+                                 uint current_signature,
+                                 bool linear_history)
   {
     float2 uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f + 0.5f;
+    return radiance_history_sample_uv(uv, local, current_signature, linear_history);
+  }
 
+  float2 variance_history_sample_uv(float2 uv, uint current_signature)
+  {
     if (!in_range_exclusive(uv, float2(0.0f), float2(1.0f))) {
       /* Out of history view. Return sample without weight. */
       return float2(0.0f);
@@ -612,6 +619,14 @@ struct DenoiseTemporal {
     }
     return float2(0.0f);
   }
+
+  float2 variance_history_sample([[resource_table]] const Uniform &uni,
+                                 float3 P,
+                                 uint current_signature)
+  {
+    float2 uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f + 0.5f;
+    return variance_history_sample_uv(uv, current_signature);
+  }
 };
 
 /**
@@ -629,6 +644,7 @@ struct DenoiseTemporal {
 void temporal_main([[resource_table]] DenoiseTemporal &srt,
                    [[resource_table]] const draw::View &views,
                    [[resource_table]] const Uniform &uni,
+                   [[resource_table]] const CameraVelocity &velocity,
                    [[resource_table]] const gbuffer::Reader &reader,
                    [[work_group_id]] const uint3 work_group,
                    [[local_invocation_id]] const uint3 local_id)
@@ -697,20 +713,60 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
   /* Radiance. */
 
   /* Surface reprojection. */
-  /* TODO(fclem): Use per pixel velocity. Is this worth it? */
   float scene_depth = reverse_z::read(texelFetch(srt.depth_tx, texel_fullres, 0).r);
   float3 P = view.point_screen_to_world(float3(uv, scene_depth));
-  float4 history_radiance = srt.radiance_history_sample(
-      uni, P, local, current_signature, linear_history);
-  /* Reflection reprojection. */
+  const bool do_cross_frame =
+      srt.use_sequence_reproj &&
+      flag_test(uni.raytrace_buf.temporal_flags, uint(RAYTRACE_TEMPORAL_CROSS_FRAME));
+  float2 surface_hist_uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f +
+                           0.5f;
+  float motion_px = 0.0f;
+  bool depth_disoccluded = false;
+  if (do_cross_frame) {
+    if (flag_test(uni.raytrace_buf.temporal_flags, uint(RAYTRACE_TEMPORAL_USE_DEFORM_MV))) {
+      float2 mv_uv = velocity.resolve_local(views, srt.vector_tx, texel_fullres, scene_depth).xy;
+      surface_hist_uv = uv + mv_uv +
+                        uni.raytrace_buf.history_jitter_delta *
+                            uni.raytrace_buf.full_resolution_inv;
+      motion_px = length(mv_uv * float2(uni.raytrace_buf.full_resolution));
+    }
+    int2 h_size = textureSize(srt.history_depth_tx, 0).xy;
+    int2 h_texel = int2(floor(surface_hist_uv * float2(h_size)));
+    if (in_range_exclusive(surface_hist_uv, float2(0.0f), float2(1.0f)) &&
+        in_texture_range(h_texel, srt.history_depth_tx))
+    {
+      /* Compare expected vs measured depth inside the previous camera's view space. */
+      float expected_prev_z = abs((velocity.camera_prev.viewmat * float4(P, 1.0f)).z);
+      float prev_depth = reverse_z::read(texelFetch(srt.history_depth_tx, h_texel, 0).r);
+      float4 prev_ndc = float4(surface_hist_uv * 2.0f - 1.0f, prev_depth * 2.0f - 1.0f, 1.0f);
+      float4 prev_vs = velocity.camera_prev.wininv * prev_ndc;
+      float measured_prev_z = (abs(prev_vs.w) > 1e-6f) ? abs(prev_vs.z / prev_vs.w) : 1.0e9f;
+      if (prev_depth >= 1.0f ||
+          abs(expected_prev_z - measured_prev_z) > max(0.05f * expected_prev_z, 0.05f))
+      {
+        depth_disoccluded = true;
+      }
+    }
+    else {
+      depth_disoccluded = true;
+    }
+  }
+  float4 history_radiance =
+      depth_disoccluded ?
+          float4(0.0f) :
+          srt.radiance_history_sample_uv(
+              surface_hist_uv, local, current_signature, linear_history);
+  /* Reflection reprojection. Skip on fast-moving or disoccluded surfaces in cross-frame mode. */
   float hit_depth = imageLoadFast(srt.hit_depth_img, texel_fullres).r;
   float3 P_hit = view.point_screen_to_world(float3(uv, hit_depth));
-  if (current_signature == 0u) {
+  if (current_signature == 0u && (!do_cross_frame || (!depth_disoccluded && motion_px <= 1.5f))) {
     /* Reflection-hit reprojection points at another surface, not at the anisotropic material
      * whose tangent owns this history. Retain surface reprojection for directional lobes. */
     history_radiance += srt.radiance_history_sample(
         uni, P_hit, local, current_signature, linear_history);
   }
+  /* Preserve pre-normalization confidence support before dividing out weight. */
+  float raw_support = saturate(history_radiance.w);
   /* Finalize accumulation. */
   history_radiance *= safe_rcp(history_radiance.w);
   /* A radiance bound estimated from the current random rays is not a bound on their expected
@@ -731,13 +787,20 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
   if (!linear_history) {
     mix_fac *= mix(0.75f, 1.0f, saturate(in_variance * 20.0f));
   }
+  if (do_cross_frame) {
+    mix_fac *= saturate(raw_support * 2.0f) * mix(1.0f, 0.5f, saturate(motion_px / 16.0f));
+    mix_fac = min(mix_fac, 0.85f);
+    if (uni.raytrace_buf.temporal_max_blend > 0.0f) {
+      mix_fac = min(mix_fac, uni.raytrace_buf.temporal_max_blend);
+    }
+  }
   float3 out_radiance = mix(
       colorspace::safe_color(in_radiance), colorspace::safe_color(history_radiance.rgb), mix_fac);
   /* This is feedback next frame as radiance_history_tx. */
   imageStoreFast(srt.out_radiance_img, texel_fullres, float4(out_radiance, 0.0f));
   if (srt.use_npr_history) {
     uint signature = current_signature;
-    float2 history_uv = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5f + 0.5f;
+    float2 history_uv = surface_hist_uv;
     int2 history_texel = int2(history_uv * float2(textureSize(srt.signature_history_tx, 0)));
     if (mix_fac > 0.0f && current_signature != 0u &&
         in_texture_range(history_texel, srt.signature_history_tx))
@@ -754,9 +817,14 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
 
   /* Variance. */
 
-  /* Reflection reprojection. */
-  float2 history_variance = srt.variance_history_sample(
-      uni, current_signature != 0u ? P : P_hit, current_signature);
+  /* Align variance history lookup with surface reprojection & disocclusion in cross-frame mode. */
+  float2 history_variance = do_cross_frame ?
+                                (depth_disoccluded ?
+                                     float2(0.0f) :
+                                     srt.variance_history_sample_uv(surface_hist_uv,
+                                                                    current_signature)) :
+                                srt.variance_history_sample(
+                                    uni, current_signature != 0u ? P : P_hit, current_signature);
   /* Blend history with new variance. */
   float mix_variance_fac = (history_variance.y == 0.0f) ? 0.0f : 0.85f;
   /* Avoid variance exploding. */

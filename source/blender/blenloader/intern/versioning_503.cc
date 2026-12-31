@@ -919,6 +919,27 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  /* Non-PT (Screen / Probe) sequence fields migrate independently with default disabled so
+   * existing projects never change Screen Tracing animation behavior unexpectedly. */
+  const bool has_rt_seq_init = DNA_struct_member_exists(
+      fd->filesdna, "SceneEEVEE", "char", "raytracing_seq_initialized");
+  {
+    const SceneEEVEE defaults;
+    for (Scene &scene : bmain->scenes) {
+      if (!has_rt_seq_init || !scene.eevee.raytracing_seq_initialized) {
+        scene.eevee.raytracing_seq_enable = defaults.raytracing_seq_enable;
+        scene.eevee.raytracing_seq_use_deform_mv = defaults.raytracing_seq_use_deform_mv;
+        scene.eevee.raytracing_seq_reuse_volume = defaults.raytracing_seq_reuse_volume;
+        scene.eevee.raytracing_seq_samples = defaults.raytracing_seq_samples;
+        scene.eevee.raytracing_seq_warmup = defaults.raytracing_seq_warmup;
+        scene.eevee.raytracing_seq_discard_first = defaults.raytracing_seq_discard_first;
+        scene.eevee.raytracing_seq_cut_distance = defaults.raytracing_seq_cut_distance;
+        scene.eevee.raytracing_seq_cut_angle = defaults.raytracing_seq_cut_angle;
+        scene.eevee.raytracing_seq_initialized = 1;
+      }
+    }
+  }
+
   if (!DNA_struct_member_exists(
           fd->filesdna, "SceneEEVEE", "char", "pathtracing_cycles_alignment"))
   {

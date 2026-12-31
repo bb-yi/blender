@@ -864,7 +864,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {
-        FAST_GI_DENOISE, FAST_GI_RESOLVE, FAST_GI_SCAN, FAST_GI_SETUP};
+        FAST_GI_DENOISE, FAST_GI_RESOLVE, FAST_GI_SCAN, FAST_GI_SETUP, FAST_GI_TEMPORAL};
     request(FAST_GI_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -960,8 +960,12 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   }
   {
     const eShaderType shader_list[] = {
-        PATHTRACING_COMPOSITE, PATHTRACING_GBUF_UNPACK, PATHTRACING_SHARC_RESOLVE, PATHTRACING_TAA};
+        PATHTRACING_COMPOSITE, PATHTRACING_GBUF_UNPACK, PATHTRACING_SHARC_RESOLVE};
     request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {PATHTRACING_TAA};
+    request(SEQUENCE_TAA_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {PATHTRACING_CAUSTICS,
@@ -1229,6 +1233,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_hiz_update_layer";
     case FAST_GI_DENOISE:
       return "eevee_fast_gi_denoise";
+    case FAST_GI_TEMPORAL:
+      return "eevee_fast_gi_temporal";
     case FAST_GI_RESOLVE:
       return "eevee_fast_gi_resolve";
     case FAST_GI_SCAN:
@@ -2656,9 +2662,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat,
   for (const GPUGraphOutput &graph : codegen.material_functions) {
     check_shadow_dependencies(graph);
   }
-  if (allow_hardware_shadows && pipeline_type == MAT_PIPE_FORWARD &&
-      probe_capture == MAT_PROBE_NONE && blender_mat && geometry_type == MAT_GEOM_MESH &&
-      GPU_backend_get_type() == GPU_BACKEND_VULKAN && GPU_viewport_hardware_raytracing_support())
+  if (pipeline_type == MAT_PIPE_FORWARD && probe_capture == MAT_PROBE_NONE && blender_mat &&
+      geometry_type == MAT_GEOM_MESH)
   {
     const bool independent = forward_surface_graph_is_shadow_independent(
         source_cache, gpumat, codegen, depth_offset_supported);

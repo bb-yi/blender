@@ -249,11 +249,24 @@ class VelocityModule {
    * Should be called after all the vertex buffers have been updated by batch cache extraction. */
   void geometry_steps_fill();
 
+  bool export_current_step_for_sequence(struct VelocityPersistentStep &dst);
+  bool import_previous_step_from_sequence(struct VelocityPersistentStep &src);
+
  private:
   void swap_steps_pair(eVelocityStep step_a, eVelocityStep step_b, bool reuse_geometry = false);
   bool needs_viewport_object_velocity() const;
   void ensure_dummy_buffers();
   bool object_has_velocity(const Object *ob);
+};
+
+struct VelocityPersistentStep {
+  CameraData camera{};
+  float step_time = 0.0f;
+  std::unique_ptr<VelocityObjectBuf> object_buf;
+  int object_usage = 0;
+  std::unique_ptr<VelocityGeometryBuf> geometry_buf;
+  Map<ObjectKey, VelocityModule::VelocityObjectData> velocity_map;
+  bool valid = false;
 };
 
 /** \} */

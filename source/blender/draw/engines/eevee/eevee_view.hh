@@ -93,6 +93,14 @@ class ShadingView {
   {
     return main_view_;
   }
+  RayTraceBuffer &opaque_rt_buffer()
+  {
+    return rt_buffer_opaque_;
+  }
+  float2 last_render_jitter() const
+  {
+    return render_jitter_;
+  }
 
   void init();
 
@@ -185,6 +193,16 @@ class MainView {
     for (auto i : IndexRange(6)) {
       shading_views_[i].render_dlss_guides(film);
     }
+  }
+
+  RayTraceBuffer &opaque_rt_buffer()
+  {
+    return shading_views_[PANORAMIC_FACE_NEG_Z].opaque_rt_buffer();
+  }
+
+  float2 last_render_jitter() const
+  {
+    return shading_views_[PANORAMIC_FACE_NEG_Z].last_render_jitter();
   }
 
 #undef shading_views_

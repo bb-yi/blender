@@ -20,6 +20,8 @@ class DlssSrModule {
   bool active_ = false;
   bool failed_ = false;
   bool reset_ = true;
+  bool offline_sequence_session_ = false;
+  bool offline_history_continuous_ = false;
   int quality_ = 0;
   float percentage_ = 0.0f;
   int evaluated_samples_ = 0;
@@ -59,6 +61,7 @@ class DlssSrModule {
     active_ = false;
   }
   void readback_complete();
+  void complete_offline_frame();
 };
 
 }  // namespace blender::eevee

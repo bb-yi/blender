@@ -3038,6 +3038,17 @@ struct SceneEEVEE {
   /* Cycles alignment toggle (8-byte aligned tail). */
   char pathtracing_cycles_alignment = 1; /* 0=Legacy, 1=Cycles-Aligned BSDF/Shadow/Terminator */
   char _pad_pathtracing_align[7] = {};
+
+  /* Non-PT (Screen Tracing / Probe) Sequence Render System (24-byte, 8-byte aligned tail). */
+  char raytracing_seq_enable = 0;
+  char raytracing_seq_use_deform_mv = 1;
+  char raytracing_seq_reuse_volume = 1;
+  char raytracing_seq_initialized = 1;
+  int raytracing_seq_samples = 8;
+  int raytracing_seq_warmup = 1;
+  int raytracing_seq_discard_first = 0;
+  float raytracing_seq_cut_distance = 2.5f;
+  float raytracing_seq_cut_angle = 35.0f;
 };
 
 struct SceneGpencil {

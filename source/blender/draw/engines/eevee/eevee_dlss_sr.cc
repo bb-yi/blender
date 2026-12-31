@@ -4,6 +4,7 @@
 
 #include "eevee_dlss_sr.hh"
 #include <cstdlib>
+#include <sstream>
 
 #include "BKE_scene_runtime.hh"
 #include "BLI_string.hh"
@@ -14,6 +15,9 @@
 #include "DNA_view3d_types.h"
 #include "GPU_context.hh"
 #include "GPU_texture.hh"
+#include "RE_engine.h"
+#include "RE_pipeline.h"
+#include "render_types.h"
 
 #include "eevee_instance.hh"
 
@@ -110,7 +114,38 @@ void DlssSrModule::init(const int2 output_extent)
     return;
   }
   if (!inst_.is_viewport()) {
-    session_.reuse_for_offline_render();
+    const bool use_offline_seq = inst_.sequence.screen_sequence_active() &&
+                                 inst_.sequence.has_animation_sequence() &&
+                                 !inst_.motion_blur.is_requested() &&
+                                 std::getenv("EEVEE_SCREEN_SEQ_NO_DLSS_SR_HISTORY") == nullptr;
+    if (use_offline_seq) {
+      Dlss5OfflineFrame frame;
+      frame.sequence = inst_.render && inst_.render->re ? inst_.render->re->animation_sequence_id :
+                                                          0;
+      const Scene *input_scene = DEG_get_original(inst_.scene);
+      frame.scene = input_scene ? input_scene->id.session_uid : 0;
+      frame.camera = inst_.camera_orig_object ? inst_.camera_orig_object->id.session_uid : 0;
+      frame.layer = inst_.view_layer ? inst_.view_layer->name : "";
+      frame.view = inst_.render && inst_.render->re ? RE_GetActiveRenderView(inst_.render->re) : "";
+      frame.frame = inst_.render && inst_.render->re ? inst_.render->re->r.cfra : scene.r.cfra;
+      frame.camera_type = int(inst_.camera.data_get().type);
+      std::ostringstream signature;
+      signature << output_extent.x << ',' << output_extent.y << ','
+                << inst_.film.film_offset_get().x << ',' << inst_.film.film_offset_get().y << ','
+                << quality << ',' << percentage;
+      frame.signature = signature.str();
+      offline_history_continuous_ = session_.begin_offline_frame(frame);
+      offline_sequence_session_ = true;
+    }
+    else {
+      session_.reuse_for_offline_render();
+      offline_sequence_session_ = false;
+      offline_history_continuous_ = false;
+    }
+  }
+  else {
+    offline_sequence_session_ = false;
+    offline_history_continuous_ = false;
   }
   if ((query_settings &&
        !session_.sr_optimal_settings(output_extent, quality, percentage, input_extent_)) ||
@@ -121,7 +156,7 @@ void DlssSrModule::init(const int2 output_extent)
     return;
   }
   active_ = true;
-  reset_ |= !was_active;
+  reset_ = offline_sequence_session_ ? !offline_history_continuous_ : (reset_ || !was_active);
 }
 
 gpu::Texture *DlssSrModule::process(gpu::Texture *color, gpu::Texture *outline, draw::View &view)
@@ -152,7 +187,13 @@ gpu::Texture *DlssSrModule::process(gpu::Texture *color, gpu::Texture *outline, 
   convert_ps_.bind_texture("depth_tx", inst_.render_buffers.depth_tx);
   convert_ps_.bind_texture("velocity_tx", inst_.render_buffers.vector_tx);
   inst_.velocity.bind_resources(convert_ps_);
-  convert_ps_.push_constant("use_motion", inst_.is_viewport());
+  const bool seq_cross_frame = !inst_.is_viewport() && offline_sequence_session_ &&
+                               offline_history_continuous_ &&
+                               inst_.sequence.history_continuous() &&
+                               !inst_.sequence.cut_detected() &&
+                               !inst_.motion_blur.is_requested() && evaluated_samples_ == 0;
+  const bool use_motion = inst_.is_viewport() || seq_cross_frame;
+  convert_ps_.push_constant("use_motion", use_motion);
   convert_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   inst_.manager->submit(convert_ps_, view);
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_FRAMEBUFFER);
@@ -169,8 +210,11 @@ gpu::Texture *DlssSrModule::process(gpu::Texture *color, gpu::Texture *outline, 
   frame.jitter = inst_.film.pixel_jitter_get();
   /* MotionBlurModule invalidates history only when shutter time changes. Lens jitter still
    * changes the view each sample and cannot use the offline zero-motion history. */
-  frame.reset_history = reset_ || inst_.dlss5_reset() ||
-                        (!inst_.is_viewport() && inst_.depth_of_field.jitter_enabled());
+  const bool seq_first_cold = !inst_.is_viewport() && offline_sequence_session_ &&
+                              evaluated_samples_ == 0 && !seq_cross_frame;
+  frame.reset_history = reset_ || (inst_.dlss5_reset() && !seq_cross_frame) ||
+                        (!inst_.is_viewport() && inst_.depth_of_field.jitter_enabled()) ||
+                        seq_first_cold;
   frame.exposure_scale = 1.0f;
   if (!session_.copy_inputs_and_evaluate(frame, false, false) || !session_.wait_for_output()) {
     failed_ = true;
@@ -207,6 +251,13 @@ void DlssSrModule::readback_complete()
              evaluated_samples_,
              session_.gpu_time_ms());
     publish_status(status);
+  }
+}
+
+void DlssSrModule::complete_offline_frame()
+{
+  if (active_ && !failed_ && offline_sequence_session_) {
+    session_.complete_offline_frame();
   }
 }
 

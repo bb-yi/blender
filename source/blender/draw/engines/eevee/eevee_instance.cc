@@ -344,6 +344,7 @@ void Instance::init(const int2 &output_res,
       info_append_i18n("Falling back to Screen Trace in viewport");
     }
   }
+  sequence.init();
   sampling.init(scene);
   camera.init();
   filter_materials.init();
@@ -456,6 +457,8 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, motion_blur.postfx_enabled(), MOTION_BLUR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi() && !pt_mode, FAST_GI_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, pt_mode, PATH_TRACING_SHADERS);
+  SET_FLAG_FROM_TEST(
+      shader_request, pt_mode || sequence.any_sequence_active(), SEQUENCE_TAA_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, need_pt_extra, PATH_TRACING_EXTRA_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing() && !pt_mode, RAYTRACING_SHADERS);
   SET_FLAG_FROM_TEST(
@@ -1136,11 +1139,12 @@ static bool eevee_cycles_view_layer_bool(const ViewLayer *view_layer, const char
   return false;
 }
 
-void Instance::render_read_result(RenderLayer *render_layer, const char *view_name)
+bool Instance::render_read_result(RenderLayer *render_layer, const char *view_name)
 {
   ScopedTelemetrySample telemetry_sample(telemetry, TelemetryStageId::ReadResult);
   eViewLayerEEVEEPassType pass_bits = film.output_passes_get();
   const bool record_readbacks = telemetry.enabled() && telemetry.frame_active();
+  bool combined_ok = (pass_bits & EEVEE_RENDER_PASS_COMBINED) == 0;
 
   const auto record_readback = [&](const TelemetryPassReadbackType type,
                                    const char *name,
@@ -1211,6 +1215,9 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
       float *result = film.read_pass(pass_type, pass_offset);
 
       if (result) {
+        if (pass_type == EEVEE_RENDER_PASS_COMBINED && pass_offset == 0) {
+          combined_ok = true;
+        }
         record_readback(TelemetryPassReadbackType::RenderPass,
                         pass_names[pass_offset].c_str(),
                         rp,
@@ -1370,6 +1377,7 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
       }
     }
   }
+  return combined_ok;
 }
 
 /** \} */
@@ -1401,7 +1409,13 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   }
 
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
+  sequence.begin_frame(view_name);
   path_tracing.begin_render_frame(view_name);
+  BLI_SCOPED_DEFER([&]() {
+    if (!sequence.is_frame_committed()) {
+      sequence.abort_frame();
+    }
+  });
 
   bool native_retry = false;
 
@@ -1464,6 +1478,7 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
        * request time saved by motion blur, not the current evaluated subframe. */
       motion_blur.restore_time();
       const uint64_t discard = sampling.discard_count();
+      sequence.restart_current_frame_attempt();
       this->init(full_extent,
                  &rect,
                  &rect,
@@ -1474,7 +1489,16 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
                  const_cast<View *>(drw_view),
                  v3d,
                  rv3d);
-      sampling.set_discard_count(discard);
+      if (!this->render_is_ready()) {
+        sequence.abort_frame();
+        motion_blur.restore_time();
+        telemetry.reset();
+        return false;
+      }
+      sequence.refresh_after_native_retry();
+      if (sampling.discard_count() < discard) {
+        sampling.set_discard_count(discard);
+      }
       render_sync();
       continue;
     }
@@ -1526,8 +1550,15 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     telemetry.reset();
     return false;
   }
-  this->render_read_result(render_layer, view_name);
-  path_tracing.complete_render_frame();
+  const bool read_ok = this->render_read_result(render_layer, view_name);
+  const bool canceled = RE_engine_test_break(engine);
+  const bool has_frame_errors = !read_ok || canceled || !info_.empty();
+  if (!has_frame_errors) {
+    sequence.commit_frame();
+  }
+  else {
+    sequence.abort_frame();
+  }
   telemetry.maybe_end_final_frame();
   if (telemetry.enabled()) {
     const std::string report = telemetry.render_report();
@@ -1543,11 +1574,13 @@ bool Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     CLOG_INFO(&Instance::log, "%s", message.c_str());
   }
 
-  if (!info_.empty()) {
-    RE_engine_set_error_message(
-        engine, RPT_("Errors during render. See the System Console for more info."));
-    printf("%s", info_.c_str());
-    info_ = "";
+  if (has_frame_errors) {
+    if (!info_.empty()) {
+      RE_engine_set_error_message(
+          engine, RPT_("Errors during render. See the System Console for more info."));
+      printf("%s", info_.c_str());
+      info_ = "";
+    }
     return false;
   }
   return true;
