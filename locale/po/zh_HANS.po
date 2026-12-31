@@ -173723,3 +173723,24 @@ msgstr "半透"
 
 msgid "Diffuse back-surface translucency"
 msgstr "漫射背面半透"
+
+msgid "1. Render Pipeline & Prep"
+msgstr "1. 渲染管线与准备"
+
+msgid "2. Scene Sync"
+msgstr "2. 场景同步"
+
+msgid "3. Render GPU"
+msgstr "3. 渲染 GPU"
+
+msgid "4. Readback & Merge"
+msgstr "4. 回读与合并"
+
+msgid "5. Compositor & Output"
+msgstr "5. 合成器与输出"
+
+msgid "Pass Readback"
+msgstr "通道回读"
+
+msgid "passes"
+msgstr "个通道"

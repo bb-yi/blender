@@ -745,13 +745,17 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
   const bool inject_op_string = !debug_info && ((G.debug & G_DEBUG_GPU_RENDERDOC) != 0);
   const std::string optimized_hash_extra =
       inject_op_string ? (std::string("op_string:") + full_name) :
-                         (std::string("spirv-v3:") + std::string(to_stage_name(stage)));
+                         (std::string("spirv-v4:") + std::string(to_stage_name(stage)));
   const std::string unoptimized_hash_extra = optimized_hash_extra + ":unoptimized-v1";
   const std::string fallback_hash_extra = optimized_hash_extra + ":unoptimized-fallback-v1";
+  const bool canonicalize_hash = !shader.skip_preprocessor && !debug_info && !inject_op_string &&
+                                 (shader_module.combined_sources.find("__LINE__") ==
+                                  std::string::npos);
   std::string fallback_sources_hash;
   std::unique_lock<Mutex> compile_lock;
   if (!debug_info && cache_dir_get()) {
-    shader_module.build_sources_hash(do_optimize ? optimized_hash_extra : unoptimized_hash_extra);
+    shader_module.build_sources_hash(do_optimize ? optimized_hash_extra : unoptimized_hash_extra,
+                                     canonicalize_hash);
     if (read_spirv_from_disk(shader_module)) {
       return true;
     }
@@ -767,7 +771,7 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
     }
     if (do_optimize) {
       std::string optimized_sources_hash = std::move(shader_module.sources_hash);
-      shader_module.build_sources_hash(fallback_hash_extra);
+      shader_module.build_sources_hash(fallback_hash_extra, canonicalize_hash);
       if (read_spirv_from_disk(shader_module)) {
         return true;
       }

@@ -1808,6 +1808,7 @@ void wm_draw_update(bContext *C)
     CTX_wm_window_set(C, &win);
 
     if (wm_draw_update_test_window(bmain, C, &win)) {
+      const double draw_start_time = BLI_time_now_seconds();
       PRF_frame_mark_start("Window Drawing"_ustr);
       /* Sets context window+screen. */
       wm_window_make_drawable(wm, &win);
@@ -1848,8 +1849,11 @@ void wm_draw_update(bContext *C)
 
         bke::ViewportFrameTiming timing;
         timing.frame_interval_ms = interval_ms;
-        /* Idle guard: ignore long pauses (> 500 ms) so FPS and P95 reflect real rendering. */
-        if (interval_ms > 0.1 && interval_ms <= 500.0) {
+        /* Idle guard: ignore long user-idle gaps (> 500 ms) while keeping continuous slow frames
+         * (active draw > 500 ms) so FPS and P95 stay truthful under heavy loads. */
+        const double active_draw_ms = std::max(0.0, (now - draw_start_time) * 1000.0);
+        const double idle_gap_ms = std::max(0.0, interval_ms - active_draw_ms);
+        if (interval_ms > 0.1 && idle_gap_ms <= 500.0 && interval_ms <= 30000.0) {
           win.runtime->perf_frame_intervals_ms[win.runtime->perf_frame_interval_cursor] =
               interval_ms;
           win.runtime->perf_frame_interval_cursor =

@@ -84,7 +84,7 @@ class VKShaderModule {
    * differing SPIR-V binaries for identical GLSL sources (e.g., stage, optimization mode, or
    * RenderDoc OpString debug metadata).
    */
-  void build_sources_hash(StringRef extra);
+  void build_sources_hash(StringRef extra, bool canonicalize = false);
 };
 
 }  // namespace blender::gpu

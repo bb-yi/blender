@@ -511,7 +511,7 @@ float4 eval_color_socket_ptr(const bNodeSocket *socket,
     }
     return fallback;
   }
-  if (socket->link == nullptr) {
+  if (socket->link == nullptr || !socket->link->is_used()) {
     if (socket->type == SOCK_RGBA && socket->default_value != nullptr) {
       const auto *val = static_cast<const bNodeSocketValueRGBA *>(socket->default_value);
       return sanitize_finite4(float4(val->value[0], val->value[1], val->value[2], val->value[3]),
@@ -759,7 +759,7 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
     }
     return fallback;
   }
-  if (socket->link == nullptr) {
+  if (socket->link == nullptr || !socket->link->is_used()) {
     if (socket->type == SOCK_FLOAT && socket->default_value != nullptr) {
       return sanitize_finite(
           static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value, fallback);
@@ -2475,11 +2475,11 @@ void extract_surface_node(const bNode *node,
     int idx = 0;
     for (const bNodeSocket &sock : node->inputs) {
       if (sock.type == SOCK_SHADER) {
-        if (idx == 0 && sock.link) {
+        if (idx == 0 && sock.link && sock.link->is_used()) {
           n1 = sock.link->fromnode;
           s1 = sock.link->fromsock;
         }
-        else if (idx == 1 && sock.link) {
+        else if (idx == 1 && sock.link && sock.link->is_used()) {
           n2 = sock.link->fromnode;
           s2 = sock.link->fromsock;
         }
@@ -2503,7 +2503,8 @@ void extract_surface_node(const bNode *node,
     extract_surface_node(n1, m1, cache, depth + 1, group, s1);
     extract_surface_node(n2, m2, cache, depth + 1, group, s2);
     auto is_pure_invisible = [](const ExtractedMaterial &m) -> bool {
-      return m.transparent_closure && m.alpha <= 1e-5f && math::reduce_max(m.emission) <= 1e-5f;
+      return m.pure_white_transparent && m.alpha <= 1e-5f &&
+             math::reduce_max(m.emission) <= 1e-5f;
     };
     auto is_rt_transparent = [&](int rt) -> bool {
       if (!iv_ray[rt].has_value()) {
@@ -3196,12 +3197,12 @@ static int active_path_tracing_features(const SceneEEVEE &settings, const PathTr
   return features;
 }
 
-#ifdef WITH_EEVEE_PT_SER
 bool PathTracingModule::needs_gpu_froxel_volume() const
 {
   return enabled_ && has_gpu_froxel_volumes_ && !has_real_vdb_volumes_ && inst_.volume.enabled();
 }
 
+#ifdef WITH_EEVEE_PT_SER
 bool PathTracingModule::use_surface_shader() const
 {
   /* VDB shadow rays test the grid count independently of the volume scattering flag. */

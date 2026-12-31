@@ -59,11 +59,19 @@ struct MaterialShadowDepths {
 };
 
 struct MaterialShadowTap {
+  float3 visibility_rgb;
   float visibility;
   float self_occlusion;
   float cast_occlusion;
   float blocker_distance;
   MaterialShadowDepths depths;
+};
+
+struct MaterialShadowFilterResult {
+  float3 visibility_rgb;
+  float visibility;
+  float self_occlusion;
+  float cast_occlusion;
 };
 
 struct MaterialShadowQuery {
@@ -243,7 +251,8 @@ struct MaterialShadowQuery {
       depths.weight = 1.0f - visible;
       gap = -depths.moments.x * depths.scale;
     }
-    return MaterialShadowTap{visible,
+    return MaterialShadowTap{saturate(visibility),
+                             visible,
                              own,
                              saturate(1.0f - visible - own + float(events == 5u)),
                              gap * safe_rcp(1.0f - visible),
@@ -281,24 +290,24 @@ float2 material_shadow_disk(int sample_id, int samples, float2 rotation, bool re
   return rectangle ? 2.0f * point - 1.0f : sample_disk(point);
 }
 
-float3 material_shadow_filter(const MaterialShadowQuery &query,
-                              const Uniform &uni,
-                              const draw::View &views,
-                              LightData light,
-                              bool directional,
-                              float3 position,
-                              float3 Ng,
-                              float3 normal,
-                              float normal_bias,
-                              float geometry_bias,
-                              uint receiver,
-                              bool overlap,
-                              int method,
-                              float radius_input,
-                              float max_penumbra,
-                              int quality,
-                              float2 rotation,
-                              float softness)
+MaterialShadowFilterResult material_shadow_filter_color(const MaterialShadowQuery &query,
+                                                        const Uniform &uni,
+                                                        const draw::View &views,
+                                                        LightData light,
+                                                        bool directional,
+                                                        float3 position,
+                                                        float3 Ng,
+                                                        float3 normal,
+                                                        float normal_bias,
+                                                        float geometry_bias,
+                                                        uint receiver,
+                                                        bool overlap,
+                                                        int method,
+                                                        float radius_input,
+                                                        float max_penumbra,
+                                                        int quality,
+                                                        float2 rotation,
+                                                        float softness)
 {
   LightVector light_vector = LightVector::get(light, directional, position);
   float3 direction = light_vector.L;
@@ -394,6 +403,7 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
     taps = 1;
   }
   float3 summed = float3(0.0f);
+  float3 summed_rgb = float3(0.0f);
   MaterialShadowDepths depths = {};
   for (int sample_id = 0; sample_id < taps; sample_id++) {
     float2 disk = material_shadow_disk(
@@ -417,19 +427,63 @@ float3 material_shadow_filter(const MaterialShadowQuery &query,
                                              false,
                                              moments && radius > 0.0f);
     summed += float3(tap.visibility, tap.self_occlusion, tap.cast_occlusion);
+    summed_rgb += tap.visibility_rgb;
     if (moments) {
       depths.merge(tap.depths, 1.0f);
     }
   }
   summed /= float(taps);
+  summed_rgb /= float(taps);
   if (moments && radius > 0.0f && summed.x > 0.0f && summed.x < 1.0f) {
     float visibility = 1.0f - depths.occlusion((1.0f - summed.x) * float(taps),
                                                method == int(NodeShadowFilter::MSM)) /
                                   float(taps);
+    summed_rgb = summed.x > 1e-6f ? (summed_rgb * (visibility / summed.x)) : float3(visibility);
     summed.yz *= (1.0f - visibility) / (1.0f - summed.x);
     summed.x = visibility;
   }
-  return saturate(summed);
+  summed = saturate(summed);
+  return MaterialShadowFilterResult{saturate(summed_rgb), summed.x, summed.y, summed.z};
+}
+
+float3 material_shadow_filter(const MaterialShadowQuery &query,
+                              const Uniform &uni,
+                              const draw::View &views,
+                              LightData light,
+                              bool directional,
+                              float3 position,
+                              float3 Ng,
+                              float3 normal,
+                              float normal_bias,
+                              float geometry_bias,
+                              uint receiver,
+                              bool overlap,
+                              int method,
+                              float radius_input,
+                              float max_penumbra,
+                              int quality,
+                              float2 rotation,
+                              float softness)
+{
+  const MaterialShadowFilterResult r = material_shadow_filter_color(query,
+                                                                    uni,
+                                                                    views,
+                                                                    light,
+                                                                    directional,
+                                                                    position,
+                                                                    Ng,
+                                                                    normal,
+                                                                    normal_bias,
+                                                                    geometry_bias,
+                                                                    receiver,
+                                                                    overlap,
+                                                                    method,
+                                                                    radius_input,
+                                                                    max_penumbra,
+                                                                    quality,
+                                                                    rotation,
+                                                                    softness);
+  return float3(r.visibility, r.self_occlusion, r.cast_occlusion);
 }
 
 bool material_shadow_is_enabled()
@@ -475,6 +529,45 @@ float3 material_shadow_node_light(LightData light,
                                 quality > 0 ? quality : query.samples(),
                                 node_filter_rotation(settings, pixel),
                                 1.0f);
+}
+
+MaterialShadowFilterResult material_shadow_node_light_color(LightData light,
+                                                            bool directional,
+                                                            float3 position,
+                                                            float3 Ng,
+                                                            float3 N,
+                                                            float normal_offset,
+                                                            float geometry_offset,
+                                                            uint receiver,
+                                                            bool overlap,
+                                                            int method,
+                                                            float radius,
+                                                            float penumbra,
+                                                            int quality,
+                                                            float2 pixel)
+{
+  [[resource_table]] const MaterialShadowQuery &query = resource_table_get(MaterialShadowQuery);
+  [[resource_table]] const Uniform &uni = resource_table_get(Uniform);
+  [[resource_table]] const draw::View &views = resource_table_get(draw::View);
+  [[resource_table]] const ShadowRenderData &settings = resource_table_get(ShadowRenderData);
+  return material_shadow_filter_color(query,
+                                      uni,
+                                      views,
+                                      light,
+                                      directional,
+                                      position,
+                                      Ng,
+                                      N,
+                                      normal_offset,
+                                      geometry_offset,
+                                      receiver,
+                                      overlap,
+                                      method,
+                                      radius,
+                                      penumbra,
+                                      quality > 0 ? quality : query.samples(),
+                                      node_filter_rotation(settings, pixel),
+                                      1.0f);
 }
 
 }  // namespace eevee

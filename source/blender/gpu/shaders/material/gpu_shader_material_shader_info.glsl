@@ -311,13 +311,20 @@ void shader_info_eval_light(KernelGlobals &kg, ShadingData &sd, uint l_idx,
         cast_occ = 0.0f;
       }
       else {
-        float3 classified = light.hwrt_shadow_layer < 0 ? float3(1.0f, 0.0f, 0.0f) :
-            eevee::material_shadow_node_light(light, is_directional, position, geometry_normal,
-                shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
-                0, 0.0f, 0.0f, 0, sd.frag_co.xy);
-        visibility_rgb = float3(classified.x * (1.0f - self_horizon));
-        self_occ = max(classified.y, self_horizon);
-        cast_occ = classified.z;
+        if (light.hwrt_shadow_layer < 0) {
+          visibility_rgb = float3(1.0f - self_horizon);
+          self_occ = self_horizon;
+          cast_occ = 0.0f;
+        }
+        else {
+          eevee::MaterialShadowFilterResult classified = eevee::material_shadow_node_light_color(
+              light, is_directional, position, geometry_normal,
+              shading_normal, normal_offset, geometry_offset, kg.resource_id_get(sd), classify,
+              0, 0.0f, 0.0f, 0, sd.frag_co.xy);
+          visibility_rgb = classified.visibility_rgb * (1.0f - self_horizon);
+          self_occ = max(classified.self_occlusion, self_horizon);
+          cast_occ = classified.cast_occlusion;
+        }
       }
     }
 #endif

@@ -491,13 +491,17 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
                 split.label(text=f"→ {props.pathtracing_active_res_scale}")
 
         if props.ray_tracing_method in {'SCREEN', 'PROBE'}:
-            shadows = col.column()
             if not props.is_hardware_raytracing_supported:
-                col.label(text="Hardware shadows require NVIDIA RTX and Vulkan", icon='INFO')
-            shadows.active = props.is_hardware_raytracing_supported
-            shadows.prop(options, "use_hardware_shadows")
+                if options.use_hardware_shadows:
+                    col.label(text="Hardware shadows unsupported on this GPU; disable to use shadow maps", icon='ERROR')
+                else:
+                    col.label(text="Hardware shadows require NVIDIA RTX and Vulkan", icon='INFO')
+            toggle = col.row()
+            toggle.active = props.is_hardware_raytracing_supported or options.use_hardware_shadows
+            toggle.prop(options, "use_hardware_shadows")
             if options.use_hardware_shadows:
-                sub = shadows.column(align=True)
+                sub = col.column(align=True)
+                sub.active = props.is_hardware_raytracing_supported
                 sub.prop(props, "hardware_raytracing_shadow_samples")
                 sub.prop(props, "hardware_raytracing_shadow_color_intensity")
                 sub.prop(props, "hardware_raytracing_shadow_transparency")

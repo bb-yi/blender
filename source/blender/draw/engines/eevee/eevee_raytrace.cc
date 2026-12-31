@@ -97,6 +97,9 @@ void RayTraceModule::init()
                                      RAYTRACE_EEVEE_METHOD_SCREEN,
                                      RAYTRACE_EEVEE_METHOD_PROBE) &&
                                 (ray_tracing_options_.flag & RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS);
+  if (tracing_method_ == RAYTRACE_EEVEE_METHOD_PATH_TRACING && !pt && inst_.is_viewport()) {
+    tracing_method_ = RAYTRACE_EEVEE_METHOD_SCREEN;
+  }
   hardware_shadows_requested_ = (sce_eevee.flag & SCE_EEVEE_SSR_ENABLED) &&
                                 (sce_eevee.flag & SCE_EEVEE_SHADOW_ENABLED) &&
                                 (pt || realtime_shadows) &&

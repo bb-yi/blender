@@ -940,6 +940,28 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  /* Previous 5.3.1 NPR release used RAYTRACE_EEVEE_METHOD_HARDWARE = 2, which was superseded by
+   * Screen Tracing + Hardware Shadows / Path Tracing. Migrate legacy value 2 safely. */
+  const bool has_legacy_hwrt_features = DNA_struct_member_exists(
+      fd->filesdna, "SceneEEVEE", "int", "hardware_raytracing_features");
+  for (Scene &scene : bmain->scenes) {
+    if (int(scene.eevee.ray_tracing_method) == 2) {
+      scene.eevee.ray_tracing_method = RAYTRACE_EEVEE_METHOD_SCREEN;
+      if (has_legacy_hwrt_features) {
+        scene.eevee.ray_tracing_options.flag |= RAYTRACE_EEVEE_SCREEN_HARDWARE_SHADOWS;
+      }
+    }
+  }
+
+  /* Older Empty objects converted to Decals would otherwise load zero decal_size/decal_opacity. */
+  if (!DNA_struct_member_exists(fd->filesdna, "Object", "float", "decal_opacity")) {
+    const Object defaults{};
+    for (Object &ob : bmain->objects) {
+      copy_v3_v3(ob.decal_size, defaults.decal_size);
+      ob.decal_opacity = defaults.decal_opacity;
+    }
+  }
+
   if (!DNA_struct_member_exists(
           fd->filesdna, "SceneEEVEE", "char", "pathtracing_cycles_alignment"))
   {
@@ -1018,6 +1040,44 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
           break;
         }
       }
+      /* Resolve the active EEVEE material output without touching ntree->runtime (unavailable
+       * during do_versions). Matches ntreeShaderOutputNode() precedence for SHD_OUTPUT_EEVEE. */
+      const bNode *active_eevee_out = nullptr;
+      for (const bNode &out_node : ntree->nodes) {
+        if (out_node.type_legacy != SH_NODE_OUTPUT_MATERIAL) {
+          continue;
+        }
+        if (out_node.custom1 == SHD_OUTPUT_ALL) {
+          if (active_eevee_out == nullptr ||
+              (active_eevee_out->custom1 == SHD_OUTPUT_ALL && (out_node.flag & NODE_DO_OUTPUT) &&
+               !(active_eevee_out->flag & NODE_DO_OUTPUT)))
+          {
+            active_eevee_out = &out_node;
+          }
+        }
+        else if (out_node.custom1 == SHD_OUTPUT_EEVEE) {
+          if (active_eevee_out == nullptr || active_eevee_out->custom1 == SHD_OUTPUT_ALL ||
+              ((out_node.flag & NODE_DO_OUTPUT) && !(active_eevee_out->flag & NODE_DO_OUTPUT)))
+          {
+            active_eevee_out = &out_node;
+          }
+        }
+      }
+      bool active_out_has_ray_link = false;
+      if (active_eevee_out != nullptr) {
+        const bNodeSocket *active_ray_sock = bke::node_find_socket(
+            *active_eevee_out, SOCK_IN, "Ray Surface"_ustr);
+        if (active_ray_sock != nullptr) {
+          for (const bNodeLink &link : ntree->links) {
+            if (link.tonode == active_eevee_out && link.tosock == active_ray_sock &&
+                !link.is_muted())
+            {
+              active_out_has_ray_link = true;
+              break;
+            }
+          }
+        }
+      }
       for (bNode &node : ntree->nodes.items_mutable()) {
         if (node.type_legacy != SH_NODE_OUTPUT_MATERIAL) {
           continue;
@@ -1029,15 +1089,21 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
         bNodeLink *ray_link = nullptr;
         for (bNodeLink &link : ntree->links) {
           if (link.tonode == &node && link.tosock == ray_sock) {
-            ray_link = &link;
-            break;
+            if (!link.is_muted() || ray_link == nullptr) {
+              ray_link = &link;
+              if (!link.is_muted()) {
+                break;
+              }
+            }
           }
         }
         if (ray_link) {
           bNode *ray_out = bke::node_add_static_node(nullptr, *ntree, SH_NODE_OUTPUT_RAY_SURFACE);
           ray_out->location[0] = node.location[0];
           ray_out->location[1] = node.location[1] - 240.0f;
-          if (!has_ray_output) {
+          if (!has_ray_output &&
+              (!active_out_has_ray_link || &node == active_eevee_out) && !ray_link->is_muted())
+          {
             ray_out->flag |= NODE_DO_OUTPUT;
             has_ray_output = true;
           }

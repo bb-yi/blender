@@ -189,6 +189,19 @@ static const bNodeSocket *material_output_surface_socket(const blender::Material
   return bke::node_find_socket(*output_node, SOCK_IN, "Surface"_ustr);
 }
 
+static const bNodeSocket *material_shadow_output_surface_socket(
+    const blender::Material *blender_mat)
+{
+  const bNode *ray_out = ntreeShaderRaySurfaceOutputNode(blender_mat->nodetree);
+  if (ray_out != nullptr && !ray_out->is_muted()) {
+    const bNodeSocket *ray_sock = bke::node_find_socket(*ray_out, SOCK_IN, "Surface"_ustr);
+    if (ray_sock != nullptr && ray_sock->link != nullptr && ray_sock->link->is_used()) {
+      return ray_sock;
+    }
+  }
+  return material_output_surface_socket(blender_mat);
+}
+
 struct LinkedShaderNode {
   const bNode *node = nullptr;
   /** Accumulated Mix/Add Shader weight along the path from the surface output. */
@@ -532,7 +545,8 @@ static bool shadow_ray_is_white_transparent_no_shadow(const bNodeLink *link,
                                                       nodes::SocketValueInferencer &inferencer,
                                                       const int depth = 0)
 {
-  if (link == nullptr || depth > 8 || (link->fromnode->flag & NODE_MUTED) != 0) {
+  if (link == nullptr || !link->is_used() || depth > 8 || (link->fromnode->flag & NODE_MUTED) != 0)
+  {
     return false;
   }
   const bNode &node = *link->fromnode;
@@ -550,8 +564,13 @@ static bool shadow_ray_is_white_transparent_no_shadow(const bNodeLink *link,
     const bNodeLink *l0 = shadow_alpha_input_link(inputs[0]);
     const bNodeLink *l1 = shadow_alpha_input_link(inputs[1]);
     auto is_passive = [&](const bNodeLink *l) {
-      return l == nullptr || (l->fromnode->flag & NODE_MUTED) != 0 ||
-             l->fromnode->type_legacy == SH_NODE_EMISSION ||
+      if (l == nullptr || !l->is_used()) {
+        return true;
+      }
+      if ((l->fromnode->flag & NODE_MUTED) != 0) {
+        return false;
+      }
+      return l->fromnode->type_legacy == SH_NODE_EMISSION ||
              shadow_ray_is_white_transparent_no_shadow(l, inferencer, depth + 1);
     };
     return (shadow_ray_is_white_transparent_no_shadow(l0, inferencer, depth + 1) &&
@@ -579,7 +598,7 @@ static HardwareMaterialProxy material_hardware_proxy(const blender::Material *bl
   const bool alpha_enabled = (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0;
   /* Fold Light Path and scalar expressions under RAY_TYPE_SHADOW to prune camera-only
    * branches and detect pure-white no-shadow or strictly opaque shadow leaves. */
-  const bNodeSocket *surface_sock = material_output_surface_socket(blender_mat);
+  const bNodeSocket *surface_sock = material_shadow_output_surface_socket(blender_mat);
   const bNodeLink *surface = shadow_alpha_input_link(surface_sock);
   const bNodeLink *branch = surface;
   for (int depth = 0; depth < 16 && branch &&

@@ -924,10 +924,15 @@ find_program(SLANGC_EXECUTABLE NAMES slangc
         "D:/packman-repo/chk/slang/2024.1.34/bin"
         "D:/下载/ReSTIR-PT-Enhanced-master/external/packman/slang/bin"
 )
+if(WITH_VULKAN_BACKEND)
+  set_property(SOURCE
+    engines/eevee/eevee_pathtracing.cc
+    engines/eevee/eevee_pathtracing_history.cc
+    engines/eevee/eevee_sequence_render.cc
+    APPEND PROPERTY COMPILE_DEFINITIONS WITH_VULKAN_BACKEND)
+endif()
 if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
   add_definitions(-DWITH_EEVEE_PT_SER)
-  set_property(SOURCE engines/eevee/eevee_pathtracing.cc APPEND PROPERTY
-    COMPILE_DEFINITIONS WITH_VULKAN_BACKEND)
   set(PT_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/engines/eevee/shaders")
   set(PT_SPV_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/pt_spv")
   file(MAKE_DIRECTORY "${PT_SPV_OUT_DIR}")
