@@ -462,10 +462,22 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
 
         options = props.ray_tracing_options
         if props.ray_tracing_method == 'PATH_TRACING':
-            is_ref = (props.pathtracing_preset == 'REFERENCE')
+            is_ref = props.pathtracing_use_reference
 
             col = layout.column(align=True)
-            col.prop(props, "pathtracing_preset", text="Preset")
+            col.prop(props, "pathtracing_use_reference")
+            col.prop(props, "pathtracing_viewport_scale")
+            if props.pathtracing_seq_enable and props.pathtracing_seq_mode == 'UNBIASED_FINAL':
+                split = col.split(factor=0.4, align=True)
+                split.enabled = False
+                label = split.row()
+                label.alignment = 'RIGHT'
+                label.label(text="Render Tracing Scale")
+                split.label(text="100% (Unbiased Final)")
+            else:
+                col.prop(props, "pathtracing_render_scale")
+
+            col = layout.column(align=True)
             col.prop(props, "pathtracing_tracing_backend", text="Backend")
             if props.pathtracing_tracing_backend == 'AUTO':
                 info = col.row(align=True)
@@ -482,13 +494,6 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
                 split = info.split(factor=0.4, align=True)
                 split.label(text="")
                 split.label(text=f"→ {props.pathtracing_active_denoiser_backend}")
-            col.prop(props, "pathtracing_res_scale_mode", text="Tracing Scale")
-            if props.pathtracing_res_scale_mode == 'AUTO':
-                info = col.row(align=True)
-                info.enabled = False
-                split = info.split(factor=0.4, align=True)
-                split.label(text="")
-                split.label(text=f"→ {props.pathtracing_active_res_scale}")
 
         if props.ray_tracing_method in {'SCREEN', 'PROBE'}:
             if not props.is_hardware_raytracing_supported:
@@ -546,7 +551,7 @@ class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
         col = layout.column()
         col.prop(props, "pathtracing_use_rr")
         sub = col.column()
-        sub.active = (props.pathtracing_preset != 'REFERENCE')
+        sub.active = not props.pathtracing_use_reference
         sub.prop(props, "pathtracing_realtime_1spp")
 
 
@@ -565,7 +570,7 @@ class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         props = context.scene.eevee
-        layout.active = (props.pathtracing_preset != 'REFERENCE')
+        layout.active = not props.pathtracing_use_reference
 
         col = layout.column()
         col.prop(props, "pathtracing_use_sharc")
@@ -608,7 +613,7 @@ class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         props = context.scene.eevee
-        is_ref = (props.pathtracing_preset == 'REFERENCE')
+        is_ref = props.pathtracing_use_reference
 
         col = layout.column()
         psr = col.row()
@@ -718,7 +723,7 @@ class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         props = context.scene.eevee
-        is_ref = (props.pathtracing_preset == 'REFERENCE')
+        is_ref = props.pathtracing_use_reference
 
         col = layout.column()
         col.active = not is_ref

@@ -895,6 +895,14 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  /* PT branches can share a file version. Only resolve the old preset and shared
+   * scale when the file predates the two explicit scales. */
+  if (!DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "char", "pathtracing_render_scale")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.apply_legacy_pathtracing_scale();
+    }
+  }
+
   /* Sequence fields are migrated independently so files that already carry
    * pathtracing_max_bounces still receive Sequence defaults when pathtracing_seq_initialized is
    * absent or zero. */

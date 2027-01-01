@@ -9148,9 +9148,9 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
   if (!enabled_ || sequence_unbiased_final()) {
     return full_extent;
   }
-  const char scale_mode = inst_.scene->eevee.pathtracing_feature_initialized ?
-                              inst_.scene->eevee.pathtracing_res_scale_mode :
-                              PATHTRACING_EEVEE_SCALE_AUTO;
+  const SceneEEVEE &settings = inst_.scene->eevee;
+  const char scale_mode = inst_.is_viewport() ? settings.pathtracing_viewport_scale :
+                                                settings.pathtracing_render_scale;
   float scale = 1.0f;
   switch (scale_mode) {
     case PATHTRACING_EEVEE_SCALE_100:
@@ -9165,32 +9165,6 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
     case PATHTRACING_EEVEE_SCALE_50:
       scale = 0.5f;
       break;
-    case PATHTRACING_EEVEE_SCALE_AUTO:
-    default: {
-      if (!inst_.is_viewport()) {
-        /* Offline final / animation renders default to native 100% resolution to eliminate
-         * 67%-grid spatial aliasing on thin rims and metallic strips. */
-        scale = (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_ULTRA_PERF) ?
-                    (2.0f / 3.0f) :
-                    1.0f;
-        break;
-      }
-      switch (inst_.scene->eevee.pathtracing_preset) {
-        case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
-          scale = 0.5f;
-          break;
-        case PATHTRACING_EEVEE_PRESET_BALANCED:
-          scale = 2.0f / 3.0f;
-          break;
-        case PATHTRACING_EEVEE_PRESET_QUALITY:
-          scale = 0.75f;
-          break;
-        default:
-          scale = 1.0f;
-          break;
-      }
-      break;
-    }
   }
   return int2(std::max(1, int(std::round(float(full_extent.x) * scale))),
               std::max(1, int(std::round(float(full_extent.y) * scale))));

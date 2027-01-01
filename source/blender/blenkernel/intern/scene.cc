@@ -1884,6 +1884,33 @@ IDTypeInfo IDType_ID_SCE = {
 /** \name Scene member functions
  * \{ */
 
+void SceneEEVEE::apply_legacy_pathtracing_scale()
+{
+  /* Manual values applied to both targets. Auto used a higher offline resolution. */
+  if (pathtracing_feature_initialized &&
+      pathtracing_res_scale_mode != PATHTRACING_EEVEE_SCALE_AUTO)
+  {
+    pathtracing_viewport_scale = pathtracing_render_scale = pathtracing_res_scale_mode;
+    return;
+  }
+  pathtracing_render_scale = PATHTRACING_EEVEE_SCALE_100;
+  switch (pathtracing_preset) {
+    case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
+      pathtracing_viewport_scale = PATHTRACING_EEVEE_SCALE_50;
+      pathtracing_render_scale = PATHTRACING_EEVEE_SCALE_67;
+      break;
+    case PATHTRACING_EEVEE_PRESET_BALANCED:
+      pathtracing_viewport_scale = PATHTRACING_EEVEE_SCALE_67;
+      break;
+    case PATHTRACING_EEVEE_PRESET_QUALITY:
+      pathtracing_viewport_scale = PATHTRACING_EEVEE_SCALE_75;
+      break;
+    default:
+      pathtracing_viewport_scale = PATHTRACING_EEVEE_SCALE_100;
+      break;
+  }
+}
+
 double Scene::frames_per_second() const
 {
   return double(this->r.frs_sec) / double(this->r.frs_sec_base);

@@ -1972,19 +1972,7 @@ static std::string rna_SceneEEVEE_performance_string(
     }
     case SceneEEVEEPerformanceString::PtActiveResScale: {
       const std::string status = scene->runtime->eevee_performance.pt_active_res_scale_get();
-      if (!status.empty()) {
-        return status;
-      }
-      switch (scene->eevee.pathtracing_preset) {
-        case PATHTRACING_EEVEE_PRESET_ULTRA_PERF:
-          return "50% (Ultra Perf)";
-        case PATHTRACING_EEVEE_PRESET_BALANCED:
-          return "67% (Balanced)";
-        case PATHTRACING_EEVEE_PRESET_QUALITY:
-          return "75% (Quality)";
-        default:
-          return "100%";
-      }
+      return status.empty() ? "Pending" : status;
     }
   }
 
@@ -2193,6 +2181,38 @@ static int rna_SceneEEVEE_pathtracing_denoiser_backend_get(PointerRNA *ptr)
                                                        backend;
 }
 #  endif
+
+static bool rna_SceneEEVEE_pathtracing_use_reference_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return eevee->pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE;
+}
+
+static void rna_SceneEEVEE_pathtracing_use_reference_set(PointerRNA *ptr, bool value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  if (value) {
+    eevee->pathtracing_preset = PATHTRACING_EEVEE_PRESET_REFERENCE;
+  }
+  else if (eevee->pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE) {
+    eevee->pathtracing_preset = PATHTRACING_EEVEE_PRESET_CUSTOM;
+  }
+}
+
+/* Old preset scripts write the preset and shared scale in either order. */
+static void rna_SceneEEVEE_pathtracing_preset_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->pathtracing_preset = char(value);
+  eevee->apply_legacy_pathtracing_scale();
+}
+
+static void rna_SceneEEVEE_pathtracing_res_scale_mode_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->pathtracing_res_scale_mode = char(value);
+  eevee->apply_legacy_pathtracing_scale();
+}
 
 static int rna_SceneEEVEE_pathtracing_viewport_samples_get(PointerRNA *ptr)
 {
@@ -10652,7 +10672,16 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "pathtracing_preset", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_preset");
   RNA_def_property_enum_items(prop, pathtracing_preset_items);
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_SceneEEVEE_pathtracing_preset_set", nullptr);
+  RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_ui_text(prop, "Preset", "Performance and quality preset");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_use_reference", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_SceneEEVEE_pathtracing_use_reference_get",
+                                 "rna_SceneEEVEE_pathtracing_use_reference_set");
+  RNA_def_property_ui_text(prop, "Reference Mode", "Disable caches and denoisers");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   static const EnumPropertyItem pathtracing_tracing_backend_items[] = {
@@ -10699,16 +10728,38 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
 
   static const EnumPropertyItem pathtracing_res_scale_items[] = {
       {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Auto", "Follow the performance preset scale"},
-      {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100%", "Native resolution"},
-      {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality tracing resolution"},
-      {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced tracing resolution"},
-      {PATHTRACING_EEVEE_SCALE_50, "50", 0, "50%", "Performance tracing resolution"},
+      {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100% (Native)", "Native resolution"},
+      {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75% (Quality)", "Quality tracing resolution"},
+      {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67% (Balanced)", "Balanced tracing resolution"},
+      {PATHTRACING_EEVEE_SCALE_50,
+       "50",
+       0,
+       "50% (Ultra Performance)",
+       "Performance tracing resolution"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "pathtracing_res_scale_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "pathtracing_res_scale_mode");
   RNA_def_property_enum_items(prop, pathtracing_res_scale_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, "rna_SceneEEVEE_pathtracing_res_scale_mode_set", nullptr);
+  RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_ui_text(prop, "Tracing Scale", "Internal tracing resolution scale");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* Only the legacy RNA property accepts AUTO. */
+  prop = RNA_def_property(srna, "pathtracing_viewport_scale", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, pathtracing_res_scale_items + 1);
+  RNA_def_property_enum_default(prop, PATHTRACING_EEVEE_SCALE_67);
+  RNA_def_property_ui_text(
+      prop, "Viewport Tracing Scale", "Internal tracing resolution for the viewport");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "pathtracing_render_scale", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, pathtracing_res_scale_items + 1);
+  RNA_def_property_enum_default(prop, PATHTRACING_EEVEE_SCALE_100);
+  RNA_def_property_ui_text(
+      prop, "Render Tracing Scale", "Internal tracing resolution for F12 and animation");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "pathtracing_active_tracing_backend", PROP_STRING, PROP_NONE);

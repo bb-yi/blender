@@ -15,6 +15,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_pathtracing_curves_hair_and_froxel_volume import _configure_pt, _render_np
 
 
+def check_tracing_scales(directory):
+    """Old preset scripts keep their viewport and offline sizes, including manual overrides."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    eevee = bpy.context.scene.eevee
+    expected = {
+        'ULTRA_PERF': ('50', '67'),
+        'BALANCED': ('67', '100'),
+        'QUALITY': ('75', '100'),
+        'NATIVE': ('100', '100'),
+        'CUSTOM': ('100', '100'),
+        'REFERENCE': ('100', '100'),
+    }
+    assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == expected['BALANCED']
+    for preset, pair in expected.items():
+        eevee.pathtracing_preset = preset
+        eevee.pathtracing_res_scale_mode = 'AUTO'
+        assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == pair
+        assert eevee.pathtracing_use_reference == (preset == 'REFERENCE')
+        for scale in ('50', '67', '75', '100'):
+            eevee.pathtracing_res_scale_mode = scale
+            assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == (scale, scale)
+
+    eevee.pathtracing_viewport_scale = '75'
+    eevee.pathtracing_render_scale = '50'
+    for reference in (False, True):
+        eevee.pathtracing_use_reference = reference
+        assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == ('75', '50')
+        assert (eevee.pathtracing_preset == 'REFERENCE') == reference
+
+    path = str(directory / 'scales.blend')
+    assert bpy.ops.wm.save_as_mainfile(filepath=path) == {'FINISHED'}
+    assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {'FINISHED'}
+    eevee = bpy.context.scene.eevee
+    assert eevee.pathtracing_use_reference
+    eevee.pathtracing_use_reference = False
+    assert not eevee.pathtracing_use_reference
+    assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == ('75', '50')
+
+
 def check(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -49,11 +88,13 @@ def check(directory):
             scene.camera.rotation_euler = (0, 0, 0)
             camera.ortho_scale = 4
         for scale in ('100', '67'):
-            scene.eevee.pathtracing_res_scale_mode = scale
+            scene.eevee.pathtracing_viewport_scale = '50'
+            scene.eevee.pathtracing_render_scale = scale
             levels = []
             for clip_start in (0.01, 0.0001):
                 camera.clip_start = clip_start
                 pixels, _ = _render_np(scene, directory / f'{projection}-{scale}-{clip_start}.exr')
+                assert scene.eevee.pathtracing_active_res_scale == scale + '%'
                 # Read the interior of the slab, away from its silhouette and the far edge.
                 levels.append(pixels[49:65, 203:250, :3].mean(axis=2))
             control, small = levels
@@ -182,6 +223,7 @@ def check_sun_subsamples(directory):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
+        check_tracing_scales(Path(tmp))
         check(Path(tmp))
         check_thin_coverage(Path(tmp))
         check_sun_subsamples(Path(tmp))

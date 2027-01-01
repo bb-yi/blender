@@ -2981,8 +2981,12 @@ struct SceneEEVEE {
                               PATHTRACING_EEVEE_CHANNEL_DENOISE;
   int pathtracing_debug_view = 0;
   char pathtracing_channels_initialized = 1;
-  char _pad_pathtracing_channels[3] = {};
+  char pathtracing_viewport_scale = PATHTRACING_EEVEE_SCALE_67;
+  char pathtracing_render_scale = PATHTRACING_EEVEE_SCALE_100;
+  char _pad_pathtracing_channels[1] = {};
 
+  /** The legacy preset stores the reference switch. Ordinary values and the shared
+   * scale are only interpreted when importing older files or applying old presets. */
   char pathtracing_preset = PATHTRACING_EEVEE_PRESET_BALANCED;
   char pathtracing_tracing_backend = PATHTRACING_EEVEE_TRACE_AUTO;
   char pathtracing_denoiser_backend = PATHTRACING_EEVEE_DENOISER_AUTO;
@@ -3049,6 +3053,10 @@ struct SceneEEVEE {
   int raytracing_seq_discard_first = 0;
   float raytracing_seq_cut_distance = 2.5f;
   float raytracing_seq_cut_angle = 35.0f;
+
+#ifdef __cplusplus
+  void apply_legacy_pathtracing_scale();
+#endif
 };
 
 struct SceneGpencil {

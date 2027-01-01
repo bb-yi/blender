@@ -637,10 +637,11 @@ class AddPresetEEVEERaytracing(AddPresetBase, Operator):
 
     preset_values = [
         "eevee.ray_tracing_method",
-        "eevee.pathtracing_preset",
+        "eevee.pathtracing_use_reference",
+        "eevee.pathtracing_viewport_scale",
+        "eevee.pathtracing_render_scale",
         "eevee.pathtracing_tracing_backend",
         "eevee.pathtracing_denoiser_backend",
-        "eevee.pathtracing_res_scale_mode",
         "eevee.pathtracing_max_bounces",
         "eevee.pathtracing_diffuse_bounces",
         "eevee.pathtracing_use_rr",

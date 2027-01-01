@@ -172563,6 +172563,36 @@ msgstr "实时降噪后端"
 msgid "Tracing Scale"
 msgstr "追踪分辨率比例"
 
+msgid "Reference Mode"
+msgstr "参考模式"
+
+msgid "Viewport Tracing Scale"
+msgstr "视图追踪比例"
+
+msgid "Render Tracing Scale"
+msgstr "渲染追踪比例"
+
+msgid "Internal tracing resolution for the viewport"
+msgstr "设置视图中的内部光线追踪分辨率比例"
+
+msgid "Internal tracing resolution for F12 and animation"
+msgstr "设置 F12 和动画渲染的内部光线追踪分辨率比例"
+
+msgid "100% (Native)"
+msgstr "100%（原生）"
+
+msgid "75% (Quality)"
+msgstr "75%（品质）"
+
+msgid "67% (Balanced)"
+msgstr "67%（均衡）"
+
+msgid "50% (Ultra Performance)"
+msgstr "50%（极致性能）"
+
+msgid "100% (Unbiased Final)"
+msgstr "100%（无偏最终渲染）"
+
 msgid "Internal tracing resolution scale"
 msgstr "内部光线追踪分辨率相对于渲染分辨率的比例"
 
