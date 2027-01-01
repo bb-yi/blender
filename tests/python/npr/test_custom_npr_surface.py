@@ -116,6 +116,22 @@ def run(temp_dir):
     assert 'Transmission Roughness' in node.inputs
     print('CHECK_1_DECLARE_OK', flush=True)
 
+    # A muted surface bypasses Alpha and passes only Direct Shading to Material Output.
+    direct = tree.nodes.new('ShaderNodeRGB')
+    direct.outputs[0].default_value = (0.25, 0.5, 0.75, 1)
+    tree.links.new(direct.outputs[0], node.inputs['Direct Shading'])
+    node.inputs['Alpha'].default_value = 0.0
+    for method in ('SCREEN', 'PATH_TRACING'):
+        eevee.ray_tracing_method = method
+        for muted in (False, True, False):
+            node.mute = muted
+            color = center_mean(render_exr(scene, exr))
+            expected = (0.25, 0.5, 0.75) if muted else (0, 0, 0)
+            np.testing.assert_allclose(color, expected, atol=0.015, err_msg=f'{method} mute={muted}')
+    tree.nodes.remove(direct)
+    node.inputs['Alpha'].default_value = 1.0
+    print('CHECK_DIRECT_MUTE_OK', flush=True)
+
     # 2. Direct Shading override: SUN 0 vs 10 must produce identical (0.3, 0.5, 0.7).
     node.inputs['Direct Shading'].default_value = (0.3, 0.5, 0.7, 1.0)
     node.inputs['Diffuse Color'].default_value = (0.8, 0.8, 0.8, 1.0)

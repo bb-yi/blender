@@ -114,6 +114,14 @@ static int node_gpu(GPUMaterial *mat,
                         GPU_shading_data());
 }
 
+static const bNodeSocket *node_internally_linked_input(const bNodeTree & /*tree*/,
+                                                       const bNode &node,
+                                                       const bNodeSocket & /*output*/)
+{
+  /* The shader tree implicitly converts the bypassed color to emission. */
+  return node.input_by_identifier("Direct Shading"_ustr);
+}
+
 }  // namespace nodes::node_shader_custom_npr_surface_cc
 
 void register_node_type_sh_custom_npr_surface()
@@ -129,6 +137,7 @@ void register_node_type_sh_custom_npr_surface()
   ntype.enum_name_legacy = "CUSTOM_NPR_SURFACE";
   ntype.nclass = NODE_CLASS_SHADER;
   ntype.declare = file_ns::node_declare;
+  ntype.internally_linked_input = file_ns::node_internally_linked_input;
   ntype.draw_buttons = file_ns::node_layout;
   ntype.add_ui_poll = object_eevee_shader_nodes_poll;
   ntype.gather_link_search_ops = search_link_ops_for_shader_bsdf_node;

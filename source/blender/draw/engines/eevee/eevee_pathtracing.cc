@@ -162,8 +162,19 @@ namespace {
 const bNode *unwrap_reroute(const bNode *node, const bNodeSocket **r_output = nullptr)
 {
   int max_hops = 16;
-  while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
-    const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
+  while (node != nullptr && max_hops-- > 0) {
+    const bNodeSocket *in_sock = nullptr;
+    if (node->type_legacy == NODE_REROUTE) {
+      in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
+    }
+    else if (node->type_legacy == SH_NODE_CUSTOM_NPR_SURFACE && node->is_muted()) {
+      /* Follow the same color bypass as the GPU graph before extracting physical inputs. */
+      const auto links = node->internal_links();
+      in_sock = links.is_empty() ? nullptr : links.first().in;
+    }
+    else {
+      break;
+    }
     node = (in_sock && in_sock->link && in_sock->link->is_used()) ? in_sock->link->fromnode :
                                                                     nullptr;
     if (node && r_output) {
