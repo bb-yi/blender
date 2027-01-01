@@ -925,7 +925,11 @@ class ShaderNodesInliner {
     }
     if (!used_link) {
       /* If there is no link on the input, use the value of the socket directly. */
-      if (this->input_socket_may_have_dangling_value(socket)) {
+      /* Custom NPR Surface bypasses its authored Direct Shading color even without a link. */
+      const bool use_direct_color = socket.owner_node()->type_legacy == SH_NODE_CUSTOM_NPR_SURFACE &&
+                                    socket->identifier_ustr() == "Direct Shading"_ustr &&
+                                    !socket->is_directly_linked();
+      if (!use_direct_color && this->input_socket_may_have_dangling_value(socket)) {
         this->store_socket_value(socket, {DanglingValue{}});
       }
       else {

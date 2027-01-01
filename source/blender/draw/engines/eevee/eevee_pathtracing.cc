@@ -171,6 +171,10 @@ const bNode *unwrap_reroute(const bNode *node, const bNodeSocket **r_output = nu
       /* Follow the same color bypass as the GPU graph before extracting physical inputs. */
       const auto links = node->internal_links();
       in_sock = links.is_empty() ? nullptr : links.first().in;
+      if (in_sock && !in_sock->link) {
+        /* The shader inliner supplies this socket's default as an RGB source. */
+        return node;
+      }
     }
     else {
       break;
@@ -2171,6 +2175,12 @@ void extract_surface_node(const bNode *node,
 {
   node = unwrap_reroute(node, &group_output_socket);
   if (node == nullptr || depth > 8) {
+    return;
+  }
+  if (node->type_legacy == SH_NODE_CUSTOM_NPR_SURFACE && node->is_muted()) {
+    out.preshaded = true;
+    out.surface_channels |= PT_SURFACE_EMISSION;
+    out.dynamic_emission = true;
     return;
   }
   auto input = [&](const char *name, int type) {

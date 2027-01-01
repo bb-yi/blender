@@ -152,6 +152,22 @@ def run(temp_dir):
             expected = (0.25, 0.5, 0.75) if muted else (0, 0, 0)
             np.testing.assert_allclose(color, expected, atol=0.015, err_msg=f'{method} mute={muted}')
     tree.nodes.remove(direct)
+    # Only Custom NPR Surface supplies a color when its bypass has no upstream link.
+    other = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    other.inputs['Color'].default_value = (1, 0, 0, 1)
+    other.mute = True
+    for method in ('SCREEN', 'PATH_TRACING'):
+        eevee.ray_tracing_method = method
+        node.mute = True
+        for rgb in ((0.25, 0.5, 0.75), (0.75, 0.125, 0.25)):
+            node.inputs['Direct Shading'].default_value = (*rgb, 1)
+            np.testing.assert_allclose(center_mean(render_exr(scene, exr)), rgb, atol=0.015)
+        node.mute = False
+        np.testing.assert_allclose(center_mean(render_exr(scene, exr)), 0, atol=0.015)
+        tree.links.new(other.outputs[0], out.inputs['Surface'])
+        np.testing.assert_allclose(center_mean(render_exr(scene, exr)), 0, atol=0.015)
+        tree.links.new(node.outputs[0], out.inputs['Surface'])
+    tree.nodes.remove(other)
     node.inputs['Alpha'].default_value = 1.0
     print('CHECK_DIRECT_MUTE_OK', flush=True)
 
