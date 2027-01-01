@@ -9143,6 +9143,25 @@ bool PathTracingModule::can_decouple_coverage() const
   return full_extent.x > 0 && full_extent.y > 0 && trace_extent_get(full_extent) == full_extent;
 }
 
+/* Resolve the diagnostic override before sizing the trace textures, so NGX and the
+ * path tracer always use the same preset. */
+static int dlss_rr_preset_get(const SceneEEVEE &settings)
+{
+  if (const char *preset = std::getenv("EEVEE_PT_DLSS_PRESET")) {
+    switch (preset[0]) {
+      case 'D':
+      case 'd':
+        return 1;
+      case 'E':
+      case 'e':
+        return 2;
+      case '0':
+        return 3;
+    }
+  }
+  return settings.pathtracing_dlss_preset;
+}
+
 int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
 {
   if (!enabled_ || sequence_unbiased_final()) {
@@ -9166,8 +9185,27 @@ int2 PathTracingModule::trace_extent_get(const int2 &full_extent) const
       scale = 0.5f;
       break;
   }
-  return int2(std::max(1, int(std::round(float(full_extent.x) * scale))),
-              std::max(1, int(std::round(float(full_extent.y) * scale))));
+  int2 trace_extent(std::max(1, int(std::round(float(full_extent.x) * scale))),
+                    std::max(1, int(std::round(float(full_extent.y) * scale))));
+  if (scale_mode == PATHTRACING_EEVEE_SCALE_75 &&
+      resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR && (full_extent.x & 1) &&
+      (full_extent.y & 1))
+  {
+    /* NGX 310.9.16 preset F can produce HDR spikes even for uniform input at 3/4 scale
+     * when both output dimensions are odd. The driver default may also select F.
+     * Trace an extra row to avoid that ratio while preserving the row width, full
+     * output and jitter sequence. Only a one-pixel-high film needs a column instead. */
+    const int preset = dlss_rr_preset_get(settings);
+    if (preset == 0 || preset == 3) {
+      if (trace_extent.y < full_extent.y) {
+        trace_extent.y++;
+      }
+      else if (trace_extent.x < full_extent.x) {
+        trace_extent.x++;
+      }
+    }
+  }
+  return trace_extent;
 }
 
 gpu::RTPipeline *PathTracingModule::trace_pipeline_get(bool *r_pending)
@@ -10916,7 +10954,7 @@ void PathTracingModule::render(draw::View &view,
                                 ((std::atoi(jsign_env) < 0) ? -1.0f : 1.0f) :
                                 ((inst_.scene->eevee.pathtracing_dlss_jitter_sign != 0) ? -1.0f : 1.0f);
         const char *spec_reproj_env = std::getenv("EEVEE_PT_DLSS_SPEC_REPROJ");
-        dlss_in.preset = int(inst_.scene->eevee.pathtracing_dlss_preset);
+        dlss_in.preset = dlss_rr_preset_get(inst_.scene->eevee);
         dlss_in.spec_reproj_mode = (spec_reproj_env != nullptr) ?
                                        std::atoi(spec_reproj_env) :
                                        int(inst_.scene->eevee.pathtracing_dlss_spec_reproj);

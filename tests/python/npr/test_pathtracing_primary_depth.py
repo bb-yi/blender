@@ -54,6 +54,52 @@ def check_tracing_scales(directory):
     assert (eevee.pathtracing_viewport_scale, eevee.pathtracing_render_scale) == ('75', '50')
 
 
+def check_rr_odd_extent(directory):
+    """A unit-radiance emitter above a matte receiver cannot create HDR speckles."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    _configure_pt(scene, size=1637, samples=16)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 0
+    eevee = scene.eevee
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_denoiser_backend = 'DLSS_RR'
+    eevee.pathtracing_dlss_preset = 'F'
+    eevee.pathtracing_render_scale = '75'
+    bpy.ops.object.camera_add(location=(0, 0, 3))
+    scene.camera = bpy.context.object
+
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(0.1, 0, 4), rotation=(np.pi, 0, 0))
+    lamp = bpy.context.object
+    lamp.visible_shadow = False
+    material = bpy.data.materials.new('Emitter')
+    lamp.data.materials.append(material)
+    material.pt_emission_mode = 'PHYSICAL'
+    tree = material.node_tree
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.inputs['Color'].default_value = (0.5, 0.5, 0.5, 1)
+    emission.inputs['Strength'].default_value = 2
+    tree.links.new(emission.outputs[0], tree.nodes['Material Output'].inputs['Surface'])
+
+    bpy.ops.mesh.primitive_plane_add(size=20)
+    material = bpy.data.materials.new('Matte')
+    bpy.context.object.data.materials.append(material)
+    bsdf = material.node_tree.nodes['Principled BSDF']
+    bsdf.inputs['Base Color'].default_value = (0.5, 0.5, 0.5, 1)
+    bsdf.inputs['Roughness'].default_value = 1
+    backends = set()
+    for w, h in ((1637, 737), (361, 641), (640, 360)):
+        scene.render.resolution_x, scene.render.resolution_y = w, h
+        pixels, _ = _render_np(scene, directory / f'rr-{w}x{h}.exr')
+        rgb = pixels[:, :, :3]
+        print('PT_RR_EXTENT', w, h, eevee.pathtracing_active_denoiser_backend, rgb.max(), flush=True)
+        backends.add(eevee.pathtracing_active_denoiser_backend)
+        assert eevee.pathtracing_dlss_preset == 'F'
+        assert eevee.pathtracing_active_res_scale == '75%'
+        assert np.median(rgb) > 0.01
+        assert rgb.max() < 1.0, 'Reconstruction exceeded the radiance of the only emitter'
+    assert len(backends) == 1, 'Odd sizes must use the same denoiser as the even control'
+
+
 def check(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -224,6 +270,7 @@ def check_sun_subsamples(directory):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         check_tracing_scales(Path(tmp))
+        check_rr_odd_extent(Path(tmp))
         check(Path(tmp))
         check_thin_coverage(Path(tmp))
         check_sun_subsamples(Path(tmp))

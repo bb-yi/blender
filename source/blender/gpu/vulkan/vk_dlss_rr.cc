@@ -252,18 +252,6 @@ static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
     else if (p->preset == 3) {
       rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
     }
-    const char *preset_env = std::getenv("EEVEE_PT_DLSS_PRESET");
-    if (preset_env != nullptr) {
-      if (preset_env[0] == 'D' || preset_env[0] == 'd') {
-        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
-      }
-      else if (preset_env[0] == 'E' || preset_env[0] == 'e') {
-        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
-      }
-      else if (preset_env[0] == '0') {
-        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
-      }
-    }
     params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, rr_preset);
     params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, rr_preset);
     params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, rr_preset);
