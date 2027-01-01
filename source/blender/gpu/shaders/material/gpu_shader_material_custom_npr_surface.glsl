@@ -104,7 +104,10 @@ void node_custom_npr_surface(float4 direct_shading,
       refl.N = surf_n;
       refl.roughness = r_spec;
       float refl_ind_w = ind_refl;
-      if (trans > 0.0f && ind_refl <= 1.0f) {
+      /* PT combines glass reflection and refraction into one specular signal. Apply even
+       * HDR gains before tracing so they cannot scale transmission. Translucency uses
+       * the diffuse signal and keeps its separate indirect gain above unity. */
+      if (trans > 0.0f && (tmode != 2 || ind_refl <= 1.0f)) {
         refl.color = spec_col * (ind_refl * w);
         refl_ind_w = 1.0f;
       }

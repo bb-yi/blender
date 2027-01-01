@@ -97,6 +97,29 @@ def center_mean(rgb):
     return rgb[h // 3:2 * h // 3, w // 3:2 * w // 3, :].mean(axis=(0, 1))
 
 
+def check_glass_reflection(exr):
+    scene, eevee = setup_scene()
+    eevee.taa_render_samples = 32
+    _, _, _, node, _ = make_custom_npr_plane()
+    node.inputs['Indirect Diffuse'].default_value = 0.0
+    node.inputs['Diffuse Color'].default_value = (0, 0, 0, 1)
+    node.inputs['Specular Color'].default_value = (1, 1, 1, 1)
+    node.inputs['Roughness'].default_value = 0.01
+    # Red reaches the camera by reflection only, green by transmission only.
+    front = make_emissive_plane(6, (0, 0, 4.5), (np.pi, 0, 0), (1, 0, 0), 0.01)
+    front.visible_shadow = False
+    make_emissive_plane(20, (0, 0, -3), (0, 0, 0), (0, 1, 0), 0.01)
+    for mode in ('SOLID_GLASS', 'THIN_GLASS'):
+        node.transmission_mode = mode
+        for transmission in (1.0, 0.5):
+            node.inputs['Transmission'].default_value = transmission
+            for gain in (0.5, 1.0, 2.0):
+                node.inputs['Indirect Reflection'].default_value = gain
+                rgb = center_mean(render_exr(scene, exr))
+                print('CHECK_GLASS', mode, transmission, gain, rgb, flush=True)
+                np.testing.assert_allclose(rgb, (0.01 * gain, 0.01 * transmission, 0), atol=0.0002)
+
+
 def run(temp_dir):
     exr = temp_dir / 'out.exr'
 
@@ -276,6 +299,7 @@ def run(temp_dir):
         assert bot_drop < 0.02, (spp, bot_drop)
         assert top_drop < 0.02, (spp, top_drop)
 
+    check_glass_reflection(exr)
     print('CUSTOM_NPR_SURFACE_OK', flush=True)
 
 
