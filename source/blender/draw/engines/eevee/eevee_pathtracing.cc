@@ -9501,6 +9501,14 @@ void PathTracingModule::resolve_components(draw::View &view,
                     is_reuse ? &frame_cache_.comp_tx : &prev_components_tx_);
   pass.bind_texture("cache_guide_tx",
                     is_reuse ? &frame_cache_.guide_tx : &reuse_dummy_uarray_tx_);
+  const bool npr_rr = !is_reuse && temporal && !refractor &&
+                      (data_buf_.vol_pad2 & PT_DATA_FLAG2_NPR_RR) != 0u &&
+                      (data_buf_.pad0 & PT_DATA_FLAG_RAW_ONLY) == 0u;
+  pass.bind_texture("rr_indirect_tx",
+                    npr_rr ? &rb.nrd_output_tx : &rb.nrd_diffuse_tx,
+                    {GPU_SAMPLER_FILTERING_LINEAR});
+  pass.push_constant("rr_inv_exposure", npr_rr ? 1.0f / data_buf_.pt_tuning_f.w : 0.0f);
+  pass.push_constant("rr_jitter", float2(data_buf_.curr_jitter));
   pass.push_constant("use_lighting", lighting);
   pass.push_constant("global_lighting",
                      (reuse_mode == 1) ?
@@ -10416,6 +10424,11 @@ void PathTracingModule::render(draw::View &view,
       (resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR && !disable_nrd) ?
           exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f)) * active_dlss_boost :
           1.0f;
+  /* NPR consumes surface radiance before the camera medium. A traced volume, unlike
+   * raster volume compositing, is part of the reconstruction signal itself. */
+  const bool npr_rr = reconstruct && !use_oidn3 && inst_.pipelines.deferred.has_npr_payload() &&
+                      !debug_view_active() &&
+                      (!has_volumes_ || (inst_.volume.enabled() && inst_.volume.use_raster_volume()));
   data_buf_.vol_pad2 =
       (sky_phase << PT_SKY_GUIDE_PHASE_SHIFT) |
       (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
@@ -10427,6 +10440,7 @@ void PathTracingModule::render(draw::View &view,
       (!inst_.is_viewport() ? PT_DATA_FLAG2_FINAL_RENDER : 0u) |
       (filter_scatter_sun ? PT_DATA_FLAG2_FILTER_SCATTER_SUN : 0u) |
       (split_local_diffuse ? PT_DATA_FLAG2_SPLIT_LOCAL_DIFFUSE : 0u) |
+      (npr_rr ? PT_DATA_FLAG2_NPR_RR : 0u) |
       (use_froxel ? PT_DATA_FLAG2_GPU_FROXEL_VOLUME : 0u) |
       (use_froxel && gpu_froxel_emit_cam_only_ ? PT_DATA_FLAG2_GPU_FROXEL_EMIT_CAM_ONLY : 0u) |
       (is_navigating ? PT_DATA_FLAG2_NAVIGATING : 0u) |

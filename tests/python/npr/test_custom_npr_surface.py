@@ -12,6 +12,9 @@
 6. NPR Tree + NPR Input compatibility at true 1.0 scale.
 7. DLSS-RR 50% silhouette edge test: Custom NPR Surface white sphere in front of white PBR wall
    shows no black-line bleed (bot_drop < 0.02 and top_drop < 0.02).
+8. Dithered NPR coverage does not add the same shading twice over an opaque receiver.
+9. Reconstructed indirect lobes respect their independent gains and preserve direct shading.
+10. Sparse emitter hits retain the energy of the explicitly sampled light.
 """
 
 from pathlib import Path
@@ -95,6 +98,93 @@ def make_emissive_plane(size, loc, rot, color, strength):
 def center_mean(rgb):
     h, w, _ = rgb.shape
     return rgb[h // 3:2 * h // 3, w // 3:2 * w // 3, :].mean(axis=(0, 1))
+
+
+def setup_rr_plane(size, samples=16):
+    scene, eevee = setup_scene(size)
+    eevee.pathtracing_denoiser_backend = 'DLSS_RR'
+    eevee.pathtracing_use_denoise = True
+    eevee.pathtracing_res_scale_mode = '67'
+    eevee.taa_render_samples = samples
+    _, mat, _, node, _ = make_custom_npr_plane()
+    return scene, eevee, mat, node
+
+
+def check_dithered_npr(exr):
+    """A dark opaque receiver behind a dithered NPR surface must not repeat its shading."""
+    size = 256
+    scene, eevee, mat, node = setup_rr_plane(size, samples=32)
+    scene.render.film_transparent = True
+    mat.surface_render_method = 'DITHERED'
+    node.inputs['Alpha'].default_value = 0.45
+    node.inputs['Direct Shading'].default_value = (0.8, 0.24, 0.06, 1)
+    node.inputs['Indirect Reflection'].default_value = 0
+    node.inputs['Indirect Diffuse'].default_value = 1
+    empty = center_mean(render_exr(scene, exr, size, size))
+    bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, -2))
+    bpy.context.object.data.materials.append(bpy.data.materials.new('Opaque wall'))
+    wall = center_mean(render_exr(scene, exr, size, size))
+    print('CHECK_NPR_DITHER', eevee.pathtracing_active_denoiser_backend, empty, wall, flush=True)
+    np.testing.assert_allclose(empty, (0.36, 0.108, 0.027), atol=0.01)
+    np.testing.assert_allclose(wall, empty, atol=0.01)
+
+
+def check_rr_indirect(exr):
+    """The reconstruction can only change indirect light. Preserve independent lobe gains."""
+    size = 192
+    scene, eevee, mat, node = setup_rr_plane(size)
+    direct = np.array([0.0, 0.125, 0.0])
+    node.inputs['Direct Shading'].default_value = (*direct, 1.0)
+    node.inputs['Diffuse Color'].default_value = (1, 0, 0, 1)
+    node.inputs['Specular Color'].default_value = (0, 0, 1, 1)
+    node.inputs['Roughness'].default_value = 0.3
+    scene.world.node_tree.nodes['Background'].inputs['Color'].default_value = (0.5, 0.5, 0.5, 1)
+    scene.world.node_tree.nodes['Background'].inputs['Strength'].default_value = 1
+    for diff, spec in ((1, 1), (2, 0.5), (0, 1), (1, 0)):
+        node.inputs['Indirect Diffuse'].default_value = diff
+        node.inputs['Indirect Reflection'].default_value = spec
+        rgb = center_mean(render_exr(scene, exr, size, size))
+        print('CHECK_RR_INDIRECT', eevee.pathtracing_active_denoiser_backend, diff, spec, rgb, flush=True)
+        np.testing.assert_allclose(rgb, direct + [0.5 * diff, 0, 0.5 * spec], atol=0.035)
+
+    # Keep both primary lobes sampled for Combined and for the split sockets.
+    scene.view_layers[0].use_pass_diffuse_direct = True
+    node.inputs['Indirect Diffuse'].default_value = 2
+    node.inputs['Indirect Reflection'].default_value = 0.5
+    combined = render_exr(scene, exr, size, size)
+    npr = bpy.data.node_groups.new('InspectRR', 'ShaderNodeTree')
+    sockets = npr.nodes.new('ShaderNodeNPR_Input').outputs
+    destination = npr.nodes.new('ShaderNodeNPR_Output').inputs['Color']
+    mat.node_tree.nodes['Material Output'].nprtree = npr
+    total = np.zeros_like(combined)
+    for name in ('Diffuse Direct', 'Diffuse Indirect', 'Specular Direct', 'Specular Indirect'):
+        npr.links.new(sockets[name], destination)
+        total += render_exr(scene, exr, size, size)
+    error = np.abs(combined - total).mean(axis=(0, 1))
+    print('CHECK_RR_NPR_INPUT', error, flush=True)
+    assert error.max() < 0.002, error
+
+
+def check_rr_emitter(exr):
+    """The old peak filter rejected paths that reached an emitter without explicit sampling."""
+    size = 288
+    scene, eevee, _, node = setup_rr_plane(size)
+    node.inputs['Diffuse Color'].default_value = (1, 1, 1, 1)
+    node.inputs['Specular Color'].default_value = (0, 0, 0, 1)
+    node.inputs['Direct Shading'].default_value = (0.125, 0, 0, 1)
+    node.inputs['Indirect Diffuse'].default_value = 1
+    node.inputs['Indirect Reflection'].default_value = 0
+    lamp = make_emissive_plane(2, (0.1, 0, 4), (np.pi, 0, 0), (0, 0.6, 1), 2)
+    lamp.visible_shadow = False
+    reference = center_mean(render_exr(scene, exr, size, size))
+    assert reference[2] > 0.12, reference
+    eevee.pathtracing_use_neeat = False
+    for reuse in (False, True):
+        eevee.pathtracing_use_restir_gi = reuse
+        actual = center_mean(render_exr(scene, exr, size, size))
+        print('CHECK_RR_EMITTER', eevee.pathtracing_active_denoiser_backend, reuse, reference, actual, flush=True)
+        np.testing.assert_allclose(actual[0], 0.125, atol=0.001)
+        np.testing.assert_allclose(actual[1:], reference[1:], atol=0.015)
 
 
 def check_glass_reflection(exr):
@@ -315,6 +405,9 @@ def run(temp_dir):
         assert bot_drop < 0.02, (spp, bot_drop)
         assert top_drop < 0.02, (spp, top_drop)
 
+    check_dithered_npr(exr)
+    check_rr_indirect(exr)
+    check_rr_emitter(exr)
     check_glass_reflection(exr)
     print('CUSTOM_NPR_SURFACE_OK', flush=True)
 

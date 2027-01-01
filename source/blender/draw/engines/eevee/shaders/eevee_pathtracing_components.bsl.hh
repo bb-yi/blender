@@ -32,6 +32,7 @@ struct ComponentResources {
   [[sampler(13)]] const sampler2D specular_indirect_sh1_tx;
   [[sampler(14)]] const sampler2D nrd_normal_roughness_tx;
   [[sampler(15)]] const usampler2DArray cache_guide_tx;
+  [[sampler(16)]] const sampler2D rr_indirect_tx;
   [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
   [[storage(1, read)]] const PrimarySurfaceRecord (&in_primary_surface_buf)[];
   [[image(2, write, UINT_32_32_32_32)]] uimage2DArray components_img;
@@ -48,6 +49,8 @@ struct ComponentResources {
   [[push_constant]] const bool sigma_sun;
   [[push_constant]] const bool split_world_sun;
   [[push_constant]] const float2 jitter_delta;
+  [[push_constant]] const float2 rr_jitter;
+  [[push_constant]] const float rr_inv_exposure;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
@@ -635,7 +638,9 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
         passes, uni, px, gbuf.header.has_hybrid_light_passes(), diffuse, specular, light);
     return;
   }
-  if (!srt.global_lighting && !gbuf.header.has_npr_payload()) {
+  const bool rr_npr = srt.rr_inv_exposure > 0.0f && gbuf.header.has_npr_payload();
+  if (!srt.global_lighting && !gbuf.header.has_npr_payload() &&
+      !(srt.rr_inv_exposure > 0.0f && reader.has_npr_neighbor(px, size))) {
     if (srt.write_cache) {
       const uint object_id = gbuf.header.use_object_id() ? reader.read_object_id(px) : 0u;
       const float sr = spec_roughness / max(reduce_add(specular), 1e-8f);
@@ -674,6 +679,9 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   float visibility = 0.0f;
   float3 motion = float3(0.0f);
   float best_weight = 0.0f;
+  float layer_samples = 0.0f;
+  float2 indirect_moment = float2(0.0f);
+  float4 layer_diffuse = float4(0.0f);
   float4 weights = float4(0.0f);
   float2 direct_moment = float2(0.0f);
   float3 dd_peak0 = float3(0.0f), dd_peak1 = float3(0.0f);
@@ -693,8 +701,30 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   const int width = 5;
   const int count = reduce_max(diffuse + specular) > 0.0f ?
                         (gather ? width * width : (scaled ? 4 : 1)) : 0;
-  for (int i = 0; i < count; i++) {
-    const int2 offset = gather ? int2(i % width, i / width) - width / 2 : int2(i & 1, i >> 1);
+  /* Extend only the diffuse estimate of a sparsely covered NPR surface. Visit
+   * the 5x5 core before the two outer rings so solid surfaces can stop early.
+   * Shadow visibility, direct light and glossy detail retain the original filter. */
+  const int inner_radius = width / 2 + 1;
+  const int outer_radius = inner_radius + 1;
+  const int taps = rr_npr && count != 0 ? count + 8 * (inner_radius + outer_radius) : count;
+  for (int i = 0; i < taps; i++) {
+    const bool outer = i >= count;
+    int2 offset = gather ? int2(i % width, i / width) - width / 2 : int2(i & 1, i >> 1);
+    if (outer) {
+      const bool last_ring = i >= count + 8 * inner_radius;
+      if (layer_samples == 0.0f || layer_samples >= float(count) ||
+          (last_ring && layer_samples > 0.8f * float(count))) {
+        break;
+      }
+      const int radius = last_ring ? outer_radius : inner_radius;
+      const int index = i - count - (last_ring ? 8 * inner_radius : 0);
+      const int side = index / (2 * radius);
+      const int t = index % (2 * radius) - radius;
+      offset = (side & 1) == 0 ? int2(t, -radius) : int2(radius, t);
+      if (side >= 2) {
+        offset = -offset;
+      }
+    }
     const int2 p = (scaled || gather) ? clamp(base + offset, int2(0), trace_size - 1) : px;
     const float2 step_px = float2(p) - coord;
     const float2 bilinear = max(1.0f - abs(step_px), float2(0.0f));
@@ -742,6 +772,11 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       spec_scale = min(specular / max(s, float3(1e-8f)), float3(4.0f));
       const float geom_exp = -80.0f * dz - normal_edge_exp * (1.0f - ndot);
       edge_d = own ? 1.0f : (diff_ok ? exp(geom_exp - 6.0f * diff_delta) : 0.0f);
+      if (outer) {
+        const float3 di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);
+        layer_diffuse += float4(di * diff_scale, 1.0f) * edge_d;
+        continue;
+      }
       edge_s = own ? 1.0f : (spec_ok ? exp(geom_exp - 6.0f * spec_delta) : 0.0f);
       if (gather) {
         const float d2 = dot(step_px, step_px);
@@ -853,7 +888,15 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       }
       light.diffuse_indirect += di_s * iw;
       light.specular_indirect += si_s * rw;
-      if (filter_indirect) {
+      /* Do not discard the two strongest returns when estimating the RR lobe ratio.
+       * They can be the only paths that reached a small emitter. */
+      if (rr_npr) {
+        const float energy = reduce_add(di_s + si_s);
+        indirect_moment += float2(energy, energy * energy);
+        layer_diffuse += float4(di_s, 1.0f) * edge_d;
+        layer_samples += 1.0f;
+      }
+      else if (filter_indirect) {
         if (iw > 0.0f) {
           const float dl = dot(di_s, float3(0.2126f, 0.7152f, 0.0722f));
           if (dl > d_peak0_l) {
@@ -937,7 +980,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       }
     }
   }
-  if (filter_indirect) {
+  if (filter_indirect && !rr_npr) {
     const float d_rest_w = weights.y - d_peak0_w - d_peak1_w;
     if (d_rest_w > 0.25f * weights.y && d_peak0_w > 0.0f) {
       const float3 d_rest = max(
@@ -971,6 +1014,31 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   light.diffuse_indirect = pt_safe_linear_rgb(light.diffuse_indirect * inv.y);
   light.specular_direct = pt_safe_linear_rgb(light.specular_direct * inv.z);
   light.specular_indirect = pt_safe_linear_rgb(light.specular_indirect * inv.w);
+  const float coverage = smoothstep(0.8f, 1.0f, layer_samples / float(width * width));
+  if (rr_npr && layer_samples > 0.0f) {
+    /* RR returns one RGB signal. Distribute its energy by the measured lobe shares
+     * before applying the NPR response. Do not invent energy in absent channels.
+     * Trust RR for noisy lighting on the same surface. A mixed footprint can carry
+     * background beauty, and a near-constant signal needs no colour correction. */
+    const float2 raster = uv - srt.rr_jitter / float2(size);
+    const float3 rr = pt_safe_linear_rgb(
+        textureLod(srt.rr_indirect_tx, float2(raster.x, 1.0f - raster.y), 0.0f).rgb *
+        srt.rr_inv_exposure);
+    /* A dithered surface can lose most of the central taps. Use all accepted
+     * diffuse samples, still respecting material, normal and depth edges. */
+    light.diffuse_indirect = mix(
+        layer_diffuse.rgb / max(layer_diffuse.w, 1e-8f), light.diffuse_indirect, coverage);
+    const float3 sum = light.diffuse_indirect + light.specular_indirect;
+    const float3 inv_sum = 1.0f / max(sum, float3(1e-8f));
+    const float relative_variance = layer_samples * indirect_moment.y /
+                                        max(square(indirect_moment.x), 1e-16f) -
+                                    1.0f;
+    const float trust = coverage * smoothstep(0.0f, 1.0f, relative_variance);
+    light.diffuse_indirect = mix(
+        light.diffuse_indirect, rr * (light.diffuse_indirect * inv_sum), trust);
+    light.specular_indirect = mix(
+        light.specular_indirect, rr * (light.specular_indirect * inv_sum), trust);
+  }
 
   /* For a surface without a spatial kernel the family sums are the final radiance.
    * Replace only the share owned by NPR closures. Apply the response before temporal

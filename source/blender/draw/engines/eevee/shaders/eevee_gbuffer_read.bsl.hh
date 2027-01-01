@@ -172,6 +172,21 @@ struct Reader {
     return Header::from_data(texelFetch(gbuf_header_tx, int3(texel, 0), 0).r);
   }
 
+  bool has_npr_neighbor(int2 texel, int2 size) const
+  {
+    /* Cover single-pixel dither as well as the lower-resolution trace footprint. */
+    for (int i = 0; i < 9; i++) {
+      const int2 delta = int2(i % 3, i / 3) - 1;
+      if (i != 4 && read_header(clamp(texel + delta, int2(0), size - 1)).has_npr_payload()) {
+        return true;
+      }
+      if ((i & 1) != 0 && read_header(clamp(texel + delta * 2, int2(0), size - 1)).has_npr_payload()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   float3 read_npr_radiance(int2 texel, uint layer) const
   {
     return rgb9e5_decode(texelFetch(gbuf_header_tx, int3(texel, layer), 0).r);

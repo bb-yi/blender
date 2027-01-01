@@ -150,6 +150,7 @@
 #define PT_DATA_FLAG2_DISABLE_SPECULAR (1u << 19u)
 #define PT_DATA_FLAG2_RIGID_MV (1u << 22u)
 #define PT_DATA_FLAG2_COVERAGE_REUSE (1u << 23u)
+#define PT_DATA_FLAG2_NPR_RR (1u << 24u)
 
 /* Shared REBLUR hit-distance normalization constants (keep synced with vk_nrd.cc). */
 #define PT_NRD_HITDIST_A 3.0f

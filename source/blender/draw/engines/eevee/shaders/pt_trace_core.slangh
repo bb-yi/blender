@@ -332,6 +332,7 @@ static const uint PT_DATA_FLAG2_OIDN3_MODE = (1u << 18u);
 static const uint PT_DATA_FLAG2_DISABLE_SPECULAR = (1u << 19u);
 static const uint PT_DATA_FLAG2_RIGID_MV = (1u << 22u);
 static const uint PT_DATA_FLAG2_COVERAGE_REUSE = (1u << 23u);
+static const uint PT_DATA_FLAG2_NPR_RR = (1u << 24u);
 
 bool pt_cycles_aligned()
 {
@@ -10032,6 +10033,9 @@ void pt_trace_pixel(uint2 px, uint2 res)
     }
   }
 
+  const float3 npr_diff_ind_out =
+      psr_replaced ? float3(0.0f) :
+                     (is_shadow_catcher ? indir_diff : pt_safe_rgb(npr_diffuse_indirect * fg_alpha_tr));
   if (npr_components) {
     float3 direct_diff = psr_replaced ?
                              float3(0.0f) :
@@ -10055,10 +10059,6 @@ void pt_trace_pixel(uint2 px, uint2 res)
     if (sun_receiver) {
       visibility = sun_penumbra >= 1.0e5f ? 1.0f : 0.0f;
     }
-    const float3 npr_diff_ind_out =
-        psr_replaced ?
-            float3(0.0f) :
-            (is_shadow_catcher ? indir_diff : pt_safe_rgb(npr_diffuse_indirect * fg_alpha_tr));
     if (sub_accum) {
       out_pt_npr_diffuse_direct_img[px] = lerp(
           out_pt_npr_diffuse_direct_img[px],
@@ -10134,7 +10134,12 @@ void pt_trace_pixel(uint2 px, uint2 res)
                                (rr_direct + (indir_diff * d_ind_m + indir_spec * s_ind_m) *
                                                 pt.indirect_scale +
                                 ((shared_lighting || is_shadow_catcher) ? float3(0.0f) : prim_vol_insc));
-    full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);
+    /* Direct, emission and rim belong to the raster closure. Reconstruct only the
+     * unweighted split radiance, before per-closure gains and pass controls. */
+    const bool rr_npr = pixel_has_npr && !is_shadow_catcher &&
+                        (pt.vol_pad2 & PT_DATA_FLAG2_NPR_RR) != 0u;
+    const float3 rr_signal = rr_npr ? npr_diff_ind_out + npr_specular_indirect : hdr_raw;
+    full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(rr_signal * dlss_exp_s);
   }
   if (sub_accum) {
     if (dlss_rr_mode) {

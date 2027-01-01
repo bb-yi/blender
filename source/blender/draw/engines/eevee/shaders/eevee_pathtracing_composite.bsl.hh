@@ -454,12 +454,17 @@ float4 pt_unsampled_refraction(CompositeResources &srt, int2 texel, float3 trans
   const bool full_beauty_channels =
       srt.use_direct >= 0.5f && srt.use_diffuse >= 0.5f && srt.use_specular >= 0.5f;
   const bool unlit = header.bin_type(0) == gbuffer::GBUF_UNLIT;
+  /* Do not read a joint reconstruction across a change of signal. The opposite
+   * side of a dithered NPR foreground only contains indirect radiance. */
+  const bool rr_boundary = (srt.pathtracing_data.vol_pad2 & PT_DATA_FLAG2_NPR_RR) != 0u &&
+                           !force_raw && !refractor && surface && !header.has_npr_payload() &&
+                           !check_transmission && reader.has_npr_neighbor(texel, extent);
   /* An analytically composited foreground can cover an unlit or empty raster sample.
    * Keep un-peeled raster dithered alpha on the raster plate so RR cannot suppress
    * stochastic coverage; non-alpha sky/unlit stays on the reconstructed plate for
    * silhouette alignment with direct 1:1 Film accumulation. */
   if (srt.debug_view < 0.5f && !is_sc && !alpha_composed && (surface || !volume) &&
-      (is_fallback_reuse || shared_lighting || header.has_npr_payload() ||
+      (is_fallback_reuse || shared_lighting || header.has_npr_payload() || rr_boundary ||
        (!volume && (unlit || !surface) &&
         !(pt_direct_reconstruct && full_beauty_channels && !has_deferred_alpha && !surface))))
   {

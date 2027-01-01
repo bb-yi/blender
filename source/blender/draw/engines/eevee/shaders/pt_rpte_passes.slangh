@@ -800,6 +800,12 @@ void pt_rpte_resolve_main(uint2 px)
     const float d_ind_m = ((pt.vol_pad2 & PT_DATA_FLAG2_DISABLE_DIFFUSE) != 0u) ? 0.0f : 1.0f;
     float3 final_hdr = pt_safe_rgb(
         base_hdr + new_indir_diff * (pt.indirect_scale * d_ind_m) + direct * pt.direct_scale);
+    /* The resolve replaces the trace input to RR. Preserve its NPR signal contract. */
+    if ((pt.vol_pad2 & PT_DATA_FLAG2_NPR_RR) != 0u &&
+        (uint(primary_surface_buf[self_idx].disocc_age_flags_pad.z + 0.5f) & 2u) != 0u) {
+      final_hdr = new_indir_diff + pt_safe_rgb(aux.emission.rgb) +
+                  out_pt_npr_specular_indirect_img[px].rgb;
+    }
     out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(final_hdr * dlss_exp), 1.0f);
   }
   else {
