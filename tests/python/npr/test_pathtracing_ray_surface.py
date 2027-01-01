@@ -69,10 +69,32 @@ def run(directory):
     assert 'Ray Surface' not in output.inputs
     ray_out = tree.nodes.new('ShaderNodeOutputRaySurface')
     link = tree.links.new(proxy.outputs[0], ray_out.inputs['Surface'])
+
+    def toggle_ray_output(muted):
+        # Exercise the node editor's M key operator, including selection and update tagging.
+        area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+        try:
+            area.ui_type = 'ShaderNodeTree'
+            space = area.spaces.active
+            space.pin = True
+            space.path.start(tree)
+            for node in tree.nodes:
+                node.select = node == ray_out
+            tree.nodes.active = ray_out
+            region = next(r for r in area.regions if r.type == 'WINDOW')
+            with bpy.context.temp_override(area=area, region=region):
+                assert space.edit_tree == tree
+                assert bpy.ops.node.mute_toggle() == {'FINISHED'}
+            assert ray_out.mute == muted and not proxy.mute
+            assert ray_out.inputs['Surface'].links[0] == link and not link.is_muted
+        finally:
+            area.type = 'VIEW_3D'
+
     check('mirror uses Ray Surface', 1)
-    ray_out.mute = True
+    toggle_ray_output(True)
     check('muted Ray Surface Output node uses Surface', 0)
-    ray_out.mute = False
+    toggle_ray_output(False)
+    check('restored mirror uses Ray Surface', 1)
     subject.location.z = 2
     check('camera uses NPR Tree', 2)
     output.nprtree = None
@@ -86,11 +108,23 @@ def run(directory):
     metal.inputs['Roughness'].default_value = 1
     subject.scale = (10, 10, 1)
     check('diffuse bounce uses Ray Surface', 1)
+    # Auto treats the camera NPR tree as appearance only without a ray override.
+    # Use a physical emitter to observe which surface illuminates the receiver.
+    mat.pt_emission_mode = 'PHYSICAL'
+    ray_out.mute = True
+    check('muted diffuse bounce uses Surface', 0)
+    ray_out.mute = False
+    check('restored diffuse bounce uses Ray Surface', 1)
+    mat.pt_emission_mode = 'AUTO'
     subject.location.z = -2
     subject.rotation_euler.x = 0
     metal.inputs['Transmission Weight'].default_value = 1
     metal.inputs['Roughness'].default_value = 0
     check('glass uses Ray Surface', 1)
+    toggle_ray_output(True)
+    check('muted glass uses Surface', 0)
+    toggle_ray_output(False)
+    check('restored glass uses Ray Surface', 1)
 
     # Disconnected Material Output -> Surface (no Ray Surface Output) must be pure black
     # both directly and in mirror reflection / diffuse bounce, NOT gray Principled.
