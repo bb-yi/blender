@@ -119,6 +119,108 @@ def check_color_inputs(scene, panel, directory, dump):
     np.testing.assert_allclose(record['roughness'], .25, atol=1e-5)
 
 
+def check_bundle_inputs(scene, panel, directory, dump):
+    tree = panel.active_material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new('ShaderNodeOutputMaterial')
+    shader = tree.nodes.new('ShaderNodeCustomNPRSurface')
+    shader.inputs['Direct Shading'].default_value = (0, 0, 1, 1)
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
+    texture = tree.nodes.new('ShaderNodeTexImage')
+    image = bpy.data.images.new('Packed channels', 2, 2, alpha=True, float_buffer=True)
+    image.pixels[:] = [.75, 0, 0, .75, 0, 1, 0, 1] * 2
+    image.update()
+    texture.image = image
+    texture.interpolation = 'Closest'
+    split = tree.nodes.new('ShaderNodeSeparateColor')
+    tree.links.new(texture.outputs['Color'], split.inputs[0])
+    normal = tree.nodes.new('ShaderNodeNormalMap')
+    normal.inputs['Strength'].default_value = .1
+    tree.links.new(texture.outputs['Color'], normal.inputs['Color'])
+    fields = [
+        ('Diffuse Color', 'RGBA', texture.outputs['Color']),
+        ('Normal', 'VECTOR', normal.outputs[0]),
+        ('Roughness', 'FLOAT', split.outputs['Green']),
+        ('Alpha', 'FLOAT', texture.outputs['Alpha']),
+        ('Transmission', 'FLOAT', split.outputs['Blue']),
+    ]
+    bpy.ops.object.light_add(type='POINT', location=(1, 0, 4))
+    light = bpy.context.object
+    light.data.energy = 200
+
+    def sample(label):
+        rgb = surface.render(scene, directory / f'{label}.exr', 8)
+        materials = json.loads(dump.read_text(encoding='utf-8'))['materials']
+        record = next(m for m in materials if m['name'] == 'Panel')
+        print('PT_BUNDLE', label, record, rgb[32:64, 24:72].mean(axis=(0, 1)), flush=True)
+        return record, rgb
+
+    for name, _, source in fields:
+        tree.links.new(source, shader.inputs[name])
+    direct, reference = sample('direct')
+    assert surface.contrast(reference) > .05
+
+    combine = tree.nodes.new('NodeCombineBundle')
+    separate = tree.nodes.new('NodeSeparateBundle')
+    # Identifiers and ordering are local to each node. Only field names agree.
+    for name, kind, source in fields:
+        combine.bundle_items.new(kind, name)
+        tree.links.new(source, combine.inputs[name])
+    for name, kind, _ in reversed(fields):
+        separate.bundle_items.new(kind, name)
+        tree.links.new(separate.outputs[name], shader.inputs[name])
+    reroute = tree.nodes.new('NodeReroute')
+    tree.links.new(combine.outputs[0], reroute.inputs[0])
+    tree.links.new(reroute.outputs[0], separate.inputs[0])
+    packed, result = sample('packed')
+    assert packed == direct, (direct, packed)
+    np.testing.assert_allclose(result, reference, atol=1e-5)
+    slots = ('tex_base', 'tex_rough', 'tex_norm', 'tex_alpha', 'tex_trans')
+    assert all(direct[key] == direct['tex_base'] >= 0 for key in slots), direct
+    assert direct['surface_channels'] == 0, direct
+
+    # A group boundary between Combine and Separate must preserve the instance and hit UV.
+    instance = tree.nodes.new('ShaderNodeGroup')
+    group = instance.node_tree = bpy.data.node_groups.new('Packet', 'ShaderNodeTree')
+    for direction in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket(name='Packet', in_out=direction, socket_type='NodeSocketBundle')
+    source = group.nodes.new('NodeGroupInput')
+    target = group.nodes.new('NodeGroupOutput')
+    group.links.new(source.outputs[0], target.inputs[0])
+    tree.links.new(combine.outputs[0], instance.inputs[0])
+    tree.links.new(instance.outputs[0], separate.inputs[0])
+    color = tree.nodes.new('NodeReroute')
+    tree.links.new(texture.outputs['Color'], color.inputs[0])
+    tree.links.new(color.outputs[0], combine.inputs['Diffuse Color'])
+    grouped, result = sample('grouped_packet')
+    assert grouped == direct, (direct, grouped)
+    np.testing.assert_allclose(result, reference, atol=1e-5)
+
+    proxy = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    ray = tree.nodes.new('ShaderNodeOutputRaySurface')
+    tree.links.new(proxy.outputs[0], ray.inputs['Surface'])
+    names = {'Diffuse Color': 'Base Color', 'Transmission': 'Transmission Weight'}
+    for name, _, _ in fields:
+        tree.links.new(separate.outputs[name], proxy.inputs[names.get(name, name)])
+    proxy.inputs['Metallic'].default_value = .25
+    override, _ = sample('ray_packet')
+    assert override['metallic'] == .25 and override['surface_channels'] == 0, override
+    assert all(override[key] == direct[key] for key in slots), override
+    tree.nodes.remove(ray)
+
+    # A procedural input has no image slot. It must still vary across secondary hits.
+    checker = tree.nodes.new('ShaderNodeTexChecker')
+    checker.inputs[1].default_value = (1, 0, 0, 1)
+    checker.inputs[2].default_value = (0, 1, 0, 1)
+    checker.inputs['Scale'].default_value = 4
+    tree.links.new(checker.outputs['Color'], combine.inputs['Diffuse Color'])
+    procedural, rgb = sample('procedural')
+    assert procedural['tex_base'] == -1 and procedural['surface_channels'] != 0, procedural
+    delta = rgb[:, :, 0] - rgb[:, :, 1]
+    assert delta.min() < -.05 and delta.max() > .05, (delta.min(), delta.max())
+    bpy.data.objects.remove(light, do_unlink=True)
+
+
 def check(directory):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -202,6 +304,7 @@ def check(directory):
         print('PT_GROUP_TEXTURE', label, record, bands, flush=True)
 
     check_color_inputs(scene, panel, directory, dump)
+    check_bundle_inputs(scene, panel, directory, dump)
     panel.hide_render = True
     strand = reflected_strand(scene, image, directory)
     for record in records.values():

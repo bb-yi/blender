@@ -50,6 +50,7 @@
 #include "BLI_threads.hh"
 #include "BLI_time.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 #include "BLI_vector_set.hh"
 
 #include "DNA_color_types.h"
@@ -260,6 +261,7 @@ const bNode *surface_shader_node(bNodeTree &ntree,
                                  const bNode *output_override = nullptr,
                                  const bool cycles_fallback = false)
 {
+  ntree.ensure_topology_cache();
   const bNodeSocket *socket = nullptr;
   if (output_type == SH_NODE_OUTPUT_MATERIAL) {
     socket = ray_surface_socket(ntree);
@@ -312,39 +314,6 @@ static inline float4 sanitize_finite4(const float4 &v, const float4 &fallback)
                 sanitize_finite(v.w, fallback.w));
 }
 
-/* A shared group tree carries no instance values. Follow the current instance path both when
- * choosing which channels need a GPU bake and when reading the corresponding physical inputs. */
-struct SurfaceGroup {
-  const bNode &instance;
-  const SurfaceGroup *parent;
-};
-
-struct SurfaceInput {
-  const bNodeSocket *socket;
-  const SurfaceGroup *group;
-};
-
-static SurfaceInput resolve_group_input_socket(const bNodeSocket *socket,
-                                               const SurfaceGroup *group)
-{
-  while (group && socket && socket->link && socket->link->is_used()) {
-    const bNodeSocket *output = socket->link->fromsock;
-    const bNode *from = unwrap_reroute(socket->link->fromnode, &output);
-    if (!from || from->type_legacy != NODE_GROUP_INPUT || !output) {
-      break;
-    }
-    /* The identifier is stable for repeated display names and reordered interfaces. */
-    const bNodeSocket *external = bke::node_find_socket(
-        group->instance, SOCK_IN, UString(output->identifier));
-    if (!external) {
-      break;
-    }
-    socket = external;
-    group = group->parent;
-  }
-  return {socket, group};
-}
-
 static const bNodeSocket *group_output_input(const bNode &instance, const bNodeSocket *output)
 {
   const bNodeTree &tree = *reinterpret_cast<const bNodeTree *>(instance.id);
@@ -354,13 +323,87 @@ static const bNodeSocket *group_output_input(const bNode &instance, const bNodeS
                             nullptr;
 }
 
+using SurfaceGroupPath = Span<const bNode *>;
+
+struct SurfaceInput {
+  const bNodeSocket *socket;
+  Vector<const bNode *, 4> group;
+};
+
+static SurfaceInput resolve_surface_input(const bNodeSocket *socket, SurfaceGroupPath group)
+{
+  /* A bundle may enter or leave a group between Combine and Separate. Keep the path
+   * with the resolved socket so subsequent inputs use the same group instance. */
+  SurfaceInput input{socket, group};
+  Vector<const NodeSeparateBundleItem *, 2> fields;
+  for (int hop = 0; hop < 64 && input.socket && input.socket->link; hop++) {
+    const bNodeLink &link = *input.socket->link;
+    if (!link.is_used() || !(link.flag & NODE_LINK_VALID)) {
+      break;
+    }
+    const bNodeSocket *output = link.fromsock;
+    const bNode *from = link.fromnode;
+    if (!from || !output || from->is_muted()) {
+      break;
+    }
+    if (from->type_legacy == NODE_REROUTE) {
+      input.socket = from->inputs.first();
+    }
+    else if (from->type_legacy == NODE_GROUP_INPUT && !input.group.is_empty()) {
+      /* Group interfaces use identifiers, including when display names repeat. */
+      input.socket = bke::node_find_socket(
+          *input.group.pop_last(), SOCK_IN, UString(output->identifier));
+    }
+    else if (from->type_legacy == NODE_GROUP && from->id) {
+      input.socket = group_output_input(*from, output);
+      input.group.append(from);
+    }
+    else if (from->type_legacy == NODE_SEPARATE_BUNDLE && from->storage) {
+      const auto &data = *static_cast<const NodeSeparateBundle *>(from->storage);
+      if (!IndexRange(data.items_num).contains(output->index())) {
+        break;
+      }
+      fields.append(&data.items[output->index()]);
+      input.socket = from->inputs.first();
+    }
+    else if (from->type_legacy == NODE_COMBINE_BUNDLE && !fields.is_empty() && from->storage) {
+      /* Like the shader inliner, match full storage keys, never positions or socket IDs. */
+      const auto &data = *static_cast<const NodeCombineBundle *>(from->storage);
+      const NodeSeparateBundleItem &field = *fields.pop_last();
+      input.socket = nullptr;
+      for (const int i : IndexRange(data.items_num)) {
+        const NodeCombineBundleItem &item = data.items[i];
+        if (!item.name || !field.name || !STREQ(item.name, field.name)) {
+          continue;
+        }
+        if (item.socket_type == field.socket_type &&
+            (item.socket_type != SOCK_VECTOR ||
+             (item.vector_socket_dimensions ? item.vector_socket_dimensions : 3) ==
+                 (field.vector_socket_dimensions ? field.vector_socket_dimensions : 3)))
+        {
+          input.socket = &from->input_socket(i);
+        }
+        break;
+      }
+    }
+    else {
+      break;
+    }
+  }
+  if (!input.socket || !fields.is_empty()) {
+    /* Leave conversions and computed bundles visible to GPU channel selection. */
+    return {socket, group};
+  }
+  return input;
+}
+
 float3 eval_vector_socket(const bNode &node,
                           const char *name,
                           const float3 fallback,
-                          const SurfaceGroup *group = nullptr)
+                          SurfaceGroupPath group = {})
 {
   const bNodeSocket *socket =
-      resolve_group_input_socket(find_input_socket_typed(node, name, SOCK_VECTOR), group).socket;
+      resolve_surface_input(find_input_socket_typed(node, name, SOCK_VECTOR), group).socket;
   if (socket && socket->type == SOCK_VECTOR && !socket->link && socket->default_value) {
     const auto *val = static_cast<const bNodeSocketValueVector *>(socket->default_value);
     return sanitize_finite3(float3(val->value[0], val->value[1], val->value[2]), fallback);
@@ -496,7 +539,7 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
                             const float fallback,
                             ImageAverageCache &cache,
                             int depth = 0,
-                            const SurfaceGroup *parent_group = nullptr,
+                            SurfaceGroupPath parent_group = {},
                             bool *out_resolved = nullptr);
 
 float eval_float_socket(const bNode &node,
@@ -504,7 +547,7 @@ float eval_float_socket(const bNode &node,
                         const float fallback,
                         ImageAverageCache &cache,
                         int depth = 0,
-                        const SurfaceGroup *parent_group = nullptr,
+                        SurfaceGroupPath parent_group = {},
                         bool *out_resolved = nullptr);
 
 float4 eval_color_socket_ptr(const bNodeSocket *socket,
@@ -512,9 +555,9 @@ float4 eval_color_socket_ptr(const bNodeSocket *socket,
                              ImageAverageCache &cache,
                              int depth = 0,
                              bool *out_resolved = nullptr,
-                             const SurfaceGroup *parent_group = nullptr)
+                             SurfaceGroupPath parent_group = {})
 {
-  const SurfaceInput input = resolve_group_input_socket(socket, parent_group);
+  const SurfaceInput input = resolve_surface_input(socket, parent_group);
   socket = input.socket;
   parent_group = input.group;
   if (out_resolved) {
@@ -558,11 +601,6 @@ float4 eval_color_socket_ptr(const bNodeSocket *socket,
         depth + 1,
         out_resolved,
         parent_group);
-  }
-  if (src.type_legacy == NODE_GROUP && src.id != nullptr) {
-    const SurfaceGroup sub_group{src, parent_group};
-    return eval_color_socket_ptr(
-        group_output_input(src, output), fallback, cache, depth + 1, out_resolved, &sub_group);
   }
   if (STREQ(src.idname, "ShaderNodeTexImage")) {
     const ImageUser *iuser = src.storage ? &static_cast<const NodeTexImage *>(src.storage)->iuser :
@@ -745,7 +783,7 @@ float4 eval_color_socket(const bNode &node,
                          ImageAverageCache &cache,
                          int depth = 0,
                          bool *out_resolved = nullptr,
-                         const SurfaceGroup *parent_group = nullptr)
+                         SurfaceGroupPath parent_group = {})
 {
   return eval_color_socket_ptr(find_input_socket_typed(node, name, SOCK_RGBA),
                                fallback,
@@ -759,10 +797,10 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
                             const float fallback,
                             ImageAverageCache &cache,
                             int depth,
-                            const SurfaceGroup *parent_group,
+                            SurfaceGroupPath parent_group,
                             bool *out_resolved)
 {
-  const SurfaceInput input = resolve_group_input_socket(socket, parent_group);
+  const SurfaceInput input = resolve_surface_input(socket, parent_group);
   socket = input.socket;
   parent_group = input.group;
   if (out_resolved) {
@@ -793,11 +831,6 @@ float eval_float_socket_ptr(const bNodeSocket *socket,
     return fallback;
   }
   const bNode &src = *src_ptr;
-  if (src.type_legacy == NODE_GROUP && src.id != nullptr) {
-    const SurfaceGroup sub_group{src, parent_group};
-    return eval_float_socket_ptr(
-        group_output_input(src, output), fallback, cache, depth + 1, &sub_group, out_resolved);
-  }
   if (STREQ(src.idname, "ShaderNodeValue")) {
     for (const bNodeSocket &out : src.outputs) {
       if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
@@ -997,7 +1030,7 @@ float eval_float_socket(const bNode &node,
                         const float fallback,
                         ImageAverageCache &cache,
                         int depth,
-                        const SurfaceGroup *parent_group,
+                        SurfaceGroupPath parent_group,
                         bool *out_resolved)
 {
   const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
@@ -1036,11 +1069,11 @@ void extract_uv_mapping(const bNode &tex_node, TexSlotInfo &info)
 TexSlotInfo find_socket_image(const bNodeSocket *socket,
                               const int preferred_type,
                               ImageAverageCache &cache,
-                              const SurfaceGroup *group,
+                              SurfaceGroupPath group,
                               int depth = 0)
 {
   TexSlotInfo out;
-  const SurfaceInput input = resolve_group_input_socket(socket, group);
+  const SurfaceInput input = resolve_surface_input(socket, group);
   socket = input.socket;
   if (socket == nullptr || !socket->link || !socket->link->is_used() || depth > 8) {
     return out;
@@ -1089,11 +1122,6 @@ TexSlotInfo find_socket_image(const bNodeSocket *socket,
   }
   if (STREQ(src->idname, "ShaderNodeAmbientOcclusion")) {
     return image("Color", SOCK_RGBA);
-  }
-  if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
-    const SurfaceGroup sub_group{*src, input.group};
-    return find_socket_image(
-        group_output_input(*src, output), preferred_type, cache, &sub_group, depth + 1);
   }
   if (STREQ(src->idname, "ShaderNodeSeparateColor") || STREQ(src->idname, "ShaderNodeSeparateRGB"))
   {
@@ -1675,10 +1703,10 @@ static std::optional<FloatInterval> eval_light_path_factor_interval(
     const PtLightPathRayType ray_type,
     ImageAverageCache &cache,
     bool &used_light_path,
-    const SurfaceGroup *parent_group = nullptr,
+    SurfaceGroupPath parent_group = {},
     int depth = 0)
 {
-  const SurfaceInput input = resolve_group_input_socket(sock, parent_group);
+  const SurfaceInput input = resolve_surface_input(sock, parent_group);
   sock = input.socket;
   parent_group = input.group;
   if (sock == nullptr || depth > 12) {
@@ -1696,11 +1724,6 @@ static std::optional<FloatInterval> eval_light_path_factor_interval(
   const bNode *src = unwrap_reroute(sock->link->fromnode, &output);
   if (src == nullptr) {
     return std::nullopt;
-  }
-  if (src->type_legacy == NODE_GROUP && src->id != nullptr) {
-    const SurfaceGroup sub_group{*src, parent_group};
-    return eval_light_path_factor_interval(
-        group_output_input(*src, output), ray_type, cache, used_light_path, &sub_group, depth + 1);
   }
   if (src->type_legacy == SH_NODE_LIGHT_PATH && output != nullptr) {
     const char *id = output->identifier;
@@ -1975,7 +1998,7 @@ static std::optional<float> eval_light_path_camera_factor(const bNodeSocket *soc
                                                           int depth = 0)
 {
   const auto iv = eval_light_path_factor_interval(
-      sock, is_camera_ray ? PT_LP_CAMERA : PT_LP_SHADOW, cache, used_camera_ray, nullptr, depth);
+      sock, is_camera_ray ? PT_LP_CAMERA : PT_LP_SHADOW, cache, used_camera_ray, {}, depth);
   if (!iv.has_value()) {
     return std::nullopt;
   }
@@ -2064,7 +2087,7 @@ void extract_full_volume_node(const bNode *node,
     const bNodeSocket *es = find_input_socket_typed(*node, "Strength", SOCK_FLOAT);
     bool str_resolved = true;
     float em_str = std::max(
-        sanitize_finite(eval_float_socket(*node, "Strength", 0.0f, cache, 0, nullptr, &str_resolved),
+        sanitize_finite(eval_float_socket(*node, "Strength", 0.0f, cache, 0, {}, &str_resolved),
                         0.0f),
         0.0f);
     if (!str_resolved && es && es->link != nullptr) {
@@ -2170,7 +2193,7 @@ void extract_surface_node(const bNode *node,
                           ExtractedMaterial &out,
                           ImageAverageCache &cache,
                           int depth = 0,
-                          const SurfaceGroup *group = nullptr,
+                          SurfaceGroupPath group = {},
                           const bNodeSocket *group_output_socket = nullptr)
 {
   node = unwrap_reroute(node, &group_output_socket);
@@ -2184,7 +2207,7 @@ void extract_surface_node(const bNode *node,
     return;
   }
   auto input = [&](const char *name, int type) {
-    return resolve_group_input_socket(find_input_socket_typed(*node, name, type), group);
+    return resolve_surface_input(find_input_socket_typed(*node, name, type), group);
   };
   auto value = [&](const char *name, float fallback) {
     return eval_float_socket(*node, name, fallback, cache, 0, group);
@@ -2195,27 +2218,21 @@ void extract_surface_node(const bNode *node,
   auto image_slot = [&](const char *name, int type) {
     return find_socket_image(find_input_socket_typed(*node, name, type), type, cache, group);
   };
-  /* Principled NPR shares the physical inputs. Ramps, light loops and the NPR Tree belong
-   * to the camera material, so secondary rays only use the physical lobe parameters. */
+  /* Direct Shading and the NPR Tree are camera shading. The PT surface shader bakes
+   * Custom NPR's diffuse albedo and physical parameters, just as for Principled NPR. */
+  const bool custom = node->type_legacy == SH_NODE_CUSTOM_NPR_SURFACE;
   for (const bNodeSocket &raw_socket : node->inputs) {
     if (!raw_socket.link || !raw_socket.link->is_used() || !raw_socket.link->fromnode) {
-      continue;
-    }
-    const bNodeSocket &socket = *resolve_group_input_socket(&raw_socket, group).socket;
-    if (!socket.link || !socket.link->is_used() || !socket.link->fromnode) {
       continue;
     }
     const bool emission = STREQ(raw_socket.name, "Emission Color") ||
                           STREQ(raw_socket.name, "Emission Strength") ||
                           (node->type_legacy == SH_NODE_EMISSION &&
                            ELEM(raw_socket.type, SOCK_RGBA, SOCK_FLOAT));
-    const bool base = STREQ(raw_socket.name, "Base Color") || STREQ(raw_socket.name, "Color");
-    const bNode &source = *socket.link->fromnode;
-    if (ELEM(source.type_legacy, SH_NODE_RGB, SH_NODE_VALUE)) {
-      continue;
-    }
+    const bool base = STREQ(raw_socket.name, "Base Color") || STREQ(raw_socket.name, "Color") ||
+                      (custom && STREQ(raw_socket.name, "Diffuse Color"));
     uint channel = emission ? PT_SURFACE_EMISSION : base ? PT_SURFACE_COLOR : 0u;
-    if (ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
+    if (custom || ELEM(node->type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
       if (STREQ(raw_socket.name, "Alpha")) {
         channel = PT_SURFACE_ALPHA;
       }
@@ -2225,11 +2242,20 @@ void extract_surface_node(const bNode *node,
       else if (STREQ(raw_socket.name, "Metallic")) {
         channel = PT_SURFACE_METALLIC;
       }
-      else if (STREQ(raw_socket.name, "Transmission Weight")) {
+      else if (STREQ(raw_socket.name, custom ? "Transmission" : "Transmission Weight")) {
         channel = PT_SURFACE_TRANSMISSION;
       }
     }
     if (channel == 0u) {
+      continue;
+    }
+    const SurfaceInput resolved = resolve_surface_input(&raw_socket, group);
+    const bNodeSocket &socket = *resolved.socket;
+    if (!socket.link || !socket.link->is_used() || !socket.link->fromnode) {
+      continue;
+    }
+    const bNode &source = *socket.link->fromnode;
+    if (ELEM(source.type_legacy, SH_NODE_RGB, SH_NODE_VALUE)) {
       continue;
     }
     /* Keep direct image samples (including packed RGB channels) at hit UV precision.
@@ -2239,8 +2265,10 @@ void extract_surface_node(const bNode *node,
     if (physical && source.type_legacy == SH_NODE_SEPARATE_COLOR && source.storage &&
         static_cast<const NodeCombSepColor *>(source.storage)->mode == NODE_COMBSEP_COLOR_RGB)
     {
-      const bNodeSocket *color_input = bke::node_find_socket(source, SOCK_IN, UString("Color"));
-      image = color_input && color_input->link ? color_input->link->fromnode : nullptr;
+      const SurfaceInput color_input = resolve_surface_input(
+          bke::node_find_socket(source, SOCK_IN, "Color"_ustr), resolved.group);
+      const bNodeSocket *color = color_input.socket;
+      image = color && color->link && color->link->is_used() ? color->link->fromnode : nullptr;
     }
     if (image && image->type_legacy == SH_NODE_TEX_IMAGE &&
         (physical ||
@@ -2769,9 +2797,10 @@ void extract_surface_node(const bNode *node,
     out.is_fallback = m1.is_fallback && m2.is_fallback;
   }
   else if (node->type_legacy == NODE_GROUP && node->id != nullptr) {
-    const SurfaceGroup sub_group{*node, group};
-    const SurfaceInput shader = resolve_group_input_socket(
-        group_output_input(*node, group_output_socket), &sub_group);
+    Vector<const bNode *, 4> sub_group(group);
+    sub_group.append(node);
+    const SurfaceInput shader = resolve_surface_input(
+        group_output_input(*node, group_output_socket), sub_group);
     const bNodeSocket *socket = shader.socket;
     if (socket && socket->type == SOCK_SHADER && socket->link && socket->link->is_used()) {
       extract_surface_node(
@@ -2924,7 +2953,7 @@ void extract_world_node(const bNode *node,
                         ImageAverageCache &cache,
                         int depth = 0,
                         bool cycles_align = false,
-                        const SurfaceGroup *parent_group = nullptr,
+                        SurfaceGroupPath parent_group = {},
                         const bNodeSocket *group_output_socket = nullptr)
 {
   node = unwrap_reroute(node);
@@ -2970,9 +2999,10 @@ void extract_world_node(const bNode *node,
       }
     }
     if (shader_src != nullptr) {
-      const SurfaceGroup sub_group{*node, parent_group};
+      Vector<const bNode *, 4> sub_group(parent_group);
+      sub_group.append(node);
       extract_world_node(
-          shader_src, out, cache, depth + 1, cycles_align, &sub_group, shader_src_sock);
+          shader_src, out, cache, depth + 1, cycles_align, sub_group, shader_src_sock);
     }
     return;
   }
@@ -3013,7 +3043,7 @@ void extract_world_node(const bNode *node,
                                                                       nullptr;
     if (col_src != nullptr) {
       if (const bNode *env_node = find_world_env_tex_node(
-              col_src, 0, parent_group ? &parent_group->instance : nullptr, col_from_sock))
+              col_src, 0, parent_group.is_empty() ? nullptr : parent_group.last(), col_from_sock))
       {
         /* Preserve the evaluated sky, including its sun and any color corrections. */
         if (STREQ(env_node->idname, "ShaderNodeTexSky")) {
@@ -4181,7 +4211,7 @@ void PathTracingModule::begin_full_sync_state(const uint64_t deg_update,
             *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, nullptr, &w_from_sock, nullptr, true))
     {
       extract_world_node(
-          w_node, world_info, image_avg_cache_, 0, cycles_align, nullptr, w_from_sock);
+          w_node, world_info, image_avg_cache_, 0, cycles_align, {}, w_from_sock);
     }
     if (const bNode *wv_node = output_socket_node(
             *bl_world->nodetree, SH_NODE_OUTPUT_WORLD, "Volume", nullptr, true))
@@ -5729,7 +5759,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                                             &from_socket,
                                                             output_override))
         {
-          extract_surface_node(surface_node, em, image_avg_cache_, 0, nullptr, from_socket);
+          extract_surface_node(surface_node, em, image_avg_cache_, 0, {}, from_socket);
           if (em.is_fallback && from_socket) {
             em.preshaded |= from_socket->type != SOCK_SHADER;
           }
@@ -5751,7 +5781,7 @@ void PathTracingModule::object_sync(draw::ObjectRef &ob_ref)
                                  cam_em,
                                  image_avg_cache_,
                                  0,
-                                 nullptr,
+                                 {},
                                  cam_sock->link->fromsock);
             em.camera_ray_transparent = cam_em.camera_ray_transparent;
           }
@@ -6940,7 +6970,7 @@ bool PathTracingModule::curves_sync(const draw::ObjectRef &ob_ref,
               &from_socket,
               inst_.materials.node_tree_info_get(mat).pt_output_override))
       {
-        extract_surface_node(sn, em, image_avg_cache_, 0, nullptr, from_socket);
+        extract_surface_node(sn, em, image_avg_cache_, 0, {}, from_socket);
       }
       else {
         set_unconnected_black(em);
@@ -11891,7 +11921,8 @@ void PathTracingModule::dump_materials() const
                  "    {\"index\": %d, \"name\": \"%s\", \"fallback\": %s, "
                  "\"base_color\": [%.6f, %.6f, %.6f], \"roughness\": %.6f, "
                  "\"metallic\": %.6f, \"transmission\": %.6f, \"ior\": %.6f, "
-                 "\"flags\": %u, \"tex_base\": %d, \"tex_rough\": %d, \"tex_norm\": %d}%s\n",
+                 "\"flags\": %u, \"tex_base\": %d, \"tex_rough\": %d, \"tex_norm\": %d, "
+                 "\"tex_alpha\": %d, \"tex_trans\": %d, \"surface_channels\": %u}%s\n",
                  i,
                  json_escape(name).c_str(),
                  fallback ? "true" : "false",
@@ -11906,6 +11937,9 @@ void PathTracingModule::dump_materials() const
                  material.tex_indices0.x,
                  material.tex_indices0.y,
                  material.tex_indices0.w,
+                 material.tex_indices1.y,
+                 material.tex_indices1.z,
+                 material.surface_grid.z,
                  i + 1 < materials_.size() ? "," : "");
   }
   std::fprintf(file, "  ]\n}\n");
