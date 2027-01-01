@@ -9527,6 +9527,7 @@ void PathTracingModule::resolve_components(draw::View &view,
                                !inst_.is_painting &&
                                (data_buf_.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) == 0u;
   pass.push_constant("rr_accumulating", rr_accumulating);
+  pass.push_constant("oidn3", (data_buf_.vol_pad2 & PT_DATA_FLAG2_OIDN3_MODE) != 0u);
   pass.push_constant("use_lighting", lighting);
   pass.push_constant("global_lighting",
                      (reuse_mode == 1) ?
@@ -10442,11 +10443,13 @@ void PathTracingModule::render(draw::View &view,
       (resolved_denoiser_ == PATHTRACING_EEVEE_DENOISER_DLSS_RR && !disable_nrd) ?
           exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f)) * active_dlss_boost :
           1.0f;
-  /* NPR consumes surface radiance before the camera medium. A traced volume, unlike
-   * raster volume compositing, is part of the reconstruction signal itself. */
-  const bool npr_rr = reconstruct && !use_oidn3 && inst_.pipelines.deferred.has_npr_payload() &&
+  /* Both OIDN3 and DLSS RR reconstruct a single RGB signal. For NPR pixels this must
+   * be indirect surface radiance before closure gains and the camera medium. A traced
+   * volume, unlike raster volume compositing, is part of the signal itself. */
+  const bool npr_rr = reconstruct && inst_.pipelines.deferred.has_npr_payload() &&
                       !debug_view_active() &&
-                      (!has_volumes_ || (inst_.volume.enabled() && inst_.volume.use_raster_volume()));
+                      (!has_volumes_ ||
+                       (inst_.volume.enabled() && inst_.volume.use_raster_volume()));
   data_buf_.vol_pad2 =
       (sky_phase << PT_SKY_GUIDE_PHASE_SHIFT) |
       (inst_.pipelines.needs_pt_global_components ? PT_DATA_FLAG2_GLOBAL_COMPONENTS : 0u) |
@@ -10922,7 +10925,7 @@ void PathTracingModule::render(draw::View &view,
       gpu::DlssRrInput dlss_in;
       dlss_in.viewport_id = nrd_input.viewport_id;
       dlss_in.color = inst_.render_buffers.nrd_diffuse_tx;
-      /* Both reconstruction filters consume the same full HDR radiance and guides.
+      /* Both reconstruction filters consume the same HDR signal and guides.
        * The NRD specular and direct targets hold albedos in this layout. */
       dlss_in.diffuse_albedo = inst_.render_buffers.nrd_specular_tx;
       dlss_in.specular_albedo = inst_.render_buffers.nrd_direct_tx;

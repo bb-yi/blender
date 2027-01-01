@@ -52,6 +52,7 @@ struct ComponentResources {
   [[push_constant]] const float2 rr_jitter;
   [[push_constant]] const float rr_inv_exposure;
   [[push_constant]] const bool rr_accumulating;
+  [[push_constant]] const bool oidn3;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
@@ -1050,7 +1051,19 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
                                     1.0f;
     /* Keep a share of the current surface estimate on rough materials. Film can integrate
      * this detail across independent samples without feeding it back through RR. */
-    const float rr_weight = integrate_rr ? mix(0.75f, 1.0f, sharp) : 1.0f;
+    float rough_weight = 0.75f;
+    float mirror = sharp;
+    if (integrate_rr && srt.oidn3) {
+      /* OIDN can reject rare emitter hits as outliers. The effective fraction of
+       * contributing taps is mean(E)^2 / mean(E^2). Let Film retain more of the
+       * measured energy below half support. A missing specular lobe has zero
+       * roughness but must not receive the mirror weight. */
+      const float support = square(indirect_moment.x) /
+                            max(layer_samples * indirect_moment.y, 1e-16f);
+      rough_weight *= smoothstep(0.0f, 0.5f, support);
+      mirror = reduce_max(specular) > 0.0f ? sharp : 0.0f;
+    }
+    const float rr_weight = integrate_rr ? mix(rough_weight, 1.0f, mirror) : 1.0f;
     const float trust = coverage * smoothstep(0.0f, 1.0f, relative_variance) * rr_weight;
     light.diffuse_indirect = mix(
         light.diffuse_indirect, rr * (light.diffuse_indirect * inv_sum), trust);

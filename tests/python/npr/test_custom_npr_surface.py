@@ -15,6 +15,7 @@
 8. Dithered NPR coverage does not add the same shading twice over an opaque receiver.
 9. Reconstructed indirect lobes respect their independent gains and preserve direct shading.
 10. Sparse emitter hits retain the energy of the explicitly sampled light.
+11. Dithered indirect lobes with overlapping colours recombine at the expected coverage.
 """
 
 from pathlib import Path
@@ -26,6 +27,9 @@ import numpy as np
 
 def render_exr(scene, path, w=64, h=64):
     assert bpy.ops.render.render() == {'FINISHED'}
+    if scene.eevee.pathtracing_denoiser_backend == 'OIDN3':
+        active = scene.eevee.pathtracing_active_denoiser_backend
+        assert active == 'OIDN3', active
     bpy.data.images['Render Result'].save_render(str(path), scene=scene)
     img = bpy.data.images.load(str(path), check_existing=False)
     try:
@@ -100,9 +104,9 @@ def center_mean(rgb):
     return rgb[h // 3:2 * h // 3, w // 3:2 * w // 3, :].mean(axis=(0, 1))
 
 
-def setup_rr_plane(size, samples=16):
+def setup_rr_plane(size, backend, samples=16):
     scene, eevee = setup_scene(size)
-    eevee.pathtracing_denoiser_backend = 'DLSS_RR'
+    eevee.pathtracing_denoiser_backend = backend
     eevee.pathtracing_use_denoise = True
     eevee.pathtracing_res_scale_mode = '67'
     eevee.taa_render_samples = samples
@@ -110,10 +114,10 @@ def setup_rr_plane(size, samples=16):
     return scene, eevee, mat, node
 
 
-def check_dithered_npr(exr):
+def check_dithered_npr(exr, backend):
     """A dark opaque receiver behind a dithered NPR surface must not repeat its shading."""
     size = 256
-    scene, eevee, mat, node = setup_rr_plane(size, samples=32)
+    scene, eevee, mat, node = setup_rr_plane(size, backend, samples=32)
     scene.render.film_transparent = True
     mat.surface_render_method = 'DITHERED'
     node.inputs['Alpha'].default_value = 0.45
@@ -129,10 +133,10 @@ def check_dithered_npr(exr):
     np.testing.assert_allclose(wall, empty, atol=0.01)
 
 
-def check_rr_indirect(exr):
+def check_rr_indirect(exr, backend):
     """The reconstruction can only change indirect light. Preserve independent lobe gains."""
     size = 192
-    scene, eevee, mat, node = setup_rr_plane(size)
+    scene, eevee, mat, node = setup_rr_plane(size, backend)
     direct = np.array([0.0, 0.125, 0.0])
     node.inputs['Direct Shading'].default_value = (*direct, 1.0)
     node.inputs['Diffuse Color'].default_value = (1, 0, 0, 1)
@@ -165,10 +169,10 @@ def check_rr_indirect(exr):
     assert error.max() < 0.002, error
 
 
-def check_rr_emitter(exr):
+def check_rr_emitter(exr, backend):
     """The old peak filter rejected paths that reached an emitter without explicit sampling."""
     size = 288
-    scene, eevee, _, node = setup_rr_plane(size)
+    scene, eevee, _, node = setup_rr_plane(size, backend)
     node.inputs['Diffuse Color'].default_value = (1, 1, 1, 1)
     node.inputs['Specular Color'].default_value = (0, 0, 0, 1)
     node.inputs['Direct Shading'].default_value = (0.125, 0, 0, 1)
@@ -187,12 +191,13 @@ def check_rr_emitter(exr):
         np.testing.assert_allclose(actual[1:], reference[1:], atol=0.015)
 
 
-def check_rr_dithered_split(exr):
+def check_rr_dithered_split(exr, backend):
     """Overlapping lobe colours must add back to Combined and follow coverage only once."""
     size = 192
-    scene, eevee, mat, node = setup_rr_plane(size)
+    scene, eevee, mat, node = setup_rr_plane(size, backend)
     eevee.pathtracing_render_scale = '75'
-    eevee.pathtracing_dlss_preset = 'F'
+    if backend == 'DLSS_RR':
+        eevee.pathtracing_dlss_preset = 'F'
     scene.render.film_transparent = True
     mat.surface_render_method = 'DITHERED'
     node.inputs['Direct Shading'].default_value = (0.0625, 0, 0, 1)
@@ -441,10 +446,14 @@ def run(temp_dir):
         assert bot_drop < 0.02, (spp, bot_drop)
         assert top_drop < 0.02, (spp, top_drop)
 
-    check_dithered_npr(exr)
-    check_rr_indirect(exr)
-    check_rr_emitter(exr)
-    check_rr_dithered_split(exr)
+    backends = ['DLSS_RR']
+    if 'OIDN3' in bpy.context.scene.eevee.bl_rna.properties['pathtracing_denoiser_backend'].enum_items:
+        backends.append('OIDN3')
+    for backend in backends:
+        check_dithered_npr(exr, backend)
+        check_rr_indirect(exr, backend)
+        check_rr_emitter(exr, backend)
+        check_rr_dithered_split(exr, backend)
     check_glass_reflection(exr)
     print('CUSTOM_NPR_SURFACE_OK', flush=True)
 
