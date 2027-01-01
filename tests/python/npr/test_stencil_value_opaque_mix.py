@@ -25,9 +25,10 @@ def fixture(kind='principled', mode='STANDARD', cache=False):
     output = tree.nodes.get('Material Output')
     first = tree.nodes.new({'principled': 'ShaderNodeBsdfPrincipled',
                             'npr': 'ShaderNodePrincipledNPR',
+                            'custom_npr': 'ShaderNodeCustomNPRSurface',
                             'specular': 'ShaderNodeEeveeSpecular',
                             'emission': 'ShaderNodeEmission'}[kind])
-    color = first.inputs.get('Base Color') or first.inputs.get('Color')
+    color = first.inputs.get('Base Color') or first.inputs.get('Color') or first.inputs['Direct Shading']
     color.default_value = (0.8, 0.05, 0.02, 1)
     second = tree.nodes.new('ShaderNodeBsdfDiffuse')
     second.inputs['Color'].default_value = (0.02, 0.7, 0.08, 1)
@@ -82,7 +83,7 @@ def check_regions(actual, zero, one, mask):
 
 def positive(out, report):
     for kind, cache in (('principled', False), ('principled', True), ('npr', False),
-                        ('specular', False), ('emission', True)):
+                        ('custom_npr', False), ('specular', False), ('emission', True)):
         scene, mat, first, second, mix, value, face, marker = fixture(kind, cache=cache)
         tree = mat.node_tree
         prefix = kind + ('_cached' if cache else '')
@@ -223,6 +224,43 @@ def negative(out, report):
                 tree.links.new(rgb.outputs['Color'], tess.inputs['Max Level'])
                 tree.links.new(tess.outputs[0], output.inputs['Tessellation'])
         core.near(core.sample(core.render('reject_' + case, out, report))[0], [1, 0, 1])
+
+
+def custom_npr_dependencies(out, report):
+    for method in ('SCREEN', 'PATH_TRACING'):
+        scene = core.configure()
+        scene.eevee.use_raytracing = True
+        scene.eevee.ray_tracing_method = method
+        scene.eevee.pathtracing_use_denoise = False
+        mat = core.material('CustomReader')
+        core.plane('Receiver', mat)
+        core.plane('Marker', core.marker_material(), size=1.8, z=0.3)
+        tree = mat.node_tree
+        surface = tree.nodes.new('ShaderNodeCustomNPRSurface')
+        surface.inputs['Indirect Diffuse'].default_value = 0
+        surface.inputs['Indirect Reflection'].default_value = 0
+        tree.links.new(surface.outputs['Shader'], tree.nodes['Material Output'].inputs['Surface'])
+        value = tree.nodes.new('ShaderNodeStencilValue').outputs['Value']
+        tree.links.new(value, surface.inputs['Direct Shading'])
+        pixels = core.render(method + '_custom_direct', out, report)
+        core.near(core.sample(pixels)[0], [1, 1, 1])
+        core.near(core.sample(pixels, 1.4)[0], [0, 0, 0])
+        tree.links.remove(surface.inputs['Direct Shading'].links[0])
+        surface.inputs['Direct Shading'].default_value = (0.25, 0.5, 0.75, 1)
+        tree.links.new(value, surface.inputs['Alpha'])
+        pixels = core.render(method + '_reject_custom_alpha', out, report)
+        core.near(core.sample(pixels)[0], [1, 0, 1])
+        tree.links.remove(surface.inputs['Alpha'].links[0])
+        mat.use_stencil = True
+        mat.stencil_mode = 'EARLY_MARKER'
+        mat.stencil_pass_op = 'REPLACE'
+        mat.stencil_reference = 2
+        rgb = tree.nodes.new('ShaderNodeShaderToRGB')
+        tree.nodes['Emission'].inputs['Color'].default_value = (0.25, 0.5, 0.75, 1)
+        tree.links.new(tree.nodes['Emission'].outputs[0], rgb.inputs[0])
+        tree.links.new(rgb.outputs['Color'], surface.inputs['Direct Shading'])
+        pixels = core.render(method + '_custom_early', out, report)
+        core.near(core.sample(pixels, 1.4)[0], [0.25, 0.5, 0.75])
 
 
 def stages(out, report):
@@ -371,6 +409,7 @@ def main():
               'backend': gpu.platform.backend_type_get(), 'renderer': gpu.platform.renderer_get(),
               'executable': bpy.app.binary_path, 'cases': {}, 'passed': False}
     try:
+        custom_npr_dependencies(args.output_dir, report)
         positive(args.output_dir, report)
         negative(args.output_dir, report)
         stages(args.output_dir, report)

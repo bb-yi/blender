@@ -520,7 +520,11 @@ static void gpu_material_validate_stencil_dependencies(GPUMaterial &mat, bNodeTr
                          SH_NODE_BSDF_HAIR,
                          SH_NODE_BSDF_HAIR_PRINCIPLED,
                          SH_NODE_BSDF_METALLIC);
-      if (ELEM(node.type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_PRINCIPLED_NPR)) {
+      if (ELEM(node.type_legacy,
+               SH_NODE_BSDF_PRINCIPLED,
+               SH_NODE_PRINCIPLED_NPR,
+               SH_NODE_CUSTOM_NPR_SURFACE))
+      {
         opaque = constant_input_is(node, "Alpha", 1.0f);
       }
       else if (node.type_legacy == SH_NODE_EEVEE_SPECULAR) {
@@ -670,6 +674,7 @@ static void gpu_material_validate_stencil_dependencies(GPUMaterial &mat, bNodeTr
       const bool known_closure = ELEM(node.type_legacy,
                                       SH_NODE_BSDF_PRINCIPLED,
                                       SH_NODE_PRINCIPLED_NPR,
+                                      SH_NODE_CUSTOM_NPR_SURFACE,
                                       SH_NODE_ADD_SHADER,
                                       SH_NODE_MIX_SHADER,
                                       SH_NODE_BSDF_TRANSPARENT,
