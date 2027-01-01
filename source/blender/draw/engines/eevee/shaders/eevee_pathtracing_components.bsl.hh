@@ -51,6 +51,7 @@ struct ComponentResources {
   [[push_constant]] const float2 jitter_delta;
   [[push_constant]] const float2 rr_jitter;
   [[push_constant]] const float rr_inv_exposure;
+  [[push_constant]] const bool rr_accumulating;
   [[push_constant]] const bool use_history;
   [[push_constant]] const bool refraction_layer;
   [[push_constant]] const bool weight_albedo;
@@ -639,6 +640,8 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     return;
   }
   const bool rr_npr = srt.rr_inv_exposure > 0.0f && gbuf.header.has_npr_payload();
+  /* Reused GI paths are correlated across samples. Keep the temporal estimator for them. */
+  const bool integrate_rr = rr_npr && srt.rr_accumulating && !srt.use_restir;
   if (!srt.global_lighting && !gbuf.header.has_npr_payload() &&
       !(srt.rr_inv_exposure > 0.0f && reader.has_npr_neighbor(px, size))) {
     if (srt.write_cache) {
@@ -681,7 +684,6 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   float best_weight = 0.0f;
   float layer_samples = 0.0f;
   float2 indirect_moment = float2(0.0f);
-  float4 layer_diffuse = float4(0.0f);
   float4 weights = float4(0.0f);
   float2 direct_moment = float2(0.0f);
   float3 dd_peak0 = float3(0.0f), dd_peak1 = float3(0.0f);
@@ -701,28 +703,39 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   const int width = 5;
   const int count = reduce_max(diffuse + specular) > 0.0f ?
                         (gather ? width * width : (scaled ? 4 : 1)) : 0;
-  /* Extend only the diffuse estimate of a sparsely covered NPR surface. Visit
-   * the 5x5 core before the two outer rings so solid surfaces can stop early.
-   * Shadow visibility, direct light and glossy detail retain the original filter. */
+  /* Only the 5x5 core determines coverage, variance, direct light and visibility.
+   * Sparse layers can use two rings. With solid coverage, only lobes competing for
+   * the same RR colour channel need additional samples to estimate their ratio. */
+  const bool split_rr = rr_npr && reduce_max(diffuse * specular) > 0.0f;
   const int inner_radius = width / 2 + 1;
   const int outer_radius = inner_radius + 1;
   const int taps = rr_npr && count != 0 ? count + 8 * (inner_radius + outer_radius) : count;
   for (int i = 0; i < taps; i++) {
     const bool outer = i >= count;
+    float sample_weight = 1.0f;
     int2 offset = gather ? int2(i % width, i / width) - width / 2 : int2(i & 1, i >> 1);
     if (outer) {
       const bool last_ring = i >= count + 8 * inner_radius;
-      if (layer_samples == 0.0f || layer_samples >= float(count) ||
+      const bool solid = layer_samples >= float(count);
+      if (layer_samples == 0.0f || (solid && (!split_rr || i >= count + 4)) ||
           (last_ring && layer_samples > 0.8f * float(count))) {
         break;
       }
-      const int radius = last_ring ? outer_radius : inner_radius;
+      const int radius = (solid || last_ring) ? outer_radius : inner_radius;
       const int index = i - count - (last_ring ? 8 * inner_radius : 0);
-      const int side = index / (2 * radius);
-      const int t = index % (2 * radius) - radius;
+      const int side = solid ? index : index / (2 * radius);
+      const int t = solid ? radius / 2 : index % (2 * radius) - radius;
       offset = (side & 1) == 0 ? int2(t, -radius) : int2(radius, t);
       if (side >= 2) {
         offset = -offset;
+      }
+      /* One tap per quadrant represents a pair of outer samples on a solid surface.
+       * Stagger alternate taps to cover more of a dithered layer at the same tap count. */
+      if (solid) {
+        sample_weight = 2.0f;
+      }
+      else if ((index & 1) == 0) {
+        offset += int2(sign(float2(offset))) * 2;
       }
     }
     const int2 p = (scaled || gather) ? clamp(base + offset, int2(0), trace_size - 1) : px;
@@ -772,11 +785,6 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       spec_scale = min(specular / max(s, float3(1e-8f)), float3(4.0f));
       const float geom_exp = -80.0f * dz - normal_edge_exp * (1.0f - ndot);
       edge_d = own ? 1.0f : (diff_ok ? exp(geom_exp - 6.0f * diff_delta) : 0.0f);
-      if (outer) {
-        const float3 di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);
-        layer_diffuse += float4(di * diff_scale, 1.0f) * edge_d;
-        continue;
-      }
       edge_s = own ? 1.0f : (spec_ok ? exp(geom_exp - 6.0f * spec_delta) : 0.0f);
       if (gather) {
         const float d2 = dot(step_px, step_px);
@@ -785,10 +793,22 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
                      6.0f * abs(nr.w - spec_roughness));
       }
     }
+    /* The lobe ratio needs a representative set of paths, including rare emitter hits.
+     * Preserve the narrower angular and roughness filter on glossy reflections. */
+    const float indirect_kernel = rr_npr ? sample_weight : kernel;
+    const float iw = edge_d * (filter_indirect ? indirect_kernel : bil);
+    const float rw = edge_s * (filter_indirect ? indirect_kernel * glossy : bil);
+    if (outer) {
+      const float3 di = pt_safe_linear_rgb(texelFetch(srt.diffuse_indirect_tx, p, 0).rgb);
+      const float3 si = pt_safe_linear_rgb(texelFetch(srt.specular_indirect_tx, p, 0).rgb);
+      light.diffuse_indirect += di * diff_scale * iw;
+      light.specular_indirect += si * spec_scale * rw;
+      weights.y += iw;
+      weights.w += rw;
+      continue;
+    }
     const float dw = edge_d * (srt.filter_direct ? kernel : bil);
     const float sw = edge_s * (srt.filter_direct ? kernel * glossy : bil);
-    const float iw = edge_d * (filter_indirect ? kernel : bil);
-    const float rw = edge_s * (filter_indirect ? kernel * glossy : bil);
     weights += float4(dw, iw, sw, rw);
     const int2 nrd_px = int2(p.x, trace_size.y - 1 - p.y);
     const float4 direct = texelFetch(srt.diffuse_direct_tx, p, 0);
@@ -893,7 +913,6 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
       if (rr_npr) {
         const float energy = reduce_add(di_s + si_s);
         indirect_moment += float2(energy, energy * energy);
-        layer_diffuse += float4(di_s, 1.0f) * edge_d;
         layer_samples += 1.0f;
       }
       else if (filter_indirect) {
@@ -1024,16 +1043,15 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
     const float3 rr = pt_safe_linear_rgb(
         textureLod(srt.rr_indirect_tx, float2(raster.x, 1.0f - raster.y), 0.0f).rgb *
         srt.rr_inv_exposure);
-    /* A dithered surface can lose most of the central taps. Use all accepted
-     * diffuse samples, still respecting material, normal and depth edges. */
-    light.diffuse_indirect = mix(
-        layer_diffuse.rgb / max(layer_diffuse.w, 1e-8f), light.diffuse_indirect, coverage);
     const float3 sum = light.diffuse_indirect + light.specular_indirect;
     const float3 inv_sum = 1.0f / max(sum, float3(1e-8f));
     const float relative_variance = layer_samples * indirect_moment.y /
                                         max(square(indirect_moment.x), 1e-16f) -
                                     1.0f;
-    const float trust = coverage * smoothstep(0.0f, 1.0f, relative_variance);
+    /* Keep a share of the current surface estimate on rough materials. Film can integrate
+     * this detail across independent samples without feeding it back through RR. */
+    const float rr_weight = integrate_rr ? mix(0.75f, 1.0f, sharp) : 1.0f;
+    const float trust = coverage * smoothstep(0.0f, 1.0f, relative_variance) * rr_weight;
     light.diffuse_indirect = mix(
         light.diffuse_indirect, rr * (light.diffuse_indirect * inv_sum), trust);
     light.specular_indirect = mix(
@@ -1053,8 +1071,10 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
   }
 
   /* Motion is unjittered and top-down. Reproject into the previous raster grid, rejecting
-   * disocclusions and material boundaries before interpolating history. Only explicit RR
-   * needs a separate indirect history. REBLUR already owns the indirect timeline. */
+   * disocclusions and material boundaries before interpolating history. In a still,
+   * averaging progressively filtered RR results again in Film overweights early samples.
+   * Keep lobe history for motion, where Film cannot integrate a fixed surface. */
+  const bool history_indirect = filter_indirect && !integrate_rr;
   float age = weights.x > 0.0f && gather ? 1.0f : 0.0f;
   const float2 response = float2(reduce_add(diffuse), reduce_add(specular));
   if (srt.use_history && age > 0.0f) {
@@ -1103,7 +1123,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
         hist_weight_d += w;
         hist_age_d += w * n_age.w * 255.0f;
         old_dd += rgb9e5_decode(old.x) * dd_scale * w;
-        if (filter_indirect) {
+        if (history_indirect) {
           old_di += rgb9e5_decode(old.y) * dd_scale * w;
         }
       }
@@ -1112,7 +1132,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
         hist_weight_s += w;
         hist_age_s += w * n_age.w * 255.0f;
         old_sd += rgb9e5_decode(old.z) * sd_scale * w;
-        if (filter_indirect) {
+        if (history_indirect) {
           old_si += rgb9e5_decode(old.w) * sd_scale * w;
         }
       }
@@ -1145,7 +1165,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
           const float rate_d = 1.0f / min(age_d, 24.0f);
           light.diffuse_direct = mix(light.diffuse_direct, old_dd * inv_hd, trust_d * (1.0f - rate_d));
         }
-        if (filter_indirect) {
+        if (history_indirect) {
           light.diffuse_indirect = mix(old_di * inv_hd, light.diffuse_indirect, 1.0f / age_d);
         }
       }
@@ -1161,7 +1181,7 @@ void store_light_passes([[resource_table]] RenderPassOutput &passes,
           light.specular_direct = mix(light.specular_direct, old_sd * inv_hs,
                                       trust_s * (1.0f - max(spec_rate, rate_s)));
         }
-        if (filter_indirect) {
+        if (history_indirect) {
           light.specular_indirect = mix(old_si * inv_hs, light.specular_indirect, spec_rate);
         }
       }

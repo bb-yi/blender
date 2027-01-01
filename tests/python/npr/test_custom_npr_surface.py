@@ -187,6 +187,42 @@ def check_rr_emitter(exr):
         np.testing.assert_allclose(actual[1:], reference[1:], atol=0.015)
 
 
+def check_rr_dithered_split(exr):
+    """Overlapping lobe colours must add back to Combined and follow coverage only once."""
+    size = 192
+    scene, eevee, mat, node = setup_rr_plane(size)
+    eevee.pathtracing_render_scale = '75'
+    eevee.pathtracing_dlss_preset = 'F'
+    scene.render.film_transparent = True
+    mat.surface_render_method = 'DITHERED'
+    node.inputs['Direct Shading'].default_value = (0.0625, 0, 0, 1)
+    node.inputs['Diffuse Color'].default_value = (0.55, 0.55, 0.55, 1)
+    node.inputs['Specular Color'].default_value = (0.25, 0.25, 0.25, 1)
+    node.inputs['Roughness'].default_value = 0.55
+    node.inputs['Indirect Diffuse'].default_value = 2
+    node.inputs['Indirect Reflection'].default_value = 0.5
+    lamp = make_emissive_plane(1.3, (0.45, 0, 4), (np.pi, 0, 0), (0, 0.2, 1), 8)
+    lamp.visible_shadow = False
+
+    opaque = center_mean(render_exr(scene, exr, size, size))
+    alpha = 0.35
+    node.inputs['Alpha'].default_value = alpha
+    combined = center_mean(render_exr(scene, exr, size, size))
+    npr = bpy.data.node_groups.new('DitheredRR', 'ShaderNodeTree')
+    sockets = npr.nodes.new('ShaderNodeNPR_Input').outputs
+    destination = npr.nodes.new('ShaderNodeNPR_Output').inputs['Color']
+    mat.node_tree.nodes['Material Output'].nprtree = npr
+    npr.links.new(sockets['Diffuse Indirect'], destination)
+    diffuse = center_mean(render_exr(scene, exr, size, size))
+    npr.links.new(sockets['Specular Indirect'], destination)
+    specular = center_mean(render_exr(scene, exr, size, size))
+    print('CHECK_RR_DITHERED_SPLIT', eevee.pathtracing_active_denoiser_backend,
+          opaque, combined, diffuse, specular, flush=True)
+    assert diffuse[2] > 0.06 and specular[2] > 0.01, (diffuse, specular)
+    np.testing.assert_allclose(combined, opaque * alpha, atol=0.005)
+    np.testing.assert_allclose(combined, diffuse + specular + [0.0625 * alpha, 0, 0], atol=0.002)
+
+
 def check_glass_reflection(exr):
     scene, eevee = setup_scene()
     eevee.taa_render_samples = 32
@@ -408,6 +444,7 @@ def run(temp_dir):
     check_dithered_npr(exr)
     check_rr_indirect(exr)
     check_rr_emitter(exr)
+    check_rr_dithered_split(exr)
     check_glass_reflection(exr)
     print('CUSTOM_NPR_SURFACE_OK', flush=True)
 

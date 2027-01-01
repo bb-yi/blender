@@ -9521,6 +9521,12 @@ void PathTracingModule::resolve_components(draw::View &view,
                     {GPU_SAMPLER_FILTERING_LINEAR});
   pass.push_constant("rr_inv_exposure", npr_rr ? 1.0f / data_buf_.pt_tuning_f.w : 0.0f);
   pass.push_constant("rr_jitter", float2(data_buf_.curr_jitter));
+  const bool rr_accumulating = npr_rr && inst_.sampling.kept_sample_count() > 1 &&
+                               !sequence_render_active() && !realtime_1spp() &&
+                               !inst_.sampling.interactive_mode() && !inst_.is_playback &&
+                               !inst_.is_painting &&
+                               (data_buf_.vol_pad2 & PT_DATA_FLAG2_NAVIGATING) == 0u;
+  pass.push_constant("rr_accumulating", rr_accumulating);
   pass.push_constant("use_lighting", lighting);
   pass.push_constant("global_lighting",
                      (reuse_mode == 1) ?
